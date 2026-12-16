@@ -47,6 +47,7 @@
 #include "test_response_execution_authz_pg_helper.hpp"
 #include "workflow_api_local.hpp" // ADR-0031 WS-A4 (eighth family): make_local_workflow_api
 #include "workflow_engine.hpp"
+#include "workflow_four_eyes.hpp" // FourEyesRefusalTracker
 #include "workflow_model.hpp" // kStoredAgentIdsMax
 #include "workflow_routes.hpp"
 
@@ -69,6 +70,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
@@ -5226,18 +5228,24 @@ TEST_CASE("workflow execute: a four-eyes refusal at send time is audited denied 
                 CHECK(call.target_id == wf_id);
                 CHECK(call.detail.find(std::string("reason=") + row.token) != std::string::npos);
                 CHECK(call.detail.find("execution_id=") != std::string::npos);
+                // Names the step and the action, as the twins' per-step row does; nothing had
+                // been sent, so no run_outcome.
+                CHECK(call.detail.find(" step=def-FE ") != std::string::npos);
+                CHECK(call.detail.find(" action=test.list ") != std::string::npos);
+                CHECK(call.detail.find("run_outcome=") == std::string::npos);
             }
         }
         CHECK(denied_rows == 1);
     }
 }
 
-// CDX-06 on this route: a refused step ends the run whatever its onFailure says, so the step after it
-// is never dispatched; the step before it stays sent. Because that step WAS sent, the answer must not
-// invite a blind retry (a retry sends it again): 200 with status "incomplete", the reason, no retry
-// hint, a warning toast, and still exactly one denied row and no success row.
+// CDX-06 on this route: a refused step ends the run whatever its onFailure says, so the step after
+// it is never dispatched; the step before it stays sent. Because that step WAS sent, the answer
+// must not invite a blind retry (a retry sends it again): 202 with status "aborted" (the word and
+// the status the v1 twin uses for the same outcome), the reason, `retryable:false`, no retry hint,
+// the remediation, a warning toast, and still exactly one denied row and no success row.
 TEST_CASE("workflow execute: a four-eyes refusal after a sent step stops the run and answers "
-          "incomplete, not a retryable refusal",
+          "aborted, not a retryable refusal",
           "[pg][workflow][executions][execute][four_eyes]") {
     struct Row {
         yuzu::server::detail::DispatchDenialReason reason;
@@ -5274,16 +5282,19 @@ TEST_CASE("workflow execute: a four-eyes refusal after a sent step stops the run
 
         auto res = h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
         REQUIRE(res);
-        CHECK(res->status == 200);
+        CHECK(res->status == 202);
         CHECK(h.dispatch_calls == 2); // step three was never dispatched
         const auto body = nlohmann::json::parse(res->body);
-        CHECK(body["status"] == "incomplete");
+        CHECK(body["status"] == "aborted");
         CHECK(body["reason"] == row.token);
+        CHECK(body["retryable"] == false);
+        CHECK(body["remediation"].is_string());
         CHECK_FALSE(body.contains("retry_after_ms"));
         CHECK_FALSE(body.contains("error"));
         const auto message = body["message"].get<std::string>();
         CHECK(message.find("already sent") != std::string::npos);
-        CHECK(message.find("repeats them") != std::string::npos);
+        CHECK(message.find("were skipped") != std::string::npos);
+        CHECK(message.find("repeats the sent steps") != std::string::npos);
         const auto toast = res->get_header_value("HX-Trigger");
         CHECK(toast.find("\"level\":\"warning\"") != std::string::npos);
         CHECK(toast.find("Workflow execution started") == std::string::npos);
@@ -5298,6 +5309,10 @@ TEST_CASE("workflow execute: a four-eyes refusal after a sent step stops the run
                 CHECK(call.detail.find(std::string("reason=") + row.token) != std::string::npos);
                 CHECK(call.detail.find("execution_id=" + body["execution_id"].get<std::string>()) !=
                       std::string::npos);
+                // The refused step (step two) and its action, and that something was sent first.
+                CHECK(call.detail.find(" step=def-S2 ") != std::string::npos);
+                CHECK(call.detail.find(" action=test.list ") != std::string::npos);
+                CHECK(call.detail.find(" run_outcome=partial ") != std::string::npos);
             }
         }
         CHECK(denied_rows == 1);
@@ -5376,10 +5391,10 @@ TEST_CASE("workflow execute: a refusal a retry got past is forgotten when a late
 
     auto res = h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
     REQUIRE(res);
-    CHECK(res->status == 200); // step one was sent
+    CHECK(res->status == 202); // step one was sent
     CHECK(h.dispatch_calls == 3);
     const auto body = nlohmann::json::parse(res->body);
-    CHECK(body["status"] == "incomplete");
+    CHECK(body["status"] == "aborted");
     CHECK(body["reason"] == "second_person_required");
     int denied_rows = 0;
     for (const auto& call : h.audit_calls) {
@@ -5430,6 +5445,135 @@ TEST_CASE("workflow execute: a refused attempt followed by a non-four-eyes failu
     REQUIRE(exec.has_value());
     REQUIRE(exec->has_value());
     CHECK((*exec)->status == "failed");
+}
+
+// UP-1: the run's deadline ends the retries of a refused step. Attempt one is refused
+// four_eyes_state_unknown (a failed state read, retried by the step's policy); the deadline passes
+// before attempt two is made, and the engine stops the run at that attempt. No retry ever got past
+// the refusal, so it stands: the route answers it (never a 202 "started" nor a success row), writes
+// ONE denied row, and that row also says the deadline stopped the run, so audit agrees with the
+// stored run. Not drivable without a real wait: the run's bound is set by the harness and the
+// attempt-one dispatch sleeps past it.
+TEST_CASE(
+    "workflow execute: a refusal the run's deadline stopped the retry of still stands, and the "
+    "denied row says the deadline stopped the run",
+    "[pg][workflow][executions][execute][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                  /*with_workflow_engine=*/true, /*wire_fleet_read_fn_arg=*/true,
+                  /*with_product_pack_store=*/false, /*auth_override=*/{},
+                  /*fleet_read_override=*/{}, /*with_schedule_engine=*/false,
+                  /*schedule_api_override=*/{}, /*workflow_api_override=*/{},
+                  /*param_validators_override=*/{}, std::chrono::milliseconds{2500});
+    h.make_def("def-DL", "Retried step");
+    const std::string yaml = "kind: Workflow\nmetadata:\n  displayName: wf-dl\nspec:\n  steps:\n"
+                             "    - instruction: def-DL\n"
+                             "      retryCount: 1\n"
+                             "      retryDelay: 0\n";
+    auto wf = h.workflows->create_workflow(yaml);
+    REQUIRE(wf.has_value());
+    h.dispatch_sent_override = 0;
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown, "Execution",
+        yuzu::server::authz::Operation::Execute};
+    h.dispatch_side_effect = [&h] {
+        // Attempt one is dispatched inside the bound and then outlasts it, so the engine's check
+        // before attempt two finds the deadline passed.
+        if (h.dispatch_calls == 1)
+            std::this_thread::sleep_for(std::chrono::milliseconds{2700});
+    };
+
+    auto res = h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
+    REQUIRE(res);
+    CHECK(h.dispatch_calls == 1); // attempt two was never made
+    CHECK(res->status == 500);    // nothing was sent: the refusal's class status
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["reason"] == "four_eyes_state_unknown");
+    int denied_rows = 0;
+    for (const auto& call : h.audit_calls) {
+        if (call.action != "workflow.execute")
+            continue;
+        CHECK(call.result != "success");
+        if (call.result == "denied") {
+            ++denied_rows;
+            CHECK(call.detail.find("reason=four_eyes_state_unknown") != std::string::npos);
+            CHECK(call.detail.find("execution_id=") != std::string::npos);
+            CHECK(call.detail.find("(run stopped: deadline_exceeded)") != std::string::npos);
+        }
+    }
+    CHECK(denied_rows == 1);
+    auto exec = h.workflows->get_execution(body["error"]["execution_id"].get<std::string>());
+    REQUIRE(exec.has_value());
+    REQUIRE(exec->has_value());
+    CHECK((*exec)->status == "failed");
+}
+
+// The per-(step, attempt) tracking behind the route's answer, driven in the order the engine calls
+// it. The engine announces an attempt (`on_attempt`) BEFORE it asks whether the run may go on, so a
+// refusal is forgotten by the first DISPATCH of a later attempt, never by the announcement alone.
+TEST_CASE("four-eyes refusal tracker: a refusal is forgotten only by a later attempt that is "
+          "dispatched",
+          "[workflow][four_eyes]") {
+    using yuzu::server::FourEyesRefusalTracker;
+    using yuzu::server::detail::DispatchDenial;
+    using yuzu::server::detail::DispatchDenialReason;
+    const auto refusal = [](DispatchDenialReason r, const char* instruction) {
+        return FourEyesRefusalTracker::Refusal{
+            DispatchDenial{r, "Execution", yuzu::server::authz::Operation::Execute}, instruction,
+            "test", "list"};
+    };
+
+    SECTION("an attempt announced but never dispatched leaves the refusal standing") {
+        FourEyesRefusalTracker t;
+        t.on_attempt(0, 1);
+        t.on_dispatch();
+        t.refused(refusal(DispatchDenialReason::FourEyesStateUnknown, "i-1"));
+        t.on_attempt(0, 2); // announced; the deadline stops the run before it is dispatched
+        REQUIRE(t.standing().has_value());
+        CHECK(t.standing()->denial.reason == DispatchDenialReason::FourEyesStateUnknown);
+        CHECK(t.standing()->instruction_id == "i-1");
+    }
+    SECTION("a later attempt that is dispatched forgets it, even when it ends in no refusal") {
+        FourEyesRefusalTracker t;
+        t.on_attempt(0, 1);
+        t.on_dispatch();
+        t.refused(refusal(DispatchDenialReason::FourEyesStateUnknown, "i-1"));
+        t.on_attempt(0, 2);
+        t.on_dispatch(); // attempt two reaches the dispatch callback and is not refused
+        CHECK_FALSE(t.standing().has_value());
+    }
+    SECTION("the next step's first dispatch forgets the earlier step's refusal") {
+        FourEyesRefusalTracker t;
+        t.on_attempt(0, 1);
+        t.on_dispatch();
+        t.refused(refusal(DispatchDenialReason::FourEyesStateUnknown, "i-1"));
+        t.on_attempt(1, 1);
+        t.on_dispatch();
+        CHECK_FALSE(t.standing().has_value());
+    }
+    SECTION("items of one attempt share its number: a later item keeps the refusal, and the last "
+            "refusal of the attempt wins") {
+        FourEyesRefusalTracker t;
+        t.on_attempt(0, 1);
+        t.on_dispatch();
+        t.refused(refusal(DispatchDenialReason::FourEyesStateUnknown, "i-1"));
+        t.on_attempt(0, 1); // the next foreach item: same step, same attempt
+        t.on_dispatch();    // does not forget
+        REQUIRE(t.standing().has_value());
+        CHECK(t.standing()->denial.reason == DispatchDenialReason::FourEyesStateUnknown);
+        t.refused(refusal(DispatchDenialReason::SecondPersonRequired, "i-1"));
+        REQUIRE(t.standing().has_value());
+        CHECK(t.standing()->denial.reason == DispatchDenialReason::SecondPersonRequired);
+    }
+    SECTION(
+        "a refusal made before any attempt was announced stands (a port that never announces)") {
+        FourEyesRefusalTracker t;
+        t.on_dispatch();
+        t.refused(refusal(DispatchDenialReason::SecondPersonRequired, "i-1"));
+        t.on_dispatch();
+        REQUIRE(t.standing().has_value());
+    }
 }
 
 // A four_eyes_state_unknown that the step's retry gets past stops nothing: the run completes, and the
@@ -9592,6 +9736,9 @@ TEST_CASE("POST /api/product-packs (#9402): a Policy document on a restricted fr
     CHECK(res->status == 403);
     CHECK(res->body.find("Forensics:Read") != std::string::npos);
     CHECK(res->body.find("authz_denied") == std::string::npos); // the marker is never shown
+    // The refusal's own token reaches the caller as `error.reason`, as the fragment arm's does.
+    CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") ==
+          "forensics_read_required");
     CHECK(seen.find("certificates") != std::string::npos);     // the stored snapshot
     CHECK(stored_policies(policies) == 0);
     const auto* row = find_audit(h.audit_calls, "policy.create");
