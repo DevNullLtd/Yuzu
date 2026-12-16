@@ -48,8 +48,9 @@ Considered and rejected:
 
 ### D2. One shared driver
 
-`bounded_single_flight.hpp` is the driver. Each function has its own process-wide slot. The deadline
-covers the wait for the slot and the call together.
+`bounded_single_flight.hpp` is the driver. Each function has its own process-wide slot, except the walk's
+page, stamp and hash reads, which have one per volume (D6). The deadline covers the wait for the slot and the
+call together.
 
 | Status | Meaning |
 |---|---|
@@ -150,7 +151,7 @@ covers the wait for the slot and the call together.
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
-  `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
+  `file_content_read.hpp`, `efi_variable_read.hpp`, `walk_read.hpp` and the `win_*.hpp` headers only. It does not include
   `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
@@ -360,6 +361,27 @@ Measurement for `hash_file_handle_bounded` (2026-12-13, one Windows host, native
 Measurement for `hash_file_handle_bounded`, cold and loaded (2026-12-14, the same Windows host and build, on a renamed copy of the test binary and a data directory that Defender's `Get-MpPreference` does not exclude; no exclusion setting was changed). Idle host, cold and warm passes, both I/O modes: the slowest 1 MiB call took 0.023 s (the base deadline is 87 times that), the slowest healthy rate was 34.3 MiB/s on a cold 4 GiB read (the floor of 4 MiB/s has an 8.6x margin) and the slowest 4 GiB call took 119 s (four times that is 8 minutes, under the 30-minute ceiling), so all three constants hold at the D6 margin on an idle host. Known limit: under a saturating load made by another process on the same volume, a cold 1 GiB read took about 910 s (1.13 MiB/s), which is below the floor, and four times that exceeds the ceiling, so a saturated disk times out. The call answers a retryable `TimedOut` at its deadline and never a wrong digest. The loaded figure comes from a run cut short and reconstructed from a two-second sampler; it is not repeated on a release build, a spinning disk, a network share, ReFS or a milder load. Owner ruling 2026-12-14: the idle result is the healthy time the constants are set from, and the loaded limit stays recorded here.
 
 Measurement for `read_tag_ea_bounded` and `write_tag_ea_bounded` (2026-12-15, one Windows 11 host, MSVC debug build, a local NTFS volume with volume flags `0x3e72eff`, an elevated administrator token; the hidden case `[win_file_ea_measure]` in `tests/unit/test_win_file_ea.cpp`, run by hand once, on a file the case had just made): 200 sequential reads and 200 sequential writes of the 50-byte tag on a held handle, every write a different value so every write set; every call answered `Completed` and every write `ok`. A read took 0.148 ms at the fastest, 0.162 ms at the median, 0.218 ms at the 99th percentile and 0.647 ms at the slowest; a write took 0.169, 0.184, 0.283 and 0.309 ms. `kFileEaDeadline` holds only if the worst healthy time is 1,250 ms or less (4x, D6): the slowest call is under a thousandth of that bar, and the 5000 ms deadline is more than 7,700 times the slowest read and more than 16,000 times the slowest write, so the constant stays at 5000 ms. Not measured: a pass under load, ReFS, a network share, a release build and a standard-user token (no standard account exists on the host); a host that measures a healthy call over 1,250 ms raises the constant. `[win_file_ea_volume]` reports each answer on one volume named by `YUZU_TEST_FILE_EA_DIR`: a volume that keeps no extended attributes answers `unsupported`, and a saturated volume times out and is a recorded limit, as for the handle hash.
+
+The walk reads of the Imprint baseline (`yuzu::agent`, `walk_read.hpp`, ADR-3019) run on the same driver on
+every OS. Each takes the caller's stop flag: once it is set, the wait ends within `kGiveUpGrace` (2000 ms) and
+the call reads `TimedOut`. The page, stamp and hash reads below have one slot per volume each, keyed by the volume's walk root, so a call that never returns holds its own volume's slot only; past 384 distinct (read, root) pairs the later roots share one slot per read.
+
+| Function (`yuzu::agent`) | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|
+| `read_walk_page` | `kWalkPageDeadline` | 60000 ms | one per volume | one directory acquired hop by hop (Windows: the volume root and each directory below it) and one page of at most the caller's cap of names |
+| `read_walk_stamp` | `kWalkStampDeadline` | 10000 ms | one per volume | the no-follow open of one entry and its stamp; no byte is read |
+| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline` | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | one per volume | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded`, whose own ceiling applies |
+| `read_walk_mounts` (Linux, macOS) | `kWalkMountsDeadline` | 10000 ms | `g_mounts_slot` | the whole mount table |
+| `read_free_space` | `kWalkSpaceDeadline` | 5000 ms | `g_space_slot` | one free-space query of the volume holding one directory |
+| `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |
+| `walk_hash_kind_of` (Windows) | none | none | none | maps a finished hash's answer; no OS call |
+
+Measurement for the walk reads (2026-12-15, one Mac, macOS 27.2.1, arm64, 10 cores, debug build, warm file
+cache, not guaranteed idle; a temporary test case, not committed): `read_walk_page` of a directory of 50,000
+files, worst of 10 calls, 211 ms; `read_walk_stamp`, worst of 50,000 calls, 3.4 ms; `read_walk_mounts`, worst of
+100 calls, 1.2 ms; `hash_walk_file` at duty 50, a 1 GiB file, worst of 3 calls, 36.4 s, and a 1-byte file, worst
+of 1,000 calls, 0.26 ms; `read_free_space` of the temporary directory, worst of 1,000 calls, 0.27 ms. Linux:
+not measured. Windows: not measured. A cold file and a spinning disk are not measured.
 
 ### D7. Not covered; stays in #3925
 

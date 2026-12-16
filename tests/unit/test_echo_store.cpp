@@ -12,7 +12,7 @@
 #include "echo_netqual.hpp"
 #include "echo_netqual_boot.hpp"
 #include "echo_sql_executor.hpp"
-#include "echo_sqlite_progress.hpp"
+#include <sqlite_progress.hpp>
 #include "echo_status_format.hpp" // format_schema_status_lines (#2626)
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
@@ -6275,7 +6275,7 @@ TEST_CASE("ScopedProgressHandler: leaving the scope clears the handler",
         "SELECT count(*) FROM c";
 
     {
-        ScopedProgressHandler guard(owner.db, [] { return true; });
+        yuzu::shared::ScopedProgressHandler guard(owner.db, [] { return true; });
         // In scope the handler is live (control).
         CHECK(sqlite3_exec(owner.db, kLongStatement, nullptr, nullptr, nullptr) ==
               SQLITE_INTERRUPT);
