@@ -145,7 +145,10 @@ to read it.
   reads, store waits) is bounded under ADR-3008, queues are bounded, and hashing runs at low priority
   within a budget that yields to the device's load and power state. A crash resumes from the last
   committed position. A policy change (exclusions, the cap) takes effect by invalidating what it
-  affects.
+  affects. Amended 2026-12-16: file and database calls on a disk that never answers are not
+  time-limited per call. Agent shutdown is bounded by the agent's shutdown deadline; a command still
+  running is waited for outside that deadline, and a thread inside an uninterruptible operating system
+  disk wait can still delay process exit.
 - **State.** Each volume reports one of `building`, `current`, `reconciling`, `capped`, `unsupported` or
   `detached` to the server.
 

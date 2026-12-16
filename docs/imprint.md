@@ -190,9 +190,12 @@ filesystem mounted at the same place) has its entries removed by row and is walk
   row the slice is kept, what did not answer is a `failed` coverage row, and the walk goes on. A shutdown ends
   the wait for a stalled listing, stamp, hash, mount table read or free-space probe within two seconds. The
   store's own calls wait for the store lock and run their statements under a 30 s deadline (the integrity check
-  of an open under 120 s), and a shutdown interrupts them and closes without folding the log back. Not bounded:
-  a system call that itself blocks inside SQLite or the file system (a read, write, sync or file lock on a
-  stalled data volume), the file checks of an open and the close of the store; a shutdown waits on those.
+  of an open under 120 s), and a shutdown interrupts them, ends a wait for another connection's lock and
+  closes without folding the log back. File and database calls on a disk that never answers are not
+  time-limited per call (ADR-3019 D6): a read, write, sync or file lock inside SQLite, the file checks of an
+  open and the close of the store wait for the disk. A shutdown waiting on one ends at the agent's shutdown
+  deadline, where the process exits with code 4; a `configure` still running is waited for outside that
+  deadline, and a thread inside an uninterruptible disk wait can still delay the exit.
 - A file whose hash timed out is pending and is retried by the hourly rule above.
 - When a volume's coverage rows reach their ceiling, merging a group of rows also removes the parent's
   remaining names (ADR-3019 D8 item 3), and a volume is walked once, so they are not indexed again.
