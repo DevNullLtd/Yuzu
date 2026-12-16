@@ -460,8 +460,8 @@ TEST_CASE("settle: state, terminal and uids are unsupported on a Windows row",
 TEST_CASE("format_sid: the exact string of a SID", "[process_detail][agent]") {
     using yuzu::shared::format_sid;
     CHECK(format_sid(sid_bytes(5, {18})) == "S-1-5-18");
-    CHECK(format_sid(sid_bytes(5, {21, 1, 2, 3, 1001})) ==
-          "S-1-5-21-1-2-3-1001");
+    CHECK(format_sid(sid_bytes(5, {21, 1111111111, 2222222222u, 3333333333u, 1001})) ==
+          "S-1-5-21-1111111111-2222222222-3333333333-1001");
     CHECK(format_sid(sid_bytes(16, {12288})) == "S-1-16-12288");
     CHECK(format_sid(sid_bytes(5, {4294967295u})) == "S-1-5-4294967295");
     CHECK(format_sid(sid_bytes(5, {})) == "S-1-5");
@@ -504,7 +504,7 @@ TEST_CASE("windows list: each row keeps its own owner or cause, and refusals are
     const auto list = yuzu::shared::assemble_windows_list(walk(buf), [](std::uint32_t pid) {
         auto facts = good_facts();
         if (pid == 11)
-            set_owner(facts, sid_bytes(5, {21, 1, 2, 3, 1001}));
+            set_owner(facts, sid_bytes(5, {21, 1111111111, 2222222222u, 3333333333u, 1001}));
         else if (pid == 12)
             facts.token_err = 5;
         else if (pid == 13)
@@ -513,7 +513,7 @@ TEST_CASE("windows list: each row keeps its own owner or cause, and refusals are
     });
     REQUIRE(list.rows.size() == 4);
     CHECK(got(list.rows[0].owner_sid) == "S-1-5-18");
-    CHECK(got(list.rows[1].owner_sid) == "S-1-5-21-1-2-3-1001");
+    CHECK(got(list.rows[1].owner_sid) == "S-1-5-21-1111111111-2222222222-3333333333-1001");
     CHECK(cause(list.rows[2].owner_sid) == FieldCause::permission_denied);
     CHECK(cause(list.rows[3].owner_sid) == FieldCause::permission_denied);
     CHECK(list.refused == 2);
