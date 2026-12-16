@@ -147,6 +147,20 @@ private:
 /// allocation failure among them) is returned as `Internal`.
 [[nodiscard]] std::expected<Pack, PackFault> parse_pack(std::string_view bytes);
 
+/// The loaded packs, kept for lookup by pack name and definition id. Built from Pack objects,
+/// which only parse_pack makes, so every definition it returns was validated.
+class DefinitionCatalogue {
+public:
+    explicit DefinitionCatalogue(std::vector<Pack> packs) noexcept : packs_(std::move(packs)) {}
+
+    /// The definition `id` of the pack named `pack`, or nullptr. It borrows from this object.
+    [[nodiscard]] const RequestDefinition* find(std::string_view pack,
+                                                std::string_view id) const noexcept;
+
+private:
+    std::vector<Pack> packs_;
+};
+
 struct PackLoadFault {
     std::string file; ///< the content file name
     PackFault fault;
