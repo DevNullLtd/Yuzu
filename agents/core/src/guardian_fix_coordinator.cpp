@@ -574,7 +574,14 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             queue_owed(rule_id, it->second);
         } else {
             it->second.stall = Stall::None;
-            it->second.stall_stored = false; // the later verdict replaces it: nothing to undo
+            // The runtime stores a verdict before it signals it here, so a report stored
+            // in between is the later of the two: send the verdict again.
+            if (std::exchange(it->second.stall_stored, false)) {
+                restate(rule_id, generation);
+                try {
+                    post_recheck(it->second.key);
+                } catch (...) {}
+            }
         }
     }
 
@@ -853,13 +860,14 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     /// Bounds the records the port is refusing. One batch may be larger than the cap, so
     /// it is not applied while queuing. Under state_mu.
     void trim_pending() {
-        while (pending.size() > cfg.max_pending_records) {
-            // A stall report is never dropped: it is sent once. There is at most one per write
-            // and one per held rule, since a new generation drops the old one's.
+        // A stall report is never dropped, and takes none of the cap: there is at most one
+        // waiting per write and one per held rule, since a new generation drops the old one's.
+        auto droppable = static_cast<std::size_t>(std::count_if(
+            pending.begin(), pending.end(), [](const Record& r) { return !r.stalled; }));
+        while (droppable > cfg.max_pending_records) {
+            --droppable;
             const auto oldest = std::find_if(pending.begin(), pending.end(),
                                              [](const Record& r) { return !r.stalled; });
-            if (oldest == pending.end())
-                return;
             // A lost report is an audit gap: say so (first, then every 100th).
             if (dropped.fetch_add(1) % 100 == 0)
                 spdlog::warn("Guardian: fix report backlog is full; dropped the oldest record, "
@@ -885,7 +893,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
 
     /// Is this stall report still true: its own write out, or its rule held? Under state_mu.
     [[nodiscard]] bool stall_true(const Record& rec) const {
-        if (own_unreturned(rec.rule_id, rec.generation))
+        // A write's own report: true while that write is overdue and not back. A newer write
+        // of the rule, within its deadline, is not the one reported.
+        if (std::any_of(jobs.begin(), jobs.end(), [&rec](const auto& e) {
+                return e.second.overdue && !e.second.returned && e.second.rule_id == rec.rule_id &&
+                       e.second.generation == rec.generation;
+            }))
             return true;
         const auto it = rules.find(rec.rule_id);
         return it != rules.end() && it->second.generation == rec.generation &&
@@ -1330,7 +1343,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 stalled.fetch_add(1);
             }
             // The rules already refused behind this call owe a report. Marked here, which
-            // allocates nothing, and before the wait below ends: an edit of this rule is one.
+            // allocates nothing, and before the wait below ends, so that an edited
+            // generation of the job's own rule is marked too.
             for (auto& [rule_id, r] : rules)
                 if ((r.waiting || r.dirty) && r.stall == Stall::None && class_of(r) == j.cls &&
                     r.target == j.target && !own_unreturned(rule_id, r.generation))

@@ -24,9 +24,9 @@
  * deadline (an edited generation of the same rule, a sibling rule of the key): that rule
  * is not fixed either, and nothing else says why. A call that is back but whose pass is not
  * still holds the key. While a rule is held, its report is made again after any later
- * verdict but a compliant one, so "errored" stays the server's last word; when the hold
- * ends its verdict is sent again. Those reports are not counted in stalled_writes(), which
- * counts writes. A key whose
+ * drift or result record, so "errored" stays the server's last word; a compliant verdict
+ * ends it. When the hold ends, a rule whose report was stored has its verdict sent again.
+ * Those reports are not counted in stalled_writes(), which counts writes. A key whose
  * thread has been busy 5 s is no longer given its events, and one already waiting
  * goes to the recheck thread. Past max_fixers keys share one overflow thread, which is
  * replaced if a write on it stalls while others wait, with at most 8 stalled
