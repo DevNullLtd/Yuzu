@@ -404,9 +404,8 @@ public:
 
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
-    /// The data directory with every link in it resolved. POSIX opens the store through it; Windows
-    /// opens the store as given and uses it for the exclusion. The walk reaches the store's files
-    /// under this spelling, not the configured one.
+    /// The data directory with every link in it resolved. The store is checked and opened through it, and it is
+    /// excluded from the walk: the walk reaches the store's files under this spelling.
     [[nodiscard]] const std::filesystem::path& resolved_dir() const noexcept { return resolved_dir_; }
 
     /// The stored settings. A missing or unparseable row is an error, never a default.
