@@ -214,6 +214,7 @@ struct HeldWrite {
     std::uint64_t bytes_written{0}; ///< how many of the caller's bytes the target now holds
     std::uint64_t size{0};          ///< the target's size after the write
     std::optional<WriteWarning> warning{};
+    std::string name{}; ///< make_temp_at: the name it created
 };
 
 struct AtomicWriteOptions {
@@ -636,6 +637,114 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
             .size = bytes.size(),
             .warning = std::move(warning)};
 }
+
+/// Appends `bytes` to the existing regular file `leaf`, a '\n' first when `newline` is set and the
+/// file is neither empty nor ends in one. Not atomic: the stop point is read once, before the first
+/// byte, and a failure after a byte reached the file is `partial` with the caller's bytes that did.
+[[nodiscard]] inline HeldWrite append_at(int parent, const std::string& leaf,
+                                         std::string_view bytes, bool newline,
+                                         const HeldWriteOptions& opts = {}) {
+    const PosixFdOps& ops = opts.fd_ops ? *opts.fd_ops : kRealFdOps;
+    if (!detail::is_leaf_name(leaf))
+        return {.outcome = WriteOutcome::invalid};
+    // O_NONBLOCK: a FIFO swapped in at the name is answered, never waited on.
+    const int raw = ops.openat(parent, leaf.c_str(),
+                               (newline ? O_RDWR : O_WRONLY) | O_APPEND | O_NOFOLLOW | O_NONBLOCK |
+                                   O_NOCTTY | O_CLOEXEC,
+                               0);
+    if (raw < 0)
+        return {.outcome = detail::outcome_of_errno(errno)};
+    detail::FdOwner file(ops, raw);
+    struct stat st{};
+    if (::fstat(raw, &st) != 0)
+        return {.outcome = WriteOutcome::io};
+    if (!S_ISREG(st.st_mode))
+        return {.outcome = WriteOutcome::not_regular};
+    char last = '\n';
+    if (newline && st.st_size > 0 && ::pread(raw, &last, 1, st.st_size - 1) != 1)
+        return {.outcome = WriteOutcome::io};
+    if (ops.now() >= opts.stop_at)
+        return {.outcome = WriteOutcome::not_committed};
+
+    constexpr auto kNever = std::chrono::steady_clock::time_point::max();
+    std::uint64_t separator = 0;
+    std::uint64_t done = 0;
+    WriteOutcome o = last == '\n' ? WriteOutcome::written
+                                  : detail::write_chunks(ops, raw, "\n", kNever, separator);
+    if (o == WriteOutcome::written)
+        o = detail::write_chunks(ops, raw, bytes, kNever, done);
+    if (o == WriteOutcome::written && (ops.fsync(raw) != 0 || file.close() != 0))
+        o = WriteOutcome::io;
+    if (o != WriteOutcome::written && separator + done > 0)
+        o = WriteOutcome::partial;
+    return {.outcome = o,
+            .bytes_written = done,
+            .size = static_cast<std::uint64_t>(st.st_size) + separator + done};
+}
+
+/// Creates `leaf`, which must not exist, with `bytes`. The new file is removed again unless the
+/// write and the flush completed. With `opts.create` false nothing is created: the answer is
+/// `exists` or `not_found`.
+[[nodiscard]] inline HeldWrite create_file_exclusive_at(int parent, const std::string& leaf,
+                                                        std::string_view bytes,
+                                                        const HeldWriteOptions& opts = {}) {
+    const PosixFdOps& ops = opts.fd_ops ? *opts.fd_ops : kRealFdOps;
+    if (!detail::is_leaf_name(leaf))
+        return {.outcome = WriteOutcome::invalid};
+    if (!opts.create) {
+        struct stat st{};
+        if (ops.fstatat(parent, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0)
+            return {.outcome = WriteOutcome::exists};
+        return {.outcome = detail::outcome_of_errno(errno)};
+    }
+    if (ops.now() >= opts.stop_at)
+        return {.outcome = WriteOutcome::not_committed};
+    const int raw = ops.openat(parent, leaf.c_str(),
+                               O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0666);
+    if (raw < 0)
+        return {.outcome = detail::outcome_of_errno(errno)};
+    detail::FdOwner file(ops, raw);
+    detail::EntryGuard made(ops, parent, leaf);
+    std::uint64_t done = 0;
+    if (const auto o = detail::write_chunks(ops, raw, bytes, opts.stop_at, done);
+        o != WriteOutcome::written)
+        return {.outcome = o};
+    if (ops.fsync(raw) != 0 || file.close() != 0)
+        return {.outcome = WriteOutcome::io};
+    made.dismiss();
+    std::optional<WriteWarning> warning;
+    detail::flush_parent(ops, parent, warning);
+    return {.outcome = WriteOutcome::written,
+            .bytes_written = bytes.size(),
+            .size = bytes.size(),
+            .warning = std::move(warning)};
+}
+
+/// Creates a new empty file (0600) or directory (0700) named `prefix`, a random part and `suffix`;
+/// `name` carries it. With `keep` false it is removed again before the answer.
+[[nodiscard]] inline HeldWrite make_temp_at(int parent, const std::string& prefix,
+                                            const std::string& suffix, bool directory, bool keep,
+                                            const HeldWriteOptions& opts = {}) {
+    const PosixFdOps& ops = opts.fd_ops ? *opts.fd_ops : kRealFdOps;
+    std::string name = prefix + detail::temp_suffix() + suffix;
+    if (!detail::is_leaf_name(name))
+        return {.outcome = WriteOutcome::invalid};
+    if (ops.now() >= opts.stop_at)
+        return {.outcome = WriteOutcome::not_committed};
+    if (directory) {
+        if (::mkdirat(parent, name.c_str(), 0700) != 0)
+            return {.outcome = detail::outcome_of_errno(errno)};
+    } else {
+        const int raw = ops.openat(parent, name.c_str(),
+                                   O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (raw < 0)
+            return {.outcome = detail::outcome_of_errno(errno)};
+        const detail::FdOwner file(ops, raw);
+    }
+    if (!keep && ops.unlinkat(parent, name.c_str(), directory ? AT_REMOVEDIR : 0) != 0)
+        return {.outcome = WriteOutcome::io};
+    return {.outcome = WriteOutcome::written, .name = std::move(name)};
+}
 #else
 namespace detail {
 
@@ -815,6 +924,7 @@ private:
             .size = bytes.size(),
             .warning = std::move(warning)};
 }
+
 #endif
 
 } // namespace yuzu::shared

@@ -22,6 +22,9 @@
 namespace {
 
 namespace fs = std::filesystem;
+using yuzu::shared::append_at;
+using yuzu::shared::create_file_exclusive_at;
+using yuzu::shared::make_temp_at;
 using yuzu::shared::PosixFdOps;
 using yuzu::shared::write_file_atomic_at;
 using yuzu::shared::WriteOutcome;
@@ -243,6 +246,123 @@ TEST_CASE("WriteAt: the leaf decides what a write without an expected stamp does
     CHECK(held.get("t") == "ORIGINAL");
     CHECK(held.entries() == 4);
 }
+
+TEST_CASE("WriteAt: append adds the separator only where the file does not end a line",
+          "[filesystem][write_at]") {
+    const Held held;
+    const auto got = append_at(held.dir.fd(), "t", "more", true);
+    CHECK(got.outcome == WriteOutcome::written);
+    CHECK(got.bytes_written == 4);
+    CHECK(got.size == 13);
+    CHECK(held.get("t") == "ORIGINAL\nmore");
+
+    held.put("t", "line\n");
+    CHECK(append_at(held.dir.fd(), "t", "x", true).size == 6);
+    held.put("t", "");
+    CHECK(append_at(held.dir.fd(), "t", "x", true).size == 1);
+    CHECK(append_at(held.dir.fd(), "t", "y", false).size == 2);
+    CHECK(held.get("t") == "xy");
+    CHECK(held.entries() == 1);
+}
+
+TEST_CASE("WriteAt: append refuses a link and a FIFO at the name without waiting",
+          "[filesystem][write_at]") {
+    const Held held;
+    fs::create_symlink("t", held.td.path / "link");
+    REQUIRE(::mkfifo((held.td.path / "pipe").c_str(), 0600) == 0);
+    for (const bool newline : {true, false}) {
+        CHECK(append_at(held.dir.fd(), "link", "x", newline).outcome == WriteOutcome::link);
+        CHECK(append_at(held.dir.fd(), "pipe", "x", newline).outcome == WriteOutcome::not_regular);
+        CHECK(append_at(held.dir.fd(), "absent", "x", newline).outcome == WriteOutcome::not_found);
+    }
+    CHECK(held.get("t") == "ORIGINAL");
+}
+
+TEST_CASE("WriteAt: an append that fails after bytes landed is partial with the count",
+          "[filesystem][write_at]") {
+    const Held held;
+    PosixFdOps ops;
+    g_calls = 0;
+    ops.write = [](int fd, const void* p, std::size_t n) -> ssize_t {
+        if (++g_calls > 1) {
+            errno = ENOSPC;
+            return -1;
+        }
+        return ::write(fd, p, n / 2);
+    };
+    const auto got = append_at(held.dir.fd(), "t", "abcd", false, {.fd_ops = &ops});
+    CHECK(got.outcome == WriteOutcome::partial);
+    CHECK(got.bytes_written == 2);
+    CHECK(got.size == 10);
+    CHECK(held.get("t") == "ORIGINALab");
+
+    g_calls = 1; // the first write fails: nothing landed
+    CHECK(append_at(held.dir.fd(), "t", "x", false, {.fd_ops = &ops}).outcome == WriteOutcome::io);
+    CHECK(append_at(held.dir.fd(), "t", "x", false, {.stop_at = {}}).outcome ==
+          WriteOutcome::not_committed);
+    CHECK(held.get("t") == "ORIGINALab");
+}
+
+TEST_CASE("WriteAt: an exclusive create takes only a free name and leaves nothing on a failure",
+          "[filesystem][write_at]") {
+    const Held held;
+    fs::create_symlink("elsewhere", held.td.path / "link");
+    CHECK(create_file_exclusive_at(held.dir.fd(), "t", "NEW").outcome == WriteOutcome::exists);
+    CHECK(create_file_exclusive_at(held.dir.fd(), "link", "NEW").outcome == WriteOutcome::exists);
+    CHECK(create_file_exclusive_at(held.dir.fd(), "t", "NEW", {.create = false}).outcome ==
+          WriteOutcome::exists);
+    CHECK(create_file_exclusive_at(held.dir.fd(), "n", "NEW", {.create = false}).outcome ==
+          WriteOutcome::not_found);
+    CHECK_FALSE(fs::exists(held.td.path / "elsewhere"));
+    CHECK(held.entries() == 2);
+
+    PosixFdOps ops;
+    SECTION("write") {
+        ops.write = [](int, const void*, std::size_t) -> ssize_t {
+            errno = ENOSPC;
+            return -1;
+        };
+    }
+    SECTION("flush") {
+        ops.fsync = [](int) {
+            errno = EIO;
+            return -1;
+        };
+    }
+    CHECK(create_file_exclusive_at(held.dir.fd(), "n", "NEW", {.fd_ops = &ops}).outcome ==
+          WriteOutcome::io);
+    CHECK(create_file_exclusive_at(held.dir.fd(), "n", "NEW", {.stop_at = {}}).outcome ==
+          WriteOutcome::not_committed);
+    CHECK(held.entries() == 2);
+
+    const auto made = create_file_exclusive_at(held.dir.fd(), "n", "NEW");
+    CHECK(made.outcome == WriteOutcome::written);
+    CHECK(made.size == 3);
+    CHECK(held.get("n") == "NEW");
+}
+
+TEST_CASE("WriteAt: a temp file and directory are owner-only, and keep=false leaves nothing",
+          "[filesystem][write_at]") {
+    const Held held;
+    for (const bool directory : {false, true}) {
+        const auto got = make_temp_at(held.dir.fd(), "pre-", ".suf", directory, true);
+        REQUIRE(got.outcome == WriteOutcome::written);
+        CHECK(got.name.starts_with("pre-"));
+        CHECK(got.name.ends_with(".suf"));
+        struct stat st{};
+        REQUIRE(::stat((held.td.path / got.name).c_str(), &st) == 0);
+        CHECK(S_ISDIR(st.st_mode) == directory);
+        CHECK((st.st_mode & 0777) == (directory ? 0700 : 0600));
+        CHECK(make_temp_at(held.dir.fd(), "pre-", "", directory, false).outcome ==
+              WriteOutcome::written);
+    }
+    CHECK(held.entries() == 3);
+    CHECK(make_temp_at(held.dir.fd(), "a/", "", false, true).outcome == WriteOutcome::invalid);
+    CHECK(make_temp_at(held.dir.fd(), "", "/b", true, true).outcome == WriteOutcome::invalid);
+    CHECK(make_temp_at(held.dir.fd(), "p", "", false, true, {.stop_at = {}}).outcome ==
+          WriteOutcome::not_committed);
+    CHECK(held.entries() == 3);
+}
 #else
 #include <fs_walk_win.hpp> // content_stamp: the stamp a replace is handed
 
@@ -347,4 +467,5 @@ TEST_CASE("WriteAt: a refused write leaves the target and no temp", "[filesystem
         CHECK(write_file_atomic_at(held.dir.get(), bad, "NEW").outcome == WriteOutcome::invalid);
     CHECK(held.entries() == 2);
 }
+
 #endif
