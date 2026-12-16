@@ -250,7 +250,7 @@ struct BackgroundIo { // no thread mode off Windows
 /// byte the detached thread runs is agent-core text.
 HandleHashResult run(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops, std::uint64_t max_bytes,
                      std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
-                     HashIoMode io_mode, std::optional<yuzu::shared::file_search::GovernorLimits> pace) {
+                     HashIoMode io_mode, const yuzu::shared::file_search::GovernorLimits& pace) {
     // Both ends: a huge budget would overflow the clock below, and so would the most negative one.
     deadline = (std::clamp)(deadline, std::chrono::milliseconds::zero(), kHandleHashDeadlineCeiling);
     // Taken before the driver's own, so the worker's loop ends no later than the driver gives up.
@@ -266,10 +266,8 @@ HandleHashResult run(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
             // of the closures is left to close them later or elsewhere.
             const std::unique_ptr<HandleHashOps> mine = std::move(ops);
             const BackgroundIo mode{io_mode}; // for the worker thread only, ended when the worker returns
-            std::optional<::yuzu::agent::detail::HashPacer> pacer;
-            if (pace)
-                pacer.emplace(*pace, deadline, cancel.get());
-            return hash_open_file(*mine, max_bytes, stop_at, cancel.get(), pacer ? &*pacer : nullptr);
+            ::yuzu::agent::detail::HashPacer pacer{pace, deadline, cancel.get()};
+            return hash_open_file(*mine, max_bytes, stop_at, cancel.get(), &pacer);
         },
         cancel.get());
     HandleHashResult out = flight.value ? std::move(*flight.value) : HandleHashResult{};
@@ -283,18 +281,23 @@ HandleHashResult run(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
 template <typename Make>
 HandleHashResult run_setup(SingleFlightSlot& slot, Make&& make, std::uint64_t max_bytes,
                            std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
-                           HashIoMode io_mode, std::optional<yuzu::shared::file_search::GovernorLimits> pace) {
+                           HashIoMode io_mode, const yuzu::shared::file_search::GovernorLimits& pace) {
     auto ops = detail::contained_setup(make);
     if (!ops || !*ops)
         return HandleHashResult{};
     return run(slot, std::move(*ops), max_bytes, deadline, std::move(cancel), io_mode, pace);
 }
 
-HandleHashResult bounded_hash([[maybe_unused]] void* file_handle, [[maybe_unused]] std::uint64_t max_bytes,
-                              [[maybe_unused]] std::chrono::milliseconds deadline,
-                              [[maybe_unused]] std::shared_ptr<const std::atomic<bool>> cancel,
-                              [[maybe_unused]] HashIoMode io_mode,
-                              [[maybe_unused]] std::optional<yuzu::shared::file_search::GovernorLimits> pace) {
+} // namespace
+
+std::shared_ptr<std::atomic<bool>> make_hash_cancel_flag() { return std::make_shared<std::atomic<bool>>(false); }
+
+HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
+                                          [[maybe_unused]] std::uint64_t max_bytes,
+                                          [[maybe_unused]] std::chrono::milliseconds deadline,
+                                          [[maybe_unused]] std::shared_ptr<const std::atomic<bool>> cancel,
+                                          [[maybe_unused]] HashIoMode io_mode,
+                                          [[maybe_unused]] const yuzu::shared::file_search::GovernorLimits& pace) {
     HandleHashResult out;
     out.status = BoundedStatus::Completed;
 #ifdef _WIN32
@@ -317,32 +320,6 @@ HandleHashResult bounded_hash([[maybe_unused]] void* file_handle, [[maybe_unused
 #endif
 }
 
-} // namespace
-
-std::shared_ptr<std::atomic<bool>> make_hash_cancel_flag() { return std::make_shared<std::atomic<bool>>(false); }
-
-HandleHashResult hash_file_handle_bounded(void* file_handle, std::uint64_t max_bytes,
-                                          std::chrono::milliseconds deadline,
-                                          std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode) {
-    return bounded_hash(file_handle, max_bytes, deadline, std::move(cancel), io_mode, std::nullopt);
-}
-
-HandleHashResult hash_file_handle_bounded(void* file_handle, std::uint64_t max_bytes,
-                                          std::chrono::milliseconds deadline,
-                                          std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode,
-                                          const yuzu::shared::file_search::GovernorLimits& pace) {
-    return bounded_hash(file_handle, max_bytes, deadline, std::move(cancel), io_mode, pace);
-}
-
-HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
-                                           std::uint64_t max_bytes,
-                                           std::chrono::milliseconds deadline,
-                                           std::shared_ptr<const std::atomic<bool>> cancel) {
-    return run_setup(
-        slot, [&ops] { return std::move(ops); }, max_bytes, deadline, std::move(cancel), HashIoMode::normal,
-        std::nullopt);
-}
-
 HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
                                            std::uint64_t max_bytes,
                                            std::chrono::milliseconds deadline,
@@ -355,8 +332,9 @@ HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_p
 HandleHashResult hash_file_handle_setup_for_test(SingleFlightSlot& slot,
                                                  const std::function<std::unique_ptr<HandleHashOps>()>& setup,
                                                  std::uint64_t max_bytes, std::chrono::milliseconds deadline,
-                                                 std::shared_ptr<const std::atomic<bool>> cancel) {
-    return run_setup(slot, setup, max_bytes, deadline, std::move(cancel), HashIoMode::normal, std::nullopt);
+                                                 std::shared_ptr<const std::atomic<bool>> cancel,
+                                                 const yuzu::shared::file_search::GovernorLimits& pace) {
+    return run_setup(slot, setup, max_bytes, deadline, std::move(cancel), HashIoMode::normal, pace);
 }
 
 } // namespace yuzu::agent::win

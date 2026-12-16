@@ -172,13 +172,8 @@ inline constexpr std::chrono::milliseconds kHandleHashDeadlineCeiling{30 * 60 * 
 /// null or INVALID_HANDLE_VALUE is `unknown`), at most `max_bytes` of it, waiting at most `deadline`
 /// (clamped to kHandleHashDeadlineCeiling; a budget that is not positive is `TimedOut` at once, with no
 /// worker, unless a call in flight answers `Busy` or `Abandoned` first). No default argument and no
-/// std::function: see ADR-3008 D5. Out-of-line (agent-core only).
-[[nodiscard]] YUZU_EXPORT HandleHashResult hash_file_handle_bounded(
-    void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
-    std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode);
-
-/// The same call, its worker paced by `pace` before each read: a SliceGovernor over the device's load (the duty
-/// nap and the busy pause), inside `deadline`.
+/// std::function: see ADR-3008 D5. The worker is paced by `pace` before each read: a SliceGovernor over the
+/// device's load (the duty nap and the busy pause), inside `deadline`. Out-of-line (agent-core only).
 [[nodiscard]] YUZU_EXPORT HandleHashResult hash_file_handle_bounded(
     void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
     std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode,
@@ -209,12 +204,6 @@ struct HandleHashOps {
 YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
                                                       std::uint64_t max_bytes,
                                                       std::chrono::milliseconds deadline,
-                                                      std::shared_ptr<const std::atomic<bool>> cancel);
-
-/// The same seam with the worker paced by `pace`. For test binaries only.
-YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
-                                                      std::uint64_t max_bytes,
-                                                      std::chrono::milliseconds deadline,
                                                       std::shared_ptr<const std::atomic<bool>> cancel,
                                                       const yuzu::shared::file_search::GovernorLimits& pace);
 
@@ -222,6 +211,7 @@ YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, s
 /// the calling thread. A setup that throws, or returns no ops, is `Rejected` and no worker runs.
 YUZU_EXPORT HandleHashResult hash_file_handle_setup_for_test(
     SingleFlightSlot& slot, const std::function<std::unique_ptr<HandleHashOps>()>& setup, std::uint64_t max_bytes,
-    std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel);
+    std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
+    const yuzu::shared::file_search::GovernorLimits& pace);
 
 } // namespace yuzu::agent::win
