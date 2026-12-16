@@ -45,8 +45,9 @@ inline constexpr int kMaxCoalesceDirs = 4096;
 /// is not coalesced and the volume reads capped, exactly as for the directory bound. It bounds the
 /// work a join waits for to one batch or one coalesce of this many names.
 inline constexpr int64_t kMaxCoalesceNames = 4096;
-/// Names removed per statement batch while a coalesced subtree is emptied.
-inline constexpr int64_t kCoalesceBatchRows = 1000;
+/// Names removed per transaction while a coalesced subtree is emptied: a batch of this size keeps the
+/// transaction's log inside kWalAllowanceBytes (500 names wrote 12 MiB on a store of 4 million files).
+inline constexpr int64_t kCoalesceBatchRows = 500;
 
 /// Raw storage figures, read in one pass. The shape of echo_db.hpp's StorageBytes, kept local so
 /// this plugin does not edit an Echo file (the shared home is a recorded follow-up).

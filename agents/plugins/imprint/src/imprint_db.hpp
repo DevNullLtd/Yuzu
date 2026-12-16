@@ -119,6 +119,8 @@ struct OpenSeams {
     /// Called each time a statement of an opened store finds another connection holding the file, before the
     /// wait.
     std::function<void()> on_busy_wait;
+    /// Called between the transactions of a coverage-row merge, after each commit and checkpoint.
+    std::function<void()> between_merge_parts;
 };
 
 /// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
@@ -680,6 +682,9 @@ private:
                                                         int64_t entries, int64_t now);
     std::expected<bool, std::string> make_room_locked(const VolumeRecord& volume,
                                                       const std::string& scope, int64_t now);
+    /// Inside a merge's write transaction: commits it, folds the log back and begins the next one, which the
+    /// caller's commit then ends.
+    std::expected<void, std::string> commit_merge_part_locked();
     std::expected<bool, std::string> coalesce_group_locked(const VolumeRecord& volume,
                                                            const std::string& parent, int64_t now,
                                                            int64_t& names_left);
@@ -689,6 +694,7 @@ private:
     std::chrono::milliseconds call_deadline_{kStoreCallDeadline};
     int busy_ms_{kBusyTimeoutMs};                // read by the busy handler: declared before db_
     std::function<void()> on_busy_wait_;         // as above
+    std::function<void()> between_merge_parts_;
     std::unique_ptr<sqlite3, DbCloser> db_;
     std::filesystem::path path_;
     std::filesystem::path resolved_dir_;

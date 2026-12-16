@@ -2407,6 +2407,42 @@ TEST_CASE("imprint db: a group holding more names than one coalesce may remove i
                       "WHERE name IN ('p', 'a', 'b', 'd'))") == "0");
 }
 
+TEST_CASE("imprint db: a merge is several transactions, the parent's row first and the log folded back between",
+          "[imprint][db][eviction][coalescing]") {
+    OpenSeams seams;
+    seams.max_coverage_rows = 2;
+    std::vector<std::string> names_left, parent_rows;
+    std::vector<std::uintmax_t> log_bytes;
+    std::filesystem::path path;
+    seams.between_merge_parts = [&] {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(path.string() + "-wal", ec);
+        log_bytes.push_back(ec ? 0 : size);
+        auto raw = raw_open(path);
+        names_left.push_back(raw_text(raw.get(), "SELECT count(*) FROM paths WHERE dir_row = (SELECT dir_row FROM "
+                                                 "dirs WHERE name = 'd')"));
+        parent_rows.push_back(raw_text(raw.get(), "SELECT entries FROM coverage WHERE scope_path LIKE '%/p'"));
+    };
+    Store s{"yuzu_test_imprint_coalesce_parts_", seams};
+    path = s.db_path();
+    const auto p = add_dir_with_files(s, s.root, "p", 1, 5, 0);
+    add_dir_with_files(s, p, "a", 2, 10, 2);
+    add_dir_with_files(s, p, "b", 2, 11, 2);
+    const auto warm = add_dir_with_files(s, p, "d", 2, 100, 1);
+    bulk_names(s, warm, 1200); // 1201 names: two full transactions and a part
+    add_dir_with_files(s, s.root, "q", 1, 13, 1);
+    REQUIRE(s.db->ensure_dir(s.volume, s.root, "p", 1, 200).has_value());
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 1)->evicted); // p/a
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 2)->evicted); // p/b: the ceiling
+    CHECK(log_bytes.empty());
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 3)->evicted); // q needs a row: p's group is merged
+
+    CHECK(log_bytes == std::vector<std::uintmax_t>{0, 0, 0, 0});
+    CHECK(names_left == std::vector<std::string>{"1201", "701", "201", "0"});
+    CHECK(parent_rows == std::vector<std::string>{"4", "504", "1004", "1205"}); // 4 from a and b, then the names
+    CHECK(s.db->coverage(s.volume)->size() == 2);
+}
+
 TEST_CASE("imprint db: only depth-1 rows at the ceiling stops admission and reads capped",
           "[imprint][db][eviction][coalescing]") {
     OpenSeams seams;

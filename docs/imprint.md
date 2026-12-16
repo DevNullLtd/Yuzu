@@ -238,9 +238,9 @@ The hard ceiling is the budget less a 16 MiB write-ahead-log allowance, in whole
 **What one transaction can add.** The page ceiling covers the database file, not the log, and a
 transaction's log is bounded only by what that transaction writes. A slice of the walk is at most 400 names
 or 512 KiB, which wrote at most 14 MiB of log on a measured store of 4 million files, inside the allowance;
-an eviction or removal batch of 500 names wrote 12 MiB. A merge of coverage rows (below) is the exception:
-removing 4096 names wrote 89 MiB, so the database and its log can stand about 90 MiB above the budget from
-that merge until a checkpoint folds the log back. Another connection that holds a read open on the store
+an eviction or removal batch of 500 names wrote 12 MiB. A merge of coverage rows (below) is several transactions of at most 500 names, with the log folded back
+between them: the parent's row is stored first, so a merge that is cut short names more as uncovered than it
+removed, never less. Another connection that holds a read open on the store
 keeps the log from being folded back; admission reads the log, and the store reads `capped` while database
 and log exceed the budget.
 

@@ -611,6 +611,7 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
     // From here the lock wait ends on a stop; the open above uses SQLite's timeout, and no stop can reach it.
     db->busy_ms_ = busy_ms;
     db->on_busy_wait_ = seams.on_busy_wait;
+    db->between_merge_parts_ = seams.between_merge_parts;
     sqlite3_busy_handler(raw_db, &ImprintDb::wait_while_busy, db.get());
     return db;
 }
@@ -2094,6 +2095,7 @@ ImprintDb::evict_coldest_locked(const VolumeRecord& volume_record, int64_t batch
     if (rc != SQLITE_ROW)
         return std::unexpected(std::format("evict: {}", sqlite3_errmsg(db_.get())));
     const int64_t dir_row = sqlite3_column_int64(coldest->get(), 0);
+    sqlite3_reset(coldest->get()); // no statement is left active: a merge commits between its batches
 
     auto scope = dir_scope_locked(dir_row, volume->mount_path);
     if (!scope)
@@ -2134,7 +2136,9 @@ std::expected<bool, std::string> ImprintDb::make_room_locked(const VolumeRecord&
         if (!bind_all(count->get(), volume.volume_id, std::string_view{scope}) ||
             sqlite3_step(count->get()) != SQLITE_ROW)
             return std::unexpected(std::format("coverage count: {}", sqlite3_errmsg(db_.get())));
-        return std::pair{sqlite3_column_int64(count->get(), 0), sqlite3_column_int64(count->get(), 1) != 0};
+        const std::pair out{sqlite3_column_int64(count->get(), 0), sqlite3_column_int64(count->get(), 1) != 0};
+        sqlite3_reset(count->get()); // no statement is left active: a merge commits between its batches
+        return out;
     };
     // The names every group coalesced in this call may remove, in all: one call never empties more.
     int64_t names_left = kMaxCoalesceNames;
@@ -2157,6 +2161,7 @@ std::expected<bool, std::string> ImprintDb::make_room_locked(const VolumeRecord&
             paths.push_back(column_text(evicted->get(), 0).value_or(""));
         if (rc != SQLITE_DONE)
             return std::unexpected(std::format("coalesce: {}", sqlite3_errmsg(db_.get())));
+        sqlite3_reset(evicted->get());
         const auto parent = choose_coalesce_parent(paths, volume.mount_path);
         if (!parent)
             return false;
@@ -2224,6 +2229,7 @@ std::expected<bool, std::string> ImprintDb::coalesce_group_locked(const VolumeRe
         if (rc != SQLITE_DONE)
             return std::unexpected(std::format("coalesce: {}", sqlite3_errmsg(db_.get())));
     }
+    sqlite3_reset(kids->get());
     if (dirs.size() > static_cast<std::size_t>(kMaxCoalesceDirs))
         return false;
 
@@ -2247,35 +2253,60 @@ std::expected<bool, std::string> ImprintDb::coalesce_group_locked(const VolumeRe
         names_left -= held;
     }
 
-    // The parent's remaining entries go in this transaction, so its row stays true.
+    // The merge is several transactions, so its log stays inside the allowance. The parent's row is stored
+    // FIRST, with the children's rows folded into it: from then on the whole subtree reads as evicted, so a
+    // merge that is cut short names more as uncovered than it removed, never less.
     int64_t entries = 0;
+    {
+        auto fold = prepare(db_.get(),
+                            "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'evicted' AND "
+                            "substr(scope_path, 1, length(?2)) = ?2 AND "
+                            "substr(scope_path, length(?2) + 1, 1) = '/' RETURNING entries");
+        if (!fold)
+            return std::unexpected(std::move(fold.error()));
+        if (!bind_all(fold->get(), volume.volume_id, std::string_view{parent}))
+            return std::unexpected(std::format("coalesce: bind: {}", sqlite3_errmsg(db_.get())));
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(fold->get())) == SQLITE_ROW)
+            entries += sqlite3_column_int64(fold->get(), 0);
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("coalesce: {}", sqlite3_errmsg(db_.get())));
+    }
+    // Stores what the parent's row gains, commits it with the names it counts, and starts the next one.
+    const auto commit_part = [&]() -> std::expected<void, std::string> {
+        if (auto r = add_evicted_locked(volume.volume_id, parent, entries, now); !r)
+            return r;
+        entries = 0;
+        return commit_merge_part_locked();
+    };
+    if (auto r = commit_part(); !r)
+        return std::unexpected(std::move(r.error()));
     for (const int64_t dir_row : dirs) {
         for (;;) {
-            auto removed = evict_batch_locked(dir_row, kCoalesceBatchRows);
+            const int64_t room = kCoalesceBatchRows - entries;
+            auto removed = evict_batch_locked(dir_row, room);
             if (!removed)
                 return std::unexpected(std::move(removed.error()));
             entries += *removed;
-            if (*removed < kCoalesceBatchRows)
-                break;
+            if (*removed < room)
+                break; // this directory is empty
+            if (auto r = commit_part(); !r)
+                return std::unexpected(std::move(r.error()));
         }
     }
-    // The children's rows (and anything deeper) fold into the parent's.
-    auto fold = prepare(db_.get(),
-                        "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'evicted' AND "
-                        "substr(scope_path, 1, length(?2)) = ?2 AND "
-                        "substr(scope_path, length(?2) + 1, 1) = '/' RETURNING entries");
-    if (!fold)
-        return std::unexpected(std::move(fold.error()));
-    if (!bind_all(fold->get(), volume.volume_id, std::string_view{parent}))
-        return std::unexpected(std::format("coalesce: bind: {}", sqlite3_errmsg(db_.get())));
-    int rc = SQLITE_OK;
-    while ((rc = sqlite3_step(fold->get())) == SQLITE_ROW)
-        entries += sqlite3_column_int64(fold->get(), 0);
-    if (rc != SQLITE_DONE)
-        return std::unexpected(std::format("coalesce: {}", sqlite3_errmsg(db_.get())));
-    if (auto r = add_evicted_locked(volume.volume_id, parent, entries, now); !r)
+    if (auto r = commit_part(); !r) // the eviction that follows is its own transaction
         return std::unexpected(std::move(r.error()));
     return true;
+}
+
+std::expected<void, std::string> ImprintDb::commit_merge_part_locked() {
+    if (auto r = exec(db_.get(), "COMMIT"); !r)
+        return r;
+    // A busy checkpoint is not an error: the log then keeps growing and admission reads it.
+    (void)sqlite3_wal_checkpoint_v2(db_.get(), nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+    if (between_merge_parts_)
+        between_merge_parts_();
+    return exec(db_.get(), "BEGIN IMMEDIATE");
 }
 
 std::expected<std::string, std::string> ImprintDb::dir_scope_locked(int64_t dir_row,
