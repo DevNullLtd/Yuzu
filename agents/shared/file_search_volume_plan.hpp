@@ -615,6 +615,20 @@ struct NetworkSpelling {
                (root_over_network && strictly_in(m.mount_point, "/"));
     };
 
+    // A root spelled through the Data volume can lie on a volume of a type no search enters, mounted on a firmlinked
+    // directory and listed under its root-relative path: refused when named as listed, so refused here too.
+    const auto refused_under_data = [&](std::string_view walk_root) -> const MountEntry* {
+        if (os == Os::macos && in(walk_root, detail::kMacosDataVolume))
+            for (const auto& m : table.entries) {
+                const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
+                if (listed.size() > 1 && !network_typed(m) && !yuzu::shared::is_searchable_local_fstype(m.fstype) &&
+                    !in(listed, "/System/Volumes") && on_firmlink(listed) &&
+                    in(walk_root, std::string{detail::kMacosDataVolume} + listed))
+                    return &m;
+            }
+        return nullptr;
+    };
+
     std::vector<const MountEntry*> candidates; // searchable so far
     std::vector<Refused> refused;
     for (const auto& point : by_point) {
@@ -656,6 +670,9 @@ struct NetworkSpelling {
             refuse(Reason::firmlinks_only);
         else if (behind_network(*e, is_containing ? std::string_view{root} : std::string_view{mp}))
             refuse(Reason::behind_network_mount);
+        else if (const MountEntry* other = is_containing ? refused_under_data(root) : nullptr; other != nullptr)
+            refused.push_back({std::string{yuzu::shared::detail::without_trailing_separators(other->mount_point)},
+                               other->fstype.substr(0, kMaxFstypeBytes), Reason::fstype_not_allowed});
         else
             candidates.push_back(e);
     }

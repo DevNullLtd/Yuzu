@@ -1774,6 +1774,13 @@ TEST_CASE("file_search volumes: a named Data root has a row for a refused volume
         const Unit& data = unit_at(p, "/System/Volumes/Data");
         CHECK(std::ranges::find(data.prune, "/System/Volumes/Data/usr/local/disk") != data.prune.end());
     }
+    // at or below the volume, spelled through the Data volume: refused as it is when named as listed
+    for (const char* rest : {"/usr/local/disk", "/usr/local/disk/sub"}) {
+        CAPTURE(rest);
+        const VolumePlan p = build_plan(with_firmlinks(m, kLinks), std::string{"/System/Volumes/Data"} + rest, Os::macos);
+        CHECK(p.units.empty());
+        CHECK(reason_at(p, "/usr/local/disk") == fsr::Reason::fstype_not_allowed);
+    }
 }
 
 TEST_CASE("file_search volumes: a skipped other spelling that the share's row does not stand for has its own row",
