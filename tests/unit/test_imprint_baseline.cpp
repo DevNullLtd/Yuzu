@@ -1320,7 +1320,7 @@ TEST_CASE("imprint baseline: a stored volume whose root cannot be read says so i
     r.add_file("/r/a", 1); // the root exists, so only the missing id makes it unreadable
     r.listing_ids["/r"] = 77;
     REQUIRE(r.sync().units.size() == 1);
-    r.listing_ids.erase("/r"); // the root now answers with no file id
+    r.listing_ids.erase("/r"); // here the root answers with no file id
     const auto before = *r.db->progress(r.volume_id);
     const auto result = r.sync();
     CHECK(result.outcome == SyncOutcome::synced);
