@@ -45,9 +45,11 @@ struct ProbeKey {
     std::uint64_t value{0};   ///< the handle value in that process
 };
 
-/// Whether two keys name one stuck object. An address is exact for as long as a parked thread holds
-/// a duplicate of its object; without one, only the same handle of the same process matches, and
-/// the creation stamp tells a reused pid apart.
+/// Whether two keys name one stuck object. Without an address, only the same handle of the same
+/// process matches, and the creation stamp tells a reused pid apart. An address names one object
+/// for as long as a duplicate of it is held, but a key's address is the handle snapshot's: a value
+/// reused before the duplicate was made (ADR-3012 D3, race W7) lists the probe under the earlier
+/// object's address, so another object there can read stuck until the probe ends.
 constexpr bool same_stuck_object(const ProbeKey& a, const ProbeKey& b) noexcept {
     if (a.object != 0 && b.object != 0)
         return a.object == b.object;
