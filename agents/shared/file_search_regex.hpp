@@ -1,0 +1,382 @@
+// file_search_regex.hpp -- the bounded name regex of the file search: a compiler to a small program
+// whose simulation visits each instruction at most once per name position, so the work is bounded
+// by construction. No backtracking and no give-up outcome.
+//
+// The pattern matches the WHOLE canonical entry name. The unit is one UTF-8 scalar, or one byte
+// where the bytes are not a well-formed scalar (the rule of the glob's '?'). The grammar is: a
+// literal, `.`, an ASCII class with ranges and `^` negation, `\d \w \s \D \W \S`, a backslash
+// before ASCII punctuation, `^` first and `$` last (neither changes the result), `|`, `( )`, `(?:
+// )` and the repeats
+// `* + ? {m} {m,} {m,n}` (n <= kMaxRegexRepeat; a lazy form answers as the greedy one). Anything
+// else is `bad_regex`. Literals go through NameSemantics::canon, and under a rule that folds case
+// an ASCII letter in a literal or a class matches both cases.
+//
+// Pure C++ with no OS call and no I/O.
+#pragma once
+
+#include "file_search_query.hpp"
+
+#include <bitset>
+
+namespace yuzu::shared::file_search {
+
+inline constexpr std::size_t kMaxRegexProgram = 1024; ///< instructions, the accepting one included
+inline constexpr std::size_t kMaxRegexRepeat = 255;
+
+enum class RegexError { bad_regex, regex_too_large };
+
+[[nodiscard]] constexpr std::string_view to_token(RegexError e) noexcept {
+    return e == RegexError::bad_regex ? "bad_regex" : "regex_too_large";
+}
+
+namespace regex_detail {
+
+/// What a class matches: its ASCII members, and whether every other unit (a non-ASCII scalar or an
+/// ill-formed byte) does.
+struct UnitClass {
+    std::bitset<128> ascii;
+    bool others{false};
+};
+
+enum class Op : std::uint8_t { literal, set, split, jump, accept };
+
+/// Jump targets are offsets from the instruction itself, so a fragment is copied as it is.
+struct Inst {
+    Op op{Op::accept};
+    std::uint32_t arg{0}; ///< literal: the unit's bytes; set: the class index
+    std::int32_t x{0};    ///< split and jump: a target
+    std::int32_t y{0};    ///< split: the other target
+};
+
+/// The unit at `at`: its length, and its bytes packed (no two units pack alike).
+[[nodiscard]] inline std::pair<std::uint32_t, std::size_t> unit_at(std::string_view s,
+                                                                   std::size_t at) {
+    const std::size_t len = (std::max)(utf8_scalar_len(s, at), std::size_t{1});
+    std::uint32_t packed = 0;
+    for (std::size_t i = 0; i < len; ++i)
+        packed = (packed << 8) | static_cast<unsigned char>(s[at + i]);
+    return {packed, len};
+}
+
+[[nodiscard]] inline bool punct(char c) {
+    const auto u = static_cast<unsigned char>(c);
+    return u > 0x20 && u < 0x7F && !(u >= '0' && u <= '9') && !(u >= 'A' && u <= 'Z') &&
+           !(u >= 'a' && u <= 'z');
+}
+
+/// `\d \w \s`, and in upper case their complements over all units.
+[[nodiscard]] inline std::optional<UnitClass> shorthand(char c) {
+    const char kind = static_cast<char>(c | 0x20);
+    if (kind != 'd' && kind != 'w' && kind != 's')
+        return std::nullopt;
+    UnitClass set;
+    for (int u = 0; u < 128; ++u) {
+        const bool digit = u >= '0' && u <= '9';
+        const bool alpha = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z');
+        set.ascii[static_cast<std::size_t>(u)] = kind == 'd' ? digit
+                                                 : kind == 'w'
+                                                     ? digit || alpha || u == '_'
+                                                     : u == ' ' || (u >= '\t' && u <= '\r');
+    }
+    if (c != kind) {
+        set.ascii.flip();
+        set.others = true;
+    }
+    return set;
+}
+
+/// One class member at `at`: a byte of ASCII or an escaped punctuation byte; a shorthand is added
+/// to `set` and answers -1.
+[[nodiscard]] inline std::optional<int> class_member(std::string_view text, std::size_t& at,
+                                                     UnitClass& set) {
+    if (at >= text.size() || static_cast<unsigned char>(text[at]) >= 0x80)
+        return std::nullopt;
+    if (text[at] != '\\')
+        return text[at++];
+    if (++at >= text.size())
+        return std::nullopt;
+    if (punct(text[at]))
+        return text[at++];
+    const auto more = shorthand(text[at++]);
+    if (!more)
+        return std::nullopt;
+    set.ascii |= more->ascii;
+    set.others = set.others || more->others;
+    return -1;
+}
+
+/// The class whose `[` is just before `at`, which is left after its `]`. nullopt: not a class of
+/// the grammar. `folds`: an ASCII letter brings its other case.
+[[nodiscard]] inline std::optional<UnitClass> parse_class(std::string_view text, std::size_t& at,
+                                                          bool folds) {
+    UnitClass set;
+    const bool negated = at < text.size() && text[at] == '^';
+    at += negated ? 1 : 0;
+    if (at < text.size() && text[at] == ']')
+        return std::nullopt; // an empty class
+    while (at >= text.size() || text[at] != ']') {
+        const auto low = class_member(text, at, set);
+        if (!low)
+            return std::nullopt;
+        int high = *low;
+        if (at + 1 < text.size() && text[at] == '-' && text[at + 1] != ']') {
+            ++at;
+            const auto end = class_member(text, at, set);
+            if (*low < 0 || !end || *end < *low) // a shorthand answers -1: it bounds no range
+                return std::nullopt;
+            high = *end;
+        }
+        for (int u = *low; u >= 0 && u <= high; ++u)
+            set.ascii.set(static_cast<std::size_t>(u));
+    }
+    ++at; // the `]`
+    if (folds)
+        for (std::size_t u = 'a'; u <= 'z'; ++u)
+            if (set.ascii[u] || set.ascii[u - 32]) {
+                set.ascii.set(u);
+                set.ascii.set(u - 32);
+            }
+    if (negated) {
+        set.ascii.flip();
+        set.others = !set.others;
+    }
+    return set;
+}
+
+class Compiler {
+public:
+    using Fragment = std::vector<Inst>;
+    using Result = std::expected<Fragment, RegexError>;
+
+    Compiler(std::string_view pattern, const NameSemantics& sem, std::vector<UnitClass>& classes)
+        : text_(pattern), sem_(sem), classes_(classes),
+          folds_(sem.canon && sem.canon("A") == sem.canon("a")) {
+        if (text_.starts_with('^'))
+            text_.remove_prefix(1);
+        if (text_.ends_with('$')) { // the anchor, unless an odd run of backslashes escapes it
+            const std::string_view body = text_.substr(0, text_.size() - 1);
+            const std::size_t last = body.find_last_not_of('\\');
+            if ((body.size() - (last == std::string_view::npos ? 0 : last + 1)) % 2 == 0)
+                text_ = body;
+        }
+    }
+
+    [[nodiscard]] Result run() {
+        Result all = alternation();
+        if (all && at_ != text_.size())
+            return bad(); // an unopened `)`
+        if (all)
+            all->push_back({Op::accept});
+        if (all && all->size() > kMaxRegexProgram)
+            return std::unexpected(RegexError::regex_too_large);
+        return all;
+    }
+
+private:
+    [[nodiscard]] static Result bad() { return std::unexpected(RegexError::bad_regex); }
+    [[nodiscard]] bool peek(char c) const { return at_ < text_.size() && text_[at_] == c; }
+    [[nodiscard]] bool take(char c) {
+        if (!peek(c))
+            return false;
+        ++at_;
+        return true;
+    }
+    [[nodiscard]] bool quantifier_at(std::size_t i) const {
+        return i < text_.size() &&
+               std::string_view("*+?{").find(text_[i]) != std::string_view::npos;
+    }
+    Result alternation() {
+        Result left = sequence();
+        while (left && take('|')) {
+            const Result right = sequence();
+            if (!right)
+                return right;
+            if (left->size() + right->size() + 2 > kMaxRegexProgram)
+                return std::unexpected(RegexError::regex_too_large);
+            Fragment both{{Op::split, 0, 1, static_cast<std::int32_t>(left->size() + 2)}};
+            both.insert(both.end(), left->begin(), left->end());
+            both.push_back({Op::jump, 0, static_cast<std::int32_t>(right->size() + 1)});
+            both.insert(both.end(), right->begin(), right->end());
+            left = std::move(both);
+        }
+        return left;
+    }
+
+    Result sequence() {
+        Fragment out;
+        std::string run; // literals not yet canonicalised: canon sees them together
+        while (at_ < text_.size() && !peek('|') && !peek(')')) {
+            const char c = text_[at_];
+            Result atom = Fragment{};
+            if (quantifier_at(at_) || c == '^' || c == '$')
+                return bad(); // nothing to repeat, or an anchor elsewhere
+            if (take('.')) {
+                atom = emit_class({std::bitset<128>{}.set(), true});
+            } else if (take('[')) {
+                const auto set = parse_class(text_, at_, folds_);
+                if (!set)
+                    return bad();
+                atom = emit_class(*set);
+            } else if (take('(')) {
+                if (take('?') && !take(':'))
+                    return bad();
+                atom = alternation();
+                if (atom && !take(')'))
+                    return bad();
+            } else if (c == '\\' && at_ + 1 < text_.size() && !punct(text_[at_ + 1])) {
+                at_ += 2;
+                const auto set = shorthand(text_[at_ - 1]);
+                if (!set)
+                    return bad();
+                atom = emit_class(*set);
+            } else {
+                if (c == '\\' && ++at_ == text_.size())
+                    return bad();
+                const std::size_t len = unit_at(text_, at_).second;
+                const std::string_view unit = text_.substr(at_, len);
+                at_ += len;
+                if (!quantifier_at(at_)) {
+                    run += unit;
+                    continue;
+                }
+                atom = literals(unit); // a repeat applies to this literal alone
+            }
+            if (atom)
+                atom = repeated(std::move(*atom));
+            if (!atom)
+                return atom;
+            const Fragment flushed = literals(run);
+            run.clear();
+            if (out.size() + flushed.size() + atom->size() > kMaxRegexProgram)
+                return std::unexpected(RegexError::regex_too_large);
+            out.insert(out.end(), flushed.begin(), flushed.end());
+            out.insert(out.end(), atom->begin(), atom->end());
+        }
+        const Fragment flushed = literals(run);
+        out.insert(out.end(), flushed.begin(), flushed.end());
+        if (out.size() > kMaxRegexProgram)
+            return std::unexpected(RegexError::regex_too_large);
+        return out;
+    }
+
+    Fragment literals(std::string_view raw) {
+        const std::string canonical = sem_.canon ? sem_.canon(raw) : std::string(raw);
+        Fragment out;
+        for (std::size_t i = 0; i < canonical.size();) {
+            const auto [packed, len] = unit_at(canonical, i);
+            const auto c = static_cast<std::size_t>(static_cast<unsigned char>(canonical[i]));
+            const std::size_t lower = c | 0x20;
+            if (folds_ && c < 0x80 && lower >= 'a' && lower <= 'z') {
+                UnitClass both;
+                both.ascii.set(lower);
+                both.ascii.set(lower - 0x20);
+                out.push_back(emit_class(both).front());
+            } else {
+                out.push_back({Op::literal, packed});
+            }
+            i += len;
+        }
+        return out;
+    }
+
+    Fragment emit_class(const UnitClass& set) {
+        classes_.push_back(set);
+        return {{Op::set, static_cast<std::uint32_t>(classes_.size() - 1)}};
+    }
+
+    std::optional<std::size_t> number() {
+        std::size_t n = 0, digits = 0;
+        for (; at_ < text_.size() && text_[at_] >= '0' && text_[at_] <= '9'; ++at_, ++digits)
+            n = (std::min)(n * 10 + static_cast<std::size_t>(text_[at_] - '0'),
+                           kMaxRegexRepeat + 1);
+        return digits == 0 ? std::nullopt : std::optional<std::size_t>(n);
+    }
+
+    /// `atom` under the repeat that follows it, if one does.
+    Result repeated(Fragment atom) {
+        std::size_t least = 0;
+        std::optional<std::size_t> most; // nullopt: unbounded
+        if (take('{')) {
+            const auto low = number();
+            if (!low)
+                return bad();
+            least = *low;
+            most = *low;
+            if (take(','))
+                most = number();
+            if (!take('}') || least > kMaxRegexRepeat ||
+                (most && (*most > kMaxRegexRepeat || *most < least)))
+                return bad();
+        } else if (take('+')) {
+            least = 1;
+        } else if (take('?')) {
+            most = 1;
+        } else if (!take('*')) {
+            return atom;
+        }
+        (void)take('?'); // lazy: the same names match
+        if (quantifier_at(at_))
+            return bad();
+        const std::size_t copies = most ? *most : least + 1;
+        if (copies * (atom.size() + 2) > 2 * kMaxRegexProgram)
+            return std::unexpected(RegexError::regex_too_large);
+        const auto n = static_cast<std::int32_t>(atom.size());
+        Fragment out;
+        for (std::size_t i = 0; i < least; ++i)
+            out.insert(out.end(), atom.begin(), atom.end());
+        if (!most) { // then any number more
+            out.push_back({Op::split, 0, 1, n + 2});
+            out.insert(out.end(), atom.begin(), atom.end());
+            out.push_back({Op::jump, 0, -(n + 1)});
+        }
+        for (std::size_t i = least; most && i < *most; ++i) { // then each optional copy
+            out.push_back({Op::split, 0, 1, n + 1});
+            out.insert(out.end(), atom.begin(), atom.end());
+        }
+        if (out.size() > kMaxRegexProgram)
+            return std::unexpected(RegexError::regex_too_large);
+        return out;
+    }
+
+    std::string_view text_;
+    std::size_t at_{0};
+    const NameSemantics& sem_;
+    std::vector<UnitClass>& classes_;
+    bool folds_;
+};
+
+} // namespace regex_detail
+
+class Regex {
+public:
+    [[nodiscard]] static std::expected<Regex, RegexError> compile(std::string_view raw,
+                                                                  const NameSemantics& sem) {
+        if (raw.empty())
+            return std::unexpected(RegexError::bad_regex);
+        if (raw.size() > kMaxPatternBytes)
+            return std::unexpected(RegexError::regex_too_large);
+        Regex r;
+        auto program = regex_detail::Compiler(raw, sem, r.classes_).run();
+        if (!program)
+            return std::unexpected(program.error());
+        r.program_ = std::move(*program);
+        r.canon_fn_ = sem.canon;
+        r.sem_id_ = sem.id;
+        r.source_ = raw;
+        return r;
+    }
+
+    [[nodiscard]] std::size_t program_size() const noexcept { return program_.size(); }
+    [[nodiscard]] const std::string& source() const noexcept { return source_; }
+    [[nodiscard]] const std::string& semantics_id() const noexcept { return sem_id_; }
+
+private:
+    Regex() = default;
+    std::vector<regex_detail::Inst> program_;
+    std::vector<regex_detail::UnitClass> classes_;
+    Canonicaliser canon_fn_;
+    std::string source_;
+    std::string sem_id_;
+};
+
+} // namespace yuzu::shared::file_search
