@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -546,4 +547,62 @@ TEST_CASE("bounded store: a close that times out is Abandoned afterwards and lea
         REQUIRE(exited(30s));
     }
     CHECK(std::filesystem::exists(scratch.root / "a.db-wal"));
+}
+
+TEST_CASE("bounded store: open and close keep their deadlines", "[bounded_store][agent]") {
+    Scratch scratch;
+    const StoreOpened late = BoundedStore::open(scratch.path("late.db"), kCreate, 0ms);
+    CHECK(late.status == BoundedStatus::TimedOut);
+    CHECK(!late.store);
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
+    CHECK(store.close(0ms).status == BoundedStatus::TimedOut);
+    CHECK(store.close(30s).status == BoundedStatus::Completed); // nothing ran, so nothing ended
+    // The late store has no exit waiter; its thread has only to see the stop.
+    const auto until = std::chrono::steady_clock::now() + 30s;
+    while (Seam::live_workers_for_test() != 0 && std::chrono::steady_clock::now() < until)
+        std::this_thread::yield();
+    CHECK(Seam::live_workers_for_test() == 0);
+}
+
+TEST_CASE("bounded store: a commit that fails at a truncated write's end is reported",
+          "[bounded_store][agent]") {
+    Scratch scratch;
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
+    ok(store, "PRAGMA foreign_keys = ON");
+    ok(store, "CREATE TABLE p(id INTEGER PRIMARY KEY)");
+    ok(store, "CREATE TABLE c(p REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)");
+    ok(store, "INSERT INTO p VALUES(1)");
+    ok(store, "INSERT INTO c VALUES(1), (1)");
+    // The reference is checked at the commit, which the cap reaches before the statement ends.
+    const StoreResult cut =
+        run(store, "UPDATE c SET p = 2 RETURNING p", {}, {.max_rows = 1, .max_bytes = 100});
+    CHECK(cut.status == BoundedStatus::Completed);
+    CHECK(cut.truncated);
+    CHECK(cut.sqlite_rc == SQLITE_CONSTRAINT);
+    CHECK(cut.rows.empty());
+    CHECK(count(store, "SELECT count(*) FROM c WHERE p = 1") == 2);
+}
+
+TEST_CASE("bounded store: at the abandoned cap open answers Abandoned", "[bounded_store][agent]") {
+    Scratch scratch;
+    const auto gate = std::make_shared<Gate>();
+    {
+        const GateOpener opener{gate};
+        for (int i = 0; i < 4; ++i) { // kMaxAbandonedStoreWorkers, as ADR-3008 states it
+            BoundedStore store = scratch.opened(scratch.path("a.db"));
+            Seam::set_hooks_for_test(store, StoreHooks{.before = [gate] { gate->block(); }});
+            must_return_within(kHung, "exec on a store to be abandoned", [&] {
+                CHECK(store.exec("SELECT 1", {}, kAll, kMissed).status == BoundedStatus::TimedOut);
+            });
+        }
+        CHECK(Seam::abandoned_workers_for_test() == 4);
+        const StoreOpened refused = BoundedStore::open(scratch.path("a.db"), {}, 30s);
+        CHECK(refused.status == BoundedStatus::Abandoned);
+        CHECK(!refused.store);
+    }
+    // ~Scratch waits for the four workers; the next open is served once they have gone.
+    for (const auto& exited : scratch.exits)
+        REQUIRE(exited(30s));
+    CHECK(Seam::abandoned_workers_for_test() == 0);
+    BoundedStore again = scratch.opened(scratch.path("a.db"));
 }
