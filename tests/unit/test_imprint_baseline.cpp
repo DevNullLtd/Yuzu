@@ -1318,7 +1318,7 @@ TEST_CASE("imprint baseline: a new unit is stored building with a position that 
     CHECK(r.db->progress(r.volume_id)->value().phase == BaselinePhase::enumerating);
 }
 
-TEST_CASE("imprint baseline: an unreadable root leaves a stored volume as it is and adds no new one",
+TEST_CASE("imprint baseline: a volume whose root was never readable is stored with an unreadable row, and walked once it answers",
           "[imprint][baseline][volumes]") {
     Rig r;
     ImprintUnit fresh{"ext4\x1f/\x1f/r/new", "/r/new", "ext4", "/r/new", {}};
@@ -1328,8 +1328,27 @@ TEST_CASE("imprint baseline: an unreadable root leaves a stored volume as it is 
     const auto result = r.sync();
     CHECK(result.outcome == SyncOutcome::synced);
     CHECK(result.units.empty());
-    CHECK(r.volume_state(fresh.volume_key) == "absent");
     CHECK(*r.db->progress(r.volume_id) == before);
+    const auto stored = [&] {
+        for (const auto& v : *r.db->volumes())
+            if (v.volume_key == fresh.volume_key)
+                return v.volume_id;
+        return std::int64_t{0};
+    };
+    const std::int64_t id = stored();
+    REQUIRE(id != 0);
+    CHECK_FALSE(r.db->progress(id)->has_value()); // no walk position until the root answers
+    const auto rows = [&] { return *r.db->coverage(id); };
+    REQUIRE(rows().size() == 1);
+    CHECK(rows()[0].kind == "failed");
+    CHECK(rows()[0].reason == "root_unreadable");
+    CHECK(rows()[0].scope_path == "/r/new");
+
+    r.listing_ids["/r/new"] = 78; // it answers
+    REQUIRE(r.sync().units.size() == 1);
+    CHECK(stored() == id);
+    CHECK(r.db->progress(id)->value().phase == BaselinePhase::enumerating);
+    CHECK(rows().empty());
 }
 
 TEST_CASE("imprint baseline: a stored volume whose root cannot be read says so in its coverage",

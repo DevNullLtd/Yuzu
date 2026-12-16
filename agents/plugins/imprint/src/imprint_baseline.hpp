@@ -402,8 +402,9 @@ struct SyncResult {
 /// and coverage rows its situation calls for (a volume seen again under another root is emptied by row
 /// and restarted; one the operator's list covers whole reads enumerated with nothing listed); an
 /// unsupported volume gets its own row; a mount the plan refuses becomes an excluded row on the unit that
-/// holds it; a partial plan is a gap row on the first unit. A unit whose root cannot be read is left
-/// exactly as stored. A stored volume the plan does not name is detached only when the plan's inventory is
+/// holds it; a partial plan is a gap row on the first unit. A unit whose root cannot be read is stored,
+/// with a failed `root_unreadable` row and no walk position of its own; a stored one keeps its position and
+/// rows. A stored volume the plan does not name is detached only when the plan's inventory is
 /// complete. A plan that is not ok changes nothing.
 [[nodiscard]] SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
                                       const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
