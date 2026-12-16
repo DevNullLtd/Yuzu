@@ -247,7 +247,7 @@ TEST_CASE("classify_and_authorize_dispatch: an ambiguous plugin.action is reject
           "DISTINCT counted error, never first-wins",
           "[server][dispatch][chokepoint]") {
     // A second, independently-authored fragment declaring the SAME
-    // plugin.action as kOperatorFixture's filesystem.read row, with
+    // plugin.action as kOperatorFixture's files.read row, with
     // deliberately CONFLICTING classification — proves Ambiguous is
     // detected regardless of whether the two rows happen to agree.
     static constexpr std::array<CommandCapability, 1> kDuplicateFragment{{
@@ -374,7 +374,7 @@ TEST_CASE("classify_and_authorize_dispatch: a non-authorized operator principal 
           "[server][dispatch][chokepoint]") {
     CommandCapabilityRegistry registry{std::span<const CommandCapability>(kOperatorFixture)};
 
-    SECTION("/api/command-shaped: an interactive operator dispatching filesystem.read") {
+    SECTION("/api/command-shaped: an interactive operator dispatching files.read") {
         DispatchCaller caller{.principal = "alice", .principal_role = "operator"};
         auto result =
             classify_and_authorize_dispatch(registry, caller, "files", "read", always_deny);

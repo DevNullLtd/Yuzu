@@ -4905,10 +4905,10 @@ test('imprint definition',
   timeout: 30,
 )
 
-# filesystem.exists must refuse a network/device path up front and never fall back to the raw
+# files.exists must refuse a network/device path up front and never fall back to the raw
 # caller path (WP10 review finding; the refusal is Windows-only code, so this pins the shape on
 # every host). Also runs in .github/workflows/docs-lint.yml.
-test('filesystem exists no raw fallback',
+test('files exists no raw fallback',
   _python3_test,
   args: [files('test_files_exists_no_raw_fallback_lexical.py')],
   suite: 'docs',
@@ -6135,7 +6135,7 @@ test('management group commit fault hook has no production caller lexical gate',
 )
 # The filesystem plugin's reserved-path decision keeps its NUL, /dev/fd, macOS /.vol/ and re-resolution
 # calls (not reachable through the plugin seam on Linux): source-text only, so Python.
-test('filesystem reserved path wiring lexical gate',
+test('files reserved path wiring lexical gate',
   _python3_test,
   args: [files('test_files_reserved_wiring_lexical.py')],
   suite: 'docs',

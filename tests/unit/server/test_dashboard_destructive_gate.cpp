@@ -11,7 +11,7 @@
  * `ServerImpl::dispatch_confined` rather than `/api/command`. Every
  * Destructive row that does not additionally carry
  * `ExecuteGate::AdminOrApproval` — `echo.purge_source`, `registry.delete_key`,
- * `filesystem.delete_lines`, `tags.clear`, `storage.clear`, … — was
+ * `files.delete_lines`, `tags.clear`, `storage.clear`, … — was
  * fleet-targetable from it by any holder of the declared securable.
  *
  * WHAT IS BOUND HERE (each case fails if the corresponding guard is deleted):

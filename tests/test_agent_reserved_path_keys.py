@@ -1,7 +1,7 @@
 """WP06 F55 tripwire: every path-like `agent.*` plugin-config key agent.cpp publishes must be in
 the authoritative list in agents/shared/agent_reserved_path_keys.hpp (reserved dir/file) or in its
 explicit non-secret allow-list. A new credential path published to plugins without being reserved
-would be readable through filesystem.read (FileRetrieval:Read)."""
+would be readable through files.read (FileRetrieval:Read)."""
 import re
 import unittest
 from pathlib import Path

@@ -1854,7 +1854,7 @@ def run(args: argparse.Namespace) -> int:
             if manifest is not None:
                 manifest.discard()
             raise
-        # Same-path writers (filesystem.*, registry.*) race at parallelism > 1.
+        # Same-path writers (files.*, registry.*) race at parallelism > 1.
         if parallelism != 1:
             say("instructions_runner: destructive/forensic classes run one at a time "
                   f"(--parallelism {parallelism} ignored)")
