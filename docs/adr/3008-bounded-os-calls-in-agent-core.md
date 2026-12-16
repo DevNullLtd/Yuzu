@@ -76,9 +76,11 @@ covers the wait for the slot and the call together.
   wait behind another file's hash would spend the caller's budget and mark a healthy slot abandoned.
   Reversal: switch the call to `SlotWait::within_deadline`.
 - Update (2026-12-15): a setup that fails on the calling thread (an allocation that throws, or ops that
-  cannot be built) is `Rejected` in `hash_file_handle_bounded` and in `read_tag_ea_bounded` and
-  `write_tag_ea_bounded`: no worker starts, and the duplicate of the handle closes on the calling thread.
-  The tag attribute calls wait behind a healthy call inside their own deadline (`SlotWait::within_deadline`).
+  cannot be built) is `Rejected` in `hash_file_handle_bounded`, in `read_tag_ea_bounded` and
+  `write_tag_ea_bounded`, and in `write_file_content`: no worker starts, and a handle call's duplicate closes
+  on the calling thread. The tag attribute calls wait behind a healthy call inside their own deadline
+  (`SlotWait::within_deadline`); `write_file_content` answers `Busy` at once, since one write runs for as long
+  as its bytes need.
 
 ### D3. The worker owns every resource
 
@@ -137,7 +139,7 @@ covers the wait for the slot and the call together.
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
-  `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
+  `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
   `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
@@ -157,10 +159,15 @@ covers the wait for the slot and the call together.
   spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_GET_NTFS_VOLUME_DATA` or
   `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, a
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
-  `read_file_content_chunk` in a plugin (its allow-list names three files, all in the certificates plugin:
-  `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, and
-  `certificates_scan_win.cpp`, the Windows shell of `scan` (ADR-3010, the first consumers), and `protocols_reader.cpp`, which reads the protocol configuration files and types a
-  directory by one byte; a plugin that reads a file's content adds its file to the gate, on purpose).
+  `read_file_content_chunk` in a plugin (its allow-list names three files of the certificates plugin:
+  `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, `certificates_scan_win.cpp`,
+  the Windows shell of `scan` (ADR-3010), and `protocols_reader.cpp`, which reads the protocol configuration
+  files and types a directory by one byte; and three files of the `files` plugin: `files_actions.cpp`, and
+  `file_search_posix.cpp` and `file_search_win.cpp`, the two OS shells that take a matched file's digest; a
+  plugin that reads a file's content adds its file to the gate, on purpose).
+- `write_file_content` (`file_content_write.hpp`) is the one write of a file's content. The gate allow-lists one
+  plugin file for it, `files/src/files_actions.cpp`, and refuses in that file a direct write of its own
+  (`ofstream`, `write_file_atomic`, a `std::filesystem` rename, remove, create-directory or copy): gate rule (o).
 - The gate allow-lists no plugin for `hash_file_handle_bounded`, `read_tag_ea_bounded` or
   `write_tag_ea_bounded`: the file that first names one adds itself to the gate, on purpose, in the change
   that adds the consumer. Over `win_file_ea.hpp` and `win_file_ea.cpp` the gate also refuses a privilege or
@@ -267,6 +274,19 @@ refused. The refused-mount list is a test of spelling (on macOS folded by the NF
 entry judged in both its Data-volume spellings), so the reader keeps the D7 residual for a mount nobody listed and
 for a spelling that fold does not equate: a hang on a mount nothing refused abandons the worker and holds
 `g_content_slot` until the OS returns, and every call in between answers `Abandoned`.
+
+`yuzu::agent::write_file_content` (`agents/core/include/yuzu/agent/file_content_write.hpp`, `g_write_slot`) is
+the one bounded write of a file's content, on every OS: replace, exclusive create, append, or a new temporary file
+or directory. Its deadline is `file_write_deadline(bytes)`: `kFileWriteBaseDeadline` (5000 ms) plus the bytes at
+`kFileWriteFloorBytesPerSecond` (4 MiB/s). One deadline covers the open of the parent directory (no link or
+reparse point followed at any component; no refused mount on Linux and macOS, a fixed local volume on Windows),
+the stamp checks, the writes, the flush and the rename. A second write while one is in flight answers `Busy` at
+once. The worker writes no chunk and renames nothing at or after its stop point, three quarters of the deadline
+(an append reads it once, before its first byte; a temporary entry before its create), so a caller that stopped
+waiting is not followed by a commit. After `TimedOut`, a replaced or newly created target holds either the
+complete old content or the complete new content, and which is not known; an append may have added part of the
+bytes, and a temporary entry may remain. `Busy`, `Abandoned` and `Rejected` started no write. The caller's content
+caps bound the bytes.
 
 `yuzu::agent::read_efi_variable` (`agents/core/include/yuzu/agent/efi_variable_read.hpp`, `kEfiVariableDeadline` 5000 ms,
 `g_efi_slot`) bounds one read of one UEFI firmware variable of a closed set of six (`PK`, `KEK`, `db`, `dbx`,
