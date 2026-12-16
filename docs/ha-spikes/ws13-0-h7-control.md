@@ -109,8 +109,8 @@ H7. Each arm's probes are few and not independent (see above): read the counts a
   command could reach them.
 - **[measured]** The victim-attached probe was not recorded as delivered at the harness's read in any arm (every
   run that had one: arm A 3 of 3, arm B 3 of 3, arm C 2 of 2). In `114449` (arm B) the server log shows that command
-  completing with status 1 about 1 s **after** the read, after one UNAVAILABLE attempt through the VIP. In four runs
-  it was recorded as status 2 with no error text, which this record does not explain. **[inferred]** It is sent at about +10 s, when the victim's agents had not finished
+  completing with status 1 about 1 s **after** the read, after one UNAVAILABLE attempt through the VIP. In four other
+  runs it was recorded as status 2 with no error text, which this record does not explain. **[inferred]** It is sent at about +10 s, when the victim's agents had not finished
   re-registering (lost-connection p50 about 7.5 s, re-registration p50 about 9 to 10 s and max about 13 s), so a route
   row still naming the victim at that moment is expected; in two runs the same agent was reached 6 s later as an
   other-node probe, after it had re-attached. The probe is not recorded as delivered in all three arms, including the VIP
