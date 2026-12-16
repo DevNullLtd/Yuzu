@@ -18,16 +18,24 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
+#include <vector>
 
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
 using yuzu::agent::BoundedStore;
+using yuzu::agent::StoreLimits;
 using yuzu::agent::StoreOpened;
 using yuzu::agent::StoreOpenOptions;
+using yuzu::agent::StoreResult;
+using yuzu::agent::StoreValue;
 using Seam = yuzu::agent::detail::BoundedStoreSeam;
 
 namespace {
@@ -55,6 +63,27 @@ BoundedStore opened(const std::string& path, StoreOpenOptions options = kCreate)
     REQUIRE(out.sqlite_rc == SQLITE_OK);
     REQUIRE(out.store);
     return std::move(*out.store);
+}
+
+constexpr StoreLimits kAll{.max_rows = 1000, .max_bytes = 1 << 20};
+
+StoreResult run(BoundedStore& store, std::string_view sql, std::vector<StoreValue> params = {},
+                StoreLimits limits = kAll) {
+    return store.exec(sql, params, limits, 30s);
+}
+
+void ok(BoundedStore& store, std::string_view sql, std::vector<StoreValue> params = {}) {
+    const StoreResult result = run(store, sql, std::move(params));
+    INFO(sql << ": " << result.error);
+    REQUIRE(result.status == BoundedStatus::Completed);
+    REQUIRE(result.sqlite_rc == SQLITE_OK);
+}
+
+/// The first column of the first row, as an integer.
+std::int64_t count(BoundedStore& store, std::string_view sql) {
+    const StoreResult result = run(store, sql);
+    REQUIRE(result.rows.size() == 1);
+    return std::get<std::int64_t>(result.rows[0].at(0));
 }
 
 } // namespace
@@ -120,4 +149,110 @@ TEST_CASE("bounded store: after request_stop, calls are Rejected", "[bounded_sto
     store.request_stop();
     CHECK(store.close(30s).status == BoundedStatus::Rejected);
     CHECK(exited(30s));
+}
+
+TEST_CASE("bounded store: each value kind round-trips", "[bounded_store][agent]") {
+    const Scratch scratch;
+    BoundedStore store = opened(scratch.path("a.db"));
+    ok(store, "CREATE TABLE t(v)");
+    const std::vector<StoreValue> values{
+        std::monostate{},          std::int64_t{-9223372036854775807},
+        std::string{"a\0b", 3},    std::string{},
+        std::vector<std::uint8_t>{0, 255}, std::vector<std::uint8_t>{}};
+    for (const auto& value : values)
+        ok(store, "INSERT INTO t VALUES(?1)", {value});
+    const StoreResult read = run(store, "SELECT v FROM t ORDER BY rowid");
+    CHECK(read.status == BoundedStatus::Completed);
+    CHECK(!read.truncated);
+    REQUIRE(read.rows.size() == values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        INFO("value " << i);
+        CHECK(read.rows[i].at(0) == values[i]);
+    }
+}
+
+TEST_CASE("bounded store: the row cap and the byte cap set truncated", "[bounded_store][agent]") {
+    const Scratch scratch;
+    BoundedStore store = opened(scratch.path("a.db"));
+    ok(store, "CREATE TABLE t(v)");
+    for (const char* v : {"aaaa", "bbbb", "cccc"})
+        ok(store, "INSERT INTO t VALUES(?1)", {std::string{v}});
+    const std::string_view all = "SELECT v FROM t ORDER BY rowid";
+    const StoreResult rows = run(store, all, {}, {.max_rows = 2, .max_bytes = 100});
+    CHECK(rows.truncated);
+    CHECK(rows.rows.size() == 2);
+    const StoreResult bytes = run(store, all, {}, {.max_rows = 10, .max_bytes = 11});
+    CHECK(bytes.truncated);
+    CHECK(bytes.rows.size() == 2);
+    const StoreResult fits = run(store, all, {}, {.max_rows = 3, .max_bytes = 12});
+    CHECK(!fits.truncated);
+    CHECK(fits.rows.size() == 3);
+    // A write with RETURNING is applied in full however few rows come back.
+    const StoreResult cut = run(store, "UPDATE t SET v = 'z' RETURNING v", {},
+                                {.max_rows = 1, .max_bytes = 100});
+    CHECK(cut.truncated);
+    CHECK(cut.sqlite_rc == SQLITE_OK);
+    CHECK(count(store, "SELECT count(*) FROM t WHERE v = 'z'") == 3);
+}
+
+TEST_CASE("bounded store: only one statement runs, and errors carry SQLite's answer",
+          "[bounded_store][agent]") {
+    const Scratch scratch;
+    BoundedStore store = opened(scratch.path("a.db"));
+    ok(store, "CREATE TABLE t(v UNIQUE)");
+    ok(store, "INSERT INTO t VALUES(1); -- a comment ;");
+    const auto refused = [&](std::string_view sql, int rc) {
+        const StoreResult result = run(store, sql);
+        INFO(sql);
+        CHECK(result.status == BoundedStatus::Completed);
+        CHECK(result.sqlite_rc == rc);
+        CHECK(!result.error.empty());
+        CHECK(result.rows.empty());
+    };
+    refused("INSERT INTO t VALUES(2); INSERT INTO t VALUES(3)", SQLITE_MISUSE);
+    refused("INSERT INTO t VALUES(2); nonsense", SQLITE_MISUSE);
+    refused("  -- nothing", SQLITE_MISUSE);
+    refused(std::string_view{"SELECT 1\0; DELETE FROM t", 24}, SQLITE_MISUSE);
+    refused("nonsense", SQLITE_ERROR);
+    refused("INSERT INTO t VALUES(?1)", SQLITE_RANGE);
+    refused("INSERT INTO t VALUES(1)", SQLITE_CONSTRAINT);
+    refused("SELECT 1.5", SQLITE_MISMATCH);
+    CHECK(count(store, "SELECT count(*) FROM t") == 1);
+    // A refusal that comes from a result row is after the write.
+    refused("UPDATE t SET v = 7 RETURNING 1.5", SQLITE_MISMATCH);
+    CHECK(count(store, "SELECT v FROM t") == 7);
+}
+
+TEST_CASE("bounded store: autocommit reflects an open transaction, and closing rolls it back",
+          "[bounded_store][agent]") {
+    const Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    {
+        BoundedStore store = opened(path);
+        ok(store, "CREATE TABLE t(v)");
+        CHECK(run(store, "INSERT INTO t VALUES(1)").autocommit);
+        CHECK(!run(store, "BEGIN IMMEDIATE").autocommit);
+        CHECK(!run(store, "INSERT INTO t VALUES(2)").autocommit);
+        REQUIRE(store.close(30s).status == BoundedStatus::Completed);
+    }
+    BoundedStore store = opened(path);
+    CHECK(count(store, "SELECT count(*) FROM t") == 1);
+}
+
+// Hidden: the figure ADR-3008 D6 records for one call's hand-off to the worker and back.
+TEST_CASE("bounded store: measure one call's round trip", "[.][bounded_store_measure]") {
+    const Scratch scratch;
+    BoundedStore store = opened(scratch.path("a.db"));
+    std::vector<double> ms;
+    for (int i = 0; i < 2000; ++i) {
+        const auto before = std::chrono::steady_clock::now();
+        const StoreResult result = run(store, "SELECT 1");
+        const std::chrono::duration<double, std::milli> took =
+            std::chrono::steady_clock::now() - before;
+        REQUIRE(result.status == BoundedStatus::Completed);
+        ms.push_back(took.count());
+    }
+    std::sort(ms.begin(), ms.end());
+    WARN("SELECT 1 over 2000 calls, ms: p50 " << ms[1000] << " p95 " << ms[1900] << " p99 "
+                                              << ms[1980] << " worst " << ms.back());
 }

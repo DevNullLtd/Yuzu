@@ -9,9 +9,12 @@
 #include "bounded_store_worker.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include <sqlite3.h>
 
@@ -54,6 +57,140 @@ int open_on_worker(Connection& connection, const std::string& path, StoreOpenOpt
     if (rc != SQLITE_OK)
         return rc;
     return sqlite3_busy_timeout(raw, options.busy_timeout_ms);
+}
+
+struct FinalizeStmt {
+    void operator()(sqlite3_stmt* stmt) const noexcept { sqlite3_finalize(stmt); }
+};
+using Statement = std::unique_ptr<sqlite3_stmt, FinalizeStmt>;
+
+/// SQLite's answer for the failure just made on `db`.
+void fail(StoreResult& out, sqlite3* db, int rc) {
+    out.sqlite_rc = rc;
+    out.error = sqlite3_errmsg(db);
+    out.rows.clear();
+}
+
+/// A failure of this layer's own.
+void refuse(StoreResult& out, int rc, const char* why) {
+    out.sqlite_rc = rc;
+    out.error = why;
+    out.rows.clear();
+}
+
+int bind_value(sqlite3_stmt* stmt, int at, const StoreValue& value) {
+    // SQLITE_STATIC: the job owns the parameters for as long as the statement lives.
+    if (const auto* integer = std::get_if<std::int64_t>(&value))
+        return sqlite3_bind_int64(stmt, at, *integer);
+    if (const auto* text = std::get_if<std::string>(&value))
+        return sqlite3_bind_text64(stmt, at, text->data(), text->size(), SQLITE_STATIC,
+                                   SQLITE_UTF8);
+    if (const auto* blob = std::get_if<std::vector<std::uint8_t>>(&value))
+        // A null pointer would bind NULL, and an empty vector may hand one out.
+        return blob->empty()
+                   ? sqlite3_bind_zeroblob(stmt, at, 0)
+                   : sqlite3_bind_blob64(stmt, at, blob->data(), blob->size(), SQLITE_STATIC);
+    return sqlite3_bind_null(stmt, at);
+}
+
+/// Copies the current row into out.rows, or sets truncated or a failure. False ends the loop.
+bool take_row(sqlite3_stmt* stmt, StoreLimits limits, std::size_t& bytes, StoreResult& out) {
+    const int columns = sqlite3_column_count(stmt);
+    std::size_t size = 0;
+    for (int i = 0; i < columns; ++i) {
+        switch (sqlite3_column_type(stmt, i)) {
+        case SQLITE_FLOAT:
+            refuse(out, SQLITE_MISMATCH, "REAL column is not supported");
+            return false;
+        case SQLITE_INTEGER:
+            size += sizeof(std::int64_t);
+            break;
+        case SQLITE_TEXT:
+        case SQLITE_BLOB:
+            size += static_cast<std::size_t>(sqlite3_column_bytes(stmt, i));
+            break;
+        default:
+            break;
+        }
+    }
+    if (out.rows.size() >= limits.max_rows || size > limits.max_bytes - bytes) {
+        out.truncated = true;
+        return false;
+    }
+    bytes += size;
+    auto& row = out.rows.emplace_back();
+    row.reserve(static_cast<std::size_t>(columns));
+    for (int i = 0; i < columns; ++i) {
+        switch (sqlite3_column_type(stmt, i)) {
+        case SQLITE_INTEGER:
+            row.emplace_back(static_cast<std::int64_t>(sqlite3_column_int64(stmt, i)));
+            break;
+        case SQLITE_TEXT: {
+            const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, i));
+            if (!text) {
+                refuse(out, SQLITE_NOMEM, "out of memory reading a text column");
+                return false;
+            }
+            row.emplace_back(std::string(text, static_cast<std::size_t>(
+                                                   sqlite3_column_bytes(stmt, i))));
+            break;
+        }
+        case SQLITE_BLOB: {
+            const auto* blob = static_cast<const std::uint8_t*>(sqlite3_column_blob(stmt, i));
+            const auto length = static_cast<std::size_t>(sqlite3_column_bytes(stmt, i));
+            if (!blob && length != 0) {
+                refuse(out, SQLITE_NOMEM, "out of memory reading a blob column");
+                return false;
+            }
+            row.emplace_back(blob ? std::vector<std::uint8_t>(blob, blob + length)
+                                  : std::vector<std::uint8_t>{});
+            break;
+        }
+        default:
+            row.emplace_back(std::monostate{});
+            break;
+        }
+    }
+    return true;
+}
+
+void run_statement(sqlite3* db, const std::string& sql, const std::vector<StoreValue>& params,
+                   StoreLimits limits, StoreResult& out) {
+    if (sql.find('\0') != std::string::npos)
+        return refuse(out, SQLITE_MISUSE, "SQL holds a NUL byte");
+    sqlite3_stmt* raw = nullptr;
+    const char* tail = nullptr;
+    int rc = sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, &tail);
+    const Statement stmt{raw};
+    if (rc != SQLITE_OK)
+        return fail(out, db, rc);
+    if (!stmt)
+        return refuse(out, SQLITE_MISUSE, "SQL holds no statement");
+    // Whatever follows the first statement must be empty, spaces or comments.
+    sqlite3_stmt* raw_next = nullptr;
+    rc = sqlite3_prepare_v2(db, tail, -1, &raw_next, nullptr);
+    const Statement next{raw_next};
+    if (rc != SQLITE_OK || next)
+        return refuse(out, SQLITE_MISUSE, "SQL holds more than one statement");
+    if (static_cast<std::size_t>(sqlite3_bind_parameter_count(stmt.get())) != params.size())
+        return refuse(out, SQLITE_RANGE, "parameter count does not match the statement");
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        rc = bind_value(stmt.get(), static_cast<int>(i) + 1, params[i]);
+        if (rc != SQLITE_OK)
+            return fail(out, db, rc);
+    }
+    std::size_t bytes = 0;
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        if (!take_row(stmt.get(), limits, bytes, out)) {
+            // Reset ends the statement here so that a commit it fails is reported.
+            rc = sqlite3_reset(stmt.get());
+            if (rc != SQLITE_OK)
+                fail(out, db, rc);
+            return;
+        }
+    }
+    if (rc != SQLITE_DONE)
+        fail(out, db, rc);
 }
 
 } // namespace
@@ -100,6 +237,31 @@ StoreOpened BoundedStore::open(std::string path_utf8, StoreOpenOptions options,
             out.store = BoundedStore{std::move(impl)};
     } catch (...) {
         out.status = BoundedStatus::Rejected;
+    }
+    return out;
+}
+
+StoreResult BoundedStore::exec(std::string_view sql, std::span<const StoreValue> params,
+                               StoreLimits limits, std::chrono::milliseconds deadline) {
+    StoreResult out;
+    try {
+        const auto until = from_now(deadline);
+        if (!impl_)
+            return out;
+        auto answer = std::make_shared<StoreResult>();
+        const BoundedStatus status = impl_->worker->run(
+            until, [answer, sql = std::string{sql},
+                    params = std::vector<StoreValue>(params.begin(), params.end()),
+                    limits](Connection& connection, const std::atomic<bool>&) {
+                run_statement(connection.db.get(), sql, params, limits, *answer);
+                answer->autocommit = sqlite3_get_autocommit(connection.db.get()) != 0;
+                return true;
+            });
+        if (status == BoundedStatus::Completed)
+            out = std::move(*answer);
+        out.status = status;
+    } catch (...) {
+        out = {};
     }
     return out;
 }

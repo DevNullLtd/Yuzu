@@ -2,14 +2,42 @@
 
 /**
  * bounded_store.hpp -- a SQLite connection that agent-core owns, with a deadline on every call
- * (ADR-3008). One detached core thread per open store owns the sqlite3*: it opens and closes it.
- * The caller waits with a deadline and never enters SQLite.
+ * (ADR-3008). One detached core thread per open store owns the sqlite3*: it opens, uses and
+ * closes it. The caller waits with a deadline and never enters SQLite. A plugin passes SQL text
+ * and parameters, which are copied, and receives copied rows.
+ *
+ * What a caller sees (BoundedStatus):
+ *   Completed  the call answered; sqlite_rc and error say what SQLite said.
+ *   Busy       the turn was not obtained in time. Nothing ran; the store stays usable.
+ *   TimedOut   no answer. No rows. A write may have landed or not; it is atomic either way.
+ *   Abandoned  an earlier call was TimedOut: the handle is ended for good.
+ *   Rejected   the store is closed, or setup failed (allocation, thread start).
+ * One deadline covers the wait for the turn and the call. The layer logs nothing.
+ *
+ * The store serialises calls, not transactions: a caller that spans calls with BEGIN ... COMMIT
+ * keeps its own lock around them. Closing or ending a store rolls an open transaction back.
+ *
+ * Threads: exec, wal_bytes, close and request_stop may be called from any thread. Moving or
+ * destroying the object while another thread is inside one of them is not allowed.
+ *
+ * On Linux and macOS SQLite is linked into each image, so a plugin must not also open the same
+ * file through its own SQLite or any other descriptor: closing that descriptor drops the POSIX
+ * locks this connection holds.
+ *
+ * Not bounded: the OS call itself. A blocked worker keeps its thread, descriptor and file lock
+ * until the OS returns, and a thread in uninterruptible kernel I/O can hold up process exit.
  */
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
@@ -20,12 +48,33 @@ namespace detail {
 struct BoundedStoreSeam;
 }
 
+/// A SQL NULL, integer, text or blob. A REAL column answers SQLITE_MISMATCH; a write with
+/// RETURNING that meets one has been applied by then.
+using StoreValue =
+    std::variant<std::monostate, std::int64_t, std::string, std::vector<std::uint8_t>>;
+
 struct StoreOpenOptions {
     bool create = false;
     /// Refuse a link anywhere in the path (SQLITE_CANTOPEN). macOS and Linux only: SQLite's
     /// Windows file layer ignores it. On macOS /var and /tmp are links, so pass a resolved path.
     bool no_follow = true;
     int busy_timeout_ms = 0; ///< SQLite's own lock wait, inside the call's deadline
+};
+
+struct StoreLimits {
+    std::size_t max_rows = 0;
+    std::size_t max_bytes = 0; ///< text and blob bytes, plus 8 per integer
+};
+
+struct StoreResult {
+    BoundedStatus status = BoundedStatus::Rejected;
+    int sqlite_rc = 0; ///< meaningful only when Completed; 0 is SQLITE_OK
+    std::string error;
+    std::vector<std::vector<StoreValue>> rows;
+    /// A cap stopped the statement; rows holds what fitted. A write with RETURNING is applied in
+    /// full however few rows came back.
+    bool truncated = false;
+    bool autocommit = false; ///< meaningful only when Completed: no transaction is open
 };
 
 struct StoreClosed {
@@ -47,6 +96,11 @@ public:
     /// Completed and sqlite_rc is 0.
     [[nodiscard]] static StoreOpened open(std::string path_utf8, StoreOpenOptions options,
                                           std::chrono::milliseconds deadline);
+
+    /// Runs exactly one statement. SQL holding a second one is refused and neither statement is
+    /// stepped; SQLite applies some PRAGMAs while preparing, so the refusal does not undo one.
+    [[nodiscard]] StoreResult exec(std::string_view sql, std::span<const StoreValue> params,
+                                   StoreLimits limits, std::chrono::milliseconds deadline);
 
     /// Closes the connection and waits for the worker to finish with it. A Completed close leaves
     /// no worker; later calls are Rejected. SQLite does not report a checkpoint that failed here.
