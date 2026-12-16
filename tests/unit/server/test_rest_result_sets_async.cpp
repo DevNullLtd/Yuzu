@@ -6321,6 +6321,124 @@ TEST_CASE("REST inventory evaluate and from-inventory-query leave out a device o
     CHECK(cut["partial"] == true);
 }
 
+// Kills: a producer that materialises a set from version_gte without counting a device whose
+// version could not be compared, so the set reads complete and a NOT over it reaches that device.
+TEST_CASE("REST from-inventory-query: a device with a non-comparable version makes the set partial "
+          "and a NOT over it is refused",
+          "[pg][result_set][inventory][version][unjudged]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    inventory.upsert("dev-ok", "software", R"({"version":"1.0.0"})", 100);
+    inventory.upsert("dev-build", "software", R"({"version":"1.0.0+build5"})", 100);
+    inventory.upsert("dev-old", "software", R"({"version":"0.5.0"})", 100);
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    int status = 0;
+    const std::string conditions =
+        R"("conditions":[{"plugin":"software","field":"version","op":"version_gte","value":"1.0.0"}])";
+    auto created = h.post("/api/v1/result-sets/from-inventory-query",
+                          R"({"name":"gte",)" + conditions + "}", status);
+    REQUIRE(status == 201);
+    CHECK(created["data"]["device_count"] == 1);
+    CHECK(created["data"]["agents_unanswered"] == 1);
+    CHECK(created["data"]["agents_failed"] == 0);
+    CHECK(created["data"]["partial"] == true);
+    std::string next_member;
+    CHECK(h.store->members(created["data"]["id"].get<std::string>(), "", 100, next_member) ==
+          std::vector<std::string>{"dev-ok"});
+
+    yuzu::server::detail::EventBus bus;
+    yuzu::MetricsRegistry registry_metrics;
+    yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+    for (const char* id : {"dev-ok", "dev-build", "dev-old"}) {
+        yuzu::agent::v1::AgentInfo info;
+        info.set_agent_id(id);
+        (void)registry.register_agent(info);
+    }
+    const auto owner = created["data"]["owner_principal"].get<std::string>();
+    const auto set_id = created["data"]["id"].get<std::string>();
+    auto parsed = yuzu::scope::parse("NOT from_result_set:" + set_id);
+    REQUIRE(parsed.has_value());
+    const auto negated = registry.evaluate_scope(*parsed, nullptr, nullptr, h.store.get(), owner);
+    REQUIRE_FALSE(negated.has_value());
+    CHECK(negated.error().kind == ScopeEvalError::Kind::ResultSetUnusablePermanent);
+    // Positive control: a plain reference to the same set still resolves.
+    auto plain_parsed = yuzu::scope::parse("from_result_set:" + set_id);
+    REQUIRE(plain_parsed.has_value());
+    const auto plain =
+        registry.evaluate_scope(*plain_parsed, nullptr, nullptr, h.store.get(), owner);
+    REQUIRE(plain.has_value());
+    CHECK(*plain == std::vector<std::string>{"dev-ok"});
+
+    // The read route says the device was not judged.
+    auto evaluated = h.post("/api/v1/inventory/evaluate", "{" + conditions + "}", status);
+    REQUIRE(status == 200);
+    CHECK(evaluated["data"].size() == 1);
+    CHECK(evaluated["results_unjudged_by_version"] == 1);
+
+    // With a parent, the device counts only when the parent holds it.
+    const auto parent_of = [&](const std::vector<std::string>& ids) {
+        CreateRequest cr;
+        cr.owner_principal = owner;
+        cr.source_kind = std::string(source_kind::kManualCurate);
+        auto set = h.store->create_materialized(cr, ids);
+        REQUIRE(set.has_value());
+        return set->id;
+    };
+    const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+        auto j = h.post("/api/v1/result-sets/from-inventory-query",
+                        R"({"name":")" + name + R"(","parent_id":")" + parent_id + R"(",)" +
+                            conditions + "}",
+                        status);
+        REQUIRE(status == 201);
+        return j["data"];
+    };
+    const auto without = child_of(parent_of({"dev-ok", "dev-old"}), "without");
+    CHECK(without["agents_unanswered"] == 0);
+    CHECK(without["partial"] == false);
+    const auto with = child_of(parent_of({"dev-ok", "dev-build"}), "with");
+    CHECK(with["agents_unanswered"] == 1);
+    CHECK(with["partial"] == true);
+
+    SECTION("a definitive match on another condition keeps the set complete") {
+        auto only = h.post("/api/v1/result-sets/from-inventory-query",
+                           R"({"name":"lte",)"
+                           R"("conditions":[{"plugin":"software","field":"version","op":"version_lte","value":"0.9.0"},)"
+                           R"({"plugin":"software","field":"version","op":"==","value":"1.0.0+build5"}],"combine":"any"})",
+                           status);
+        REQUIRE(status == 201);
+        CHECK(only["data"]["agents_unanswered"] == 0);
+        CHECK(only["data"]["partial"] == false);
+    }
+
+    SECTION("version_lte also leaves dev-build unjudged; an == set is complete and usable under NOT") {
+        auto clean = h.post("/api/v1/result-sets/from-inventory-query",
+                            R"({"name":"clean","conditions":[{"plugin":"software","field":"version",)"
+                            R"("op":"version_lte","value":"0.9.0"}]})",
+                            status);
+        // dev-build is non-comparable under version_lte too, so this set is partial as well.
+        REQUIRE(status == 201);
+        CHECK(clean["data"]["agents_unanswered"] == 1);
+        auto exact = h.post("/api/v1/result-sets/from-inventory-query",
+                            R"({"name":"exact","conditions":[{"plugin":"software","field":"version",)"
+                            R"("op":"==","value":"0.5.0"}]})",
+                            status);
+        REQUIRE(status == 201);
+        CHECK(exact["data"]["agents_unanswered"] == 0);
+        CHECK(exact["data"]["partial"] == false);
+        std::string exact_next;
+        CHECK(h.store->members(exact["data"]["id"].get<std::string>(), "", 100, exact_next) ==
+              std::vector<std::string>{"dev-old"});
+        auto exact_parsed =
+            yuzu::scope::parse("NOT from_result_set:" + exact["data"]["id"].get<std::string>());
+        REQUIRE(exact_parsed.has_value());
+        CHECK(registry.evaluate_scope(*exact_parsed, nullptr, nullptr, h.store.get(), owner)
+                  .has_value());
+    }
+}
+
 TEST_CASE("from-instruction-result: a malformed secret reference is refused before the execution row, "
           "the result-set row and the dispatch, and the literal is stored nowhere",
           "[pg][result_set][async][security][dispatch_secrets]") {

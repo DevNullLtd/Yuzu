@@ -246,6 +246,27 @@ What it does not defend against:
 - **An administrator of the device.** A process running as the agent's account, SYSTEM or an administrator reads the key (ADR-3019 D12).
 - **Loss.** A damaged or foreign file answers `unavailable` and no key exists until the file is dealt with; an absent file gets a new key, and every tag made under the lost key then answers `mismatch`. In both cases the index treats every tag as a lead and rehashes (ADR-3019 D10). Recovery is `TagKey::rotate`, the only call that replaces an existing key file: it steps the generation 0, 1, 2, 3 and wraps to 0, and uses 0 when the file it replaces cannot be decoded. No operator command or plugin calls it in this build.
 
+### File tag attribute
+
+The retained file identity index keeps its tag on a file as one NTFS extended attribute (ADR-3019, D10). `read_tag_ea_bounded` and `write_tag_ea_bounded` (`agents/core/include/yuzu/agent/win_file_ea.hpp`, whose header banner is the full contract) read and write it on a file handle the caller already holds. No plugin names either call in this build, and `tests/test_bounded_os_call_lexical.py` pins that. It also refuses the spellings of the rights and privileges listed below, in the calls' two files and in the helper that makes the duplicate; that is a best-effort lexical pin, so a numeric mask or a right reached through a variable is not seen. A build for another operating system answers a write of an empty value, or of one over the cap, `invalid_value` and every other call `unsupported`.
+
+What the code guarantees:
+
+- **One name, never a parameter.** The attribute is `YUZU.IMPRINT`, at most 128 bytes. A write sets one record, so every other attribute of the file is left as it is, and nothing is removed to make room: a full attribute space answers `ea_limit`.
+- **Attribute rights only.** The one open is `ReOpenFile` on a duplicate of the caller's handle, asking read EA, read attributes and synchronize, and write EA for a write. It asks for no data right and no right over the file's security or name, passes no backup intent and enables no privilege, so the account the agent runs as decides every open. The calls log nothing: the typed result is the report.
+- **Refusals come first.** A directory, a device, a link and an offline or recall-on-open file are refused on the caller's handle before the attribute-right open, so a cloud placeholder the caller's handle already shows is never opened by the call. The same judgment is made again on the attribute handle: a file that gains a recall attribute between the two is opened once with attribute rights before the second judgment refuses it, and whether that open recalls the file is unmeasured (#8755).
+- **An empty value is refused with no OS call**, because a zero-length set deletes the attribute.
+- **Only the bytes the OS says it returned are decoded**, from a fixed buffer that is never resized. A count past the buffer is a failure, never a clamp, and a value over the cap is `truncated` with no bytes returned.
+- **A write is conditional.** It sets only when the stamp the caller's hash returned (volume, file id, size, last-write time and change time) is still the file's on the caller's handle, on the attribute handle and after the comparison read; the same bytes set nothing.
+- **One bounded worker.** Reads and writes share one slot and a 5000 ms deadline; the worker owns both handles and closes them before it frees the slot.
+
+What it does not defend against:
+
+- **A handle on a named stream.** The tag describes the file's default data stream and the caller holds a handle on that stream. The calls do not check it, so that is a precondition on the caller; the Windows test pins that a read through a named-stream handle answers `query_failed` (NTSTATUS `0xC000000D`) with no value, that a write through it sets nothing and that every stream is left as it was.
+- **An unauthenticated tag.** A decoded tag is bytes until `TagKey::verify` answers; the calls authenticate nothing.
+- **A write that lands after its deadline.** It answers `TimedOut` and can still land. The change time it moves makes the retry with the same stamp `changed`, so the file is hashed again, and the write that follows finds the stored bytes equal and sets nothing.
+- **A rewrite that leaves the stamp alone.** Change detection is by stamp, and `agents/shared/fs_read.hpp` lists what a stamp cannot see.
+
 ---
 
 ## How sudoers entries are constructed

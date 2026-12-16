@@ -50,7 +50,9 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -66,6 +68,7 @@ using yuzu::agent::win::HandleHashOutcome;
 using yuzu::agent::win::HandleHashResult;
 using yuzu::agent::win::hash_file_handle_bounded;
 using yuzu::agent::win::hash_file_handle_for_test;
+using yuzu::agent::win::hash_file_handle_setup_for_test;
 using yuzu::agent::win::HashIoMode;
 using yuzu::agent::win::kHandleHashBaseDeadline;
 using yuzu::agent::win::kHandleHashDeadlineCeiling;
@@ -587,6 +590,59 @@ TEST_CASE("a call refused by the outstanding-call ceiling is Rejected, runs no o
         }
     }
     CHECK(refused);
+}
+
+TEST_CASE("a setup that throws std::bad_alloc answers Rejected with no digest, runs no op and leaves the slot free",
+          "[win_file_hash][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    auto calls = std::make_shared<Calls>();
+    // The ops are built, then the setup fails: what it built is destroyed on the calling thread.
+    std::weak_ptr<int> owner;
+    bool built = false;
+    const auto throwing = [&calls, &owner, &built]() -> std::unique_ptr<HandleHashOps> {
+        auto token = std::make_shared<int>(0);
+        owner = token;
+        built = true;
+        auto ops = counted_ops(calls, regular_file(3));
+        ops->reopen = [token]() -> std::uint32_t { return 0; };
+        throw std::bad_alloc();
+    };
+    HandleHashResult r;
+    yuzu::test::must_return_within(10s, "handle hash with a setup that throws", [&] {
+        r = hash_file_handle_setup_for_test(slot, throwing, 100, kNeverHit, nullptr);
+    });
+    CHECK(r.status == BoundedStatus::Rejected);
+    CHECK(r.hex.empty());
+    CHECK(r.bytes_hashed == 0);
+    CHECK(calls->held + calls->reopen + calls->data + calls->read == 0);
+    REQUIRE(built);
+    CHECK(owner.expired());
+    CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired); // no worker holds it
+    slot.release();
+    CHECK(slot_recovered(slot)); // and a later call completes on it
+
+    // Any other exception from the setup is contained the same way.
+    const auto other = hash_file_handle_setup_for_test(
+        slot, []() -> std::unique_ptr<HandleHashOps> { throw std::runtime_error("setup"); }, 100, kNeverHit, nullptr);
+    CHECK(other.status == BoundedStatus::Rejected);
+}
+
+TEST_CASE("a setup that returns no ops answers Rejected", "[win_file_hash][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    const auto r = hash_file_handle_setup_for_test(
+        slot, []() -> std::unique_ptr<HandleHashOps> { return nullptr; }, 100, kNeverHit, nullptr);
+    CHECK(r.status == BoundedStatus::Rejected);
+    CHECK(r.hex.empty());
+    CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired);
+    slot.release();
+
+    // A setup that does build ops runs the same call as the plain seam.
+    auto calls = std::make_shared<Calls>();
+    const auto ok = hash_file_handle_setup_for_test(
+        slot, [&calls] { return counted_ops(calls, regular_file(0)); }, 100, kNeverHit, nullptr);
+    CHECK(ok.status == BoundedStatus::Completed);
+    CHECK(ok.outcome == HandleHashOutcome::ok);
+    CHECK(calls->held == 1);
 }
 
 TEST_CASE("the ops, and so the handles, are destroyed on the worker thread before the slot is freed",

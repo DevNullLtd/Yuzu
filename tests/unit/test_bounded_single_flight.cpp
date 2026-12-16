@@ -1,7 +1,7 @@
 /**
  * test_bounded_single_flight.cpp -- yuzu::agent::SingleFlightSlot, detail::bounded_single_flight,
  * the BoundedStatus mapping (bounded_status.hpp) and the Net* page loop
- * yuzu::agent::win::detail::drain_net_pages (win_bounded_run.hpp).
+ * yuzu::agent::win::detail::drain_net_pages and contained_setup (win_bounded_run.hpp).
  *
  * The driver is instantiated in THIS image with test-owned static slots (a slot must outlive any
  * abandoned worker). Ordering comes from promises and the slot's waiter count, every gate is
@@ -31,6 +31,8 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -46,6 +48,7 @@ using yuzu::agent::BoundedStatus;
 using yuzu::agent::SingleFlightSlot;
 using yuzu::agent::SlotWait;
 using yuzu::agent::detail::bounded_single_flight;
+using yuzu::agent::win::detail::contained_setup;
 using yuzu::agent::win::detail::drain_net_pages;
 using yuzu::agent::win::detail::Drained;
 using yuzu::agent::win::detail::kMaxNetPages;
@@ -491,4 +494,27 @@ TEST_CASE("drain_net_pages keeps earlier pages when a later one fails",
     CHECK_FALSE(r.truncated);
     CHECK_FALSE(r.no_progress);
     CHECK(calls == 2);
+}
+
+TEST_CASE("contained_setup returns what the setup made", "[bounded_os_call][agent]") {
+    const auto number = contained_setup([] { return 7; });
+    REQUIRE(number.has_value());
+    CHECK(*number == 7);
+
+    // A move-only result passes through, and a null one is still a value (the caller judges it).
+    const auto owner = contained_setup([] { return std::make_unique<int>(9); });
+    REQUIRE(owner.has_value());
+    REQUIRE(*owner != nullptr);
+    CHECK(**owner == 9);
+    const auto none = contained_setup([] { return std::unique_ptr<int>{}; });
+    REQUIRE(none.has_value());
+    CHECK(*none == nullptr);
+}
+
+TEST_CASE("contained_setup answers nullopt for std::bad_alloc and for any other exception",
+          "[bounded_os_call][agent]") {
+    CHECK_FALSE(contained_setup([]() -> int { throw std::bad_alloc(); }).has_value());
+    CHECK_FALSE(contained_setup([]() -> int { throw std::runtime_error("setup"); }).has_value());
+    CHECK_FALSE(contained_setup([]() -> int { throw 5; }).has_value());
+    static_assert(noexcept(contained_setup([]() -> int { throw 5; })));
 }
