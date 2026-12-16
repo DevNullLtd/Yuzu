@@ -2666,7 +2666,11 @@ read "What can still be lost" below before you rely on it.
   minutes of its last replay waits `min(30 minutes, 30 s * 2^rounds)` more, and a report of that agent
   that gets through resets the rounds. A row of an agent that has been asked to replay and has been
   quiet for 30 minutes is deleted. This build records the rows and counts them; it does not yet
-  send an agent a `hold` or a `replay` signal, so no agent is asked to send anything yet.
+  send an agent a `hold` or a `replay` signal, so no agent is asked to send anything yet, and
+  nothing yet deletes a row of an agent that is still owed (not when its session ends, not when it
+  reconnects): in this build `yuzu_gw_guardian_owed_agents` only rises, and
+  `yuzu_gw_guardian_owed_oldest_age_seconds` grows, until the gateway node restarts. Do not alert on
+  either yet.
 - **Held, not dropped.** A forward waits while the Guardian lane has no free slot, while the
   breaker does not allow it, and while its own agent has a forward in flight. The gate allows a send
   when the breaker is closed or half open, and never while it is open. With several upstream
