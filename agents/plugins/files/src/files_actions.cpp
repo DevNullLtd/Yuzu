@@ -49,6 +49,8 @@
 #include "filesystem_posix_names.hpp"
 #include "filesystem_search_dir.hpp"
 #include "files_actions.hpp"
+#include "file_search_os.hpp"      // os_normalise_root, the front door's injected normaliser
+#include "file_search_request.hpp" // judge_action_path
 #include <atomic_file_write.hpp> // yuzu::shared::write_file_atomic
 #include <local_path_policy.hpp> // yuzu::shared::local_path: UNC / device / non-fixed-drive refusal
 #include <wire_utf8.hpp>         // yuzu::shared::scrub_wire_bytes
@@ -965,6 +967,15 @@ yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::strin
 
 #endif
 
+// The path front door (judge_action_path), ahead of any filesystem call of the seven direct content and write
+// actions. True when the path was refused; the refusal row is then written.
+[[nodiscard]] bool front_door_refuses(yuzu::CommandContext& ctx, std::string_view path, std::string_view base_dir) {
+    const auto judged = yuzu::file_search::judge_action_path(path, base_dir, &yuzu::file_search::os_normalise_root);
+    if (!judged)
+        ctx.write_output(std::format("error|{}", judged.error()));
+    return !judged.has_value();
+}
+
 #ifdef _WIN32
 // Can the directory be listed? The walker's can_enter probe on Windows: a directory_iterator open, which is what the walk would do next.
 bool can_enter_win(const fs::path& dir) {
@@ -1386,6 +1397,8 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
+        if (front_door_refuses(ctx, path, base_dir))
+            return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {
             ctx.write_output("error|path is not accessible or outside allowed base directory");
@@ -1506,6 +1519,8 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
+        if (front_door_refuses(ctx, path, base_dir))
+            return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {
             ctx.write_output("error|path is not accessible or outside allowed base directory");
@@ -2479,6 +2494,8 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
+        if (front_door_refuses(ctx, path, base_dir))
+            return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {
             ctx.write_output("error|path is not accessible or outside allowed base directory");
@@ -2586,6 +2603,8 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
+        if (front_door_refuses(ctx, path, base_dir))
+            return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {
             ctx.write_output("error|path is not accessible or outside allowed base directory");
@@ -2734,6 +2753,8 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
+        if (front_door_refuses(ctx, path, base_dir))
+            return 1;
         bool create = (params.get("create", "false") == "true");
         bool overwrite = (params.get("overwrite", "false") == "true");
 
@@ -2795,6 +2816,8 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
+        if (front_door_refuses(ctx, path, base_dir))
+            return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {
             ctx.write_output("error|path is not accessible or outside allowed base directory");
@@ -2859,6 +2882,8 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
+        if (front_door_refuses(ctx, path, base_dir))
+            return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {
             ctx.write_output("error|path is not accessible or outside allowed base directory");

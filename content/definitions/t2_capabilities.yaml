@@ -273,7 +273,8 @@ spec:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts access to files within this directory.
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
         validation:
           maxLength: 4096
 
@@ -400,7 +401,8 @@ spec:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts access to files within this directory.
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
         validation:
           maxLength: 4096
 
@@ -506,7 +508,8 @@ spec:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts access to files within this directory.
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
         validation:
           maxLength: 4096
 
@@ -599,7 +602,8 @@ spec:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts access to files within this directory.
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
         validation:
           maxLength: 4096
 
@@ -693,7 +697,8 @@ spec:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts access to files within this directory.
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
         validation:
           maxLength: 4096
 

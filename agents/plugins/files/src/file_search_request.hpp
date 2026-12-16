@@ -32,6 +32,7 @@
 #pragma once
 
 #include <file_search_query.hpp>
+#include <local_path_policy.hpp>
 
 #include "file_search_rows.hpp"
 
@@ -160,6 +161,32 @@ struct Request {
 
 /// The root normaliser of an OS: the POSIX rule above, or the Windows one in file_search_win_rules.hpp.
 using RootNormaliser = std::expected<std::string, RequestError> (*)(std::string_view);
+
+/// The path front door of the direct content and write actions. Lexical and pure: both spellings go through the
+/// OS's root normaliser (so a relative or empty text, a NUL, a doubled separator and a `.` or `..` component are
+/// refused, and one trailing separator is dropped), and a `base_dir` must hold the path on a component boundary,
+/// compared byte for byte (a case or normalisation variant of the base is outside it). Answers the normalised
+/// path, or the refusal token.
+[[nodiscard]] inline std::expected<std::string, std::string_view>
+judge_action_path(std::string_view path, std::string_view base_dir, RootNormaliser normalise) {
+    // `\\?\C:\...`, the Windows long-path spelling of a drive path, names that drive path.
+    const auto plain = [](std::string_view p) {
+        if (p.starts_with("\\\\?\\") && yuzu::shared::local_path::win_drive_letter(p.substr(4)) != 0)
+            p.remove_prefix(4);
+        return p;
+    };
+    auto target = normalise(plain(path));
+    if (!target)
+        return std::unexpected("bad_path");
+    if (!base_dir.empty()) {
+        const auto base = normalise(plain(base_dir));
+        if (!base)
+            return std::unexpected("bad_base_dir");
+        if (!yuzu::shared::local_path::posix_under_mount(*target, {*base}))
+            return std::unexpected("base_dir_outside");
+    }
+    return std::move(*target);
+}
 
 /// `version` and `product` are the raw filter parameters ("" is none). A filter this call refuses costs no
 /// system call, and one valid filter with kinds other than files is refused too (a directory has no header).

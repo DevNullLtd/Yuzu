@@ -13,3 +13,6 @@
   `find_by_hash` takes `root`, `sha256`, an optional `pattern` and a `cursor`: it walks, slices,
   paces and is approved as `search` is, reports only files with that SHA-256 (4 GiB and 120 seconds
   a file), and names each file it could not judge as a gap.
+  `file_hash`, `read`, `search_content`, `replace`, `delete_lines`, `write_content` and `append`
+  take an absolute `path` and `base_dir` with no `.`, `..` or doubled separator, and compare the
+  two as written (`bad_path`, `bad_base_dir`, `base_dir_outside`).

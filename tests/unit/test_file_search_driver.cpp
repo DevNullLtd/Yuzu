@@ -530,6 +530,60 @@ TEST_CASE("file_search request: a good request is normalised", "[file_search][fi
     CHECK(ok("/a").cursor.empty());
 }
 
+TEST_CASE("file_search request: the path front door holds a direct action to its base_dir",
+          "[file_search][file_search_driver][request]") {
+    static std::vector<std::string> seen; // every text the front door hands its normaliser
+    const RootNormaliser recording = [](std::string_view raw) {
+        seen.emplace_back(raw);
+        return normalise_root(raw);
+    };
+    const auto judge = [&](std::string_view path, std::string_view base) {
+        seen.clear();
+        const auto r = judge_action_path(path, base, recording);
+        return r ? *r : std::string("!") + std::string(r.error());
+    };
+
+    CHECK(judge("/var/log/a", "/var/log") == "/var/log/a");
+    CHECK(seen == std::vector<std::string>{"/var/log/a", "/var/log"}); // the two spellings, nothing else
+    CHECK(judge("/var/log", "/var/log") == "/var/log");
+    CHECK(judge("/var/log/", "/var/log") == "/var/log");
+    CHECK(judge("/var/log/a", "/var/log/") == "/var/log/a");
+    CHECK(judge("/var/log/a", "/") == "/var/log/a");
+    CHECK(judge("/var/log/a", "") == "/var/log/a");
+    CHECK(seen == std::vector<std::string>{"/var/log/a"});
+
+    CHECK(judge("/etc/passwd", "/var/log") == "!base_dir_outside");
+    CHECK(judge("/var", "/var/log") == "!base_dir_outside");
+    CHECK(judge("/var/logbackup/a", "/var/log") == "!base_dir_outside"); // a prefix sibling
+    CHECK(judge("/var/LOG/a", "/var/log") == "!base_dir_outside");       // a case variant
+    CHECK(judge("/caf\xC3\xA9/a", "/cafe\xCC\x81") == "!base_dir_outside"); // NFC against NFD
+
+    for (const std::string_view bad : {std::string_view{}, std::string_view{"var/log"}, std::string_view{"/var/../etc"},
+                                       std::string_view{"/var/./log"}, std::string_view{"/var//log"},
+                                       std::string_view{"/var/log\0x", 10}}) {
+        INFO(bad);
+        CHECK(judge(bad, "") == "!bad_path");
+        CHECK(judge(bad, "/var") == "!bad_path");
+    }
+    CHECK(judge("/var/log", "var") == "!bad_base_dir");
+    CHECK(judge("/var/log", "/var/..") == "!bad_base_dir");
+
+    // Windows: the labels of the two spellings are compared, the long-path prefix before a drive letter dropped.
+    const RootNormaliser windows = &win_rules::normalise_windows_root;
+    CHECK(judge_action_path(R"(C:\Logs\a.txt)", "C:/Logs", windows) == "/C:/Logs/a.txt");
+    CHECK(judge_action_path(R"(\\?\C:\Logs\a.txt)", R"(c:\Logs\)", windows) == "/C:/Logs/a.txt");
+    CHECK(judge_action_path(R"(C:\Logs\a.txt)", R"(\\?\C:\Logs)", windows) == "/C:/Logs/a.txt");
+    CHECK(judge_action_path(R"(C:\Logs\a.txt)", "C:\\", windows) == "/C:/Logs/a.txt");
+    CHECK(judge_action_path(R"(C:\Logs2\a.txt)", "C:/Logs", windows).error() == "base_dir_outside");
+    CHECK(judge_action_path(R"(C:\logs\a.txt)", "C:/Logs", windows).error() == "base_dir_outside");
+    CHECK(judge_action_path(R"(D:\Logs\a.txt)", "C:/Logs", windows).error() == "base_dir_outside");
+    for (const char* bad : {R"(C:\Logs\..\a)", R"(C:\Logs\.\a)", R"(C:a)", R"(\a)", R"(\\server\share\a)",
+                            R"(\\.\C:\a)", R"(C:\a.txt:stream)", R"(C:\a. )"}) {
+        INFO(bad);
+        CHECK(judge_action_path(bad, "", windows).error() == "bad_path");
+    }
+}
+
 TEST_CASE("file_search request: the all-volumes root is accepted alike by both normalisers, near misses are refused",
           "[file_search][file_search_driver][request]") {
     for (const RootNormaliser normalise : {&normalise_root, &win_rules::normalise_windows_root}) {
