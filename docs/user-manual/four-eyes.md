@@ -60,12 +60,15 @@ workflows run by the server) do not write a `denied` audit row: they count the r
 refused `second_person_required` is recorded as a missed occurrence and the schedule moves on;
 one refused `four_eyes_state_unknown` is retried with back-off, as for a secret-store outage, until
 the state can be read. A workflow that is already running when four-eyes turns on stops at its
-first refused step, whatever that step's `onFailure` says, and the steps before it stay applied;
-the steps after it are not sent and are recorded `skipped` with the refusal's reason token. A step
-refused `four_eyes_state_unknown` is retried first, as its retry count allows, and stops the run
-only if it is still refused. The dashboard route `POST /api/workflows/{id}/execute` answers a run
-stopped this way with the refusal (`403` or `500`, with `error.reason` and `error.execution_id`)
-and an error toast, not the started-run answer.
+first refused step that stays refused, whatever that step's `onFailure` says, and the steps before it
+stay applied; the steps after it are not sent and are recorded `skipped` with the refusal's reason
+token. A step refused `four_eyes_state_unknown` is retried first, as its retry count allows, and stops
+the run only if it is still refused: a refusal that a retry gets past does not stop the run. The
+dashboard route `POST /api/workflows/{id}/execute` answers a run stopped this way with the refusal and
+an error toast, not the started-run answer: `403` or `500` (with `error.reason` and
+`error.execution_id`) when nothing had been sent, and `200` with `status: "incomplete"`, the `reason`
+and a message when an earlier step had been sent. The second answer carries no retry hint: the earlier
+steps stay applied, and running the workflow again repeats them.
 
 ### Device quarantine
 

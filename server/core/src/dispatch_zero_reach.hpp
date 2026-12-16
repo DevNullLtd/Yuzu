@@ -90,13 +90,18 @@
 //     a retry hint (5000 ms). command_routes.cpp, server.cpp and
 //     workflow_routes.cpp answer with no `reason`; command_routes.cpp and
 //     server.cpp also carry no `retry_after_ms`; dashboard_routes.cpp keeps a
-//     plain message. The retryable flag below follows the MCP site.
+//     plain message. The retryable flag below follows the MCP site. (The one cause
+//     workflow_routes.cpp's workflow execute route does name is a four-eyes refusal; see
+//     `denied` below.)
 //   - denied (#7114): the classifier reads it first. Of the five legacy cascades,
 //     dashboard_routes.cpp checks `outcome.denied` (the exec console, the Echo re-enable and
 //     purge arms, and the echo-execute and echo.status scan arms) because it runs no pre-send
-//     dry run. mcp_server.cpp (`execute_instruction`) and workflow_routes.cpp (the legacy
-//     execute) read it too, for the refusals the dry run cannot see (ADR-3011); the first runs a
-//     dry run, so any other reason there is only a race. command_routes.cpp (`/api/command`) and
+//     dry run. mcp_server.cpp (`execute_instruction`) and workflow_routes.cpp's instruction
+//     execute route read it too, for the refusals the dry run cannot see (ADR-3011); the first
+//     runs a dry run, so any other reason there is only a race. workflow_routes.cpp's workflow
+//     execute route (`POST /api/workflows/{id}/execute`) reads it for the two four-eyes reasons
+//     ONLY: such a step is audited `denied` and answered with its reason, and the secret
+//     refusals fold into "no agents reached" there. command_routes.cpp (`/api/command`) and
 //     server.cpp's legacy forward read none: `/api/command` builds the command itself and answers
 //     its denial from that build step, through the same wording. See
 //     `ConfinedDispatchOutcome::denied`.

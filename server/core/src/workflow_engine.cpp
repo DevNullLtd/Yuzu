@@ -1330,10 +1330,10 @@ std::expected<std::string, std::string> WorkflowEngine::execute(
             }
 
             if (!step_succeeded && refusal_stop) {
-                // A four-eyes refusal ends the run at this step whatever on_failure says (docs/
-                // user-manual/four-eyes.md "Who sees a refusal"): the steps before it stay applied,
-                // the steps after it are recorded skipped with the refusal's token and never
-                // dispatched. Only reached once the step's retries are spent.
+                // A four-eyes refusal ends the run at this step whatever on_failure says (see
+                // docs/user-manual/four-eyes.md "Who sees a refusal"): the steps before it stay
+                // applied, the steps after it are recorded skipped with the refusal's token and
+                // never dispatched. Only reached once the step's retries are spent.
                 spdlog::warn("WorkflowEngine: step {} (execution {}) was refused ({}); skipping the "
                              "remaining steps whatever its on_failure policy says",
                              step.index, exec_id, *refusal_stop);

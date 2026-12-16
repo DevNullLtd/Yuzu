@@ -5978,7 +5978,11 @@ plugin or action. Nothing is stored. Audit `policy_fragment.create / denied`, de
 **Response (401) / (403):** the caller's session could not be resolved (`reason=unauthenticated`), or
 the caller is not authorised for an instruction the fragment names (`reason=instruction_not_authorized`,
 with the dispatch check's own reason as `dispatch_reason=<token>`). The body is the A4 error envelope;
-nothing is stored.
+nothing is stored. The `403` carries the dispatch refusal's token in `error.reason` (`second_person_required`
+while four-eyes is enforcing, `forbidden`, `approval_required`, `kill_switched`, ...) when the check gave one.
+The `503` for a check that could not be answered (an unreadable RBAC, kill-switch or four-eyes state) carries
+`error.reason` `authorization_unavailable`; the `503` for a server defect (no authoriser wired, an answer with no
+plugin and action) carries none. `POST /api/policy-fragments/{id}/reapprove` answers the same way.
 
 **Response (403), Forensics:Read required:** a fragment whose `check`, `fix` or `postCheck` instruction runs an
 action of a Forensics-tier plugin is stored only for a caller who holds the global `Forensics:Read` permission (an
@@ -8146,8 +8150,21 @@ retry sleep. A step refused at send time by four-eyes (`second_person_required`,
 `four_eyes_state_unknown` once its retries are spent) stops the run whatever its `onFailure` says:
 the later steps are not sent and are recorded `skipped` with the reason token, the route writes one
 `workflow.execute` `denied` row (`reason=<token> (execution_id=<id>)`) instead of `success`, and it
-answers `403` (`500` for `four_eyes_state_unknown`) with `error.reason`, `error.execution_id` and an
-error toast instead of `202`. If a step throws, the engine closes the execution `failed`, marks its remaining steps
+does not answer `202`. The answer depends on whether the run had already sent anything:
+
+- **Nothing sent before the refusal** (the refused step is the first to send): `403` for
+  `second_person_required` (`retry_after_ms` `null`) or `500` for `four_eyes_state_unknown`
+  (`retry_after_ms` `5000`), as an A4 error with `error.reason`, `error.execution_id`,
+  `error.remediation`, `error.correlation_id` and an error toast.
+- **An earlier step, or an earlier foreach item, was already sent:** `200` with
+  `{"execution_id": "<id>", "status": "incomplete", "reason": "<token>", "message": "<text>"}`, a warning
+  toast and no `retry_after_ms`. The earlier steps stay applied, and running the workflow again repeats
+  them, so this answer is not retryable; the `message` says so. The dashboard shows the message and reloads
+  its run list.
+
+In both cases `execution_id` names a run you can read with `GET /api/workflow-executions/{id}` (the
+refused step `failed`, the later steps `skipped` with the token). A refusal that a retry of the same step
+got past, or that a later attempt replaced with a different failure, is not answered as a refusal. If a step throws, the engine closes the execution `failed`, marks its remaining steps
 `skipped`, and the request fails with the server's generic `500` (an empty body). The close is one
 write, tried once more with a longer lease when the first fails; if both fail the row stays
 `running` (counted on `yuzu_server_workflow_finalize_failed_total`; see "A workflow run left
@@ -16780,8 +16797,8 @@ one `policy.create` audit row (`denied` or `error`, detail `reason=<token>` and,
   - `duplicate item id in bundle: '<item_id>' (compensated N/M item(s))` — two documents in the bundle were assigned the same item id (by their `install_fn` delegate). Detected before any database interaction; this condition is deterministic, so a retry with the same bundle always fails the same way — never retry, fix the bundle instead. The `(compensated N/M item(s))` suffix (#3481, gov Gate 6) is appended whenever a compensation attempt actually ran (the real REST route always supplies `compensate_fn`, so in practice this always appears here) — `N == M` means every already-installed item was cleaned up; `N < M` means a residual orphan needs manual/operator cleanup (see the compensation metric below).
   - `idempotency key already used with a different request body` (#3481) — the `Idempotency-Key` header matches a prior install whose `yaml_bundle` differs from this request's. Use a fresh key for a genuinely new install.
   - `Idempotency-Key header too long (max 200 characters)` (#3481) — rejected before the store is touched; not audited (see below).
-- `403 Forbidden` — no document installed and at least one `PolicyFragment` was refused because the installer may not run an instruction it names (and none was unavailable). The message starts `no items installed:` and lists every document's reason.
-- `503 Service Unavailable` — no document installed and the installer's authority over a `PolicyFragment`'s instruction could not be checked: `retry_after_ms` 5000 when the instruction store, or the RBAC or plugin-configuration store behind a refusal, could not be read; `retry_after_ms` `null` when no authoriser is wired or it answered with no plugin and action (a server defect a retry cannot clear, which wins when both occur in one bundle). Or the product pack store is unreachable (down/unmigrated) or a database error occurred persisting the pack. The response body carries only a generic `"service unavailable"` message; the specific database error is logged server-side, never echoed to the caller (migrated store — ADR-0054, mirrors `sw_deploy_client_message`/`device_token_client_message`'s established rationale for not leaking `PQerrorMessage()` fragments). Sibling-store items already installed before this failure are compensated (rolled back) on a best-effort basis; see `yuzu_server_product_pack_install_compensation_total` in the metrics reference.
+- `403 Forbidden` — no document installed and at least one `PolicyFragment` was refused because the installer may not run an instruction it names (and none was unavailable). The message starts `no items installed:` and lists every document's reason. `error.reason` is the dispatch refusal's token for the first fragment refused (`second_person_required` while four-eyes is enforcing, `forbidden`, ...), and is absent when none named one.
+- `503 Service Unavailable` — no document installed and the installer's authority over a `PolicyFragment`'s instruction could not be checked: `retry_after_ms` 5000 when the instruction store, or the RBAC or plugin-configuration store behind a refusal, could not be read, with `error.reason` `authorization_unavailable`; `retry_after_ms` `null` and no `error.reason` when no authoriser is wired or it answered with no plugin and action (a server defect a retry cannot clear, which wins when both occur in one bundle). Or the product pack store is unreachable (down/unmigrated) or a database error occurred persisting the pack. The response body carries only a generic `"service unavailable"` message; the specific database error is logged server-side, never echoed to the caller (migrated store — ADR-0054, mirrors `sw_deploy_client_message`/`device_token_client_message`'s established rationale for not leaking `PQerrorMessage()` fragments). Sibling-store items already installed before this failure are compensated (rolled back) on a best-effort basis; see `yuzu_server_product_pack_install_compensation_total` in the metrics reference.
 - Both the `400` and `503` bodies use the standard **A4 error envelope** (`{"error": {"code", "message", "correlation_id", ...}, "meta": {"api_version": "v1"}}`, see [JSON Envelope](#json-envelope) above). **Breaking change (ADR-0054):** pre-migration, a rejected install returned a bare `{"error": "<message>"}` body — a client parsing that flat shape (rather than treating the body as opaque diagnostic text) must switch to reading `error.message`.
 
 **Audit:** Emits `product_pack.install` with `result=success` and `target_id=<pack-id>` on an accepted install OR an idempotent replay, or, with `target_type=ProductPack`, empty `target_id` and the rejection message in `detail`, `result=error` when the install failed because a store or the authorisation check could not answer (a `503`) and `result=denied` on any other rejection that reaches `ProductPackStore::install()` — this covers every `400`/`503` above **except** an oversized `Idempotency-Key` header, which is rejected before `install()` is ever called and is not audited, the same pre-existing convention this endpoint uses for a malformed request body or an unavailable store (see `audit-log.md`). On a partial success (#3479), the `success` row's `detail` additionally carries `"<failed>/<total> item(s) failed to install"` — an auditor doesn't need to re-fetch the response body to know a partial failure occurred, only its count; the specific per-item reasons live in the response body only.
