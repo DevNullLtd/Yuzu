@@ -134,9 +134,9 @@ edge being intact, and it is not the agent probed later.
 - When the breaker closed after the fault was undone, and whether the breaker's timers are the values the
   run used (the code defaults above are cited; the rig's configuration was not read back from the running
   gateway).
-- The two-replica run (#7082), the refusal positive control, the H7 control and lost-command repeat, the
-  early-harness runs on the corrected clock, and the off-host archive of the CSV inputs: all **not** covered
-  here and still open on #7051.
+- The two-replica run (#7082), the H7 control and lost-command repeat, the early-harness runs on the corrected
+  clock, and the off-host archive of the CSV inputs: all **not** covered here and still open on #7051. The refusal
+  positive control was done once since (`ws13-0-refusal-positive-control.md`; one run, not a capacity result).
 
 ## Raw data
 
@@ -158,4 +158,4 @@ rig script and `haproxy.cfg` were run from repository commit `d164a588b7` on bra
 
 A 16-character prefix detects an accidental swap and is not a tamper-evident chain. **No off-host copy of the
 CSV inputs is kept or promised by this record**, so the figures above cannot be re-derived from the repository
-alone. #7051's archive-with-manifest item stays open.
+alone. A same-machine archive with a per-file manifest was made on 2026-12-16 (`ws13-0-run-data-archive.md`); there is still no off-host copy, and #7051's archive item stays open.
