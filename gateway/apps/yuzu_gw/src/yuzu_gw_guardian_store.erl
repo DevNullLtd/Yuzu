@@ -16,15 +16,18 @@
 %%%   process admits for that agent at a time, which is how the gateway calls it
 %%%   (the agent's own process).
 %%% - Three bounds, checked in this order: per agent (`agent_full'), node-wide
-%%%   entry count (`queue_full') and node-wide payload bytes (`bytes_full').
+%%%   entry count (`queue_full') and node-wide frame bytes (`bytes_full').
 %%%   A refusal NEVER evicts or alters a held entry and leaves every counter as it
 %%%   found it. The bounds are reserved with atomic counters before the row is
 %%%   written, so the stored totals never exceed a bound; under concurrent
 %%%   admission a refusal may come marginally early (a concurrent admission that
 %%%   is itself about to be refused briefly holds a reservation).
-%%% - Bytes are payload bytes: the size of the frame's `payload' binary, or the
-%%%   external size of the frame when it has none (`frame_bytes/1'). The other
-%%%   frame fields are small and are not counted.
+%%% - Bytes are the external size of the WHOLE stored frame (`frame_bytes/1'),
+%%%   never the size of one field. The frame is the agent's CommandResponse
+%%%   verbatim, the forward RPC carries all of it, and an agent controls every
+%%%   field (output and error as much as the payload), so counting only the
+%%%   payload would let an agent hold more than the byte bound. The frame is not
+%%%   stripped before admission: frames are held unaltered.
 %%% - `take/1' marks an entry in flight and returns it; the entry STAYS in the
 %%%   table. `release/2' clears the mark and records a new attempts counter
 %%%   (the entry is to be retried). `delete/1' removes the entry (delivered, or
@@ -44,7 +47,7 @@
 %%% read once, when the table is created, through yuzu_gw_env:env_int/4 (an
 %%% invalid value is logged and replaced by its default):
 %%%   guardian_hold_max            entries, node-wide        250000   (1000 .. 1000000)
-%%%   guardian_hold_max_bytes      payload bytes, node-wide  256 MiB  (1 MiB .. 1 GiB)
+%%%   guardian_hold_max_bytes      frame bytes, node-wide    256 MiB  (1 MiB .. 1 GiB)
 %%%   guardian_hold_max_per_agent  entries per agent         512      (16 .. 10000)
 %%%   guardian_hold_ttl_ms         hold time to live         600000   (10000 .. 600000)
 %%%
@@ -213,7 +216,7 @@ scan() ->
                                 [{is_integer, '$1'}], ['$_']}]),
     [row_entry(R) || R <- lists:keysort(1, Rows)].
 
-%% @doc The node-wide entry count and payload byte total.
+%% @doc The node-wide entry count and frame byte total.
 -spec counts() -> #{count := non_neg_integer(), bytes := non_neg_integer()}.
 counts() ->
     case ets:lookup(?TABLE, meta) of
@@ -256,11 +259,9 @@ ttl_ms() ->
 expired(AdmittedMs, NowMs) ->
     NowMs - AdmittedMs >= ttl_ms().
 
-%% @doc The bytes a frame counts against the byte bound: the size of its
-%% `payload' binary (atom or binary key), else its external size.
+%% @doc The bytes a frame counts against the byte bound: the external size of
+%% the whole frame, whatever fields it carries.
 -spec frame_bytes(term()) -> non_neg_integer().
-frame_bytes(#{payload := P}) when is_binary(P) -> byte_size(P);
-frame_bytes(#{<<"payload">> := P}) when is_binary(P) -> byte_size(P);
 frame_bytes(Frame) -> erlang:external_size(Frame).
 
 %%%===================================================================

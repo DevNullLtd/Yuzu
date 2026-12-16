@@ -2671,7 +2671,7 @@ environment variable and no shipped `sys.config` entry; the defaults apply when 
 | Key | Default | Valid range | Meaning |
 |---|---|---|---|
 | `guardian_hold_max` | 250,000 | 1,000 to 1,000,000 | Held events for the whole node |
-| `guardian_hold_max_bytes` | 256 MiB | 1 MiB to 1 GiB | Payload bytes held for the whole node |
+| `guardian_hold_max_bytes` | 256 MiB | 1 MiB to 1 GiB | Bytes held for the whole node, counted as the full size of each stored frame (every field the agent sent, not the payload alone) |
 | `guardian_hold_max_per_agent` | 512 | 16 to 10,000 | Held events for one agent |
 | `guardian_hold_ttl_ms` | 600,000 (10 minutes) | 10,000 to 600,000 | How long an event may stay held before it ends as `lost{reason="ttl"}` |
 | `guardian_forward_max_inflight` | 50 | 1 to 50 | Forwards in flight; it can only lower the limit, so the 61 streams set aside for the lanes that take no permit do not change |
@@ -6186,7 +6186,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards put back in a queue after the upstream process restarted. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Superseded by `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now |
-| `yuzu_gw_guardian_forward_held_bytes` | gauge | Payload bytes held now |
+| `yuzu_gw_guardian_forward_held_bytes` | gauge | Bytes held now (the full size of each held frame) |
 | `yuzu_gw_guardian_forward_oldest_age_seconds` | gauge | Age of the oldest held forward |
 | `yuzu_gw_guardian_forward_window` | gauge | The live number of Guardian forwards allowed in flight (the drain window) |
 | `yuzu_gw_session_limit_rejected_total` | counter | Registrations refused because one connection already holds the configured number of agent sessions, pending plus live (`max_sessions_per_connection`, default 8). Unlabelled, created at 0 at start. A `Register` over the cap is answered `UNAVAILABLE` (14); a `Subscribe` over the cap is also answered `UNAVAILABLE` (14) and is counted the same. A stock agent holds one session per connection (INFERRED), so a rise points to an L4 balancer, forwarder or client that carries several agents on one connection; see "Per-connection session cap" under Configuration. |

@@ -260,7 +260,7 @@ peer node) or because it is a histogram; every other family exists from start.
 | `yuzu_gw_guardian_forward_recovered_total` | counter | | Held Guardian events put back in a queue after the upstream process restarted |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | `reason` | Superseded by `yuzu_gw_guardian_forward_lost_total`. Kept and created at 0 (`circuit_open`, `at_capacity`) so existing dashboards do not break; no longer incremented |
 | `yuzu_gw_guardian_forward_held` | gauge | | Guardian events held now |
-| `yuzu_gw_guardian_forward_held_bytes` | gauge | | Payload bytes held now |
+| `yuzu_gw_guardian_forward_held_bytes` | gauge | | Bytes held now (the full size of each held frame) |
 | `yuzu_gw_guardian_forward_oldest_age_seconds` | gauge | | Age of the oldest held Guardian event |
 | `yuzu_gw_guardian_forward_window` | gauge | | The live number of Guardian forwards allowed in flight (the drain window, at most 50) |
 | `yuzu_gw_heartbeat_rejected_total` | counter | `reason` | Heartbeats refused for want of a usable session binding |
