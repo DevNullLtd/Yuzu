@@ -77,11 +77,15 @@
 -type id() :: term().
 -type entry() :: {id(), non_neg_integer()}.
 
+%% Due time of an agent with no backoff: before every possible reading of
+%% erlang:monotonic_time/1, which may be negative.
+-define(READY, -4611686018427387904).
+
 -record(ag, {
     fifo     :: queue:queue(entry()),
     inflight = none :: none | entry(),
     fails    = 0 :: non_neg_integer(),
-    due      = 0 :: integer(),
+    due      = ?READY :: integer(),
     loc      = none :: none | ring | waiting
 }).
 
@@ -187,7 +191,7 @@ done(AgentId, Outcome, #gq{agents = Agents, ids = Ids} = Q)
     case Agents of
         #{AgentId := #ag{inflight = {Id, _}} = Ag0} ->
             Ag1 = case Outcome of
-                      delivered -> Ag0#ag{inflight = none, fails = 0, due = 0};
+                      delivered -> Ag0#ag{inflight = none, fails = 0, due = ?READY};
                       retired   -> Ag0#ag{inflight = none}
                   end,
             Q1 = Q#gq{ids = maps:remove(Id, Ids), inflight_n = Q#gq.inflight_n - 1},

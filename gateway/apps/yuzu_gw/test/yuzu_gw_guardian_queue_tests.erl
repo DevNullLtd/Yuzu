@@ -333,3 +333,12 @@ an_agent_in_backoff_emptied_by_remove_is_forgotten_when_due_test() ->
     {ok, _, Due, Q2} = yuzu_gw_guardian_queue:retry(a, 0, Q1),
     {ok, a, Q3} = yuzu_gw_guardian_queue:remove(1, Q2),
     ?assertEqual(empty, yuzu_gw_guardian_queue:next(Due, Q3)).
+
+a_negative_monotonic_clock_offers_a_new_agent_at_once_test() ->
+    %% erlang:monotonic_time/1 may be negative; a fresh agent is ready at any reading
+    Now = -123456789,
+    {queued, Q0} = yuzu_gw_guardian_queue:put(a, 1, 0, Now, q()),
+    {ok, a, 1, 0, Q1} = yuzu_gw_guardian_queue:next(Now, Q0),
+    {ok, Q2} = yuzu_gw_guardian_queue:done(a, delivered, Q1),
+    {queued, Q3} = yuzu_gw_guardian_queue:put(a, 2, 0, Now, Q2),
+    ?assertMatch({ok, a, 2, 0, _}, yuzu_gw_guardian_queue:next(Now, Q3)).
