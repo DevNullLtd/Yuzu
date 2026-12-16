@@ -6,7 +6,6 @@
 #include <yuzu/agent/bounded_store.hpp>
 
 #include "bounded_store_seam.hpp"
-#include "bounded_store_seam.hpp"
 #include "bounded_store_worker.hpp"
 
 #include <algorithm>
@@ -54,8 +53,11 @@ struct Connection {
 
 using Worker = detail::StoreWorker<Connection>;
 
+/// Clamped: a huge deadline would overflow the clock and read as already spent.
 std::chrono::steady_clock::time_point from_now(std::chrono::milliseconds deadline) {
-    return std::chrono::steady_clock::now() + deadline;
+    constexpr std::chrono::milliseconds longest = std::chrono::hours{24 * 365};
+    return std::chrono::steady_clock::now() +
+           std::clamp(deadline, std::chrono::milliseconds::zero(), longest);
 }
 
 /// SQLite calls this on the worker while a statement runs; non-zero ends the statement.
@@ -118,7 +120,8 @@ int open_on_worker(Connection& connection, const std::atomic<bool>& abandoned,
     // would open a shorter path than the one given.
     if (path.empty() || path.find('\0') != std::string::npos)
         return SQLITE_CANTOPEN;
-    const int flags = SQLITE_OPEN_READWRITE | (options.create ? SQLITE_OPEN_CREATE : 0) |
+    const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX |
+                      (options.create ? SQLITE_OPEN_CREATE : 0) |
                       (options.no_follow ? SQLITE_OPEN_NOFOLLOW : 0);
     sqlite3* raw = nullptr;
     const int rc = sqlite3_open_v2(path.c_str(), &raw, flags, nullptr);
@@ -284,7 +287,9 @@ void run_statement(sqlite3* db, const std::string& sql, const std::vector<StoreV
 
 struct BoundedStore::Impl {
     std::shared_ptr<Worker> worker;
-    std::shared_ptr<std::atomic<int>> close_rc = std::make_shared<std::atomic<int>>(SQLITE_OK);
+    /// What CloseDb stores; never SQLITE_OK before it has run.
+    std::shared_ptr<std::atomic<int>> close_rc =
+        std::make_shared<std::atomic<int>>(SQLITE_INTERNAL);
     std::shared_ptr<const detail::StoreHooks> hooks; ///< set only through the test seam
 
     ~Impl() {
@@ -417,10 +422,6 @@ BoundedStoreSeam::exit_waiter_for_test(const BoundedStore& store) {
 int BoundedStoreSeam::live_workers_for_test() {
     return g_live_store_workers.load();
 }
-
-} // namespace detail
-
-namespace detail {
 
 void BoundedStoreSeam::set_hooks_for_test(BoundedStore& store, StoreHooks hooks) {
     store.impl_->hooks = std::make_shared<const StoreHooks>(std::move(hooks));

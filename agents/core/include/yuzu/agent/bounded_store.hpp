@@ -71,6 +71,7 @@ struct StoreOpenOptions {
     int busy_timeout_ms = 0;
 };
 
+/// A zero cap admits no row: a statement that has one answers truncated.
 struct StoreLimits {
     std::size_t max_rows = 0;
     std::size_t max_bytes = 0; ///< text and blob bytes, plus 8 per integer

@@ -606,3 +606,13 @@ TEST_CASE("bounded store: at the abandoned cap open answers Abandoned", "[bounde
     CHECK(Seam::abandoned_workers_for_test() == 0);
     BoundedStore again = scratch.opened(scratch.path("a.db"));
 }
+
+TEST_CASE("bounded store: the longest deadline is not an already spent one",
+          "[bounded_store][agent]") {
+    Scratch scratch;
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
+    const StoreResult result =
+        store.exec("SELECT 1", {}, kAll, std::chrono::milliseconds::max());
+    CHECK(result.status == BoundedStatus::Completed);
+    CHECK(result.rows.size() == 1);
+}
