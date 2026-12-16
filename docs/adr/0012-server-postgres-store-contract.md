@@ -708,8 +708,9 @@ by SQL in this class, so the state change and its `four_eyes.enabled` / `four_ey
 abort together and no per-store class gained a cross-schema method. As with the other owners it is correct
 only because `ApprovalManager` and `AuditStore` share ONE pool/database (ADR-0006): a split fails the
 statement closed and changes nothing. `ApprovalManager` itself never reads or writes the table. Migration v6
-adds a trigger on the table that refuses a direct SQL turn-off, a delete of an on row, and any `TRUNCATE`
-unless the transaction set `yuzu.four_eyes_transition`, which `transition` does; it is a guard against an
+adds a trigger on the table that refuses a direct SQL turn-off and a delete of an on row unless the
+transaction set `yuzu.four_eyes_transition`, which `transition` does, and refuses any `TRUNCATE` whatever the
+setting; it is a guard against an
 accidental edit, not tamper-proof (ADR-1009, "What P1 records as residual"). There is one refresh thread
 (`four_eyes_state.refresh`, a `ReplicaSafe` row in `background_jobs.hpp`), started in `run()` and joined in
 `stop()`.

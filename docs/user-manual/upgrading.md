@@ -23,8 +23,8 @@ Even with the flag off, three things change for every server:
 
 * **Two schema migrations on the approval store.** v5 adds the table `approval_manager.four_eyes_state`
   (one row, absent until four-eyes is first turned on, and an absent row reads as off). v6 adds a trigger on
-  it that refuses a direct SQL `UPDATE` or `DELETE` that turns four-eyes off, and any `TRUNCATE`, unless the
-  transaction set `yuzu.four_eyes_transition`. Both are additive.
+  it that refuses a direct SQL `UPDATE` or `DELETE` that turns four-eyes off unless the transaction set
+  `yuzu.four_eyes_transition`, and refuses any `TRUNCATE` whatever the setting. Both are additive.
 * **An unreadable four-eyes row refuses the start.** At boot the server reads that row. If it cannot be
   read (a missing permission on the `approval_manager` schema, a database that answers too slowly), the
   server exits non-zero and the log line names the database error.
@@ -36,8 +36,9 @@ Even with the flag off, three things change for every server:
 
 A server started **without** the flag against a database whose row says four-eyes is on **refuses to
 start** unless `--four-eyes-acknowledge-disable` is given. Rolling back to a build from before this change
-is not supported while four-eyes is on: that build ignores the row and enforces nothing, and the migration
-runner of that build logs the "database ahead" warning (see [When a server build finds its database ahead of
+is not supported while four-eyes is on: that build ignores the row and enforces nothing. A build that includes
+that warning (#3894 and later) logs the "database ahead" warning from its migration runner; an earlier build
+says nothing (see [When a server build finds its database ahead of
 it](#when-a-server-build-finds-its-database-ahead-of-it-every-postgres-store)). The recovery steps are in
 [four-eyes.md](four-eyes.md#recovery).
 

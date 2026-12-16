@@ -48,7 +48,7 @@ body; the workflow pre-check no longer reports them as a plain `dispatch_denied`
 
 Creating or approving a policy fragment, and installing a product pack, that names a Mutating or
 Destructive instruction is refused `403 second_person_required` at that moment, while four-eyes
-is enforcing, not only when the instruction is later sent. The fragment or pack is not stored.
+is enforcing, not only when the instruction is later sent. The fragment or pack is not stored. If the server cannot read its four-eyes state at that moment (`four_eyes_state_unknown`), authoring answers `503` `authorization_unavailable`, which is retryable, and not a `second_person_required`.
 
 ### Who sees a refusal
 
@@ -99,8 +99,9 @@ approval store's migration v5), so turning it off is a deliberate step the serve
   The error names `--four-eyes-acknowledge-disable`. Start with the flag to keep four-eyes on, or
   with `--four-eyes-acknowledge-disable` to turn it off.
 * With `--four-eyes-acknowledge-disable` the server turns the row off, writes the critical audit
-  row, and only then serves. If either write fails, nothing changes, the row stays on and the
-  server exits non-zero.
+  row, and only then serves. If either write fails the server exits non-zero. A failure before the
+  commit leaves the row on; a failure at the commit itself cannot tell whether it went through,
+  so read the row (see Recovery) before you rely on either answer.
 * If the row cannot be read at start, the server refuses to start. The log line includes the
   database error.
 
@@ -117,8 +118,9 @@ you turn four-eyes off.
 ### A database guard
 
 Migration v6 puts a trigger on `approval_manager.four_eyes_state`. It refuses a direct SQL
-`UPDATE` or `DELETE` that turns four-eyes off, and any `TRUNCATE`, unless the transaction has
-set `yuzu.four_eyes_transition` to `four_eyes_state`, which is what the server's own change does.
+`UPDATE` or `DELETE` that turns four-eyes off, unless the transaction has set
+`yuzu.four_eyes_transition` to `four_eyes_state`, which is what the server's own change does. It
+refuses any `TRUNCATE` always: the setting does not permit it.
 A casual or accidental edit therefore fails loudly instead of switching four-eyes off with no audit
 row. **It is not tamper-proof.** A database role can set the same setting, drop the trigger,
 restore an older backup, or run an older server build, and each of those turns four-eyes off with
@@ -141,7 +143,9 @@ no `four_eyes.disabled` row and no alert. Detecting that is later work.
 
 * The `four_eyes.enabled` and `four_eyes.disabled` critical audit rows (see
   [audit-log.md](audit-log.md)) give the time, the build and `changed_by` of every change the
-  server made. The row itself shows the current state:
+  server made. An audited turn-off records no person: its principal is `system:four-eyes` and its
+  `changed_by` is `boot:acknowledge-disable`. Keep your own change record that names who restarted
+  the server with that option. The row itself shows the current state:
   `SELECT enforcing, since_ms, build, changed_by FROM approval_manager.four_eyes_state`.
 * `yuzu_four_eyes_mandatory` is the per-server answer (1 while that server enforces).
 * `yuzu_server_dispatch_denied_total{reason="second_person_required"}` and the `denied` audit
@@ -149,6 +153,8 @@ no `four_eyes.disabled` row and no alert. Detecting that is later work.
 
 Limits: a server whose flag is on and whose row write failed enforces with no critical row (the
 `YuzuFourEyesStateMismatch` alert is the only trace). A turn-off made in SQL leaves no audit row.
+The guard allows an on-to-on rewrite of the row, so `changed_by`, `since_ms` and `build` on an
+enforcing row are not trustworthy evidence on their own: the audit rows are.
 The gauges come from each server's refresh thread, so they can lag the real state by more than a
 minute. Audit rows are removed when they age out under the audit retention setting (365 days by
 default), so export the `four_eyes.*` rows if they must be kept longer.
@@ -187,14 +193,18 @@ acknowledge option is ignored: unset it.
 refusal. Pick the flag (keep it on) or the acknowledge option (turn it off), as above.
 
 **The server refuses to start: the four-eyes state could not be read.** Read the database error in
-the log line. Typical causes are a missing table (the approval store's migration v5 did not
-run), a missing permission on the `approval_manager` schema, or a database that answers too
-slowly. Fix the cause and start again. Neither flag changes this refusal.
+the log line. Typical causes are a missing permission on the `approval_manager` schema or a
+database that answers too slowly. Fix the cause and start again. Neither flag changes this
+refusal. A missing `four_eyes_state` table is a different failure: the approval store's
+migration did not run, and the server stops earlier with `[PG] Refusing to start: approval
+manager migration/open failed`.
 
 **The acknowledge option failed** (the log says turning the state off, with its audit row,
-failed). Nothing changed and four-eyes is still on. The audit store is the usual cause: check the
-database and the audit store. To keep serving while you fix it, start with
-`--four-eyes-mandatory`.
+failed). The change may or may not have committed: a failure at the commit itself cannot tell.
+Read the row to confirm (`SELECT enforcing FROM approval_manager.four_eyes_state`). The audit
+store is the usual cause: check the database and the audit store. To keep serving while you fix
+it, start with `--four-eyes-mandatory`; that is safe either way, because it keeps four-eyes on
+and turns the row on if it is off.
 
 **A start keeps failing in a loop.** A service manager restarts the server on failure. Under
 systemd, `StartLimitBurst` eventually stops it; under compose, a `restart:` policy keeps going.

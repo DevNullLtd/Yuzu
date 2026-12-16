@@ -100,7 +100,7 @@ struct DispatchCaller {
     /// Decision 5) — deliberately a DISTINCT value from `Ticket` so neither
     /// an audit reader nor a future maintainer can mistake one for the
     /// other. Trust-by-construction, exactly like `system` above: set ONLY
-    /// at these five production sites, closed list —
+    /// at these five production sites, closed list:
     ///   1. `CommandOutboxDelivery::deliver` (`command_outbox_delivery.cpp`,
     ///      WS-3 3.3) — `Ticket` when the outbox occurrence carries a non-empty
     ///      `approval_id`, `None` otherwise. This SUPERSEDES the former
@@ -176,7 +176,7 @@ struct DispatchCaller {
     ///      classification. `BoundRedemption` and `EmergencyContainment` are later four-eyes
     ///      values and are NOT in this enum yet: each arrives with its own stamping site.
     /// `BundleOrchestrator::dispatch()` (`bundle_orchestrator.cpp`) is NOT a
-    /// stamping site — it is a pass-through conduit. MCP `execute_bundle`
+    /// stamping site; it is a pass-through conduit. MCP `execute_bundle`
     /// derives provenance at site 2 above (via `approval_ticket_just_consumed`)
     /// and threads it in as a parameter, same as `principal`/`exec_visible`.
     /// REST `execute_bundle` (`rest_api_v1.cpp`) stamps NOTHING: it threads only

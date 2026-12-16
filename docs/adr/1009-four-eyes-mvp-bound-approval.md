@@ -87,8 +87,9 @@ not touch the dormant half or its tripwire (`test_approval_dormant_code_tripwire
 ### Condition table
 
 Status is as of P1. `met` means true in the tree today. `open (Pn)` means the plan assigns the work to
-that PR and it is not done; nothing below is claimed beyond that. The plan is
-`two-person-integrity-PLAN-FINAL.md`, section 3.4.
+that PR and it is not done; nothing below is claimed beyond that. The conditions and their
+assigned PRs come from section 3.4 of the owner-approved plan, `two-person-integrity-PLAN-FINAL.md`, a local
+planning document that is not in this repository; the `met` rows describe the tree as of P1.
 
 | ADR condition | Status | Where and how |
 |---|---|---|
@@ -152,9 +153,9 @@ These are written here so a reader of this ADR is not told more than the build d
 * **The database writer, a restore, an older build.** The row can be turned off by a database role,
   by restoring a backup from before it was on, or by starting an older build that ignores it. Each
   leaves no `four_eyes.disabled` row and no alert. Migration v6 adds a trigger that refuses a
-  direct SQL `UPDATE` or `DELETE` that turns the row off, and any `TRUNCATE`, unless the
-  transaction has set `yuzu.four_eyes_transition` to `four_eyes_state` (which
-  `FourEyesState::transition` does). It stops an accidental or casual edit. It does not stop a role
+  direct SQL `UPDATE` or `DELETE` that turns the row off, unless the transaction has set
+  `yuzu.four_eyes_transition` to `four_eyes_state` (which `FourEyesState::transition` does), and it
+  refuses any `TRUNCATE` whatever the setting. It stops an accidental or casual edit. It does not stop a role
   that sets the same setting or drops the trigger, a restore, or an older build, and it is not
   tamper-proof. Detection is P10.
 * **One server.** One server is the supported shape (ruling N2 A). A second server started without
