@@ -1208,14 +1208,16 @@ forward_guardian_message(AgentId, ResponseFrame) ->
             ok
     end.
 
-%% A frame over the payload cap is a fault of that agent's build or a hostile peer, so
+%% A frame over the size cap is a fault of that agent's build or a hostile peer, so
 %% it warns (at most once a second, with a count of the lines held back); every other
 %% refusal is a full hold, which the counters and the gauges already show.
 log_guardian_refusal(AgentId, too_large) ->
     yuzu_gw_safe_call:warn_limited(guardian_forward_too_large,
-                                   "Refused a guardian message for ~s: its payload is over ~b bytes",
+                                   "Refused a guardian message for ~s: its payload is over ~b bytes "
+                                   "or the whole frame is over ~b bytes",
                                    [yuzu_gw_env:log_text(AgentId),
-                                    yuzu_gw_guardian_store:max_payload_bytes()]);
+                                    yuzu_gw_guardian_store:max_payload_bytes(),
+                                    yuzu_gw_guardian_store:max_frame_bytes()]);
 log_guardian_refusal(AgentId, Reason) ->
     logger:debug("Refused to hold a guardian message for ~s (~p)",
                  [yuzu_gw_env:log_text(AgentId), Reason]).

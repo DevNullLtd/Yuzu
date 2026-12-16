@@ -2716,14 +2716,18 @@ read "What can still be lost" below before you rely on it.
   The share binds only large frames: an agent's 512 events of ordinary size (a few hundred bytes to a
   few KiB) are far under 1 MiB. Sixteen agents that each hold large reports can still fill a byte
   budget between them; then new events are refused as `bytes_full` until some are delivered.
-- **Frame size cap.** A frame whose `payload` (the serialized Guardian event) is over 128 KiB (131,072
-  bytes) is refused at the moment of arrival, counted lost with reason `too_large`, and never held or
-  accepted: retrying it would only be refused again. The cap is measured on the `payload` field alone.
-  A typical event is well under 1 KiB; the largest one the agent builds from fields it bounds is about
+- **Frame size cap.** The whole report is capped at 128 KiB. A frame is refused at the moment of
+  arrival, counted lost with reason `too_large`, and never held or accepted (retrying it would only be
+  refused again), when its `payload` (the serialized Guardian event) is over 128 KiB (131,072 bytes) or
+  when the encoded frame as a whole, every field included (`output` and `error` too), is over 128 KiB
+  plus 4 KiB (135,168 bytes). The 4 KiB is room for the wrapper around the payload: the agent sets only
+  `plugin`, `action`, `status` and `payload`, and that wrapper measured 168 bytes around an empty
+  payload (`erlang:external_size` of the decoded frame), so a frame at the payload cap is never refused
+  for its wrapper. A typical event is well under 1 KiB; the largest one the agent builds from fields it bounds is about
   66.5 KB, and the registry value and the detail text it does not bound make up the rest of the
   allowance. A `too_large` refusal logs a warning (at most one a second, with the number held back),
-  and is a defect in an agent build or a hostile peer, not a full hold. The other fields of the frame
-  (`output`, `error`) are not measured by the cap; they count against the byte bounds as before.
+  and is a defect in an agent build or a hostile peer, not a full hold. A frame under the cap counts
+  against the byte bounds at its whole encoded size.
 - **The hold is a short shock absorber, not storage for an outage.** It holds a report for at most 10
   minutes and only in the gateway's memory, in order to ride out a busy slot, a failed call or a
   server that is down for a few minutes. A server outage longer than the TTL, or a gateway restart,
@@ -6309,7 +6313,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_accepted_total` | counter | Guardian forwards admitted to the hold store. A refusal at admission is never counted here. Created at 0 |
 | `yuzu_gw_guardian_forward_delivered_total` | counter | Held forwards the server answered as delivered (`acknowledged=true`; not proof that it stored the event), and removed from the store. Created at 0 |
 | `yuzu_gw_guardian_forward_retried_total` | counter | Sends that failed and were held again, by `reason` (`transport`, `timeout`, `status`, `unacknowledged`, `stream_limit`, `crashed`; all created at 0) |
-| `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on, by `reason` (`queue_full`, `bytes_full`, `agent_full`, `too_large`, `unavailable`, `ttl`, `attempts`, `rejected`, `crashed`; all created at 0). The first five are refusals at admission (never accepted), the last four are losses after acceptance: an alert should name its reasons. Any increase means a Guardian event did not reach the server. See "Guardian forward hold" |
+| `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on, by `reason` (`queue_full`, `bytes_full`, `agent_full`, `too_large` (a report over 128 KiB), `unavailable`, `ttl`, `attempts`, `rejected`, `crashed`; all created at 0). The first five are refusals at admission (never accepted), the last four are losses after acceptance: an alert should name its reasons. Any increase means a Guardian event did not reach the server. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards indexed again after the upstream process restarted, in flight or not. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Retired, superseded by `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: wait for 0 before a planned restart |

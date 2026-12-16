@@ -1032,7 +1032,7 @@ metric_specs() ->
             {name, yuzu_gw_guardian_forward_lost_total},
             {labels, [reason]},
             {help, "Guardian forwards the gateway gave up on, by reason: queue_full, "
-                   "bytes_full, agent_full (one agent's entries or its share of the bytes), too_large (a payload over 128 KiB) and unavailable (refused at admission, never "
+                   "bytes_full, agent_full (one agent's entries or its share of the bytes), too_large (a report over 128 KiB: its payload, or the whole frame past 128 KiB plus 4 KiB) and unavailable (refused at admission, never "
                    "accepted), ttl (held too long), attempts (8 counted failures: an "
                    "answered error, a timeout or an unacknowledged answer, counted while some "
                    "upstream call was succeeding and either another agent's forward was "

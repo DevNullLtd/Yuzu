@@ -1448,7 +1448,8 @@ refusals_are_lost_not_accepted() ->
     yuzu_gw_guardian_store:delete_table(),
     application:set_env(yuzu_gw, guardian_hold_max_bytes, 1048576),
     %% 1 MiB is below the 8 MiB minimum: the test seam of ensure_table/2 lowers it
-    ok = yuzu_gw_guardian_store:ensure_table(fun() -> undefined end, #{min_max_bytes => 1048576}),
+    ok = yuzu_gw_guardian_store:ensure_table(fun() -> undefined end,
+                                             #{min_max_bytes => 1048576, max_frame_bytes => 1048576}),
     Big = #{plugin => <<"__guard__">>, payload => <<1>>, output => binary:copy(<<0>>, 900000)},
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b1">>, Big),
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b2">>, Big),
@@ -1513,10 +1514,17 @@ payload_over_the_cap_is_refused_as_too_large() ->
     ?assertEqual(0, c(forward_accepted)),
     ?assertEqual(0, held()),
     ?assertEqual(0, yuzu_gw_guardian_store:agent_count(agent(1))),
+    %% the whole report is capped too: a small payload with the bulk in `output' or `error'
+    Bulk = binary:copy(<<0>>, yuzu_gw_guardian_store:max_frame_bytes()),
+    ok = yuzu_gw_upstream:forward_guardian_message(agent(3), (Frame(1))#{output => Bulk}),
+    ok = yuzu_gw_upstream:forward_guardian_message(agent(4),
+                                                   (Frame(1))#{error => #{message => Bulk}}),
+    ?assertEqual(3, c(forward_lost, too_large)),
+    ?assertEqual(0, held()),
     ok = yuzu_gw_upstream:forward_guardian_message(agent(2), Frame(Cap)),
     await(fun() -> c(forward_delivered) =:= 1 end),
     ?assertEqual(1, c(forward_accepted)),
-    ?assertEqual(1, c(forward_lost)),
+    ?assertEqual(3, c(forward_lost)),
     ?assertEqual(1, calls()),
     assert_balanced().
 
@@ -1527,6 +1535,10 @@ payload_over_the_cap_is_refused_as_too_large() ->
 %% under the bound reaches the client and is delivered.
 oversized_frame_is_rejected_through_the_real_encoder() ->
     persistent_term:put({?MODULE, encode}, true),
+    %% the whole-frame bound is lifted for this test: the encoder is under test, not the cap
+    yuzu_gw_guardian_store:delete_table(),
+    ok = yuzu_gw_guardian_store:ensure_table(fun() -> undefined end,
+                                             #{max_frame_bytes => 16 * 1048576}),
     Over = #{plugin => <<"__guard__">>, action => <<"event">>,
              payload => <<1>>, output => binary:copy(<<0>>, 4194304 + 1)},
     ok = yuzu_gw_upstream:forward_guardian_message(agent(1), Over),

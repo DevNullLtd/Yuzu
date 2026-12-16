@@ -25,9 +25,11 @@ with_store(Env, Fun) ->
 
 %% As with_store/2 with the memory limit the table sees given by MemFun. The lowest valid
 %% byte budget is lowered to 1 MiB (the test seam of ensure_table/2), so a test can fill a
-%% small budget; with_production_store/3 keeps the real 8 MiB minimum.
+%% small budget and the whole-frame bound to 64 MiB; with_production_store/3 keeps the real
+%% 8 MiB minimum and the real 128 KiB + 4 KiB frame bound.
 with_store(Env, MemFun, Fun) ->
-    with_store(Env, MemFun, #{min_max_bytes => ?MIB}, Fun).
+    %% the whole-frame bound is lifted too, so these tests can hold frames of any size
+    with_store(Env, MemFun, #{min_max_bytes => ?MIB, max_frame_bytes => 64 * ?MIB}, Fun).
 
 with_production_store(Env, MemFun, Fun) ->
     with_store(Env, MemFun, #{}, Fun).
@@ -761,17 +763,37 @@ payload_cap_is_exactly_128_kib_test() ->
         {ok, _} = yuzu_gw_guardian_store:admit(b, #{<<"payload">> => binary:copy(<<0>>, 131072)}, 0)
     end).
 
-%% The cap is measured on the payload alone (the owner's ruling): a frame with no binary
-%% payload, or a small one, is not too_large whatever its other fields hold; those still
-%% count against the byte bounds.
-payload_cap_measures_the_payload_only_test() ->
+%% The whole report is capped (owner ruling 2026-12-16): the payload alone is not the only
+%% bulk an agent controls, so a frame whose ENCODED size, every field included, is over 128 KiB
+%% plus the 4 KiB allowance is too_large whatever its payload. At the bound it is admitted.
+whole_frame_cap_covers_every_field_test() ->
+    Max = yuzu_gw_guardian_store:max_frame_bytes(),
+    ?assertEqual(131072 + 4096, Max),
+    with_production_store([], fun() -> undefined end, fun() ->
+        admit_ok(a, frame_of_size(Max)),
+        ?assertEqual({error, too_large}, yuzu_gw_guardian_store:admit(b, frame_of_size(Max + 1), 0)),
+        %% a small payload with the bulk in `output', or in `error', or with no binary payload
+        Small = #{plugin => <<"__guard__">>, payload => <<1>>},
+        [?assertEqual({error, too_large}, yuzu_gw_guardian_store:admit(b, F, 0))
+         || F <- [Small#{output => binary:copy(<<0>>, 200000)},
+                  Small#{error => #{code => <<"x">>, message => binary:copy(<<0>>, 200000)}},
+                  #{plugin => <<"__guard__">>, payload => not_binary,
+                    output => binary:copy(<<0>>, 4194304)}]],
+        ?assertEqual([], ets:lookup(yuzu_gw_guardian_hold, {agent, b})),
+        ?assertEqual(1, length(yuzu_gw_guardian_store:scan()))
+    end).
+
+%% The test seam lifts only the whole-frame bound (the payload cap stays), and delete_table/0
+%% takes the replacement away.
+the_test_seam_lifts_only_the_whole_frame_bound_test() ->
     with_store([], fun() ->
-        admit_ok(a, #{plugin => <<"__guard__">>, payload => not_binary,
-                      output => binary:copy(<<0>>, 200000)}),
-        admit_ok(b, #{plugin => <<"__guard__">>, payload => <<1>>,
-                      output => binary:copy(<<0>>, 200000)}),
-        ?assertEqual({error, unavailable}, begin
-            yuzu_gw_guardian_store:delete_table(),
-            yuzu_gw_guardian_store:admit(c, #{payload => binary:copy(<<0>>, 999999)}, 0)
-        end)
+        admit_ok(a, #{plugin => <<"__guard__">>, payload => <<1>>,
+                      output => binary:copy(<<0>>, 600000)}),
+        ?assertEqual({error, too_large},
+                     yuzu_gw_guardian_store:admit(a, #{payload => binary:copy(<<0>>, 131073)}, 0))
+    end),
+    with_production_store([], fun() -> undefined end, fun() ->
+        ?assertEqual({error, too_large},
+                     yuzu_gw_guardian_store:admit(a, #{payload => <<1>>,
+                                                       output => binary:copy(<<0>>, 600000)}, 0))
     end).

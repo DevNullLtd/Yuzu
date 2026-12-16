@@ -15,13 +15,19 @@
 %%%   entry's id. The entries of one agent are in admission order when one
 %%%   process admits for that agent at a time, which is how the gateway calls it
 %%%   (the agent's own process).
-%%% - One size rule, then four bounds, in this order. The size rule: a frame whose
-%%%   `payload' is longer than 128 KiB (`max_payload_bytes/0') is refused as
-%%%   `too_large', before anything is reserved; it is measured on the payload field
-%%%   alone (the serialized event the agent sends; a legitimate frame is a few hundred
+%%% - One size rule, then four bounds, in this order. The size rule caps the whole report
+%%%   at 128 KiB: a frame is refused as `too_large', before anything is reserved, when
+%%%   its `payload' is longer than 128 KiB (`max_payload_bytes/0') OR its encoded size
+%%%   as a whole (`frame_bytes/1': every field, `output' and `error' included) is over
+%%%   128 KiB plus a 4 KiB allowance for the wrapper (`max_frame_bytes/0'). The payload
+%%%   is the serialized event the agent sends; a legitimate frame is a few hundred
 %%%   bytes to a few KiB, the largest one the agent can build from bounded fields is
 %%%   about 66.5 KB, and the registry value and detail fields it does not bound take
-%%%   up the rest). The bounds: per agent entry count and per agent frame bytes (both
+%%%   up the rest. The agent sets only plugin, action, status and payload, and the
+%%%   decoded wrapper around an empty payload measures 168 bytes, so the allowance is
+%%%   about 24 times what a real frame needs; it is there so a frame at the payload cap
+%%%   is never refused for its wrapper, and the whole-frame bound stops an agent
+%%%   putting the bulk in a field the payload bound does not see. The bounds: per agent entry count and per agent frame bytes (both
 %%%   refuse as `agent_full'), node-wide entry count (`queue_full') and node-wide
 %%%   frame bytes (`bytes_full'). The per agent byte bound is derived, not an operator
 %%%   key: max(1 MiB, guardian_hold_max_bytes div 16) (see `agent_bytes_limit/1'). The
@@ -80,7 +86,7 @@
 -module(yuzu_gw_guardian_store).
 
 -export([ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, take/1, release/2, delete/1,
-         scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
+         scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0]).
 
@@ -94,6 +100,11 @@
 %% The largest payload a frame may carry (128 KiB), the same bound and unit as the
 %% agent's resend tail. Above it a frame is refused as `too_large'.
 -define(MAX_PAYLOAD_BYTES, 131072).
+%% The whole encoded frame may be this much over the payload cap (4 KiB): the wrapper of a
+%% real frame is 168 bytes (measured), so a frame at the payload cap always fits.
+-define(FRAME_ALLOWANCE_BYTES, 4096).
+%% Where a test's replacement of the whole-frame bound lives (see ensure_table/2).
+-define(FRAME_KEY, {?MODULE, max_frame_bytes}).
 %% One agent's share of the byte budget is 1/16 of it, never below 1 MiB (eight frames of
 %% the largest payload). A valid budget is at least 8 MiB, whose 1/16 is 512 KiB (four such
 %% frames), so the floor decides the share for a budget below 16 MiB and is a backstop
@@ -136,12 +147,18 @@ ensure_table() ->
 ensure_table(MemoryFun) when is_function(MemoryFun, 0) ->
     ensure_table(MemoryFun, #{}).
 
-%% @doc ensure_table/1 with Options. `min_max_bytes' replaces the 8 MiB lowest valid
-%% byte budget: a seam for tests that need a small budget to fill; production never
-%% passes it.
--spec ensure_table(fun(() -> non_neg_integer() | undefined), #{min_max_bytes => pos_integer()}) -> ok.
+%% @doc ensure_table/1 with Options, a seam for tests; production never passes any.
+%% `min_max_bytes' replaces the 8 MiB lowest valid byte budget, so a test can fill a small
+%% budget; `max_frame_bytes' replaces the whole-frame bound (128 KiB plus 4 KiB), so a test
+%% of the byte bounds can hold large frames. delete_table/0 removes the second one.
+-spec ensure_table(fun(() -> non_neg_integer() | undefined),
+                   #{min_max_bytes => pos_integer(), max_frame_bytes => pos_integer()}) -> ok.
 ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options) ->
     MinBytes = maps:get(min_max_bytes, Options, ?MIN_MAX_BYTES),
+    case maps:find(max_frame_bytes, Options) of
+        {ok, FrameMax} -> persistent_term:put(?FRAME_KEY, FrameMax);
+        error          -> ok
+    end,
     case ets:whereis(?TABLE) of
         undefined ->
             ?TABLE = ets:new(?TABLE, [named_table, public, ordered_set, {read_concurrency, true},
@@ -206,7 +223,7 @@ default_max_bytes_logged(MemoryFun, MinBytes) ->
 delete_table() ->
     case ets:whereis(?TABLE) of
         undefined -> ok;
-        _ -> true = ets:delete(?TABLE), ok
+        _ -> true = ets:delete(?TABLE), _ = persistent_term:erase(?FRAME_KEY), ok
     end.
 
 %%--------------------------------------------------------------------
@@ -223,7 +240,7 @@ admit(AgentId, Frame) ->
 admit(AgentId, Frame, NowMs) when is_integer(NowMs) ->
     try ets:lookup(?TABLE, meta) of
         [{meta, A, Max, MaxBytes, PerAgent, _Ttl}] ->
-            case payload_bytes(Frame) > ?MAX_PAYLOAD_BYTES of
+            case too_large(Frame) of
                 true  -> {error, too_large};
                 false -> do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, NowMs)
             end;
@@ -376,6 +393,11 @@ agent_bytes(AgentId) ->
 -spec max_payload_bytes() -> pos_integer().
 max_payload_bytes() -> ?MAX_PAYLOAD_BYTES.
 
+%% @doc The largest encoded frame, in bytes, as a whole (128 KiB plus a 4 KiB allowance for
+%% the wrapper).
+-spec max_frame_bytes() -> pos_integer().
+max_frame_bytes() -> ?MAX_PAYLOAD_BYTES + ?FRAME_ALLOWANCE_BYTES.
+
 %% @doc One agent's byte bound for a node-wide byte budget of MaxBytes.
 -spec agent_bytes_limit(pos_integer()) -> pos_integer().
 agent_bytes_limit(MaxBytes) ->
@@ -414,6 +436,12 @@ frame_bytes(Frame) -> erlang:external_size(Frame).
 %%%===================================================================
 %%% Internal
 %%%===================================================================
+
+%% A frame is too large when its payload is over the payload cap or the frame as a whole is
+%% over the cap plus the allowance.
+too_large(Frame) ->
+    payload_bytes(Frame) > ?MAX_PAYLOAD_BYTES orelse
+        frame_bytes(Frame) > persistent_term:get(?FRAME_KEY, ?MAX_PAYLOAD_BYTES + ?FRAME_ALLOWANCE_BYTES).
 
 %% The byte length of the frame's `payload' field (atom or binary key), 0 when the frame
 %% has none or it is not a binary (the whole frame is still counted by frame_bytes/1).
