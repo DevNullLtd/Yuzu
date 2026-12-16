@@ -470,3 +470,23 @@ TEST_CASE("endpoint tables: the three answers of a socket row", "[open_descripto
     CHECK(win_socket_endpoint_state(false, 2) == EndpointState::unavailable);
     CHECK(win_socket_endpoint_state(false, 0) == EndpointState::unavailable);
 }
+
+// ── refusals by native code ─────────────────────────────────────────────────
+
+TEST_CASE("native codes: only an access refusal counts, and the first code is kept",
+          "[open_descriptors][agent]") {
+    WinErrorLog log;
+    for (const std::uint32_t not_refused : {13u, 1u, kWinInvalidHandle, 87u})
+        log.note(not_refused);
+    CHECK(log.first == 13);
+    CHECK(log.refused == 0);
+    log.note(5);
+    log.note(5);
+    CHECK(log.refused == 2);
+    CHECK(log.first == 13);
+
+    WinErrorLog silent; // a call that failed and set no code
+    silent.note(0);
+    CHECK(silent.first == kWinGenFailure);
+    CHECK(silent.refused == 0);
+}

@@ -333,4 +333,25 @@ constexpr EndpointState win_socket_endpoint_state(bool tables_complete, std::siz
     return endpoints > 0 ? EndpointState::pid_only : EndpointState::not_in_tables;
 }
 
+// ── refusals by native code ─────────────────────────────────────────────────
+
+/// The other codes a listing tells apart. A type mismatch and an invalid handle are one Win32 code,
+/// so only the raw status separates them.
+inline constexpr std::uint32_t kWinInvalidHandle = 6, kWinGenFailure = 31;
+inline constexpr std::uint32_t kNtAccessDenied = 0xC0000022, kNtInvalidHandle = 0xC0000008,
+                               kNtObjectTypeMismatch = 0xC0000024;
+
+/// One process's failing calls as Win32 codes: the first is kept and each access refusal counted.
+struct WinErrorLog {
+    std::uint32_t first{0};
+    std::size_t refused{0};
+
+    void note(std::uint32_t win32) {
+        if (first == 0)
+            first = win32 != 0 ? win32 : kWinGenFailure;
+        if (win_cause(win32) == FieldCause::permission_denied)
+            ++refused;
+    }
+};
+
 } // namespace yuzu::shared
