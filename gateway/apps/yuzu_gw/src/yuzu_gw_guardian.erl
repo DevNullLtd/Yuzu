@@ -28,6 +28,43 @@
 -module(yuzu_gw_guardian).
 
 -export([intercept/2, is_guardian_frame/1]).
+-export([disposition/1, reasons/0, returned_reasons/0, lost_reasons/0,
+         after_acceptance_reasons/0, owed_reasons/0]).
+
+-export_type([reason/0, counter/0, disposition/0]).
+
+%% Every reason the gateway gives up on a Guardian forward, and what each one means
+%% (plan 3.1, "the give-up table"). `returned' says the agent will send the report
+%% again, because it keeps its own copy and the gateway asks for it; `lost' says the
+%% report is gone. `owed' says the agent is marked as owed a replay. `after_acceptance'
+%% separates the two ends a forward can have: refused at admission (never counted
+%% accepted) or retired after it was accepted. This is the ONE place the three facts
+%% live: the counters' label sets, their pre-seeding, the telemetry event a give-up
+%% emits, the owed marking and the balance the tests and the docs state are all read
+%% from it, so a new reason is one row here and nothing else decides.
+%%
+%% `too_large' and `unavailable' never mark owed: a replay cannot make a report
+%% smaller or create a table. `rejected' (the server says the request is wrong) and
+%% `poison' (the fleet shows the report itself is the problem) are lost: sending the
+%% same bytes again cannot work.
+-type reason() :: ttl | attempts | crashed | queue_full | bytes_full | agent_full |
+                  poison | rejected | too_large | unavailable.
+-type counter() :: returned | lost.
+-type disposition() :: #{counter := counter(), owed := boolean(), after_acceptance := boolean()}.
+
+-define(GIVE_UPS, [
+    %% {Reason, Counter, Owed, AfterAcceptance}
+    {ttl,         returned, true,  true},
+    {attempts,    returned, true,  true},
+    {crashed,     returned, true,  true},
+    {queue_full,  returned, true,  false},
+    {bytes_full,  returned, true,  false},
+    {agent_full,  returned, true,  false},
+    {poison,      lost,     false, true},
+    {rejected,    lost,     false, true},
+    {too_large,   lost,     false, false},
+    {unavailable, lost,     false, false}
+]).
 
 %% Reserved plugin name for the Guardian side-channel (mirrors the C++
 %% server's "__guard__" intercept in agent_service_impl.cpp and the agent's
@@ -75,3 +112,36 @@ is_empty_command_id(undefined) -> true;
 is_empty_command_id(<<>>) -> true;
 is_empty_command_id("") -> true;
 is_empty_command_id(_) -> false.
+
+%%--------------------------------------------------------------------
+%% The give-up table
+%%--------------------------------------------------------------------
+
+%% @doc What giving up on a forward for Reason means: which counter it is counted in,
+%% whether it marks the agent owed, and whether the forward had been accepted.
+-spec disposition(reason()) -> disposition().
+disposition(Reason) ->
+    {Reason, Counter, Owed, After} = lists:keyfind(Reason, 1, ?GIVE_UPS),
+    #{counter => Counter, owed => Owed, after_acceptance => After}.
+
+%% @doc Every reason, in table order.
+-spec reasons() -> [reason()].
+reasons() -> [R || {R, _, _, _} <- ?GIVE_UPS].
+
+%% @doc The reasons of the `returned' counter: the agent will send the report again.
+-spec returned_reasons() -> [reason()].
+returned_reasons() -> [R || {R, returned, _, _} <- ?GIVE_UPS].
+
+%% @doc The reasons of the `lost' counter: the report is gone.
+-spec lost_reasons() -> [reason()].
+lost_reasons() -> [R || {R, lost, _, _} <- ?GIVE_UPS].
+
+%% @doc The reasons that end a forward the hold had accepted (the others are refused
+%% at admission and were never counted accepted). The balance is
+%% accepted = delivered + held + the sum of these reasons across both counters.
+-spec after_acceptance_reasons() -> [reason()].
+after_acceptance_reasons() -> [R || {R, _, _, true} <- ?GIVE_UPS].
+
+%% @doc The reasons that mark the agent owed.
+-spec owed_reasons() -> [reason()].
+owed_reasons() -> [R || {R, _, true, _} <- ?GIVE_UPS].
