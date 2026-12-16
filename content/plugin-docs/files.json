@@ -484,7 +484,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Append text content to the end of an existing file. Optionally adds a newline separator if the file does not end with one. The file must already exist and be a regular file. Paths are canonicalized; optional base_dir restricts access.",
+      "description": "Append text content to the end of an existing file. Optionally adds a newline separator if the file does not end with one. The file must already exist and be a regular file. A link anywhere in the path is refused (on macOS name /private/tmp, not /tmp); optional base_dir restricts access. Not atomic: an append that fails part way answers partial with bytes_appended, and one not answered within its deadline may have appended some or all of the bytes.",
       "display_name": "Append to File",
       "execute_roles": [
         "endpoint-admin"
@@ -504,7 +504,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Create a secure temporary file on the endpoint with restrictive permissions (mode 0600 on POSIX, owner-only DACL on Windows). Uses mkstemps/CreateFile+CREATE_NEW to prevent TOCTOU races. Optionally deletes the file immediately (persist=false) for use as a unique path generator.",
+      "description": "Create a secure temporary file on the endpoint with restrictive permissions (mode 0600 on POSIX, owner-only DACL on Windows). The entry is created exclusively, relative to its held parent directory. Optionally deletes the file immediately (persist=false) for use as a unique path generator.",
       "display_name": "Create Temporary File",
       "execute_roles": [
         "endpoint-admin"
@@ -544,7 +544,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Delete a range of lines (1-based, inclusive) from a text file. Reads the entire file, removes the specified lines, and writes it back atomically. Files larger than 100 MB are rejected. The start_line must not exceed the total number of lines; end_line is clamped if it goes past the end.",
+      "description": "Delete a range of lines (1-based, inclusive) from a text file. Reads the entire file, removes the specified lines, and writes it back atomically, keeping the line endings; a file changed since it was read is not replaced (target_changed). A link anywhere in the path is refused. Files larger than 100 MB are rejected. The start_line must not exceed the total number of lines; end_line is clamped if it goes past the end.",
       "display_name": "Delete Line Range from File",
       "execute_roles": [
         "endpoint-admin"
@@ -749,7 +749,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Find and replace text in a file using literal string matching or regex. Supports case-insensitive mode, dry-run (preview without writing), and a maximum replacement count. The write is atomic (temp file + rename) to prevent corruption. Files larger than 100 MB are rejected. Regex patterns with nested quantifiers are rejected for safety, and in regex mode a file larger than 64 KiB is refused (error row, rc 1, file unchanged); use a literal replace for larger files.",
+      "description": "Find and replace text in a file using literal string matching or regex. Supports case-insensitive mode, dry-run (preview without writing), and a maximum replacement count. The write is atomic (temp file + rename), and a file changed since it was read is not replaced (target_changed). A link anywhere in the path is refused (on macOS name /private/tmp, not /tmp); optional base_dir restricts access. Files larger than 100 MB are rejected. Regex patterns with nested quantifiers are rejected for safety, and in regex mode a file larger than 64 KiB is refused (error row, rc 1, file unchanged); use a literal replace for larger files.",
       "display_name": "Find and Replace in File",
       "execute_roles": [
         "endpoint-admin"
@@ -831,7 +831,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Write or create a file with the specified content. If the file exists, overwrite must be true. If the file does not exist, create must be true. Content is written atomically for existing files (temp + rename) to prevent corruption. Maximum content size is 100 MB. Paths are canonicalized; optional base_dir restricts access.",
+      "description": "Write or create a file with the specified content. If the file exists, overwrite must be true. If the file does not exist, create must be true. With overwrite the content is written atomically (temp file + rename). Maximum content size is 100 MB. A link anywhere in the path is refused (on macOS name /private/tmp, not /tmp); optional base_dir restricts access. A write not answered within its deadline answers deadline_exceeded, after which the file holds the old or the new content.",
       "display_name": "Write File Contents",
       "execute_roles": [
         "endpoint-admin"
@@ -960,7 +960,7 @@
       },
       "default": null,
       "definition_id": "crossplatform.files.create_temp",
-      "description": "Optional. Create the temp file in this directory instead of the system default temp directory.\n",
+      "description": "Optional. Create the temp file in this directory instead of the system default temp directory. A link anywhere in it is refused.\n",
       "name": "directory",
       "required": false,
       "type": "string"
@@ -996,7 +996,7 @@
       },
       "default": null,
       "definition_id": "crossplatform.files.create_temp_dir",
-      "description": "Optional. Create the temp directory inside this parent instead of the system default temp directory.\n",
+      "description": "Optional. Create the temp directory inside this parent instead of the system default temp directory. A link anywhere in it is refused.\n",
       "name": "directory",
       "required": false,
       "type": "string"

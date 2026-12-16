@@ -377,10 +377,10 @@ Who may run what is decided by the compiled capability row, not by the header's 
 | `crossplatform.files.append` | `base_dir` | string | no | - | maxLength 4096 | Optional. The path must be this directory or below it. Both are absolute, with no . or .. part, and are compared as written. |
 | `crossplatform.files.create_temp` | `prefix` | string | no | yuzu- | maxLength 64 | Prefix for the temp file name. Must be a single file name component (no slash or backslash, and no colon on Windows). |
 | `crossplatform.files.create_temp` | `suffix` | string | no | .tmp | maxLength 32 | Suffix/extension for the temp file name. Must be a single file name component (no slash or backslash, and no colon on Windows). |
-| `crossplatform.files.create_temp` | `directory` | string | no | - | maxLength 4096 | Optional. Create the temp file in this directory instead of the system default temp directory. |
+| `crossplatform.files.create_temp` | `directory` | string | no | - | maxLength 4096 | Optional. Create the temp file in this directory instead of the system default temp directory. A link anywhere in it is refused. |
 | `crossplatform.files.create_temp` | `persist` | string | no | true | enum: true, false | If "true" (default), the file is kept. If "false", the file is deleted after creation (useful for generating unique paths). |
 | `crossplatform.files.create_temp_dir` | `prefix` | string | no | yuzu- | maxLength 64 | Prefix for the temp directory name. Must be a single file name component (no slash or backslash, and no colon on Windows). |
-| `crossplatform.files.create_temp_dir` | `directory` | string | no | - | maxLength 4096 | Optional. Create the temp directory inside this parent instead of the system default temp directory. |
+| `crossplatform.files.create_temp_dir` | `directory` | string | no | - | maxLength 4096 | Optional. Create the temp directory inside this parent instead of the system default temp directory. A link anywhere in it is refused. |
 | `crossplatform.files.create_temp_dir` | `persist` | string | no | true | enum: true, false | If "true" (default), the directory is kept. If "false", deleted after creation. |
 | `crossplatform.files.delete_lines` | `path` | string | yes | - | maxLength 4096 | The text file to delete lines from. |
 | `crossplatform.files.delete_lines` | `start_line` | int32 | yes | - | minimum 1 | The first line to delete (1-based, inclusive). |

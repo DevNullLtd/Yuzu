@@ -821,7 +821,7 @@ metadata:
   description: >
     Create a secure temporary file on the endpoint with restrictive
     permissions (mode 0600 on POSIX, owner-only DACL on Windows).
-    Uses mkstemps/CreateFile+CREATE_NEW to prevent TOCTOU races.
+    The entry is created exclusively, relative to its held parent directory.
     Optionally deletes the file immediately (persist=false) for use
     as a unique path generator.
   tags: [filesystem, admin, staging]
@@ -857,7 +857,8 @@ spec:
         displayName: Target Directory
         description: >
           Optional. Create the temp file in this directory instead of
-          the system default temp directory.
+          the system default temp directory. A link anywhere in it is
+          refused.
         validation:
           maxLength: 4096
       persist:
@@ -940,7 +941,8 @@ spec:
         displayName: Parent Directory
         description: >
           Optional. Create the temp directory inside this parent instead
-          of the system default temp directory.
+          of the system default temp directory. A link anywhere in it is
+          refused.
         validation:
           maxLength: 4096
       persist:
