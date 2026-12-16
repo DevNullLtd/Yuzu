@@ -36,6 +36,7 @@
  */
 
 #include <yuzu/agent/file_content_read.hpp> // read_file_content_chunk (ADR-3008)
+#include <yuzu/agent/file_content_write.hpp> // write_file_content (ADR-3008)
 #include <yuzu/agent/subprocess_runner.hpp> // run_bounded_subprocess, subprocess_cancel_requested
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
@@ -849,10 +850,10 @@ yuzu::filesystem::action_mounts::MountList action_refused_mounts(const std::stri
 inline constexpr std::uint64_t kContentMaxBytes = std::uint64_t{100} << 20;
 inline constexpr std::chrono::seconds kContentReadLimit{120};
 
-// The bounded read of one named file, or nothing once the refusal row is written: the agent's own files are refused,
-// and without the whole mount table a dead network mount could not be refused before the open.
-[[nodiscard]] std::optional<yuzu::shared::fs_read::ContentChunkFn> content_reader(yuzu::CommandContext& ctx,
-                                                                                const std::string& target) {
+// The mounts one named file's read or write refuses, or nothing once the refusal row is written: the agent's own
+// files are refused, and without the whole mount table a dead network mount could not be refused before the open.
+[[nodiscard]] std::optional<std::vector<std::string>> admit_target(yuzu::CommandContext& ctx,
+                                                                  const std::string& target) {
     if (yuzu::filesystem::make_reserved_check()(target)) {
         ctx.write_output("error|path is not accessible");
         return std::nullopt;
@@ -862,10 +863,23 @@ inline constexpr std::chrono::seconds kContentReadLimit{120};
         ctx.write_output("error|mount_table_unreadable");
         return std::nullopt;
     }
-    return [target, refused = std::move(mounts.mounts)](std::uint64_t offset, std::size_t max_bytes) {
+    return std::move(mounts.mounts);
+}
+
+[[nodiscard]] yuzu::shared::fs_read::ContentChunkFn chunk_reader(std::string target, std::vector<std::string> refused) {
+    return [target = std::move(target), refused = std::move(refused)](std::uint64_t offset, std::size_t max_bytes) {
         return yuzu::agent::read_file_content_chunk(target, refused, offset, max_bytes,
                                                     yuzu::agent::kFileContentDeadline);
     };
+}
+
+// The bounded read of one named file, or nothing once the refusal row is written.
+[[nodiscard]] std::optional<yuzu::shared::fs_read::ContentChunkFn> content_reader(yuzu::CommandContext& ctx,
+                                                                                const std::string& target) {
+    auto refused = admit_target(ctx, target);
+    if (!refused)
+        return std::nullopt;
+    return chunk_reader(target, std::move(*refused));
 }
 
 // The most file_hash reads, and how long it may take.
@@ -890,6 +904,67 @@ inline constexpr std::chrono::seconds kFileHashLimit{300};
         return yuzu::shared::fs_read::to_token(r.cause);
     }
 }
+
+// The whole of a file an action rewrites, the stamp it carried and the mounts its write refuses.
+struct Original {
+    std::string bytes;
+    yuzu::shared::fs_read::FileStamp stamp;
+    std::vector<std::string> refused_mounts;
+};
+
+// Nothing once the refusal row is written: the same bounded read as `read`, up to the same size.
+[[nodiscard]] std::optional<Original> read_original(yuzu::CommandContext& ctx, const std::string& target) {
+    namespace fr = yuzu::shared::fs_read;
+    auto refused = admit_target(ctx, target);
+    if (!refused)
+        return std::nullopt;
+    Original out{.refused_mounts = std::move(*refused)};
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto result = fr::stream_content(
+        chunk_reader(target, out.refused_mounts),
+        {.max_bytes = kContentMaxBytes, .deadline = now() + kContentReadLimit}, now,
+        [] { return yuzu::agent::subprocess_cancel_requested(); },
+        [&out](std::string_view piece) {
+            out.bytes += piece;
+            return true;
+        });
+    if (result.end != fr::StreamEnd::ok || !result.stamp) {
+        ctx.write_output(std::format("error|{}", stream_failure(result)));
+        return std::nullopt;
+    }
+    out.stamp = *result.stamp;
+    return out;
+}
+
+// The one write of a file action (agent core, ADR-3008): the worker holds the parent directory and writes there,
+// within the deadline for that many bytes.
+[[nodiscard]] yuzu::agent::FileWrite write_file(yuzu::agent::FileWriteRequest request) {
+    const auto deadline = yuzu::agent::file_write_deadline(request.bytes.size());
+    return yuzu::agent::write_file_content(std::move(request), deadline);
+}
+
+// The rows of a write that did not put the content in place, or the warnings of one that did (true).
+// `if_unanswered` states what the target may hold when the call was not answered in time.
+[[nodiscard]] bool report_write(yuzu::CommandContext& ctx, const yuzu::agent::FileWrite& done,
+                                std::string_view if_unanswered) {
+    if (done.status != yuzu::agent::BoundedStatus::Completed) {
+        ctx.write_output(std::format("error|{}", yuzu::agent::bounded_cause(done.status)));
+        if (done.status == yuzu::agent::BoundedStatus::TimedOut)
+            ctx.write_output(std::format("warning|outcome_unknown: {}", if_unanswered));
+        return false;
+    }
+    if (done.outcome != yuzu::shared::WriteOutcome::written) {
+        ctx.write_output(std::format("error|{}", yuzu::shared::to_token(done.outcome)));
+        return false;
+    }
+    if (done.warnings && done.warnings->dir_fsync_failed)
+        ctx.write_output("warning|dir_fsync_failed");
+    if (done.warnings && done.warnings->mode_reassert_failed)
+        ctx.write_output("warning|mode_reassert_failed");
+    return true;
+}
+
+inline constexpr std::string_view kOldOrNew = "the file holds the complete old or the complete new content";
 
 // ── Regex subject SIZE limit (F9) ──────────────────────────────────────
 // Operator-pattern regex runs only on subjects up to this size. This is a SIZE limit and nothing
@@ -2239,27 +2314,9 @@ struct FileActions {
             return 1;
         }
 
-        auto base_dir = params.get("base_dir");
-        if (!front_door(ctx, path, base_dir))
+        const auto target = front_door(ctx, path, params.get("base_dir"));
+        if (!target)
             return 1;
-        auto validated = validate_path(path, base_dir);
-        if (validated.empty()) {
-            ctx.write_output("error|path is not accessible or outside allowed base directory");
-            return 1;
-        }
-
-        std::error_code ec;
-        if (!fs::is_regular_file(validated, ec)) {
-            ctx.write_output("error|path is not a regular file");
-            return 1;
-        }
-
-        auto file_size = fs::file_size(validated, ec);
-        constexpr std::uintmax_t kMaxReplaceSize = 100ULL * 1024 * 1024;
-        if (file_size > kMaxReplaceSize) {
-            ctx.write_output(std::format("error|file too large ({} bytes, max {})", file_size, kMaxReplaceSize));
-            return 1;
-        }
 
         bool use_regex = (params.get("regex", "false") == "true");
         bool case_sensitive = (params.get("case_sensitive", "true") == "true");
@@ -2268,11 +2325,10 @@ struct FileActions {
         auto mr_str = params.get("max_replacements", "0");
         try { max_replacements = std::stoi(std::string{mr_str}); } catch (...) {}
 
-        // Read entire file
-        std::ifstream f(validated, std::ios::binary);
-        if (!f) { ctx.write_output("error|failed to open file"); return 1; }
-        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        f.close();
+        auto original = read_original(ctx, *target);
+        if (!original)
+            return 1;
+        std::string content = std::move(original->bytes);
 
         auto size_before = content.size();
         int count = 0;
@@ -2365,16 +2421,25 @@ struct FileActions {
             content = std::move(result);
         }
 
+        const auto size_after = content.size();
         if (!dry_run && count > 0) {
-            if (!atomic_write_file(fs::path(validated), content)) {
-                ctx.write_output("error|failed to write file");
+            if (size_after > kContentMaxBytes) {
+                ctx.write_output("error|file too large");
                 return 1;
             }
+            const auto done = write_file({.op = yuzu::agent::FileWriteOp::replace,
+                                          .path = *target,
+                                          .bytes = std::move(content),
+                                          .expect = original->stamp,
+                                          .refused_mounts = std::move(original->refused_mounts),
+                                          .create = false});
+            if (!report_write(ctx, done, kOldOrNew))
+                return 1;
         }
 
         ctx.write_output(std::format("replacements_made|{}", count));
         ctx.write_output(std::format("file_size_before|{}", size_before));
-        ctx.write_output(std::format("file_size_after|{}", content.size()));
+        ctx.write_output(std::format("file_size_after|{}", size_after));
         if (dry_run) ctx.write_output("dry_run|true");
         return 0;
     }

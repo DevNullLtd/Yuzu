@@ -2,16 +2,15 @@
  * test_files_local_dispatcher.cpp -- loads the ACTUAL built filesystem
  * plugin (files.dylib/.so/.dll) via PluginHandle::load and drives
  * `replace` through yuzu::agent::LocalDispatcher (pattern:
- * test_filesystem_posture_local_dispatcher.cpp). #4728: `replace` is one of the
- * three production call sites of the plugin's atomic_write_file adapter over
- * yuzu::shared::write_file_atomic, and no other test reaches it (the
- * test_files_actions.cpp helper suite exercises replicas, not the plugin).
+ * test_filesystem_posture_local_dispatcher.cpp). `replace` reads through agent
+ * core's bounded chunk read and writes through its bounded write function
+ * (the test_files_actions.cpp helper suite exercises replicas, not the plugin).
  *
  * One case: the replacement lands, no temp sibling survives, and on POSIX the
- * file mode follows the umask (owner_only_mode=false at the production site).
- * Two checks pin the wiring itself: a planted bystander at the retired fixed
- * temp name (`target.txt.yuzu_tmp`) must survive untouched (the pre-#4728 helper
- * overwrote and consumed it), and on POSIX the replacement must land by rename
+ * file keeps its mode.
+ * Two checks pin the wiring itself: a planted bystander at a fixed temp-like
+ * name (`target.txt.yuzu_tmp`) must survive untouched, and on POSIX the
+ * replacement must land by rename
  * onto a new inode (an in-place truncating write would keep the inode).
  */
 #include <catch2/catch_test_macros.hpp>
@@ -218,7 +217,7 @@ TEST_CASE("files plugin: file_hash reads through the bounded chunk reads",
     CHECK(g_chunk_calls == 1);
 }
 
-TEST_CASE("files plugin: replace persists through the shared atomic write",
+TEST_CASE("files plugin: replace lands by rename through the bounded write",
           "[agent][filesystem_plugin]") {
     auto handle = [&]() -> std::optional<yuzu::agent::PluginHandle> {
         auto path = find_filesystem_plugin();
@@ -238,12 +237,13 @@ TEST_CASE("files plugin: replace persists through the shared atomic write",
     std::error_code ec;
     fs::create_directories(dir.path, ec); // TempDir only reserves the name
     REQUIRE_FALSE(ec);
-    const auto file = dir.path / "target.txt";
+    const auto root = fs::canonical(dir.path); // no link is followed to the file
+    const auto file = root / "target.txt";
     {
         std::ofstream f(file, std::ios::binary);
         f << "hello world";
     }
-    const auto legacy = dir.path / "target.txt.yuzu_tmp";
+    const auto legacy = root / "target.txt.yuzu_tmp";
     const std::string sentinel = "SENTINEL-DO-NOT-TOUCH";
     {
         std::ofstream f(legacy, std::ios::binary);
@@ -269,12 +269,12 @@ TEST_CASE("files plugin: replace persists through the shared atomic write",
     CHECK(r.captured.find("replacements_made|1") != std::string::npos);
     CHECK(read_all(file) == "hello yuzu");
 
-    // The retired fixed temp name is never opened or consumed.
+    // The fixed temp-like name is never opened or consumed.
     CHECK(read_all(legacy) == sentinel);
 
     // target + the untouched legacy-named bystander: no `.tmp.*` sibling survives.
     std::size_t entries = 0;
-    for (const auto& e : fs::directory_iterator(dir.path, ec)) {
+    for (const auto& e : fs::directory_iterator(root, ec)) {
         (void)e;
         ++entries;
     }
