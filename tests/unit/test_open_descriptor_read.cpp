@@ -3,14 +3,15 @@
  *
  * The injected-reader cases run on every OS and share the production process-wide slot, so the one
  * that blocks a reader opens its gate with a ScopeExit and waits for the slot to recover. Ordering
- * comes from promises; anything an abandonable reader touches is captured BY VALUE. The real-process
- * cases ask the shipped reader about this process, a held-unreaped child and a pid that cannot exist:
- * what the OS answers for each is the property under test and no fixture stands in for it.
+ * comes from promises; anything an abandonable reader touches is captured BY VALUE. The
+ * real-process cases ask the shipped reader about this process, a held-unreaped child and a pid
+ * that cannot exist: what the OS answers for each is the property under test and no fixture stands
+ * in for it.
  *
  * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock, descriptors and a child process): the
  * deadline on a detached worker is the property under test (one 200 ms wait); the real listing of
- * one pid needs a handful of real descriptors (a temp file, a pipe, three sockets, /dev/null) and one
- * forked child that exits at once; neither reads a /proc or libproc table of the whole host.
+ * one pid needs a handful of real descriptors (a temp file, a pipe, three sockets, /dev/null) and
+ * one forked child that exits at once; neither reads a /proc or libproc table of the whole host.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -160,13 +161,11 @@ TEST_CASE("a never-returning descriptor reader times out, then Abandoned, then r
     const auto second = read_open_descriptors_for_test(5000ms, stalled);
     CHECK(second.status == BoundedStatus::Abandoned);
     CHECK(calls->load() == 1);
-#ifndef _WIN32
     // The shipped function shares the slot: it answers Abandoned and starts no reader of its own.
     const auto shipped = read_open_descriptors(std::nullopt, 5000ms);
     CHECK(shipped.status == BoundedStatus::Abandoned);
     CHECK(shipped.list.outcome == sh::ListOutcome::failed);
     CHECK(shipped.list.processes.empty());
-#endif
 
     release();
     CHECK(yuzu::test::spin_until([] {
@@ -177,16 +176,21 @@ TEST_CASE("a never-returning descriptor reader times out, then Abandoned, then r
 
 #ifdef _WIN32
 
-TEST_CASE("Windows answers unsupported and starts no worker", "[open_descriptors][bounded_os_call][agent]") {
-    using Pid = std::optional<std::uint32_t>;
-    for (const Pid pid : {Pid{}, Pid{4}}) {
-        const auto read = read_open_descriptors(pid, yuzu::agent::kOpenDescriptorsDeadline);
-        CHECK(read.status == BoundedStatus::Completed);
-        CHECK(read.list.outcome == sh::ListOutcome::unsupported);
-        CHECK(read.list.processes.empty());
-    }
-    // A spent deadline changes nothing: there is no wait to spend.
-    CHECK(read_open_descriptors(std::nullopt, 0ms).list.outcome == sh::ListOutcome::unsupported);
+TEST_CASE("a pid no process has is exited, and the System process never reads complete and empty",
+          "[open_descriptors][open_descriptors_real][bounded_os_call][agent]") {
+    const auto absent = read_open_descriptors(0x7fffffffu, yuzu::agent::kOpenDescriptorsDeadline);
+    REQUIRE(absent.status == BoundedStatus::Completed);
+    CHECK(absent.list.outcome == sh::ListOutcome::listed);
+    REQUIRE(absent.list.processes.size() == 1);
+    CHECK(absent.list.processes[0].outcome == sh::ProcessOutcome::exited);
+    CHECK(absent.list.processes[0].rows.empty());
+
+    const auto system = read_open_descriptors(4u, yuzu::agent::kOpenDescriptorsDeadline);
+    REQUIRE(system.status == BoundedStatus::Completed);
+    REQUIRE(system.list.processes.size() == 1);
+    const auto& p = system.list.processes[0];
+    // Refused for a caller without the right to its handles, rows otherwise.
+    CHECK(((p.outcome == sh::ProcessOutcome::refused && p.rows.empty()) || !p.rows.empty()));
 }
 
 #else

@@ -9,7 +9,8 @@ source text:
     link-text call is readlinkat and the one type/inode/link-count call is statx, each made once and
     asking only for the fields the assembly uses; nothing opens, reads, receives, maps or controls a
     descriptor's target, and no /proc entry that holds contents is named;
-  * Windows: the TU answers `unsupported`: it names no process, handle or file call;
+  * Windows: this TU forwards to the Windows TU with the caller's start and unscaled deadline and
+    names no process, handle or file call;
   * Windows handle calls live in one TU of their own: two process rights, one duplicate with no
     access that its probe job owns, no hand close, three queries with the retired flag read between
     them, and a closed list of entry points. No other source under agents/ takes a right to another
@@ -22,7 +23,7 @@ source text:
     vnode path are each compared with `>=` against the buffer, written once, so a name of exactly
     the buffer's size is never read as whole;
   * the time budget is counted from the call: the start is taken from the steady clock in
-    read_open_descriptors, before the driver and its slot wait, and both OS legs ask
+    read_open_descriptors, before the driver and its slot wait, and every OS leg asks
     time_budget_spent(started, deadline, ...) with the caller's deadline unscaled;
   * the public header includes exactly the six headers named here and keeps std::function, default
     arguments and the test seam out;
@@ -105,7 +106,9 @@ NAMED_PID_HIDEPID = re.compile(
     r"sh::ProcVisibility::visible\s*\)\s*;")
 NEEDED = ("proc_pidinfo", "proc_pidfdinfo", "proc_pid_rusage", "proc_listallpids",
           "bind_proc_dir", "open_dir_no_follow_at", "walk_dir_capped", "readlinkat", "statx",
-          "stx_mask", "run_bounded_read", "proc_visibility")
+          "stx_mask", "run_bounded_read", "proc_visibility", "read_windows_descriptors")
+WINDOWS_FORWARD = re.compile(r"\breturn\s+detail::read_windows_descriptors\s*\(\s*only\s*,\s*started"
+                             r"\s*,\s*deadline\s*\)\s*;")
 PUBLIC_INCLUDES = {"chrono", "cstdint", "optional", "open_descriptors.hpp",
                    "yuzu/agent/bounded_status.hpp", "yuzu/plugin.h"}
 BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
@@ -417,6 +420,8 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
         out.append(f"{TU}: the time budget is not counted from the call: `started` must be read from "
                    "steady_clock::now() in read_open_descriptors straight before `return run(deadline, ...)`, "
                    "outside the worker, and passed to read_all with the unscaled deadline")
+    if len(WINDOWS_FORWARD.findall(ident)) != 1:
+        out.append(f"{TU}: the Windows leg must forward `only, started, deadline` as given, written once")
     if len(SLOT_DEFINITION.findall(ident)) != 1:
         out.append(f"{TU}: g_open_descriptor_slot is not defined exactly once")
     if len(MOUNTINFO_NAME.findall(lexh.lex(tu))) != 1:
@@ -578,6 +583,9 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
          "asked exactly twice"),
         ("a third budget check", add("bool x = time_budget_spent(started, deadline, now);"),
          "asked exactly twice"),
+        ("a halved deadline on Windows",
+         swap("read_windows_descriptors(only, started, deadline)",
+              "read_windows_descriptors(only, started, deadline / 2)"), "Windows leg must forward"),
         ("a second slot definition",
          add("SingleFlightSlot& g_open_descriptor_slot = other;"), "defined exactly once"),
     ]
