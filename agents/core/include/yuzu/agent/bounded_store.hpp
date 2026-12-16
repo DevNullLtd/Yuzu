@@ -18,9 +18,11 @@
  * The store serialises calls, not transactions: a caller that spans calls with BEGIN ... COMMIT
  * keeps its own lock around them. Closing or ending a store rolls an open transaction back.
  *
- * Only close() checkpoints a WAL database, as a step of its own that leaves the -wal file empty.
- * Destroying a store, request_stop() or giving up on a call closes the connection without a
- * checkpoint and leaves the -wal file as it is for the next open. A checkpoint running when
+ * Closing a connection never checkpoints a WAL database by itself. close() checkpoints as a step
+ * of its own that leaves the -wal file empty; destroying a store, request_stop() or giving up on a
+ * call closes without one and leaves the file as it is for the next open. SQLite's automatic
+ * checkpoint still runs inside an exec that commits to a large WAL: giving up on that call does
+ * not cut it, and the commit has landed by then. A checkpoint running when
  * close() gives up is stopped at its next page; a write or sync already in the OS finishes first.
  *
  * Threads: exec, wal_bytes, close and request_stop may be called from any thread. Moving or
@@ -30,7 +32,8 @@
  * file through its own SQLite or any other descriptor: closing that descriptor drops the POSIX
  * locks this connection holds.
  *
- * A call already inside SQLite's file I/O when its caller gives up can still commit afterwards.
+ * A call the worker has started when its caller gives up can still commit afterwards: a short
+ * statement, a lock retry already under way, or file I/O in the OS.
  *
  * Not bounded: the OS call itself. A blocked worker keeps its thread, descriptor and file lock
  * until the OS returns, and a thread in uninterruptible kernel I/O can hold up process exit.

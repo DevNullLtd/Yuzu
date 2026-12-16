@@ -14,7 +14,8 @@ struct sqlite3_vfs;
 
 namespace yuzu::agent::detail {
 
-/// Run on the worker around each exec and wal_bytes of one store, and `before` for close() too.
+/// Run on the worker around each exec and wal_bytes of one store; `before`, `progress` and `busy`
+/// run for close() too.
 struct StoreHooks {
     /// Before the call's work. A call the caller gave up on during it does nothing.
     std::function<void()> before;
