@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tripwire: the file_search plugin's sources spell no call that reads a matched file's bytes, writes,
+"""Tripwire: the files plugin's search sources spell no call that reads a matched file's bytes, writes,
 syncs or creates a file, except two bounded agent-core reads, each called once in each OS shell: the header
 read behind the version and product filters, and the chunk read behind the digest of a `find_by_hash` search,
 whose bytes go to the hash and nowhere else; confined_fs's one data-right open keeps its
@@ -153,7 +153,7 @@ RUNNER_CPP = os.path.join(SERVER_SRC, "file_search_job_runner.cpp")
 SERVER_CPP = os.path.join(SERVER_SRC, "server.cpp")
 PLUGIN_CPP = os.path.join(PLUGIN_SRC, "file_search_plugin.cpp")
 SHELL_CPP = os.path.join(PLUGIN_SRC, "file_search_shell.cpp")
-SRC_HINT = (" (this gate pins that the file_search plugin spells no call that reads a matched file's bytes, "
+SRC_HINT = (" (this gate pins that the files search sources spell no call that reads a matched file's bytes, "
             "writes, syncs or creates a file, the forbidden spellings listed in its docstring, and that its one "
             "bounded header read (read_binary_version(, behind the version and product filters) is called once in "
             "each OS shell and nowhere else, beside the one digest read of find_by_hash; if a rule was legitimately "

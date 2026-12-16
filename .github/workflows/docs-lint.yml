@@ -355,7 +355,7 @@ jobs:
         run: python3 -I tests/test_plugin_init_failed_wiring_lexical_selftest.py
 
       # Every path-like agent.* key agent.cpp publishes to plugins is classified as reserved (the
-      # filesystem plugin refuses it) or allow-listed with a reason.
+      # files plugin refuses it) or allow-listed with a reason.
       - name: Agent reserved path keys gate
         run: python3 -I tests/test_agent_reserved_path_keys.py
 
@@ -477,7 +477,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The file_search plugin sources spell no call that reads a matched file's bytes, writes, syncs
+      # The files search sources spell no call that reads a matched file's bytes, writes, syncs
       # or creates a file (the pinned spellings are listed in the script's docstring), and the
       # one-approval cover of a multi-slice read keeps its single production caller (the MCP
       # execute_instruction arm). The self-test appends each forbidden spelling and deletes each

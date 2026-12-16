@@ -94,7 +94,7 @@ class AgentReservedPathKeys(unittest.TestCase):
                          "a key is both reserved and allow-listed as non-secret")
         self.assertEqual({"agent.plugin_dir", "agent.container_runtime_endpoint"}, set(non_secret),
                          "kPublishedNonSecretPathKeys changed: a key added to the allow-list leaves "
-                         "the filesystem plugin able to read it; justify it and update this pin")
+                         "the files plugin able to read it; justify it and update this pin")
 
     def test_every_non_secret_key_carries_its_reason(self):
         text = HEADER.read_text()
@@ -122,7 +122,7 @@ class AgentReservedPathKeys(unittest.TestCase):
         self.assertNotIn('get_config("agent.tls_client_key")', p)
 
     def test_credential_discovery_runs_before_plugin_config_is_published(self):
-        # The filesystem plugin builds its reserved set once at init from plugin_ctx_.config, so
+        # The files plugin builds its reserved set once at init from plugin_ctx_.config, so
         # a client key / CA that auto-discovery fills in AFTER the first publish is never refused
         # (review finding H1). Best-effort lexical pin of the startup order inside run().
         src = (ROOT / "agents/core/src/agent.cpp").read_text()

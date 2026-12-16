@@ -534,8 +534,8 @@ agent_test_exe = executable(
     'unit/test_capability_descriptor.cpp',    # PR1.1: ABI4 descriptor + plugin->host result seam + declared-vs-observable honesty
     'unit/test_files_macos_sig.cpp',     # #2273/1.14: pure codesign/plutil classifiers
     'unit/test_files_acl_parsers.cpp',   # filesystem get_acl: pure posix_acl xattr / acl_to_text / Windows ACE-row decoders over real-capture fixtures (+ real-syscall macOS cases under __APPLE__)
-    'unit/test_files_get_acl_dispatcher.cpp',  # filesystem get_acl: real plugin via LocalDispatcher (row order, failure rows, Linux default-ACL-only aggregation)
-    'unit/test_files_reserved_paths.cpp',  # WP06 F55: filesystem plugin refuses the agent's own data dir/log/key paths
+    'unit/test_files_get_acl_dispatcher.cpp',  # files get_acl: real plugin via LocalDispatcher (row order, failure rows, Linux default-ACL-only aggregation)
+    'unit/test_files_reserved_paths.cpp',  # WP06 F55: files plugin refuses the agent's own data dir/log/key paths
     'unit/test_files_reserved_walk_cache.cpp',  # #8731: per-walk cache of the reserved-path decision (cost + freshness)
     'unit/test_event_logs_macos.cpp',         # BR-08: pure `log show` SubprocessResult classifier
     'unit/test_event_logs_parsers.cpp',       # Wave 4 PR4.2: pure Windows event-XML / journal row parse+format helpers
@@ -5553,7 +5553,7 @@ test('spark test-control export lexical gate (#8985)',
   timeout: 30,
 )
 
-# ADR-3008: the NTFS volume reads are agent-core code, outside the file_search plugin tripwire's scope (that
+# ADR-3008: the NTFS volume reads are agent-core code, outside the files search tripwire's scope (that
 # tripwire pins only the plugin's calls to them). This pins the control codes, the two path opens and the rights
 # win_ntfs_enum.cpp may spell. Lexical; the second entry runs its own mutation self-test.
 test('agent-core NTFS volume read lexical gate (ADR-3008)',
@@ -6133,7 +6133,7 @@ test('management group commit fault hook has no production caller lexical gate',
   suite: 'docs',
   timeout: 60,
 )
-# The filesystem plugin's reserved-path decision keeps its NUL, /dev/fd, macOS /.vol/ and re-resolution
+# The files plugin's reserved-path decision keeps its NUL, /dev/fd, macOS /.vol/ and re-resolution
 # calls (not reachable through the plugin seam on Linux): source-text only, so Python.
 test('files reserved path wiring lexical gate',
   _python3_test,
@@ -6858,7 +6858,7 @@ test('certificates no key material lexical gate selftest',
   timeout: 60,
 )
 
-# The file_search plugin sources spell no call that reads a matched file's bytes, writes, syncs or creates
+# The files search sources spell no call that reads a matched file's bytes, writes, syncs or creates
 # a file (the pinned spellings are listed in the script's docstring: the FIEMAP sync flag, the write,
 # create, truncate and append open flags, write, sync, stdio, stream, vectored, receive, pread and mmap
 # calls, the shared bounded readers, any read call beyond the mount table reader, and a second fm_flags
