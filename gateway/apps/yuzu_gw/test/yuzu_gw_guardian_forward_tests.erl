@@ -77,6 +77,14 @@ guardian_forward_test_() ->
        {timeout, 30, fun ttl_at_dequeue/0}},
       {"an expired entry is counted lost by the sweep while the gate is shut",
        {timeout, 30, fun ttl_sweep_while_open/0}},
+      {"qe-1: a burst of expired entries over several slices all expire, in one chain, and fresh admits are accepted after",
+       {timeout, 60, fun ttl_sweep_burst_clears_in_slices/0}},
+      {"a tick and a continue never run two sweep chains",
+       {timeout, 60, fun sweep_chain_is_never_duplicated/0}},
+      {"UP-2: expired entries met at dequeue are cleared in slices, and the process answers between them",
+       {timeout, 60, fun dequeue_expiry_is_sliced/0}},
+      {"perf-3: a wake-up does the put and the drain only, never release_settled",
+       fun wake_does_not_settle/0},
       {"the drain window halves on an unacknowledged answer and a timeout and regrows by one per delivery",
        {timeout, 30, fun drain_window_halves_and_regrows/0}},
       {"one send in flight per agent, in order, and a failed head is resent before the rest",
@@ -681,6 +689,153 @@ ttl_sweep_while_open() ->
     ?assertEqual([], [S || S <- Seqs, yuzu_gw_guardian_store:take(S) =/= gone]),
     assert_balanced().
 
+%% qe-1 (ret-1): more expired entries than one slice holds, the gate shut. One tick
+%% starts the chain; the continue messages clear the rest; a fresh admit afterwards is
+%% accepted, not refused by the caps the expired frames were holding. Mutant check: with
+%% the continue message not sent, only one slice (1000) expires and this test fails.
+ttl_sweep_burst_clears_in_slices() ->
+    trip_open(),
+    Total = 2500,
+    seed_expired(Total, false, true),
+    fwd(agent(Total + 1), Total + 1),
+    barrier(),
+    yuzu_gw_upstream ! guardian_tick,
+    await(fun() -> c(forward_lost, ttl) =:= Total end),
+    await(fun() -> up_get(gsweep) =:= false end),
+    %% the fresh one is held, nothing was sent, the caps are free again
+    ?assertEqual(1, held()),
+    ?assertEqual(0, calls()),
+    ?assertEqual(Total, c(forward_lost, ttl)),
+    fwd(agent(Total + 2), Total + 2),
+    ?assertEqual(Total + 2, c(forward_accepted)),
+    ?assertEqual(0, c(forward_lost, queue_full)),
+    barrier(),
+    ?assertEqual(2, held()),
+    assert_balanced().
+
+%% The chain, driven by hand on a copy of the state (the real process is suspended, so
+%% nothing else sweeps or sends): the first tick starts ONE chain, ticks that arrive
+%% while it is live start nothing, and every slice's continue message is the only one in
+%% the mailbox. Mutant check: a tick that ignores the live chain leaves two.
+sweep_chain_is_never_duplicated() ->
+    trip_open(),
+    Total = 2500,
+    seed_expired(Total, false, false),
+    ok = sys:suspend(yuzu_gw_upstream),
+    try
+        State0 = sys:get_state(yuzu_gw_upstream),
+        {noreply, S1} = yuzu_gw_upstream:handle_info(guardian_tick, State0),
+        ?assertEqual(true, element(up_index(gsweep), S1)),
+        ?assertEqual(1, queued(guardian_sweep_continue)),
+        {Slices, SEnd} = sweep_chain(S1, 1),
+        ?assert(Slices >= 2),
+        ?assertEqual(false, element(up_index(gsweep), SEnd)),
+        ?assertEqual(0, queued(guardian_sweep_continue)),
+        ?assertEqual(Total, c(forward_lost, ttl)),
+        ?assertEqual(0, held())
+    after
+        ok = sys:resume(yuzu_gw_upstream)
+    end,
+    assert_balanced().
+
+sweep_chain(State, Slices) ->
+    case element(up_index(gsweep), State) of
+        false ->
+            {Slices, State};
+        true ->
+            %% a tick while the chain is live starts nothing
+            {noreply, T} = yuzu_gw_upstream:handle_info(guardian_tick, State),
+            ?assertEqual(1, queued(guardian_sweep_continue)),
+            receive guardian_sweep_continue -> ok after 0 -> erlang:error(no_continue) end,
+            {noreply, Next} = yuzu_gw_upstream:handle_info(guardian_sweep_continue, T),
+            ?assert(queued(guardian_sweep_continue) =< 1),
+            sweep_chain(Next, Slices + 1)
+    end.
+
+%% UP-2: the entries are held "in flight" in the table (so the sweep, which skips
+%% those, does not take them) and indexed; the breaker is closed and the drain meets
+%% them all expired. One handler call must not clear them all: the drain stops on its
+%% budget and sends itself ONE continue message. Driven by hand on a copy of the state
+%% with the real process suspended. Mutant check: a drain that never stops, or one that
+%% never sends the continue, fails here.
+dequeue_expiry_is_sliced() ->
+    trip_open(),
+    Total = 20000,
+    Seqs = seed_expired(Total, true, false),
+    ok = sys:suspend(yuzu_gw_upstream),
+    try
+        State0 = sys:get_state(yuzu_gw_upstream),
+        Indexed = lists:foldl(
+                    fun({I, Seq}, S) ->
+                        {noreply, S1} = yuzu_gw_upstream:handle_cast({guardian_wake, Seq, agent(I)}, S),
+                        S1
+                    end, State0, lists:zip(lists:seq(1, Total), Seqs)),
+        ?assertEqual(Total, held()),
+        Closed = setelement(up_index(cb_state), Indexed, closed),
+        {noreply, S2} = yuzu_gw_upstream:handle_info(guardian_drain_continue, Closed),
+        %% the first call stopped on its budget: part of the backlog is still held
+        ?assert(held() > 0),
+        ?assertEqual(true, element(up_index(gdrain_cont), S2)),
+        ?assertEqual(1, queued(guardian_drain_continue)),
+        {Slices, SEnd} = drain_chain(S2, 1),
+        ?assert(Slices >= 2),
+        ?assertEqual(false, element(up_index(gdrain_cont), SEnd)),
+        ?assertEqual(Total, c(forward_lost, ttl)),
+        ?assertEqual(0, held()),
+        ?assertEqual(0, calls()),
+        ?assertEqual(#{}, element(up_index(guardian_pids), SEnd))
+    after
+        ok = sys:resume(yuzu_gw_upstream)
+    end,
+    assert_balanced().
+
+drain_chain(State, Slices) ->
+    case element(up_index(gdrain_cont), State) of
+        false ->
+            {Slices, State};
+        true ->
+            receive guardian_drain_continue -> ok after 0 -> erlang:error(no_continue) end,
+            {noreply, Next} = yuzu_gw_upstream:handle_info(guardian_drain_continue, State),
+            ?assert(queued(guardian_drain_continue) =< 1),
+            drain_chain(Next, Slices + 1)
+    end.
+
+%% How many copies of Msg wait in this process's mailbox.
+queued(Msg) ->
+    {messages, Ms} = process_info(self(), messages),
+    length([M || M <- Ms, M =:= Msg]).
+
+%% perf-3: handle_cast of a wake-up, run here on a copy of the state with waiters that
+%% release_settled would release (their keys are not held), leaves them alone; a handler
+%% that does settle (the tick) releases them. The breaker is set open so the Guardian
+%% drain starts nothing from this process.
+wake_does_not_settle() ->
+    State0 = sys:get_state(yuzu_gw_upstream),
+    Key = {<<"agent-w">>, <<"session">>, <<"home">>},
+    Waiters = #{Key => [self()]},
+    State1 = setelement(up_index(cb_state), setelement(up_index(settle_waiters), State0, Waiters),
+                        open),
+    {noreply, State2} = yuzu_gw_upstream:handle_cast({guardian_wake, 1000000, agent(77)}, State1),
+    ?assertEqual(Waiters, element(up_index(settle_waiters), State2)),
+    receive {_, notify_settled} -> erlang:error(wake_released_a_waiter) after 0 -> ok end,
+    %% control: an event that does settle releases the same waiter
+    {noreply, State3} = yuzu_gw_upstream:handle_info(guardian_tick, State1),
+    ?assertEqual(#{}, element(up_index(settle_waiters), State3)),
+    receive {_, notify_settled} -> ok after 1000 -> erlang:error(tick_did_not_release) end.
+
+%% Admit N entries stamped older than the TTL; InFlight marks each in flight in the
+%% table (the sweep skips those); Wake casts the wake-up for each. Returns the Seqs.
+seed_expired(N, InFlight, Wake) ->
+    Ttl = yuzu_gw_guardian_store:ttl_ms(),
+    Old = erlang:monotonic_time(millisecond) - Ttl - 1000,
+    [begin
+         {ok, S} = yuzu_gw_guardian_store:admit(agent(I), frame(I), Old),
+         InFlight andalso ets:update_element(yuzu_gw_guardian_hold, S, {7, true}),
+         telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+         Wake andalso gen_server:cast(yuzu_gw_upstream, {guardian_wake, S, agent(I)}),
+         S
+     end || I <- lists:seq(1, N)].
+
 drain_window_halves_and_regrows() ->
     ?assertEqual(?MAX_INFLIGHT, up_get(gwin)),
     %% two unacknowledged answers: 50 -> 25 -> 12
@@ -780,6 +935,10 @@ refusals_are_lost_not_accepted() ->
     %% another agent is not affected by this agent's bound
     fwd(<<"agent-other">>, 1),
     ?assertEqual(17, c(forward_accepted)),
+    %% every wake-up sent so far is handled before the table goes: a wake-up handled
+    %% against a table that is gone would crash the upstream process (a badarg in
+    %% take/1), which is noise this test caused, not behaviour under test
+    barrier(),
     %% the byte bound and the count bound name their own reasons
     yuzu_gw_guardian_store:delete_table(),
     application:set_env(yuzu_gw, guardian_hold_max_bytes, 1048576),

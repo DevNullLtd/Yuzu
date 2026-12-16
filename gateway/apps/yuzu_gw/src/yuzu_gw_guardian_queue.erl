@@ -46,8 +46,11 @@
 %%%   never reads a clock.
 %%% - `remove/2' takes a queued entry out of the index without sending it (the
 %%%   caller expired it). An entry in flight cannot be removed: its result is
-%%%   still to come. An agent left with nothing queued stays where it is until
-%%%   `next/2' reaches it and forgets it.
+%%%   still to come. The removal is LAZY and O(1): the id leaves the id map (so
+%%%   the counts are right at once) and a per-agent tombstone is recorded, while
+%%%   the entry itself stays in the agent's FIFO until `next/2' pops it and, seeing
+%%%   the tombstone, skips it. An agent left with nothing queued stays where it is
+%%%   until `next/2' reaches it and forgets it.
 %%% - Ids are unique across the index. `put/5' of an id that is already held
 %%%   (queued or in flight) is reported `duplicate' and changes nothing, so a
 %%%   recovery scan and a late wake-up that name the same entry cannot queue it
@@ -56,7 +59,8 @@
 %%% Internally a map AgentId => agent record (a `queue' of {Id, Attempts}, the
 %%% in-flight entry, the failure count, the due time and where the agent sits),
 %%% a `queue' of ready agents, a `gb_sets' of {Due, AgentId} for agents in
-%%% backoff, and a map Id => AgentId for the duplicate check. An agent with
+%%% backoff, a map Id => AgentId for the duplicate check, and a map
+%%% {AgentId, Id} => count of tombstones for entries `remove/2' left in a FIFO. An agent with
 %%% nothing queued, nothing in flight and no failure count to keep is removed
 %%% from the map. Every operation is O(1) amortized except the movement of agents
 %%% out of the waiting set, which is O(log n) each.
@@ -94,6 +98,9 @@
     ring    :: queue:queue(agent()),
     waiting :: gb_sets:set({integer(), agent()}),
     ids     = #{} :: #{id() => agent()},
+    %% {AgentId, Id} => how many entries of that id still sit in that agent's FIFO
+    %% although remove/2 took them out (skipped by next/2 when popped).
+    tombs   = #{} :: #{{agent(), id()} => pos_integer()},
     inflight_n = 0 :: non_neg_integer(),
     rand    :: fun(() -> float())
 }).
@@ -141,14 +148,15 @@ next(Now, Q0) when is_integer(Now) ->
     case queue:out(Ring) of
         {{value, AgentId}, Ring1} ->
             #ag{fifo = Fifo} = Ag = maps:get(AgentId, Agents),
-            case queue:out(Fifo) of
-                {empty, _} ->
+            case pop_live(AgentId, Fifo, Q#gq.tombs) of
+                {empty, Tombs1} ->
                     %% Emptied by remove/2 while it waited: forget the agent.
-                    next(Now, Q#gq{ring = Ring1, agents = maps:remove(AgentId, Agents)});
-                {{value, {Id, Attempts} = Entry}, Fifo1} ->
+                    next(Now, Q#gq{ring = Ring1, agents = maps:remove(AgentId, Agents),
+                                   tombs = Tombs1});
+                {{Id, Attempts} = Entry, Fifo1, Tombs1} ->
                     Ag1 = Ag#ag{fifo = Fifo1, inflight = Entry, loc = none},
                     {ok, AgentId, Id, Attempts,
-                     Q#gq{ring = Ring1, agents = Agents#{AgentId := Ag1},
+                     Q#gq{ring = Ring1, agents = Agents#{AgentId := Ag1}, tombs = Tombs1,
                           inflight_n = Q#gq.inflight_n + 1}}
             end;
         {empty, _} ->
@@ -203,18 +211,20 @@ done(AgentId, Outcome, #gq{agents = Agents, ids = Ids} = Q)
 %% @doc Take a queued entry out of the index. `{error, in_flight}' when its send
 %% is in flight (nothing changed), `{error, unknown}' when the id is not held.
 -spec remove(id(), t()) -> {ok, agent(), t()} | {error, in_flight | unknown}.
-remove(Id, #gq{ids = Ids, agents = Agents} = Q) ->
+remove(Id, #gq{ids = Ids, agents = Agents, tombs = Tombs} = Q) ->
     case Ids of
         #{Id := AgentId} ->
-            #ag{fifo = Fifo, inflight = InFlight} = Ag = maps:get(AgentId, Agents),
+            #ag{inflight = InFlight} = maps:get(AgentId, Agents),
             case InFlight of
                 {Id, _} ->
                     {error, in_flight};
                 _ ->
-                    Fifo1 = queue:filter(fun({I, _}) -> I =/= Id end, Fifo),
+                    %% Lazy: the FIFO is left alone (a filter over it would cost
+                    %% the agent's whole depth per removal); next/2 skips the entry.
+                    Key = {AgentId, Id},
                     {ok, AgentId,
                      Q#gq{ids = maps:remove(Id, Ids),
-                          agents = Agents#{AgentId := Ag#ag{fifo = Fifo1}}}}
+                          tombs = Tombs#{Key => maps:get(Key, Tombs, 0) + 1}}}
             end;
         _ ->
             {error, unknown}
@@ -253,12 +263,12 @@ queued(#gq{ids = Ids, inflight_n = N}) ->
 in_flight(#gq{inflight_n = N}) ->
     N.
 
-%% @doc The entries queued for AgentId, head first (in flight excluded). O(n)
-%% in the agent's queue: for tests and diagnostics only.
+%% @doc The entries queued for AgentId, head first (in flight and removed ones
+%% excluded). O(n) in the agent's queue: for tests and diagnostics only.
 -spec agent_entries(agent(), t()) -> [entry()].
-agent_entries(AgentId, #gq{agents = Agents}) ->
+agent_entries(AgentId, #gq{agents = Agents, tombs = Tombs}) ->
     case Agents of
-        #{AgentId := #ag{fifo = Fifo}} -> queue:to_list(Fifo);
+        #{AgentId := #ag{fifo = Fifo}} -> live_entries(AgentId, queue:to_list(Fifo), Tombs);
         _ -> []
     end.
 
@@ -286,6 +296,31 @@ contains(Id, #gq{ids = Ids}) ->
 %%%===================================================================
 %%% Internal
 %%%===================================================================
+
+%% Pop the head entry of an agent's FIFO that is still held, discarding the
+%% tombstoned ones in front of it. `empty' when nothing live is left.
+pop_live(AgentId, Fifo, Tombs) ->
+    case queue:out(Fifo) of
+        {empty, _} ->
+            {empty, Tombs};
+        {{value, {Id, _} = Entry}, Fifo1} ->
+            Key = {AgentId, Id},
+            case Tombs of
+                #{Key := 1} -> pop_live(AgentId, Fifo1, maps:remove(Key, Tombs));
+                #{Key := N} -> pop_live(AgentId, Fifo1, Tombs#{Key := N - 1});
+                _           -> {Entry, Fifo1, Tombs}
+            end
+    end.
+
+live_entries(_AgentId, [], _Tombs) ->
+    [];
+live_entries(AgentId, [{Id, _} = Entry | Rest], Tombs) ->
+    Key = {AgentId, Id},
+    case Tombs of
+        #{Key := 1} -> live_entries(AgentId, Rest, maps:remove(Key, Tombs));
+        #{Key := N} -> live_entries(AgentId, Rest, Tombs#{Key := N - 1});
+        _           -> [Entry | live_entries(AgentId, Rest, Tombs)]
+    end.
 
 clamp01(R) when R < 0.0 -> 0.0;
 clamp01(R) when R > 1.0 -> 1.0;

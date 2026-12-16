@@ -342,3 +342,82 @@ a_negative_monotonic_clock_offers_a_new_agent_at_once_test() ->
     {ok, Q2} = yuzu_gw_guardian_queue:done(a, delivered, Q1),
     {queued, Q3} = yuzu_gw_guardian_queue:put(a, 2, 0, Now, Q2),
     ?assertMatch({ok, a, 2, 0, _}, yuzu_gw_guardian_queue:next(Now, Q3)).
+
+%%--------------------------------------------------------------------
+%% remove/2 is lazy (perf-2): counts are right at once, next/2 skips the removed
+%%--------------------------------------------------------------------
+
+lazy_remove_keeps_the_counts_and_the_order_test() ->
+    Q0 = put_all(a, [1, 2, 3, 4, 5], q()),
+    {ok, a, Q1} = yuzu_gw_guardian_queue:remove(1, Q0),   %% the head
+    {ok, a, Q2} = yuzu_gw_guardian_queue:remove(3, Q1),   %% the middle
+    {ok, a, Q3} = yuzu_gw_guardian_queue:remove(5, Q2),   %% the tail
+    ?assertEqual(2, yuzu_gw_guardian_queue:size(Q3)),
+    ?assertEqual(2, yuzu_gw_guardian_queue:queued(Q3)),
+    ?assertEqual(0, yuzu_gw_guardian_queue:in_flight(Q3)),
+    ?assertEqual([{2, 0}, {4, 0}], yuzu_gw_guardian_queue:agent_entries(a, Q3)),
+    {a, 2, 0, Q4} = take(0, Q3),
+    ?assertEqual(2, yuzu_gw_guardian_queue:size(Q4)),
+    ?assertEqual(1, yuzu_gw_guardian_queue:queued(Q4)),
+    {a, 4, 0, Q6} = take(0, deliver(a, Q4)),
+    ?assertEqual({error, in_flight}, yuzu_gw_guardian_queue:remove(4, Q6)),
+    Q7 = deliver(a, Q6),
+    ?assertEqual(0, yuzu_gw_guardian_queue:size(Q7)),
+    ?assertEqual(empty, yuzu_gw_guardian_queue:next(0, Q7)).
+
+a_removed_id_put_again_is_sent_once_in_its_new_place_test() ->
+    Q0 = put_all(a, [1, 2, 3], q()),
+    {ok, a, Q1} = yuzu_gw_guardian_queue:remove(2, Q0),
+    {queued, Q2} = yuzu_gw_guardian_queue:put(a, 2, 0, 0, Q1),
+    ?assertEqual([{1, 0}, {3, 0}, {2, 0}], yuzu_gw_guardian_queue:agent_entries(a, Q2)),
+    {a, 1, 0, Q3} = take(0, Q2),
+    {a, 3, 0, Q4} = take(0, deliver(a, Q3)),
+    {a, 2, 0, Q5} = take(0, deliver(a, Q4)),
+    ?assertEqual(empty, yuzu_gw_guardian_queue:next(0, deliver(a, Q5))).
+
+a_removed_head_is_skipped_after_a_retry_test() ->
+    %% 1 is in flight and fails; 2 (behind it) is removed; the retried 1 stays first
+    Q0 = put_all(a, [1, 2, 3], q()),
+    {a, 1, 0, Q1} = take(0, Q0),
+    {ok, a, Q2} = yuzu_gw_guardian_queue:remove(2, Q1),
+    {ok, 1, Due, Q3} = yuzu_gw_guardian_queue:retry(a, 0, Q2),
+    {a, 1, 1, Q4} = take(Due, Q3),
+    {a, 3, 0, _} = take(Due, deliver(a, Q4)).
+
+lazy_remove_agrees_with_a_list_model_under_a_random_run_test() ->
+    _ = rand:seed(exsss, {7, 11, 13}),
+    Agents = [a, b, c],
+    Pick = fun() -> lists:nth(rand:uniform(3), Agents) end,
+    Step = fun(_, {Q, Model, Next}) ->
+               case rand:uniform(4) of
+                   1 ->
+                       Ag = Pick(),
+                       {queued, Q1} = yuzu_gw_guardian_queue:put(Ag, Next, 0, 0, Q),
+                       {Q1, Model#{Ag := maps:get(Ag, Model) ++ [Next]}, Next + 1};
+                   2 ->
+                       Ag = Pick(),
+                       case maps:get(Ag, Model) of
+                           [] ->
+                               {Q, Model, Next};
+                           L ->
+                               Id = lists:nth(rand:uniform(length(L)), L),
+                               {ok, Ag, Q1} = yuzu_gw_guardian_queue:remove(Id, Q),
+                               {Q1, Model#{Ag := L -- [Id]}, Next}
+                       end;
+                   _ ->
+                       %% send the front agent's head and deliver it at once
+                       case yuzu_gw_guardian_queue:next(0, Q) of
+                           empty ->
+                               ?assertEqual([], lists:append(maps:values(Model))),
+                               {Q, Model, Next};
+                           {ok, Ag, Id, 0, Q1} ->
+                               [Id | Rest] = maps:get(Ag, Model),
+                               {ok, Q2} = yuzu_gw_guardian_queue:done(Ag, delivered, Q1),
+                               {Q2, Model#{Ag := Rest}, Next}
+                       end
+               end
+           end,
+    {Q, Model, _} = lists:foldl(Step, {q(), #{a => [], b => [], c => []}, 1}, lists:seq(1, 3000)),
+    ?assertEqual(lists:sum([length(L) || L <- maps:values(Model)]), yuzu_gw_guardian_queue:size(Q)),
+    [?assertEqual([{I, 0} || I <- maps:get(Ag, Model)], yuzu_gw_guardian_queue:agent_entries(Ag, Q))
+     || Ag <- Agents].

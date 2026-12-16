@@ -72,8 +72,12 @@
 %%%   Every worker is linked to this process, so none outlives it: a kill of this
 %%%   process takes them down, and a restart then recovers their entries.
 %%%   An entry older than guardian_hold_ttl_ms ends as lost (ttl), at dequeue and by
-%%%   a once a second sweep (which skips an entry still in flight, and goes on past
-%%%   it), so an outage does not keep the table full of expired events. The drain window starts at guardian_forward_max_inflight (50, never
+%%%   a sweep (which skips an entry still in flight, and goes on past it), so an
+%%%   outage does not keep the table full of expired events. The once a second tick
+%%%   starts the sweep; it works in time slices (about 5 ms each) and, while expired
+%%%   entries remain, sends itself a continue message between slices, so a burst of
+%%%   expired entries clears at once and not at a fixed rate, and the notify,
+%%%   heartbeat and other messages queued behind the slice are handled between slices. The drain window starts at guardian_forward_max_inflight (50, never
 %%%   above the compile-time cap), is halved when the server answers
 %%%   acknowledged=false or a send times out, and grows by one per delivered result,
 %%%   so a retry burst does not hold the server's connection pool saturated.
@@ -565,12 +569,15 @@
 %% The hold's timing (see "Guardian forwards: the hold"): the sweep, gauge and
 %% safety-net tick; the attempt limit for answered errors and the window in which
 %% another delivery makes it count; how many times an entry may be in flight when
-%% its sender dies before it is given up; and the most entries one sweep expires.
+%% its sender dies before it is given up; and the bounds of one slice of expiry work
+%% (the sweep, and the dequeue-side expiry of the drain): at most GUARDIAN_SLICE_US
+%% microseconds of work, and at most GUARDIAN_SLICE_MAX entries as a safety bound.
 -define(GUARDIAN_TICK_MS, 1000).
 -define(GUARDIAN_ANSWERED_LIMIT, 8).
 -define(GUARDIAN_HEALTHY_WINDOW_MS, 30000).
 -define(GUARDIAN_CRASH_LIMIT, 2).
--define(GUARDIAN_SWEEP_BATCH, 1000).
+-define(GUARDIAN_SLICE_US, 5000).
+-define(GUARDIAN_SLICE_MAX, 1000).
 %% The gateway's own deadline on a Guardian worker: the RPC timeout plus this margin.
 %% The client is trusted to answer within the timeout, but a worker that does not
 %% would hold a drain slot and its agent's FIFO for ever, so this process kills it.
@@ -1036,7 +1043,13 @@
     gwin = ?MAX_GUARDIAN_INFLIGHT :: pos_integer(),
     gfails = #{} :: #{pos_integer() => pos_integer()},
     gdelivered_ms = undefined :: undefined | integer(),
-    gtimer = undefined :: undefined | {integer(), reference()}
+    gtimer = undefined :: undefined | {integer(), reference()},
+    %% gsweep: a self-sent guardian_sweep_continue is in flight (the one sweep chain);
+    %% gdrain_cont: a self-sent guardian_drain_continue is in flight (the one chain
+    %% of the dequeue-side expiry). Each is set when its message is sent and cleared
+    %% when it is handled, so a tick or a drain never starts a second chain.
+    gsweep = false :: boolean(),
+    gdrain_cont = false :: boolean()
 }).
 
 %%%===================================================================
@@ -2006,9 +2019,15 @@ handle_cast({guardian_wake, Seq, AgentId}, #state{gq = Q} = State) ->
     %% A frame was admitted to the hold table (forward_guardian_message/2). A Seq the
     %% index already holds (a recovery scan found it first) is a duplicate and changes
     %% nothing; a Seq already delivered or expired is found gone at dequeue.
+    %% This is the highest-rate message of an outage, so it does the queue put and
+    %% the Guardian drain only, not settle/1: a wake changes nothing the notify drain,
+    %% the replay pump, the end of a last gasp or the settle waiters look at (they read
+    %% the notify store, the notify and replay workers, the replay queue and the
+    %% breaker, none of which a wake touches), and each of those runs after the event
+    %% that does change its outcome.
     Before = notify_counts(State),
     {_, Q1} = yuzu_gw_guardian_queue:put(AgentId, Seq, 0, erlang:monotonic_time(millisecond), Q),
-    {noreply, report_notify_counts(Before, settle(State#state{gq = Q1}))};
+    {noreply, report_notify_counts(Before, drain_guardian(State#state{gq = Q1}))};
 
 handle_cast({replay_sessions, SessionIds}, State) ->
     handle_cast({replay_sessions, SessionIds, #{}}, State);
@@ -2340,16 +2359,25 @@ handle_info({timeout, TRef, guardian_due}, #state{gtimer = {_, TRef}} = State) -
     Before = notify_counts(State),
     {noreply, report_notify_counts(Before, settle(State#state{gtimer = undefined}))};
 
-%% Once a second: expire held forwards that outlived the TTL, report the hold's
-%% gauges, and drain as a safety net (a drain also follows every result and every
-%% breaker move).
+%% Once a second: start the expiry of held forwards that outlived the TTL (a no-op
+%% while a sweep chain is already running), report the hold's gauges, and drain as a
+%% safety net (a drain also follows every result and every breaker move).
 handle_info(guardian_tick, State) ->
     Before = notify_counts(State),
-    Now = erlang:monotonic_time(millisecond),
-    State1 = guardian_sweep(Now, ?GUARDIAN_SWEEP_BATCH, State),
+    State1 = guardian_sweep_start(State),
     emit_guardian_held(State1),
     erlang:send_after(?GUARDIAN_TICK_MS, self(), guardian_tick),
     {noreply, report_notify_counts(Before, settle(State1))};
+
+%% The next slice of a sweep that did not finish in one (see guardian_sweep_start/1).
+handle_info(guardian_sweep_continue, State) ->
+    {noreply, guardian_sweep_step(State#state{gsweep = false})};
+
+%% The drain stopped in the middle of clearing expired entries (see
+%% guardian_drain_loop/3): go on.
+handle_info(guardian_drain_continue, State) ->
+    Before = notify_counts(State),
+    {noreply, report_notify_counts(Before, drain_guardian(State#state{gdrain_cont = false}))};
 
 %% NOTIFY-ACK: the backoff of a refused notice ended. Only the timer the entry
 %% still waits on counts (a cancelled or re-armed entry ignores an old one).
@@ -2692,8 +2720,9 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
                 Base, Max, Window,
                 SlowAfter, SlowMax, 0, 0,
                 #{},                                %% eps (#5648), filled by settle_upgraded/1
-                yuzu_gw_guardian_queue:new(),       %% gq .. gtimer: the Guardian hold
-                ?MAX_GUARDIAN_INFLIGHT, ?MAX_GUARDIAN_INFLIGHT, #{}, undefined, undefined],
+                yuzu_gw_guardian_queue:new(),       %% gq .. gdrain_cont: the Guardian hold
+                ?MAX_GUARDIAN_INFLIGHT, ?MAX_GUARDIAN_INFLIGHT, #{}, undefined, undefined,
+                false, false],                      %% gsweep, gdrain_cont
     Missing = record_info(size, state) - tuple_size(State),
     case Missing > 0 andalso Missing =< length(Defaults) of
         true  -> settle_upgraded(list_to_tuple(tuple_to_list(State) ++
@@ -4179,10 +4208,17 @@ drain_guardian(State) ->
         false -> State
     end.
 
-guardian_drain_loop(_Now, #state{guardian_pids = GPids, gwin = Win} = State)
+guardian_drain_loop(Now, State) ->
+    guardian_drain_loop(Now, undefined, State).
+
+%% Budget: undefined until the first expired entry, then the monotonic microsecond at
+%% which this call stops clearing expired entries and sends itself a continue message
+%% (a backlog of expired entries must not hold this process for its whole length).
+%% Spawns need no budget: the window bounds them.
+guardian_drain_loop(_Now, _Budget, #state{guardian_pids = GPids, gwin = Win} = State)
   when map_size(GPids) >= Win ->
     State;
-guardian_drain_loop(Now, #state{gq = Q} = State) ->
+guardian_drain_loop(Now, Budget, #state{gq = Q} = State) ->
     case yuzu_gw_guardian_queue:next(Now, Q) of
         empty ->
             State;
@@ -4193,15 +4229,38 @@ guardian_drain_loop(Now, #state{gq = Q} = State) ->
             case yuzu_gw_guardian_store:take(Seq) of
                 gone ->
                     %% Already ended (a late wake-up of a delivered or expired entry).
-                    guardian_drain_loop(Now, guardian_leave(AgentId, Seq, retired, State1));
+                    guardian_drain_next(Now, Budget, guardian_leave(AgentId, Seq, retired, State1));
                 {ok, #{frame := Frame, admitted_ms := Admitted, attempts := Attempts}} ->
                     case yuzu_gw_guardian_store:expired(Admitted, Now) of
                         true ->
-                            guardian_drain_loop(Now, guardian_lost(AgentId, Seq, ttl, State1));
+                            guardian_drain_next(Now, Budget,
+                                                guardian_lost(AgentId, Seq, ttl, State1));
                         false ->
-                            guardian_drain_loop(Now,
+                            guardian_drain_loop(Now, Budget,
                                                 spawn_guardian(AgentId, Seq, Attempts, Frame, State1))
                     end
+            end
+    end.
+
+%% After an entry was cleared without a send: go on, or stop for now when the budget
+%% is spent. Stopping leaves the rest in the index (nothing is popped), and one
+%% continue message (never two) brings the drain back, behind whatever else is queued.
+guardian_drain_next(Now, Budget0, State) ->
+    Clock = erlang:monotonic_time(microsecond),
+    Budget = case Budget0 of
+                 undefined -> Clock + ?GUARDIAN_SLICE_US;
+                 _         -> Budget0
+             end,
+    case Clock >= Budget of
+        false ->
+            guardian_drain_loop(Now, Budget, State);
+        true ->
+            case State of
+                #state{gdrain_cont = true} ->
+                    State;
+                _ ->
+                    self() ! guardian_drain_continue,
+                    State#state{gdrain_cont = true}
             end
     end.
 
@@ -4377,21 +4436,77 @@ guardian_lost(AgentId, Seq, Reason, State) ->
     telemetry:execute([yuzu, gw, guardian, forward_lost], #{count => 1}, #{reason => Reason}),
     guardian_leave(AgentId, Seq, retired, State).
 
-%% Expire entries that outlived the TTL, oldest first, at most Left of them. An entry
-%% in flight is skipped, not a place to stop: its result (or its worker's deadline)
-%% is still to come, and the entries behind it expire meanwhile. An entry the index
-%% does not know yet (its wake-up has not been handled) is deleted and counted all
-%% the same; the wake-up then finds it gone.
-guardian_sweep(_Now, 0, State) ->
+%%%-------------------------------------------------------------------
+%%% RETENTION REASONING (docs/clock-guarded-retention.md, parts 1 to 7)
+%%%
+%%% This pass deletes held Guardian forwards older than guardian_hold_ttl_ms. It is
+%%% in-memory and per node (the hold table is an ETS table owned by the supervisor,
+%%% nothing is persisted or shared), which decides each part:
+%%%  1. The clock. Only erlang:monotonic_time: the admission stamp and every reading
+%%%     compared with it come from the same monotonic clock, in one VM, so a wall
+%%%     clock step (NTP, an operator, a VM resume) can neither expire the hold at once
+%%%     nor hold it for ever. A suspended host pauses the clock, which only lengthens
+%%%     the TTL: the safe direction. No stamp is compared across nodes or restarts.
+%%%  2. A guard against a bad reading: not applicable. The monotonic clock has no
+%%%     wall-clock jump to refuse, and the bound below is the same whatever the reading.
+%%%  3. Persisted state of the guard (a high-water mark, a dedup record): not
+%%%     applicable, nothing is persisted. A restart of this process keeps the table
+%%%     and the stamps; a restart of the node loses both together.
+%%%  4. Alarm on a refused pass: not applicable, because no pass is refused. What
+%%%     expires is counted per entry (forward_lost, reason ttl) and the age of the
+%%%     oldest held entry is a gauge, so a sweep that falls behind is visible.
+%%%  5. Batching. A pass runs in time slices (GUARDIAN_SLICE_US of work, at most
+%%%     GUARDIAN_SLICE_MAX entries as a safety bound) and goes on in a self-sent
+%%%     continue message until no expired entry remains, so a burst of expired
+%%%     entries clears in one chain, not at a fixed rate that keeps them holding the
+%%%     caps while fresh frames are refused. One chain is live at a time (gsweep).
+%%%  6. A cap on what one pass may delete in total: not applicable, and deliberately
+%%%     so. The pass deletes only what is expired by its own clock, which is the
+%%%     whole point of the hold; a cap would keep expired frames holding the limits.
+%%%  7. The TTL is absolute: an entry is expired when it has been held for the TTL
+%%%     since admission, whatever its attempts, its agent or the breaker state (a
+%%%     retry does not reset it; recovery keeps the stamp).
+%%% Single writer: not a concern; this process is the only deleter by sweep, and the
+%%% table's delete/1 frees each bound exactly once.
+%%%-------------------------------------------------------------------
+
+%% Start a sweep unless its chain is already running (the tick calls this every
+%% second; the chain's own continue message does the work in between).
+guardian_sweep_start(#state{gsweep = true} = State) ->
     State;
-guardian_sweep(Now, Left, #state{gq = Q, gfails = Fails} = State) ->
+guardian_sweep_start(State) ->
+    guardian_sweep_step(State).
+
+%% One slice of the sweep. When it stopped on its budget, with expired entries
+%% possibly left, send ourselves the continue message that is the next slice and
+%% record that the chain is live; when it finished, the chain ends.
+guardian_sweep_step(State) ->
+    Now = erlang:monotonic_time(millisecond),
+    Deadline = erlang:monotonic_time(microsecond) + ?GUARDIAN_SLICE_US,
+    case guardian_sweep(Now, Deadline, ?GUARDIAN_SLICE_MAX, State) of
+        {done, State1} ->
+            State1#state{gsweep = false};
+        {more, State1} ->
+            self() ! guardian_sweep_continue,
+            State1#state{gsweep = true}
+    end.
+
+%% Expire entries that outlived the TTL, oldest first, until none is left (`done') or
+%% the slice is spent (`more': Left entries or Deadline, whichever comes first). An
+%% entry in flight is skipped, not a place to stop: its result (or its worker's
+%% deadline) is still to come, and the entries behind it expire meanwhile. An entry
+%% the index does not know yet (its wake-up has not been handled) is deleted and
+%% counted all the same; the wake-up then finds it gone.
+guardian_sweep(_Now, _Deadline, 0, State) ->
+    {more, State};
+guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails} = State) ->
     case yuzu_gw_guardian_store:oldest_idle() of
         none ->
-            State;
+            {done, State};
         {Seq, _AgentId, Admitted, _InFlight} ->
             case yuzu_gw_guardian_store:expired(Admitted, Now) of
                 false ->
-                    State;
+                    {done, State};
                 true ->
                     Removed = case yuzu_gw_guardian_queue:remove(Seq, Q) of
                                   {ok, _, Q1}          -> {ok, Q1};
@@ -4400,13 +4515,16 @@ guardian_sweep(Now, Left, #state{gq = Q, gfails = Fails} = State) ->
                               end,
                     case Removed of
                         in_flight ->
-                            State;
+                            {done, State};
                         {ok, Q2} ->
                             ok = yuzu_gw_guardian_store:delete(Seq),
                             telemetry:execute([yuzu, gw, guardian, forward_lost],
                                               #{count => 1}, #{reason => ttl}),
-                            guardian_sweep(Now, Left - 1,
-                                           State#state{gq = Q2, gfails = maps:remove(Seq, Fails)})
+                            State1 = State#state{gq = Q2, gfails = maps:remove(Seq, Fails)},
+                            case erlang:monotonic_time(microsecond) >= Deadline of
+                                true  -> {more, State1};
+                                false -> guardian_sweep(Now, Deadline, Left - 1, State1)
+                            end
                     end
             end
     end.
