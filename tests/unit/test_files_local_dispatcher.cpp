@@ -6,8 +6,13 @@
  * core's bounded chunk read and writes through its bounded write function
  * (the test_files_actions.cpp helper suite exercises replicas, not the plugin).
  *
- * One case: the replacement lands, no temp sibling survives, and on POSIX the
- * file keeps its mode.
+ * The replacement case: the replacement lands, no temp sibling survives, and on
+ * POSIX the file keeps its mode. The other cases drive the content and write
+ * actions over the read and write seams.
+ *
+ * TEST-EFFICIENCY JUSTIFICATION: the never-answered write case waits out one real
+ * write deadline (5 s): the plugin chooses it, and what the action answers after
+ * it, and after it again while the worker is still blocked, is the property.
  * Two checks pin the wiring itself: a planted bystander at a fixed temp-like
  * name (`target.txt.yuzu_tmp`) must survive untouched, and on POSIX the
  * replacement must land by rename
@@ -16,6 +21,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/file_content_read.hpp>
+#include <yuzu/agent/file_content_write.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -25,6 +31,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -123,7 +131,129 @@ yuzu::shared::fs_read::Chunk fed_chunk(const std::string&, std::uint64_t offset,
     return c;
 }
 
+std::atomic<int> g_write_calls{0};
+std::shared_future<void> g_write_gate;
+
+yuzu::agent::FileWrite counted_write(const yuzu::agent::FileWriteRequest&, std::chrono::steady_clock::time_point) {
+    ++g_write_calls;
+    yuzu::agent::FileWrite out;
+    out.outcome = yuzu::shared::WriteOutcome::written;
+    return out;
+}
+
+yuzu::agent::FileWrite stuck_write(const yuzu::agent::FileWriteRequest& request,
+                                   std::chrono::steady_clock::time_point stop_at) {
+    g_write_gate.wait();
+    return counted_write(request, stop_at);
+}
+
+// One dispatch of `action` on `path`, with the parameters each of the seven content and write actions needs.
+auto run_on(const YuzuPluginDescriptor* descriptor, const char* action, const std::string& path,
+            const std::string& base_dir) {
+    std::vector<YuzuParam> params{{"path", path.c_str()},   {"pattern", "a"},   {"search", "a"},
+                                  {"replacement", "b"},     {"start_line", "1"}, {"end_line", "1"},
+                                  {"content", "c"},         {"overwrite", "true"}};
+    if (!base_dir.empty())
+        params.push_back({"base_dir", base_dir.c_str()});
+    yuzu::agent::LocalDispatcher d;
+    return d.run(descriptor, action, params);
+}
+
+constexpr const char* kContentAndWriteActions[] = {"file_hash", "read",          "search_content", "replace",
+                                                   "delete_lines", "write_content", "append"};
+
 } // namespace
+
+TEST_CASE("files plugin: the content and write actions refuse a path outside base_dir before any read or write",
+          "[agent][filesystem_plugin][base_dir]") {
+    const auto plugin_path = find_filesystem_plugin();
+    if (plugin_path.empty()) {
+        require_plugin_or_skip();
+        return;
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    REQUIRE(handle.has_value());
+
+    yuzu::test::TempDir dir{"yuzu_test_fs_base_"};
+    fs::create_directories(dir.path);
+    const auto root = fs::canonical(dir.path).generic_string(); // no file is opened: the seams answer
+    const std::string base = root + "/log";
+    const std::string inside = base + "/f";
+
+    yuzu::test::ScopeExit restore{[] {
+        yuzu::agent::detail::set_file_content_for_test(nullptr, false);
+        yuzu::agent::detail::set_file_write_for_test(nullptr, false);
+    }};
+    g_fed_size = 10;
+    yuzu::agent::detail::set_file_content_for_test(&fed_chunk, true);
+    yuzu::agent::detail::set_file_write_for_test(&counted_write, true);
+
+    g_chunk_calls = 0;
+    g_write_calls = 0;
+    for (const char* action : kContentAndWriteActions) {
+        for (const std::string& outside : {root + "/other/f", root + "/logbackup/f", base + "/../f"}) {
+            INFO(action << " " << outside);
+            const auto r = run_on(handle->descriptor(), action, outside, base);
+            CHECK(r.rc == 1);
+            CHECK(r.captured.find("error|") != std::string::npos);
+        }
+    }
+    CHECK(g_write_calls == 0);
+
+    for (const char* action : kContentAndWriteActions) {
+        for (const std::string& allowed : {inside, base}) { // under base_dir, and equal to it
+            INFO(action << " " << allowed);
+            const auto r = run_on(handle->descriptor(), action, inside, allowed);
+            CHECK(r.rc == 0);
+        }
+    }
+    CHECK(g_write_calls == 8); // replace, delete_lines, write_content and append, twice each
+}
+
+TEST_CASE("files plugin: a write that is never answered reports deadline_exceeded, then abandoned_call_pending",
+          "[agent][filesystem_plugin][write]") {
+    const auto plugin_path = find_filesystem_plugin();
+    if (plugin_path.empty()) {
+        require_plugin_or_skip();
+        return;
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    REQUIRE(handle.has_value());
+
+    yuzu::test::TempDir dir{"yuzu_test_fs_stuck_"};
+    fs::create_directories(dir.path);
+    const auto file = fs::canonical(dir.path) / "f";
+    { std::ofstream(file, std::ios::binary) << "a\n"; }
+    const std::string path = file.generic_string();
+
+    std::promise<void> gate;
+    g_write_gate = gate.get_future().share();
+    bool released = false;
+    const auto release = [&] {
+        if (!std::exchange(released, true))
+            gate.set_value();
+    };
+    yuzu::test::ScopeExit restore{[&] { // the slot is process-wide: it must recover before the next case
+        release();
+        static_cast<void>(yuzu::test::spin_until([] {
+            return yuzu::agent::write_file_content({}, std::chrono::seconds{30}).status ==
+                   yuzu::agent::BoundedStatus::Completed;
+        }));
+        yuzu::agent::detail::set_file_write_for_test(nullptr, false);
+    }};
+    yuzu::agent::detail::set_file_write_for_test(&stuck_write, true);
+
+    const auto first = run_on(handle->descriptor(), "write_content", path, {});
+    CHECK(first.rc == 1);
+    CHECK(first.captured.find("error|deadline_exceeded") != std::string::npos);
+    CHECK(first.captured.find("warning|outcome_unknown") != std::string::npos);
+    const auto second = run_on(handle->descriptor(), "append", path, {});
+    CHECK(second.rc == 1);
+    CHECK(second.captured.find("error|abandoned_call_pending") != std::string::npos);
+    const auto read = run_on(handle->descriptor(), "read", path, {});
+    CHECK(read.rc == 0);
+    CHECK(read.captured.find("line|1|a") != std::string::npos);
+}
 
 TEST_CASE("files plugin: read takes a file of exactly 100 MB and refuses one byte more",
           "[agent][filesystem_plugin][read]") {
