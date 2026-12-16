@@ -5,8 +5,10 @@
 trailing argument (`FourEyesMode::NotEnforcing`), so the existing unit tests keep their call
 shape. A production call that forgot the argument would silently never enforce. This gate pins:
 
-  1. every call of `classify_and_authorize_dispatch(` in production code (server/core/src, the
-     definition in agent_registry.hpp excepted) passes `four_eyes_mode()` inside the call;
+  1. every call of `classify_and_authorize_dispatch(` in production code (server/core/src; ONLY the
+     one definition in agent_registry.hpp is skipped, a call inside that file is judged like any
+     other) passes `four_eyes_mode()` as its LAST top-level argument (the arguments are split by
+     paren, brace and bracket depth, so a `four_eyes_mode()` inside a lambda argument does not count);
   2. `ApprovalProvenance::StoredContainmentReplay` is STAMPED in exactly one production place, the
      quarantine reconciler's closure `quarantine_replay_dispatch_fn` in server.cpp, and the
      reconciler's `.dispatch_fn` is that closure (the reference sites that only read it, four_eyes_gate.hpp
@@ -37,27 +39,67 @@ def masked(text: str) -> str:
 
 
 def call_spans(code: str, name: str):
-    """Yield (offset, argument text) for every `name(` call, the argument text up to its balanced ')'."""
+    """Yield (offset, argument text, is_definition) for every `name(`, the argument text up to its
+    balanced ')'. A definition is a span whose ')' is followed by '{'."""
     for m in re.finditer(r"\b" + re.escape(name) + r"\s*\(", code):
         i, depth = m.end(), 1
         while i < len(code) and depth:
             depth += {"(": 1, ")": -1}.get(code[i], 0)
             i += 1
-        yield m.start(), code[m.end():i - 1]
+        rest = code[i:].lstrip()
+        yield m.start(), code[m.end():i - 1], rest.startswith("{")
+
+
+_CHAR_LITERAL = re.compile(r"'(?:\\.|[^\\'])'")
+
+
+def top_level_args(args: str) -> list[str]:
+    """Split an argument list at commas that sit at paren/brace/bracket depth 0. The text is
+    already comment- and string-masked; a char literal such as '(' is skipped. Template commas
+    are not modelled (a split there only makes the check stricter, never looser)."""
+    out: list[str] = []
+    depth, start, i = 0, 0, 0
+    while i < len(args):
+        c = args[i]
+        if c == "'" and (i == 0 or not args[i - 1].isalnum()):
+            m = _CHAR_LITERAL.match(args, i)
+            if m:
+                i = m.end()
+                continue
+        if c in "({[":
+            depth += 1
+        elif c in ")}]":
+            depth -= 1
+        elif c == "," and depth == 0:
+            out.append(args[start:i])
+            start = i + 1
+        i += 1
+    out.append(args[start:])
+    return [a.strip() for a in out]
+
+
+_MODE_ARG = re.compile(r"four_eyes_mode\s*\(\s*\)")
 
 
 def check(sources: dict[str, str]) -> list[str]:
     errs: list[str] = []
     calls = 0
+    definitions = 0
     for rel, text in sorted(sources.items()):
         code = masked(text)
-        for off, args in call_spans(code, "classify_and_authorize_dispatch"):
+        for off, args, is_definition in call_spans(code, "classify_and_authorize_dispatch"):
             line = code.count("\n", 0, off) + 1
-            if rel == DEFINITION:
+            if rel == DEFINITION and is_definition:
+                definitions += 1
                 continue
             calls += 1
-            if not re.search(r"\bfour_eyes_mode\s*\(\s*\)", args):
-                errs.append(f"{rel}:{line}: classify_and_authorize_dispatch call does not pass four_eyes_mode()")
+            last = top_level_args(args)[-1]
+            if not _MODE_ARG.fullmatch(last):
+                errs.append(f"{rel}:{line}: classify_and_authorize_dispatch call does not pass four_eyes_mode() "
+                            f"as its last top-level argument")
+    if definitions != 1:
+        errs.append(f"expected exactly one definition of classify_and_authorize_dispatch in {DEFINITION}, "
+                    f"found {definitions}")
     if calls < 2:
         errs.append(f"expected at least the two server.cpp chokepoint calls, found {calls}")
 
@@ -121,6 +163,29 @@ def selftest(real: dict[str, str]) -> list[str]:
             fails.append(f"self-test: mutation '{name}' did not apply")
         elif not check(mutated(text)):
             fails.append(f"self-test: mutation '{name}' was not reported")
+    reg = real[DEFINITION]
+    call_in_registry = reg + (
+        "\ninline void probe_helper() {\n"
+        "    (void)classify_and_authorize_dispatch(registry, caller, p, a, fn, nullptr);\n}\n")
+    d = dict(real)
+    d[DEFINITION] = call_in_registry
+    if not check(d):
+        fails.append("self-test: a call without the mode inside agent_registry.hpp was not reported")
+    lambda_only = srv + (
+        "\nvoid probe_lambda() {\n"
+        "    (void)yuzu::server::detail::classify_and_authorize_dispatch(\n"
+        "        reg, caller, p, a,\n"
+        "        [this](std::string_view x, std::string_view y, int z) { return four_eyes_mode() == m; },\n"
+        "        nullptr);\n}\n")
+    if not check(mutated(lambda_only)):
+        fails.append("self-test: a four_eyes_mode() only inside the has_permission lambda was not reported")
+    good_tail = srv + (
+        "\nvoid probe_ok() {\n"
+        "    (void)yuzu::server::detail::classify_and_authorize_dispatch(\n"
+        "        reg, caller, p, a, [](auto, auto, auto) { return true; }, nullptr,\n"
+        "        four_eyes_mode() /* trailing comment */);\n}\n")
+    if check(mutated(good_tail)):
+        fails.append("self-test: a correct last argument with a trailing comment was reported")
     quiet = srv + "\n// classify_and_authorize_dispatch(x) StoredContainmentReplay\nconst char* s = \"StoredContainmentReplay\";\n"
     if check(mutated(quiet)):
         fails.append("self-test: a comment or a string was reported")

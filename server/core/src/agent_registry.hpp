@@ -132,7 +132,8 @@ inline constexpr std::string_view kGatewayWireCapabilityDispatchTagV1{"command_d
 /// a grant), and a row that changes a device is refused unless the caller's provenance is in the
 /// closed admit set. The default is `NotEnforcing` so the existing tests are unchanged; every
 /// production caller passes the server's state explicitly
-/// (`tests/test_four_eyes_chokepoint_wiring_lexical.py` fails on one that does not).
+/// (`tests/test_four_eyes_chokepoint_wiring_lexical.py` fails on one that does not; that gate is
+/// best effort: a macro, an alias or a call through a function pointer is invisible to it).
 [[nodiscard]] inline std::expected<CommandCapability, DispatchDenial>
 classify_and_authorize_dispatch(
     const CommandCapabilityRegistry& registry, const DispatchCaller& caller,
