@@ -9,7 +9,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
-      pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp or agents/core/src/device_load_read.hpp;
+      pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, agents/core/src/device_load_read.hpp or
+      agents/core/src/bounded_store_seam.hpp;
   (c) the per-file count of `bounded_call*(` sites equals GRANDFATHERED. A new file or a higher
       count fails; a lower count fails until the table is lowered, so the freeze only ratchets down;
   (d) each WIRED site keeps the text that handles a bounded answer, in shells no unit test reaches:
@@ -61,12 +62,15 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       empties it into (ADR-3008 D3, D5). The helper that makes the duplicate (win_held_file.hpp) is held to the
       same open and access-right spellings, since it opens nothing of its own (DuplicateHandle with
       DUPLICATE_SAME_ACCESS).
+  (m) no spelling of `BoundedStore` (agents/core/include/yuzu/agent/bounded_store.hpp) in a plugin: agent-core
+      owns a plugin's SQLite connection only for a file named in ALLOWED in this gate, on purpose, in the change
+      that adds the consumer; ALLOWED holds no entry for it.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
 (IOCTL_STORAGE_QUERY_PROPERTY stays allowed: disk_actions and echo use it); (b) sees a direct
 include, not a transitive one; (e) does not see `->detach(`; (f) sees the two public names only,
-not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and (i) see the one public name each;
+not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h), (i) and (m) see the one public name each;
 (j) and (l) see the named files' text, so a spelling behind a macro or in another file is not seen; (l) refuses
 the access-right spellings it lists, so a numeric mask or a right reached through a variable is not seen;
 (k) sees the two public names only.
@@ -203,6 +207,7 @@ HANDLE_HASH_FORBIDDEN = re.compile(
     r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|SetFilePointer(?:Ex)?|spdlog)\b")
 HANDLE_HASH_SIGNATURE = re.compile(r"\bhash_file_handle_bounded\s*\([^)]*(std::function|=)")
 FILE_EA = re.compile(r"\b(read_tag_ea_bounded|write_tag_ea_bounded)\b")
+BOUNDED_STORE = re.compile(r"\b(BoundedStore)\b")
 # (l): agent-core's tag attribute unit, relative to agents/core. Its one open is ReOpenFile on the duplicate with
 # attribute rights only (FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES, SYNCHRONIZE), so no other access right
 # the gate can name, no CreateFile and no privilege or backup spelling. A list of spellings: a numeric mask, or a
@@ -263,7 +268,7 @@ def seams():
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
                       headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
                       headers / "efi_variable_read.hpp",
-                      core / "src" / "device_load_read.hpp")
+                      core / "src" / "device_load_read.hpp", core / "src" / "bounded_store_seam.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
 
@@ -304,6 +309,10 @@ def scan(name, raw, seam):
     for m in FILE_EA.finditer(code):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, the bounded tag attribute call: no plugin names it yet; the file "
+                         "that first does adds itself to ALLOWED here, on purpose (ADR-3008)")
+    for m in BOUNDED_STORE.finditer(code):
+        if (name, m[1]) not in ALLOWED:
+            found.append(f"{name}: names {m[1]}, the agent-core SQLite store: no plugin names it yet; the file "
                          "that first does adds itself to ALLOWED here, on purpose (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
@@ -432,6 +441,7 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("hash_file_handle_setup_for_test", self.seams)
         self.assertIn("read_tag_ea_for_test", self.seams)
         self.assertIn("write_tag_ea_for_test", self.seams)
+        self.assertIn("set_hooks_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
         self.assertEqual(core_problems(self.core), [])
 
@@ -476,6 +486,9 @@ class BoundedOsCall(unittest.TestCase):
              "names hash_file_handle_bounded"),
             (new, "auto r = yuzu::agent::win::read_tag_ea_bounded(h, d);", "names read_tag_ea_bounded"),
             (new, "auto r = yuzu::agent::win::write_tag_ea_bounded(h, v, s, d);", "names write_tag_ea_bounded"),
+            (new, "auto s = yuzu::agent::BoundedStore::open(p, {}, d);", "names BoundedStore"),
+            (new, "Seam::set_hooks_for_test(store, {});", "seam for test binaries"),
+            (new, "int n = Seam::live_workers_for_test();", "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::read_tag_ea_for_test(s, f, d);", "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::write_tag_ea_for_test(s, f, v, e, d);", "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::hash_file_handle_setup_for_test(s, f, 1, d, c);",
