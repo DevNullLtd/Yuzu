@@ -464,6 +464,17 @@ namespace detail {
     return yuzu::shared::macos_mount_spelling(path);
 #endif
 }
+/// `path`, strictly below `root` in the plan's spelling, as a walk of `root` spells it: the root as it is written, then
+/// the path's own further components. A walk builds its paths from the named root, so a root typed in another case
+/// still meets the mounts below it.
+[[nodiscard]] inline std::string respelled_below(std::string_view path, std::string_view root) {
+    if (root == "/")
+        return std::string{path};
+    std::size_t at = 0;
+    for (auto n = std::ranges::count(root, '/'); n > 0 && at != std::string_view::npos; --n)
+        at = path.find('/', at + 1);
+    return at == std::string_view::npos ? std::string{path} : std::string{root}.append(path.substr(at));
+}
 } // namespace detail
 
 /// Whether a mount-table entry is kept for the plan of `root` (the reader's keep rule, so the table is never held
@@ -736,6 +747,9 @@ struct NetworkSpelling {
                 if (!planned)
                     refused.push_back({listed, m.fstype.substr(0, kMaxFstypeBytes), Reason::fstype_not_allowed});
             }
+        // The walk compares these byte for byte with the paths it builds below walk_root.
+        for (std::string& pruned : u.prune)
+            pruned = detail::respelled_below(pruned, u.walk_root);
         for (auto* list : {&u.prune, &u.network}) {
             std::ranges::sort(*list);
             const auto twice = std::ranges::unique(*list);

@@ -473,7 +473,8 @@ TEST_CASE("file_search volumes: a share listed with a trailing slash or in anoth
     REQUIRE(named.valid);
     REQUIRE_FALSE(named.units.empty());
     const bool share_pruned = std::ranges::any_of(named.units, [](const Unit& u) {
-        return std::ranges::any_of(u.prune, [](const std::string& s) { return s.find("/Usr/Local") != std::string::npos; });
+        // spelled as the walk of the typed root builds it: the root as typed, then the share's further names
+        return std::ranges::find(u.prune, "/system/volumes/data/usr/Local") != u.prune.end();
     });
     CHECK(share_pruned);
 }
@@ -1805,3 +1806,15 @@ TEST_CASE("file_search volumes: under the production keep rule a local mount ove
     CHECK(kept.table.entries[0].mount_point == "/");
 }
 #endif
+
+TEST_CASE("file_search volumes: a mount below a root typed in another case is pruned as the walk spells it",
+          "[file_search][file_search_volumes]") {
+    Mounts m = boot_container();
+    m.add("/Users/Shared/usb", "exfat", "9:9", "/", "/dev/disk9s1").add("/Users/Shared/disk", "apfs", "9:8", "/", "/dev/disk8s1");
+    const VolumePlan p = build_plan(m.table(), "/users/shared", Os::macos);
+    REQUIRE(p.valid);
+    CHECK(reason_at(p, "/Users/Shared/usb") == fsr::Reason::fstype_not_allowed);
+    const Unit& named = unit_at(p, "/");
+    CHECK(named.walk_root == "/users/shared");
+    CHECK(named.prune == Strs{"/users/shared/disk", "/users/shared/usb"});
+}
