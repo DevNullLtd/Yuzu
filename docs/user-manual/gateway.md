@@ -148,7 +148,8 @@ go to the server in parallel. Each needs a permit first ("Upstream call permits"
 below): 48 at a time for `Register` by default, 8 for inventory. A request that finds
 every permit taken waits in a bounded queue with its own deadline, the agent's
 `grpc-timeout` less the stream handler's margin; it is refused `UNAVAILABLE` (the agent
-retries) when the queue is full or its deadline passes first, and a request that ran
+retries) when the queue is full, when the queue is too long to serve it in time, or when
+its deadline passes first, and a request that ran
 out of time while it waited is never sent, so the server never registers an agent
 nobody is waiting for. The call to the server gets what is left of that deadline, at
 most `upstream_rpc_timeout_ms` (5 s), and sends it as `grpc-timeout`. If the agent's
@@ -1806,8 +1807,11 @@ most, in 0.67 s; the previous serial path refused 503 of the 600 within a 5 s bu
 A request that finds every permit of its pool taken waits in the queue, each with
 its own deadline (the agent's `grpc-timeout` less the stream handler's margin, or
 `upstream_call_timeout_ms` when it sent none). It is refused `UNAVAILABLE` when the
-queue is full (`yuzu_gw_upstream_permit_refused_total{reason="queue_full"}`) or when
-its deadline passes first (`reason="deadline"`, and the request is not sent:
+queue is full (`yuzu_gw_upstream_permit_refused_total{reason="queue_full"}`), when it
+is a `Register` that would have to wait longer than half of the time it has left
+(`reason="wait_too_long"`; the gateway works the wait out from the number waiting and
+from how long recent registrations took, so a slower server makes the usable queue
+shorter), or when its deadline passes first (`reason="deadline"`, and the request is not sent:
 `yuzu_gw_upstream_calls_dropped_total`); the agent retries. A request whose process
 is stopped (a reset stream, a closed connection) frees its permit or its place by
 its exit. The wait is in `yuzu_gw_upstream_permit_wait_seconds`; held and waiting
@@ -2170,6 +2174,13 @@ correctly, so they leave the breaker as it is: not a failure, and not a success 
 One more answer is neutral in the same way: the server's uniform refusal of a re-registration that shows no proof of the agent's identity (`--agent-reregistration-proof=enforce`: `UNAUTHENTICATED` with the exact message `re-registration requires proof of the agent identity`). It is one caller's refusal from a healthy server, so refusals of that kind, however many, never open the breaker for the whole gateway and a refused half-open probe leaves it half open. Any other `UNAUTHENTICATED` answer (for example the server's gateway-peer guard refusing this gateway) is still counted. `PERMISSION_DENIED`, other `UNAUTHENTICATED` answers and `RESOURCE_EXHAUSTED` are counted;
 `RESOURCE_EXHAUSTED` because it is the only brake the gateway has until the server sends
 explicit backpressure.
+
+A timeout counts only when the call had its full time: `upstream_rpc_timeout_ms`, or 5 s
+when that is set higher. A `Register` or an inventory report that waited in the permit queue can
+be left with less than that before its agent's own deadline; when such a short call times out,
+the agent gave up, not the server, so the breaker is left as it is (neutral, like the answers
+above). It is still counted in `yuzu_gw_upstream_rpc_errors_total`. Every other failure of a short
+call, such as a refused connection, counts as usual.
 
 **Circuit breaker tuning** (the breaker the replay and the other upstream calls
 share; read once when the upstream client starts, and each key has an environment
@@ -5101,7 +5112,7 @@ plus the call.
 | Symptom | What you see | Cause | Action |
 |---|---|---|---|
 | Agents slow to come back after a server restart on a large fleet | The server log shows more than one `[gateway] ProxyRegister succeeded` line per agent; agents give up on a `Register` after 30 s; `yuzu_gw_upstream_rpc_duration_ms` for the `register` rpc name has a high mean | Before the `upstream_tcp_nodelay` change, the 43 ms per-`Register` Nagle delay (OBSERVED on a rig, see above); otherwise a slow server: the register pool (48) drains at 48 divided by the server's answer time | Confirm `upstream_tcp_nodelay` is not `false` in the `yuzu_gw` section of `sys.config` (and that no endpoint has a hand-set `{nodelay, false}`); check the server's `ProxyRegister` latency and `yuzu_gw_upstream_permits_waiting{class="register"}`. A slow server shows as `yuzu_gw_upstream_slow` 1 and a duty cycle near 1; see "Slow server" below |
-| Registrations are being refused or abandoned while the gateway is busy | `yuzu_gw_upstream_permit_refused_total{class="register"}` rises (`queue_full` or `deadline`), with `yuzu_gw_upstream_calls_dropped_total{rpc_name="register"}` for the deadline case; agents log `UNAVAILABLE` and retry | Every register permit is held and the wait queue is full, or a request's deadline passed while it waited; nothing is sent for it, so no server session is created for a request nobody waits for | Look at the cause (a slow server `ProxyRegister`, a restart herd; see the table above). The refused agents retry; a sustained `queue_full` with a healthy server points at raising `upstream_register_concurrency` together with the server's stream limit (see "Upstream call permits"; keep the channel's `pool_size` at 1, see "Several connections per channel") |
+| Registrations are being refused or abandoned while the gateway is busy | `yuzu_gw_upstream_permit_refused_total{class="register"}` rises (`queue_full`, `wait_too_long` or `deadline`), with `yuzu_gw_upstream_calls_dropped_total{rpc_name="register"}` for the deadline case; agents log `UNAVAILABLE` and retry | Every register permit is held and the wait queue is full or too long to serve the request in time, or a request's deadline passed while it waited; nothing is sent for it, so no server session is created for a request nobody waits for | Look at the cause (a slow server `ProxyRegister`, a restart herd; see the table above). The refused agents retry; a sustained `queue_full` or `wait_too_long` with a healthy server points at raising `upstream_register_concurrency` together with the server's stream limit (see "Upstream call permits"; keep the channel's `pool_size` at 1, see "Several connections per channel") |
 
 **Slow server.** A gateway reaches the server through lanes of bounded capacity, and
 "slow" is defined from how often those lanes are full, not from a latency figure.
@@ -6377,7 +6388,7 @@ that are actually emitted are listed.
 | `yuzu_gw_upstream_permits_waiting` | gauge | Callers waiting for a permit now, by `class`. Non-zero for `register` or `inventory` means every permit of the pool is held |
 | `yuzu_gw_upstream_permit_limit` | gauge | Permits in force, by `class` (`replay` is the most of the register pool a replay may hold): the configured size, or less when the server's stream limit leaves less room (see "How the gateway sizes its upstream calls") |
 | `yuzu_gw_upstream_server_max_streams` | gauge | Concurrent streams the server allows on the gateway's upstream connections together, as it declared them (`SETTINGS_MAX_CONCURRENT_STREAMS`, summed over the connections). Created at 0; 0 also means nothing is known (no connection up) or the server declared no limit, and then the configured permit sizes apply. No label: the gateway makes its upstream calls on one channel |
-| `yuzu_gw_upstream_permit_refused_total` | counter | Permits refused, by `class` and `reason` (`queue_full`, `deadline`, `stopping`; every pair created at 0). The agent is told `UNAVAILABLE` and retries |
+| `yuzu_gw_upstream_permit_refused_total` | counter | Permits refused, by `class` and `reason` (`queue_full`, `wait_too_long`, `deadline`, `stopping`; every pair created at 0). The agent is told `UNAVAILABLE` and retries |
 | `yuzu_gw_upstream_permit_wait_seconds` | histogram | Seconds a granted permit was waited for, by `class` |
 | `yuzu_gw_registration_replay_outcomes_total` | counter | Registration replay entries by `outcome` (`adopted`, `superseded`, `rejected`, `failed`, `skipped`, `aborted`; created at 0) |
 | `yuzu_gw_registration_replay_last_duration_seconds` | gauge | Seconds the last finished registration replay took (0 until one finished). Measured with a mocked server: 2,000 agents at 10 ms per call in 0.94 s, 24 in flight |

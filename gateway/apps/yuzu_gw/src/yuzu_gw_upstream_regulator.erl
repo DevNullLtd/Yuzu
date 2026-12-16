@@ -103,7 +103,7 @@
 %%%
 %%% A caller that finds no free permit waits, it is not refused (an agent whose
 %%% retry has no jitter would otherwise be refused again in lockstep). The wait
-%%% is bounded twice:
+%%% is bounded three ways:
 %%%   - by length: upstream_register_queue_max (default 10000, two of a 5,000
 %%%     agent fleet) and upstream_inventory_queue_max (default 1000). A caller
 %%%     that finds its queue full is refused at once (`overloaded'). Replays
@@ -112,6 +112,29 @@
 %%%     caller stops waiting at its deadline and cancels; a queued entry whose
 %%%     deadline has passed when a permit frees is refused (`deadline') and
 %%%     skipped. Nothing is served for a caller that has given up.
+%%%   - by outlook (register only): a Register whose place in the queue would be
+%%%     served later than half of the time it has left is refused at once
+%%%     (`overloaded', counted wait_too_long). The expected wait is
+%%%     (waiting + 1) x pace / permits, where pace is a moving average of how
+%%%     long a Register holds its permit. Without this bound the length limit
+%%%     alone let a burst wait longer than its agents do: 10,000 waiting, served
+%%%     at 300 to 400 a second, is 25 to 33 s against the agent's 30 s deadline,
+%%%     so the tail waited in vain or was called with no time left. Half, not
+%%%     all, leaves room for a server that slows down meanwhile and for a call
+%%%     of full length (yuzu_gw_upstream holds only such a call's timeout
+%%%     against the server). Until the first call has finished there is no pace
+%%%     and the other two bounds apply alone. A permit handed back without a call
+%%%     (unused/1) is not measured.
+%%%
+%%% == Priority ==
+%%%
+%%% This process runs at priority high. Every registration waits for it, and at
+%%% normal priority it gets one turn per round of the run queue: with thousands
+%%% of TLS handshakes runnable it fell up to 23 s behind (a 40,000 agent load
+%%% test on an overloaded host), so free permits went unused while agents timed
+%%% out. Its work per message is small (tens of microseconds), which is what
+%%% makes the priority safe: keep it so, and keep every telemetry handler that
+%%% runs in it fast.
 %%%
 %%% == Holders are monitored ==
 %%%
@@ -141,7 +164,7 @@
 -module(yuzu_gw_upstream_regulator).
 -behaviour(gen_server).
 
--export([start_link/0, ask/2, done/1, refuse_all/0, snapshot/0, limits/0]).
+-export([start_link/0, ask/2, done/1, unused/1, refuse_all/0, snapshot/0, limits/0]).
 -export([server_capacity/2, effective_limits/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 -export_type([class/0, permit/0]).
@@ -157,6 +180,9 @@
 -define(DEFAULT_INVENTORY_QUEUE, 1000).
 -define(MAX_CONCURRENCY, 1024).
 -define(MAX_QUEUE, 1000000).
+%% The weight of one finished call in the pace average: at 48 permits the
+%% average follows a change of the server's speed within a few rounds of calls.
+-define(PACE_WEIGHT, 1 / 32).
 
 %% Cell slots: held then waiting, per class, in this order.
 -define(SLOT_REGISTER_HELD, 1).
@@ -180,6 +206,7 @@
     class    :: class(),
     deadline :: integer(),           %% monotonic ms
     asked    :: integer(),           %% monotonic native, for the wait histogram
+    since    :: integer() | undefined, %% monotonic native: when the permit was granted
     from     :: gen_server:from() | held
 }).
 
@@ -196,6 +223,9 @@
     queues   :: #{class() => queue:queue(reference())},
     entries  = #{} :: #{reference() => #entry{}},
     mons     = #{} :: #{reference() => reference()},
+    %% how long a Register holds its permit, in ms (a moving average), or
+    %% `undefined' before the first one finished
+    pace     = undefined :: float() | undefined,
     stopping = false :: boolean()
 }).
 
@@ -207,7 +237,8 @@ start_link() ->
     gen_server:start_link({local, ?SERVER}, ?MODULE, [], []).
 
 %% @doc Wait for a permit of Class until Deadline (monotonic milliseconds).
-%% `{error, overloaded}' when the class's wait queue is full, `{error,
+%% `{error, overloaded}' when the class's wait queue is full or a Register would
+%% be served too late (see "The wait queue" in the module doc), `{error,
 %% deadline}' when the deadline passed first (or had passed), `{error,
 %% stopping}' during a planned stop, `{error, unavailable}' when this process
 %% is not running. A permit is handed back with done/1; a caller that dies
@@ -246,6 +277,12 @@ ask(Class, Deadline) when Class =:= register; Class =:= replay; Class =:= invent
 -spec done(permit()) -> ok.
 done({Pid, Tag}) ->
     gen_server:cast(Pid, {cancel, Tag}).
+
+%% @doc Hand back a permit that no call was made under, so that the time it was
+%% held is not taken for the time a call takes.
+-spec unused(permit()) -> ok.
+unused({Pid, Tag}) ->
+    gen_server:cast(Pid, {unused, Tag}).
 
 %% @doc The channel `Channel' learned that the server allows `Capacity'
 %% concurrent streams on its connections together (`none': not known, or no
@@ -330,6 +367,8 @@ limits() ->
 %%%===================================================================
 
 init([]) ->
+    %% See "Priority" in the module doc.
+    _ = process_flag(priority, high),
     #{register := R, replay := P, inventory := I,
       register_queue := RQ, inventory_queue := IQ} = limits(),
     Cell = cell(),
@@ -360,9 +399,9 @@ handle_call({ask, Tag, Class, Deadline}, {Pid, _} = From, St) ->
                 true ->
                     {reply, granted, hold(Tag, Pid, Class, Deadline, erlang:monotonic_time(), St)};
                 false ->
-                    case maps:get(Class, St#st.waiting) >= maps:get(Class, St#st.qmax) of
-                        true ->
-                            refused(Class, queue_full),
+                    case refuse_wait(Class, Deadline - Now, St) of
+                        {true, Why} ->
+                            refused(Class, Why),
                             {reply, {refused, overloaded}, St};
                         false ->
                             {noreply, enqueue(Tag, From, Class, Deadline, St)}
@@ -377,6 +416,9 @@ handle_call(_Req, _From, St) ->
 
 handle_cast({cancel, Tag}, St) ->
     {noreply, grant_next(release(Tag, St))};
+handle_cast({unused, Tag}, #st{pace = Pace} = St) ->
+    St1 = release(Tag, St),
+    {noreply, grant_next(St1#st{pace = Pace})};
 handle_cast({server_capacity, Capacity}, St) ->
     {noreply, grant_next(apply_capacity(Capacity, St, false))};
 handle_cast(_Msg, St) ->
@@ -463,6 +505,36 @@ free(register, #st{held = H, limit = L}) ->
 free(replay, #st{held = H, limit = L} = St) ->
     maps:get(replay, H) < maps:get(replay, L) andalso free(register, St).
 
+%% Why a caller with Left ms must not join the wait queue of Class, if anything.
+refuse_wait(Class, Left, #st{waiting = W, qmax = QMax} = St) ->
+    case maps:get(Class, W) >= maps:get(Class, QMax) of
+        true  -> {true, queue_full};
+        false ->
+            case expected_wait(Class, St) > Left / 2 of
+                true  -> {true, wait_too_long};
+                false -> false
+            end
+    end.
+
+%% The ms until a caller that joins the queue of Class now gets a permit, at the
+%% pace of the calls that finished lately. Live Registers are served before
+%% replays, so every permit of the pool counts. 0 when nothing is known.
+expected_wait(register, #st{pace = Pace, waiting = #{register := W}, limit = #{register := L}})
+  when is_float(Pace) ->
+    (W + 1) * Pace / L;
+expected_wait(_Class, _St) ->
+    0.
+
+%% A permit of Class, granted at Since, came back: take the time into the pace.
+measure(register, Since, #st{pace = Pace} = St) ->
+    Ms = erlang:convert_time_unit(erlang:monotonic_time() - Since, native, microsecond) / 1000,
+    St#st{pace = case Pace of
+                     undefined -> Ms;
+                     _         -> Pace + (Ms - Pace) * ?PACE_WEIGHT
+                 end};
+measure(_Class, _Since, St) ->
+    St.
+
 hold(Tag, Pid, Class, Deadline, Asked, #st{entries = E, mons = M, held = H} = St) ->
     Mon = erlang:monitor(process, Pid),
     %% observe_wait/2 fires permit_wait BEFORE emit/2 publishes the new count;
@@ -473,7 +545,8 @@ hold(Tag, Pid, Class, Deadline, Asked, #st{entries = E, mons = M, held = H} = St
     %% regulator from inside it stalls or exits calling_self).
     observe_wait(Class, Asked),
     St1 = St#st{entries = E#{Tag => #entry{pid = Pid, mon = Mon, class = Class,
-                                           deadline = Deadline, asked = Asked, from = held}},
+                                           deadline = Deadline, asked = Asked,
+                                           since = erlang:monotonic_time(), from = held}},
                 mons = M#{Mon => Tag},
                 held = H#{Class := maps:get(Class, H) + 1}},
     emit(Class, St1),
@@ -497,9 +570,9 @@ release(Tag, #st{entries = E, mons = M, held = H, waiting = W} = St) ->
     case maps:take(Tag, E) of
         error ->
             St;
-        {#entry{mon = Mon, class = Class, from = held}, E1} ->
+        {#entry{mon = Mon, class = Class, since = Since, from = held}, E1} ->
             erlang:demonitor(Mon, [flush]),
-            St1 = St#st{entries = E1, mons = maps:remove(Mon, M),
+            St1 = (measure(Class, Since, St))#st{entries = E1, mons = maps:remove(Mon, M),
                         held = H#{Class := maps:get(Class, H) - 1}},
             emit(Class, St1),
             St1;

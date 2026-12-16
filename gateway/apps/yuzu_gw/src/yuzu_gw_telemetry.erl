@@ -750,7 +750,7 @@ handle_event(_Event, _Measurements, _Meta, _Config) ->
 %% UPSTREAM workstream (#5695): the closed label sets, and the fold of anything
 %% else (atom or binary) to <<"unknown">>.
 permit_classes()      -> [register, replay, inventory].
-permit_refusals()     -> [queue_full, deadline, stopping].
+permit_refusals()     -> [queue_full, wait_too_long, deadline, stopping].
 replay_outcomes()     -> [adopted, superseded, rejected, failed, skipped, aborted].
 notify_events()       -> [connected, disconnected].
 notify_lost_reasons() -> [at_capacity, evicted, rejected, crashed, shutdown, unacknowledged].
@@ -1409,7 +1409,8 @@ metric_specs() ->
             {name, yuzu_gw_upstream_permit_refused_total},
             {labels, [class, reason]},
             {help, "Upstream call permits refused, by class and reason: queue_full (the "
-                   "wait queue was full), deadline (the caller's deadline passed first), "
+                   "wait queue was full), wait_too_long (the queue was too long to serve "
+                   "this Register in time), deadline (the caller's deadline passed first), "
                    "stopping (planned stop). The agent is told UNAVAILABLE and retries"}]},
         {histogram, [
             {name, yuzu_gw_upstream_permit_wait_seconds},

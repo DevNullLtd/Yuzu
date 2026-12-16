@@ -11,7 +11,11 @@
 %%%   - a caller whose deadline passes while it waits for a permit makes no
 %%%     RPC (it has given up; the server must not see a registration for it);
 %%%   - a permit holder that is killed mid-RPC frees its permit;
-%%%   - a full wait queue refuses at once with `overloaded'.
+%%%   - a full wait queue refuses at once with `overloaded';
+%%%   - a Register the queue cannot serve inside half of its time is refused at
+%%%     once, not left to wait out its deadline;
+%%%   - a call cut short by its caller's own deadline is not a server failure,
+%%%     and one that had its full time is.
 %%%
 %%% The mocked yuzu_grpc_client:unary/5 records the in-flight count in an ETS
 %%% table this module creates and deletes, so peak concurrency is measured, not
@@ -24,6 +28,7 @@
 -define(TAB, yuzu_gw_upstream_permit_tests_tab).
 -define(ENV_KEYS, [upstream_call_timeout_ms, upstream_register_concurrency,
                    upstream_register_queue_max, upstream_inventory_concurrency,
+                   upstream_rpc_timeout_ms,
                    upstream_inventory_queue_max, circuit_breaker_failure_threshold,
                    circuit_breaker_reset_timeout_ms, circuit_breaker_max_reset_timeout_ms]).
 
@@ -42,7 +47,20 @@ permit_test_() ->
       {timeout, 30, {"inventory has its own pool: a held Register pool does not block it",
                      fun inventory_pool_is_separate/0}},
       {timeout, 30, {"the RPC deadline handed to the client is below the caller's",
-                     fun rpc_timeout_is_below_caller_deadline/0}}]}.
+                     fun rpc_timeout_is_below_caller_deadline/0}},
+      {timeout, 30, {"a Register that cannot be served in half of its time is refused at once",
+                     fun hopeless_wait_is_refused_at_once/0}},
+      {timeout, 30, {"a permit handed back without a call says nothing about the server's pace",
+                     fun unused_permit_is_not_measured/0}},
+      {timeout, 30, {"the regulator runs at high priority", fun regulator_priority_is_high/0}},
+      {timeout, 30, {"a timeout forced by the caller's own deadline does not open the breaker",
+                     fun cut_short_timeout_is_not_a_failure/0}},
+      {timeout, 30, {"a timeout of a call that had its full time opens the breaker",
+                     fun full_timeout_is_a_failure/0}},
+      {timeout, 30, {"a long upstream_rpc_timeout_ms does not hide a hung server",
+                     fun long_rpc_timeout_still_counts/0}},
+      {timeout, 30, {"any other failure of a short call still opens the breaker",
+                     fun other_failure_of_a_short_call_counts/0}}]}.
 
 setup() ->
     {ok, _} = application:ensure_all_started(telemetry),
@@ -164,6 +182,88 @@ rpc_timeout_is_below_caller_deadline() ->
     ?assert(Timeout > 0),
     ?assert(Timeout < 2000).
 
+%% One permit, and calls measured at about 200 ms each. With ten waiting, the
+%% next one is about 2.2 s away: a caller with 2 s left is refused at once, a
+%% caller with 30 s left waits and is served.
+hopeless_wait_is_refused_at_once() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    mock_latency(200),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    ?assertMatch({ok, _}, register_within(<<"measured">>, 30000)),
+    Test = self(),
+    [spawn(fun() -> Test ! {done, I, register_within(I, 30000)} end) || I <- lists:seq(1, 11)],
+    await_waiting(10),
+    T0 = erlang:monotonic_time(millisecond),
+    ?assertEqual({error, overloaded}, register_within(<<"hopeless">>, 2000)),
+    ?assert(erlang:monotonic_time(millisecond) - T0 < 500),
+    ?assertMatch({ok, _}, register_within(<<"patient">>, 30000)),
+    [receive {done, I, R} -> ?assertMatch({ok, _}, R) after 10000 -> error({hung, I}) end
+     || I <- lists:seq(1, 11)],
+    ?assertNot(lists:member(<<"hopeless">>, rpc_tokens())).
+
+%% Permits handed back unused (the breaker opened while the caller waited) must
+%% not teach the regulator that the server answers in no time.
+unused_permit_is_not_measured() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    mock_latency(200),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    ?assertMatch({ok, _}, register_within(<<"measured">>, 30000)),
+    Far = erlang:monotonic_time(millisecond) + 30000,
+    [begin
+         {ok, P} = yuzu_gw_upstream_regulator:ask(register, Far),
+         ok = yuzu_gw_upstream_regulator:unused(P)
+     end || _ <- lists:seq(1, 500)],
+    Test = self(),
+    [spawn(fun() -> Test ! {done, I, register_within(I, 30000)} end) || I <- lists:seq(1, 11)],
+    await_waiting(10),
+    ?assertEqual({error, overloaded}, register_within(<<"hopeless">>, 2000)),
+    [receive {done, I, _} -> ok after 10000 -> error({hung, I}) end || I <- lists:seq(1, 11)].
+
+regulator_priority_is_high() ->
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    ?assertEqual({priority, high},
+                 process_info(whereis(yuzu_gw_upstream_regulator), priority)).
+
+cut_short_timeout_is_not_a_failure() ->
+    yuzu_gw_test_upstream:set_breaker_env(1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    [begin
+         mock_result(Result),
+         ?assertMatch({error, _}, register_within(<<"late">>, 2000)),
+         _ = sys:get_state(yuzu_gw_upstream),
+         ?assertEqual(closed, yuzu_gw_upstream:circuit_state())
+     end || Result <- timeouts()].
+
+full_timeout_is_a_failure() ->
+    [begin
+         yuzu_gw_test_upstream:set_breaker_env(1),
+         _ = yuzu_gw_test_upstream:start_upstream(),
+         mock_result(Result),
+         ?assertMatch({error, _}, register_within(<<"hung">>, 30000)),
+         _ = sys:get_state(yuzu_gw_upstream),
+         ?assertEqual(open, yuzu_gw_upstream:circuit_state()),
+         yuzu_gw_test_upstream:stop_upstream()
+     end || Result <- timeouts()].
+
+%% With an RPC time above the agents' own deadline every call is cut short by
+%% the caller. One that had the default 5 s or more is still held against the server.
+long_rpc_timeout_still_counts() ->
+    application:set_env(yuzu_gw, upstream_rpc_timeout_ms, 60000),
+    yuzu_gw_test_upstream:set_breaker_env(1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    mock_result({error, timeout}),
+    ?assertMatch({error, _}, register_within(<<"hung">>, 10000)),
+    _ = sys:get_state(yuzu_gw_upstream),
+    ?assertEqual(open, yuzu_gw_upstream:circuit_state()).
+
+other_failure_of_a_short_call_counts() ->
+    yuzu_gw_test_upstream:set_breaker_env(1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    mock_result({error, econnrefused}),
+    ?assertMatch({error, _}, register_within(<<"refused">>, 2000)),
+    _ = sys:get_state(yuzu_gw_upstream),
+    ?assertEqual(open, yuzu_gw_upstream:circuit_state()).
+
 %%--------------------------------------------------------------------
 %% Plumbing
 %%--------------------------------------------------------------------
@@ -190,6 +290,20 @@ bump_peak(In) ->
         true -> ets:insert(?TAB, {peak, In});
         false -> ok
     end.
+
+%% A Register whose caller gives up in Ms.
+register_within(Token, Ms) ->
+    yuzu_gw_upstream:proxy_register(
+      req(Token), #{deadline => erlang:monotonic_time(millisecond) + Ms}).
+
+mock_result(Result) ->
+    ok = meck:expect(yuzu_grpc_client, unary,
+                     fun(_Meta, _Path, _Req, _Def, _Opts) -> Result end).
+
+%% The two shapes of a call that ran out of time: the client's own, and the
+%% server's answer when it honoured the grpc-timeout first (DEADLINE_EXCEEDED).
+timeouts() ->
+    [{error, timeout}, {error, {<<"4">>, <<"Deadline Exceeded">>}, #{}}].
 
 %% The call for the token <<"hold">> blocks until the test sends `go' to the
 %% process it reports; every other call answers at once.

@@ -111,7 +111,7 @@ Notification" and "Planned stop".
 | `yuzu_gw_upstream_permits_waiting{class}` | gauge | Callers waiting for a permit now. Non-zero for `register` or `inventory` means every permit of that pool is held |
 | `yuzu_gw_upstream_permit_limit{class}` | gauge | Permits in force (`replay`: the most of the register pool a replay may hold): the configured size, or less when the server's declared stream limit leaves less room |
 | `yuzu_gw_upstream_server_max_streams` | gauge | Concurrent streams the server allows on the gateway's upstream connections together, learned from its HTTP/2 SETTINGS (`SETTINGS_MAX_CONCURRENT_STREAMS`, summed over the connections). 0 when nothing is known (no connection up) or the server declared no limit. The gateway sets aside 61 streams for its other lanes and sizes the `register` and `inventory` permits from the rest; see the gateway manual, "How the gateway sizes its upstream calls" |
-| `yuzu_gw_upstream_permit_refused_total{class,reason}` | counter | Permits refused: `queue_full`, `deadline` (the caller's deadline passed while it waited), `stopping` (planned stop). The agent is told `UNAVAILABLE` and retries |
+| `yuzu_gw_upstream_permit_refused_total{class,reason}` | counter | Permits refused: `queue_full`, `wait_too_long` (a `Register` that the queue could not have served within half of the time it had left; refused at once), `deadline` (the caller's deadline passed while it waited), `stopping` (planned stop). The agent is told `UNAVAILABLE` and retries |
 | `yuzu_gw_upstream_permit_wait_seconds{class}` | histogram | Seconds a granted permit was waited for |
 | `yuzu_gw_upstream_calls_dropped_total{rpc_name}` | counter | Proxied calls not sent because the caller's deadline passed while it waited, or too little was left to make the call; nothing reaches the server for them |
 | `yuzu_gw_registration_replay_outcomes_total{outcome}` | counter | Replay entries by outcome: `adopted`, `superseded`, `rejected`, `failed`, `skipped`, `aborted` |
@@ -141,8 +141,8 @@ now `permits` (a live `Register` or inventory report waiting for a permit). Apar
 from `YuzuGatewayNotifyUnacknowledged` (refused notifications still waiting after
 10 minutes), no alert ships for these; a sustained rise of
 `yuzu_gw_upstream_notify_lost_total{event="disconnected"}` or of
-`yuzu_gw_upstream_permit_refused_total{class="register",reason="queue_full"}` with
-a healthy server is worth a look.
+`yuzu_gw_upstream_permit_refused_total{class="register"}` with `reason="queue_full"`
+or `reason="wait_too_long"` and a healthy server is worth a look.
 
 ## Gateway runtime metrics (#5695)
 
