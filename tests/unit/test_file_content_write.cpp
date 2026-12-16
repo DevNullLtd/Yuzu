@@ -1,6 +1,7 @@
 /**
  * test_file_content_write.cpp -- agent core's bounded file write (yuzu/agent/file_content_write.hpp). The bound,
- * the admission and the setup are driven with an injected writer.
+ * the admission and the setup are driven with an injected writer; the worker itself over a salted temporary
+ * tree (real files: the confinement of the parent directory is the property under test).
  *
  * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock and thread creation): the deadline on a detached
  * worker is the property under test (a 1 ms wait). The bounded cases share the production process-wide slot, so
@@ -11,12 +12,26 @@
  *  - bound: running the writer on the caller's thread, or not releasing the slot, fails the blocked case.
  *  - admission: waiting for a healthy write instead of answering Busy fails the overlap case.
  *  - setup: making the setup outside contained_setup fails the throwing-setup case (the exception escapes).
+ *  - worker: opening the parent by plain path fails the link-hop and refused-mount rows; dropping the whole-target
+ *    mount judgement fails the mounted-leaf row; not handing on the stop point fails the passed-stop-point row.
  */
 #include <catch2/catch_test_macros.hpp>
 
 #include "test_helpers.hpp"
 
 #include <yuzu/agent/file_content_write.hpp>
+
+#ifndef _WIN32
+#include <fs_walk_posix.hpp> // content_stamp: the stamp a replace is handed
+
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -76,7 +91,8 @@ struct BlockedWriter {
     }
     ~BlockedWriter() {
         release();
-        yuzu::test::spin_until([] { return agent::write_file_content({}, kPatient).status == BoundedStatus::Completed; });
+        static_cast<void>(yuzu::test::spin_until(
+            [] { return agent::write_file_content({}, kPatient).status == BoundedStatus::Completed; }));
         agent::detail::set_file_write_for_test(nullptr, false);
     }
 };
@@ -146,7 +162,8 @@ TEST_CASE("file content write: a setup that throws answers the rejected cause an
     }};
     g_stop_at = 0;
     agent::detail::set_file_write_for_test(&written, true);
-    agent::detail::set_file_write_setup_for_test([] { throw std::bad_alloc(); });
+    agent::detail::set_file_write_setup_for_test(
+        [](std::chrono::steady_clock::time_point&) { throw std::bad_alloc(); });
     const FileWrite got = write(kPatient);
     CHECK(got.status == BoundedStatus::Rejected);
     CHECK(agent::bounded_cause(got.status) == "deadline_exceeded");
@@ -160,3 +177,146 @@ TEST_CASE("file content write: the deadline is 5 s plus the bytes at 4 MiB/s", "
     CHECK(agent::file_write_deadline(std::size_t{1} << 20) == 5250ms);
     CHECK(agent::file_write_deadline(std::size_t{100} << 20) == 30000ms);
 }
+
+#ifndef _WIN32
+
+namespace {
+
+namespace fs = std::filesystem;
+using agent::FileWriteOp;
+
+/// A salted directory spelled with no link in it (the worker follows none), holding "t".
+struct Tree {
+    yuzu::test::TempDir td{"yuzu_test_content_write_"};
+    fs::path dir;
+    Tree() {
+        fs::create_directory(td.path);
+        dir = fs::canonical(td.path);
+        std::ofstream(dir / "t", std::ios::binary) << "ORIGINAL";
+    }
+    [[nodiscard]] std::string at(const char* name) const { return (dir / name).string(); }
+    [[nodiscard]] std::string get(const std::string& path) const {
+        std::ifstream in(path, std::ios::binary);
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    }
+    [[nodiscard]] auto entries() const {
+        return std::distance(fs::directory_iterator(dir), fs::directory_iterator{});
+    }
+};
+
+[[nodiscard]] mode_t mode_of(const std::string& path) {
+    struct stat st {};
+    REQUIRE(::stat(path.c_str(), &st) == 0);
+    return st.st_mode & 07777;
+}
+
+[[nodiscard]] yuzu::shared::fs_read::FileStamp stamp_at(const std::string& path) {
+    const yuzu::shared::ScopedFile file{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    const auto stamp = yuzu::shared::fs_walk::content_stamp(file.fd());
+    REQUIRE(stamp.has_value());
+    return *stamp;
+}
+
+[[nodiscard]] FileWrite run(FileWriteOp op, std::string path, std::string bytes = "new") {
+    FileWriteRequest request;
+    request.op = op;
+    request.path = std::move(path);
+    request.bytes = std::move(bytes);
+    return agent::write_file_content(std::move(request), kPatient);
+}
+
+} // namespace
+
+TEST_CASE("file content write: each op writes the stated bytes, mode and name", "[file_content_write]") {
+    const Tree tree;
+    REQUIRE(::chmod(tree.at("t").c_str(), 0640) == 0);
+
+    FileWriteRequest replace;
+    replace.path = tree.at("t");
+    replace.bytes = "REPLACED";
+    replace.expect = stamp_at(tree.at("t"));
+    const FileWrite replaced = agent::write_file_content(std::move(replace), kPatient);
+    CHECK(replaced.status == BoundedStatus::Completed);
+    CHECK(replaced.outcome == WriteOutcome::written);
+    CHECK_FALSE(replaced.warnings.has_value());
+    CHECK(tree.get(tree.at("t")) == "REPLACED");
+    CHECK(mode_of(tree.at("t")) == 0640);
+
+    CHECK(run(FileWriteOp::create_exclusive, tree.at("c")).outcome == WriteOutcome::written);
+    CHECK(tree.get(tree.at("c")) == "new");
+    CHECK(run(FileWriteOp::create_exclusive, tree.at("c"), "other").outcome == WriteOutcome::exists);
+    CHECK(tree.get(tree.at("c")) == "new");
+
+    FileWriteRequest append;
+    append.op = FileWriteOp::append;
+    append.path = tree.at("c");
+    append.bytes = "tail";
+    append.newline = true;
+    const FileWrite appended = agent::write_file_content(std::move(append), kPatient);
+    CHECK(appended.outcome == WriteOutcome::written);
+    CHECK(tree.get(tree.at("c")) == "new\ntail");
+    CHECK(appended.bytes_written == 5);
+    CHECK(appended.size == 8);
+
+    FileWriteRequest temp;
+    temp.op = FileWriteOp::make_temp_file;
+    temp.path = tree.dir.string();
+    temp.prefix = "pre-";
+    temp.suffix = ".suf";
+    const FileWrite file = agent::write_file_content(temp, kPatient);
+    CHECK(file.outcome == WriteOutcome::written);
+    CHECK(fs::path(file.created_path).parent_path() == tree.dir);
+    CHECK(fs::path(file.created_path).filename().string().starts_with("pre-"));
+    CHECK(file.created_path.ends_with(".suf"));
+    CHECK(mode_of(file.created_path) == 0600);
+
+    temp.op = FileWriteOp::make_temp_dir;
+    temp.path.clear(); // the system temporary directory
+    const FileWrite made = agent::write_file_content(std::move(temp), kPatient);
+    CHECK(made.outcome == WriteOutcome::written);
+    REQUIRE(fs::is_directory(made.created_path));
+    CHECK(mode_of(made.created_path) == 0700);
+    CHECK(fs::path(made.created_path).parent_path() == fs::canonical(fs::temp_directory_path()));
+    fs::remove(made.created_path);
+}
+
+TEST_CASE("file content write: a refused parent, a changed target and a passed stop point write nothing",
+          "[file_content_write]") {
+    const Tree tree;
+    fs::create_directory(tree.dir / "sub");
+    fs::create_directory_symlink(tree.dir / "sub", tree.dir / "hop");
+    const auto before = tree.entries();
+    const auto replace = [](std::string path, std::vector<std::string> refused = {}) {
+        FileWriteRequest request;
+        request.path = std::move(path);
+        request.bytes = "REPLACED";
+        request.refused_mounts = std::move(refused);
+        return agent::write_file_content(std::move(request), kPatient).outcome;
+    };
+    CHECK(replace(tree.at("t"), {tree.dir.string()}) == WriteOutcome::mount_refused);
+    CHECK(replace(tree.at("t"), {tree.at("t")}) == WriteOutcome::mount_refused); // the target itself is a mount
+    CHECK(replace("/proc/yuzu_test_write") == WriteOutcome::mount_refused);
+    CHECK(replace((tree.dir / "hop" / "x").string()) == WriteOutcome::link);
+    CHECK(replace(tree.dir.string() + "/sub/../t") == WriteOutcome::invalid);
+    CHECK(replace(tree.at("t") + "/x") == WriteOutcome::not_found); // the parent is not a directory
+    CHECK(replace("relative") == WriteOutcome::invalid);
+
+    FileWriteRequest changed;
+    changed.path = tree.at("t");
+    changed.bytes = "REPLACED";
+    changed.expect = stamp_at(tree.at("t"));
+    changed.expect->size += 1;
+    CHECK(agent::write_file_content(std::move(changed), kPatient).outcome == WriteOutcome::target_changed);
+
+    {
+        yuzu::test::ScopeExit restore{[] { agent::detail::set_file_write_setup_for_test(nullptr); }};
+        agent::detail::set_file_write_setup_for_test(
+            [](std::chrono::steady_clock::time_point& stop_at) { stop_at = std::chrono::steady_clock::now() - 1s; });
+        CHECK(replace(tree.at("t")) == WriteOutcome::not_committed);
+    }
+    CHECK(tree.get(tree.at("t")) == "ORIGINAL");
+    CHECK(tree.entries() == before); // no temp left by any of them
+    CHECK(fs::is_empty(tree.dir / "sub"));
+}
+
+#endif

@@ -67,7 +67,7 @@ struct FileWrite {
     yuzu::shared::WriteOutcome outcome{yuzu::shared::WriteOutcome::io};
     std::optional<yuzu::shared::WriteWarning> warnings{};
     std::string created_path{};     ///< the temp ops: the entry's full path, walker's form
-    std::uint64_t bytes_written{0}; ///< how many of the request's bytes the target holds
+    std::uint64_t bytes_written{0}; ///< bytes this call put in the file (append: its separator too)
     std::uint64_t size{0};          ///< the target's size afterwards
 };
 
@@ -92,8 +92,9 @@ using FileWriteFn = FileWrite (*)(const FileWriteRequest& request, std::chrono::
 /// `fn` leaves the real write); `enable=false` restores it. The rules of set_file_content_for_test.
 YUZU_EXPORT void set_file_write_for_test(FileWriteFn fn, bool enable) noexcept;
 
-/// TEST SEAM: `setup` runs first in the calling thread's setup of a call and may throw; null restores.
-YUZU_EXPORT void set_file_write_setup_for_test(void (*setup)()) noexcept;
+/// TEST SEAM: `setup` runs in the calling thread's setup of a call, with the stop point the worker will be
+/// handed; it may move it or throw. Null restores.
+YUZU_EXPORT void set_file_write_setup_for_test(void (*setup)(std::chrono::steady_clock::time_point& stop_at)) noexcept;
 
 } // namespace detail
 
