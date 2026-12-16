@@ -177,7 +177,9 @@ struct ResultSet {
     /// filled (at the pending timeout at the latest), or because their answer was not fully
     /// stored. The fill pass stores at least 1 when it cannot prove every agent answered (no
     /// tracker data, or none targeted), so 1 can mean "not known complete" rather than an exact
-    /// count. Inherited and summed along a lineage exactly like `agents_failed`.
+    /// count. A set made from an inventory query also counts here the devices left out of that read
+    /// for the per-device limit (`inventory_read::unjudged_count`: under a parent, only its
+    /// members). Inherited and summed along a lineage exactly like `agents_failed`.
     int64_t agents_unanswered{0};
 };
 
@@ -369,7 +371,8 @@ public:
     std::expected<MembersPage, ResultSetError>
     members_checked(const std::string& id, const std::string& cursor, int limit,
                     const authz::VisibleSet& visible = std::nullopt);
-    /// Intersect an already authorized, materialized parent with scoped inventory matches.
+    /// Intersect an already authorized, materialized parent with scoped inventory candidates.
+    /// The caller separates matched members from evidence used only for completeness.
     /// The transaction checks the database collation before paging. OrderingUnavailable
     /// reports a refused ordering check. A catalog permission error returns CatalogPermissionDenied;
     /// other catalog errors or a failed page return DbError. Each failure discards the entire result.

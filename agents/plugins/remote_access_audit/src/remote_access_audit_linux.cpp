@@ -1,6 +1,7 @@
 /**
  * remote_access_audit_linux.cpp -- Linux leg: the path binding and the `systemctl is-enabled`
- * runner (rung 2, a bounded argv runner; no sd-bus dependency). Reads live in
+ * runner (rung 2, a bounded argv runner; no sd-bus dependency). The network mount table is the shared reader's
+ * (read_network_mounts, agents/shared/mount_table_read.hpp). Reads live in
  * remote_access_audit_posix_fs.hpp, every decision in `list_posix` (remote_access_audit_legs.hpp).
  */
 #include "remote_access_audit_legs.hpp"
@@ -8,6 +9,8 @@
 #if defined(__linux__)
 
 #include "remote_access_audit_posix_fs.hpp"
+
+#include <mount_table_read.hpp>
 
 namespace yuzu::remote_access_audit {
 
@@ -18,7 +21,9 @@ int run_linux(yuzu::CommandContext& ctx) {
     p.config = "/etc/ssh/sshd_config";
     p.home_parents = {"/home"};
     p.single_homes = {"/root"};
-    p.mounts = [] { return linux_mountinfo_prefixes("/proc/self/mountinfo"); };
+    // The shared reader (agents/shared/mount_table_read.hpp): nullopt when the table cannot be had in full or has a row the
+    // parser cannot take, which the listing reports as `keys:mounts_unreadable` with nothing guarded.
+    p.mounts = [] { return yuzu::shared::fs_walk::whole_mounts(yuzu::shared::fs_walk::read_network_mounts()); };
     p.run = [](const std::vector<std::string>& args, const yuzu::agent::SubprocessOptions& opts) {
         // The tool path comes from probing the two absolute locations; an unresolvable tool
         // is an EMPTY argv, which the runner answers as spawn_error without spawning.

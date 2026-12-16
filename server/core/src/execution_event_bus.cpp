@@ -152,27 +152,42 @@ std::size_t ExecutionEventBus::gc_terminal_channels() {
         return 0;
     }
 
+    // Claim the sweep BEFORE doing it, so that exactly one publisher sweeps per interval:
+    // a publisher that finds a sweep due while another is running would otherwise start a
+    // sweep of its own and queue behind the same channel mutexes. Only the publisher whose
+    // exchange wins sweeps; the rest return as if the sweep were not yet due. The stamp
+    // is written regardless of whether anything is collected: the O(channels) inspection
+    // is paid either way, and the throttle should reflect that. A channel that was busy
+    // is looked at again one interval later.
+    if (!last_gc_at_ms_.compare_exchange_strong(last_gc, now, std::memory_order_relaxed)) {
+        return 0;
+    }
+    // OBS-3: increment sweeps counter.
+    gc_sweeps_.fetch_add(1, std::memory_order_relaxed);
+
     auto deadline = now - kRetentionAfterTerminalSec * 1000;
 
     // First pass: collect candidates under the read lock so we never
     // hold the write lock while inspecting per-channel state.
+    //
+    // A channel whose mutex is busy is skipped, never waited for. Its mutex is held by a
+    // publisher that is running listeners, or by a subscriber, and either way the channel
+    // is in use and not a victim. Waiting here would put this publisher, and every
+    // publisher after it that needs the map lock, behind whatever is running inside that
+    // channel's listeners.
     std::vector<std::string> victims;
     {
         std::shared_lock<std::shared_mutex> rl(map_mu_);
         victims.reserve(channels_.size());
         for (const auto& [id, ch] : channels_) {
-            std::lock_guard<std::mutex> g(ch->mu);
+            std::unique_lock<std::mutex> g(ch->mu, std::try_to_lock);
+            if (!g.owns_lock())
+                continue;
             if (ch->terminal && ch->terminal_at_ms <= deadline && ch->listeners.empty()) {
                 victims.push_back(id);
             }
         }
     }
-
-    // Stamp the sweep timestamp regardless of whether anything was
-    // actually collected — we paid the O(channels) inspection cost,
-    // throttle should reflect that. OBS-3: increment sweeps counter.
-    last_gc_at_ms_.store(now, std::memory_order_relaxed);
-    gc_sweeps_.fetch_add(1, std::memory_order_relaxed);
 
     if (victims.empty()) return 0;
 
@@ -193,8 +208,13 @@ std::size_t ExecutionEventBus::gc_terminal_channels() {
             // unwinding unlocks `g` before `keep` can drop the last reference.
             std::shared_ptr<Channel> keep = it->second; // outlives erase()
             // Re-check terminal+empty under the per-channel mutex — a late
-            // subscriber may have joined between the two passes.
-            std::lock_guard<std::mutex> g(keep->mu);
+            // subscriber may have joined between the two passes. try_lock, because
+            // this runs under the map's WRITE lock: waiting here would hold off every
+            // publisher that needs the map. A busy channel is in use; the next sweep
+            // sees it again.
+            std::unique_lock<std::mutex> g(keep->mu, std::try_to_lock);
+            if (!g.owns_lock())
+                continue;
             if (keep->terminal && keep->terminal_at_ms <= deadline &&
                 keep->listeners.empty()) {
                 channels_.erase(it);
@@ -211,9 +231,19 @@ std::size_t ExecutionEventBus::gc_terminal_channels() {
 }
 
 std::size_t ExecutionEventBus::subscribers_total() const {
+    // Copy the channel pointers under the map lock and read each channel with the map lock
+    // released: a channel mutex can be held for as long as its listeners run, and waiting
+    // for one under the map's read lock would hold off every publisher that must create a
+    // channel.
+    std::vector<std::shared_ptr<Channel>> snapshot;
+    {
+        std::shared_lock<std::shared_mutex> rl(map_mu_);
+        snapshot.reserve(channels_.size());
+        for (const auto& [_, ch] : channels_)
+            snapshot.push_back(ch);
+    }
     std::size_t total = 0;
-    std::shared_lock<std::shared_mutex> rl(map_mu_);
-    for (const auto& [_, ch] : channels_) {
+    for (const auto& ch : snapshot) {
         std::lock_guard<std::mutex> g(ch->mu);
         total += ch->listeners.size();
     }

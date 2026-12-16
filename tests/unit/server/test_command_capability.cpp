@@ -239,7 +239,7 @@ TEST_CASE("capdecls::core_dispatch_capabilities: exactly the six system-initiate
     CHECK(settings->execute_gate == ExecuteGate::None);
 
     // The one walk for all component kinds: called by the agent, never sent by an operator.
-    auto sweep = registry.classify("component_inventory", "sweep");
+    auto sweep = registry.classify("components", "sweep");
     REQUIRE(sweep.has_value());
     CHECK(sweep->dispatch_class == DispatchClass::ReadOnly);
     CHECK(sweep->mutability == Mutability::None);
@@ -251,7 +251,7 @@ TEST_CASE("capdecls::core_dispatch_capabilities: exactly the six system-initiate
 }
 
 TEST_CASE("capdecls::core_dispatch_capabilities: an operator holding Inventory:Read is refused "
-          "component_inventory.sweep; a system caller is admitted",
+          "components.sweep; a system caller is admitted",
           "[server][dispatch][capability]") {
     CommandCapabilityRegistry registry{capdecls::core_dispatch_capabilities()};
     const auto holds_inventory_read = [](std::string_view, std::string_view securable,
@@ -260,13 +260,13 @@ TEST_CASE("capdecls::core_dispatch_capabilities: an operator holding Inventory:R
     };
 
     const DispatchCaller operator_caller{.principal = "alice"};
-    const auto refused = classify_and_authorize_dispatch(registry, operator_caller, "component_inventory",
+    const auto refused = classify_and_authorize_dispatch(registry, operator_caller, "components",
                                                          "sweep", holds_inventory_read);
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().reason == DispatchDenialReason::Forbidden);
 
     const DispatchCaller system_caller{.system = true};
-    CHECK(classify_and_authorize_dispatch(registry, system_caller, "component_inventory", "sweep",
+    CHECK(classify_and_authorize_dispatch(registry, system_caller, "components", "sweep",
                                           holds_inventory_read)
               .has_value());
 }

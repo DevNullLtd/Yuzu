@@ -540,7 +540,7 @@ TEST_CASE("privacy_permissions macOS: a path on a network mount is refused befor
 
     SECTION("a source under a network mount is never opened -- not even to learn it is missing") {
         macos::ReadBounds bounds;
-        bounds.mounts = {{"/", "apfs"}, {(base / "gone").string(), "nfs"}};
+        bounds.mounts = {(base / "gone").string()};
         SourceRead r;
         read_tcc_source("evil", (base / "gone" / "TCC.db").string(), /*missing_is_absent=*/true,
                         r.rows, r.acc, bounds);
@@ -550,7 +550,7 @@ TEST_CASE("privacy_permissions macOS: a path on a network mount is refused befor
     }
     SECTION("a home that is itself a network mount point is skipped by name; its sibling reads") {
         macos::ReadBounds bounds;
-        bounds.mounts = {{(users / "a").string(), "smbfs"}};
+        bounds.mounts = {(users / "a").string()};
         SourceRead r;
         macos::OutputBudget output;
         read_all_sources(r.rows, r.acc, (base / "system.db").string(), users.string(), bounds,
@@ -567,7 +567,7 @@ TEST_CASE("privacy_permissions macOS: a path on a network mount is refused befor
         const auto weird = users / "x,y|z";
         std::filesystem::create_directories(weird / "Library/Application Support/com.apple.TCC");
         macos::ReadBounds bounds;
-        bounds.mounts = {{weird.string(), "nfs"}};
+        bounds.mounts = {weird.string()};
         SourceRead r;
         macos::OutputBudget output;
         read_all_sources(r.rows, r.acc, (base / "system.db").string(), users.string(), bounds,
@@ -579,7 +579,7 @@ TEST_CASE("privacy_permissions macOS: a path on a network mount is refused befor
     }
     SECTION("a users directory on a network mount is not opened at all") {
         macos::ReadBounds bounds;
-        bounds.mounts = {{users.string(), "nfs"}};
+        bounds.mounts = {users.string()};
         SourceRead r;
         macos::OutputBudget output;
         read_all_sources(r.rows, r.acc, (base / "system.db").string(), users.string(), bounds,

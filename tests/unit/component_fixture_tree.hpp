@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * component_fixture_tree.hpp -- test fixtures for the component_inventory scan.
+ * component_fixture_tree.hpp -- test fixtures for the components scan.
  *
  *   build_zip   a ZIP archive as bytes (stored or deflated entries, optional prepended bytes such as
  *               an executable jar's launch script), so no fixture is ever captured from a host.
@@ -29,7 +29,7 @@
 #include <utility>
 #include <vector>
 
-namespace yuzu::component_inventory::fixture {
+namespace yuzu::components::fixture {
 
 // ---- ZIP archives ----
 
@@ -151,4 +151,34 @@ struct Zip {
 
 using yuzu::shared::fs_walk::fixture::MemTree;
 
-} // namespace yuzu::component_inventory::fixture
+} // namespace yuzu::components::fixture
+
+namespace yuzu::components {
+
+/// What a one-kind walk gives the walk tests: the candidates in the order the sink got them.
+struct WalkResult {
+    std::vector<Candidate> candidates;
+    WalkStats stats;
+    Stop stop{Stop::complete};
+};
+
+/// walk_kinds() with one kind, collecting its candidates: the walk tests' entry point. A root is depth 0;
+/// a root under another one of the list is listed once, as part of the walk above it.
+[[nodiscard]] inline WalkResult walk(std::span<const std::string> roots, const WalkLimits& limits,
+                                     const FsOps& fs, std::chrono::steady_clock::time_point deadline,
+                                     const WalkPolicy& policy = {}) {
+    WalkResult out;
+    const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows,
+                       limits.local_mounts};
+    // No root order: top-level roots then start in list order, without a search of it per root.
+    const SharedWalkResult r = walk_kinds({&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs,
+                                          deadline, [&out](std::size_t, Candidate&& c) {
+                                              out.candidates.push_back(std::move(c));
+                                              return SinkVerdict::more;
+                                          });
+    out.stats = r.kinds[0].stats;
+    out.stop = r.kinds[0].stop;
+    return out;
+}
+
+} // namespace yuzu::components

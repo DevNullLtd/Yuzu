@@ -246,31 +246,40 @@ YUZU_EXPORT AdaptedRows parse_hardware_drivers_inventory_output(const std::strin
 YUZU_EXPORT std::vector<std::tuple<std::string_view, std::string_view, std::chrono::seconds>>
 installed_software_actions();
 
-// ── The component facet (`component_inventory`) ──────────────────────────────────────────
+// ── The component facet (`components`) ──────────────────────────────────────────
 // ONE more section beside the table's: built from ONE dispatch of the plugin's `sweep` action per
 // collection, never from its scan / native / python / node actions. It is not a table row (its
 // answer is a set of SwComponent rows, not SwEntry rows), so it has its own accessors below.
 
 /// The component kinds the sweep walks, in wire order; each has a switch of its own.
 inline constexpr std::size_t kComponentKindCount = 4;
-/// Which of the kinds a sweep is asked for, indexed as component_inventory_kinds().
+/// Which of the kinds a sweep is asked for, indexed as components_kinds().
 using ComponentKindSet = std::array<bool, kComponentKindCount>;
 
-/// The single dispatch of the facet, (plugin, action, time limit) = (component_inventory, sweep,
+/// The single dispatch of the facet, (plugin, action, time limit) = (components, sweep,
 /// 60 s): the hard stop of the sync thread for a walk whose own budget is 45 s. For the descriptor
 /// pin test (test_inventory_sync_action_table.cpp).
 YUZU_EXPORT std::tuple<std::string_view, std::string_view, std::chrono::seconds>
-component_inventory_dispatch();
+components_dispatch();
 
 /// The kind table in order, (kind, action): `kind` is the `comp` row's kind column and the word in
 /// the `kinds` parameter, `action` the kind's own status-row action and the suffix of its switch
-/// (`component_inventory_<action>`). For the descriptor pin test.
-YUZU_EXPORT std::vector<std::pair<std::string_view, std::string_view>> component_inventory_kinds();
+/// (`components_<action>`). For the descriptor pin test.
+YUZU_EXPORT std::vector<std::pair<std::string_view, std::string_view>> components_kinds();
 
 /// The two causes of the sweep row that mean "the shared budget ended the walk": the rows it
 /// reached are kept and the token carries `lim=1`. Pinned against the plugin's to_token(Stop).
 inline constexpr std::string_view kComponentBudgetTime = "budget_time";
 inline constexpr std::string_view kComponentBudgetEntries = "budget_entries";
+/// The cause of a sweep row that is one slice of a pass that goes on (a `cursor` row follows). Pinned
+/// against the plugin's to_token(Stop).
+inline constexpr std::string_view kComponentSliceEnd = "slice_end";
+/// The causes of a sweep row that refuses a slice before anything is walked, the row standing alone: another
+/// walk holds the slot, the device is busy, the cursor is not believed. device_busy is also the cause of a slice
+/// the device's load ended part-way (kind rows and a cursor row follow). Pinned against the plugin's.
+inline constexpr std::string_view kComponentWalkInProgress = "walk_in_progress";
+inline constexpr std::string_view kComponentDeviceBusy = "device_busy";
+inline constexpr std::string_view kComponentBadCursor = "bad_cursor";
 
 /// A status row as read: how many rows of the action the answer held, and the first one's level
 /// (nullopt: a level outside the vocabulary) and tokens.
@@ -285,12 +294,21 @@ struct ComponentKindRead {
     ComponentStatusRead status;
     std::vector<SwComponent> rows;
     std::size_t dropped{0};
+    bool part{false}; ///< marked partial by something other than its own status row or a dropped row
 };
-/// A sweep answer as read; `kinds` is indexed as component_inventory_kinds(). A status row is
+/// A sweep answer as read; `kinds` is indexed as components_kinds(). A status row is
 /// counted for every kind, requested or not.
 struct ComponentSweepRead {
     ComponentStatusRead sweep;
     std::array<ComponentKindRead, kComponentKindCount> kinds;
+    // The pass rows of a slice (component_cursor.hpp): how many of each the answer held, whether its
+    // first coverage row says complete, how many places it could not read (gap rows, plus the count of
+    // those past the plugin's list), and the first cursor row's token. A token is never logged.
+    std::size_t coverage_rows{0};
+    bool coverage_complete{false};
+    std::size_t cursor_rows{0};
+    std::size_t gaps{0};
+    std::string cursor;
 };
 
 /// What one sweep answers: `ok` = rows (the token lists the kinds that are partial, switched off or
@@ -300,11 +318,28 @@ struct ComponentAnswer {
     AdaptedRows::Status status{AdaptedRows::Status::constrained};
     std::string token;
     std::vector<SwComponent> rows; ///< ok only
+    /// ok only: this is one slice of a pass that goes on, and the token to give the next call (the rows are
+    /// this slice's, the token is not yet the collection's). Empty: the pass ends with this answer.
+    std::string cursor;
+    /// constrained only: the slice was refused before anything was walked (kComponentWalkInProgress,
+    /// kComponentDeviceBusy, kComponentBadCursor); `token` is that cause.
+    bool refused{false};
+    /// ok only: the device's load ended this slice part-way (its sweep row says kComponentDeviceBusy beside
+    /// kind rows and a cursor row). The rows are kept and the cursor is not handed on: the collection ends
+    /// unfinished and the next cycle starts the pass again.
+    bool device_busy{false};
+    /// ok only: the requested kinds a line was dropped against in this slice (a `comp` row of the wrong shape, one
+    /// past the row bound, a line that names no kind). The slice's own token says so for itself, and the token of
+    /// the last slice is the collection's, so the collection carries these across the slices (merge_component_loss).
+    ComponentKindSet lost{};
     /// The answer declared no completeness: the collector counts it, as it does for a table row.
     bool completeness_unknown{false};
 };
 
-/// Parse a `sweep` answer. Every line is split with the pipe escape on at most ten tokens (a
+/// Parse a `sweep` answer. A `gap` row of three tokens, a `gaps_dropped` row of two (a count), a `coverage` row
+/// of five (`complete` or `partial` first) and a `cursor` row of two are the pass rows of a slice: counted,
+/// never offered as a data row and never charged as an unattributed line; one that does not have that shape is
+/// an unattributed line. Every line is split with the pipe escape on at most ten tokens (a
 /// ten-token row is never read as nine). The sweep's own status row and each kind's, whether the
 /// kind was requested or not, are read with yuzu::shared::parse_status_row. A `comp` row of exactly
 /// nine tokens, of a requested kind, with a name the field clamp leaves non-empty becomes an
@@ -328,11 +363,19 @@ YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
                                                      const ComponentKindSet& requested,
                                                      bool limited);
 
+/// The token of a collection: the token of its last slice with `=part` added for every kind in `lost` that the token
+/// does not already mark (`=part`, `=off` or `=na` stay as they are), the kinds in table order, then `lim=1` if the token
+/// has it. A kind that lost a row to the parser in an earlier slice is partial whatever its last slice says.
+[[nodiscard]] YUZU_EXPORT std::string merge_component_loss(std::string_view token, const ComponentKindSet& lost);
+
 /// Classify a finished call, in this order: (b) rc not 0 -> `constrained`, `rc=<n>`; a truncated
 /// capture -> `constrained`, `truncated`; (c) not exactly one sweep row, not exactly one status row
 /// per requested kind, a status row for a kind not requested, an unknown level, a sweep row that is
 /// `unsupported`, or a requested kind that is `unsupported` with a row, kept or dropped ->
-/// `constrained`, `malformed`; (d) the sweep row constrained with a cause other than
+/// `constrained`, `malformed`; more than one coverage row or cursor row, a cursor row beside a sweep row
+/// that does not say kComponentSliceEnd or beside a coverage row that says complete, or a kComponentSliceEnd
+/// sweep row with a cursor row and no constrained requested kind -> `constrained`, `malformed`; (d) the sweep
+/// row constrained with a cause other than
 /// kComponentBudgetTime / kComponentBudgetEntries (the text after the last colon of its token; the
 /// unreadable mount table is one: nothing was walked) -> `constrained` with that cause, so the
 /// server keeps what it holds, and a budget cause beside no constrained requested kind row ->
@@ -340,8 +383,14 @@ YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
 /// result is not read); (f) completeness UNKNOWN -> `constrained`, `unknown`,
 /// `completeness_unknown`; (g) a typed result other than CONSTRAINED and PARTIAL beside a
 /// constrained sweep or kind row, or other than OK and FULL beside none -> `constrained`,
-/// `malformed`; (h) compose_component_answer. A busy, rejected or timed-out call never reaches
-/// here.
+/// `malformed`; (h) compose_component_answer. Before (c), a sweep row alone (no kind row) that is constrained
+/// with one of the three refusal causes is a refused slice: `constrained`, that cause, `refused`. A kComponentSliceEnd sweep row with a cursor row is a slice of
+/// a pass that goes on: its answer is ok with the rows it holds and the cursor to hand the next call; one
+/// without a cursor row is a pass given up, read as a shared budget (`lim=1`). A kComponentDeviceBusy sweep
+/// row with kind rows and a cursor row is a slice the device ended: ok with the rows it holds, `device_busy`
+/// set and no cursor to hand on. A gap, or a coverage row that
+/// says partial, beside requested kinds that are all supported marks every one of them part: the answer does
+/// not say which kind it was. A busy, rejected or timed-out call never reaches here.
 YUZU_EXPORT ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
                                                      const ComponentKindSet& requested);
 
@@ -452,10 +501,10 @@ struct CollectorTuning {
 /// collects afresh. A collector that is on but whose plugin is not loaded still reports
 /// `not_collected`.
 ///
-/// The component facet (`component_inventory`) is one more section beside the table's, with its own
-/// state (`component_inventory.acked` / `.need_full` / `.token` beside the table's). It is built from
+/// The component facet (`components`) is one more section beside the table's, with its own
+/// state (`components.acked` / `.need_full` / `.token` beside the table's). It is built from
 /// ONE dispatch of the plugin's `sweep` action with the parameter `kinds` (the kinds whose switch
-/// `component_inventory_<scan|python|node|native>` is on; an absent switch reads as on), never from
+/// `components_<java|python|node|native>` is on; an absent switch reads as on), never from
 /// the four kind actions. Its answer is classified in this order: busy / rejected / timed out
 /// (`timeout`); rc not 0 or a truncated capture, an answer that is not exactly one sweep row and one
 /// status row per requested kind, a sweep row constrained for any cause but the shared budget (an
@@ -468,10 +517,10 @@ struct CollectorTuning {
 /// longer reaches are deleted (the agent holds acknowledged hashes only and cannot vouch for a row
 /// it did not read), and the server reads the device's components as unconfirmed. The token also
 /// lists `<kind>=off` (switched off) and `<kind>=na` (no leg on this OS), then `lim=1` when the
-/// shared time or entry budget ended the walk. `component_inventory=0` writes `disabled`
+/// shared time or entry budget ended the walk. `components=0` writes `disabled`
 /// (`switched_off`) and dispatches nothing, as does every kind being off. The planner
 /// (plan_component_section) compares the token as well as the rows; the token the server holds is
-/// kept in `component_inventory.token` as `k:<token>` only while it is KNOWN, and is erased as a
+/// kept in `components.token` as `k:<token>` only while it is KNOWN, and is erased as a
 /// section with a different token leaves, so an acknowledgement lost over a token-only change is
 /// repaired by an empty delta on the next cycle, across a restart too.
 ///

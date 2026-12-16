@@ -75,7 +75,7 @@ argument does not justify here).
   `... DO UPDATE SET ... WHERE EXCLUDED.collected_at >= inventory_data.collected_at`, so a
   reordered/duplicate OLDER report can never clobber a newer row. Because that predicate
   compares the **agent-supplied** `collected_at`, the incoming value is first **clamped to
-  server receipt time** (`min(collected_at, now)`, with `0 → now` as before) — without the
+  server receipt time** (`min(collected_at, now)`, with `<= 0 → now`) — without the
   clamp, one future-skewed or hostile report pins its row forever while every later honest
   report silently updates zero rows (the exact defect the sibling `SoftwareInventoryStore`
   fixed in #1685 / ADR-0016 Update 2026-06-27, and the standing clock-guard rule: on an
@@ -87,8 +87,8 @@ argument does not justify here).
   this store ships the guard and clamp together. The one-time SQLite backfill does clamp legacy
   future-skewed timestamps to migration receipt time, preventing a pre-cutover row from pinning
   later honest reports; this deliberately changes only invalid future ordering values.
-- **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`, `count`): AUTHORITATIVE.** A
-  store/pool/query failure is reported as a degrade — `std::nullopt` for the list/count reads,
+- **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`): AUTHORITATIVE.** A
+  store/pool/query failure is reported as a degrade — `std::nullopt` for the list reads,
   `std::unexpected(InventoryReadError::kDegraded)` for the single-record `get` (mirroring
   `DeviceInventoryStore::CiReadError`'s three-state `get_device_ci` exactly, since `get` has a
   genuine found/absent/degraded three-state contract that a plain `std::optional` cannot
@@ -138,7 +138,8 @@ opens:
 - **Typed-source isolation**: legacy `installed_software`, `app_perf`, `device_ci`, and
   `software_licensing` blobs are not copied into the generic store. Their typed stores have
   distinct securables; preserving the old generic duplicate would expose them through
-  `Infrastructure:Read` after upgrade.
+  `Infrastructure:Read` (the generic MCP tools' permission until #6329; every generic read requires
+  `Inventory:Read` now) after upgrade.
 - **Never clobbers a live row**: every backfilled row is inserted
   `ON CONFLICT (agent_id, plugin) DO NOTHING` — if a live agent has already re-reported for
   that `(agent_id, plugin)` pair since this boot sequence started (a race the boot-time
@@ -262,3 +263,32 @@ data, not lost security state — an operator who needs it gone must delete the 
 `inventory_data` instead of the backfill — WARN-only, never refuse-boot, same posture as every
 other store in this retirement batch. No dedicated backfill metric or alert existed for this
 store, so none is removed.
+
+## Update (2026-12-12): per-device limit on the fleet-wide bulk reads
+
+In the evaluate and from-inventory-query reads (REST and MCP), a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole (owner ruling; fixed
+constants, no flag). The decision is made in the read's own statement, over the rows its filters
+and the caller's scope match, before the row and byte limits, and the response names the devices
+(`excluded_agents`, at most 100, and `excluded_agent_count`, exact). The read limit refuses and
+deletes nothing; the paged reads are unaffected. A result set made from such a read adds the
+left-out devices to its `agents_unanswered` (no schema change), so it is `partial`. Owner ruling
+(2026-12-13): with a `parent_id` only the left-out devices that are members of the parent count,
+while the id list is complete (at most 100); above that the full count is kept. The count does not
+depend on the conditions, so it can be higher than the number of devices the set lost.
+
+An earlier ruling of the same day limited ingest instead; it was replaced before release.
+
+Owner ruling (2026-12-13): ingest stops accepting new source names from a device that holds
+1,000 (`kMaxSourcesPerAgent`). A new name past it is dropped and counted `source_limit`; a held name is
+always written. One statement decides and writes, with no lock, so concurrent writers for one
+device can pass the number by those in flight. There is no delete of one source's row.
+
+Consequences: stored bytes per device are not limited, and several devices each under the read
+limit can still cut a fleet-wide read. The per-device sums are computed over every record the read matches,
+so a fleet-wide read costs one extra scan.
+
+Schema v6 adds `inventory_data_walk_idx` on `(agent_id COLLATE "C", plugin COLLATE "C")`, the
+order the paged reads walk in; the primary key is in the database collation and cannot serve it.
+The build is a plain `CREATE INDEX` run at first start with the pool's statement timeout off and a
+30 s bound on the wait for the table lock: the basis is the fresh-database deployment contract
+(the store playbook's recorded exceptions, twelfth entry, with the measured build time), so the table it indexes is empty.

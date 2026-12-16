@@ -1,0 +1,346 @@
+/**
+ * imprint_db.hpp -- Imprint's own store, <agent.data_dir>/imprint.db (ADR-3019 "Where it sits").
+ *
+ * One SQLite file with owner-only permissions, opened the way EchoDatabase::open opens its own: the
+ * identity of the file SQLite opened is read at once, the file is checked, and ONLY positive
+ * evidence of corruption (an explicit integrity failure, SQLITE_CORRUPT or SQLITE_NOTADB) sets it
+ * aside and builds a fresh one. Every other failure to open or read it (busy, an I/O error, a
+ * permission refusal, a planted link) refuses the open and moves nothing: the index is derived
+ * state, but a database that could not be READ says nothing about its health, and moving it would
+ * discard a healthy index (ADR-3019 "Durability").
+ *
+ * The store has one writer, this plugin. ImprintDb serialises its callers (the maintenance worker
+ * and the configure action) on one mutex.
+ */
+#pragma once
+
+#include "imprint_budget.hpp"
+
+#include <sqlite_quarantine.hpp> // FsOps, the quarantine's filesystem seam carried by OpenSeams
+
+#include <array>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct sqlite3;
+
+namespace yuzu::imprint {
+
+/// The store's schema version, in the config table. The store is derived state with one build per
+/// deployment: a file carrying another version is refused, not migrated.
+inline constexpr int kSchemaVersion = 1;
+/// How long a statement waits for another connection to release the file.
+inline constexpr int kBusyTimeoutMs = 2000;
+/// Quarantined copies kept beside the store: the newest three.
+inline constexpr std::size_t kKeepQuarantined = 3;
+
+/// What an integrity check says about the file. Only `corrupt` is evidence against it.
+enum class IntegrityVerdict { ok, corrupt, busy, unreadable };
+
+/// Classifies the sqlite rc of a failed check: SQLITE_CORRUPT and SQLITE_NOTADB are `corrupt`,
+/// SQLITE_BUSY and SQLITE_LOCKED are `busy`, every other failure (I/O, permission, cannot-open,
+/// space, a protocol fault) is `unreadable` and says nothing about the file's health.
+[[nodiscard]] IntegrityVerdict classify_integrity_rc(int rc) noexcept;
+
+/// The operator's settings, stored in the config table. Defaults are the ruled ones: Imprint on,
+/// tags on, a 4 GiB budget, a 1 GiB free-disk floor.
+struct Settings {
+    bool enabled{true};
+    bool tags_enabled{true};
+    int64_t budget_bytes{kDefaultBudgetBytes};
+    int64_t free_disk_floor_bytes{kDefaultFreeDiskFloorBytes};
+    bool operator==(const Settings&) const = default;
+};
+
+/// The settings one configure request names. A key left empty is not written, so a request never
+/// puts back a value it did not read in the same transaction.
+struct SettingsChange {
+    std::optional<bool> enabled;
+    std::optional<bool> tags_enabled;
+    std::optional<int64_t> budget_bytes;
+    std::optional<int64_t> free_disk_floor_bytes;
+    [[nodiscard]] bool any() const noexcept {
+        return enabled || tags_enabled || budget_bytes || free_disk_floor_bytes;
+    }
+};
+
+/// Fault points and clocks for the open path. Every member defaults to the production behaviour;
+/// production never sets one.
+struct OpenSeams {
+    /// Called right before every sqlite3_open_v2 on the database name (a link swapped in after the
+    /// last name check, which SQLITE_OPEN_NOFOLLOW closes).
+    std::function<void()> before_sqlite_open;
+    /// Called after the open and the identity read, right before the integrity check (a name
+    /// swapped while the check runs: the quarantine must then refuse).
+    std::function<void()> before_integrity_check;
+    /// Called after a corrupt file was set aside, before the names are checked for a link again.
+    std::function<void()> after_quarantine;
+    /// Replaces the sqlite rc of the integrity check when it returns a value (SQLITE_OK = healthy).
+    std::function<std::optional<int>()> integrity_rc;
+    /// The filesystem steps of the quarantine (the hard-link claim, a sidecar move, a copy, a remove).
+    yuzu::shared::sqlite_quarantine::FsOps quarantine_ops;
+    /// Busy timeout of the connection. 0 means kBusyTimeoutMs.
+    int busy_timeout_ms{0};
+    /// Size of the log file beside the store, nullopt when it cannot be read. Empty = stat it.
+    std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes;
+    /// Coverage rows kept per volume before siblings are coalesced. 0 means kMaxCoverageRows.
+    int64_t max_coverage_rows{0};
+};
+
+/// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
+enum class VolumeState { building, current, reconciling, capped, unsupported, detached };
+
+[[nodiscard]] constexpr const char* to_string(VolumeState s) noexcept {
+    switch (s) {
+    case VolumeState::building:
+        return "building";
+    case VolumeState::current:
+        return "current";
+    case VolumeState::reconciling:
+        return "reconciling";
+    case VolumeState::capped:
+        return "capped";
+    case VolumeState::unsupported:
+        return "unsupported";
+    case VolumeState::detached:
+        return "detached";
+    }
+    return "building";
+}
+[[nodiscard]] std::optional<VolumeState> parse_volume_state(std::string_view text) noexcept;
+
+/// A scope an answer cannot vouch for (ADR-3019 D13).
+enum class CoverageKind { excluded, evicted, unadmitted, gap, failed };
+
+[[nodiscard]] constexpr const char* to_string(CoverageKind k) noexcept {
+    switch (k) {
+    case CoverageKind::excluded:
+        return "excluded";
+    case CoverageKind::evicted:
+        return "evicted";
+    case CoverageKind::unadmitted:
+        return "unadmitted";
+    case CoverageKind::gap:
+        return "gap";
+    case CoverageKind::failed:
+        return "failed";
+    }
+    return "failed";
+}
+
+struct VolumeRecord {
+    int64_t volume_id{0};
+    std::string volume_key;
+    std::string mount_path;
+    std::string fs_type;
+    bool tag_capable{false};
+    VolumeState state{VolumeState::building};
+    /// The volume's identity was established; 0 is a valid identity value, so this flag, not the
+    /// value, says "unset".
+    bool identity_established{false};
+    bool notify_position_set{false};
+    int64_t coverage_generation{0};
+    int64_t last_reconcile_at{0};
+    int64_t state_changed_at{0};
+};
+
+struct CoverageRow {
+    std::string scope_path;
+    std::string kind;
+    std::string reason;
+    int64_t entries{0};
+    int64_t recorded_at{0};
+};
+
+/// A file's 16-byte identity on its volume. Sixteen zero bytes is a valid identity.
+using FileId = std::array<std::uint8_t, 16>;
+
+/// One content stream of a file. `incarnation_known` is false when the filesystem reports none;
+/// the value is then meaningless and 0 is not "unset".
+struct FileInfo {
+    int64_t volume_id{0};
+    FileId file_id{};
+    int64_t incarnation{0};
+    bool incarnation_known{false};
+    std::string stream; ///< empty for the default data stream
+    int64_t size{0};
+    int64_t mtime_ns{0};
+    int64_t changed_at{0};
+};
+
+/// Result of one eviction batch.
+struct EvictResult {
+    bool evicted{false}; ///< false when no directory below the volume root holds an entry, or `blocked`
+    /// The coverage ceiling is reached and no sibling group can be merged without a row for the
+    /// whole volume: nothing was evicted, the volume reads capped.
+    bool blocked{false};
+    std::string scope;   ///< the directory whose entries were removed
+    int64_t entries{0};  ///< names removed in this batch
+};
+
+/// The selections eviction runs. Each is an index scan in order, so it needs no temporary b-tree
+/// (the unit suite pins that with EXPLAIN QUERY PLAN): the coldest directory below the volume root
+/// that still holds an entry, and a bounded batch of one directory's entries. The root row (no
+/// parent) is never selected: a coverage row for it would name the whole volume (ADR-3019 D8 item 3),
+/// so a name directly in a volume's root is never evicted.
+inline constexpr const char* kColdestDirSql =
+    "SELECT d.dir_row, d.newest_change_at FROM dirs d WHERE d.volume_id = ?1 AND "
+    "d.parent_dir_row IS NOT NULL AND EXISTS "
+    "(SELECT 1 FROM paths p WHERE p.dir_row = d.dir_row) "
+    "ORDER BY d.newest_change_at, d.dir_row LIMIT 1";
+inline constexpr const char* kEvictBatchSql =
+    "SELECT path_row FROM paths WHERE dir_row = ?1 LIMIT ?2";
+/// The selections coalescing runs: a volume's evicted scopes in path order, and a directory's names
+/// counted up to a limit (`?2`), so a group over the names budget is refused before any is deleted.
+inline constexpr const char* kCoalesceEvictedSql =
+    "SELECT scope_path FROM coverage WHERE volume_id = ?1 AND kind = 'evicted' ORDER BY scope_path";
+inline constexpr const char* kCoalesceNameCountSql =
+    "SELECT count(*) FROM (SELECT 1 FROM paths WHERE dir_row = ?1 LIMIT ?2)";
+
+/// One bounded step toward the budget (see enforce_budget).
+struct BudgetStep {
+    bool pending{false};       ///< the file is still larger than the budget allows
+    int64_t evicted_names{0};  ///< names removed from the coldest directory in this step
+    int64_t freed_pages{0};    ///< free pages returned to the filesystem in this step
+    bool stuck{false};         ///< pending, with nothing left to evict or free
+};
+
+struct DbCloser {
+    void operator()(sqlite3* db) const;
+};
+
+class ImprintDb {
+public:
+    /// Opens (or creates) the store at `path`. The error text names what was refused and why;
+    /// nothing is moved, pruned or recreated unless the file is positively corrupt.
+    static std::expected<std::unique_ptr<ImprintDb>, std::string>
+    open(const std::filesystem::path& path, const OpenSeams& seams = {});
+
+    ~ImprintDb();
+    ImprintDb(const ImprintDb&) = delete;
+    ImprintDb& operator=(const ImprintDb&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+    /// The stored settings. A missing or unparseable row is an error, never a default.
+    [[nodiscard]] std::expected<Settings, std::string> settings();
+    /// Writes the settings `change` names and answers the four settings as they stand after it, all
+    /// in ONE transaction under one lock: two concurrent changes each keep their own keys, and the
+    /// answer is what was stored, not a stale read. Nothing is written when the stored rows cannot be
+    /// read. A change that names nothing writes nothing.
+    [[nodiscard]] std::expected<Settings, std::string> update_settings(const SettingsChange& change);
+
+    /// The number of entries: names (one row per name of a file), the unit coverage rows count.
+    [[nodiscard]] std::expected<int64_t, std::string> entry_count();
+    /// The store's page and log figures in one pass. `ok` is false when any could not be read.
+    [[nodiscard]] StorageBytes storage_bytes();
+    /// Sets the hard page ceiling for `budget_bytes` (`PRAGMA max_page_count`) and answers the limit
+    /// SQLite holds: it never goes below the current page count.
+    [[nodiscard]] std::expected<int64_t, std::string> apply_budget(int64_t budget_bytes);
+    /// A lower-case pragma of the store's own connection (per-connection pragmas cannot be read
+    /// from another one), for the status answer and the tests.
+    [[nodiscard]] std::expected<int64_t, std::string> pragma_value(std::string_view name);
+
+    /// May `volume_id` admit one more entry? The budget decision (imprint_budget.hpp) for the
+    /// store's bytes now, `free_disk_bytes` being the injected probe of the volume holding the store
+    /// (nullopt when it failed). A refusal at the admission target sets the volume `capped`; the
+    /// floor pauses admission only and never sets a state. Eviction and trim never ask this.
+    [[nodiscard]] std::expected<IndexingState, std::string>
+    admit(int64_t volume_id, const Settings& settings, std::optional<int64_t> free_disk_bytes,
+          int64_t now);
+
+    /// Removes up to `batch_rows` names of the coldest directory of `volume_id` (the smallest
+    /// newest_change_at, ties by directory row), drops a file with its last name, and writes or grows
+    /// that directory's `evicted` coverage row in the same transaction. Call it again for the
+    /// remainder of a directory larger than one batch.
+    [[nodiscard]] std::expected<EvictResult, std::string>
+    evict_coldest(int64_t volume_id, int64_t batch_rows, int64_t now);
+
+    /// The state the plugin reports for its indexing: the budget decision for the store's bytes now
+    /// (see imprint_budget.hpp). Reads only.
+    [[nodiscard]] IndexingState indexing_state_now(const Settings& settings,
+                                                   std::optional<int64_t> free_disk_bytes);
+    /// Returns up to `batch_pages` free pages to the filesystem (`PRAGMA incremental_vacuum`) and
+    /// answers how many it released.
+    [[nodiscard]] std::expected<int64_t, std::string> trim(int64_t batch_pages);
+    /// One bounded step toward the stored budget: apply the page ceiling; if the file is still larger
+    /// than it allows (a lowered budget), return free pages (trim) or, with none to return, evict one
+    /// batch from the coldest directory of any volume; apply the ceiling again. Call it until
+    /// `pending` clears. The settings are read under the same lock that runs the step, so a switch
+    /// turned off or a budget changed by a configure that has answered is seen by the very next step:
+    /// switched off, the step does nothing and is never pending. Never asks the free-disk floor:
+    /// eviction and trim are what make room.
+    [[nodiscard]] std::expected<BudgetStep, std::string>
+    enforce_budget(int64_t batch_rows, int64_t batch_pages, int64_t now);
+
+    /// Adds a volume (state `building`) or refreshes what the operating system reports about a
+    /// known one, and answers its id. `now` is epoch seconds.
+    [[nodiscard]] std::expected<int64_t, std::string>
+    upsert_volume(std::string_view volume_key, std::string_view mount_path,
+                  std::string_view fs_type, bool tag_capable, int64_t now);
+    [[nodiscard]] std::expected<void, std::string>
+    set_volume_state(int64_t volume_id, VolumeState state, int64_t now);
+    [[nodiscard]] std::expected<VolumeRecord, std::string> volume(int64_t volume_id);
+
+    /// Records (or refreshes) one uncovered scope. One row per volume, scope and kind.
+    [[nodiscard]] std::expected<void, std::string>
+    record_coverage(int64_t volume_id, std::string_view scope_path, CoverageKind kind,
+                    std::string_view reason, int64_t entries, int64_t now);
+    [[nodiscard]] std::expected<std::vector<CoverageRow>, std::string> coverage(int64_t volume_id);
+
+    /// The directory `name` under `parent_dir_row` (none for a volume root), added when absent;
+    /// its newest_change_at only moves forward. Answers its row.
+    [[nodiscard]] std::expected<int64_t, std::string>
+    ensure_dir(int64_t volume_id, std::optional<int64_t> parent_dir_row, std::string_view name,
+               int64_t depth, int64_t newest_change_at);
+    /// Adds a content stream (hash state `pending`) or refreshes the stream already stored under the
+    /// same volume, file id, incarnation and stream name. Answers its row.
+    [[nodiscard]] std::expected<int64_t, std::string> put_file(const FileInfo& f);
+    /// Adds one name of a file: a hard-linked file has one per link.
+    [[nodiscard]] std::expected<int64_t, std::string>
+    add_path(int64_t file_row, int64_t dir_row, std::string_view name);
+    /// Drops one name. The file goes with its last name.
+    [[nodiscard]] std::expected<void, std::string> remove_path(int64_t path_row);
+
+private:
+    ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path);
+
+    std::expected<Settings, std::string> settings_locked();
+    StorageBytes storage_bytes_locked();
+    std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,
+                                                             int64_t now);
+    std::expected<VolumeRecord, std::string> volume_locked(int64_t volume_id);
+    IndexingState indexing_state_locked(const Settings& settings,
+                                        std::optional<int64_t> free_disk_bytes);
+    std::expected<int64_t, std::string> apply_budget_locked(int64_t budget_bytes);
+    std::expected<int64_t, std::string> trim_locked(int64_t batch_pages);
+    std::expected<std::optional<int64_t>, std::string> coldest_volume_locked();
+    std::expected<EvictResult, std::string> evict_coldest_locked(const VolumeRecord& volume,
+                                                                 int64_t batch_rows, int64_t now);
+    std::expected<std::string, std::string> dir_scope_locked(int64_t dir_row,
+                                                             const std::string& mount_path);
+    std::expected<int64_t, std::string> evict_batch_locked(int64_t dir_row, int64_t batch_rows);
+    std::expected<void, std::string> add_evicted_locked(int64_t volume_id, std::string_view scope,
+                                                        int64_t entries, int64_t now);
+    std::expected<bool, std::string> make_room_locked(const VolumeRecord& volume,
+                                                      const std::string& scope, int64_t now);
+    std::expected<bool, std::string> coalesce_group_locked(const VolumeRecord& volume,
+                                                           const std::string& parent, int64_t now,
+                                                           int64_t& names_left);
+
+    std::mutex mu_;
+    std::unique_ptr<sqlite3, DbCloser> db_;
+    std::filesystem::path path_;
+    std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes_;
+    int64_t max_coverage_rows_{kMaxCoverageRows};
+};
+
+} // namespace yuzu::imprint

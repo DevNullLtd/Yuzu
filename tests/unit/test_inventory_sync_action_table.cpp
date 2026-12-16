@@ -19,6 +19,7 @@
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 
+#include "component_slice.hpp" // kWalkInProgress, kDeviceBusy, kBadCursor: the plugin's refusal causes
 #include "component_sweep.hpp" // SweepLimits, Stop, to_token, parse_kinds: the plugin's own words
 #include "sync_source_installed_software.hpp"
 
@@ -147,8 +148,8 @@ TEST_CASE("the action table pins each action's time limit: three slow ones at 12
 
 TEST_CASE("the component facet's one dispatch and its kinds match the real plugin descriptor",
           "[sync][table]") {
-    namespace ci = yuzu::component_inventory;
-    const auto [plugin, action, limit] = yuzu::agent::component_inventory_dispatch();
+    namespace ci = yuzu::components;
+    const auto [plugin, action, limit] = yuzu::agent::components_dispatch();
     // 60 s: the hard stop of the sync thread for a walk whose own budget is 45 s.
     CHECK(limit == std::chrono::seconds{60});
     CHECK(limit > ci::SweepLimits{}.max_wall);
@@ -169,7 +170,7 @@ TEST_CASE("the component facet's one dispatch and its kinds match the real plugi
 
     // Every kind's action exists in the descriptor, and the table is the plugin's own: the kind
     // names it parses, in its order, each with the action that answers for that kind alone.
-    const auto kinds = yuzu::agent::component_inventory_kinds();
+    const auto kinds = yuzu::agent::components_kinds();
     REQUIRE(kinds.size() == ci::kKinds);
     REQUIRE(kinds.size() == yuzu::agent::kComponentKindCount);
     for (std::size_t i = 0; i < kinds.size(); ++i) {
@@ -186,9 +187,14 @@ TEST_CASE("the component facet's one dispatch and its kinds match the real plugi
 
 TEST_CASE("the component facet's budget causes are the plugin's tokens, and a full sweep fits the capture cap",
           "[sync][table]") {
-    namespace ci = yuzu::component_inventory;
+    namespace ci = yuzu::components;
     CHECK(yuzu::agent::kComponentBudgetTime == ci::to_token(ci::Stop::budget_time));
+    CHECK(yuzu::agent::kComponentSliceEnd == ci::to_token(ci::Stop::slice_end));
     CHECK(yuzu::agent::kComponentBudgetEntries == ci::to_token(ci::Stop::budget_entries));
+    CHECK(yuzu::agent::kComponentWalkInProgress == ci::kWalkInProgress);
+    CHECK(yuzu::agent::kComponentDeviceBusy == ci::kDeviceBusy);
+    CHECK(yuzu::agent::kComponentDeviceBusy == ci::to_token(ci::Stop::device_busy));
+    CHECK(yuzu::agent::kComponentBadCursor == ci::kBadCursor);
     // The sweep's row-text budget plus 64 KiB for its status rows stays under the sync's capture
     // cap, or a dense host would read `truncated` and send nothing.
     static_assert(ci::SweepLimits{}.max_output_bytes + 65536 <= yuzu::agent::kInventoryCaptureCap);

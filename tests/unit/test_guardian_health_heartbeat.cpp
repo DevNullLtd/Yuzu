@@ -194,11 +194,11 @@ TEST_CASE("health heartbeat: pending Disarm age is absent for nullopt and presen
 
 namespace {
 
-/// Every GuardianHealthStats field (all twenty) with its OWN distinct non-zero value: 1..8 the
-/// eight earlier counters, #5404's 9..19, and #4472's compensation count 20, so a swapped field in
+/// Every GuardianHealthStats field (all twenty-one) with its OWN distinct non-zero value: 1..8 the
+/// eight earlier counters, #5404's 9..19, and #4472's compensation count 20, the stalled fix writes 23, so a swapped field in
 /// the emitter or in the runtime mapping shows up as a wrong value rather than a still-equal
 /// key set.
-GuardianHealthStats all_twenty_stats() {
+GuardianHealthStats all_health_stats() {
     return GuardianHealthStats{.unhealthy_suppressed = 1,
                                .unhealthy_refreshed = 2,
                                .priority_demoted = 3,
@@ -218,7 +218,8 @@ GuardianHealthStats all_twenty_stats() {
                                .detach_claim_failures = 16,
                                .detach_post_commit_failures = 17,
                                .claims_dropped_at_stop = 18,
-                               .ack_maint_exceptions = 19};
+                               .ack_maint_exceptions = 19,
+                               .fix_writes_stalled = 23};
 }
 
 /// One #5404 field: the pointer-to-member that carries it, the pinned wire key literal, and the
@@ -279,11 +280,11 @@ TEST_CASE("health heartbeat: each #5404 claim-lifecycle field emits only its own
     }
 }
 
-TEST_CASE("health heartbeat: all twenty counters independent and additive",
+TEST_CASE("health heartbeat: all twenty-one counters independent and additive",
           "[guardian][health][heartbeat]") {
     std::map<std::string, std::string> tags;
-    emit_guardian_health_heartbeat_tags(tags, all_twenty_stats());
-    CHECK(tags.size() == 20);
+    emit_guardian_health_heartbeat_tags(tags, all_health_stats());
+    CHECK(tags.size() == 21);
     CHECK(tags.at("yuzu.guardian_compensation_deadline_elapsed") == "20"); // #4472
     CHECK(tags.at("yuzu.guardian_unhealthy_suppressed") == "1");
     CHECK(tags.at("yuzu.guardian_unhealthy_refreshed") == "2");
@@ -305,6 +306,16 @@ TEST_CASE("health heartbeat: all twenty counters independent and additive",
     CHECK(tags.at("yuzu.guardian_detach_post_commit_failures") == "17");
     CHECK(tags.at("yuzu.guardian_claims_dropped_at_stop") == "18");
     CHECK(tags.at("yuzu.guardian_ack_maint_exceptions") == "19");
+    CHECK(tags.at("yuzu.guardian_fix_writes_stalled") == "23");
+}
+
+TEST_CASE("health heartbeat: stalled fix writes emit their pinned key, and nothing when zero",
+          "[guardian][health][heartbeat]") {
+    std::map<std::string, std::string> tags;
+    emit_guardian_health_heartbeat_tags(tags, GuardianHealthStats{.fix_writes_stalled = 2});
+    REQUIRE(tags.size() == 1);
+    CHECK(tags.at("yuzu.guardian_fix_writes_stalled") == "2");
+    CHECK(std::string(kGuardianFixWritesStalledTag) == "yuzu.guardian_fix_writes_stalled");
 }
 
 namespace {

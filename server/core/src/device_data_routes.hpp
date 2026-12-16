@@ -89,9 +89,10 @@ struct UsageDeps {
 void register_device_usage_routes(HttpRouteSink& sink, UsageDeps deps);
 
 /// GET /fragments/inventory/sources: the HTML twin of GET /api/v1/inventory/tables
-/// (REST gate Inventory:Read; the MCP twin list_inventory_tables is gated
-/// Infrastructure:Read, a mismatch recorded in the parity ledger row). Fleet-wide and
-/// unaudited, like the REST route. A caller without the fleet-wide grant gets a 200 note.
+/// (REST gate Inventory:Read through the fleet-read gate, scoped; the MCP twin
+/// list_inventory_tables is gated the same). This panel is stricter than both: it asks a GLOBAL
+/// Inventory:Read probe and reads the unconfined list, so a management-group-confined caller
+/// gets the 200 note rather than a scoped list. Unaudited, like the REST route.
 struct SourcesDeps {
     using GlobalProbeFn = Deps::GlobalProbeFn;
     using SourcesFn = std::function<std::optional<std::vector<SourceRow>>()>;

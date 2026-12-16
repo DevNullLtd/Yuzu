@@ -2,7 +2,8 @@
 """Tripwire: the file_search plugin's sources spell no call that reads a matched file's bytes, writes,
 syncs or creates a file, except the ONE bounded header read behind the version and product filters, which
 is a single agent-core function called once in each OS shell; confined_fs's one data-right open keeps its
-single caller; and the one-approval cover of a multi-slice read keeps its two production callers.
+single caller; the one-approval cover of a multi-slice read keeps its two production callers; and the
+approval binding keeps its four wiring points.
 
 PART 1, the plugin sources. "A matched file is read only when a `version` or `product` filter is present,
 and then only through `read_binary_version(`; a search never writes a file" is the plugin's first
@@ -48,7 +49,8 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
     requests exactly `FILE_READ_ATTRIBUTES | SYNCHRONIZE`, so a handle the leg holds on a matched file has no
     data right and can neither read nor hydrate it, and `FILE_READ_DATA` occurs exactly once in that file,
     in `open_file_read_at`, the one data-right open (its one caller is the agent-core reader below);
-  - exactly one `read(` call, the `::read(` of the mount table reader in file_search_posix.cpp;
+  - no `read(` call at all: the mount table is read by read_mount_table (agents/shared/mount_table_read.hpp), which
+    the plugin only calls, and a matched file is read by nothing but the agent-core `read_binary_version(`;
   - exactly one `read_binary_version(` call in file_search_posix.cpp, one in file_search_win.cpp and none in
     any other file in scope (not the driver, not a shared file_search_ header): the one bounded header read
     is made where a leg reaches a matched file, once per OS shell;
@@ -89,6 +91,15 @@ under `agents/` (comments stripped): the name occurs only in confined_fs.hpp (th
 confined_fs_win.cpp (the definition) and binary_version_read.cpp. A second caller is an architectural decision
 recorded in the confined_fs row of .claude/routed-concerns.md.
 
+PART 4, the approval binding. A first step the server dispatches under an approval carries the reserved
+parameter `approval_binding`, which the device uses to answer a one-use start token for a busy or failed
+first step (file_search_start.hpp). No unit test reaches these four wiring points, so each is pinned by an
+exact count over comment-stripped text (rule id `binding-wiring`): `caller.continuation_binding =` is assigned
+exactly once in mcp_server.cpp (the stamp beside the Ticket provenance); `caller.continuation_binding` is named
+exactly once in server.cpp (the argument build_classified_command hands the chokepoint); `params.get("approval_binding")`
+occurs exactly once in file_search_plugin.cpp (the only read of the parameter); `run_search_call(` occurs
+exactly once in file_search_shell.cpp (the wrapper around the live slice). A missing or a second one is named.
+
 GREP LIMIT: lexical, and the forbidden list is exact spellings, not the whole class: a write, sync or read
 call spelled any other way is not seen. The match open is `PosixFs::match_facts` in agents/shared/fs_walk_posix.hpp,
 which opens the leaf through `shared::open_file_no_follow_at` (`kFileFlags` in posix_secure_read.hpp); that
@@ -100,7 +111,7 @@ syscall reached by number (the plugin's own `syscall(SYS_ioprio_set)` is one), a
 (`memset`, `std::fill`, a struct assignment): the request buffer is value-initialised in
 file_search_extents_linux.cpp, written by the one counted statement, and the builder's value is pinned by
 the unit test of `fiemap_request()`. `--selftest` appends each forbidden spelling, deletes each required
-statement and adds a second `::read(`, a second `fm_flags` write, a second `covers_continuation(` call, a
+statement and adds a `::read(`, a second `fm_flags` write, a second `covers_continuation(` call, a
 member pointer to it and a second `= true` in memory, and requires the gate to name each.
 
 Usage: python3 -I tests/test_file_search_source_tripwire.py [--selftest]
@@ -130,6 +141,9 @@ APPROVAL_HPP = os.path.join(SERVER_SRC, "approval_manager.hpp")
 APPROVAL_CPP = os.path.join(SERVER_SRC, "approval_manager.cpp")
 MCP_CPP = os.path.join(SERVER_SRC, "mcp_server.cpp")
 RUNNER_CPP = os.path.join(SERVER_SRC, "file_search_job_runner.cpp")
+SERVER_CPP = os.path.join(SERVER_SRC, "server.cpp")
+PLUGIN_CPP = os.path.join(PLUGIN_SRC, "file_search_plugin.cpp")
+SHELL_CPP = os.path.join(PLUGIN_SRC, "file_search_shell.cpp")
 SRC_HINT = (" (this gate pins that the file_search plugin spells no call that reads a matched file's bytes, "
             "writes, syncs or creates a file, the forbidden spellings listed in its docstring, and that its one "
             "bounded header read (read_binary_version(, behind the version and product filters) is called once in "
@@ -229,6 +243,13 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "b.header_read_limit = yuzu::agent::kBinaryVersionDeadline;",
      "a filtered slice's bound must add the limit both shells give the header read, or a slow healthy filtered "
      "slice answers timed_out and counts toward stalled"),
+    # The Windows leg lists through the ONE shared directory leg, under the populated-cloud policy.
+    ("win-shared-leg", WIN_CPP, "fsw::WinDirLeg leg_;",
+     "the Windows search lists through the shared directory leg, which opens every directory parent-handle-relative: "
+     "this TU holds no directory open or enumeration of its own"),
+    ("win-cloud-policy", WIN_CPP, "options.reparse = cfs::ReparseDirs::allow_populated_cloud;",
+     "the leg is built under the populated-cloud policy, the only reparse family confined_fs admits, as the "
+     "reader opens each directory"),
     # The reader's thread environment: each name is the one use that sets it up.
     ("reader-cap-raise", READER_CPP,
      "Opened open_posix(const std::vector<std::string>& parts) {\n#if defined(__linux__)\n"
@@ -308,10 +329,10 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
                 found.append((rid, f"{path} spells a forbidden form: {why}{SRC_HINT}"))
     sites = [(path, text[max(0, m.start() - 2):m.start()])
              for path, text in sorted(texts.items()) for m in READ_CALL.finditer(text)]
-    if sites != [(POSIX_CPP, "::")]:
-        found.append(("read-call", f"expected exactly one read( call, the `::read(` of the mount table "
-                      f"reader in {POSIX_CPP}; found {sites or 'none'}: the plugin spells no read of a "
-                      f"matched file (read_binary_version( is its one bounded read){SRC_HINT}"))
+    if sites:
+        found.append(("read-call", f"expected no read( call, found {sites}: the plugin spells no read of a "
+                      f"matched file (read_binary_version( is its one bounded read) and reads the mount table "
+                      f"through read_mount_table (agents/shared/mount_table_read.hpp){SRC_HINT}"))
     calls = {path: n for path, text in sorted(texts.items()) if (n := len(IOCTL_CALL.findall(text)))}
     if calls and calls != {WIN_CPP: 2}:
         found.append(("ioctl-count", f"expected DeviceIoControl( nowhere, or exactly twice and only in {WIN_CPP}; "
@@ -461,8 +482,47 @@ def opener_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
             for path, text in sorted(texts.items()) if path not in OPENER_SITES and OPENER.search(text)]
 
 
-def problems(src: dict[str, str], srv: dict[str, str], agents: dict[str, str]) -> list[tuple[str, str]]:
-    return source_problems(src) + cover_problems(srv) + opener_problems(agents)
+# ---- part 4 ----
+
+# (file, pattern over canonical(), the statement it counts). Each must occur exactly once in its file.
+BINDING_WIRING = (
+    (MCP_CPP, re.compile(_ID + r"caller\.continuation_binding=(?!=)"),
+     "the one assignment of caller.continuation_binding, beside the Ticket provenance stamp"),
+    (SERVER_CPP, re.compile(_ID + r"caller\.continuation_binding\b"),
+     "the one use of caller.continuation_binding, the argument build_classified_command hands the chokepoint"),
+    (PLUGIN_CPP, re.compile(r'params\.get\("approval_binding"\)'),
+     'the one read of params.get("approval_binding")'),
+    (SHELL_CPP, re.compile(_ID + r"run_search_call\("),
+     "the one run_search_call( around the live slice"),
+)
+BINDING_HINT = (" (this gate pins the four wiring points of the approval binding: the server's stamp, the argument to "
+                "the dispatch chokepoint, the plugin's one read of the parameter and the one wrapper around the live "
+                "slice; a second stamp is a security decision: update docs/security-reviews/"
+                "1398-dispatch-approval-gate-design.md first, then tests/test_file_search_source_tripwire.py)")
+
+
+def load_binding(root: str = REPO_ROOT) -> dict[str, str]:
+    """{path relative to the repo: canonical text} for the four files part 4 counts in."""
+    out: dict[str, str] = {}
+    for path in dict.fromkeys(p for p, _pat, _what in BINDING_WIRING):
+        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
+            out[path] = canonical(fh.read())
+    return out
+
+
+def binding_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
+    """Every violated part-4 rule as (id, message); empty when the gate holds."""
+    found: list[tuple[str, str]] = []
+    for path, pattern, what in BINDING_WIRING:
+        have = len(pattern.findall(texts.get(path, "")))
+        if have != 1:
+            found.append(("binding-wiring", f"{path} holds {have} of {what}; it must hold exactly one{BINDING_HINT}"))
+    return found
+
+
+def problems(src: dict[str, str], srv: dict[str, str], agents: dict[str, str],
+             binding: dict[str, str]) -> list[tuple[str, str]]:
+    return source_problems(src) + cover_problems(srv) + opener_problems(agents) + binding_problems(binding)
 
 
 def selftest() -> int:
@@ -474,8 +534,8 @@ def selftest() -> int:
             failures.append(what)
             print(f"FAIL: {what}", file=sys.stderr)
 
-    src, srv, agents = load_sources(), load_server(), load_agents()
-    base = problems(src, srv, agents)
+    src, srv, agents, binding = load_sources(), load_server(), load_agents(), load_binding()
+    base = problems(src, srv, agents, binding)
     expect(base == [], "the real tree must pass the gate: " + "; ".join(m for _, m in base))
     expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 1, "the rule lists must not shrink silently")
 
@@ -652,13 +712,11 @@ def selftest() -> int:
                           ("link-text-once", "auto n = ::readlinkat(d, p, b, 4);")):
         expect(rid in src_ids(driver, spelling), f"{rid}: `{spelling}` was NOT detected")
 
-    # The one allowed read( call: moving it, or adding one beside it, is named.
+    # No read( call is allowed: one added to the POSIX shell, or to the driver, is named.
     posix_text = src.get(POSIX_CPP, "")
-    expect("::read(" in posix_text, "read-call: the real mount table reader no longer holds `::read(` (stale gate)")
-    expect("read-call" in {r for r, _ in source_problems(dict(src, **{POSIX_CPP: posix_text.replace("::read(", "::recv(", 1)}))},
-           "read-call: removing the mount table reader's read call was NOT detected")
+    expect("::read(" not in posix_text, "read-call: the POSIX shell spells `::read(` (the mount table is read by read_mount_table)")
     expect("read-call" in {r for r, _ in source_problems(dict(src, **{POSIX_CPP: posix_text + canonical("auto n = ::read(fd, b, 4);")}))},
-           "read-call: a second ::read( in the same file was NOT detected")
+           "read-call: a ::read( in the POSIX shell was NOT detected")
 
     # Names that merely contain `read(` are not calls.
     benign = canonical("std::thread t; t = std::thread(f); read_mounts(x); auto r = pthread_create(&t, 0, f, 0); "
@@ -904,6 +962,28 @@ def selftest() -> int:
     expect("opener-outside" not in {r for r, _ in opener_problems(dict(agents, **{second: canonical("// open_file_read_at(parent, n, id)")}))},
            "opener-outside: a comment mention must not count")
 
+    # Part 4: each wiring point, removed and duplicated, is named.
+    def binding_ids(texts: dict[str, str]) -> set[str]:
+        return {rid for rid, _ in binding_problems(texts)}
+
+    expect(binding_ids(binding) == set(), "binding-wiring: the real tree must hold each wiring point exactly once")
+    duplicates = {MCP_CPP: "caller.continuation_binding = std::string{};",
+                  SERVER_CPP: "auto b = caller.continuation_binding;",
+                  PLUGIN_CPP: 'auto b = params.get("approval_binding");',
+                  SHELL_CPP: "auto r = run_search_call(req, key, ledger, run);"}
+    for path, pattern, what in BINDING_WIRING:
+        text = binding.get(path, "")
+        expect(pattern.search(text) is not None, f"binding-wiring: {path} has no {what} to pin (stale gate)")
+        expect("binding-wiring" in binding_ids(dict(binding, **{path: pattern.sub("x", text, count=1)})),
+               f"binding-wiring: removing {what} was NOT detected")
+        expect("binding-wiring" in binding_ids(dict(binding, **{path: text + canonical(duplicates[path])})),
+               f"binding-wiring: a second copy of {what} was NOT detected")
+        expect("binding-wiring" not in binding_ids(dict(binding, **{path: text + canonical("// " + duplicates[path])})),
+               f"binding-wiring: a comment spelling {what} must not count")
+    expect("binding-wiring" not in binding_ids(dict(binding, **{MCP_CPP: binding[MCP_CPP] + canonical(
+        "if (caller.continuation_binding == b) {}")})),
+           "binding-wiring: a comparison must not count as an assignment")
+
     print(f"selftest: {len(failures)} failure(s)")
     return 1 if failures else 0
 
@@ -911,7 +991,7 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load_sources(), load_server(), load_agents())
+    found = problems(load_sources(), load_server(), load_agents(), load_binding())
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:

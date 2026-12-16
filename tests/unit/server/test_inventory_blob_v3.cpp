@@ -112,7 +112,7 @@ TEST_CASE("v3 parses every record kind", "[server][inventory_blob_v3]") {
     blob += sec("pkg_inventory.packages", "delta", "basehash");
     blob += rec({"-", h1});
     blob += plus("Gamma", "pkg_inventory.packages");
-    blob += sec("component_inventory", "full");
+    blob += sec("components", "full");
     blob += rec({"comp", "jar", "log4j-core", "2.14.1", "pom", "/opt/app/log4j-core.jar", "1048576",
                  "1700000000", "AcmeApp"});
     blob += sec("runtimes.python", "constrained", "", "windows:runtimes:registry_unreadable");
@@ -146,7 +146,7 @@ TEST_CASE("v3 parses every record kind", "[server][inventory_blob_v3]") {
     CHECK(pk->deletions[0] == h1);
     CHECK(pk->rows.size() == 1);
 
-    const auto* comp = find(r, kComponentInventoryFacet);
+    const auto* comp = find(r, kComponentsFacet);
     REQUIRE(comp != nullptr);
     CHECK(comp->refusal == V3Refusal::kNone);
     REQUIRE(comp->components.size() == 1);
@@ -241,10 +241,10 @@ TEST_CASE("v3 grammar refusals isolate to the section", "[server][inventory_blob
          V3Refusal::kBadRowHash},
         {"an uppercase row hash", sec(kApps, "delta", "b") + rec({"-", std::string(64, 'F')}),
          V3Refusal::kBadRowHash},
-        {"a + record in component_inventory",
-         sec(kComponentInventoryFacet, "full") + plus("A", kComponentInventoryFacet),
+        {"a + record in components",
+         sec(kComponentsFacet, "full") + plus("A", kComponentsFacet),
          V3Refusal::kWrongRecordForFacet},
-        {"a comp record outside component_inventory",
+        {"a comp record outside components",
          sec(kApps, "full") + rec({"comp", "jar", "x", "1", "pom", "/p", "1", "1", ""}),
          V3Refusal::kWrongRecordForFacet},
         {"a slot 14 that is not canonical (a former uninstall string)",
@@ -264,11 +264,11 @@ TEST_CASE("v3 grammar refusals isolate to the section", "[server][inventory_blob
         {"a bad slot 14 in a delta section",
          sec(kApps, "delta", "b") + plus("A", kApps, "", "junk"), V3Refusal::kBadAttributes},
         {"an unknown comp version_source",
-         sec(kComponentInventoryFacet, "full") +
+         sec(kComponentsFacet, "full") +
              rec({"comp", "jar", "x", "1", "guess", "/p", "1", "1", ""}),
          V3Refusal::kBadVersionSource},
         {"a comp record with no name",
-         sec(kComponentInventoryFacet, "full") + rec({"comp", "jar", "", "1", "pom"}),
+         sec(kComponentsFacet, "full") + rec({"comp", "jar", "", "1", "pom"}),
          V3Refusal::kBadRecord},
         {"a NUL inside a row field", sec(kApps, "full") + plus(std::string("A\0B", 3), kApps),
          V3Refusal::kNulByte},
@@ -282,7 +282,7 @@ TEST_CASE("v3 grammar refusals isolate to the section", "[server][inventory_blob
              rec({"-", h}),
          V3Refusal::kNulByte},
         {"a NUL in a comp record",
-         sec(kComponentInventoryFacet, "full") +
+         sec(kComponentsFacet, "full") +
              rec({"comp", "jar", "x", "1", "pom", std::string("/p\0q", 4), "1", "1", ""}),
          V3Refusal::kNulByte},
         {"a NUL in a record of a status-only section",
@@ -455,7 +455,7 @@ TEST_CASE("v3 caps: sections, rows and blob bytes", "[server][inventory_blob_v3]
         for (std::size_t i = 0; i < kV3MaxComponents; ++i)
             c += rec({"comp", "jar", "n" + std::to_string(i), "1", "pom", "/p", "1", "1", ""});
         const V3Report r =
-            parse_ok(header() + sec(kComponentInventoryFacet, "full") + c + rec({"zzz", "x"}));
+            parse_ok(header() + sec(kComponentsFacet, "full") + c + rec({"zzz", "x"}));
         REQUIRE(r.sections.size() == 1);
         CHECK(r.sections[0].refusal == V3Refusal::kUnknownRecord);
         CHECK(r.sections[0].components.empty());
@@ -634,7 +634,7 @@ TEST_CASE("v3 a 0x1E or 0x1F byte inside a field frames the record and never rea
         return rec({"comp", "jar", name, "1.0", "pom", path, "10", "20", "App"});
     };
     const auto comp_sec = [&](const std::string& record) {
-        const V3Report r = parse_ok(header() + sec("component_inventory", "full") + record);
+        const V3Report r = parse_ok(header() + sec("components", "full") + record);
         REQUIRE(r.sections.size() == 1);
         return r.sections[0];
     };
@@ -825,7 +825,7 @@ TEST_CASE("seed_section_ingest_series creates every closed facet x outcome serie
     CHECK(text.find("# HELP yuzu_inventory_section_ingest_total ") != std::string::npos);
     CHECK(text.find("# TYPE yuzu_inventory_section_ingest_total counter") != std::string::npos);
 
-    std::vector<std::string> facets{std::string(kComponentInventoryFacet), "unknown"};
+    std::vector<std::string> facets{std::string(kComponentsFacet), "unknown"};
     for (const auto& src : software_catalog::kSoftwareSources)
         facets.emplace_back(src.value);
     std::size_t series = 0;

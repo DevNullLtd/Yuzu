@@ -348,9 +348,9 @@ std::string render_assignments(const std::variant<AssignmentsView, Unavailable>&
                "</td><td><span class=\"pill tag\">" + esc(g.role_name) + "</span></td><td><div class=\"rowact\">" +
                assignment_action(g, *v) + "</div></td></tr>";
     }
-    out += "</tbody></table></div><div class=\"pb\"><p class=\"hint\">Group-scoped and device-scoped roles "
-           "(ITServiceOwner) are set per management group, not here. Roles held through a management group are "
-           "not listed.</p></div>";
+    out += "</tbody></table></div><div class=\"pb\"><p class=\"hint\">Operator and Viewer can also be assigned "
+           "on a management group, set per management group, not here. Roles held through a management group are "
+           "not listed. ITServiceOwner is not assignable to a person.</p></div>";
     return out;
 }
 

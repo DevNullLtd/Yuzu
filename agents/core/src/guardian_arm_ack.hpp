@@ -60,6 +60,7 @@
  * abandons the operation.
  */
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -92,10 +93,13 @@ inline constexpr std::size_t kAckDrainMaxPerTick = 1024;
 
 /// #5459 (option D): the safety valve on retry suppression. decide_retry() may
 /// Suppress an identical retry on account of an outstanding wedge (or a wedge with a
-/// compensating teardown outstanding) at most this many times per application, then
-/// returns Reapply. A DECISION-count bound, not wall-clock: decide_retry() has one
-/// production caller (apply_rules(), driven by the server's push cadence), so at the
-/// 30 s heartbeat this is about 330 s (275 s at 25 s spacing). A forced Reapply
+/// compensating teardown outstanding) at most this many times per application, and only
+/// while the application is younger than kWedgeSuppressMaxAge; then it returns Reapply.
+/// Both bounds are read only when a push arrives: decide_retry() has one production caller
+/// (apply_rules(), driven by the server's push cadence). The count alone is not a time
+/// bound, because the server spaces re-pushes to a behind agent up to 300 s apart
+/// (#5612, #10432); with the age bound, the first push that arrives
+/// 270 s or more after the application opened is a Reapply. A forced Reapply
 /// re-arms every rule in the push that is not healthy and unchanged (#4415: those are
 /// skipped; apply_rules persists staged Spark baseline captures
 /// first, #4045, so only a capture that was lost or never written is exposed to a
@@ -105,6 +109,12 @@ inline constexpr std::size_t kAckDrainMaxPerTick = 1024;
 /// a classifier that misidentifies a dead claim. Reset by begin_full_application(),
 /// begin_delta_application() and retire().
 inline constexpr std::size_t kWedgeSuppressMaxDecisions = 10;
+
+/// #10432: the age bound of the same valve, measured from the application's opening. Under
+/// the server's 300 s re-push cap by a margin, so that pushes at the cap are not left
+/// Suppressed by a few seconds of delivery jitter. Nothing in code links the two: at or past
+/// this age every push is a Reapply.
+inline constexpr std::chrono::seconds kWedgeSuppressMaxAge{270};
 
 /// Content identity for a push: a rule_id, its enabled flag, enforcement_mode,
 /// version, and its spark/assertion/remediation GuardianSpecBlocks (type +
@@ -381,6 +391,9 @@ public:
     enum class BeginFaultSite { MidCarry, BeforePublish };
     void set_begin_fault_hook_for_test(std::function<void(BeginFaultSite)> hook);
 
+    /// TEST-ONLY (#10432): replace the clock behind kWedgeSuppressMaxAge. No production caller.
+    void set_clock_for_test(RuntimeClock clock);
+
     /// TEST-ONLY (#5547): fault seam for drain_locked(), invoked with the rule id in play.
     /// BeforeBlockingInsert fires in the recovery scan before a Blocking entry's insertion into
     /// failed_ids (nothing has changed yet). AfterAccounting fires in the pending loop after a
@@ -448,8 +461,9 @@ public:
     /// resolved_failed; tearing it down now would undo the recovery). Only Blocking (the
     /// claim ended without recovery) forces Reapply. Every pending receipt must be
     /// Pending/Committed or a live outstanding wedge not yet drained. If so the retry is
-    /// Suppressed up to kWedgeSuppressMaxDecisions times per application (a Recovered
-    /// entry spends the budget like any other Suppress), then Reapply. When a wedged claim
+    /// Suppressed within the safety valve (kWedgeSuppressMaxDecisions,
+    /// kWedgeSuppressMaxAge; a Recovered entry spends the budget like any other Suppress),
+    /// then Reapply. When a wedged claim
     /// pops WITHOUT recovery (a late failure, a finished compensation) the live check stops
     /// holding and the next push is a Reapply, so the rule re-arms. Suppression NEVER
     /// acknowledges anything: the generation stays held (can_advance() has no wedge
@@ -535,6 +549,9 @@ private:
         /// replaced, and begin_delta_application() deliberately does NOT carry it - AC-11
         /// (4)), never by a drain or a sibling's recovery.
         std::size_t wedge_suppress_count{0};
+        /// #10432: when this application was opened; the start of kWedgeSuppressMaxAge.
+        /// Replaced with the struct, like the count.
+        std::chrono::steady_clock::time_point opened_at{};
         /// #5547: rule ids whose arm resolved to a counted failure that is NOT a retained
         /// outstanding wedge (Failed, CongestionExpired, Withdrawn, Stopped, a Wedged
         /// receipt that was neither wedge-eligible nor compensation-pending when drained,
@@ -564,6 +581,7 @@ private:
         bool inherited_latch{false};
     };
     std::unique_ptr<Application> current_;
+    RuntimeClock clock_{[] { return std::chrono::steady_clock::now(); }};
     std::function<void(BeginFaultSite)> begin_fault_hook_;
     std::function<void(DrainFaultSite, std::string_view)> drain_fault_hook_;
 };

@@ -54,6 +54,20 @@ const char* guardian_boot_epoch_outcome_name(GuardianBootEpochClaim::Outcome o) 
     return "unknown";
 }
 
+// Full-consume decimal parse. from_chars stops at the first non-digit, so a suffix or an
+// embedded NUL leaves ptr short of end and is rejected; an empty string, a sign, leading
+// whitespace and a value above uint64 max are rejected by the error code. Leading zeros
+// are accepted ("007" is 7).
+std::optional<std::uint64_t> parse_guardian_decimal(const std::string& s) noexcept {
+    std::uint64_t v = 0;
+    const char* const first = s.data();
+    const char* const last = first + s.size();
+    const auto [ptr, ec] = std::from_chars(first, last, v);
+    if (ec != std::errc{} || ptr != last)
+        return std::nullopt;
+    return v;
+}
+
 namespace {
 
 using Outcome = GuardianBootEpochClaim::Outcome;
@@ -68,19 +82,6 @@ struct Detail {
     std::uint64_t candidate = 0;
     int synchronous = -2; // -2 = not read; -3 = the read threw
 };
-
-// Full-consume decimal parse. from_chars stops at the first non-digit, so a suffix or an
-// embedded NUL leaves ptr short of end and is rejected; an empty string, a sign, leading
-// whitespace and a value above uint64 max are rejected by the error code.
-std::optional<std::uint64_t> parse_decimal(const std::string& s) noexcept {
-    std::uint64_t v = 0;
-    const char* const first = s.data();
-    const char* const last = first + s.size();
-    const auto [ptr, ec] = std::from_chars(first, last, v);
-    if (ec != std::errc{} || ptr != last)
-        return std::nullopt;
-    return v;
-}
 
 GuardianBootEpochClaim claim_impl(IJournalStore* store, std::int64_t now_unix_s, Detail& d,
                                   Outcome& on_throw) {
@@ -100,7 +101,7 @@ GuardianBootEpochClaim claim_impl(IJournalStore* store, std::int64_t now_unix_s,
     if (entry->has_value()) {
         const std::string& raw = **entry;
         d.stored_len = raw.size();
-        const auto parsed = parse_decimal(raw);
+        const auto parsed = parse_guardian_decimal(raw);
         // The ceiling check on the PERSISTED value precedes any "+ 1". A value whose
         // successor would reach the ceiling (2^62 - 1 and above, including uint64 max) is
         // unusable: it is re-claimed from the clock, never incremented, and never left to

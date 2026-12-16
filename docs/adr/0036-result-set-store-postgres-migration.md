@@ -105,8 +105,11 @@ collation change requires [index maintenance](../user-manual/server-admin.md#pos
 before relying on the index.
 
 The REST and MCP inventory-query producers check parent ownership and readiness and reject
-truncated inventory reads. They evaluate the scoped inventory and intersect its distinct matching
-IDs with the parent in PostgreSQL, reading up to 1,000 matches per page in one read-only,
+truncated inventory reads. They intersect the parent with a bounded set of caller-visible IDs
+in PostgreSQL. It includes matches, devices with uncomparable versions and the first 100
+devices excluded by inventory limits. Only matches become members. The other IDs support
+the unanswered count. If the exclusion list is cut, the full excluded count applies.
+The query reads up to 1,000 intersecting IDs per page in one read-only,
 repeatable-read transaction. Before reading the first page, check the database collation
 and the result-set schema indexes in that same transaction using the shared PostgreSQL
 collation check. Version mismatch, a recorded version without an actual version, and an

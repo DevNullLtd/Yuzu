@@ -14,11 +14,6 @@
   {
    "detector": "home-path",
    "max_hits": 1,
-   "path": "agents/plugins/privacy_permissions/src/privacy_permissions_macos_parsers.hpp"
-  },
-  {
-   "detector": "home-path",
-   "max_hits": 1,
    "path": "scripts/start-stack.sh"
   },
   {

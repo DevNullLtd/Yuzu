@@ -47,6 +47,7 @@
 
 #include <base64.hpp>
 #include <cert_object.hpp>
+#include <secret_bytes.hpp>
 
 #include <algorithm>
 #include <array>
@@ -72,7 +73,7 @@ using Sha1HexFn = std::function<std::optional<std::string>(std::span<const unsig
 // ---- ASCII armor ----
 
 /// One decoded public key block: its bytes are `out[begin, begin + length)`. A refused block keeps the bytes it
-/// decoded in `out` (the caller's buffer, which the caller wipes) and is marked; a caller ignores it.
+/// decoded in `out` (the caller's SecretBytes, which wipes its block when it is destroyed) and is marked; a caller ignores it.
 struct ArmorBlock {
     std::size_t begin{0};
     std::size_t length{0};
@@ -98,10 +99,10 @@ struct ArmorBlock {
 /// such a block are not examined. A block is refused for a header line without a colon, a body line that is not
 /// strict base64 of whole groups, data after the padded last line, a CRC-24 line that does not match, or no END
 /// marker. A body is decoded a line at a time straight into `out`. Returns true when no block was refused.
-[[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, std::string& out, std::vector<ArmorBlock>& blocks) {
+[[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, SecretBytes& out, std::vector<ArmorBlock>& blocks) {
     constexpr std::string_view kBegin = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
     constexpr std::string_view kEnd = "-----END PGP PUBLIC KEY BLOCK-----";
-    out.reserve(out.size() + text.size()); // the decoded bytes are fewer than the text: `out` never reallocates, so no unwiped copy is freed
+    out.reserve(out.size() + text.size()); // the decoded bytes are fewer than the text: reserved once, so no append grows `out`
     const auto rtrim = [](std::string_view s) {
         while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
             s.remove_suffix(1);
@@ -152,26 +153,26 @@ struct ArmorBlock {
             if (refused)
                 continue;
             if (!line.empty() && line.front() == '=') { // the CRC-24 line
-                const auto sum = line.size() == 5 && !crc ? yuzu::shared::base64_decode(line.substr(1)) : std::nullopt;
+                const auto sum = line.size() == 5 && !crc ? yuzu::shared::base64_decode<SecretBytes>(line.substr(1)) : std::nullopt;
                 if (!sum || sum->size() != 3) {
                     refused = true;
                     continue;
                 }
-                crc = (static_cast<std::uint32_t>(static_cast<unsigned char>((*sum)[0])) << 16) |
-                      (static_cast<std::uint32_t>(static_cast<unsigned char>((*sum)[1])) << 8) |
-                      static_cast<std::uint32_t>(static_cast<unsigned char>((*sum)[2]));
+                const auto* octets = reinterpret_cast<const unsigned char*>(sum->data());
+                crc = (static_cast<std::uint32_t>(octets[0]) << 16) | (static_cast<std::uint32_t>(octets[1]) << 8) |
+                      static_cast<std::uint32_t>(octets[2]);
                 continue;
             }
             if (crc || padded || line.empty() || line.size() % 4 != 0) {
                 refused = true;
                 continue;
             }
-            const auto decoded = yuzu::shared::base64_decode(line);
+            const auto decoded = yuzu::shared::base64_decode<SecretBytes>(line);
             if (!decoded) {
                 refused = true;
                 continue;
             }
-            out += *decoded;
+            out.append(decoded->view());
             padded = line.back() == '=';
         }
         block.length = out.size() - block.begin;

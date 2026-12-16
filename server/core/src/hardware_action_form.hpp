@@ -14,8 +14,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server {
@@ -40,6 +42,7 @@ struct HintInput {
     std::string default_value; // "" = none
     std::string constraints;   // compact rendering of the YAML `validation` object, "" = none
     std::string description;
+    std::vector<std::string> enum_values; // empty = no list of strings every row agrees on
 };
 
 struct ActionFormSpec {
@@ -50,9 +53,44 @@ struct ActionFormSpec {
     bool manifest_known{false};    // the plugin has a manifest at all
 };
 
+/// A constraint keyword of one stored property: the flat key, else the one under `validation{}`,
+/// as the execute validator reads it (instruction_param_schema.hpp). Only for keywords the
+/// validator accepts there, such as `enum`; `default` is not one. nullptr = neither declares it.
+[[nodiscard]] inline const nlohmann::json* schema_keyword(const nlohmann::json& property,
+                                                          const char* key) {
+    if (!property.is_object())
+        return nullptr;
+    if (const auto flat = property.find(key); flat != property.end())
+        return &*flat;
+    if (const auto nested = property.find("validation");
+        nested != property.end() && nested->is_object())
+        if (const auto value = nested->find(key); value != nested->end())
+            return &*value;
+    return nullptr;
+}
+
+/// Is property `name` of `schema` required: named in the root `required` list, or `required: true`
+/// on the property itself.
+[[nodiscard]] inline bool schema_requires(const nlohmann::json& schema, const std::string& name,
+                                          const nlohmann::json& property) {
+    if (const auto list = schema.find("required");
+        list != schema.end() && list->is_array() &&
+        std::find(list->begin(), list->end(), nlohmann::json(name)) != list->end())
+        return true;
+    if (!property.is_object())
+        return false;
+    const auto own = property.find("required");
+    return own != property.end() && own->is_boolean() && own->get<bool>();
+}
+
 /// Fold the plugin-docs manifest's knowledge of ONE action into `spec`:
 ///   * `inputs[]` rows whose `definition_id` is listed in this action's
-///     `actions[].definition_ids` become `spec.inputs`;
+///     `actions[].definition_ids` become `spec.inputs`, one per name. Each of default,
+///     description, type and each constraint (`enum` included) is kept only where the rows agree
+///     on it (a dropped description is empty). An input is required only if every listed
+///     definition declares and requires it, and one that only some declare has no default;
+///   * a string input whose agreed `enum` is a non-empty list of strings becomes a dropdown
+///     field; any other shape of `enum` stays a text field;
 ///   * when the store schema produced no fields (`!schema_usable`) but the
 ///     manifest documents inputs, those inputs ALSO become typed form fields
 ///     (the manifest is generated from the same definition YAML — it just also
@@ -80,6 +118,8 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
                         if (id.is_string())
                             def_ids.push_back(id.get<std::string>());
 
+    // The rows of each input name across the definition family, names in first-seen order.
+    std::vector<std::pair<std::string, std::vector<const nlohmann::json*>>> named;
     if (!def_ids.empty())
         if (auto inputs = m.find("inputs"); inputs != m.end() && inputs->is_array())
             for (const auto& in : *inputs) {
@@ -88,26 +128,71 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
                 const std::string did = in.value("definition_id", "");
                 if (std::find(def_ids.begin(), def_ids.end(), did) == def_ids.end())
                     continue;
-                HintInput h;
-                h.name = in.value("name", "");
-                if (h.name.empty())
+                const std::string name = in.value("name", "");
+                if (name.empty())
                     continue;
-                h.type = in.value("type", "");
-                h.required = in.value("required", false);
-                if (auto d = in.find("default"); d != in.end() && !d->is_null())
-                    h.default_value = d->is_string() ? d->get<std::string>() : d->dump();
-                if (auto c = in.find("constraints"); c != in.end() && c->is_object() && !c->empty())
-                    h.constraints = c->dump();
-                h.description = in.value("description", "");
-                while (!h.description.empty() && (h.description.back() == '\n' || h.description.back() == ' '))
-                    h.description.pop_back();
-                // Deduplicate by name across a definition family (same action, N definitions).
-                bool dup = false;
-                for (const auto& e : spec.inputs)
-                    if (e.name == h.name) { dup = true; break; }
-                if (!dup)
-                    spec.inputs.push_back(std::move(h));
+                auto it = std::find_if(named.begin(), named.end(),
+                                       [&name](const auto& e) { return e.first == name; });
+                if (it == named.end())
+                    it = named.insert(named.end(), {name, {}});
+                it->second.push_back(&in);
             }
+
+    const auto member = [](const nlohmann::json& object, const char* key) -> nlohmann::json {
+        const auto it = object.find(key);
+        return it == object.end() ? nlohmann::json(nullptr) : *it;
+    };
+    for (const auto& [name, rows] : named) {
+        // Declared by every definition of the action, not only by some of them.
+        const bool everywhere = std::all_of(def_ids.begin(), def_ids.end(), [&](const auto& id) {
+            return std::any_of(rows.begin(), rows.end(), [&id](const nlohmann::json* row) {
+                return row->value("definition_id", "") == id;
+            });
+        });
+        // The value of `key` when every row has the same one, else null.
+        const auto agreed = [&rows, &member](const char* key) -> nlohmann::json {
+            const nlohmann::json value = member(*rows.front(), key);
+            for (const auto* row : rows)
+                if (member(*row, key) != value)
+                    return nullptr;
+            return value;
+        };
+        HintInput h;
+        h.name = name;
+        if (const auto type = agreed("type"); type.is_string())
+            h.type = type.get<std::string>();
+        h.required =
+            everywhere && std::all_of(rows.begin(), rows.end(), [](const nlohmann::json* row) {
+                return row->value("required", false);
+            });
+        if (const auto d = agreed("default"); everywhere && !d.is_null())
+            h.default_value = d.is_string() ? d.get<std::string>() : d.dump();
+
+        nlohmann::json constraints = member(*rows.front(), "constraints");
+        if (!constraints.is_object())
+            constraints = nlohmann::json::object();
+        for (auto it = constraints.begin(); it != constraints.end();) {
+            const bool shared =
+                std::all_of(rows.begin(), rows.end(), [&](const nlohmann::json* row) {
+                    const nlohmann::json other = member(*row, "constraints");
+                    return other.is_object() && member(other, it.key().c_str()) == it.value();
+                });
+            it = shared ? std::next(it) : constraints.erase(it);
+        }
+        if (!constraints.empty())
+            h.constraints = constraints.dump();
+        if (const auto e = member(constraints, "enum");
+            h.type == "string" && e.is_array() &&
+            std::all_of(e.begin(), e.end(), [](const auto& v) { return v.is_string(); }))
+            h.enum_values = e.get<std::vector<std::string>>();
+
+        if (const auto description = agreed("description"); description.is_string())
+            h.description = description.get<std::string>();
+        while (!h.description.empty() &&
+               (h.description.back() == '\n' || h.description.back() == ' '))
+            h.description.pop_back();
+        spec.inputs.push_back(std::move(h));
+    }
 
     if (!spec.schema_usable && !spec.inputs.empty()) {
         for (const auto& h : spec.inputs) {
@@ -123,7 +208,10 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
                 f.kind = ActionFormField::Kind::Number;
             else if (h.type == "bool" || h.type == "boolean")
                 f.kind = ActionFormField::Kind::Boolean;
-            else
+            else if (!h.enum_values.empty()) {
+                f.kind = ActionFormField::Kind::Enum;
+                f.enum_values = h.enum_values;
+            } else
                 f.kind = ActionFormField::Kind::Text;
             spec.fields.push_back(std::move(f));
         }
@@ -172,12 +260,6 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
     if (props_it == parsed.end() || !props_it->is_object())
         return spec;
 
-    std::vector<std::string> required;
-    if (auto req_it = parsed.find("required"); req_it != parsed.end() && req_it->is_array())
-        for (const auto& r : *req_it)
-            if (r.is_string())
-                required.push_back(r.get<std::string>());
-
     for (auto it = props_it->begin(); it != props_it->end(); ++it) {
         const std::string& name = it.key();
         const nlohmann::json& p = it.value();
@@ -185,12 +267,12 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
             continue;
         ActionFormField f;
         f.name = name;
-        f.required = std::find(required.begin(), required.end(), name) != required.end();
+        f.required = schema_requires(parsed, name, p);
         f.sensitive = is_redacted_instruction_param_key(name);
         if (auto d = p.find("description"); d != p.end() && d->is_string())
             f.description = d->get<std::string>();
 
-        if (auto e = p.find("enum"); e != p.end() && e->is_array() && !e->empty()) {
+        if (const auto* e = schema_keyword(p, "enum"); e && e->is_array() && !e->empty()) {
             f.kind = ActionFormField::Kind::Enum;
             for (const auto& v : *e)
                 if (v.is_string())
@@ -201,12 +283,15 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
             std::string type;
             if (auto t = p.find("type"); t != p.end() && t->is_string())
                 type = t->get<std::string>();
-            if (type == "integer") f.kind = ActionFormField::Kind::Integer;
+            // `int32` / `int64` are the DSL's integer spellings (instruction_param_schema.hpp).
+            if (type == "integer" || type == "int32" || type == "int64")
+                f.kind = ActionFormField::Kind::Integer;
             else if (type == "number") f.kind = ActionFormField::Kind::Number;
             else if (type == "boolean") f.kind = ActionFormField::Kind::Boolean;
             else f.kind = ActionFormField::Kind::Text; // string, object, array, or unspecified
         }
 
+        // Flat only: the execute validator refuses `default` under `validation{}`.
         if (auto d = p.find("default"); d != p.end() && !d->is_null()) {
             f.default_value = d->is_string() ? d->get<std::string>() : d->dump();
         }

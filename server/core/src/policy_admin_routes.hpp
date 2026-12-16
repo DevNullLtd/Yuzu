@@ -67,6 +67,13 @@ public:
         authorize_instruction_fn_ = std::move(fn);
     }
 
+    /// #9402: asked before a policy is created on a fragment that has a pair snapshot. Unwired =
+    /// REFUSED for such a fragment (fail closed).
+    using PolicyBindingRefusalFn = ::yuzu::server::PolicyBindingRefusalFn;
+    void set_policy_binding_refusal_fn(PolicyBindingRefusalFn fn) {
+        policy_binding_refusal_fn_ = std::move(fn);
+    }
+
     /// WP06 F4 (F1): the devices the operator of a manual remediation may execute on. The fix
     /// reaches only targets inside this set, decided before any claim is taken. UNWIRED = none
     /// (fail closed), never unfiltered.
@@ -140,6 +147,7 @@ private:
     AuditFn audit_fn_;
     EmitEventFn emit_event_fn_;
     AuthorizeInstructionFn authorize_instruction_fn_;
+    PolicyBindingRefusalFn policy_binding_refusal_fn_;
     CallerVisibleFn caller_visible_fn_;
     PolicyStore* policy_store_{};
     PolicyEvaluator* policy_evaluator_{};

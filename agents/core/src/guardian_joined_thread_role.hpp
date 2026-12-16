@@ -4,8 +4,9 @@
  * guardian_joined_thread_role.hpp - marks the threads GuardianEngine::stop() joins
  * while holding mtx_ (#2298 Gate 4).
  *
- * GuardianEngine::stop() holds mtx_ across its whole body AND joins both the
- * ConvergenceScheduler lanes and the outbox drain worker inside it. Any mtx_
+ * GuardianEngine::stop() holds mtx_ across its whole body AND joins the
+ * ConvergenceScheduler lanes, the outbox drain worker and the fix coordinator's two
+ * threads inside it. Any mtx_
  * acquisition on ANY of those threads is a lock-vs-join deadlock: a hung agent
  * shutdown, fleet-wide.
  *

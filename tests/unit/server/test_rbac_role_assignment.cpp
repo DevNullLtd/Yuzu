@@ -2282,6 +2282,8 @@ TEST_CASE("ForensicsAnalyst is on the closed assignable list and is the only add
     CHECK_FALSE(is_rbac_assignable_role("forensicsanalyst")); // exact, case-sensitive
     CHECK(rbac_role_rejection_reason("NoSuchRole", "NoSuchRole") ==
           "NoSuchRole: not one of the 7 fleet-wide-assignable roles");
+    CHECK(rbac_role_rejection_reason("ITServiceOwner", "ITServiceOwner") ==
+          "ITServiceOwner: service-scoped token ceiling, not assignable to a person");
 }
 
 TEST_CASE("REST assign/unassign ForensicsAnalyst: RBAC-on durable admin, audited with the role name, "

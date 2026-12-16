@@ -102,6 +102,13 @@ fuzz_targets = {
     'sources': files('fuzz_ntfs_usn.cpp'),
     'deps': [],
   },
+  # The mount-table parsers of agents/shared/network_fstype.hpp (mount_entries, the lenient reading and the strict
+  # rule) and the strict stream reader of agents/shared/mount_table_read.hpp: agents/shared only, found through
+  # server_src_inc.
+  'fuzz_mount_entries': {
+    'sources': files('fuzz_mount_entries.cpp'),
+    'deps': [],
+  },
   # The pure closure of the certificate extractor: cert_der.hpp and cert_object.hpp (agents/shared, found
   # through server_src_inc). No libcrypto: the container build has no OpenSSL.
   'fuzz_cert_der': {

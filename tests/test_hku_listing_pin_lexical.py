@@ -28,9 +28,11 @@ The same shells hold a second pin, on the machine's SSH and keyring sources (ADR
 read, or a failed ProgramData lookup, is one failing source with `inaccessible` and `read_failed`, never an absent
 directory). That decision is ONE pure function, `key_source` (certificates_ssh_openpgp.hpp), tested in both arms by the
 "no leg" case of test_certificates_scan.cpp; what the shells must do is hand it a leg or `std::nullopt`. Each discover
-shell (Linux, macOS, Windows) calls `ko::key_source(` exactly once (the Linux one inside the lambda that every SSH and
-keyring source goes through), calls `key_dir_source(` nowhere, and passes `std::nullopt` and the condition that picks it
-(`table_ok`, `mounts`, `program_data`: `<condition> ? std::optional<FileLeg>(...) : std::nullopt`) inside that call.
+file that builds the key sources (the Linux plan header certificates_discover_linux_plan.hpp, which the Linux shell
+calls and test_certificates_discover.cpp drives; the macOS and Windows shells) calls `ko::key_source(` exactly once (the
+Linux one inside the lambda that every SSH and keyring source goes through), calls `key_dir_source(` nowhere, and passes
+`std::nullopt` and the condition that picks it (`table_ok`, `mounts`, `program_data`:
+`<condition> ? std::optional<FileLeg>(...) : std::nullopt`) inside that call.
 
 Robustness: `//` and `/* */` comments are blanked (string and character literals are kept) and
 whitespace is collapsed, so a commented-out check cannot satisfy a pin. Lexical only: it cannot
@@ -136,7 +138,7 @@ def ssh_source_problems(src):
 
 SHELL_DIR = "agents/plugins/certificates/src/"
 KEY_SHELLS = {  # file -> the condition that decides between a leg and nothing
-    SHELL_DIR + "certificates_discover_linux.cpp": "table_ok",
+    SHELL_DIR + "certificates_discover_linux_plan.hpp": "table_ok",
     SHELL_DIR + "certificates_discover_macos.cpp": "mounts",
     SHELL_DIR + "certificates_discover_win.cpp": "program_data",
 }

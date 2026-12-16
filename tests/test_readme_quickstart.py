@@ -44,12 +44,13 @@ pathlib.Path would turn /var/lib/yuzu into \\var\\lib\\yuzu.
 import os
 import posixpath
 import re
-import subprocess
 import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git calls, #9637)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_compose_certs_volume import _strip_comment, parse_compose  # noqa: E402
 
@@ -290,27 +291,24 @@ def check(region, compose_text, compose_rel, image_config, iterations):
 
 
 def tracked(rel):
-    """True if rel is a tracked file; outside a git work tree, true if it exists."""
+    """True if rel is a tracked file; outside a git work tree (or with no git), true if it exists."""
     try:
-        inside = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--is-inside-work-tree"],
-                                capture_output=True, text=True)
-        if inside.returncode != 0 or inside.stdout.strip() != "true":
-            return (ROOT / rel).is_file()
-        out = subprocess.run(["git", "-C", str(ROOT), "ls-files", "--error-unmatch", rel],
-                             capture_output=True, text=True)
-        return out.returncode == 0
-    except OSError:
+        inside = bounded_git.run_repo_git(ROOT, "rev-parse", "--is-inside-work-tree").decode().strip()
+    except RuntimeError:
         return (ROOT / rel).is_file()
+    if inside != "true":
+        return (ROOT / rel).is_file()
+    # A literal pathspec lists rel alone when it is tracked and nothing when it is not. A failed
+    # listing raises, failing the test. The compose is then read from the work tree.
+    return rel in bounded_git.ls_files(ROOT, "--", ":(literal)" + rel)
 
 
 def at_tag(tag, rel):
-    """Return rel's text at tag vTAG, or None when the tag is not in this clone."""
+    """Return rel's text at tag vTAG, or None when the tag is not in this clone (or git fails)."""
     try:
-        out = subprocess.run(["git", "-C", str(ROOT), "show", f"v{tag}:{rel}"],
-                             capture_output=True, text=True, encoding="utf-8")
-    except OSError:
+        return bounded_git.run_repo_git(ROOT, "show", f"v{tag}:{rel}").decode("utf-8")
+    except RuntimeError:
         return None
-    return out.stdout if out.returncode == 0 else None
 
 
 def meson_version():
@@ -353,16 +351,20 @@ class ReadmeQuickstart(unittest.TestCase):
         if tagged is None and tag and os.environ.get("GITHUB_ACTIONS") == "true":
             # CI checkouts are shallow and carry no tags: fetch this one rather than
             # silently skipping the only check of the compose users actually download.
-            subprocess.run(["git", "-C", str(ROOT), "fetch", "--no-tags", "--depth=1", "origin",
-                            f"refs/tags/v{tag}:refs/tags/v{tag}"], check=False,
-                           capture_output=True, timeout=120)
+            fetch_error = ""
+            try:
+                # A network fetch: a longer bound than a local call.
+                bounded_git.run_repo_git(ROOT, "fetch", "--no-tags", "--depth=1", "origin",
+                                         f"refs/tags/v{tag}:refs/tags/v{tag}", timeout=120)
+            except RuntimeError as e:
+                fetch_error = f": {e}"  # at_tag below decides; this only explains a failure
             tagged = at_tag(tag, rel)
             if tagged is None and tag == meson_version():
                 # The release-prep commit pins the README to the version it is
                 # about to be tagged as, so that tag cannot exist yet.
                 self.skipTest(f"tag v{tag} is the release being prepared (meson.build "
                               f"version {tag}); it does not exist until this commit is tagged")
-            self.assertIsNotNone(tagged, f"could not fetch tag v{tag} in CI (#5419)")
+            self.assertIsNotNone(tagged, f"could not fetch tag v{tag} in CI (#5419){fetch_error}")
         if tagged is None:
             self.skipTest(f"tag v{tag} is not in this clone")
         bad = check(region, tagged, rel, image_config, iterations)

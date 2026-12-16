@@ -192,7 +192,8 @@ struct GuardianStatusRollup {
     std::int64_t total_rules{0};
     std::int64_t compliant_rules{0};
     std::int64_t drifted_rules{0};
-    std::int64_t errored_rules{0};
+    std::int64_t errored_rules{0};         // errored on at least one ONLINE agent in scope
+    std::int64_t offline_errored_rules{0}; // errored in scope, but on no online agent (#7553)
     std::int64_t uncertain_rules{0}; // rules with an order-uncertain or pending represented pair
     /// Agents currently unordered (see `GuardianAgentOrder::currently_unordered`) inside the
     /// caller's scope: the exact count, and the first `kUnorderedAgentIdCap` ids in byte order.
@@ -252,6 +253,9 @@ struct GuardianAgentStatusRollup {
     std::int64_t drifted_rules{0};
     std::int64_t errored_rules{0};
     std::int64_t uncertain_rules{0}; // rules with an order-uncertain or pending represented pair
+    /// Whether the agent had a live session when this was read (#7553). The counts above are the
+    /// agent's last reported states whether or not it is online.
+    bool agent_online{false};
 };
 
 /// Per-guard fleet-wide agent-status drilldown row — one row per agent that

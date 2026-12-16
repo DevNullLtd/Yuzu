@@ -1,0 +1,366 @@
+{
+  "actions": [
+    {
+      "action": "configure",
+      "definition_ids": [
+        "crossplatform.imprint.configure"
+      ],
+      "legs": {
+        "linux": {
+          "fallback": "",
+          "mechanism": "sqlite",
+          "rung": "1",
+          "support": "supported"
+        },
+        "macos": {
+          "fallback": "",
+          "mechanism": "sqlite",
+          "rung": "1",
+          "support": "supported"
+        },
+        "windows": {
+          "fallback": "",
+          "mechanism": "sqlite",
+          "rung": "1",
+          "support": "supported"
+        }
+      }
+    }
+  ],
+  "caveats": [
+    "**Nothing is indexed in this build.** `indexing|state|active` means the store is open and inside its budget, not that files are being recorded. The walker, the hashing and the change feed are not part of this plugin yet.",
+    "**The switch is local to the device.** `enabled=false` stops index writes and maintenance on that device only. The server kill switch (`PUT /api/v1/plugin-config/imprint/kill-switch?action=configure`) stops the server sending `configure`; it does not turn the index off.",
+    "**Only proven corruption moves the store.** A store that fails the integrity check or is not a database is set aside beside itself as `imprint.db.corrupt-<time>` and an empty store is built. Any other open failure (busy, I/O, permission, cannot open) fails closed and moves nothing.",
+    "**A budget under 64 MiB is stored, stops admission and still evicts to the budget.** The state reads `disabled_budget_too_small` until the budget is raised, and at 16 MiB or less (0 included) the ceiling is no pages, so every directory below a volume root is evicted. `enabled=false` is how to stop indexing and keep the index.",
+    "**Lowering the budget evicts and does not restore.** The coldest directories go first until the store fits, and raising the budget again does not bring them back."
+  ],
+  "definitions": [
+    {
+      "approval_mode": "role-gated",
+      "author_roles": [
+        "content-author"
+      ],
+      "description": "Reads or sets Imprint's local switch and byte budget on a device. With no parameter it changes nothing and answers the current settings, the indexing state, the store's size and its entry count. With one or more parameters it checks every one first; if any is malformed the call stops with exit code 1 and an error| line and none of the request is stored. Otherwise all of them are stored together and the maintenance worker is woken. Imprint is on by default. Setting enabled to false stops all index writes and maintenance on that device (the indexing state reads off); the store file and its contents stay on disk. Lowering budget_bytes below what the store holds makes the next maintenance passes evict the coldest directories until the store fits; the state reads budget_reduction_pending until it does, and evicted entries are not restored by raising the budget again. A budget under 67108864 (64 MiB) is accepted, stops admission and reads disabled_budget_too_small; the store is still trimmed to it, so at 16777216 (16 MiB) or less every directory below a volume root is evicted, and enabled=false is how to stop indexing and keep the index. If the store could not be opened the call answers an error| line (store_unavailable) and exit code 1.",
+      "display_name": "Configure Imprint",
+      "execute_roles": [
+        "endpoint-admin"
+      ],
+      "gather": {},
+      "id": "crossplatform.imprint.configure",
+      "platforms": [
+        "windows",
+        "linux",
+        "darwin"
+      ]
+    }
+  ],
+  "description": "Retained file identity index kept on each device: owner-only store, byte budget with eviction, and a local switch (indexes nothing yet)",
+  "how_it_works": "Imprint is the retained file identity index of ADR-3019. In this build it holds the store, the byte budget and the switch, and indexes no file: there is no walker, no hashing and no read of any file outside the agent's data directory. `init` opens `<agent.data_dir>/imprint.db` (owner-only: POSIX mode 0600, a Windows owner-only DACL) and starts one maintenance worker thread, which `shutdown` joins. A store that cannot be opened leaves the plugin loaded, and every call answers a failed status row.\n\n`configure` is the one action. With no parameter it changes nothing and answers the four settings, the indexing state, the store's size and its entry count. With parameters it checks every one first and stores none if any is malformed; otherwise it stores all of them in one transaction and wakes the worker. Imprint is on by default (`enabled=true`), with a 4 GiB byte budget and a 1 GiB free-disk floor.\n\nThe worker keeps the store inside its budget in bounded batches that check for a stop between batches. Over the budget it evicts the coldest directory first; below the free-disk floor it admits nothing new but still evicts and trims; with `enabled=false` it writes nothing.",
+  "inputs": [
+    {
+      "constraints": {
+        "pattern": "^(true|false)$"
+      },
+      "default": null,
+      "definition_id": "crossplatform.imprint.configure",
+      "description": "\"true\" (default) keeps Imprint on; \"false\" stops every index write and all maintenance on the device. Valid: \"true\" | \"false\".\n",
+      "name": "enabled",
+      "required": false,
+      "type": "string"
+    },
+    {
+      "constraints": {
+        "pattern": "^(true|false)$"
+      },
+      "default": null,
+      "definition_id": "crossplatform.imprint.configure",
+      "description": "Whether Imprint may write and rely on its tag on a file (ADR-3019 D14). \"true\" is the default. This build writes no tag, so the value is stored and reported and changes nothing else. Valid: \"true\" | \"false\".\n",
+      "name": "tags_enabled",
+      "required": false,
+      "type": "string"
+    },
+    {
+      "constraints": {
+        "pattern": "^[0-9]+$"
+      },
+      "default": null,
+      "definition_id": "crossplatform.imprint.configure",
+      "description": "Cap on what imprint.db holds (used pages plus the write-ahead log), in whole bytes. Default 4294967296 (4 GiB). A value that is not a whole number is refused with an error| line and nothing changes. A value under 67108864 (64 MiB) is stored, stops admission and reads disabled_budget_too_small, and the store is still trimmed to it: 16777216 (16 MiB) or less every directory below a volume root is evicted. Use enabled=false to stop indexing and keep the index. Lowering it makes maintenance evict the coldest directories until the store fits; raising it again does not restore what was evicted.\n",
+      "name": "budget_bytes",
+      "required": false,
+      "type": "string"
+    },
+    {
+      "constraints": {
+        "pattern": "^[0-9]+$"
+      },
+      "default": null,
+      "definition_id": "crossplatform.imprint.configure",
+      "description": "Free bytes the volume holding the store must keep. Below it, Imprint admits no new entry (the state reads paused_low_disk); eviction and trimming carry on. Default 1073741824 (1 GiB). Whole bytes; zero turns the floor off.\n",
+      "name": "free_disk_floor_bytes",
+      "required": false,
+      "type": "string"
+    }
+  ],
+  "kind": {
+    "collector": false,
+    "gathered": false,
+    "mutating": true
+  },
+  "leg_hash": "a4739f4dab72",
+  "manifest_version": 1,
+  "name": "imprint",
+  "outputs": [
+    {
+      "columns": [
+        {
+          "description": "What the row reports. Values: setting | indexing | store.",
+          "example": "setting",
+          "name": "row_kind",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": [
+            "setting",
+            "indexing",
+            "store"
+          ]
+        },
+        {
+          "description": "The setting key (enabled, tags_enabled, budget_bytes, free_disk_floor_bytes), \"state\" on the indexing row, or the store figure (data_bytes, physical_bytes, entries) on a store row.",
+          "example": "budget_bytes",
+          "name": "name",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "The value as a string. The indexing state is one of off, disabled_budget_too_small, measurement_failed, budget_reduction_pending, capped, paused_low_disk, active. The store sizes are whole bytes and entries is the number of names the index holds; each is \"unknown\" when it could not be read.",
+          "example": "4294967296",
+          "name": "value",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        }
+      ],
+      "definition_id": "crossplatform.imprint.configure"
+    }
+  ],
+  "outputs_note": "Rows are pipe-delimited `<row_kind>|<name>|<value>`. `configure` answers four `setting` rows (`enabled`, `tags_enabled`, `budget_bytes`, `free_disk_floor_bytes`), one `indexing|state|<state>` row and three `store` rows (`data_bytes`, `physical_bytes` and `entries`, the number of names the index holds; each is `unknown` when it could not be read, never 0). A failure answers one `error|<text>` row with return code 1; an unknown action answers `unknown action: <name>`.",
+  "platforms": {
+    "linux": "supported",
+    "macos": "supported",
+    "windows": "supported"
+  },
+  "privileges": [
+    {
+      "grant": "None: it reads and writes only its own store in the agent data directory",
+      "if_refused": "`error|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated",
+      "measured": "not measured yet",
+      "os": "Windows",
+      "runs_as": "agent service account"
+    },
+    {
+      "grant": "None: it reads and writes only its own store in the agent data directory",
+      "if_refused": "`error|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated",
+      "measured": "2026-12-13, macOS arm64 build host, standard user (euid 501)",
+      "os": "macOS",
+      "runs_as": "agent service account"
+    },
+    {
+      "grant": "None: it reads and writes only its own store in the agent data directory",
+      "if_refused": "`error|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated",
+      "measured": "not measured yet",
+      "os": "Linux",
+      "runs_as": "agent service account"
+    }
+  ],
+  "readme": "agents/plugins/imprint/README.md",
+  "result_status": [
+    {
+      "completeness": "full",
+      "provenance": "none",
+      "status": "`OK`",
+      "when": "`configure` answered the settings, with or without a change"
+    },
+    {
+      "completeness": "unknown",
+      "provenance": "`imprint:store_unavailable`",
+      "status": "`UNAVAILABLE`",
+      "when": "the store could not be opened at start"
+    },
+    {
+      "completeness": "unknown",
+      "provenance": "`imprint:settings_unreadable`",
+      "status": "`UNAVAILABLE`",
+      "when": "the stored settings could not be read"
+    },
+    {
+      "completeness": "unknown",
+      "provenance": "`imprint:settings_not_saved`",
+      "status": "`UNAVAILABLE`",
+      "when": "the settings could not be stored; none of the request is kept"
+    },
+    {
+      "completeness": "unknown",
+      "provenance": "`windows:leg:exception` · `linux:leg:exception` · `macos:leg:exception`",
+      "status": "`UNAVAILABLE`",
+      "when": "the action failed inside the plugin; it answers one `error` row with this token"
+    }
+  ],
+  "samples": {
+    "linux": {
+      "actions": [
+        {
+          "action": "configure",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 8,
+          "rows": [
+            "setting|enabled|true",
+            "setting|tags_enabled|true",
+            "setting|budget_bytes|4294967296",
+            "setting|free_disk_floor_bytes|1073741824",
+            "indexing|state|active"
+          ],
+          "truncated": false
+        }
+      ],
+      "stamp": {
+        "date": "2026-12-13",
+        "host_class": "vm",
+        "leg_hash": "a4739f4dab72",
+        "os": "linux",
+        "os_version": "Ubuntu 26.04.1 LTS x86_64",
+        "privilege": "euid 0"
+      }
+    },
+    "macos": {
+      "actions": [
+        {
+          "action": "configure",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 8,
+          "rows": [
+            "setting|enabled|true",
+            "setting|tags_enabled|true",
+            "setting|budget_bytes|4294967296",
+            "setting|free_disk_floor_bytes|1073741824",
+            "indexing|state|active"
+          ],
+          "truncated": false
+        }
+      ],
+      "stamp": {
+        "date": "2026-12-13",
+        "host_class": "bare-metal",
+        "leg_hash": "a4739f4dab72",
+        "os": "macos",
+        "os_version": "macOS 27.2.1 arm64",
+        "privilege": "euid 501"
+      }
+    },
+    "windows": {
+      "actions": [
+        {
+          "action": "configure",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 8,
+          "rows": [
+            "setting|enabled|true",
+            "setting|tags_enabled|true",
+            "setting|budget_bytes|4294967296",
+            "setting|free_disk_floor_bytes|1073741824",
+            "indexing|state|active"
+          ],
+          "truncated": false
+        }
+      ],
+      "stamp": {
+        "date": "2026-12-13",
+        "host_class": "bare-metal",
+        "leg_hash": "a4739f4dab72",
+        "os": "windows",
+        "os_version": "Windows 10.0.26300 x86_64",
+        "privilege": "interactive user (elevated)"
+      }
+    }
+  },
+  "security": [
+    {
+      "action": "configure",
+      "dispatch_class": "Mutating",
+      "execute_gate": "AdminOrApproval",
+      "mutability": "Reversible",
+      "operation": "Write",
+      "risk_tier": "Medium",
+      "securable": "Infrastructure"
+    }
+  ],
+  "source": {
+    "capability_rows": [
+      "server/core/src/capability_decls/plugin_action_catalogue_imprint.hpp"
+    ],
+    "changelog": [
+      "changelog.d/20261213-adr-imprint-and-renumber.changed.md",
+      "changelog.d/20261213-imprint-plugin-skeleton.added.md"
+    ],
+    "definitions": [
+      "content/definitions/imprint.yaml"
+    ],
+    "plugin": [
+      "agents/plugins/imprint/src/imprint_budget.hpp",
+      "agents/plugins/imprint/src/imprint_db.cpp",
+      "agents/plugins/imprint/src/imprint_db.hpp",
+      "agents/plugins/imprint/src/imprint_maintenance.cpp",
+      "agents/plugins/imprint/src/imprint_maintenance.hpp",
+      "agents/plugins/imprint/src/imprint_plugin.cpp"
+    ],
+    "privilege_row": true,
+    "tests": [
+      "tests/test_imprint_definition.py",
+      "tests/test_imprint_source_tripwire.py",
+      "tests/unit/test_imprint_budget.cpp",
+      "tests/unit/test_imprint_db.cpp",
+      "tests/unit/test_imprint_local_dispatcher.cpp"
+    ]
+  },
+  "version": "1.0.0",
+  "where_the_data_goes": [
+    "**Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response, land in the ResponseStore (90-day default retention), and are queryable at `/api/responses/{id}` and exportable as JSON from `/api/responses/{id}/export`.",
+    "**Not consumed by** the daily-sync device record, the Echo warehouse, DEX or metrics.",
+    "**Sensitivity.** The rows are the settings, the indexing state, two byte counts and an entry count, and identify no person, file or installed software. The store file sits in the agent data directory and holds the settings in this build; it holds no file entry because nothing is indexed. A copied data directory carries the settings and the index with it.",
+    "**Siblings:** `crossplatform.echo.configure` (another local store with its own byte budget)."
+  ]
+}

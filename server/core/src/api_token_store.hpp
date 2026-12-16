@@ -1175,12 +1175,14 @@ public:
     /// RAM-only grace cache. Without this, "sign out everywhere" left an
     /// already-cached raw secret from a recent rotate re-servable via a
     /// grace-window replay for up to `kRotationGraceSecs` AFTER every
-    /// credential for the principal was just revoked. This does NOT close
-    /// every conceivable interleaving with `store_rotation_raw`'s own
-    /// post-commit, outside-the-lock cache write (see that function's own
-    /// doc comment and `successor_rotation_still_pending` — a genuinely
-    /// concurrent in-flight mint racing this call is bounded by that
-    /// existing guard, not by this one) — reworking that RAM re-serve
+    /// credential for the principal was just revoked. For the engine arm this
+    /// does NOT close every conceivable interleaving with that arm's
+    /// post-commit, outside-the-lock `store_rotation_raw` call (the human arm
+    /// has none since #10225: it caches under the lock, before its commit;
+    /// see that function's own doc comment and
+    /// `successor_rotation_still_pending` — a genuinely concurrent in-flight
+    /// engine mint racing this call is bounded by that existing guard, not by
+    /// this one) — reworking that RAM re-serve
     /// design further is explicitly out of scope here (#2961 residual B).
     ///   * value — the number of tokens marked revoked (0 = the principal had
     ///             none; the DB write still succeeded).
@@ -1210,9 +1212,10 @@ public:
     /// #2961 fix-round finding 4: count of `resolve_rotation_initiator`
     /// RAM-vs-durable DISAGREEMENTS. Both sources are written from the SAME
     /// `requesting_user` in the SAME mint call, and the durable column is
-    /// stamped inside the same locked transaction the RAM entry is only
-    /// ever populated FROM after (`store_rotation_raw` runs strictly after
-    /// that mint commits) — so this branch is not reachable through any
+    /// stamped inside the same locked transaction (`store_rotation_raw` runs
+    /// under that lock before the commit for the human arm since #10225,
+    /// evicted if the commit fails, and after the commit for the engine arm)
+    /// — so this branch is not reachable through any
     /// live code path in this store; the only way to produce it is an
     /// out-of-band write to `api_tokens.rotation_initiator` (direct SQL, a
     /// restored/edited backup) or a future bug. A non-zero count is
@@ -1236,9 +1239,10 @@ public:
     /// mirrors `cache_size()`'s role for the validated-token cache. Exists so
     /// a test can assert the cache is EMPTY after a rejected rotate/confirm
     /// (in particular a mint whose transaction failed to commit AFTER the
-    /// callback itself returned true — `store_rotation_raw` must never run
-    /// ahead of that outcome being known, see `rotate_token`'s ordering
-    /// comment) — a leaked entry here is invisible to LeakSanitizer (it stays
+    /// callback itself returned true — no entry may outlive that outcome: the
+    /// human arm writes before the commit and evicts on failure
+    /// (`evict_uncommitted_grace`), the engine arm writes only after a
+    /// successful commit) — a leaked entry here is invisible to LeakSanitizer (it stays
     /// reachable from this live member map), so this accessor is the only
     /// detector.
     std::size_t rotation_grace_cache_size() const;
@@ -1279,16 +1283,19 @@ public:
     /// Exists so a test can force the COMMIT itself (or the
     /// aborted/idle-transaction refusal ahead of it — `PgPool::run_in_txn`,
     /// `pg/pg_pool.cpp`) to fail AFTER this callback has returned `true`, and
-    /// assert `store_rotation_raw` never ran for that attempt — the ordering
-    /// bug class this hook exists to catch (a cache write racing ahead of
-    /// the commit outcome leaves a permanently unevictable grace-cache entry,
-    /// invisible to LeakSanitizer since it stays reachable from
-    /// `rotation_grace_cache_`).
+    /// assert no grace-cache entry survives that attempt — the bug class this
+    /// hook exists to catch (an entry for an uncommitted successor is
+    /// permanently unevictable, invisible to LeakSanitizer since it stays
+    /// reachable from `rotation_grace_cache_`). Since #10225 this arm writes
+    /// the entry under the principal lock BEFORE the commit and its
+    /// `evict_uncommitted_grace` guard removes it when the commit is not known
+    /// to have succeeded; the hook fires after that write.
     std::function<void(PGconn*)> test_hook_before_mint_commit_;
 
-    /// #2961 fix-round finding 2: fired once per SUCCESSFUL mint attempt
-    /// (`rotate_engine_credential`'s 1-active arm, `rotate_token`'s mint
-    /// arm), AFTER `with_txn_for` has returned true — the mint's INSERT +
+    /// #2961 fix-round finding 2: fired once per SUCCESSFUL mint attempt of
+    /// `rotate_engine_credential`'s 1-active arm only, until #10479 (since #10225,
+    /// `rotate_token`'s mint arm caches under the lock, before its commit, and
+    /// has no such window), AFTER `with_txn_for` has returned true — the mint's INSERT +
     /// pair-stamp UPDATE are already committed and the mint's advisory lock
     /// is already RELEASED — but BEFORE `store_rotation_raw` caches the raw
     /// secret + initiating operator into `rotation_grace_cache_` for the
@@ -1487,7 +1494,7 @@ private:
         std::string raw;
         // Hermes F4/F5: the operator (route-layer authenticated session)
         // who initiated this rotation via `rotate_engine_credential`'s
-        // 1-active mint arm. Binds both the grace-window re-serve (F4) and
+        // 1-active mint arm or `rotate_token`'s mint arm. Binds both the grace-window re-serve (F4) and
         // `confirm_rotation` (F5) to that SAME caller — never served to,
         // or confirmable by, a different operator.
         std::string requesting_user;
@@ -1567,9 +1574,13 @@ private:
     [[nodiscard]] std::optional<std::string>
     resolve_rotation_initiator(const ApiToken& successor) const;
 
-    /// Removes a grace-cache entry outright. Called once a rotation
-    /// resolves (`confirm_rotation` on success; the T12 sweep's auto-revoke
-    /// on the predecessor's window elapsing) so the entry doesn't linger in
+    /// Removes a grace-cache entry outright, scrubbing its secret first.
+    /// Called once a rotation resolves (`confirm_rotation` and
+    /// `confirm_token_rotation` on success; the
+    /// T12 sweep's auto-revoke on the predecessor's window elapsing; the
+    /// revoke paths' partner-clear and `revoke_for_principal`), and by
+    /// `rotate_token`'s `evict_uncommitted_grace` guard when its mint did not
+    /// commit (#10225), so the entry doesn't linger in
     /// RAM after it can no longer be looked up by any live rotation state
     /// (rotation_group values are derived from a fresh token hash each
     /// mint, so a stale unevicted entry is otherwise inert, not a
@@ -1601,11 +1612,14 @@ private:
 
     /// #2961 fix-round finding 2: a fresh, OUTSIDE-the-lock re-read of a
     /// just-minted successor row, called immediately before
-    /// `store_rotation_raw` below — both `rotate_engine_credential`'s
-    /// 1-active mint arm and `rotate_token`'s mint arm cache the raw secret
-    /// AFTER `with_txn_for` commits and RELEASES the principal's advisory
-    /// lock (deliberately, so the cache write never outruns the commit
-    /// outcome — see `store_rotation_raw`'s call-site comments). That
+    /// `store_rotation_raw` below. Its only caller since #10225 (until #10479
+    /// moves the engine arm to the human arm's pattern) is
+    /// `rotate_engine_credential`'s 1-active mint arm (`rotate_token`'s mint
+    /// arm now caches under the lock, before its commit, and evicts on a
+    /// failed commit, which closes this window for it). That arm caches the
+    /// raw secret AFTER `with_txn_for` commits and RELEASES the principal's
+    /// advisory lock (deliberately, so the cache write never outruns the
+    /// commit outcome — see `store_rotation_raw`'s call-site comments). That
     /// leaves a window, between the commit and the cache write, where a
     /// confirm/sweep/revoke-partner-clear for the SAME rotation group can
     /// slip in on the now-free lock and resolve/clear the pair BEFORE the
@@ -1633,11 +1647,12 @@ private:
     /// cache entry would be for was ALREADY resolved in the gap above.
     ///
     /// This check is itself a narrower instance of the SAME class of window
-    /// (a fresh, unlocked read followed by a decision) — it cannot close the
-    /// race outright without re-taking the advisory lock around the cache
-    /// write, which would reintroduce the very "cache write can outrun the
-    /// commit" ordering hazard `test_hook_before_mint_commit_` exists to
-    /// catch. Narrowing a residual window this far, rather than closing it
+    /// (a fresh, unlocked read followed by a decision). The human arm
+    /// (`rotate_token`) closes the race outright since #10225 by writing the
+    /// entry under the lock before COMMIT and evicting it if the commit does
+    /// not succeed (`evict_uncommitted_grace`); the engine arm still writes
+    /// after the commit and relies on this check until it adopts the same
+    /// pattern. Narrowing a residual window this far, rather than closing it
     /// with a lock, matches this file's existing posture on comparably
     /// narrow single-request races (see `revoke_generation_`'s own doc
     /// comment in the header above).

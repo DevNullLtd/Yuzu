@@ -95,7 +95,8 @@
 # Run:  bash tests/shell/test_vcpkg_baseline_bump.sh
 set -uo pipefail
 
-ROOT="${YUZU_VCPKG_BUMP_TEST_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+SELF_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT="${YUZU_VCPKG_BUMP_TEST_ROOT:-$SELF_ROOT}"
 CI_YML="$ROOT/.github/workflows/ci.yml"
 BUMP_YML="$ROOT/.github/workflows/vcpkg-baseline-update.yml"
 EXTRACT="$ROOT/tests/shell/extract_run_block.py"
@@ -689,12 +690,16 @@ check "  ... writes the new short form into deploy/windows/README.md" 1 \
 check "  ... writes the new full SHA into vcpkg.json" "$NEW_SHA" "$(jq -r '."builtin-baseline"' "$TMP/apply/vcpkg.json")"
 
 echo "== wiring (lexical)"
-python3 - "$ROOT" > "$TMP/lex.out" 2>&1 <<'PY'
-import fnmatch, json, os, re, subprocess, sys
+python3 - "$ROOT" "$SELF_ROOT" > "$TMP/lex.out" 2>&1 <<'PY'
+import fnmatch, json, os, re, sys
 from pathlib import Path
 import yaml
 
 root = Path(sys.argv[1])
+# bounded_git comes from this script's own checkout, never from the tree under test
+# (YUZU_VCPKG_BUMP_TEST_ROOT can point root at a fixture) (#9637).
+sys.path.insert(0, str(Path(sys.argv[2]) / "scripts" / "ci"))
+import bounded_git
 fails = []
 def need(cond, msg):
     print(("  [pass] " if cond else "  [FAIL] ") + msg)
@@ -958,10 +963,12 @@ EXEMPT = ("docs/reviews/", "governance.d/", "changelog.d/", "CHANGELOG.md",
 BUMP_RECORD = re.compile(r"moved from `[0-9a-f]{7,40}` to `[0-9a-f]{7,40}`")
 SHORT = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{7,39}(?![0-9A-Za-z])")
 try:
-    tracked = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], check=True,
-                             capture_output=True).stdout.decode().split("\0")
+    # The listed files outside EXEMPT are read below, so a skip-worktree one among them is refused.
+    tracked = bounded_git.ls_files(root, reads=lambda rel: not rel.startswith(EXEMPT))
     if not (root / ".git").exists():
         raise RuntimeError("not a checkout root")
+except bounded_git.SkipWorktreeError:
+    raise  # the walk below would read the absent or stale copy
 except Exception:
     tracked = [str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()]
 carriers, bad_len = set(), set()

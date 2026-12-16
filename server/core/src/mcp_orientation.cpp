@@ -153,7 +153,10 @@ constexpr std::string_view kExecution[] = {"execute_instruction", "execute_instr
                                            "sync_hardware_software",
                                            "get_software_sync_status", // SAM-21
                                            "create_file_search_job", "get_file_search_job",
-                                           "cancel_file_search_job", "get_file_search_job_results"};
+                                           "cancel_file_search_job", "get_file_search_job_results",
+                                           // #2146: the read that names what a device can be
+                                           // asked to run; it dispatches nothing.
+                                           "list_device_actions"};
 constexpr std::string_view kRemediation[] = {"quarantine_device", "list_quarantined_devices"};
 // gap-matrix #10 (ADR-1005 A5 parity): issue_code_signing_cert joins the
 // family — same Security securable domain, same "Certificates" mental model.

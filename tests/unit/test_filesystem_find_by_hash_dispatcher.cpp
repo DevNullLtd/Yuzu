@@ -28,7 +28,7 @@
 #include <vector>
 
 #ifndef _WIN32
-#include <posix_secure_read.hpp>
+#include <mount_table_read.hpp>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -278,15 +278,12 @@ TEST_CASE("filesystem find_by_hash: a non-ASCII file name is reported as UTF-8",
 namespace {
 
 /// The network mount points in the live kernel mount table, read from the test's side with the same
-/// shared classifiers the plugin uses (Linux: /proc/self/mountinfo through network_mount_points;
+/// shared reader the plugin uses (Linux: /proc/self/mountinfo through read_network_mounts;
 /// macOS: getmntinfo_r_np through is_network_mount_fstype).
 std::vector<std::string> live_network_mounts() {
 #if defined(__linux__)
-    constexpr std::size_t kMountinfoCap = 16 * 1024 * 1024;
-    const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountinfoCap);
-    if (!table.ok())
-        return {};
-    return yuzu::shared::network_mount_points(table.data);
+    return yuzu::shared::fs_walk::whole_mounts(yuzu::shared::fs_walk::read_network_mounts())
+        .value_or(std::vector<std::string>{});
 #elif defined(__APPLE__)
     struct statfs* raw = nullptr;
     const int n = ::getmntinfo_r_np(&raw, MNT_NOWAIT);

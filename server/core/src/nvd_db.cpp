@@ -24,7 +24,9 @@ namespace yuzu::server {
 // ── Version comparison ───────────────────────────────────────────────────────
 // Returns <0 if a<b, 0 if a==b, >0 if a>b.
 // Splits on '.' and '-', compares each segment numerically where possible.
-// Same algorithm as agents/plugins/vuln_scan/src/cve_rules.hpp.
+// Same results as agents/plugins/vuln_scan/src/cve_rules.hpp for segments that
+// fit in long long; exact (not saturated) for longer all-digit segments, which
+// are compared as digit strings.
 
 int compare_versions(std::string_view a, std::string_view b) {
     auto next_segment = [](std::string_view& s) -> std::string_view {
@@ -42,16 +44,28 @@ int compare_versions(std::string_view a, std::string_view b) {
         return seg;
     };
 
-    auto to_num = [](std::string_view seg) -> std::pair<bool, long long> {
-        if (seg.empty())
-            return {true, 0};
-        long long val = 0;
+    // An all-digit (or empty) segment is numeric; empty is zero.
+    auto is_numeric = [](std::string_view seg) {
         for (char c : seg) {
             if (c < '0' || c > '9')
-                return {false, 0};
-            val = val * 10 + (c - '0');
+                return false;
         }
-        return {true, val};
+        return true;
+    };
+
+    // Exact compare of two numeric segments: strip leading zeros, then the
+    // longer digit string is larger, equal lengths compare bytewise.
+    auto cmp_numeric = [](std::string_view x, std::string_view y) -> int {
+        auto strip = [](std::string_view v) {
+            auto nz = v.find_first_not_of('0');
+            return nz == std::string_view::npos ? std::string_view{} : v.substr(nz);
+        };
+        x = strip(x);
+        y = strip(y);
+        if (x.size() != y.size())
+            return x.size() < y.size() ? -1 : 1;
+        int c = x.compare(y);
+        return c < 0 ? -1 : (c > 0 ? 1 : 0);
     };
 
     std::string_view ra = a, rb = b;
@@ -59,12 +73,10 @@ int compare_versions(std::string_view a, std::string_view b) {
         auto sa = next_segment(ra);
         auto sb = next_segment(rb);
 
-        auto [a_num, a_val] = to_num(sa);
-        auto [b_num, b_val] = to_num(sb);
-
-        if (a_num && b_num) {
-            if (a_val != b_val)
-                return (a_val < b_val) ? -1 : 1;
+        if (is_numeric(sa) && is_numeric(sb)) {
+            int cmp = cmp_numeric(sa, sb);
+            if (cmp != 0)
+                return cmp;
         } else {
             int cmp = sa.compare(sb);
             if (cmp != 0)

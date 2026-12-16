@@ -54,7 +54,8 @@
  * block (volume, gap, gaps_dropped, volumes_dropped, coverage rows), the cursor row when one is issued, and
  * last the one `search` trailer. An invalid or busy answer is the trailer alone (busy: the slot is taken or two
  * workers blocked in volumes are recorded, or the device is busy, `search|busy|device_busy`, retried with the
- * same cursor). An empty answer is therefore never confusable with a failed or partial one: the trailer says
+ * same cursor; a busy or failed first step of an approved search also carries one start-token `cursor` row,
+ * file_search_start.hpp). An empty answer is therefore never confusable with a failed or partial one: the trailer says
  * which, and the coverage row says whether it is complete. The coverage row also says which load signals read
  * busy and which could not be read: what the slice's worker reported, or none and all where no worker result
  * exists.
@@ -496,7 +497,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             const std::size_t bytes = row.size() + 1 + (extents_row.empty() ? 0 : extents_row.size() + 1) +
                                       (version_row.empty() ? 0 : version_row.size() + 1);
             const std::size_t lines = 1 + (extents_row.empty() ? 0 : 1) + (version_row.empty() ? 0 : 1);
-            // only the NTFS source gets here: the walk stops on rows_full first
+            // only the NTFS source gets here: the walk stops on stop_requested first
             if (!budget.fits(made_bytes + bytes, made_lines + lines))
                 return Emitted::no_room;
             made_bytes += bytes;
@@ -535,7 +536,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         // device has stayed busy and once the slice is given up on; the walker asks it before every entry and
         // every listing.
         const std::size_t reserve_rows = filtering ? 3 : 2;
-        const std::function<bool()> rows_full = [&] {
+        const std::function<bool()> stop_requested = [&] {
             return !budget.fits(reserve_rows * kMaxMatchRowBytes, 0) || (in.stop && in.stop()) || gov.yield_due() ||
                    in.given_up->load();
         };
@@ -544,12 +545,12 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             const NtfsOps reads = in.make_ntfs_ops ? in.make_ntfs_ops(in.unit) : NtfsOps{};
             NtfsEnumResult found =
                 enumerate_ntfs(reads, in.unit.mount_point, in.resume, in.walk, gov.deadline(), consider, emit,
-                               rows_full, [&gov] { gov.pace(); }, in.now, in.sleep);
+                               stop_requested, [&gov] { gov.pace(); }, in.now, in.sleep);
             out.walk = std::move(found.walk);
             out.source_end = found.end;
         } else {
             out.walk = fsw::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
-                                        fsw::kMaxOrderedRetainedBytes, rows_full);
+                                        fsw::kMaxOrderedRetainedBytes, stop_requested);
         }
         out.cancelled = in.stop && in.stop();
         out.load = load.report();

@@ -53,9 +53,11 @@ Invariants over the FLOW:
      report_agent_ahead(agent_id, agent_gen, std::nullopt);] return;`: the return is an
      unconditional statement of the case, never the body of the agent-ahead check.
   k. decide() is the direct operand of the `switch` and is called with its real argument order
-     INCLUDING the `&shed_cause` out-parameter, `decide(agent_id, agent_gen, current, &shed_cause)`
-     (the out-parameter is mandatory: the Shed log is worded by it; a `true ||` bypass in front
-     of the call is also red).
+     INCLUDING the `&shed_cause` out-parameter and the session the agent reports from,
+     `decide(agent_id, agent_gen, current, &shed_cause, reported_session)` (the out-parameter is
+     mandatory: the Shed log is worded by it; a `true ||` bypass in front of the call is also
+     red). `reported_session` is `session_id_(agent_id)` for a behind agent: without it a
+     restarted agent waits out its back-off (#5612).
   l. The push is labelled with the FRESH generation: `fresh_generation` is read through
      `guardian_generation_cache_.get_fresh()` AFTER decide and BEFORE the bundle get, and the
      bundle get and `build_agent_push(` are keyed by it, never by `agent_gen` or the cached
@@ -89,7 +91,9 @@ Invariants over the FLOW:
      call (HA WS-5, #5685: four outcomes). A degraded route-directory read aborts through
      `abort_degraded` and returns, an undelivered push counts `undelivered` and returns, and only
      the two delivered outcomes reach the `sent`/`sent_remote` counter and the `success` audit
-     row, so a failed send is neither counted as sent nor audited as a success.
+     row, so a failed send is neither counted as sent nor audited as a success. `record_delivered(`
+     is called exactly once, after the undelivered arm returns, and a newly stuck agent is
+     reported (#5612).
 
   w. A rule bundle that an invalidation overtook is never sent (the epoch check): the flow reads
      `const auto bundle_epoch = guardian_rule_bundle_cache_.epoch();` BEFORE the fresh generation
@@ -112,11 +116,12 @@ Invariants over the WIRING (server.cpp):
 
   i. `guardian_last_reconcile_` and `guardian_reconcile_mu_` no longer exist; the claim-map sweep
      (`guardian_reconcile_gate_.sweep(`) is called; and the pre-seed loop for
-     `yuzu_server_guardian_reconciles_total` includes "shed".
+     `yuzu_server_guardian_reconciles_total` includes "shed"; the persistently-behind gauge is
+     pre-seeded to 0.
   p (invalidation). The body of the `guardian_push_fn_` lambda (not merely anywhere else) invalidates the
      reconcile caches, through the wrapper of (z) (see `p (placement)` below).
-  q. The 15 s maintenance tick publishes the three saturation gauges
-     (`yuzu_server_guardian_reconcile_in_flight`, `..._budget_balance_ms`, `..._claims`) from the
+  q. The 15 s maintenance tick publishes the four reconcile gauges
+     (`yuzu_server_guardian_reconcile_in_flight`, `..._budget_balance_ms`, `..._claims`, `..._agents_persistently_behind`) from the
      gate and budget in their OWN try block with both catch arms (`std::exception`, named or not,
      and `...`, parsed from the try body's closing brace), placed after
      `publish_cohort_perf_gauges();` and before `registry_.reap_stale_sessions(` and the
@@ -525,9 +530,12 @@ def flow_problems(src):
     # (k) the real argument order, the mandatory &shed_cause out-parameter, and decide() as the
     # direct switch operand (so a `true ||` bypass in front of it is red).
     if decide and not re.search(
-            r"\bswitch \( ?guardian_reconcile_gate_\.decide\( ?agent_id, ?agent_gen, ?current, ?&shed_cause ?\) ?\) ?\{", b):
+            r"\bswitch \( ?guardian_reconcile_gate_\.decide\( ?agent_id, ?agent_gen, ?current, ?&shed_cause, "
+            r"?reported_session ?\) ?\) ?\{", b):
         out.append("decide( is no longer the direct switch operand called as "
-                   "decide(agent_id, agent_gen, current, &shed_cause) (k)")
+                   "decide(agent_id, agent_gen, current, &shed_cause, reported_session) (k)")
+    if decide and not re.search(r"\breported_session ?= ?agent_gen < current \? ?session_id_\( ?agent_id ?\) ?:", b):
+        out.append("reported_session is no longer the behind agent's session_id_(agent_id) (k)")
     # (k2) the shed log is worded by cause: both causes are distinguished.
     shed_body = case_body(b, "Shed", "Admit")
     if decide and shed_body is not None and not (
@@ -659,6 +667,16 @@ def flow_problems(src):
                 out.append("the success audit row is no longer written inside the delivered-push branch (s)")
             if undelivered and undelivered.start() > delivered.start():
                 out.append("the sent counter now precedes the undelivered return (s)")
+
+    # (s2) the back-off advances only on a delivered push (#5612).
+    calls = list(re.finditer(r"if ?\( ?guardian_reconcile_gate_\.record_delivered\( ?agent_id, ?fresh_generation, "
+                             r"?session_id_at_start ?\) ?\) ?report_agent_stuck\( ?agent_id, ?agent_gen, "
+                             r"?fresh_generation ?\) ?;", b))
+    gone = re.search(r"\bif \( ?\w+ ?== ?GuardianPushOutcome::undelivered ?\) ?\{.*?\breturn ?; ?\}", b)
+    if len(re.findall(r"\brecord_delivered\(", b)) != 1 or len(calls) != 1 or not gone or \
+            calls[0].start() < gone.end():
+        out.append("record_delivered( is no longer called exactly once, after the undelivered arm "
+                   "returns, with the push's generation and session, reporting a newly stuck agent (s)")
 
     # (w) an invalidated bundle is never sent.
     epoch_read = re.search(r"\b(?:const )?(?:auto|std::uint64_t) bundle_epoch = (?:this ?-> ?)?"
@@ -1066,6 +1084,8 @@ def problems(src):
                 out.append("send_guardian_push has a return that does not carry in_send (u)")
 
     # (i) whole-file items.
+    if not re.search(r'metrics_\.gauge\( ?"yuzu_server_guardian_agents_persistently_behind" ?\)\.set\( ?0\.0 ?\)', t):
+        out.append("the persistently-behind gauge is no longer pre-seeded to 0 (i)")
     # (?<![\w"])/(?![\w"]): a string literal that is exactly the name is data, not a member.
     if re.search(r'(?<![\w"])(?:guardian_last_reconcile_|guardian_reconcile_mu_)(?![\w"])', t):
         out.append("guardian_last_reconcile_ / guardian_reconcile_mu_ exist again in server.cpp (i)")
@@ -1332,7 +1352,9 @@ def q_problems(t2):
     for name, src in (("yuzu_server_guardian_reconcile_in_flight", r"guardian_reconcile_gate_\.in_flight\(\)"),
                       ("yuzu_server_guardian_reconcile_budget_balance_ms",
                        r"guardian_reconcile_budget_\.balance_ms\(\)"),
-                      ("yuzu_server_guardian_reconcile_claims", r"guardian_reconcile_gate_\.claims_size\(\)")):
+                      ("yuzu_server_guardian_reconcile_claims", r"guardian_reconcile_gate_\.claims_size\(\)"),
+                      ("yuzu_server_guardian_agents_persistently_behind",
+                       r"guardian_reconcile_gate_\.persistently_behind\(\)")):
         if not re.search(r'metrics_ ?\.gauge\( ?"' + name + r'" ?\) ?\.set\([^;]*' + src, tick):
             out.append(f"{name} is no longer set from {src.replace(chr(92), '')} in the gauge block (q)")
 
@@ -1425,7 +1447,8 @@ def _wafter(marker, old, new):
     return mut
 
 
-DECIDE_SWITCH = "switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current, &shed_cause))"
+DECIDE_SWITCH = ("switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current, &shed_cause, "
+                 "reported_session))")
 BEGIN = "auto admitted = guardian_reconcile_gate_.begin_admitted(agent_id);"
 SHED_OPEN = "case GuardianReconcileGate::Decision::Shed: {"
 EVAL = "const auto eval = eval_scope_("
@@ -1503,6 +1526,8 @@ MUTATIONS = [
     ("read the generation around the cache", _sub("guardian_generation_cache_.get()", "store.current_policy_generation()"), "(g)"),
     ("reintroduce guardian_last_reconcile_", lambda s: s + "\nstd::unordered_map<std::string, int> guardian_last_reconcile_;\n", "(i)"),
     ("drop the claim-map sweep", _sub("(void)guardian_reconcile_gate_.sweep();", "(void)0;"), "(i)"),
+    ("drop the persistently-behind pre-seed",
+     _sub('metrics_.gauge("yuzu_server_guardian_agents_persistently_behind").set(0.0);', ""), "(i)"),
     ("drop shed from the pre-seed loop", _sub('"rate_limited", "shed", "degraded"', '"rate_limited", "degraded"'), "(i)"),
 ]
 
@@ -1532,7 +1557,7 @@ MUTATIONS += [
             r"if (agent_gen > current) return \1"), "(j)"),
     ("rate_limited counter label changed", _sub('{{"result", "rate_limited"}})', '{{"result", "ratelimited"}})'), "(j)"),
     ("decide called with swapped generations",
-     _wsub(DECIDE_SWITCH, "switch (guardian_reconcile_gate_.decide(agent_id, current, agent_gen, &shed_cause))"), "(k)"),
+     _wsub(DECIDE_SWITCH, "switch (guardian_reconcile_gate_.decide(agent_id, current, agent_gen, &shed_cause, reported_session))"), "(k)"),
     ("push labelled from the cached read (get_fresh -> get)",
      _sub("guardian_generation_cache_.get_fresh()", "guardian_generation_cache_.get()"), "(l)"),
     ("bundle keyed by the agent's generation",
@@ -1595,6 +1620,9 @@ MUTATIONS += [
     ("claims gauge no longer published in the gauge block",
      _resub(r'metrics_\s*\.gauge\("yuzu_server_guardian_reconcile_claims"\)\s*\.set\(static_cast<double>\(guardian_reconcile_gate_\.claims_size\(\)\)\);',
             "(void)0;"), "(q)"),
+    ("persistently-behind gauge no longer published in the gauge block",
+     _resub(r'\.set\(static_cast<double>\(guardian_reconcile_gate_\.persistently_behind\(\)\)\);',
+            ".set(0.0);"), "(q)"),
     ("gauge block loses its catch (...) arm",
      _resub(r'(Guardian reconcile gauge publish failed: \{\}", e\.what\(\)\);\s*\})\s*catch \(\.\.\.\) \{\s*spdlog::warn\("Guardian reconcile gauge publish failed: unknown exception"\);\s*\}',
             r"\1"), "(q)"),
@@ -1636,7 +1664,10 @@ MUTATIONS += [
     ("decide( loses its &shed_cause out-parameter",
      _wsub(DECIDE_SWITCH, "switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current))"), "(k)"),
     ("decide( bypassed by a leading true ||",
-     _wsub(DECIDE_SWITCH, "switch (true || guardian_reconcile_gate_.decide(agent_id, agent_gen, current, &shed_cause))"), "(k)"),
+     _wsub(DECIDE_SWITCH, "switch (true || guardian_reconcile_gate_.decide(agent_id, agent_gen, current, "
+                          "&shed_cause, reported_session))"), "(k)"),
+    ("the reporting session is not read",
+     _sub("agent_gen < current ? session_id_(agent_id) : std::string{}", "std::string{}"), "(k)"),
 ]
 
 # Invariants that live in server.cpp; every other lettered entry above mutates the flow header.
@@ -1858,6 +1889,12 @@ MUTATIONS += [
      _sub('remote ? "sent_remote" : "sent"', '"sent"'), "(s)"),
     ("success audit dropped from the delivered-push branch",
      _after('ev.result = "success";', "audit_(ev);", "(void)0;"), "(s)"),
+    ("a delivered push no longer advances the back-off",
+     _sub("guardian_reconcile_gate_.record_delivered(agent_id, fresh_generation,", "(void)(agent_id, fresh_generation,"), "(s)"),
+    ("the back-off advances before the send outcome is known",
+     lambda s: _sub(SEND, "guardian_reconcile_gate_.record_delivered(agent_id, fresh_generation, session_id_at_start); " + SEND)(s), "(s)"),
+    ("a newly stuck agent is no longer reported",
+     _sub("report_agent_stuck(agent_id, agent_gen, fresh_generation);", "(void)0;"), "(s)"),
     ("sent counter label changed",
      _sub('{{"result", remote ? "sent_remote" : "sent"}})', '{{"result", remote ? "sent_remote" : "sent_"}})'), "(s)"),
 ]

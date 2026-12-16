@@ -696,7 +696,7 @@ ComponentPlan plan_component_section(const std::vector<SwComponent>& rows,
                                      const std::optional<std::string>& acked_token) {
     ComponentPlan out;
     SectionPlan& p = out.plan;
-    p.facet = "component_inventory";
+    p.facet = std::string(kComponentFacet);
 
     std::vector<SwComponent> sorted;
     sorted.reserve(rows.size());

@@ -1,0 +1,1 @@
+- Guardian reads a stored `meta:policy_generation` only as a whole unsigned decimal in uint64 range. A value with trailing text (`5abc`), an empty value, a sign, whitespace or an overflow is logged once and treated as absent: the agent holds generation 0 until the server's next push re-establishes it (#10163).

@@ -199,9 +199,6 @@ TEST_CASE("runtimes linux: the failure token spellings and the bounds are a cont
     static_assert(lnx::kMaxRows == 4096);
     static_assert(lnx::kMaxRowBytes == 1048576);
     static_assert(lnx::kMaxEntriesVisited == 65536);
-    static_assert(lnx::kMountinfoChunk == 65536);
-    static_assert(lnx::kMaxMountinfoLine == 65536);
-    static_assert(lnx::kMaxMountinfoBytes == 268435456);
     // The bounds a production walk actually runs under: WalkLimits{} must carry every one of them.
     static_assert(lnx::WalkLimits{}.dir_entries == 16384 && lnx::WalkLimits{}.rows == 4096 &&
                   lnx::WalkLimits{}.row_bytes == 1048576 && lnx::WalkLimits{}.entries_visited == 65536);
@@ -1394,14 +1391,8 @@ TEST_CASE("runtimes linux: the read loop bounds a file whose fstat size lies (pr
 
 #endif // __linux__
 
-TEST_CASE("runtimes linux: the mount table is scanned, an unreadable one is reported and the tree still read",
+TEST_CASE("runtimes linux: an unreadable mount table is reported and the tree still read",
           "[runtimes][linux][walk][mounts]") {
-    const auto scan = lnx::walk::scan_mounts((fixture_dir() / "mountinfo_docker_nfs4.txt").c_str());
-    CHECK(scan.ok);
-    CHECK(scan.network_mounts == std::vector<std::string>{"/mnt/nfs"});
-    CHECK_FALSE(lnx::walk::scan_mounts((fixture_dir() / "no_such_mountinfo").c_str()).ok);
-    CHECK_FALSE(lnx::walk::scan_mounts(fixture_dir().c_str()).ok); // a directory is not a mount table
-
     yuzu::test::TempDir dir{"yuzu_test_runtimes_mi_"};
     std::string err;
     REQUIRE(materialize_manifest(dir.path, err));
@@ -1413,55 +1404,22 @@ TEST_CASE("runtimes linux: the mount table is scanned, an unreadable one is repo
     CHECK(run.status == YUZU_RESULT_STATUS_CONSTRAINED);
 }
 
-TEST_CASE("runtimes linux: production_config arms the guard from the mount table it is pointed at",
+TEST_CASE("runtimes linux: production_config arms the guard from the shared reader's answer",
           "[runtimes][linux][mounts]") {
-    // MUTATION: a config that never reads the table (or drops its result) leaves the guard unarmed.
-    const auto cfg = lnx::production_config((fixture_dir() / "mountinfo_docker_nfs4.txt").c_str());
-    CHECK(cfg.network_mounts == std::vector<std::string>{"/mnt/nfs"});
-    CHECK_FALSE(cfg.mountinfo_unreadable);
-    CHECK(lnx::production_config((fixture_dir() / "no_such_mountinfo").c_str()).mountinfo_unreadable);
-}
-
-TEST_CASE("runtimes linux: the mount table is streamed: a line split across reads is kept and the bounds "
-          "hold (SYNTHETIC)",
-          "[runtimes][linux][mounts]") {
-    // MUTATION: parsing each read on its own loses the network line that straddles the first 64 KiB
-    // boundary; a whole-table size cap fails the guard OPEN on the busiest hosts.
-    yuzu::test::TempDir dir{"yuzu_test_runtimes_stream_"};
-    const std::string local = "20 1 0:20 / /mnt/l rw - ext4 /dev/sda1 rw\n";
-    const std::string nfs = "21 1 0:21 / /mnt/straddle rw - nfs4 h:/x rw\n";
-    std::string text(lnx::kMountinfoChunk - 21, 'x'); // a filler line that ends 20 bytes before the boundary
-    text += "\n" + nfs;
-    while (text.size() < 3 * lnx::kMountinfoChunk) text += local;
-    text += "22 1 0:22 / /mnt/last rw - cifs //h/s rw"; // no trailing newline
-    write_text(dir.path / "mountinfo", text);
-    const auto scan = lnx::walk::scan_mounts((dir.path / "mountinfo").c_str());
-    CHECK(scan.ok);
-    CHECK(scan.network_mounts == std::vector<std::string>{"/mnt/straddle", "/mnt/last"});
-    // A line too long to keep is skipped, not fatal: mounts before it are kept, mounts after it are
-    // armed (one in its newline's read, one at the next read boundary), `ok` is false and
-    // production_config keeps them all. MUTATION: a wrong resume, an uncleared head or a discarded
-    // partial result loses one of the three.
-    const std::size_t chunk = lnx::kMountinfoChunk;
-    const std::string before = "20 1 0:20 / /mnt/before rw - nfs4 h:/z rw\n";
-    const std::string head = "23 1 0:23 / /mnt/long rw - overlay overlay rw,lowerdir=";
-    const std::string after = "24 1 0:24 / /mnt/after rw - nfs4 h:/y rw\n";
-    write_text(dir.path / "longline",
-               before + head + std::string(3 * chunk - before.size() - head.size(), 'x') + "\n" +
-                   after + std::string(chunk - 2 - after.size(), 'y') + "\n" + nfs);
-    const auto longscan = lnx::walk::scan_mounts((dir.path / "longline").c_str());
-    const std::vector<std::string> armed{"/mnt/before", "/mnt/after", "/mnt/straddle"};
-    CHECK_FALSE(longscan.ok);
-    CHECK(longscan.network_mounts == armed);
-    const auto cfg = lnx::production_config((dir.path / "longline").c_str());
-    CHECK(cfg.mountinfo_unreadable);
-    CHECK(cfg.network_mounts == armed);
-    const auto size = fs::file_size(dir.path / "mountinfo");
-    CHECK(lnx::walk::scan_mounts((dir.path / "mountinfo").c_str(), size).ok);
-    CHECK_FALSE(lnx::walk::scan_mounts((dir.path / "mountinfo").c_str(), size - 1).ok);
-    // A FIFO reads as an empty table (EOF, no writer): only the regular-file check refuses it.
-    REQUIRE(::mkfifo((dir.path / "fifo").c_str(), 0644) == 0);
-    CHECK_FALSE(lnx::walk::scan_mounts((dir.path / "fifo").c_str()).ok);
+    // MUTATION: a config that never calls the reader (or drops its mounts, or reads `complete` the wrong way
+    // round) leaves the guard unarmed or the table wrongly reported unreadable.
+    using yuzu::shared::fs_walk::NetworkMounts;
+    const auto failed = lnx::production_config(+[]() { return NetworkMounts{}; });
+    CHECK(failed.network_mounts.empty());
+    CHECK(failed.mountinfo_unreadable);
+    // A line the parser refused: the mounts that were parsed still guard the walk, and the table is reported.
+    const auto partial =
+        lnx::production_config(+[]() { return NetworkMounts{{"/mnt/nfs", "/mnt/cifs"}, false}; });
+    CHECK(partial.network_mounts == std::vector<std::string>{"/mnt/nfs", "/mnt/cifs"});
+    CHECK(partial.mountinfo_unreadable);
+    const auto clean = lnx::production_config(+[]() { return NetworkMounts{{"/mnt/nfs"}, true}; });
+    CHECK(clean.network_mounts == std::vector<std::string>{"/mnt/nfs"});
+    CHECK_FALSE(clean.mountinfo_unreadable);
 }
 
 TEST_CASE("runtimes linux: a FIFO or directory named release is refused without blocking (SYNTHETIC)",
@@ -1532,8 +1490,6 @@ TEST_CASE("runtimes linux: every descriptor a walk opens is closed on success an
         }
         Acc acc;
         (void)lnx::jvm_rows_at(dir.path / "roots/rocky9-openjdk8", acc); // the java-binary probe
-        (void)lnx::walk::scan_mounts((fixture_dir() / "mountinfo_docker_nfs4.txt").c_str());
-        (void)lnx::walk::scan_mounts(fixture_dir().c_str()); // refused: a directory
     }
     CHECK(open_fd_count() == before);
 }

@@ -30,9 +30,13 @@
 #include "guaranteed_state.pb.h"
 
 // rung 7: the spark detection path GuardianEngine wires alongside legacy IGuard.
+#include "guardian_fix_actions.hpp"
+#include "guardian_fix_coordinator.hpp"
+#include "guardian_fix_port.hpp"
 #include "guardian_arm_ack.hpp" // rung 9c PR-2 Unit 5/6: GuardianArmAckLedger, guardian_push_content_id
 #include "guardian_arm_heartbeat.hpp" // GuardianArmStats (rung 9c PR-3)
 #include "guardian_baseline_persister.hpp" // #4045
+#include "guardian_boot_epoch.hpp" // parse_guardian_decimal
 #include "guardian_backend.hpp" // GuardianBackend, guardian_backend_from_state/label (F7)
 #include "guardian_convergence_scheduler.hpp"
 #include "guardian_drift_event.hpp" // apply_drift_to_event (shared with the spark path)
@@ -1041,12 +1045,25 @@ std::expected<void, std::string> GuardianEngine::start_local() {
 
     refresh_count_locked();
 
+    // A stored generation is accepted only as a whole unsigned decimal in uint64 range. Trailing
+    // text ("5abc"), an empty value, a sign or an out-of-range value is REJECTED and handled
+    // exactly as an absent key: policy_generation_ stays 0 (the KV read stops at an embedded NUL,
+    // so the engine sees only the part before it; parse_guardian_decimal itself rejects a NUL).
+    // The generation is re-established by the server's next full_sync (the heartbeat reconcile
+    // sends one to an agent reporting behind) or by a delta push at a higher generation, and the
+    // persist after a full_sync overwrites the bad key. Rejecting (rather than failing the load) keeps cached
+    // rules armed; the cost is the same one an absent key already has - until that push arrives
+    // the stale-full_sync refusal compares against 0, so it cannot protect against an older push
+    // in that window. A prefix of a damaged value cannot be shown to be the value the server
+    // raised, so reading "5abc" as 5 is no safer than reading nothing. Leading zeros are
+    // accepted ("007" is 7), as parse_guardian_decimal does for the boot epoch.
     if (auto raw = kv_->get(kKvNamespace, kKeyGen); raw.has_value()) {
-        std::uint64_t parsed = 0;
-        const auto& s = *raw;
-        [[maybe_unused]] auto [_, ec] = std::from_chars(s.data(), s.data() + s.size(), parsed);
-        if (ec == std::errc{})
-            policy_generation_ = parsed;
+        if (const auto parsed = parse_guardian_decimal(*raw))
+            policy_generation_ = *parsed;
+        else
+            spdlog::warn("Guardian: stored {} is not a whole unsigned decimal (length {}); "
+                         "treating the generation as absent",
+                         kKeyGen, raw->size());
     }
 
     // rung 9c PR-2 Unit 6 (§R5.3's own boot note: "start_local() also receives
@@ -1364,6 +1381,13 @@ void GuardianEngine::stop() {
     // staged while it was winding down, and re-running is safe because persist() erases the
     // durably-written prefix, so a record is never written under two keys.
     stop_journal_flush_locked("journal_flush_1", /*final_flush=*/false);
+    // No more writes from here. The observer is cleared first, so no pass leaves a
+    // drift for a coordinator that has stopped listening.
+    if (fix_coordinator_) {
+        spark_runtime_->set_fix_dispatcher({});
+        spark_runtime_->set_fix_observer({});
+        fix_coordinator_->request_stop();
+    }
     if (spark_runtime_)
         spark_runtime_->begin_stop();
     // rung 9c PR-2 Unit 6 (§R5.5): retire acknowledgment candidates and prevent
@@ -1373,6 +1397,10 @@ void GuardianEngine::stop() {
     // receipts whose claims begin_stop() just started tearing down.
     ack_ledger_->retire();
     boot_app_open_ = false; // #5513: no application is current after retire()
+    // After begin_stop(), which wakes a recheck waiting on a read. A write already
+    // running is not waited for; active_io_workers() counts it.
+    if (fix_coordinator_)
+        fix_coordinator_->stop();
     if (spark_scheduler_)
         spark_scheduler_->stop();
     if (spark_drain_worker_) {
@@ -2237,12 +2265,24 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
         std::lock_guard lock(mtx_);
         if (spark_runtime_)
             s = guardian_spark_claim_health_stats(*spark_runtime_);
+        if (fix_coordinator_)
+            s.fix_writes_stalled = fix_coordinator_->stalled_writes();
     }
     // #7658: filled after the lock is released, like ack_maint_exceptions: engine atomics.
     s.ack_maint_exceptions = ack_maint_exceptions();
     s.rules_skipped = rules_skipped();
     s.rules_rebuilt_unhealthy = rules_rebuilt_unhealthy();
     return s;
+}
+
+std::optional<GuardianSparkFixStats> GuardianEngine::spark_fix_stats() const { // #10159
+    if (!prefer_spark_)
+        return std::nullopt;
+    std::lock_guard lock(mtx_);
+    if (!spark_runtime_ || stopped_ || spark_availability_ != SparkAvailability::Available)
+        return std::nullopt;
+    return GuardianSparkFixStats{spark_fix_disabled_,
+                                 fix_coordinator_ ? fix_coordinator_->dropped_records() : 0};
 }
 
 std::optional<GuardianSparkFaultStats> GuardianEngine::spark_fault_stats() const { // #7658
@@ -2413,6 +2453,19 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         ack_ledger_->decide_retry(push.policy_generation(), content_id, push.full_sync(),
                                   *spark_runtime_) == GuardianArmAckLedger::RetryDecision::Suppress)
         return ack_ledger_->applied_count();
+
+    // A push identical to the last one applied, while this agent still reports another
+    // generation, is taken for the server retrying: it must not restart a given-up fix
+    // policy. emit_verdicts is set only by an operator, so such a push is never a retry.
+    repush_is_retry_ = !push.emit_verdicts() && !content_id.empty() &&
+                       content_id == last_applied_content_id_ &&
+                       push.policy_generation() == last_applied_generation_ &&
+                       (boot_unresolved_ || policy_generation_ != push.policy_generation());
+    // Recorded before the rule loop: a push cut short and retried must not restart the
+    // policies of the rules ahead of the failure on every retry.
+    last_applied_content_id_ = content_id;
+    last_applied_generation_ = push.policy_generation();
+    fix_repush_marks_ = 0;
 
     // Supersedes whatever the previous push's application still had pending (a stale
     // receipt from a superseded generation can never satisfy this one - see
@@ -3172,6 +3225,11 @@ std::string GuardianEngine::last_full_sync_preserved_line_for_test() const {
 std::string GuardianEngine::last_full_sync_rebuild_line_for_test() const {
     std::lock_guard lock(mtx_);
     return last_full_sync_rebuild_line_for_test_;
+}
+
+std::size_t GuardianEngine::last_fix_repush_marks_for_test() const {
+    std::lock_guard lock(mtx_);
+    return fix_repush_marks_;
 }
 
 std::size_t GuardianEngine::last_verdict_resync_marked_for_test() const {
@@ -4031,6 +4089,10 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
             if (res->verdict_forced)
                 ++verdict_resync_marked_; // #5718: mtx_ held; reset at the top of apply_rules' loop
             if (res->skipped) {
+                if (!repush_is_retry_) {
+                    spark_runtime_->mark_repushed(rule.rule_id());
+                    ++fix_repush_marks_;
+                }
                 if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed) {
                     preserved_tally_.note(rule.rule_id());
                     // #7658: the CONFIRMED skip only; the pending skip below is not counted.
@@ -4343,6 +4405,23 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
         if (prefer_spark_) {
             spark_scheduler_->start();
             spark_drain_worker_->start();
+            // The fix path, last so nothing after it can fail: no rule arms until this
+            // function returns, so every enforce rule is signalled from its first pass.
+            // --spark-fix-disable builds no fix path at all: drifts are reported by the
+            // evaluation itself and no fixer thread exists.
+            auto actions = spark_fix_disabled_ ? nullptr
+                           : test_fix_actions_ ? test_fix_actions_
+                                               : make_platform_fix_actions();
+            if (spark_fix_disabled_)
+                spdlog::info("Guardian: spark fixing disabled by --spark-fix-disable - enforce "
+                             "rules on the spark path report drift and are not fixed");
+            if (actions) {
+                fix_coordinator_ = std::make_unique<GuardianFixCoordinator>(
+                    std::move(actions), std::make_shared<RuntimeFixPort>(spark_runtime_));
+                spark_runtime_->set_fix_observer(fix_coordinator_->observer());
+                spark_runtime_->set_fix_dispatcher(fix_coordinator_->dispatcher());
+                spdlog::info("Guardian: spark fixing enabled");
+            }
         }
 
         spark_engine_ = engine;
@@ -4371,6 +4450,11 @@ void GuardianEngine::rollback_spark_wiring_locked(SparkEngine* engine, bool regi
     // and without this the join below blocks BOOT for the length of that pass.
     if (lifecycle_journal_)
         lifecycle_journal_->request_stop();
+    if (fix_coordinator_) {
+        spark_runtime_->set_fix_dispatcher({});
+        spark_runtime_->set_fix_observer({});
+        fix_coordinator_.reset();
+    }
     if (spark_drain_worker_)
         spark_drain_worker_->stop();
     spark_drain_worker_.reset();
@@ -4412,7 +4496,7 @@ std::size_t GuardianEngine::active_io_workers() const {
     // producers' events - always live (constructed unconditionally, not gated on
     // prefer_spark_), and its injected `send` callback reaches AgentImpl state the
     // exact same way (guardian_sink_stream_ + stream_write_mu_ via emit_guardian_
-    // event()). All FOUR must be summed here: this is the orphan-exit contract's
+    // event()). All of them must be summed here: this is the orphan-exit contract's
     // sole source of truth (hard_exit.hpp / guardian_io_executor.hpp) -
     // main.cpp/service_win.cpp refuse normal C++ teardown while this is nonzero, and
     // a source left out of the sum would let a detached worker survive teardown
@@ -4424,6 +4508,9 @@ std::size_t GuardianEngine::active_io_workers() const {
     if (spark_drain_worker_)
         n += spark_drain_worker_->active_send_workers();
     n += legacy_sink_executor_->active_worker_count();
+    // Fifth: the fix coordinator's detached fixer threads, which may be inside a write.
+    if (fix_coordinator_)
+        n += fix_coordinator_->active_workers();
     return n;
 }
 

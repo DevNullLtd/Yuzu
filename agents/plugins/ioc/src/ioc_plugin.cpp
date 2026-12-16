@@ -82,6 +82,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <fs_walk_posix.hpp> // PosixFs::open_checked_detail: the one POSIX open confinement
 #include <yuzu/agent/scoped_fd.hpp> // yuzu::agent::ScopedFd: the shared fd owner
 #else
 #include <win_no_reparse_open.hpp> // handle-relative OBJ_DONT_REPARSE open
@@ -454,7 +455,9 @@ std::optional<std::vector<std::wstring>> read_dns_cache_names() {
 // a clean absence: the `file`/`hash` rows keep their historical shape and every not-examined path
 // also gets a structured `coverage|<path>|not_examined|<cause>` row, with a closing
 // `coverage|*|complete|...` or `coverage|*|partial|...` row. A definitive answer is NOT
-// "not examined": a path that does not exist is `absent` (a clean device reads `complete`).
+// "not examined": a path that does not exist (ENOENT) is `absent` (a clean device reads `complete`); a hop that is
+// not a directory (ENOTDIR, `/etc/passwd/x`) is `unresolvable` on POSIX; the Windows open answers
+// `absent` for a missing path component of either kind.
 // `cause` is a closed set: network_or_device, non_fixed_drive, mount_table_unreadable, unresolvable,
 // pseudo_filesystem, symlink, reparse_or_not_a_file, not_regular, too_large, timeout, unreadable.
 //
@@ -462,7 +465,7 @@ std::optional<std::vector<std::wstring>> read_dns_cache_names() {
 // happens before anything touches the path: a UNC path makes a LocalSystem agent authenticate to
 // the named host, and a path under a network mount can pin a worker on a dead server. POSIX then
 // opens the RESOLVED path component by component relative to its parent descriptor with no symlink
-// followed (posix_open_checked) and checks the opened file's filesystem type, so there is no window
+// followed (PosixFs::open_checked) and checks the opened file's filesystem type, so there is no window
 // between judging and opening; hashing reads only a regular file of at most kMaxHashFileBytes. A
 // resolved path under /proc, /sys or /dev is never examined (/proc/kmsg would consume the kernel
 // ring buffer). Windows normalises the spelling (relative, dotted and `\\?\X:\` forms become one
@@ -474,19 +477,7 @@ constexpr std::size_t kMaxFilePaths = 64;
 constexpr std::size_t kMaxFileHashes = 256;
 constexpr auto kExamineBudget = std::chrono::seconds(60); // one budget for the whole action
 
-/// The closed `cause` vocabulary of a not-examined path.
-std::string refusal_cause(yuzu::shared::local_path::Refusal r) {
-    using R = yuzu::shared::local_path::Refusal;
-    switch (r) {
-    case R::network_or_device: return "network_or_device";
-    case R::non_fixed_drive: return "non_fixed_drive";
-    case R::mount_table_unreadable: return "mount_table_unreadable";
-    case R::unresolvable: return "unresolvable";
-    case R::pseudo_filesystem: return "pseudo_filesystem";
-    case R::none: break;
-    }
-    return "unreadable";
-}
+using yuzu::ioc::refusal_cause;
 
 std::string hash_cause(yuzu::shared::HashStatus st) {
     using S = yuzu::shared::HashStatus;
@@ -607,40 +598,28 @@ Examined examine_path_impl(const yuzu::shared::local_path::LocalPathGuard& guard
         return ex;
     }
     const std::string resolved = j.resolved.empty() ? path : j.resolved;
-    if (lp::posix_pseudo_fs_path(resolved)) {
-        ex.cause = "pseudo_filesystem";
-        return ex;
-    }
     // Existence and size through a descriptor opened with no symlink followed and no read needed.
-    auto st = lp::posix_open_checked(resolved, lp::kPathFlag);
-    if (st.absent) {
-        ex.absent = true;
-        return ex;
-    }
-    if (!st.opened()) {
-        ex.cause = st.refusal != lp::Refusal::none ? refusal_cause(st.refusal) : "unreadable";
-        return ex;
-    }
-    struct stat sb{};
-    if (::fstat(st.file.fd(), &sb) != 0) {
-        ex.cause = "unreadable";
+    const yuzu::shared::fs_walk::PosixFs fs;
+    const auto st = fs.open_checked_detail(resolved, {.path_only = true, .refuse_pseudo_paths = true});
+    if (!st) {
+        const auto why = yuzu::ioc::answer_of_open_failure(st.error().status, st.error().refusal, st.error().err);
+        ex.absent = why.absent;
+        ex.cause = why.cause;
         return ex;
     }
     ex.exists = true;
-    ex.size = static_cast<std::uint64_t>(sb.st_size);
+    ex.size = st->size;
     if (!want_hash)
         return ex;
-    auto rd = lp::posix_open_checked(resolved, O_RDONLY | O_NONBLOCK | O_NOCTTY, /*require_regular=*/true);
-    if (rd.absent) { // vanished between the two opens: a definitive answer
-        ex.exists = false;
-        ex.absent = true;
+    const auto rd = fs.open_checked_detail(resolved);
+    if (!rd) { // vanished between the two opens is a definitive answer
+        const auto why = yuzu::ioc::answer_of_open_failure(rd.error().status, rd.error().refusal, rd.error().err);
+        ex.absent = why.absent;
+        ex.exists = !why.absent;
+        ex.cause = why.cause;
         return ex;
     }
-    if (!rd.opened()) {
-        ex.cause = rd.not_regular ? "not_regular" : rd.refusal != lp::Refusal::none ? refusal_cause(rd.refusal) : "unreadable";
-        return ex;
-    }
-    auto r = yuzu::shared::hash_fd_regular(rd.file.fd(), kMaxHashFileBytes, deadline);
+    auto r = yuzu::shared::hash_fd_regular(rd->file.fd(), kMaxHashFileBytes, deadline);
     if (r.status == yuzu::shared::HashStatus::ok) {
         ex.hashed = true;
         ex.hex = std::move(r.hex);

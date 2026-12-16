@@ -19,7 +19,7 @@
 
 #if defined(__linux__)
 
-#include <network_fstype.hpp>
+#include <mount_table_read.hpp>
 #include <posix_secure_read.hpp>
 #include <yuzu/agent/scoped_fd.hpp>
 
@@ -280,17 +280,6 @@ runtime::TransportResult one_request(const std::string& connect_path, const runt
     return out;
 }
 
-/// Reads /proc/self/mountinfo once per dispatch for the network-mount guard on the data roots.
-void read_mounts(runtime::RuntimeFs& fs) {
-    const auto fr = yuzu::shared::read_file("/proc/self/mountinfo", 1024 * 1024,
-                                            yuzu::shared::Leaf::follow);
-    if (!fr.ok()) {
-        fs.mountinfo_unreadable = true;
-        return;
-    }
-    fs.network_mounts = yuzu::shared::network_mount_points(fr.data);
-}
-
 
 } // namespace
 
@@ -321,7 +310,9 @@ int run_linux_runtime_posture(yuzu::CommandContext& ctx) {
                fs.open_endpoint = [&handle](const std::string& path) {
                    return open_endpoint_checked(handle, path);
                };
-               read_mounts(fs);
+               // The network mounts for the guard on the data roots, read once per dispatch through the shared reader.
+               runtime::set_network_mounts(
+                   fs, yuzu::shared::fs_walk::whole_mounts(yuzu::shared::fs_walk::read_network_mounts()));
                fs.egid = ::getegid();
                fs.groups.push_back(fs.egid);
                if (const int n = ::getgroups(0, nullptr); n > 0) {

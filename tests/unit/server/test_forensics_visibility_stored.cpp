@@ -118,7 +118,11 @@ TEST_CASE("forensics visibility stored: RBAC enforced takes only a global Forens
         ManagementGroup{.name = "forensics-scope", .membership_type = "static"});
     REQUIRE(group.has_value());
     REQUIRE(mgmt.add_member(*group, "agent-1").has_value());
-    REQUIRE(mgmt.assign_role({*group, "user", "scoped", "ForensicsAnalyst"}).has_value());
+    // A custom role carries the pair: the store refuses the built-in Forensics roles at group
+    // scope (#7858), and this case is about what the resolver does with a scoped grant that counts.
+    REQUIRE(rbac.create_role({"ForensicsScoped", "", false, 0}).has_value());
+    REQUIRE(rbac.set_permission({"ForensicsScoped", "Forensics", "Read", "allow"}).has_value());
+    REQUIRE(mgmt.assign_role({*group, "user", "scoped", "ForensicsScoped"}).has_value());
     // The scoped grant is real: only the stored-row resolver ignores it.
     REQUIRE(rbac.check_scoped_permission("scoped", "Forensics", "Read", "agent-1", &mgmt));
 

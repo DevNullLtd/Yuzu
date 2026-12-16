@@ -38,6 +38,11 @@ using yuzu::server::pg::PgPool;
 
 namespace {
 
+// #7553: these cases assert no status rollup, so the online-agent list is empty.
+std::optional<std::vector<std::string>> no_online_agents() {
+    return std::vector<std::string>{};
+}
+
 // Pre-migrated template (see PgTestTemplate in test_helpers.hpp): every test
 // below constructs its own GuaranteedStateStore against a clone of this schema
 // (ADR-0038 migration).
@@ -131,7 +136,7 @@ TEST_CASE("device lenses: Read-gated + audited on open", "[pg][device][routes]")
         return audit_ok;
     };
     auto dex_api = make_local_dex_api(&store, {});
-    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     yuzu::server::test::TestRouteSink sink;
     DeviceLensRoutes routes;
     routes.register_routes(sink, scoped_perm, dex_api, guardian_api, audit);
@@ -213,7 +218,7 @@ TEST_CASE("device lenses: out-of-scope DEX lens is 403, no PII read (not audited
         return true;
     };
     auto dex_api = make_local_dex_api(&store, {});
-    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     yuzu::server::test::TestRouteSink sink;
     DeviceLensRoutes routes;
     routes.register_routes(sink, scoped_perm, dex_api, guardian_api, audit);
@@ -272,7 +277,8 @@ TEST_CASE("device lenses: Guardian lens on a degraded read renders the degraded 
         audited.push_back(a + "|" + tid);
         return true;
     };
-    auto degraded = make_local_guardian_api(/*store=*/nullptr, /*baseline_store=*/nullptr);
+    auto degraded = make_local_guardian_api(/*store=*/nullptr, /*baseline_store=*/nullptr,
+                                            no_online_agents);
     GuardianReadFault degrade_fault = GuardianReadFault::kNone;
     REQUIRE_FALSE(degraded->device_guards("a-1", &degrade_fault).has_value());
     CHECK(degrade_fault == GuardianReadFault::kTransient);
@@ -424,7 +430,7 @@ TEST_CASE("device lenses: Guardian lens renders the degraded placeholder when on
         audit_results.push_back(result);
         return true;
     };
-    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     yuzu::server::test::TestRouteSink sink;
     DeviceLensRoutes routes;
     routes.register_routes(sink, okScoped, /*dex_api=*/nullptr, guardian_api, audit);
@@ -520,7 +526,7 @@ TEST_CASE("device lenses: DEX lens renders the per-device score + known signal c
     const int expected_score = yuzu::server::dex_device_score(&store, agent, since);
 
     auto dex_api = make_local_dex_api(&store, {});
-    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     auto okScoped = [](const httplib::Request&, httplib::Response&, const std::string&,
                        const std::string&, const std::string&) { return true; };
     yuzu::server::test::TestRouteSink sink;
@@ -551,7 +557,7 @@ TEST_CASE("device lenses: DEX lens — no signals in-window renders the honest-e
     GuaranteedStateStore store(pool);
 
     auto dex_api = make_local_dex_api(&store, {});
-    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     auto okScoped = [](const httplib::Request&, httplib::Response&, const std::string&,
                        const std::string&, const std::string&) { return true; };
     yuzu::server::test::TestRouteSink sink;
@@ -589,7 +595,7 @@ TEST_CASE("device lenses: Guardian lens renders known guards and drops a deleted
     REQUIRE(store.delete_rule("r-orphan"));
 
     auto dex_api = make_local_dex_api(&store, {});
-    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     auto okScoped = [](const httplib::Request&, httplib::Response&, const std::string&,
                        const std::string&, const std::string&) { return true; };
     yuzu::server::test::TestRouteSink sink;
@@ -633,7 +639,7 @@ TEST_CASE("device lenses: Guardian lens: a guard.errored lifecycle event shows t
                                                 "2026-04-19T13:00:00Z")));
 
     auto dex_api = make_local_dex_api(&store, {});
-    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     auto okScoped = [](const httplib::Request&, httplib::Response&, const std::string&,
                        const std::string&, const std::string&) { return true; };
     yuzu::server::test::TestRouteSink sink;
@@ -665,7 +671,7 @@ TEST_CASE("device lenses: Guardian lens — zero statuses renders the honest-emp
     REQUIRE(store.create_rule(make_lens_rule("r-unreported", "Unreported Guard")));
 
     auto dex_api = make_local_dex_api(&store, {});
-    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     auto okScoped = [](const httplib::Request&, httplib::Response&, const std::string&,
                        const std::string&, const std::string&) { return true; };
     yuzu::server::test::TestRouteSink sink;
@@ -695,7 +701,7 @@ TEST_CASE(
         make_drift_event("evt-2", "r-alpha", agent, "drift.detected", "2026-04-19T12:00:00Z")));
 
     auto dex_api = make_local_dex_api(&store, {});
-    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto guardian_api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     auto okScoped = [](const httplib::Request&, httplib::Response&, const std::string&,
                        const std::string&, const std::string&) {
         return true;

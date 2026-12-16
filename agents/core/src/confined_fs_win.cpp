@@ -55,6 +55,7 @@
 #include <yuzu/agent/confined_fs_walk.hpp>
 
 #include <win_str.hpp> // yuzu::win::to_wide / from_wide (agents/shared/win_str.hpp)
+#include <wtf8.hpp>     // the names handed to the NT open decode losslessly (agents/shared/wtf8.hpp)
 
 #include <spdlog/spdlog.h>
 
@@ -171,28 +172,20 @@ int map_ntstatus_to_os_error(NTSTATUS status) {
 
 
 // Validates `name` BEFORE any syscall touches it and produces its wide form.
-// Returns InvalidName (never calls to_wide) for a structurally-invalid name,
-// or InvalidName when `to_wide` cannot translate it (win_str.hpp: untranslatable
-// input yields an EMPTY wstring -- PLAN-007. An empty ObjectName with a
-// RootDirectory set opens the parent itself, so this must never reach
-// NtCreateFile). Returns nullopt and fills `out_wide` on success.
-// NOTE on the out_wide.empty() branch below: win_str.hpp's to_wide() calls
-// MultiByteToWideChar(CP_UTF8, 0, ...) -- flags=0, no MB_ERR_INVALID_CHARS --
-// which Microsoft documents as lenient for CP_UTF8: malformed byte sequences
-// are substituted (U+FFFD-equivalent), not rejected, so a non-empty `name`
-// realistically never yields an empty `out_wide` on a real Windows host (only
-// `name.empty()` does, already refused above by structurally_invalid_name).
-// The check is kept anyway because it is PLAN-007's explicit contract and is
-// a one-line defensive backstop against a `to_wide` behaviour change; it is
-// not exercisable with a hand-crafted invalid-UTF-8 test today, which is why
-// no such test exists for this specific branch (see confined_fs_win.cpp's
-// other InvalidName cases, which ARE exercisable and ARE tested).
+// Returns InvalidName for a structurally-invalid name, or when `name` is not
+// WTF-8 (wtf8.hpp): a name is the UTF-16 units of a directory entry, so an
+// unpaired surrogate (which NTFS allows and UTF-8 cannot spell) is carried as
+// its own three-byte sequence and decodes to the same units. A lossy decode
+// would open a different entry than the one listed. An empty ObjectName with a
+// RootDirectory set opens the parent itself, so an empty result never reaches
+// NtCreateFile. Returns nullopt and fills `out_wide` on success.
 std::optional<Reason> validate_name(const std::string& name, std::wstring& out_wide) {
     if (is_invalid_component(name, /*windows_separators=*/true))
         return Reason::InvalidName;
-    out_wide = yuzu::win::to_wide(name);
-    if (out_wide.empty())
+    const auto units = yuzu::shared::wtf8::utf16_from_wtf8(name);
+    if (!units || units->empty())
         return Reason::InvalidName;
+    out_wide.assign(units->begin(), units->end());
     return std::nullopt;
 }
 

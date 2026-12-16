@@ -9,6 +9,7 @@
  */
 
 #include "compliance_model.hpp"
+#include "policy_restricted_verdict.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -141,6 +142,18 @@ TEST_CASE("policy_agent_status_json: five fields, matching legacy agents[] row",
     CHECK(j.at("last_check_at").get<int64_t>() == 1710936000);
     CHECK(j.at("last_fix_at").get<int64_t>() == 0);
     CHECK(j.at("check_result").get<std::string>() == R"({"realtime_protection": true})");
+    CHECK(j.size() == 5);
+}
+
+// #9402: a check on a restricted action stores the fixed token as its check_result; the builder
+// serves it verbatim and adds nothing of its own.
+TEST_CASE("policy_agent_status_json: a restricted row serves the fixed token, status and times only",
+          "[compliance][model]") {
+    auto st = make_status("agent-01", "non_compliant");
+    st.check_result = std::string(kRestrictedCheckResult);
+    auto j = policy_agent_status_json(st);
+    CHECK(j.at("status").get<std::string>() == "non_compliant");
+    CHECK(j.at("check_result").get<std::string>() == R"({"reason":"restricted_answer"})");
     CHECK(j.size() == 5);
 }
 

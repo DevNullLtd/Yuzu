@@ -49,5 +49,13 @@
     "rest_v1_twin": null,
     "mcp_twin": null,
     "status": "exception:#5955 revisit:2026-11-30 Filter-bar chrome; the underlying data is the results table, which composes get.api-responses-param. UI-only exception recorded by the ADR-1005 2026-10-22 entry (extends #5955)."
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/executions/{param}/targets",
+    "capability_id": "get.api-v1-executions-param-targets",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#5963 revisit:2027-01-31 the MCP tool that twins the execution target list route is owed and reuses ExecutionTracker::get_targets_checked and execution_targets_visible, so the admission rule and the audit row are specified once; #5963 is the standing tracker for REST routes that have no MCP tool (ADR-1005 2026-12-13 entry)"
   }
 ]

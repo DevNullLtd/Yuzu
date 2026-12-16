@@ -117,6 +117,10 @@ static_assert(kMaxRequestCursorBytes <= 64 * 1024,
 struct Request {
     fsr::Query query;   // pattern (compiled), kinds, root (normalised), the optional version and product filters
     std::string cursor; // empty for the first slice
+    /// The server's `approval_binding` parameter for a first step it dispatched under an approval, else empty
+    /// (an administrator, a job, a bundle). Set by the execute seam, never parsed from the caller's own
+    /// parameters; file_search_start.hpp reads it, the driver never does.
+    std::string approval_binding{};
 };
 
 /// The root a request may carry, normalised, or the reason it may not (the POSIX rule).
@@ -203,7 +207,7 @@ parse_request(std::string_view root, std::string_view pattern, std::string_view 
     if (query.has_filter() && k != fsr::Kinds::files)
         return std::unexpected(RequestError::filter_kinds);
 
-    return Request{std::move(query), std::string(cursor)};
+    return Request{std::move(query), std::string(cursor), {}};
 }
 
 } // namespace yuzu::file_search

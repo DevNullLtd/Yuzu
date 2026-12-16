@@ -335,6 +335,182 @@ TEST_CASE("InventoryEval: version_gte match", "[inventory_eval][version]") {
     CHECK(results[0].matched_value == "1.2.3");
 }
 
+namespace {
+bool version_cond_matches(const std::string& stored, const std::string& op,
+                          const std::string& operand) {
+    Records records = {
+        {"agent-1|software", nlohmann::json{{"version", stored}}.dump()},
+    };
+    InventoryEvalRequest req;
+    req.conditions = {{"software", "version", op, operand}};
+    return !evaluate_inventory(req, records).empty();
+}
+} // namespace
+
+TEST_CASE("InventoryEval: version ordering of well-formed values", "[inventory_eval][version]") {
+    CHECK(version_cond_matches("1.10.0", "version_gte", "1.9.9"));
+    CHECK_FALSE(version_cond_matches("1.9.9", "version_gte", "1.10.0"));
+    CHECK(version_cond_matches("1.9.9", "version_lte", "1.10.0"));
+    CHECK(version_cond_matches("2", "version_gte", "2.0.0"));
+    CHECK(version_cond_matches("2.0.0", "version_lte", "2"));
+    CHECK(version_cond_matches("1.02", "version_gte", "1.2"));
+    CHECK(version_cond_matches("1.2", "version_lte", "1.02"));
+    CHECK_FALSE(version_cond_matches("1.2.1", "version_lte", "1.2"));
+}
+
+TEST_CASE("InventoryEval: version oversized segment compares exactly", "[inventory_eval][version]") {
+    const std::string big = "99999999999999999999"; // 20 digits, beyond int64
+    CHECK(version_cond_matches(big + ".0", "version_gte", "1.0"));
+    CHECK_FALSE(version_cond_matches(big + ".0", "version_lte", "1.0"));
+    CHECK(version_cond_matches("1.0", "version_lte", big + ".0"));
+    CHECK(version_cond_matches("100000000000000000000", "version_gte", big));
+    CHECK_FALSE(version_cond_matches("100000000000000000000", "version_lte", big));
+}
+
+TEST_CASE("InventoryEval: version segment width boundaries", "[inventory_eval][version]") {
+    // 18 and 19 digits, and the int64 edge: every segment is an exact digit string.
+    CHECK(version_cond_matches("999999999999999999", "version_gte", "999999999999999998"));
+    CHECK_FALSE(version_cond_matches("999999999999999998", "version_gte", "999999999999999999"));
+    CHECK(version_cond_matches("1000000000000000000", "version_gte", "999999999999999999"));
+    CHECK_FALSE(version_cond_matches("1000000000000000000", "version_lte", "999999999999999999"));
+    CHECK(version_cond_matches("9223372036854775808", "version_gte", "9223372036854775807"));
+    CHECK_FALSE(version_cond_matches("9223372036854775808", "version_lte", "9223372036854775807"));
+    CHECK(version_cond_matches("9223372036854775807", "version_lte", "9223372036854775808"));
+    CHECK(version_cond_matches("9999999999999999999", "version_gte", "9223372036854775808"));
+    CHECK_FALSE(version_cond_matches("9999999999999999999", "version_lte", "9223372036854775808"));
+}
+
+TEST_CASE("InventoryEval: version zero padding and equal oversized segments",
+          "[inventory_eval][version]") {
+    const std::string padded = "0000000000000000000000001";
+    CHECK(version_cond_matches(padded, "version_gte", "1"));
+    CHECK(version_cond_matches(padded, "version_lte", "1"));
+    CHECK(version_cond_matches("1", "version_gte", padded));
+    CHECK(version_cond_matches("1", "version_lte", padded));
+    CHECK(version_cond_matches("0", "version_gte", "000"));
+    CHECK(version_cond_matches("0", "version_lte", "000"));
+    const std::string big = "99999999999999999999999999";
+    CHECK(version_cond_matches(big, "version_gte", big));
+    CHECK(version_cond_matches(big, "version_lte", big));
+}
+
+TEST_CASE("InventoryEval: version padding with a non-zero tail", "[inventory_eval][version]") {
+    CHECK(version_cond_matches("1.2", "version_lte", "1.2.1"));
+    CHECK_FALSE(version_cond_matches("1.2", "version_gte", "1.2.1"));
+    CHECK(version_cond_matches("1.2.0.1", "version_gte", "1.2"));
+    CHECK_FALSE(version_cond_matches("1.2.0.1", "version_lte", "1.2"));
+}
+
+TEST_CASE("InventoryEval: version not comparable fails closed for both operators",
+          "[inventory_eval][version]") {
+    // Positive controls: the helper does return true for comparable values on both operators, so
+    // the CHECK_FALSE rows below cannot pass on an unrelated failure of the helper.
+    CHECK(version_cond_matches("1.0.0", "version_gte", "0.0.1"));
+    CHECK(version_cond_matches("1.0.0", "version_lte", "999.0.0"));
+    for (const char* bad : {"1a", "1.2rc1", "-1.0", "+1.0", "1..2", "1.2.", "", "v1.2", "1.2-3",
+                              "1.0.0+build5", "1.0.0-beta"}) {
+        CAPTURE(bad);
+        CHECK_FALSE(version_cond_matches(bad, "version_gte", "0.0.1"));
+        CHECK_FALSE(version_cond_matches(bad, "version_lte", "999.0.0"));
+        // A non-comparable operand fails closed too.
+        CHECK_FALSE(version_cond_matches("1.0.0", "version_gte", bad));
+        CHECK_FALSE(version_cond_matches("1.0.0", "version_lte", bad));
+    }
+}
+
+// A version that cannot be compared is unjudged, not a definitive non-member (#10161 review):
+// a producer that materialises a set must be able to tell the two apart.
+TEST_CASE("InventoryEval: a non-comparable version is reported unjudged, not as a non-member",
+          "[inventory_eval][version][unjudged]") {
+    Records records = {
+        {"dev-ok|software", R"({"version": "1.0.0"})"},
+        {"dev-build|software", R"({"version": "1.0.0+build5"})"},
+        {"dev-old|software", R"({"version": "0.5.0"})"},
+        {"dev-absent|software", R"({"name": "x"})"},
+    };
+    InventoryEvalRequest req;
+    req.conditions = {{"software", "version", "version_gte", "1.0.0"}};
+    std::vector<std::string> unjudged;
+    auto results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+    REQUIRE(results.size() == 1);
+    CHECK(results[0].agent_id == "dev-ok");
+    // Only the device whose version could not be compared; a lower version and an absent field
+    // are definitive non-members.
+    CHECK(unjudged == std::vector<std::string>{"dev-build"});
+    CHECK(unjudged_by_version_count(unjudged, results, nullptr) == 1);
+
+    SECTION("a device another condition matched definitively is not counted (any)") {
+        req.combine = "any";
+        req.conditions.push_back({"software", "version", "==", "1.0.0+build5"});
+        results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        CHECK(unjudged.empty());
+    }
+    SECTION("a device that fails an earlier condition outright is not counted (all)") {
+        req.conditions.insert(req.conditions.begin(), {"software", "version", "==", "9.9.9"});
+        results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        CHECK(unjudged.empty());
+    }
+    SECTION("a device matched through another record is not counted, a parent filters the rest") {
+        const std::vector<InventoryEvalResult> matched = {
+            {.agent_id = "dev-build", .match = true, .matched_value = "", .plugin = "p",
+             .collected_at = 0}};
+        CHECK(unjudged_by_version_count({"dev-build"}, matched, nullptr) == 0);
+        const std::unordered_set<std::string> parent{"dev-x"};
+        CHECK(unjudged_by_version_count({"dev-build"}, {}, &parent) == 0);
+        const std::unordered_set<std::string> holder{"dev-build"};
+        CHECK(unjudged_by_version_count({"dev-build"}, {}, &holder) == 1);
+    }
+    SECTION("the out-parameter is cleared on every call") {
+        unjudged = {"stale"};
+        (void)evaluate_inventory(req, {}, nullptr, nullptr, &unjudged);
+        CHECK(unjudged.empty());
+    }
+}
+
+TEST_CASE("InventoryEval: unjudged agents across records, plugins, operators and operands",
+          "[inventory_eval][version][unjudged]") {
+    std::vector<std::string> unjudged;
+    InventoryEvalRequest req;
+
+    SECTION("two records of one agent: one non-comparable, one matching, conditions unscoped") {
+        Records records = {
+            {"dev-x|p1", R"({"version": "1.0.0+b"})"},
+            {"dev-x|p2", R"({"version": "2.0.0"})"},
+        };
+        req.conditions = {{"", "version", "version_gte", "1.0.0"}};
+        auto results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        REQUIRE(results.size() == 1);
+        CHECK(results[0].agent_id == "dev-x");
+        // p1 alone is unjudged, so the evaluator lists the agent; the helper then drops it
+        // because p2 matched.
+        CHECK(unjudged == std::vector<std::string>{"dev-x"});
+        CHECK(unjudged_by_version_count(unjudged, results, nullptr) == 0);
+    }
+    SECTION("a non-comparable record of another plugin than the condition's is not flagged") {
+        Records records = {{"dev-x|other", R"({"version": "1.0.0+b"})"}};
+        req.conditions = {{"software", "version", "version_gte", "1.0.0"}};
+        (void)evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        CHECK(unjudged.empty());
+    }
+    SECTION("version_lte alone, non-comparable") {
+        Records records = {{"dev-x|software", R"({"version": "1.0.0-beta"})"}};
+        req.conditions = {{"software", "version", "version_lte", "2.0.0"}};
+        (void)evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        CHECK(unjudged == std::vector<std::string>{"dev-x"});
+    }
+    SECTION("a non-comparable operand leaves every device that has the field unjudged") {
+        Records records = {
+            {"dev-a|software", R"({"version": "1.0.0"})"},
+            {"dev-b|software", R"({"version": "2.0.0"})"},
+            {"dev-c|software", R"({"name": "no version"})"},
+        };
+        req.conditions = {{"software", "version", "version_gte", "1.x"}};
+        auto results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        CHECK(results.empty());
+        CHECK(unjudged == std::vector<std::string>{"dev-a", "dev-b"});
+    }
+}
+
 TEST_CASE("InventoryEval: version_gte no match", "[inventory_eval][version]") {
     Records records = {
         {"agent-1|software", R"({"version": "1.2.3"})"},
@@ -416,19 +592,17 @@ TEST_CASE("InventoryEval: version padding with zeros", "[inventory_eval][version
 }
 
 TEST_CASE("InventoryEval: version with non-numeric segments", "[inventory_eval][version]") {
-    // "1.0.0-beta" -- the "-beta" part is non-numeric, parsed as 0
+    // "1.0.0-beta": the last segment "0-beta" is not all digits, so the value is not comparable
+    // and matches under neither operator.
     Records records = {
         {"agent-1|software", R"({"version": "1.0.0-beta"})"},
     };
 
-    // "1.0.0-beta" segments: [1, 0, 0] (the "0-beta" part parses as 0)
-    // compared against "1.0.0" segments: [1, 0, 0] -- should be equal
     InventoryEvalRequest req;
     req.conditions = {{"software", "version", "version_gte", "1.0.0"}};
-
-    auto results = evaluate_inventory(req, records);
-    // Non-numeric suffix gets parsed as 0 by from_chars, so 1.0.0 >= 1.0.0 is true
-    REQUIRE(results.size() == 1);
+    CHECK(evaluate_inventory(req, records).empty());
+    req.conditions = {{"software", "version", "version_lte", "1.0.0"}};
+    CHECK(evaluate_inventory(req, records).empty());
 }
 
 TEST_CASE("InventoryEval: version single segment", "[inventory_eval][version]") {

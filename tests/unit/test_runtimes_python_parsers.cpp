@@ -26,6 +26,7 @@
 
 #include "test_helpers.hpp" // yuzu::test::TempDir
 
+#include <algorithm>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -569,10 +570,10 @@ struct StatfsTable {
 
 } // namespace
 
-TEST_CASE("macos_network_mount_points keeps network types and respells Data-volume mounts (SYNTHETIC)",
+TEST_CASE("macos_network_mount_points keeps network types and lists each mount in both Data-volume spellings (SYNTHETIC)",
           "[runtimes][python][macos][mounts]") {
-    // MUTATION: keeping apfs, dropping the stripped spelling, or stripping a name that merely
-    // starts with the volume prefix turns a check red.
+    // MUTATION: keeping apfs, dropping either spelling, or treating a name that merely starts with
+    // the volume prefix as the volume turns a check red.
     StatfsTable t;
     t.set(0, "apfs", "/");
     t.set(1, "nfs", "/Volumes/share");
@@ -580,12 +581,15 @@ TEST_CASE("macos_network_mount_points keeps network types and respells Data-volu
     t.set(3, "autofs", "/System/Volumes/Data/home");
     t.set(4, "smbfs", "/System/Volumes/DataX/vol");
     CHECK(yuzu::shared::macos_network_mount_points(t.row, 5) ==
-          std::vector<std::string>{"/Volumes/share", "/System/Volumes/Data/home", "/home",
-                                   "/System/Volumes/DataX/vol"});
+          std::vector<std::string>{"/Volumes/share", "/System/Volumes/Data/home", "/System/Volumes/DataX/vol",
+                                   "/System/Volumes/Data/Volumes/share", "/home",
+                                   "/System/Volumes/Data/System/Volumes/DataX/vol"});
     // A trailing-slash spelling of the volume root must not respell to "/" (that would skip every root).
     t.set(5, "nfs", "/System/Volumes/Data/");
-    CHECK(yuzu::shared::macos_network_mount_points(t.row, 6).back() == "/System/Volumes/Data/");
-    CHECK(yuzu::shared::macos_network_mount_points(t.row, 6).size() == 5);
+    const auto with_root = yuzu::shared::macos_network_mount_points(t.row, 6);
+    CHECK(with_root.size() == 7);
+    CHECK(std::ranges::find(with_root, "/System/Volumes/Data/") != with_root.end());
+    CHECK(std::ranges::find(with_root, "/") == with_root.end());
     CHECK(yuzu::shared::macos_network_mount_points(t.row, 0).empty());
 }
 

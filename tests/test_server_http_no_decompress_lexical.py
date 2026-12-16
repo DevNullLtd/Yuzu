@@ -44,6 +44,9 @@ REQ = r"(?:Get|Post|Put|Patch|Delete|Head|Options|send|Send|open_stream)"
 FN_DECL = re.compile(
     r"(?:std::)?(?:unique_ptr|shared_ptr)\s*<\s*httplib::(?:SSLClient|ClientImpl|Client)\s*>\s*(\w+)\s*\(")
 FLOOR = 11  # analytics, offload, webhook, directory_sync x2, nvd, oidc x2, healthcheck x2, make_tls_client call
+# The outbound transport (PR 0.2, A-NB3) is the twelfth client construction; the floor stays a
+# minimum, and `test_the_outbound_transport_client_is_hardened_once` names the transport itself.
+TRANSPORT = "server/core/src/outbound_transport.cpp"
 
 
 def sources():
@@ -172,6 +175,22 @@ def problems(srcs, floor=FLOOR):
 class ServerNoDecompress(unittest.TestCase):
     def test_every_client_is_hardened(self):
         self.assertEqual(problems(sources()), [])
+
+    def test_the_outbound_transport_client_is_hardened_once(self):
+        # PR 0.2: the transport has exactly one client construction (A-NB3), hardened in its own
+        # scope with the closed cap member before the request, and no ban applies to it. The
+        # floor alone would not notice the transport dropping out of the scan.
+        srcs = sources()
+        self.assertIn(TRANSPORT, srcs)
+        text = srcs[TRANSPORT]
+        res = check(text)
+        self.assertEqual(len(res), 1, res)
+        var, prob, span = res[0]
+        self.assertIsNone(prob, res)
+        self.assertEqual(bans(TRANSPORT, text), [])
+        b = blank(text)
+        mutated = b[:span[0]] + " " * (span[1] - span[0]) + b[span[1]:]
+        self.assertEqual([v for v, pr, _ in check(mutated) if pr], [var])
 
     def test_helper_still_sets_all_knobs(self):
         self.assertEqual(helper_problems(HELPER.read_text(encoding="utf-8")), [])

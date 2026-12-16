@@ -14,6 +14,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -62,20 +63,36 @@ std::string field_html(const ActionFormField& f) {
     std::string h = "<div class=\"hw-fld\"><label>" + esc(f.name) + esc(req) + "</label>";
     const std::string input_name = "p_" + f.name;
     if (f.kind == ActionFormField::Kind::Enum) {
-        h += "<select name=\"" + esc(input_name) + "\">";
-        if (!f.required) h += "<option value=\"\"></option>";
+        // hwRunAction refuses a blank choice on a required dropdown, unless "" is one of its
+        // values.
+        const bool refuse_blank =
+            f.required &&
+            std::find(f.enum_values.begin(), f.enum_values.end(), "") == f.enum_values.end();
+        h += "<select name=\"" + esc(input_name) + "\"" + (refuse_blank ? " data-required" : "") +
+             ">";
+        // A select with no blank choice submits its first value, so only a required field whose
+        // default is one of the values goes without one.
+        const bool blank = !f.required || std::find(f.enum_values.begin(), f.enum_values.end(),
+                                                    f.default_value) == f.enum_values.end();
+        if (blank)
+            h += "<option value=\"\"></option>";
         for (const auto& v : f.enum_values) {
+            if (blank && v.empty())
+                continue;
             const bool sel = v == f.default_value;
             h += "<option value=\"" + esc(v) + "\"" + (sel ? " selected" : "") + ">" + esc(v) +
                  "</option>";
         }
         h += "</select>";
     } else if (f.kind == ActionFormField::Kind::Boolean) {
-        h += "<select name=\"" + esc(input_name) + "\">"
+        h += "<select name=\"" + esc(input_name) + "\"" + (f.required ? " data-required" : "") +
+             ">"
              "<option value=\"\"></option>"
-             "<option value=\"true\"" + std::string(f.default_value == "true" ? " selected" : "") +
+             "<option value=\"true\"" +
+             std::string(f.default_value == "true" ? " selected" : "") +
              ">true</option>"
-             "<option value=\"false\"" + std::string(f.default_value == "false" ? " selected" : "") +
+             "<option value=\"false\"" +
+             std::string(f.default_value == "false" ? " selected" : "") +
              ">false</option></select>";
     } else {
         const char* type = f.sensitive ? "password"
@@ -84,7 +101,9 @@ std::string field_html(const ActionFormField& f) {
                           : "text";
         h += "<input type=\"" + std::string(type) + "\" name=\"" + esc(input_name) +
              "\" value=\"" + esc(f.default_value) + "\" placeholder=\"" + esc(f.description) +
-             "\" autocomplete=\"off\">";
+             "\" autocomplete=\"off\"" +
+             (f.kind == ActionFormField::Kind::Integer ? " data-integer" : "") +
+             (f.required ? " data-required" : "") + ">";
     }
     if (!f.description.empty())
         h += "<div class=\"hw-hint\">" + esc(f.description) + "</div>";
@@ -127,7 +146,8 @@ std::string syntax_block(const ActionFormSpec& form) {
 } // namespace
 
 std::string render_hardware_actions_lens(const std::string& agent_id, const std::string& hostname,
-                                         const std::vector<HwActionRow>& rows, HwActionsState state) {
+                                         const std::vector<HwActionRow>& rows, HwActionsState state,
+                                         bool definitions_refused) {
     std::string extra_css = R"css(<style>
   .hw-actctrl{margin:0 0 12px}
   details.hw-plugin{margin-bottom:12px;border:1px solid var(--line);border-radius:var(--rad-panel);background:var(--surface)}
@@ -147,11 +167,15 @@ std::string render_hardware_actions_lens(const std::string& agent_id, const std:
   .hw-result table{width:100%;border-collapse:collapse}
   .hw-result th,.hw-result td{padding:6px 10px;border-bottom:1px solid var(--line);font-size:12.5px;text-align:left}
   .hw-result th{background:var(--surface2);color:var(--mut);font-weight:500}
-  .hw-syntax{margin:8px 0;padding-left:10px;border-left:2px solid var(--line2);color:var(--mut);font-size:12.5px}
+  .hw-syntax{margin:8px 0;padding-left:10px;border-left:2px solid var(--line2);color:var(--mut);font-size:12.5px;overflow-x:auto}
   .hw-syntax table{margin-top:4px;border-collapse:collapse}
   .hw-syntax th,.hw-syntax td{padding:2px 12px 2px 0;border:0;text-align:left;vertical-align:top}
   .hw-syntax th{color:var(--mut);font-size:12px;font-weight:500}
   .hw-syntax code{color:var(--ink);font-family:var(--mds-font-family-mono)}
+  .hw-syntax td:nth-child(n+4),.hw-syntax>div{overflow-wrap:anywhere}
+  .hw-syntax td:nth-child(4){min-width:min(80px,9vw)}
+  .hw-syntax td:nth-child(5){min-width:min(200px,18vw)}
+  .hw-syntax td:nth-child(6){min-width:min(180px,20vw)}
   .hw-rtool{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:8px 0}
   .hw-rtool input[type=text]{height:28px;min-width:200px;padding:0 10px;border:1px solid var(--line2);border-radius:var(--rad-ctl);background:var(--bg);color:var(--ink);font-size:13px}
   .hw-rtool input.bad{border-color:var(--bad)}
@@ -175,6 +199,10 @@ std::string render_hardware_actions_lens(const std::string& agent_id, const std:
     std::string h = extra_css;
     h += "<div class=\"hw-actctrl\"><input class=\"hw-search\" placeholder=\"Filter actions&hellip;\" "
          "oninput=\"gpSearch(this)\" data-gpf=\"hwact\"></div>";
+    if (definitions_refused)
+        h += "<div class=\"hw-hint\">Parameter details from instruction definitions are not shown. "
+             "They need a fleet-wide <b>InstructionDefinition:Read</b> permission (a "
+             "management-group role does not count).</div>";
 
     std::string current_plugin;
     for (const auto& row : rows) {

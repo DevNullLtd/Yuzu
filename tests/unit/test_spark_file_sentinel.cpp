@@ -1004,10 +1004,10 @@ TEST_CASE("File sentinel picks: sentinel-due watches order ahead of periodic one
     // admitted ahead of an event verify.
     CHECK(pick_before(s_late, p_old));
     CHECK_FALSE(pick_before(p_old, s_late));
-    // Within the sentinel class: earliest due first, whatever verified_at says.
+    // Within the sentinel class: earliest due first, whatever last_attempt_at says.
     CHECK(pick_before(s_early, s_late));
     CHECK_FALSE(pick_before(s_late, s_early));
-    // Within the periodic class: least recently verified first.
+    // Within the periodic class: least recently attempted first (#8187 item 13).
     CHECK(pick_before(p_old, p_new));
     CHECK_FALSE(pick_before(p_new, p_old));
     // Irreflexive: a strict order.
