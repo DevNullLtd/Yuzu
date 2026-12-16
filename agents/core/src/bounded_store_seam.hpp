@@ -10,6 +10,8 @@
 #include <chrono>
 #include <functional>
 
+struct sqlite3_vfs;
+
 namespace yuzu::agent::detail {
 
 /// Run on the worker around each exec and wal_bytes of one store, and `before` for close() too.
@@ -32,6 +34,11 @@ struct YUZU_EXPORT BoundedStoreSeam {
     static std::function<bool(std::chrono::milliseconds)>
     exit_waiter_for_test(const BoundedStore& store);
     static int live_workers_for_test();
+    /// The VFS registry of the SQLite that agent-core calls, which a test image does not share on
+    /// every platform.
+    static sqlite3_vfs* default_vfs_for_test();
+    static void register_default_vfs_for_test(sqlite3_vfs& vfs);
+    static void unregister_vfs_for_test(sqlite3_vfs& vfs);
 };
 
 } // namespace yuzu::agent::detail

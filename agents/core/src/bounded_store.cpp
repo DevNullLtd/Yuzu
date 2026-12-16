@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -109,12 +110,56 @@ Worker::Job hooked(std::shared_ptr<const detail::StoreHooks> hooks,
     };
 }
 
-/// Moves the WAL into the database and empties it; SQLite's answer. A no-op outside WAL mode.
-int checkpoint(sqlite3* db) {
+/// What close() shares with its job, so the caller can cut a checkpoint it gives up on. `db` is
+/// set only while the checkpoint runs, and is read and used only under the mutex: the connection
+/// cannot close under an interrupt.
+struct Checkpoint {
+    std::mutex mtx;
+    sqlite3* db = nullptr;
+    int rc = SQLITE_OK; ///< written on the worker; read after a Completed close
+
+    /// Any thread. SQLite stops the checkpoint at its next page.
+    void interrupt() {
+        const std::lock_guard lock{mtx};
+        if (db)
+            sqlite3_interrupt(db);
+    }
+};
+
+/// `db` can be interrupted for as long as this lives.
+class Interruptible {
+public:
+    /// `abandoned` is read under the mutex, so a caller that gave up before this either is seen
+    /// here or interrupts `db`.
+    Interruptible(Checkpoint& shared, sqlite3* db, const std::atomic<bool>& abandoned)
+        : shared_{shared} {
+        const std::lock_guard lock{shared_.mtx};
+        if (!abandoned.load())
+            shared_.db = db;
+        published_ = shared_.db != nullptr;
+    }
+    ~Interruptible() {
+        const std::lock_guard lock{shared_.mtx};
+        shared_.db = nullptr;
+    }
+    Interruptible(const Interruptible&) = delete;
+    Interruptible& operator=(const Interruptible&) = delete;
+    explicit operator bool() const noexcept { return published_; }
+
+private:
+    Checkpoint& shared_;
+    bool published_ = false;
+};
+
+/// Moves the WAL into the database and empties it, unless the caller has given up. A no-op
+/// outside WAL mode.
+void checkpoint(sqlite3* db, const std::atomic<bool>& abandoned, Checkpoint& shared) {
     // SQLite refuses a checkpoint inside a transaction; closing would roll it back anyway.
     if (!sqlite3_get_autocommit(db))
         sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
-    return sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+    if (const Interruptible running{shared, db, abandoned})
+        shared.rc =
+            sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
 }
 
 struct OpenAnswer {
@@ -400,19 +445,21 @@ StoreClosed BoundedStore::close(std::chrono::milliseconds deadline) {
         if (!impl_)
             return out;
         const auto until = from_now(deadline);
-        auto checkpointed = std::make_shared<int>(SQLITE_OK);
+        auto shared = std::make_shared<Checkpoint>();
         out.status = impl_->worker->run(
-            until, [hooks = impl_->hooks, until, checkpointed](Connection& connection,
-                                                               const std::atomic<bool>& abandoned) {
+            until, [hooks = impl_->hooks, until, shared](Connection& connection,
+                                                         const std::atomic<bool>& abandoned) {
                 begin_call(connection, hooks, until);
                 if (hooks && hooks->before)
                     hooks->before();
-                if (!abandoned.load())
-                    *checkpointed = checkpoint(connection.db.get());
+                checkpoint(connection.db.get(), abandoned, *shared);
                 return false;
             });
+        // Only a close() that was waiting can be TimedOut, so no other caller's close is cut.
+        if (out.status == BoundedStatus::TimedOut)
+            shared->interrupt();
         if (out.status == BoundedStatus::Completed)
-            out.sqlite_rc = *checkpointed != SQLITE_OK ? *checkpointed : impl_->close_rc->load();
+            out.sqlite_rc = shared->rc != SQLITE_OK ? shared->rc : impl_->close_rc->load();
     } catch (...) {
         out.status = BoundedStatus::Rejected;
     }
@@ -435,6 +482,18 @@ BoundedStoreSeam::exit_waiter_for_test(const BoundedStore& store) {
 
 int BoundedStoreSeam::live_workers_for_test() {
     return g_live_store_workers.load();
+}
+
+sqlite3_vfs* BoundedStoreSeam::default_vfs_for_test() {
+    return sqlite3_vfs_find(nullptr);
+}
+
+void BoundedStoreSeam::register_default_vfs_for_test(sqlite3_vfs& vfs) {
+    sqlite3_vfs_register(&vfs, 1);
+}
+
+void BoundedStoreSeam::unregister_vfs_for_test(sqlite3_vfs& vfs) {
+    sqlite3_vfs_unregister(&vfs);
 }
 
 void BoundedStoreSeam::set_hooks_for_test(BoundedStore& store, StoreHooks hooks) {

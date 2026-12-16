@@ -20,7 +20,8 @@
  *
  * Only close() checkpoints a WAL database, as a step of its own that leaves the -wal file empty.
  * Destroying a store, request_stop() or giving up on a call closes the connection without a
- * checkpoint and leaves the -wal file as it is for the next open.
+ * checkpoint and leaves the -wal file as it is for the next open. A checkpoint running when
+ * close() gives up is stopped at its next page; a write or sync already in the OS finishes first.
  *
  * Threads: exec, wal_bytes, close and request_stop may be called from any thread. Moving or
  * destroying the object while another thread is inside one of them is not allowed.

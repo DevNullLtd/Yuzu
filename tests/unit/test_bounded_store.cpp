@@ -22,6 +22,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -103,6 +104,54 @@ struct Scratch {
         REQUIRE(out.store);
         exits.push_back(Seam::exit_waiter_for_test(*out.store));
         return std::move(*out.store);
+    }
+};
+
+/// A copy of the default VFS whose database files stall the first write after `armed`, and count
+/// the writes from then on. In WAL mode only a checkpoint writes the database. It outlives the
+/// stores: a case declares it first.
+struct StallingVfs {
+    sqlite3_vfs vfs{};
+    sqlite3_vfs* real = nullptr;
+    sqlite3_io_methods io{};
+    const sqlite3_io_methods* real_io = nullptr;
+    std::shared_ptr<Gate> gate = std::make_shared<Gate>();
+    std::atomic<bool> armed{false};
+    std::atomic<int> writes{0};
+    static inline StallingVfs* current = nullptr;
+
+    static int write(sqlite3_file* file, const void* data, int size, sqlite3_int64 at) {
+        if (current->armed && current->writes++ == 0)
+            current->gate->block();
+        return current->real_io->xWrite(file, data, size, at);
+    }
+    static int open(sqlite3_vfs*, const char* name, sqlite3_file* file, int flags, int* out) {
+        const int rc = current->real->xOpen(current->real, name, file, flags, out);
+        if (rc == SQLITE_OK && (flags & SQLITE_OPEN_MAIN_DB)) {
+            current->real_io = file->pMethods;
+            current->io = *file->pMethods;
+            current->io.xWrite = &write;
+            file->pMethods = &current->io;
+        }
+        return rc;
+    }
+    /// A store on `path` whose database file is this VFS's.
+    BoundedStore opened(Scratch& scratch, const std::string& path) {
+        current = this;
+        real = Seam::default_vfs_for_test();
+        vfs = *real;
+        vfs.pNext = nullptr;
+        vfs.zName = "yuzu_test_stall";
+        vfs.xOpen = &open;
+        Seam::register_default_vfs_for_test(vfs);
+        struct Restore {
+            StallingVfs& self;
+            ~Restore() {
+                Seam::register_default_vfs_for_test(*self.real);
+                Seam::unregister_vfs_for_test(self.vfs);
+            }
+        } const restore{*this};
+        return scratch.opened(path);
     }
 };
 
@@ -639,4 +688,32 @@ TEST_CASE("bounded store: close checkpoints past an open transaction and reports
     const auto closed = store.close(30s);
     CHECK(closed.status == BoundedStatus::Completed);
     CHECK(closed.sqlite_rc == SQLITE_BUSY);
+}
+
+TEST_CASE("bounded store: a close given up on during its checkpoint cuts it",
+          "[bounded_store][agent]") {
+    StallingVfs stalling;
+    Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    {
+        BoundedStore store = stalling.opened(scratch, path);
+        ok(store, "PRAGMA journal_mode=WAL");
+        ok(store, "CREATE TABLE t(v)");
+        ok(store, "INSERT INTO t VALUES(zeroblob(40000))"); // many pages to checkpoint
+        const auto exited = Seam::exit_waiter_for_test(store);
+        {
+            const GateOpener opener{stalling.gate};
+            stalling.armed = true;
+            yuzu::agent::StoreClosed closed;
+            must_return_within(kHung, "close during a stalled checkpoint",
+                               [&] { closed = store.close(kMissed); });
+            CHECK(stalling.gate->wait_entered()); // the checkpoint is writing the database
+            CHECK(closed.status == BoundedStatus::TimedOut);
+        }
+        REQUIRE(exited(30s));
+    }
+    CHECK(stalling.writes == 1); // nothing after the write that was already under way
+    CHECK(std::filesystem::file_size(scratch.root / "a.db-wal") > 0);
+    BoundedStore again = scratch.opened(path);
+    CHECK(count(again, "SELECT length(v) FROM t") == 40000);
 }
