@@ -277,6 +277,7 @@ struct Tree {
     std::function<std::optional<cd::rd::ReadStatus>(std::uint64_t offset, std::size_t before)> fail;
     /// Added to the leg's clock: a test moves time on by setting it, so no case sleeps or reads a real deadline.
     std::chrono::steady_clock::duration skew{};
+    const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     /// What a read's stamp and a listing report as the owner and (for a read) the link count; none: not reported. `owner_at` and
     /// `nlink_at` give one path its own value. Nothing but the delivering read or listing carries them: `opens` counts the
     /// other way a leg could be asked about a path, which no reader of a store may use.
@@ -387,7 +388,7 @@ struct Tree {
             reads.push_back({offset, c.bytes.size()});
             return c;
         };
-        l.fs.now = [this] { return std::chrono::steady_clock::now() + skew; };
+        l.fs.now = [this] { return start + skew; };
         return l;
     }
 };
