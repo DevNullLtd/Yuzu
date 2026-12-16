@@ -16,6 +16,7 @@
  * count is capped, so a lane never gathers stuck threads without limit.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -42,6 +43,15 @@ struct ProbeKey {
     std::uint64_t value{0};   ///< the handle value in that process
 };
 
+/// Whether two keys name one stuck object. An address is exact for as long as a parked thread holds
+/// a duplicate of its object; without one, only the same handle of the same process matches, and
+/// the creation stamp tells a reused pid apart.
+constexpr bool same_stuck_object(const ProbeKey& a, const ProbeKey& b) noexcept {
+    if (a.object != 0 && b.object != 0)
+        return a.object == b.object;
+    return a.pid == b.pid && a.created == b.created && a.value == b.value;
+}
+
 enum class ProbeMiss {
     stalled, ///< no answer inside the stall wait
     no_lane  ///< no thread took the job: it is still the caller's
@@ -61,6 +71,13 @@ public:
     [[nodiscard]] std::size_t parked() const {
         const std::lock_guard lock{mutex_};
         return parked_.size();
+    }
+    /// Whether a parked thread's probe is of the object `key` names. An entry lives exactly as long
+    /// as its thread.
+    [[nodiscard]] bool stuck(const ProbeKey& key) const {
+        const std::lock_guard lock{mutex_};
+        return std::ranges::any_of(
+            parked_, [&key](const ProbeKey& parked) { return same_stuck_object(parked, key); });
     }
     /// Waits until no lane thread exists or `until` passes; returns how many still do.
     [[nodiscard]] std::size_t wait_idle(std::chrono::steady_clock::time_point until) const {
@@ -132,6 +149,9 @@ public:
         state_->stop = true;
         state_->wake.notify_all();
     }
+
+    /// Whether to skip `key` as stuck. Never waits and starts no thread.
+    [[nodiscard]] bool stuck(const ProbeKey& key) const { return registry_->stuck(key); }
 
     /// Runs `job` on the lane thread. `job` is moved from only when a thread exists to take it.
     std::expected<Answer, ProbeMiss> ask(const ProbeKey& key, Job&& job,

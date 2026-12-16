@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+using yuzu::agent::detail::ProbeKey;
 using yuzu::agent::detail::ProbeLane;
 using yuzu::agent::detail::ProbeMiss;
 using yuzu::agent::detail::ProbeRegistry;
@@ -250,4 +251,39 @@ TEST_CASE("probe lane: a parked thread outlives its lane and the caller's regist
     release.set_value();
     REQUIRE(done.wait_for(kLong) == std::future_status::ready);
     CHECK(trace->read() == std::vector<std::string>{"use1", "close"});
+}
+
+TEST_CASE("probe lane: a stuck object is skipped by its address, else by its exact handle",
+          "[open_descriptors][bounded_os_call][agent]") {
+    auto registry = std::make_shared<ProbeRegistry>();
+    auto trace = std::make_shared<Trace>();
+    std::promise<void> release;
+    const std::shared_future<void> gate = release.get_future().share();
+    std::atomic<int> started{0};
+    ProbeLane<FakeJob> lane{registry, 4, [&started](std::function<void()> body) {
+                                ++started;
+                                std::thread(std::move(body)).detach();
+                            }};
+    constexpr std::uint64_t kObject = 0xFFFF'A801'0000'1000;
+    const ProbeKey addressed{.object = kObject, .pid = 10, .created = 100, .value = 4};
+    const ProbeKey unaddressed{.object = 0, .pid = 10, .created = 100, .value = 8};
+    REQUIRE_FALSE(lane.ask(addressed, FakeJob{trace, gate, 1}, kStall));
+    REQUIRE_FALSE(lane.ask(unaddressed, FakeJob{trace, gate, 1}, kStall));
+
+    CHECK(lane.stuck(addressed));
+    CHECK(lane.stuck({kObject, 99, 5, 12})); // the same object, whoever holds it
+    CHECK_FALSE(lane.stuck({kObject + 8, 10, 100, 4}));
+    CHECK(lane.stuck({0, 10, 100, 4})); // no address to compare: the same handle
+    CHECK(lane.stuck(unaddressed));
+    CHECK(lane.stuck({kObject + 8, 10, 100, 8}));
+    CHECK_FALSE(lane.stuck({0, 10, 101, 8})); // the pid was reused
+    CHECK_FALSE(lane.stuck({0, 10, 100, 12}));
+    CHECK_FALSE(lane.stuck({0, 11, 100, 8}));
+    CHECK(started == 2); // asking whether it is stuck starts nothing
+
+    release.set_value();
+    REQUIRE(registry->wait_idle(soon()) == 0);
+    CHECK_FALSE(lane.stuck(addressed)); // the object is probed again
+    CHECK_FALSE(lane.stuck(unaddressed));
+    CHECK(lane.ask(addressed, FakeJob{trace}, kLong));
 }
