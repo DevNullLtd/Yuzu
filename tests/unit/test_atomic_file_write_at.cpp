@@ -243,4 +243,108 @@ TEST_CASE("WriteAt: the leaf decides what a write without an expected stamp does
     CHECK(held.get("t") == "ORIGINAL");
     CHECK(held.entries() == 4);
 }
+#else
+#include <fs_walk_win.hpp> // content_stamp: the stamp a replace is handed
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <string>
+
+#include <sddl.h>
+
+namespace {
+
+namespace fs = std::filesystem;
+using yuzu::shared::write_file_atomic_at;
+using yuzu::shared::WriteOutcome;
+
+// One case's held directory, with the target "t" in it.
+struct Held {
+    yuzu::test::TempDir td{"yuzu_test_write_at_"};
+    fs::path root;
+    yuzu::win::NoReparseHandle dir;
+    Held() {
+        fs::create_directory(td.path);
+        root = fs::canonical(td.path); // the opener follows no reparse point
+        put("t", "ORIGINAL");
+        auto opened = yuzu::win::open_dir_no_reparse(root.wstring());
+        REQUIRE(opened.status == yuzu::win::NoReparseOpen::ok);
+        dir = std::move(opened.file);
+    }
+    void put(const char* name, std::string_view bytes) const {
+        std::ofstream(root / name, std::ios::binary) << bytes;
+    }
+    [[nodiscard]] std::string get(const char* name) const {
+        std::ifstream in(root / name, std::ios::binary);
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    }
+    [[nodiscard]] auto entries() const {
+        return std::distance(fs::directory_iterator(root), fs::directory_iterator{});
+    }
+    [[nodiscard]] yuzu::shared::fs_read::FileStamp stamp(const char* name) const {
+        const auto file = yuzu::win::open_file_no_reparse((root / name).wstring());
+        const auto stamp = yuzu::shared::fs_walk::content_stamp(file.file.get());
+        REQUIRE(stamp.has_value());
+        return *stamp;
+    }
+};
+
+// The DACL of `file` in SDDL form.
+std::wstring dacl_of(const fs::path& file) {
+    DWORD need = 0;
+    GetFileSecurityW(file.c_str(), DACL_SECURITY_INFORMATION, nullptr, 0, &need);
+    std::vector<std::byte> sd(need);
+    REQUIRE(GetFileSecurityW(file.c_str(), DACL_SECURITY_INFORMATION, sd.data(), need, &need));
+    wchar_t* text = nullptr;
+    REQUIRE(ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        sd.data(), SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &text, nullptr));
+    const std::unique_ptr<wchar_t, decltype(&LocalFree)> owned(text, &LocalFree);
+    return text;
+}
+
+} // namespace
+
+TEST_CASE("WriteAt: a clean replace keeps the target's DACL and leaves no temp",
+          "[filesystem][write_at]") {
+    const Held held;
+    PSECURITY_DESCRIPTOR raw = nullptr;
+    REQUIRE(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &raw, nullptr));
+    const std::unique_ptr<void, decltype(&LocalFree)> sd(raw, &LocalFree);
+    REQUIRE(SetFileSecurityW((held.root / "t").c_str(), DACL_SECURITY_INFORMATION, sd.get()));
+    const std::wstring before = dacl_of(held.root / "t");
+
+    const auto got = write_file_atomic_at(
+        held.dir.get(), "t", "NEW",
+        {.expect = held.stamp("t"), .stamp = &yuzu::shared::fs_walk::content_stamp});
+    CHECK(got.outcome == WriteOutcome::written);
+    CHECK_FALSE(got.warning.has_value());
+    CHECK(held.get("t") == "NEW");
+    CHECK(held.entries() == 1);
+    CHECK(dacl_of(held.root / "t") == before);
+}
+
+TEST_CASE("WriteAt: a refused write leaves the target and no temp", "[filesystem][write_at]") {
+    const Held held;
+    const auto expect = held.stamp("t");
+    CHECK(write_file_atomic_at(held.dir.get(), "t", "NEW",
+                               {.stop_at = std::chrono::steady_clock::time_point{}})
+              .outcome == WriteOutcome::not_committed);
+    held.put("t", "REWRITTEN");
+    CHECK(write_file_atomic_at(held.dir.get(), "t", "NEW",
+                               {.expect = expect, .stamp = &yuzu::shared::fs_walk::content_stamp})
+              .outcome == WriteOutcome::target_changed);
+    CHECK(held.get("t") == "REWRITTEN");
+    CHECK(held.entries() == 1);
+    CHECK(write_file_atomic_at(held.dir.get(), "absent", "NEW", {.create = false}).outcome ==
+          WriteOutcome::not_found);
+    fs::create_directory(held.root / "sub");
+    CHECK(write_file_atomic_at(held.dir.get(), "sub", "NEW").outcome == WriteOutcome::not_regular);
+    for (const char* bad : {"", ".", "..", "a/b", "a\\b", "t:stream", "trailing."})
+        CHECK(write_file_atomic_at(held.dir.get(), bad, "NEW").outcome == WriteOutcome::invalid);
+    CHECK(held.entries() == 2);
+}
 #endif

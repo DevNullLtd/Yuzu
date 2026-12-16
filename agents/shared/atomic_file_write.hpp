@@ -107,6 +107,10 @@
 #include <posix_secure_read.hpp> // mtime_of, ctime_of, detail::is_single_component
 #else
 #include <win_str.hpp> // NOMINMAX/WIN32_LEAN_AND_MEAN-sanitised <windows.h> (ReplaceFileW)
+#include <win_no_reparse_open.hpp> // open_in_dir, rename_in_dir: the held-parent writes
+#include <wtf8.hpp>                // a leaf name is WTF-8, as the walker spells it
+#include <cstddef>
+#include <vector>
 #endif
 
 namespace yuzu::shared {
@@ -198,6 +202,11 @@ struct HeldWriteOptions {
     bool carry_mode{true}; ///< an existing leaf's rwx bits go onto the file that replaces it
     std::chrono::steady_clock::time_point stop_at{std::chrono::steady_clock::time_point::max()};
     const PosixFdOps* fd_ops{nullptr}; ///< TEST SEAM; nullptr = real syscalls
+#ifdef _WIN32
+    /// The stamp of an open handle as the content read takes it (fs_walk_win.hpp, content_stamp).
+    /// Without it an `expect` never matches.
+    std::optional<fs_read::FileStamp> (*stamp)(void*){nullptr};
+#endif
 };
 
 struct HeldWrite {
@@ -499,8 +508,8 @@ namespace detail {
             static_cast<std::int64_t>(ct.tv_nsec)};
 }
 
-/// The leaf as it is now against what the options allow: `written` means the write may go on. `st`
-/// is filled when a leaf is there (`present`).
+/// The leaf as the directory holds it against what the options allow: `written` means the write may
+/// go on. `st` is filled when a leaf is there (`present`).
 [[nodiscard]] inline WriteOutcome judge_leaf(const PosixFdOps& ops, int parent,
                                              const std::string& leaf, const HeldWriteOptions& opts,
                                              struct stat& st, bool& present) noexcept {
@@ -622,6 +631,185 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
         return {.outcome = detail::outcome_of_errno(errno)};
     temp.dismiss();
     detail::flush_parent(ops, parent, warning);
+    return {.outcome = WriteOutcome::written,
+            .bytes_written = bytes.size(),
+            .size = bytes.size(),
+            .warning = std::move(warning)};
+}
+#else
+namespace detail {
+
+[[nodiscard]] inline std::optional<std::wstring> wide_leaf(const std::string& leaf) {
+    const auto units = wtf8::utf16_from_wtf8(leaf);
+    if (!units)
+        return std::nullopt;
+    std::wstring out(units->begin(), units->end());
+    if (!yuzu::win::is_single_name(out))
+        return std::nullopt;
+    return out;
+}
+
+/// The outcome a refused NT call on the leaf or on a temp answers.
+[[nodiscard]] inline WriteOutcome outcome_of_status(NTSTATUS status) noexcept {
+    switch (static_cast<unsigned long>(status)) {
+    case 0xC0000034UL: // object name not found
+    case 0xC000003AUL: // object path not found
+        return WriteOutcome::not_found;
+    case 0xC0000022UL: // access denied
+    case 0xC0000043UL: // sharing violation
+    case 0xC00000A2UL: // media write protected
+    case 0xC0000121UL: // cannot delete
+        return WriteOutcome::permission_denied;
+    case 0xC000050BUL: // reparse point encountered
+        return WriteOutcome::link;
+    case 0xC0000035UL: // object name collision
+        return WriteOutcome::exists;
+    case 0xC00000BAUL: // file is a directory
+        return WriteOutcome::not_regular;
+    case 0xC0000033UL: // object name invalid
+    case 0xC0000106UL: // name too long
+        return WriteOutcome::invalid;
+    default:
+        return WriteOutcome::io;
+    }
+}
+
+/// The POSIX judge_leaf rule. `held` keeps the attribute-only probe of a leaf that is there.
+[[nodiscard]] inline WriteOutcome judge_leaf(HANDLE parent, const std::wstring& leaf,
+                                             const HeldWriteOptions& opts,
+                                             yuzu::win::NoReparseHandle& held) {
+    using namespace yuzu::win;
+    namespace nt = yuzu::win::no_reparse_detail;
+    auto probe = open_in_dir(parent, leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nt::kFileOpen,
+                             nt::kFileOpenReparsePoint | nt::kFileSynchronousIoNonalert);
+    if (probe.status == NoReparseOpen::absent) {
+        if (opts.expect)
+            return WriteOutcome::target_changed;
+        return opts.create ? WriteOutcome::written : WriteOutcome::not_found;
+    }
+    if (probe.status != NoReparseOpen::ok)
+        return outcome_of_status(probe.nt_status);
+    held = std::move(probe.file);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(held.get(), &info))
+        return WriteOutcome::io;
+    const bool link = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    const bool plain = !link && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    if (opts.expect)
+        return plain && opts.stamp && opts.stamp(held.get()) == *opts.expect
+                   ? WriteOutcome::written
+                   : WriteOutcome::target_changed;
+    if (link)
+        return WriteOutcome::link;
+    return plain ? WriteOutcome::written : WriteOutcome::not_regular;
+}
+
+/// Writes `bytes` in chunks, the stop point read before each. `done` counts what reached the file.
+[[nodiscard]] inline WriteOutcome write_chunks(HANDLE file, std::string_view bytes,
+                                               std::chrono::steady_clock::time_point stop_at,
+                                               std::uint64_t& done) noexcept {
+    constexpr std::size_t kChunk = std::size_t{1} << 20;
+    while (done < bytes.size()) {
+        if (std::chrono::steady_clock::now() >= stop_at)
+            return WriteOutcome::not_committed;
+        const auto at = static_cast<std::size_t>(done);
+        DWORD n = 0;
+        if (!WriteFile(file, bytes.data() + at,
+                       static_cast<DWORD>(std::min(kChunk, bytes.size() - at)), &n, nullptr) ||
+            n == 0)
+            return WriteOutcome::io;
+        done += n;
+    }
+    return WriteOutcome::written;
+}
+
+/// Deletes the file behind `file` (DELETE access) unless dismissed: by handle, no name resolved.
+class DeleteGuard {
+public:
+    explicit DeleteGuard(HANDLE file) noexcept : file_(file) {}
+    DeleteGuard(const DeleteGuard&) = delete;
+    DeleteGuard& operator=(const DeleteGuard&) = delete;
+    ~DeleteGuard() {
+        if (file_ != nullptr) {
+            FILE_DISPOSITION_INFO gone{};
+            gone.DeleteFile = TRUE;
+            SetFileInformationByHandle(file_, FileDispositionInfo, &gone, sizeof(gone));
+        }
+    }
+    void dismiss() noexcept { file_ = nullptr; }
+
+private:
+    HANDLE file_;
+};
+
+/// The Windows form of the mode carry-over: the DACL of `leaf` goes onto `to` (WRITE_DAC) as it
+/// is. False when it could not be read or set.
+[[nodiscard]] inline bool carry_dacl(HANDLE parent, const std::wstring& leaf, HANDLE to) {
+    namespace nt = yuzu::win::no_reparse_detail;
+    const auto from = yuzu::win::open_in_dir(
+        parent, leaf, READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nt::kFileOpen,
+        nt::kFileOpenReparsePoint | nt::kFileSynchronousIoNonalert);
+    if (from.status != yuzu::win::NoReparseOpen::ok)
+        return false;
+    DWORD need = 0;
+    GetKernelObjectSecurity(from.file.get(), DACL_SECURITY_INFORMATION, nullptr, 0, &need);
+    if (need == 0)
+        return false;
+    std::vector<std::byte> sd(need);
+    return GetKernelObjectSecurity(from.file.get(), DACL_SECURITY_INFORMATION, sd.data(), need,
+                                   &need) &&
+           SetKernelObjectSecurity(to, DACL_SECURITY_INFORMATION, sd.data());
+}
+
+} // namespace detail
+
+/// The Windows leg of write_file_atomic_at: `parent` is a held directory HANDLE; the temp is
+/// created, written, flushed and renamed relative to it. The POSIX leg's outcomes and stop point.
+[[nodiscard]] inline HeldWrite write_file_atomic_at(void* parent, const std::string& leaf,
+                                                    std::string_view bytes,
+                                                    const HeldWriteOptions& opts = {}) {
+    namespace nt = yuzu::win::no_reparse_detail;
+    const auto name = detail::wide_leaf(leaf);
+    if (!name)
+        return {.outcome = WriteOutcome::invalid};
+    yuzu::win::NoReparseHandle old;
+    if (const auto o = detail::judge_leaf(parent, *name, opts, old); o != WriteOutcome::written)
+        return {.outcome = o};
+    if (std::chrono::steady_clock::now() >= opts.stop_at)
+        return {.outcome = WriteOutcome::not_committed};
+
+    const std::string suffix = detail::temp_suffix();
+    const std::wstring tmp = *name + L".tmp." + std::wstring(suffix.begin(), suffix.end());
+    const auto created = yuzu::win::open_in_dir(
+        parent, tmp, FILE_GENERIC_WRITE | DELETE | WRITE_DAC | SYNCHRONIZE, FILE_SHARE_READ,
+        nt::kFileCreate, nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    if (created.status != yuzu::win::NoReparseOpen::ok)
+        return {.outcome = detail::outcome_of_status(created.nt_status)};
+    const HANDLE file = created.file.get();
+    detail::DeleteGuard temp(file);
+    std::optional<WriteWarning> warning;
+    // Before the first byte, so the new file is never wider than the one it replaces.
+    if (old.get() != INVALID_HANDLE_VALUE && opts.carry_mode &&
+        !detail::carry_dacl(parent, *name, file))
+        warning.emplace().mode_reassert_failed = true;
+    std::uint64_t done = 0;
+    if (const auto o = detail::write_chunks(file, bytes, opts.stop_at, done);
+        o != WriteOutcome::written)
+        return {.outcome = o};
+    if (!FlushFileBuffers(file))
+        return {.outcome = WriteOutcome::io};
+    if (const auto o = detail::judge_leaf(parent, *name, opts, old); o != WriteOutcome::written)
+        return {.outcome = o};
+    old = {}; // a volume with no POSIX rename refuses to replace a file that is held open
+    if (std::chrono::steady_clock::now() >= opts.stop_at)
+        return {.outcome = WriteOutcome::not_committed};
+    if (const NTSTATUS s = yuzu::win::rename_in_dir(file, parent, *name); s < 0)
+        return {.outcome = detail::outcome_of_status(s)};
+    temp.dismiss();
+    if (!FlushFileBuffers(file)) // the renamed file's own metadata
+        warning = WriteWarning{{}, warning && warning->mode_reassert_failed, true};
     return {.outcome = WriteOutcome::written,
             .bytes_written = bytes.size(),
             .size = bytes.size(),
