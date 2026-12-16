@@ -372,8 +372,8 @@ std::optional<std::string> guardian_seed_baseline(IJournalStore& kv, const std::
 /// drift. A genuinely ABSENT record, a malformed one (self-heals — it was
 /// already unrecoverable), or one for a DIFFERENT fingerprint (a genuine
 /// retarget) all still write normally. A read failure on THIS (persist-side) re-
-/// read REFUSES the write and returns Failed (#9077, reversing the earlier "write
-/// anyway" decision of #8019): the seed read and this re-check both failing is
+/// read REFUSES the write and returns Failed (#9077, owner ruling 2026-12-15, reversing the
+/// earlier "write anyway" decision of #8019): the seed read and this re-check both failing is
 /// exactly the case the guard exists for, and the write that would follow is the
 /// one that can permanently replace a good record with drifted content. Nothing
 /// is lost by refusing: the Spark persister keeps a Failed capture staged and
