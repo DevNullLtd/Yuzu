@@ -38,7 +38,7 @@ across adjacent string literals (the unit tests assert the behaviour). `--selfte
 statement (a row statement from each row in turn) and appends each forbidden spelling in memory and requires
 the gate to name it.
 
-Usage: python3 -I tests/test_file_search_read_tier_tripwire.py [--selftest]
+Usage: python3 -I tests/test_stored_row_tier_tripwire.py [--selftest]
 """
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ MCP_CPP = os.path.join(SRC, "mcp_file_search_job.cpp")
 DESCRIPTIONS = os.path.join(SRC, "agent_registry.cpp")
 HINT = (" (this gate pins which stored rows are in the Forensics read tier; if the rule was legitimately "
         "changed, update docs/authz-model.md section 4 and the routed-concerns Forensics-tier row first, "
-        "then tests/test_file_search_read_tier_tripwire.py)")
+        "then tests/test_stored_row_tier_tripwire.py)")
 
 # The comment-free, whitespace-collapsed text the sibling #4990 gate already uses: one scanner, so a
 # comment that mentions a token can neither satisfy nor break a check here either.
@@ -177,9 +177,9 @@ def catalogue_rows(text: str) -> list[re.Match[str]]:
 # Spellings that must NOT occur anywhere under server/core/src (a second tier, a new audit verb).
 FORBIDDEN: list[tuple[str, str, str]] = [
     ("second-tier", r"\bTierVisibility\b|\brestricted_names\b|\bsame_securable\w*|StoredRowTier::SameSecurable",
-     "stored file_search rows have no second read tier: they use the Forensics tier"),
+     "there is one read tier: a stored row is in the Forensics tier or ordinary"),
     ("new-audit-verb", r"response\.restricted",
-     "reads of stored file_search rows audit as response.forensics.read, never a verb of their own"),
+     "reads of tiered stored rows audit as response.forensics.read, never a verb of their own"),
     ("results-reader-dot-call", r"\.read_results_page\(",
      "read_results_page is called only by the runner's `->` call: a `.` call is a second reader of job_match"),
 ]
@@ -429,7 +429,7 @@ def main() -> int:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:
         return 1
-    print("test_file_search_read_tier_tripwire: ok")
+    print("test_stored_row_tier_tripwire: ok")
     return 0
 
 

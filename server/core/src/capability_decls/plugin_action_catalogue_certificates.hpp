@@ -31,7 +31,7 @@
 /// exclusion, the same `response.forensics.read` audit row). The tier of a stored row is decided
 /// when it is read, by the plugin that wrote it. Dispatch is judged on the row's own securable, parameter escalation
 /// and gate, so none of this changes who can launch an action. There is no second read tier and no second permission
-/// check; `tests/test_file_search_read_tier_tripwire.py` pins the flag to this fragment.
+/// check; `tests/test_stored_row_tier_tripwire.py` pins the flag to this fragment.
 namespace yuzu::server::capdecls {
 
 namespace detail {

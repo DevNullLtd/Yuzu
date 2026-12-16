@@ -6767,19 +6767,19 @@ test('response store read tripwire selftest',
   timeout: 120,
 )
 
-# The stored rows of file_search stay in the EXISTING Forensics read tier through one catalogue flag:
-# no second tier, no second permission check, no new audit verb, and the flag and the plugin name are
-# read in a pinned handful of files. The self-test mutates the sources in memory and requires each
-# mutation to be named. Both also run in .github/workflows/docs-lint.yml on every PR.
-test('file_search read tier tripwire',
+# Which stored rows are in the Forensics read tier: the interaction and certificates flags, the ordinary
+# file_search rows, no second tier or audit verb, and `job_match`'s one reader. The self-test mutates the
+# sources in memory and requires each mutation to be named. Both also run in
+# .github/workflows/docs-lint.yml on every PR.
+test('stored row tier tripwire',
   _python3_test,
-  args: [files('test_file_search_read_tier_tripwire.py')],
+  args: [files('test_stored_row_tier_tripwire.py')],
   suite: 'docs',
   timeout: 30,
 )
-test('file_search read tier tripwire selftest',
+test('stored row tier tripwire selftest',
   _python3_test,
-  args: [files('test_file_search_read_tier_tripwire.py'), '--selftest'],
+  args: [files('test_stored_row_tier_tripwire.py'), '--selftest'],
   suite: 'docs',
   timeout: 60,
 )
