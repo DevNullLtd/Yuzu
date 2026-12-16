@@ -12,10 +12,11 @@
  * so the caller never holds what a job owns. The thread is detached and never joined, holds its own
  * state, logs nothing and touches no object with static storage.
  *
- * A probe with no answer inside its stall wait retires its thread: its probe is listed as stuck until
- * its query returns, and the thread is counted as parked until its job is destroyed. It ends by
- * itself and posts nothing; the next ask starts another. The parked count is capped, so a lane never
- * gathers stuck threads without limit.
+ * A probe with no answer inside its stall wait retires its thread: its probe is listed as stuck, and
+ * the thread is counted as parked until its job is destroyed. The probe is unlisted when its query
+ * returns, before the job is destroyed; a retire that lands while the job is being destroyed lists it
+ * until that destruction ends. The thread ends by itself and posts nothing; the next ask starts
+ * another. The parked count is capped, so a lane never gathers stuck threads without limit.
  */
 
 #include <algorithm>
@@ -79,7 +80,8 @@ public:
         return parked_;
     }
     /// Whether a listed probe is of the object `key` names. A probe is unlisted before its job
-    /// releases what it holds.
+    /// releases what it holds, unless the retire lands during that release: it then stays listed
+    /// until the job is destroyed.
     [[nodiscard]] bool stuck(const ProbeKey& key) const {
         const std::lock_guard lock{mutex_};
         return std::ranges::any_of(
