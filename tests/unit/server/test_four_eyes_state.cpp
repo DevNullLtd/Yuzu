@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <thread>
@@ -85,6 +86,9 @@ struct Fx {
         REQUIRE(audit.is_open());
         REQUIRE(approvals.is_open());
     }
+    std::unique_ptr<FourEyesState> make_with(FourEyesState::Options options, yuzu::MetricsRegistry* m) {
+        return std::make_unique<FourEyesState>(pool, &audit, m, std::move(options));
+    }
     std::unique_ptr<FourEyesState> make(bool flag, bool ack, yuzu::MetricsRegistry* m,
                                         FourEyesState::SteadyNowFn clock = {}) {
         return std::make_unique<FourEyesState>(
@@ -93,6 +97,46 @@ struct Fx {
             std::move(clock));
     }
 };
+
+/// Sets an environment variable for one scope (the CLI11 env path reads the process environment).
+struct ScopedEnv {
+    std::string name;
+    ScopedEnv(std::string n, const std::string& value) : name(std::move(n)) {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), value.c_str());
+#else
+        ::setenv(name.c_str(), value.c_str(), 1);
+#endif
+    }
+    ~ScopedEnv() {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), "");
+#else
+        ::unsetenv(name.c_str());
+#endif
+    }
+};
+
+/// A thread-bound refresh with a short period, so a test sees it act within a bounded wait.
+FourEyesState::Options fast_options(bool flag) {
+    FourEyesState::Options o;
+    o.flag_on = flag;
+    o.build = "test";
+    o.refresh_every = 20ms;
+    o.retry_after_failure = 20ms;
+    return o;
+}
+
+/// Polls up to five seconds for the state to enforce.
+bool enforces_within_5s(FourEyesState& s) {
+    const auto deadline = Clock::now() + 5s;
+    while (Clock::now() < deadline) {
+        if (s.mode() == FourEyesMode::Enforcing)
+            return true;
+        std::this_thread::sleep_for(10ms);
+    }
+    return s.mode() == FourEyesMode::Enforcing;
+}
 
 } // namespace
 
@@ -121,6 +165,19 @@ TEST_CASE("four-eyes state: the enforcing rule and its stale bound", "[server][f
     CHECK(decide_four_eyes_mode(false, false, std::nullopt, stale) == FourEyesMode::StateUnknown);
     CHECK(FourEyesState::kRefreshEvery == 60s);
     CHECK(FourEyesState::kStaleAfter == 180s);
+    CHECK(FourEyesState::kRetryAfterFailure == 10s);
+}
+
+TEST_CASE("four-eyes state: the wait before the next read", "[server][four_eyes]") {
+    // (last read ok, refresh_every, retry_after_failure)
+    CHECK(decide_next_wait(true, 60s, 10s) == 60s);
+    CHECK(decide_next_wait(false, 60s, 10s) == 10s);
+    // The retry period is never longer than the normal one.
+    CHECK(decide_next_wait(false, 5s, 10s) == 5s);
+    CHECK(decide_next_wait(true, 5s, 10s) == 5s);
+    FourEyesState::Options defaults;
+    CHECK(defaults.refresh_every == 60s);
+    CHECK(defaults.retry_after_failure == 10s);
 }
 
 TEST_CASE("four-eyes state: flag names, env spellings and defaults", "[server][four_eyes]") {
@@ -150,6 +207,29 @@ TEST_CASE("four-eyes state: flag names, env spellings and defaults", "[server][f
         CHECK(c.four_eyes_mandatory);
         CHECK(c.four_eyes_acknowledge_disable);
     }
+}
+
+TEST_CASE("four-eyes state: an environment value of 0 or false leaves the flag off, 1 turns it on",
+          "[server][four_eyes]") {
+    const auto parse_with_env = [](const std::string& value) {
+        ScopedEnv mandatory{std::string(kFourEyesMandatoryEnv), value};
+        ScopedEnv acknowledge{std::string(kFourEyesAcknowledgeDisableEnv), value};
+        CLI::App app;
+        Config c;
+        register_four_eyes_options(app, c);
+        const char* argv[] = {"yuzu-server"};
+        app.parse(1, argv);
+        return std::pair{c.four_eyes_mandatory, c.four_eyes_acknowledge_disable};
+    };
+    for (const char* off : {"0", "false"}) {
+        INFO("value=" << off);
+        const auto [mandatory, acknowledge] = parse_with_env(off);
+        CHECK_FALSE(mandatory);
+        CHECK_FALSE(acknowledge);
+    }
+    const auto [mandatory, acknowledge] = parse_with_env("1");
+    CHECK(mandatory);
+    CHECK(acknowledge);
 }
 
 TEST_CASE("four-eyes state: flag on writes the row and one critical audit row, once",
@@ -335,4 +415,157 @@ TEST_CASE("four-eyes state: no audit store means no transition", "[pg][store][fo
     REQUIRE_FALSE(s.boot().has_value()); // the flag is on, so it serves and enforces
     CHECK(s.mode() == FourEyesMode::Enforcing);
     CHECK(row_state(fx.pool) == "<none>");
+}
+
+TEST_CASE("four-eyes state: transition answers Changed, AlreadySet or Failed",
+          "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    yuzu::MetricsRegistry m;
+    auto s = fx.make(false, false, &m);
+    // An absent row already reads as off.
+    CHECK(s->transition(false, "test") == FourEyesTransitionResult::AlreadySet);
+    CHECK(row_state(fx.pool) == "<none>");
+    CHECK(audit_rows(fx.pool, "four_eyes.disabled") == 0);
+    CHECK(s->transition(true, "test") == FourEyesTransitionResult::Changed);
+    CHECK(row_state(fx.pool) == "true");
+    CHECK(s->transition(true, "test") == FourEyesTransitionResult::AlreadySet);
+    CHECK(audit_rows(fx.pool, "four_eyes.enabled") == 1);
+    CHECK(s->transition(false, "test") == FourEyesTransitionResult::Changed);
+    CHECK(row_state(fx.pool) == "false");
+    CHECK(s->transition(false, "test") == FourEyesTransitionResult::AlreadySet);
+    // AlreadySet and Changed both leave the in-memory view in step with the row.
+    CHECK(s->mode() == FourEyesMode::StateUnknown); // no read has ever succeeded on this object
+    // A failed audit row is a Failed transition and the row is unchanged.
+    exec(fx.pool, "CREATE FUNCTION audit_store.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                  "$$BEGIN IF NEW.action = 'four_eyes.enabled' THEN RAISE EXCEPTION 'refused'; "
+                  "END IF; RETURN NEW; END$$");
+    exec(fx.pool, "CREATE TRIGGER yuzu_test_refuse BEFORE INSERT ON audit_store.audit_events "
+                  "FOR EACH ROW EXECUTE FUNCTION audit_store.yuzu_test_refuse()");
+    CHECK(s->transition(true, "test") == FourEyesTransitionResult::Failed);
+    CHECK(row_state(fx.pool) == "false");
+    // No audit store at all is Failed too.
+    FourEyesState none{fx.pool, nullptr, nullptr, FourEyesState::Options{}};
+    CHECK(none.transition(true, "test") == FourEyesTransitionResult::Failed);
+}
+
+TEST_CASE("four-eyes state: a failed enable audit row at boot still serves and enforces, and the "
+          "next refresh turns the row on",
+          "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    exec(fx.pool, "CREATE FUNCTION audit_store.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                  "$$BEGIN IF NEW.action = 'four_eyes.enabled' THEN RAISE EXCEPTION 'refused'; "
+                  "END IF; RETURN NEW; END$$");
+    exec(fx.pool, "CREATE TRIGGER yuzu_test_refuse BEFORE INSERT ON audit_store.audit_events "
+                  "FOR EACH ROW EXECUTE FUNCTION audit_store.yuzu_test_refuse()");
+    yuzu::MetricsRegistry m;
+    auto s = fx.make(true, false, &m);
+    CHECK_FALSE(s->boot().has_value()); // serves
+    CHECK(s->mode() == FourEyesMode::Enforcing);
+    CHECK(row_state(fx.pool) == "<none>");
+    CHECK(audit_rows(fx.pool, "four_eyes.enabled") == 0);
+    CHECK(critical_count(m, FourEyesCriticalEvent::Enabled) == 0);
+    // The audit store recovers; the next refresh writes the row and its one audit row.
+    exec(fx.pool, "DROP TRIGGER yuzu_test_refuse ON audit_store.audit_events");
+    s->refresh();
+    CHECK(row_state(fx.pool) == "true");
+    CHECK(audit_rows(fx.pool, "four_eyes.enabled") == 1);
+    CHECK(critical_count(m, FourEyesCriticalEvent::Enabled) == 1);
+    s->refresh();
+    CHECK(audit_rows(fx.pool, "four_eyes.enabled") == 1);
+}
+
+TEST_CASE("four-eyes state: a failed read says why, in one bounded line", "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    auto s = fx.make(false, false, nullptr);
+    const auto good = s->read_row();
+    CHECK(good.readable);
+    CHECK(good.error.empty());
+    exec(fx.pool, "ALTER TABLE approval_manager.four_eyes_state RENAME TO yuzu_test_hidden");
+    const auto bad = s->read_row();
+    REQUIRE_FALSE(bad.readable);
+    CHECK_FALSE(bad.error.empty());
+    CHECK(bad.error.find('\n') == std::string::npos);
+    CHECK(bad.error.size() <= 200);
+    // The boot refusal carries it.
+    const auto refusal = s->boot();
+    REQUIRE(refusal.has_value());
+    CHECK(refusal->find("could not be read (") != std::string::npos);
+    CHECK(refusal->find("four_eyes_state") != std::string::npos);
+}
+
+TEST_CASE("four-eyes state: start and stop are idempotent and restartable", "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    auto other = fx.make(true, false, nullptr);
+    auto s = fx.make_with(fast_options(false), nullptr);
+    REQUIRE_FALSE(s->boot().has_value());
+    s->stop(); // stop before start: nothing to join
+    s->start();
+    s->start(); // a second start does nothing
+    s->stop();
+    s->stop(); // a second stop does nothing
+    CHECK(s->mode() == FourEyesMode::NotEnforcing);
+    // Restart after stop: the thread runs again and reads the row.
+    REQUIRE_FALSE(other->boot().has_value()); // the row is now on
+    s->start();
+    CHECK(enforces_within_5s(*s));
+    s->stop();
+}
+
+TEST_CASE("four-eyes state: the destructor joins a running thread", "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    auto s = fx.make_with(fast_options(false), nullptr);
+    REQUIRE_FALSE(s->boot().has_value());
+    s->start();
+    s.reset(); // must return, with the thread joined (a missed join would terminate the process)
+    SUCCEED();
+}
+
+TEST_CASE("four-eyes state: the thread re-reads the row and picks up another server's turn-on",
+          "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    auto s = fx.make_with(fast_options(false), nullptr);
+    REQUIRE_FALSE(s->boot().has_value());
+    CHECK(s->mode() == FourEyesMode::NotEnforcing);
+    s->start();
+    auto other = fx.make(true, false, nullptr);
+    REQUIRE_FALSE(other->boot().has_value());
+    CHECK(enforces_within_5s(*s));
+    s->stop();
+}
+
+TEST_CASE("four-eyes state: after a failed read the thread retries on the short period",
+          "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    // The normal period is an hour, the retry period 20 ms: only the retry period can make the
+    // thread read again within the test.
+    auto options = fast_options(false);
+    options.refresh_every = std::chrono::hours{1};
+    auto s = fx.make_with(options, nullptr);
+    REQUIRE_FALSE(s->boot().has_value());
+    exec(fx.pool, "ALTER TABLE approval_manager.four_eyes_state RENAME TO yuzu_test_hidden");
+    s->refresh(); // a failed read: the thread's next wait is the retry period
+    exec(fx.pool, "ALTER TABLE approval_manager.yuzu_test_hidden RENAME TO four_eyes_state");
+    auto other = fx.make(true, false, nullptr);
+    REQUIRE_FALSE(other->boot().has_value());
+    CHECK(s->mode() == FourEyesMode::NotEnforcing); // not read yet
+    s->start();
+    CHECK(enforces_within_5s(*s));
+    s->stop();
+}
+
+TEST_CASE("four-eyes state: a refresh after stop writes nothing", "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    auto s = fx.make(true, false, nullptr);
+    s->stop(); // a stop was requested: a refresh that is already running must not start a write
+    s->refresh();
+    CHECK(row_state(fx.pool) == "<none>");
+    CHECK(audit_rows(fx.pool, "four_eyes.enabled") == 0);
 }

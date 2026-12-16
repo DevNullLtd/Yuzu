@@ -13,29 +13,35 @@
 /// rolls the whole transaction back, so the row keeps its old value. Counters move only after the
 /// commit. Two servers starting at once therefore leave one value and one audit row.
 ///
-/// BOOT (`boot()`, the pure rule is `decide_four_eyes_boot`):
-///   * the row cannot be read: refuse to start;
+/// BOOT (`boot()`, the pure rule is `decide_four_eyes_boot`; the server constructor calls it
+/// right after the approval store opens, and the refresh thread is started later, in `run()`):
+///   * the row cannot be read: refuse to start (the message carries the database error);
 ///   * own flag on: serve; turn the row on first if it is off or absent (`four_eyes.enabled`). If
 ///     that transaction fails the server still serves and enforces (its own flag is on) and the
 ///     next refresh tries again;
 ///   * own flag off, row on: refuse to start, naming `--four-eyes-acknowledge-disable`; with that
 ///     option turn the row off (`four_eyes.disabled`) before serving, and if that transaction
-///     fails (the audit row included) refuse to start with the row still on;
+///     fails (the audit row included) refuse to start: the turn-off did not complete, its commit
+///     outcome may be unknown (a failure at the commit itself cannot tell), and a restart reads
+///     the state again;
 ///   * own flag off, row off or absent: serve (the acknowledge option does nothing).
 ///
 /// ENFORCING (`mode()`, lock-free): own flag on, OR the last successful read said on, OR the
-/// state is unknown. Unknown means the own flag is off and no read has succeeded for more than
-/// `kStaleAfter` (180 s): the chokepoint then refuses with `four_eyes_state_unknown` until a read
-/// succeeds. The background refresh re-reads the row every `kRefreshEvery` (60 s). Stated
-/// residual: for up to 180 s of failed reads a server keeps acting on a last-known "off"; one
-/// server is the supported shape (ADR-1009 ruling N2 A).
+/// state is unknown. Unknown means the own flag is off and either no read has ever succeeded
+/// (`mode()` answers it at once) or no read has succeeded for more than `kStaleAfter` (180 s):
+/// the chokepoint then refuses with `four_eyes_state_unknown` until a read succeeds. The
+/// background refresh re-reads the row every `kRefreshEvery` (60 s), and every
+/// `kRetryAfterFailure` (10 s) while the last read failed. Stated residual: for up to 180 s of
+/// failed reads a server keeps acting on a last-known "off"; one server is the supported shape
+/// (ADR-1009 ruling N2 A).
 ///
 /// NOT a leader-driven claim (fenced leader election row): every server reads the row; only boot
 /// and the flag-on refresh write it, each under the transaction above.
 ///
 /// Gauges: `yuzu_four_eyes_mandatory` (1 while `mode()` enforces), `yuzu_four_eyes_state_mismatch`
-/// (1 while the own flag differs from the last row read), `yuzu_four_eyes_state_stale` (seconds
-/// since the last successful read). Set at boot and at every refresh.
+/// (1 while the own flag differs from the last row read; before any read the last row counts as
+/// off), `yuzu_four_eyes_state_stale` (seconds since the last successful read, -1 before the
+/// first one). Set at boot and at every refresh.
 
 #include <atomic>
 #include <chrono>
@@ -99,9 +105,22 @@ decide_four_eyes_mode(bool flag_on, bool last_row_on,
     return FourEyesMode::NotEnforcing;
 }
 
-/// One read of the row. `readable == false` is a failed read; a readable absent row is off.
+/// How long the refresh thread waits before its next read. Pure, so the rule is a table test:
+/// the normal period while the last read succeeded, the shorter retry period (never longer than
+/// the normal one) while it failed.
+[[nodiscard]] constexpr std::chrono::steady_clock::duration
+decide_next_wait(bool last_read_ok, std::chrono::steady_clock::duration refresh_every,
+                 std::chrono::steady_clock::duration retry_after_failure) noexcept {
+    if (last_read_ok)
+        return refresh_every;
+    return retry_after_failure < refresh_every ? retry_after_failure : refresh_every;
+}
+
+/// One read of the row. `readable == false` is a failed read (`error` then says why, on one
+/// line, bounded); a readable absent row is off.
 struct FourEyesRowRead {
     bool readable{false};
+    std::string error;
     bool present{false};
     bool enforcing{false};
     std::int64_t since_ms{0};
@@ -119,6 +138,7 @@ class FourEyesState {
 public:
     static constexpr std::chrono::seconds kRefreshEvery{60};
     static constexpr std::chrono::seconds kStaleAfter{180};
+    static constexpr std::chrono::seconds kRetryAfterFailure{10};
 
     struct Options {
         bool flag_on{false};
@@ -126,6 +146,8 @@ public:
         std::string build; ///< recorded in the row and the audit detail
         std::chrono::steady_clock::duration refresh_every{kRefreshEvery};
         std::chrono::steady_clock::duration stale_after{kStaleAfter};
+        /// The wait before the next read while the last read failed (see `decide_next_wait`).
+        std::chrono::steady_clock::duration retry_after_failure{kRetryAfterFailure};
     };
     using SteadyNowFn = std::function<std::chrono::steady_clock::time_point()>;
 
@@ -146,8 +168,10 @@ public:
     /// thread and by tests.
     void refresh();
 
-    /// Starts / stops the background refresh thread (every `refresh_every`). `stop` joins and is
-    /// idempotent; the destructor calls it.
+    /// Starts / stops the background refresh thread (every `refresh_every`, or
+    /// `retry_after_failure` while the last read failed). `start` does nothing when the thread
+    /// is already running. `stop` joins, is idempotent and may be called before `start`; the
+    /// destructor calls it. The server starts the thread in `run()`, never in its constructor.
     void start();
     void stop();
 
@@ -163,6 +187,7 @@ public:
 
 private:
     void record_read(const FourEyesRowRead& r);
+    [[nodiscard]] bool stop_was_requested();
     void publish_gauges();
 
     pg::PgPool& pool_;
@@ -172,6 +197,8 @@ private:
     SteadyNowFn steady_now_;
 
     std::atomic<bool> last_row_on_{false};
+    /// Whether the last read succeeded (the thread's wait selection). True until one fails.
+    std::atomic<bool> last_read_ok_{true};
     /// Whether any read has succeeded, and the steady_clock ticks of the last one.
     std::atomic<bool> ever_ok_{false};
     std::atomic<std::int64_t> last_ok_ticks_{0};

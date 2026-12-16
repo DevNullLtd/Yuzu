@@ -2,9 +2,13 @@
 
 #include <spdlog/spdlog.h>
 
+#include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp>
 
+#include <algorithm>
+
 #include "audit_store.hpp"
+#include "background_jobs.hpp" // YUZU_ASSERT_BACKGROUND_JOB
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "server_four_eyes_options.hpp" // the flag names in the refusal message
@@ -32,10 +36,31 @@ constexpr const char* kUpsertSql =
 
 constexpr const char* kSystemPrincipal = "system:four-eyes";
 
+/// Statement timeouts of a transition, set first inside its transaction (SET LOCAL), so a held
+/// lock or a stuck statement cannot pin the connection or the refresh thread for long.
+constexpr const char* kLockTimeoutSql = "SET LOCAL lock_timeout = '5s'";
+constexpr const char* kStatementTimeoutSql = "SET LOCAL statement_timeout = '10s'";
+
+/// The longest database error kept in a refusal or warning line.
+constexpr std::size_t kMaxErrorChars = 200;
+
+/// One line, folded and bounded: the database error as it is written into a log line and into
+/// the boot refusal.
+std::string one_line_error(std::string_view raw) {
+    std::string out = yuzu::log_key_token(raw);
+    if (out.size() > kMaxErrorChars)
+        out.resize(kMaxErrorChars);
+    return out;
+}
+
 FourEyesRowRead parse_row(const pg::PgResult& r) {
     FourEyesRowRead out;
-    if (!r.ok())
+    if (!r.ok()) {
+        const char* msg = PQresultErrorMessage(r.get());
+        out.error = one_line_error(msg != nullptr && msg[0] != '\0' ? std::string_view(msg)
+                                                                    : std::string_view(PQresStatus(r.status())));
         return out;
+    }
     out.readable = true;
     if (PQntuples(r.get()) == 0)
         return out;
@@ -77,8 +102,11 @@ FourEyesState::~FourEyesState() { stop(); }
 
 FourEyesRowRead FourEyesState::read_row() {
     auto lease = pool_.try_acquire_for(kAcquireTimeout);
-    if (!lease)
-        return {};
+    if (!lease) {
+        FourEyesRowRead out;
+        out.error = "no database connection within " + std::to_string(kAcquireTimeout.count()) + " ms";
+        return out;
+    }
     return parse_row(pg::exec_params(lease.get(), kSelectSql, std::vector<std::string>{}));
 }
 
@@ -92,6 +120,9 @@ FourEyesTransitionResult FourEyesState::transition(bool to_on, std::string_view 
     bool already = false;
     std::string previous = "absent";
     const bool committed = pool_.with_txn_for(kAcquireTimeout, [&](PGconn* conn) {
+        if (!pg::exec_params(conn, kLockTimeoutSql, std::vector<std::string>{}).ok() ||
+            !pg::exec_params(conn, kStatementTimeoutSql, std::vector<std::string>{}).ok())
+            return false;
         if (!pg::exec_params(conn, kLockSql, std::vector<std::string>{}).ok())
             return false;
         const auto row = parse_row(pg::exec_params(conn, kSelectSql, std::vector<std::string>{}));
@@ -122,8 +153,11 @@ FourEyesTransitionResult FourEyesState::transition(bool to_on, std::string_view 
                       to_on ? "on" : "off");
         return FourEyesTransitionResult::Failed;
     }
-    if (already)
+    if (already) {
+        // The row was read under the lock: it already holds the target (an absent row reads off).
+        last_row_on_.store(to_on, std::memory_order_release);
         return FourEyesTransitionResult::AlreadySet;
+    }
     count_four_eyes_critical_committed(*audit_, metrics_, event);
     last_row_on_.store(to_on, std::memory_order_release);
     spdlog::warn("four-eyes: durable state turned {} (previous={}, changed_by={})",
@@ -132,6 +166,7 @@ FourEyesTransitionResult FourEyesState::transition(bool to_on, std::string_view 
 }
 
 void FourEyesState::record_read(const FourEyesRowRead& r) {
+    last_read_ok_.store(r.readable, std::memory_order_release);
     if (!r.readable)
         return;
     last_row_on_.store(r.present && r.enforcing, std::memory_order_release);
@@ -173,7 +208,7 @@ std::optional<std::string> FourEyesState::boot() {
     switch (decision) {
     case FourEyesBootDecision::RefuseUnreadable:
         refusal = "four-eyes: the durable four-eyes state (approval_manager.four_eyes_state) could "
-                  "not be read; refusing to start";
+                  "not be read (" + r.error + "); refusing to start";
         break;
     case FourEyesBootDecision::RefuseRowOn:
         refusal = "four-eyes: the database records four-eyes as ON (since_ms=" +
@@ -188,7 +223,8 @@ std::optional<std::string> FourEyesState::boot() {
         if (transition(false, "boot:acknowledge-disable") == FourEyesTransitionResult::Failed) {
             refusal = "four-eyes: " + std::string(kFourEyesAcknowledgeDisableFlag) +
                       " was given but turning the durable state off (with its critical audit "
-                      "row) failed; the state stays ON and this server refuses to start";
+                      "row) did not complete, and its commit outcome may be unknown; this server "
+                      "refuses to start, and a restart reads the state again";
         }
         break;
     case FourEyesBootDecision::TurnOn:
@@ -215,13 +251,22 @@ void FourEyesState::refresh() {
     const auto r = read_row();
     record_read(r);
     if (!r.readable) {
-        spdlog::warn("four-eyes: reading the durable four-eyes state failed; the last value read "
-                     "is kept for at most {} s, then this server enforces",
+        spdlog::warn("four-eyes: reading the durable four-eyes state failed ({}); the last value "
+                     "read is kept for at most {} s, then this server enforces",
+                     r.error,
                      std::chrono::duration_cast<std::chrono::seconds>(options_.stale_after).count());
     } else if (options_.flag_on && !(r.present && r.enforcing)) {
-        (void)transition(true, "refresh:four-eyes-mandatory");
+        // A stop that arrived while the read ran must not start a write that ~ServerImpl then
+        // has to wait for (the join in stop() is still ahead of the store teardown).
+        if (!stop_was_requested())
+            (void)transition(true, "refresh:four-eyes-mandatory");
     }
     publish_gauges();
+}
+
+bool FourEyesState::stop_was_requested() {
+    std::lock_guard lk(thread_mu_);
+    return stop_requested_;
 }
 
 void FourEyesState::start() {
@@ -232,10 +277,14 @@ void FourEyesState::start() {
     thread_ = std::thread([this] {
         std::unique_lock lk(thread_mu_);
         while (!stop_requested_) {
-            if (thread_cv_.wait_for(lk, options_.refresh_every, [this] { return stop_requested_; }))
+            // The normal period, or the shorter one while the last read failed.
+            const auto wait = decide_next_wait(last_read_ok_.load(std::memory_order_acquire),
+                                               options_.refresh_every, options_.retry_after_failure);
+            if (thread_cv_.wait_for(lk, wait, [this] { return stop_requested_; }))
                 break;
             lk.unlock();
             try {
+                YUZU_ASSERT_BACKGROUND_JOB("four_eyes_state.refresh"); // WS-10 ReplicaSafe (per-replica)
                 refresh();
             } catch (const std::exception& e) {
                 spdlog::error("four-eyes: refresh threw: {}", e.what());
@@ -248,13 +297,18 @@ void FourEyesState::start() {
 }
 
 void FourEyesState::stop() {
+    // Take the thread out under the lock and join the local outside it: two concurrent stops (the
+    // server's stop() and the destructor) never join one std::thread twice, and the thread itself
+    // takes thread_mu_ inside refresh() and the wait, so a join under the lock could not finish.
+    std::thread to_join;
     {
         std::lock_guard lk(thread_mu_);
         stop_requested_ = true;
+        to_join = std::move(thread_);
     }
     thread_cv_.notify_all();
-    if (thread_.joinable())
-        thread_.join();
+    if (to_join.joinable())
+        to_join.join();
 }
 
 } // namespace yuzu::server

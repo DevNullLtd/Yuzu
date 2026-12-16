@@ -8268,10 +8268,10 @@ public:
                         .acknowledge_disable = cfg_.four_eyes_acknowledge_disable,
                         .build = std::string(yuzu::kFullVersionString),
                     });
+                // Only the boot runs here. The refresh thread starts in run(), past every
+                // fail-closed check, so a constructor that fails later never has to join it.
                 if (four_eyes_state_->boot())
                     startup_failed_ = true;
-                else
-                    four_eyes_state_->start();
                 legacy_sqlite_probe::warn_if_legacy_rows(cfg_.db_dir() / "instructions.db",
                                                          "ApprovalManager", {"approvals"});
                 // #6062: a precondition denial is counted and audited at the store, for
@@ -11332,6 +11332,28 @@ public:
         // the stop_requested_ read and the assignment, leaving a joinable thread that borrows
         // audit_store_ and metrics_. Under the lock either stop() has not begun (it will join the
         // thread) or it has finished (skip). The thread never takes lifecycle_mu_.
+        //
+        // Four-eyes P1: the state refresh thread starts here for the same reason (it borrows
+        // pg_pool_ and audit_store_; ReplicaSafe, background_jobs.hpp `four_eyes_state.refresh`).
+        // Its state was booted in the constructor; the thread is not started when startup failed.
+        {
+            std::lock_guard<std::mutex> life(lifecycle_mu_);
+            if (four_eyes_state_ && !startup_failed_ && !teardown_complete_ &&
+                !stop_requested_.load(std::memory_order_acquire)) {
+                try {
+                    four_eyes_state_->start();
+                } catch (const std::exception& e) {
+                    // Fails closed: with no refresh a server whose own flag is off reads the row
+                    // once (at boot) and then enforces after kStaleAfter (four_eyes_state.hpp).
+                    spdlog::error("four-eyes: could not start the state refresh thread ({}); this "
+                                  "server will enforce four-eyes once its last read is older than "
+                                  "{} s. Restart it once the thread limit is fixed.",
+                                  ::yuzu::log_key_token(e.what()),
+                                  std::chrono::duration_cast<std::chrono::seconds>(
+                                      FourEyesState::kStaleAfter).count());
+                }
+            }
+        }
         {
             std::lock_guard<std::mutex> life(lifecycle_mu_);
             if (!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
@@ -28144,10 +28166,12 @@ private:
     std::atomic<pg::CollationGate> collation_gate_{pg::kInitialCollationGate};
     /// Four-eyes P1 (ADR-1009): the durable four-eyes state and the enforcing decision every
     /// dispatch reads through `four_eyes_mode()`. Declared after pg_pool_ (which it borrows) and
-    /// before every dispatching borrower. Its refresh thread also uses audit_store_ (declared
-    /// later), so stop() stops it before any store is torn down. Built and booted right after the
-    /// approval store opens (its table is that store's migration v5); null until then, and null
-    /// reads as `StateUnknown` (enforce), never as off.
+    /// before every dispatching borrower. Built and booted (`boot()`, one read and at most one
+    /// write) in the constructor right after the approval store opens (its table is that store's
+    /// migration v5); null until then, and null reads as `StateUnknown` (enforce), never as off.
+    /// Its refresh thread is started in run() (under lifecycle_mu_, not when startup failed) and
+    /// uses audit_store_ (declared later), so stop() joins it before any store is torn down; the
+    /// constructor never starts it.
     std::unique_ptr<FourEyesState> four_eyes_state_;
     /// The bulk device-CI read's concurrency cap (#7949/#7951, bulk_read_slots.hpp): ONE instance
     /// shared by `hardware_routes_` (`Deps::ci_read_slots`) and `mcp_server_`

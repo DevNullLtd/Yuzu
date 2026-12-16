@@ -13,7 +13,10 @@ shape. A production call that forgot the argument would silently never enforce. 
      quarantine reconciler's closure `quarantine_replay_dispatch_fn` in server.cpp, and the
      reconciler's `.dispatch_fn` is that closure (the reference sites that only read it, four_eyes_gate.hpp
      and agent_registry.hpp, are named);
-  3. `four_eyes_mode()` never reads a null state as off.
+  3. `four_eyes_mode()` never reads a null state as off;
+  4. `four_eyes_state_->start()` is called exactly once in server.cpp and that call is inside the
+     body of `ServerImpl::run()`, never in the constructor (a thread started there can outlive
+     the stores it borrows when a later constructor step throws).
 
 Code only: comments and string contents are masked (cpp_lex_helper.code_only), so a name in a
 comment cannot satisfy a pin. Best effort: a macro, an alias or a call through a function pointer
@@ -81,6 +84,26 @@ def top_level_args(args: str) -> list[str]:
 _MODE_ARG = re.compile(r"four_eyes_mode\s*\(\s*\)")
 
 
+def matching_brace(code: str, open_idx: int) -> int:
+    """Index of the '}' that closes the '{' at open_idx (masked code), or -1."""
+    depth, i = 0, open_idx
+    while i < len(code):
+        c = code[i]
+        if c == "'" and (i == 0 or not code[i - 1].isalnum()):
+            m = _CHAR_LITERAL.match(code, i)
+            if m:
+                i = m.end()
+                continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
 def check(sources: dict[str, str]) -> list[str]:
     errs: list[str] = []
     calls = 0
@@ -127,6 +150,13 @@ def check(sources: dict[str, str]) -> list[str]:
     if not re.search(r"four_eyes_state_\s*\?\s*four_eyes_state_\s*->\s*mode\s*\(\s*\)\s*:"
                      r"\s*yuzu::server::FourEyesMode::StateUnknown", server):
         errs.append("server.cpp: four_eyes_mode() must read a null state as FourEyesMode::StateUnknown")
+    starts = [m.start() for m in re.finditer(r"\bfour_eyes_state_\s*->\s*start\s*\(\s*\)", server)]
+    run_m = re.search(r"\bvoid\s+run\s*\(\s*\)\s*override\s*\{", server)
+    run_end = matching_brace(server, run_m.end() - 1) if run_m else -1
+    if len(starts) != 1:
+        errs.append(f"server.cpp: four_eyes_state_->start() must be called exactly once, found {len(starts)}")
+    elif not run_m or run_end < 0 or not (run_m.end() < starts[0] < run_end):
+        errs.append("server.cpp: four_eyes_state_->start() must be inside ServerImpl::run(), not the constructor")
     return errs
 
 
@@ -186,6 +216,19 @@ def selftest(real: dict[str, str]) -> list[str]:
         "        four_eyes_mode() /* trailing comment */);\n}\n")
     if check(mutated(good_tail)):
         fails.append("self-test: a correct last argument with a trailing comment was reported")
+    ctor_start = srv.replace(
+        "if (four_eyes_state_->boot())\n                    startup_failed_ = true;",
+        "if (four_eyes_state_->boot())\n                    startup_failed_ = true;\n                else\n"
+        "                    four_eyes_state_->start();", 1)
+    if ctor_start == srv:
+        fails.append("self-test: mutation 'start in the constructor' did not apply")
+    elif not check(mutated(ctor_start)):
+        fails.append("self-test: a second start() in the constructor was not reported")
+    moved = srv.replace("four_eyes_state_->start();", "four_eyes_state_->stop();", 1)
+    if moved == srv:
+        fails.append("self-test: mutation 'no start' did not apply")
+    elif not check(mutated(moved)):
+        fails.append("self-test: a missing start() was not reported")
     quiet = srv + "\n// classify_and_authorize_dispatch(x) StoredContainmentReplay\nconst char* s = \"StoredContainmentReplay\";\n"
     if check(mutated(quiet)):
         fails.append("self-test: a comment or a string was reported")
