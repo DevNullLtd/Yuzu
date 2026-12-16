@@ -56,45 +56,45 @@
 #include "capability_decls/plugin_action_catalogue_virtualization.hpp"
 #include "capability_decls/plugin_action_catalogue_windows_optional_features.hpp"
 
-#define YUZU_ALL_CAPABILITY_FRAGMENTS                                                              \
-    ::yuzu::server::capdecls::core_dispatch_capabilities(),                                        \
-        ::yuzu::server::capdecls::plugin_action_catalogue_a(),                                     \
-        ::yuzu::server::capdecls::plugin_action_catalogue_b(),                                     \
-        ::yuzu::server::capdecls::plugin_action_catalogue_c(),                                     \
-        ::yuzu::server::capdecls::plugin_action_catalogue_d(),                                     \
-        ::yuzu::server::capdecls::plugin_action_catalogue_content_dist(),                          \
-        ::yuzu::server::capdecls::plugin_action_catalogue_disk_actions(),                          \
-        ::yuzu::server::capdecls::plugin_action_catalogue_filesystem_posture(),                    \
-        ::yuzu::server::capdecls::plugin_action_catalogue_power_health(),                          \
-        ::yuzu::server::capdecls::plugin_action_catalogue_autoruns(),                              \
-        ::yuzu::server::capdecls::plugin_action_catalogue_app_usage(),                             \
-        ::yuzu::server::capdecls::plugin_action_catalogue_execution_artifacts(),                   \
-        ::yuzu::server::capdecls::plugin_action_catalogue_windows_optional_features(),             \
-        ::yuzu::server::capdecls::plugin_action_catalogue_peripherals(),                           \
-        ::yuzu::server::capdecls::plugin_action_catalogue_san_inventory(),                         \
-        ::yuzu::server::capdecls::plugin_action_catalogue_imprint(),                               \
-        ::yuzu::server::capdecls::plugin_action_catalogue_printing(),                              \
-        ::yuzu::server::capdecls::plugin_action_catalogue_browser_policy(),                        \
-        ::yuzu::server::capdecls::plugin_action_catalogue_update_source_trust(),                   \
-        ::yuzu::server::capdecls::plugin_action_catalogue_app_control(),                           \
-        ::yuzu::server::capdecls::plugin_action_catalogue_firmware_posture(),                      \
-        ::yuzu::server::capdecls::plugin_action_catalogue_components(),                            \
-        ::yuzu::server::capdecls::plugin_action_catalogue_runtimes(),                              \
-        ::yuzu::server::capdecls::plugin_action_catalogue_platform_security(),                     \
-        ::yuzu::server::capdecls::plugin_action_catalogue_browser_inventory(),                     \
-        ::yuzu::server::capdecls::plugin_action_catalogue_local_security_policy(),                 \
-        ::yuzu::server::capdecls::plugin_action_catalogue_privacy_permissions(),                   \
-        ::yuzu::server::capdecls::plugin_action_catalogue_system_hardening(),                      \
-        ::yuzu::server::capdecls::plugin_action_catalogue_pkg_inventory(),                         \
-        ::yuzu::server::capdecls::plugin_action_catalogue_mgmt_posture(),                          \
-        ::yuzu::server::capdecls::plugin_action_catalogue_shares(),                                \
-        ::yuzu::server::capdecls::plugin_action_catalogue_virtualization(),                        \
-        ::yuzu::server::capdecls::plugin_action_catalogue_remote_access_audit(),                   \
-        ::yuzu::server::capdecls::plugin_action_catalogue_process_introspect(),                    \
-        ::yuzu::server::capdecls::plugin_action_catalogue_files(),                                 \
-        ::yuzu::server::capdecls::plugin_action_catalogue_interaction(),                           \
-        ::yuzu::server::capdecls::plugin_action_catalogue_middleware(),                            \
-        ::yuzu::server::capdecls::plugin_action_catalogue_certificates()
+#define YUZU_ALL_CAPABILITY_FRAGMENTS \
+    ::yuzu::server::capdecls::core_dispatch_capabilities(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_a(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_b(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_c(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_d(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_content_dist(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_disk_actions(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_filesystem_posture(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_power_health(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_autoruns(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_app_usage(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_execution_artifacts(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_windows_optional_features(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_peripherals(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_san_inventory(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_imprint(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_printing(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_browser_policy(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_update_source_trust(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_app_control(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_firmware_posture(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_components(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_runtimes(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_platform_security(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_browser_inventory(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_local_security_policy(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_privacy_permissions(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_system_hardening(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_pkg_inventory(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_mgmt_posture(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_shares(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_virtualization(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_remote_access_audit(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_process_introspect(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_files(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_interaction(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_middleware(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_certificates()
 
 // An overflow of CommandCapabilityRegistry::kMaxSources is otherwise only a boot-time throw, and
 // two PRs that each add a fragment off one dev tip must not jointly reach the ceiling. Keeping two

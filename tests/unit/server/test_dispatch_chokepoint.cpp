@@ -867,15 +867,15 @@ TEST_CASE("finalize_classified_command: a covered row carries the server's appro
     const std::unordered_map<std::string, std::string> typed{{"root", "/data"},
                                                              {"approval_binding", "attacker"}};
 
-    auto bound = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b1", typed, {},
-                                             0, 0, {}, {}, {}, kBindingA);
+    auto bound = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b1",
+                                             typed, {}, 0, 0, {}, {}, {}, kBindingA);
     REQUIRE(bound.has_value());
     CHECK(bound->wire().parameters().at("approval_binding") == kBindingA);
     CHECK(bound->wire().parameters().at("root") == "/data");
 
     // No binding from the caller derivation: the typed value is still erased, and none is set.
-    auto unbound = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b2", typed,
-                                               {}, 0, 0, {}, {});
+    auto unbound = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b2",
+                                               typed, {}, 0, 0, {}, {});
     REQUIRE(unbound.has_value());
     CHECK(unbound->wire().parameters().count("approval_binding") == 0);
     CHECK(unbound->wire().parameters().at("root") == "/data");
@@ -898,10 +898,10 @@ TEST_CASE("finalize_classified_command: the dispatch tag is computed over the bo
           "[server][dispatch][chokepoint][approval_binding]") {
     const auto& row = capdecls::detail::kPluginActionCatalogueFiles[0];
     const std::unordered_map<std::string, std::string> params{{"root", "/data"}};
-    auto a = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b4", params, {}, 0,
-                                         0, {}, {}, {}, kBindingA);
-    auto b = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b5", params, {}, 0,
-                                         0, {}, {}, {}, kBindingB);
+    auto a = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b4", params,
+                                         {}, 0, 0, {}, {}, {}, kBindingA);
+    auto b = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b5", params,
+                                         {}, 0, 0, {}, {}, {}, kBindingB);
     REQUIRE(a.has_value());
     REQUIRE(b.has_value());
     CHECK(a->wire().dispatch_tag() != b->wire().dispatch_tag());

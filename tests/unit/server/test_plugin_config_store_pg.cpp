@@ -835,12 +835,11 @@ TEST_CASE("ServerImpl's boot sequence actually calls "
     CHECK(block.find("Wave ") == std::string::npos);
 }
 
-TEST_CASE(
-    "ServerImpl's boot sequence seeds NO default-off kill switch for files, and the five "
-    "remaining plugin-level seeds are still present and still fail the boot closed — source "
-    "tripwire against server.cpp, since a full ServerImpl construction is not practical at the "
-    "unit level",
-    "[server][killswitch][source_tripwire]") {
+TEST_CASE("ServerImpl's boot sequence seeds NO default-off kill switch for files, and the five "
+          "remaining plugin-level seeds are still present and still fail the boot closed — source "
+          "tripwire against server.cpp, since a full ServerImpl construction is not practical at the "
+          "unit level",
+          "[server][killswitch][source_tripwire]") {
     std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
     REQUIRE(input.is_open());
     const std::string source{std::istreambuf_iterator<char>(input),

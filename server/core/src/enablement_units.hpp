@@ -242,8 +242,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"hardware", "drivers", kWin | kLin},
     {"hardware", "drivers_inventory", kWin | kLin},
     {"hardware", "system", kWin | kLin | kMac},
-    // swap: applicable on every leg. chassis/baseboard/machine_id: read on Windows and Linux,
-    // unsupported on macOS.
+    // swap: applicable on every leg. chassis/baseboard/machine_id: read on Windows and Linux, unsupported on macOS.
     {"hardware", "chassis", kWin | kLin},
     {"hardware", "baseboard", kWin | kLin},
     {"hardware", "swap", kWin | kLin | kMac},

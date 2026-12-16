@@ -295,11 +295,9 @@ public:
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
         if (!pin_module())
-            return std::unexpected(
-                yuzu::PluginError{1, "files: the plugin module could not be pinned"});
+            return std::unexpected(yuzu::PluginError{1, "files: the plugin module could not be pinned"});
         if (!fs_plugin::init_cursor_key())
-            return std::unexpected(
-                yuzu::PluginError{1, "files: the cursor key could not be drawn"});
+            return std::unexpected(yuzu::PluginError{1, "files: the cursor key could not be drawn"});
         fs_plugin::clear_stop();
         const std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
         g_plugin_ctx = ctx.raw();

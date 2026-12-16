@@ -454,10 +454,12 @@ TEST_CASE("remote_access_audit: the REAL catalogue fragment is Forensics-securab
     }
 }
 
-TEST_CASE("files: the REAL catalogue fragment is NOT single-target — its dispatch securable is "
-          "FileRetrieval, so a multi-target, group or fleet dispatch is not refused for targeting",
-          "[server][dispatch][security]") {
-    CommandCapabilityRegistry registry{yuzu::server::capdecls::plugin_action_catalogue_files()};
+TEST_CASE(
+    "files: the REAL catalogue fragment is NOT single-target — its dispatch securable is "
+    "FileRetrieval, so a multi-target, group or fleet dispatch is not refused for targeting",
+    "[server][dispatch][security]") {
+    CommandCapabilityRegistry registry{
+        yuzu::server::capdecls::plugin_action_catalogue_files()};
     auto classified = registry.classify("files", "search");
     REQUIRE(classified.has_value());
     CHECK(classified->securable != kForensicsSecurable);

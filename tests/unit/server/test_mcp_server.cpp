@@ -25464,7 +25464,8 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
 
     int next_id = 1;
     const auto arguments = [](const std::string& root, const std::string& cursor,
-                              const std::string& approval_id, const std::string& agent = "dev-1") {
+                              const std::string& approval_id,
+                              const std::string& agent = "dev-1") {
         nlohmann::json a = {{"plugin", "files"},
                             {"action", "search"},
                             {"agent_ids", nlohmann::json::array({agent})},

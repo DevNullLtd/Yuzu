@@ -255,14 +255,12 @@ TEST_CASE("redact_tool_args_for_ticket erases the resume token from a bundle ste
           "[server][sensitive_params]") {
     const nlohmann::json bundle = {
         {"steps",
-         nlohmann::json::array(
-             {{{"plugin", "certificates"},
-               {"action", "discover"},
-               {"params",
-                {{"cursor", "cv1.sealed-token-step"}, {"where", "x509.key.bits lt 2048"}}}},
-              {{"plugin", "files"},
-               {"action", "search"},
-               {"params", {{"root", "/data"}, {"cursor", "fsv1.sealed-token-step"}}}}})}};
+         nlohmann::json::array({{{"plugin", "certificates"},
+                                 {"action", "discover"},
+                                 {"params", {{"cursor", "cv1.sealed-token-step"}, {"where", "x509.key.bits lt 2048"}}}},
+                                {{"plugin", "files"},
+                                 {"action", "search"},
+                                 {"params", {{"root", "/data"}, {"cursor", "fsv1.sealed-token-step"}}}}})}};
     const auto out = redact_tool_args_for_ticket(bundle);
     REQUIRE(out.has_value());
     CHECK(out->dump().find("sealed-token") == std::string::npos);

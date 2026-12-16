@@ -327,9 +327,8 @@ TEST_CASE("resolve_kill_switch: base layer ANDed with the per-OS layer",
     CHECK(resolve("a", {{"b", "", false}, {"b", "linux", false}}) == Set{});
 }
 
-TEST_CASE(
-    "resolve_kill_switch: the documented files search stop command beats an action-level ON row",
-    "[plugin_config][parsers][killswitch]") {
+TEST_CASE("resolve_kill_switch: the documented files search stop command beats an action-level ON row",
+          "[plugin_config][parsers][killswitch]") {
     using Rows = std::vector<KillSwitchRowView>;
     using Set = std::unordered_set<std::string>;
     // An operator-set action ON row: a plugin-level OFF alone leaves the search running,

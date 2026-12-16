@@ -2,60 +2,54 @@
  * test_file_search_local_dispatcher.cpp -- loads the ACTUAL built files plugin (files.dylib /
  * .so / .dll) via PluginHandle::load and drives it through yuzu::agent::LocalDispatcher.
  *
- * RUNS ON ALL THREE PLATFORMS, deliberately: no platform guard on the TU (a guarded dispatcher TU
- * is how a sibling plugin once shipped a compiled-out Windows leg and stayed green). Only the
- * expectations differ per host: the POSIX cases drive one real search over a fixture directory, the
- * Windows cases the same over a fixture under the build root, in the canonical label form
- * (`/C:/...`).
+ * RUNS ON ALL THREE PLATFORMS, deliberately: no platform guard on the TU (a guarded dispatcher TU is how a
+ * sibling plugin once shipped a compiled-out Windows leg and stayed green). Only the expectations differ per
+ * host: the POSIX cases drive one real search over a fixture directory, the Windows cases the same over a
+ * fixture under the build root, in the canonical label form (`/C:/...`).
  *
- * THE FIXTURE lives under the canonical build root (MESON_BUILD_ROOT) in a yuzu_test_ directory
- * with the test helpers' salt, never under $TMPDIR: /var is a link on macOS and /tmp is often tmpfs
- * or overlay on Linux, neither of which the search would plan as local disk. Whether the fixture's
- * filesystem is one the plan searches decides which of two assertions runs, and the case prints
- * which. It never skips: a volume the plan refuses is asserted to be reported, with its reason, and
- * to yield no match row. The refused branch is only taken on a filesystem the OS itself (statfs,
- * independent of the rows under test) says the plan would refuse: a fixture on ext4, xfs, btrfs or
- * an allow-listed macOS type that was not searched fails with the volume rows shown, so a green run
- * on such a host has always made the positive control.
+ * THE FIXTURE lives under the canonical build root (MESON_BUILD_ROOT) in a yuzu_test_ directory with the
+ * test helpers' salt, never under $TMPDIR: /var is a link on macOS and /tmp is often tmpfs or overlay on
+ * Linux, neither of which the search would plan as local disk. Whether the fixture's filesystem is one the
+ * plan searches decides which of two assertions runs, and the case prints which. It never skips: a volume
+ * the plan refuses is asserted to be reported, with its reason, and to yield no match row. The refused
+ * branch is only taken on a filesystem the OS itself (statfs, independent of the rows under test) says the
+ * plan would refuse: a fixture on ext4, xfs, btrfs or an allow-listed macOS type that was not searched fails
+ * with the volume rows shown, so a green run on such a host has always made the positive control.
  *
- * Run it with MESON_BUILD_ROOT set (`meson test` always does); without it the plugin is not found
- * and the cases warn and return, which is a false green outside `meson test`.
+ * Run it with MESON_BUILD_ROOT set (`meson test` always does); without it the plugin is not found and the
+ * cases warn and return, which is a false green outside `meson test`.
  *
- * DEVICE LOAD: every case that dispatches a parseable search holds a QuietDeviceLoad, so no result
- * depends on the host's load; the busy case installs its own reading through the same core test
- * seam.
+ * DEVICE LOAD: every case that dispatches a parseable search holds a QuietDeviceLoad, so no result depends on
+ * the host's load; the busy case installs its own reading through the same core test seam.
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
- *  - descriptors: adding a second action, changing a declared leg (the Windows leg is constrained,
- * rung 1), or loading the wrong plugin fails the descriptor case.
- *  - package_files: an execute branch that does not route the action, a parameter name that is not
- * read (package, offset, list), a request error that is not a typed `invalid` trailer with the
- * status 1, an OS with no leg that opens anything or does not answer a partial coverage row and
- * `unsupported`, or a Linux answer that does not end in exactly one `search` row after its coverage
- * row, fails the package_files case.
- *  - invalid rows: a parameter error that reaches the filesystem, or that is not a typed `invalid`
- * trailer with the status 1, fails the refusal case; a forged cursor that is not refused before the
- * mount table is read fails it too (its fixture root does not exist).
- *  - real slice: a match without its extents row, an extents row whose key is not the match's
- * identity, a link or FIFO reported as a match, a verdict that is not complete, a trailer without
- * the semantics id, or a typed status other than OK/FULL fails the slice case.
- *  - name rule: comparing bytes on macOS, or folding on Linux, fails the name case; on Linux the
- * byte-exact spelling of the pattern is planted beside the decomposed name and must be the only
- * match.
+ *  - descriptors: adding a second action, changing a declared leg (the Windows leg is constrained, rung 1),
+ *    or loading the wrong plugin fails the descriptor case.
+ *  - package_files: an execute branch that does not route the action, a parameter name that is not read (package,
+ *    offset, list), a request error that is not a typed `invalid` trailer with the status 1, an OS with no leg
+ *    that opens anything or does not answer a partial coverage row and `unsupported`, or a Linux answer that does
+ *    not end in exactly one `search` row after its coverage row, fails the package_files case.
+ *  - invalid rows: a parameter error that reaches the filesystem, or that is not a typed `invalid` trailer
+ *    with the status 1, fails the refusal case; a forged cursor that is not refused before the mount table
+ *    is read fails it too (its fixture root does not exist).
+ *  - real slice: a match without its extents row, an extents row whose key is not the match's identity, a
+ *    link or FIFO reported as a match, a verdict that is not complete, a trailer without the semantics id,
+ *    or a typed status other than OK/FULL fails the slice case.
+ *  - name rule: comparing bytes on macOS, or folding on Linux, fails the name case; on Linux the byte-exact
+ *    spelling of the pattern is planted beside the decomposed name and must be the only match.
  *  - root: a root that is a link walked instead of refused fails the root case.
- *  - heartbeat: an init that leaves the KV keys in place, or that does not zero the in-memory
- * totals, fails the heartbeat case (a seeded key survives init, or the count after one slice is not
- * 1).
- *  - pin: an init that does not pin the module fails the pin case on a loader that unloads at the
- * last dlclose (glibc) when the case runs before any other init in the process. macOS's dyld keeps
- * this plugin's image resident whether or not it is pinned (checked with a bare dlopen/dlclose
- * pair), so on that host the case cannot fail; the Linux run is the one that discriminates.
- *  - shutdown: a shutdown that does not set the stop flag, an init that does not clear it, or a
- * shell that does not hand the flag to the driver fails the shutdown case (the next search is not
- * cancelled, or the one after a re-init still is).
- *  - load: a shell that does not hand the driver the core load reading fails the busy case (the
- * search runs) and the quiet coverage checks (every signal reads unchecked); a reader factory whose
- * rate baseline does not outlive one reading fails the baseline case.
+ *  - heartbeat: an init that leaves the KV keys in place, or that does not zero the in-memory totals, fails
+ *    the heartbeat case (a seeded key survives init, or the count after one slice is not 1).
+ *  - pin: an init that does not pin the module fails the pin case on a loader that unloads at the last
+ *    dlclose (glibc) when the case runs before any other init in the process. macOS's dyld keeps this
+ *    plugin's image resident whether or not it is pinned (checked with a bare dlopen/dlclose pair), so on
+ *    that host the case cannot fail; the Linux run is the one that discriminates.
+ *  - shutdown: a shutdown that does not set the stop flag, an init that does not clear it, or a shell that
+ *    does not hand the flag to the driver fails the shutdown case (the next search is not cancelled, or the
+ *    one after a re-init still is).
+ *  - load: a shell that does not hand the driver the core load reading fails the busy case (the search runs)
+ *    and the quiet coverage checks (every signal reads unchecked); a reader factory whose rate baseline does not
+ *    outlive one reading fails the baseline case.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -1132,8 +1126,7 @@ TEST_CASE("file_search plugin: the heartbeat totals count from this process's st
     REQUIRE(slices.has_value());
     CHECK(std::ranges::all_of(*slices, [](unsigned char c) { return c >= '0' && c <= '9'; }));
     CHECK(*slices == "1");
-    CHECK_FALSE(kv->get("files", "heartbeat.stalled")
-                    .has_value()); // a counter that never fired stays absent
+    CHECK_FALSE(kv->get("files", "heartbeat.stalled").has_value()); // a counter that never fired stays absent
 }
 
 #endif // !_WIN32

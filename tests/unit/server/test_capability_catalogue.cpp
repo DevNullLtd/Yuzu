@@ -166,8 +166,7 @@ struct LabeledSpan {
         {"autoruns", capdecls::plugin_action_catalogue_autoruns(), false},
         {"app_usage", capdecls::plugin_action_catalogue_app_usage(), false},
         {"execution_artifacts", capdecls::plugin_action_catalogue_execution_artifacts(), false},
-        {"windows_optional_features", capdecls::plugin_action_catalogue_windows_optional_features(),
-         false},
+        {"windows_optional_features", capdecls::plugin_action_catalogue_windows_optional_features(), false},
         {"peripherals", capdecls::plugin_action_catalogue_peripherals(), false},
         {"san_inventory", capdecls::plugin_action_catalogue_san_inventory(), false},
         {"imprint", capdecls::plugin_action_catalogue_imprint(), false},
@@ -956,8 +955,7 @@ TEST_CASE("capability catalogue: the interaction rows pin their exact classifica
 /// AlwaysApproval row would be dead text that reads as a promise), and every declared parameter
 /// must be one the server never retains (`kUnretainedInstructionParamKeys`), so a request copy
 /// never holds a resume token.
-TEST_CASE("capability catalogue: only files.search and certificates.walk declare a continuation "
-          "parameter, "
+TEST_CASE("capability catalogue: only files.search and certificates.walk declare a continuation parameter, "
           "and every declaring row is one the cover honours and the server never retains",
           "[server][dispatch][capability]") {
     std::size_t declaring = 0;

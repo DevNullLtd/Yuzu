@@ -62,12 +62,11 @@ inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertific
     {
         .plugin = "certificates",
         .action = "discover",
-        // Reads the OS certificate stores of the device that runs it (and the trust directories and
-        // keychains of that OS) and reports every certificate with every decoded data point. It
-        // writes nothing and opens no key. It declares NO continuation_param (only `walk` does
-        // here): its sealed `cursor` is agent-issued and checked by the agent, the server never
-        // retains the `cursor` request parameter, and the action is an ordinary read at
-        // `Security:Read`.
+        // Reads the OS certificate stores of the device that runs it (and the trust directories and keychains
+        // of that OS) and reports every certificate with every decoded data point. It writes nothing and
+        // opens no key. It declares NO continuation_param (only `walk` does here): its sealed `cursor` is
+        // agent-issued and checked by the agent, the server never retains the `cursor` request parameter, and
+        // the action is an ordinary read at `Security:Read`.
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",
@@ -79,14 +78,13 @@ inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertific
     {
         .plugin = "certificates",
         .action = "protocols",
-        // Reads the protocol configuration of the device that runs it (OpenSSL, crypto-policies,
-        // SCHANNEL, sshd, nginx, IPsec, VPN and the like) and the certificate each service names,
-        // and reports what it is configured to speak and present. It writes nothing, decodes no
-        // block labelled as a key (a key body under a CERTIFICATE label reaches the certificate
-        // decoder and is rejected) and never follows a link. Like `discover` it declares NO
-        // continuation_param: its sealed `cursor` is agent-issued and checked by the agent, the
-        // server never retains the `cursor` request parameter, and the action is an ordinary read
-        // at `Security:Read`.
+        // Reads the protocol configuration of the device that runs it (OpenSSL, crypto-policies, SCHANNEL, sshd,
+        // nginx, IPsec, VPN and the like) and the certificate each service names, and reports what it is
+        // configured to speak and present. It writes nothing, decodes no block labelled as a key (a key body
+        // under a CERTIFICATE label reaches the certificate decoder and is rejected) and never follows a link. Like
+        // `discover` it declares NO continuation_param: its sealed `cursor` is agent-issued and checked by the
+        // agent, the server never retains the `cursor` request parameter, and the action is an ordinary read at
+        // `Security:Read`.
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",
@@ -98,22 +96,19 @@ inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertific
     {
         .plugin = "certificates",
         .action = "scan",
-        // Reads files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) at
-        // fixed locations of the device that runs it, and reports the certificates in them with
-        // every decoded data point. It writes nothing and never parses or returns a private key.
-        // ADR-3011: the one keystore password a scan takes is a delivered secret, named by the
-        // parameter `keystore_secret_ref` (a reference, never a value) and tried first on every
-        // keystore file in a machine directory (never in a user directory: a home wherever it sits,
-        // a service account's included, and every directory when /etc/passwd is not read in full),
-        // then none, empty and Java's default. The row declares `secret_param`, the approval gate
-        // and the PluginSecret escalation on that same parameter (`secret_row_well_formed`): a
-        // dispatch that names a secret is judged under PluginSecret:Read, one that does not stays
-        // Security:Read. Gated AdminOrApproval because it opens files nobody named, unlike
-        // `discover`'s fixed OS stores. Like `discover` it declares NO continuation_param (the one
-        // row of this plugin that does is `walk`, below): its sealed `cursor` is agent-issued, the
-        // server never retains the `cursor` request parameter, and an approval ticket is spent by
-        // one dispatch. A resumed slice is a new dispatch that names the reference again, is gated
-        // again and is delivered the secret again.
+        // Reads files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) at fixed locations
+        // of the device that runs it, and reports the certificates in them with every decoded data point. It
+        // writes nothing and never parses or returns a private key. ADR-3011: the one keystore password a scan
+        // takes is a delivered secret, named by the parameter `keystore_secret_ref` (a reference, never a value) and
+        // tried first on every keystore file in a machine directory (never in a user directory: a home wherever it
+        // sits, a service account's included, and every directory when /etc/passwd is not read in full), then none,
+        // empty and Java's default. The row declares `secret_param`, the approval gate and the PluginSecret escalation on
+        // that same parameter (`secret_row_well_formed`): a dispatch that names a secret is judged under PluginSecret:Read, one that does not stays Security:Read.
+        // Gated AdminOrApproval because it opens files nobody named, unlike `discover`'s fixed OS stores. Like
+        // `discover` it declares NO continuation_param (the one row of this plugin that does is `walk`, below): its
+        // sealed `cursor` is agent-issued, the server never
+        // retains the `cursor` request parameter, and an approval ticket is spent by one dispatch. A resumed slice
+        // is a new dispatch that names the reference again, is gated again and is delivered the secret again.
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",
@@ -128,15 +123,14 @@ inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertific
     {
         .plugin = "certificates",
         .action = "walk",
-        // Reads `discover`'s stores and `scan`'s locations first, then every local disk, for
-        // certificate files and keystores (ADR-3010 D12), and reports the certificates in them. It
-        // writes nothing, never parses or returns a private key and fetches no secret. Gated
-        // AdminOrApproval like `scan`, at High risk: it opens files on every local disk nobody
-        // named. It declares `cursor` as its continuation parameter, like `files.search`: the
-        // sealed cursor is agent-issued and checked by the agent (a sealed token under the walk's
-        // own label, bound to this walk's request and plan), the server never retains it
-        // (`kUnretainedInstructionParamKeys`), so one approval covers the slices of one walk for
-        // the cover window and no approval record holds a resume token.
+        // Reads `discover`'s stores and `scan`'s locations first, then every local disk, for certificate files and
+        // keystores (ADR-3010 D12), and reports the certificates in them. It writes nothing, never parses or
+        // returns a private key and fetches no secret. Gated AdminOrApproval like `scan`, at High risk: it opens
+        // files on every local disk nobody named. It declares `cursor` as its continuation parameter, like
+        // `files.search`: the sealed cursor is agent-issued and checked by the agent (a sealed token under
+        // the walk's own label, bound to this walk's request and plan), the server never retains it
+        // (`kUnretainedInstructionParamKeys`), so one approval covers the slices of one walk for the cover
+        // window and no approval record holds a resume token.
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",
