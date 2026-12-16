@@ -112,7 +112,6 @@ struct Authority {
     /// The creator's administrator role, asked at the first job of this creator that runs on it
     /// (a job under an approval never asks), and only after a grant.
     std::optional<bool> administrator;
-    authz::VisibleSet visible; ///< what the stored-answer read goes through: nullopt for a grant
 };
 
 } // namespace
@@ -160,13 +159,12 @@ struct FileSearchJobRunner::Pass {
     std::unordered_map<std::string, Authority> authority;
 };
 
-std::optional<ChunkRead>
-read_slice_chunks(const ResponseStore& store, const ForensicsPluginSet* plugins,
-                  const std::string& execution_id, const std::string& agent_id,
-                  const authz::VisibleSet& visible, std::size_t max_chunks,
-                  std::size_t max_bytes) {
-    const ResponseTierFilter tier = plugins ? ResponseTierFilter::exclude(*plugins, visible)
-                                            : ResponseTierFilter::refuse_unwired();
+std::optional<ChunkRead> read_slice_chunks(const ResponseStore& store,
+                                           const ForensicsPluginSet* plugins,
+                                           const std::string& execution_id,
+                                           const std::string& agent_id, std::size_t max_chunks,
+                                           std::size_t max_bytes) {
+    const ResponseTierFilter tier = ResponseTierFilter::for_fixed_plugin_poll(plugins);
     ResponseQuery query;
     query.agent_id = agent_id;
     query.limit = fsj::kAnswerPageRows;
@@ -678,10 +676,9 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
                 pass.authority_unavailable = true;
                 return;
             }
-            known = pass.authority
-                        .emplace(job.created_by,
-                                 Authority{.granted = !visible->has_value(), .visible = *visible})
-                        .first;
+            known =
+                pass.authority.emplace(job.created_by, Authority{.granted = !visible->has_value()})
+                    .first;
         }
         Authority& authority = known->second;
         if (!authority.granted) {
@@ -729,7 +726,7 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
             }
         }
         std::size_t rows_read = 0;
-        const bool collected = collect(job, authority.visible, pass, rows_read);
+        const bool collected = collect(job, pass, rows_read);
         // The tick read stored Forensics rows for this job's creator: one row says so, in its own
         // guarded call so that a sink that throws cannot end the turn.
         if (rows_read > 0)
@@ -778,8 +775,7 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
     return whole;
 }
 
-bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
-                                  const authz::VisibleSet& visible, Pass& pass,
+bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job, Pass& pass,
                                   std::size_t& rows_read) {
     const auto in_flight =
         d_.store->list_devices(job.job_id, fsj::to_token(fsj::DeviceState::in_flight),
@@ -791,8 +787,7 @@ bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
     for (const FileSearchJobStore::DeviceRow& device : *in_flight) {
         if (spent(pass))
             return false;
-        const std::optional<ChunkRead> read =
-            d_.read_chunks(device.execution_id, device.agent_id, visible);
+        const std::optional<ChunkRead> read = d_.read_chunks(device.execution_id, device.agent_id);
         if (!read) {
             store_failed(pass); // unreadable: no stall, asked again next tick
             continue;

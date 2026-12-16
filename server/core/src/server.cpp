@@ -21549,13 +21549,12 @@ private:
                         }
                         return admin;
                     },
-                .read_chunks = [this](const std::string& execution_id, const std::string& agent_id,
-                                      const yuzu::server::authz::VisibleSet& visible)
+                .read_chunks = [this](const std::string& execution_id, const std::string& agent_id)
                     -> std::optional<yuzu::server::ChunkRead> {
                     if (!response_store_)
                         return std::nullopt;
                     return yuzu::server::read_slice_chunks(*response_store_, forensics_plugins(),
-                                                           execution_id, agent_id, visible);
+                                                           execution_id, agent_id);
                 },
                 .now_ms = {},
                 .should_stop = [this] { return stop_requested_.load(std::memory_order_acquire); },
@@ -21620,8 +21619,8 @@ private:
                         return persisted;
                     },
                 // A job under an approval runs while the approval store says its ticket still
-                // covers it. A store that cannot answer is counted and logged here; the runner holds
-                // the job (a tick) or refuses the create as unavailable.
+                // covers it. A store that cannot answer is counted and logged here; the runner
+                // holds the job (a tick) or refuses the create as unavailable.
                 .approval_covers =
                     [this](const std::string& approval_id, const std::string& creator,
                            const std::string& subject) {
@@ -21637,14 +21636,17 @@ private:
                         }
                         return covered;
                     },
-                // May the creator send the slice's own pair (file_search.search, FileRetrieval:Read)?
-                // The same arming seam the schedule runner and the command outbox ask, asked by
-                // `create` and `precheck` before an approval is minted or spent.
-                .arming_check = [this](const std::string& principal, const std::string& plugin,
-                                   const std::string& action,
-                const std::unordered_map<std::string, std::string>& parameters) -> yuzu::server::ArmingResult {
-                return schedule_arming(principal, plugin, action, parameters);
-            },
+                // May the creator send the slice's own pair (file_search.search,
+                // FileRetrieval:Read)? The same arming seam the schedule runner and the command
+                // outbox ask, asked by `create` and `precheck` before an approval is minted or
+                // spent.
+                .arming_check =
+                    [this](const std::string& principal, const std::string& plugin,
+                           const std::string& action,
+                           const std::unordered_map<std::string, std::string>& parameters)
+                    -> yuzu::server::ArmingResult {
+                    return schedule_arming(principal, plugin, action, parameters);
+                },
                 // The other two reads that confirm a refused slice (the arming check above is the
                 // third). Neither can send: a definite no only ends the job.
                 .creator_exists =

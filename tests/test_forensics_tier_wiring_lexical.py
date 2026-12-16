@@ -275,9 +275,9 @@ REQUIRED: list[tuple[str, str, str]] = [
     ("file-search-job-read",
      r"FileSearchJobRunner::Deps\{.{0,2000}?\.read_chunks=\[this\].{0,300}?"
      r"(?P<k>return yuzu::server::read_slice_chunks\(\*response_store_," + _FP +
-     r",execution_id,agent_id,visible\);)",
-     "the file search job's stored-answer read must be read_slice_chunks with the plugin set and "
-     "the resolver's answer (never a stub or a literal visibility)"),
+     r",execution_id,agent_id\);)",
+     "the file search job's stored-answer read must be read_slice_chunks with the plugin set "
+     "(never a stub)"),
     ("file-search-job-creator-exists",
      r"FileSearchJobRunner::Deps\{.{0,10000}?\.creator_exists=\[this\]\(const std::string&username\)\{"
      r"(?P<k>return yuzu::server::stored_creator_exists\(username,stored_user_read\(\),"

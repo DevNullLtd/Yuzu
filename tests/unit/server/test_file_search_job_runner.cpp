@@ -331,15 +331,14 @@ public:
                     const auto it = admin.find(username);
                     return it == admin.end() ? AdminAnswer{true} : it->second;
                 },
-            .read_chunks =
-                [this](const std::string& execution_id, const std::string& agent_id,
-                       const authz::VisibleSet& visible) -> std::optional<ChunkRead> {
+            .read_chunks = [this](const std::string& execution_id,
+                                  const std::string& agent_id) -> std::optional<ChunkRead> {
                 ++reads;
                 if (on_read)
                     on_read(execution_id);
                 if (real_reads)
                     return read_slice_chunks(*responses, &forensics_plugin_set(), execution_id,
-                                             agent_id, visible, max_chunks);
+                                             agent_id, max_chunks);
                 if (reads_fail)
                     return std::nullopt;
                 const auto it = answers.find(execution_id);
@@ -357,10 +356,8 @@ public:
                     return FileSearchJobStore::Fence{yuzu::server::kServerBackgroundLeaderLock,
                                                      epoch};
                 },
-            .on_job_error =
-                [this](const std::string& job_id, const std::string& what) {
-                    errors.emplace_back(job_id, what);
-                },
+            .on_job_error = [this](const std::string& job_id,
+                                   const std::string& what) { errors.emplace_back(job_id, what); },
             .mono_ms =
                 [this] {
                     ++mono_reads;
@@ -370,38 +367,39 @@ public:
                 },
             .active_page_rows = page_rows,
             .on_job_end = [this](const FileSearchJobRunner::JobEnd& end) { ends.push_back(end); },
-            .on_tick = [this](const FileSearchJobRunner::TickReport& tick) { ticks.push_back(tick); },
+            .on_tick =
+                [this](const FileSearchJobRunner::TickReport& tick) { ticks.push_back(tick); },
             .audit = wire_audit ? audit_log.sink() : std::function<bool(const AuditEvent&)>{},
             .approval_covers =
-                wire_cover
-                    ? std::function<AdminAnswer(const std::string&, const std::string&,
-                                                const std::string&)>(
-                          [this](const std::string& approval_id, const std::string& creator,
-                                 const std::string& subject) -> AdminAnswer {
-                              cover_asked.push_back({approval_id, creator, subject});
-                              return on_cover ? on_cover(cover_asked.back()) : AdminAnswer{true};
-                          })
-                    : std::function<AdminAnswer(const std::string&, const std::string&,
-                                                const std::string&)>{},
+                wire_cover ? std::function<AdminAnswer(const std::string&, const std::string&,
+                                                       const std::string&)>(
+                                 [this](const std::string& approval_id, const std::string& creator,
+                                        const std::string& subject) -> AdminAnswer {
+                                     cover_asked.push_back({approval_id, creator, subject});
+                                     return on_cover ? on_cover(cover_asked.back())
+                                                     : AdminAnswer{true};
+                                 })
+                           : std::function<AdminAnswer(const std::string&, const std::string&,
+                                                       const std::string&)>{},
             .arming_check =
-                [this](const std::string& principal, const std::string&, const std::string&,
-                       const std::unordered_map<std::string, std::string>& parameters)
-                    -> AdminAnswer {
+                [this](
+                    const std::string& principal, const std::string&, const std::string&,
+                    const std::unordered_map<std::string, std::string>& parameters) -> AdminAnswer {
                 arming_asked.push_back(parameters);
                 if (on_arming)
                     on_arming();
                 const auto it = arming.find(principal);
                 return it == arming.end() ? AdminAnswer{true} : it->second;
             },
-            .creator_exists =
-                wire_refusal_reads
-                    ? std::function<AdminAnswer(const std::string&)>(
-                          [this](const std::string& username) -> AdminAnswer {
-                              exists_asked.push_back(username);
-                              const auto it = exists.find(username);
-                              return it == exists.end() ? AdminAnswer{true} : it->second;
-                          })
-                    : std::function<AdminAnswer(const std::string&)>{},
+            .creator_exists = wire_refusal_reads
+                                  ? std::function<AdminAnswer(const std::string&)>(
+                                        [this](const std::string& username) -> AdminAnswer {
+                                            exists_asked.push_back(username);
+                                            const auto it = exists.find(username);
+                                            return it == exists.end() ? AdminAnswer{true}
+                                                                      : it->second;
+                                        })
+                                  : std::function<AdminAnswer(const std::string&)>{},
             .kill_switch_allows =
                 wire_refusal_reads
                     ? std::function<AdminAnswer(std::string_view, std::string_view)>(
@@ -818,9 +816,7 @@ TEST_CASE("read_slice_chunks reports an unreadable response store as nullopt",
          .size = 1}};
     const ResponseStore closed{bad_pool};
     REQUIRE_FALSE(closed.is_open());
-    CHECK_FALSE(read_slice_chunks(closed, &forensics_plugin_set(), "fsjob-j-a-1", "a",
-                                  std::nullopt)
-                    .has_value());
+    CHECK_FALSE(read_slice_chunks(closed, &forensics_plugin_set(), "fsjob-j-a-1", "a").has_value());
 }
 
 // ── creation ────────────────────────────────────────────────────────────────
@@ -1972,16 +1968,23 @@ TEST_CASE("FileSearchJobRunner: a stored answer read through the Forensics tier 
     fx.store_row(slice, match_rows(0, 2), 0);
     fx.store_row(slice, ok_answer(""), 1);
 
-    // The tier is real: without the grant, or unwired, the same rows read as nothing.
-    const auto hidden = read_slice_chunks(*fx.responses, &forensics_plugin_set(),
-                                          slice.execution_id, "agent-1", authz::deny_all());
-    REQUIRE(hidden.has_value());
-    CHECK(hidden->chunks.empty());
-    CHECK_FALSE(hidden->terminal);
-    const auto unwired = read_slice_chunks(*fx.responses, nullptr, slice.execution_id, "agent-1",
-                                           std::nullopt);
+    // The filter is the fixed-plugin poll: a Forensics-tier plugin's row under the same execution
+    // is not read, and an unwired plugin set reads nothing.
+    StoredResponse restricted;
+    restricted.instruction_id = "file_search-" + slice.execution_id;
+    restricted.agent_id = "agent-1";
+    restricted.output = "note|restricted";
+    restricted.plugin = "browser_inventory";
+    restricted.execution_id = slice.execution_id;
+    REQUIRE(fx.responses->store(restricted) == StoreOutcome::Stored);
+    const auto polled =
+        read_slice_chunks(*fx.responses, &forensics_plugin_set(), slice.execution_id, "agent-1");
+    REQUIRE(polled.has_value());
+    CHECK(polled->chunks.size() == 2);
+    const auto unwired = read_slice_chunks(*fx.responses, nullptr, slice.execution_id, "agent-1");
     REQUIRE(unwired.has_value());
     CHECK(unwired->chunks.empty());
+    CHECK_FALSE(unwired->terminal);
 
     fx.now += 1000;
     runner.tick();
@@ -2003,8 +2006,8 @@ TEST_CASE("FileSearchJobRunner: a 450-row answer is paged and read whole",
     const Sent slice = fx.sent.front();
     fx.store_long_answer(slice);
 
-    const auto whole = read_slice_chunks(*fx.responses, &forensics_plugin_set(),
-                                         slice.execution_id, "agent-1", std::nullopt);
+    const auto whole =
+        read_slice_chunks(*fx.responses, &forensics_plugin_set(), slice.execution_id, "agent-1");
     REQUIRE(whole.has_value());
     CHECK(whole->chunks.size() == 450);
     CHECK(whole->terminal);
@@ -2038,14 +2041,13 @@ TEST_CASE("FileSearchJobRunner: an answer over a read bound is unknown, never do
     fx.store_long_answer(slice);
     fx.max_chunks = 100;
     const auto cut = read_slice_chunks(*fx.responses, &forensics_plugin_set(), slice.execution_id,
-                                       "agent-1", std::nullopt, fx.max_chunks);
+                                       "agent-1", fx.max_chunks);
     REQUIRE(cut.has_value());
     CHECK(cut->saturated);
     CHECK(cut->terminal); // the newest rows hold the trailer: only `saturated` protects
     CHECK(cut->chunks.size() == 100);
-    const auto small = read_slice_chunks(*fx.responses, &forensics_plugin_set(),
-                                         slice.execution_id, "agent-1", std::nullopt,
-                                         fsj::kMaxAnswerChunks, 200);
+    const auto small = read_slice_chunks(*fx.responses, &forensics_plugin_set(), slice.execution_id,
+                                         "agent-1", fsj::kMaxAnswerChunks, 200);
     REQUIRE(small.has_value());
     CHECK(small->saturated); // the byte bound
 

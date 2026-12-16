@@ -311,14 +311,14 @@ public:
                        const std::string& execution_id, const DispatchCaller& caller) {
                     return dispatch(plugin, action, agent_ids, params, execution_id, caller);
                 },
-            .forensics_for = [](const std::string&) { return ForensicsVisibility{std::in_place, std::nullopt}; },
+            .forensics_for =
+                [](const std::string&) { return ForensicsVisibility{std::in_place, std::nullopt}; },
             .admin_for = [this](const std::string& name) { return admin_for(name); },
             .read_chunks =
-                [this](const std::string& execution_id, const std::string& agent_id,
-                       const authz::VisibleSet& visible) {
+                [this](const std::string& execution_id, const std::string& agent_id) {
                     return yuzu::server::read_slice_chunks(
                         *responses, &yuzu::server::test::forensics_plugin_set(), execution_id,
-                        agent_id, visible);
+                        agent_id);
                 },
             .now_ms = [this] { return now; },
             .fence =
@@ -337,10 +337,9 @@ public:
                     return yuzu::server::file_search_job_approval_covers(approvals.get(),
                                                                          approval_id, creator, subject);
                 },
-            .arming_check =
-                [this](const std::string&, const std::string&, const std::string&,
-                       const std::unordered_map<std::string, std::string>&)
-                    -> std::expected<bool, std::string> { return arming_permits; },
+            .arming_check = [this](const std::string&, const std::string&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&)
+                -> std::expected<bool, std::string> { return arming_permits; },
             .kill_switch_allows =
                 [this](std::string_view plugin, std::string_view action) {
                     return yuzu::server::file_search_job_kill_switch_allows(kill_store, plugin,
@@ -472,13 +471,6 @@ TEST_CASE("the answer ingested under that command id is stored under the record'
     CHECK(settled.state == "done");
     CHECK(settled.matches == 1);
     CHECK(fx.job(*made).status == "complete");
-
-    // A reader without the Forensics grant sees none of it.
-    const auto hidden = yuzu::server::read_slice_chunks(
-        *fx.responses, &yuzu::server::test::forensics_plugin_set(), execution_id, kAgent,
-        authz::deny_all());
-    REQUIRE(hidden.has_value());
-    CHECK(hidden->chunks.empty());
 }
 
 TEST_CASE("an fsjob- execution id creates no execution-tracker row and publishes no agent-transition "

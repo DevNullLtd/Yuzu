@@ -162,13 +162,12 @@ struct ResultsRequest {
                                       std::size_t page_bytes = file_search_job::kResultsPageBytes);
 
 /// The production read of one slice's stored answer, newest page first, through
-/// the Forensics tier: `visible` is what the visibility resolver answered for the
-/// job's creator. An unwired plugin set reads no row. nullopt = a page could not
+/// the fixed-plugin poll filter: the job reads the answers of commands it sent
+/// itself. An unwired plugin set reads no row. nullopt = a page could not
 /// be read. The bounds are parameters for tests.
 [[nodiscard]] std::optional<ChunkRead>
 read_slice_chunks(const ResponseStore& store, const ForensicsPluginSet* plugins,
                   const std::string& execution_id, const std::string& agent_id,
-                  const authz::VisibleSet& visible,
                   std::size_t max_chunks = file_search_job::kMaxAnswerChunks,
                   std::size_t max_bytes = file_search_job::kMaxAnswerBytes);
 
@@ -236,8 +235,7 @@ public:
         std::function<std::expected<bool, std::string>(const std::string& username)> admin_for;
         /// nullopt = the response store could not be read.
         std::function<std::optional<ChunkRead>(const std::string& execution_id,
-                                               const std::string& agent_id,
-                                               const authz::VisibleSet& visible)>
+                                               const std::string& agent_id)>
             read_chunks;
         /// Epoch milliseconds. Unset = the system clock.
         std::function<std::int64_t()> now_ms;
@@ -483,8 +481,7 @@ private:
     /// Reads and records the answers of the job's in-flight devices. False when the in-flight
     /// list could not be read (counted) or the pass ran out part-way; `spent` tells which.
     /// `rows_read` is added the stored response rows the reads returned.
-    [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job,
-                               const authz::VisibleSet& visible, Pass& pass,
+    [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job, Pass& pass,
                                std::size_t& rows_read);
     /// The tick's `response.forensics.read` row for the stored rows one job turn read.
     void audit_forensics_read(const FileSearchJobStore::JobRow& job, std::size_t rows,
