@@ -58,8 +58,12 @@ std::shared_ptr<Worker> started() {
     return worker;
 }
 
-auto soon() { return std::chrono::steady_clock::now() + 30s; }
-auto shortly() { return std::chrono::steady_clock::now() + 100ms; }
+auto soon() {
+    return std::chrono::steady_clock::now() + 30s;
+}
+auto shortly() {
+    return std::chrono::steady_clock::now() + 100ms;
+}
 
 Worker::Job blocked_on(const std::shared_ptr<Gate>& gate) {
     return [gate](Context&, const std::atomic<bool>&) {
@@ -99,7 +103,8 @@ TEST_CASE("store worker: a second caller is Busy at its deadline and its job nev
     }
     CHECK(first == BoundedStatus::Completed);
     CHECK(*ran == 0);
-    CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; }) == BoundedStatus::Completed);
+    CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; }) ==
+          BoundedStatus::Completed);
     worker->request_stop();
     CHECK(worker->wait_exited(30s));
 }
@@ -108,9 +113,8 @@ TEST_CASE("store worker: a job that throws answers TimedOut without terminating"
           "[bounded_store][agent]") {
     const auto worker = started();
     CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) -> bool {
-              throw std::runtime_error{"x"};
-          }) ==
-          BoundedStatus::TimedOut);
+        throw std::runtime_error{"x"};
+    }) == BoundedStatus::TimedOut);
     CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; }) ==
           BoundedStatus::Abandoned);
     CHECK(worker->wait_exited(30s));
@@ -120,8 +124,9 @@ TEST_CASE("store worker: a thread that cannot start is Rejected", "[bounded_stor
     const int before = yuzu::agent::detail::g_live_store_workers.load();
     std::shared_ptr<Worker> worker;
     CHECK(Worker::start(worker, [](auto) {
-        throw std::system_error{std::make_error_code(std::errc::resource_unavailable_try_again)};
-    }) == BoundedStatus::Rejected);
+              throw std::system_error{
+                  std::make_error_code(std::errc::resource_unavailable_try_again)};
+          }) == BoundedStatus::Rejected);
     CHECK(worker == nullptr);
     CHECK(yuzu::agent::detail::g_live_store_workers.load() == before);
 }
@@ -136,10 +141,12 @@ TEST_CASE("store worker: the context is destroyed once, on the worker, before th
         return true;
     }) == BoundedStatus::Completed);
     CHECK(probe->destroyed == 0);
-    REQUIRE(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return false; }) == BoundedStatus::Completed);
+    REQUIRE(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return false; }) ==
+            BoundedStatus::Completed);
     CHECK(probe->destroyed == 1);
     CHECK(probe->destroyed_on.load() == probe->built_on.load());
-    CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; }) == BoundedStatus::Rejected);
+    CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; }) ==
+          BoundedStatus::Rejected);
     CHECK(worker->wait_exited(30s));
 }
 

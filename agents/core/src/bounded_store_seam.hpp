@@ -25,7 +25,8 @@ struct StoreHooks {
 struct YUZU_EXPORT BoundedStoreSeam {
     static void set_hooks_for_test(BoundedStore& store, StoreHooks hooks);
     static int abandoned_workers_for_test();
-    /// Waits until this store's worker has destroyed its connection; usable after the store is gone.
+    /// Waits until this store's worker has destroyed its connection; usable after the store is
+    /// gone.
     static std::function<bool(std::chrono::milliseconds)>
     exit_waiter_for_test(const BoundedStore& store);
     static int live_workers_for_test();

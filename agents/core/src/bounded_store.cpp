@@ -38,7 +38,7 @@ struct CloseDb {
 
 /// What the worker thread owns. `db` is last, so it closes while the rest is still there.
 struct Connection {
-    const std::atomic<bool>* abandoned = nullptr; ///< the worker's own flag
+    const std::atomic<bool>* abandoned = nullptr;    ///< the worker's own flag
     std::shared_ptr<const detail::StoreHooks> hooks; ///< the running job's; null in production
     std::unique_ptr<sqlite3, CloseDb> db;
 };
@@ -184,8 +184,8 @@ bool take_row(sqlite3_stmt* stmt, StoreLimits limits, std::size_t& bytes, StoreR
                 refuse(out, SQLITE_NOMEM, "out of memory reading a text column");
                 return false;
             }
-            row.emplace_back(std::string(text, static_cast<std::size_t>(
-                                                   sqlite3_column_bytes(stmt, i))));
+            row.emplace_back(
+                std::string(text, static_cast<std::size_t>(sqlite3_column_bytes(stmt, i))));
             break;
         }
         case SQLITE_BLOB: {
@@ -275,9 +275,8 @@ StoreOpened BoundedStore::open(std::string path_utf8, StoreOpenOptions options,
             return out;
         auto answer = std::make_shared<OpenAnswer>();
         out.status = impl->worker->run(
-            until, [answer, path = std::move(path_utf8), options,
-                    close_rc = impl->close_rc](Connection& connection,
-                                               const std::atomic<bool>& abandoned) {
+            until, [answer, path = std::move(path_utf8), options, close_rc = impl->close_rc](
+                       Connection& connection, const std::atomic<bool>& abandoned) {
                 answer->rc = open_on_worker(connection, abandoned, path, options, close_rc);
                 if (answer->rc != SQLITE_OK)
                     answer->error = connection.db ? sqlite3_errmsg(connection.db.get())
@@ -350,7 +349,8 @@ StoreClosed BoundedStore::close(std::chrono::milliseconds deadline) {
     try {
         if (!impl_)
             return out;
-        out.status = impl_->worker->run(from_now(deadline), [](Connection&, const std::atomic<bool>&) { return false; });
+        out.status = impl_->worker->run(
+            from_now(deadline), [](Connection&, const std::atomic<bool>&) { return false; });
         if (out.status == BoundedStatus::Completed)
             out.sqlite_rc = impl_->close_rc->load();
     } catch (...) {
@@ -373,7 +373,9 @@ BoundedStoreSeam::exit_waiter_for_test(const BoundedStore& store) {
     };
 }
 
-int BoundedStoreSeam::live_workers_for_test() { return g_live_store_workers.load(); }
+int BoundedStoreSeam::live_workers_for_test() {
+    return g_live_store_workers.load();
+}
 
 } // namespace detail
 

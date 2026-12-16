@@ -37,7 +37,9 @@ inline std::atomic<int> g_abandoned_store_workers{0};
 inline std::atomic<int> g_live_store_workers{0};
 
 /// The launcher production uses.
-inline constexpr auto kDetachedThread = [](auto body) { std::thread{std::move(body)}.detach(); };
+inline constexpr auto kDetachedThread = [](auto body) {
+    std::thread{std::move(body)}.detach();
+};
 
 template <typename Context> class StoreWorker {
 public:
@@ -68,7 +70,8 @@ public:
     /// Runs `job` on the worker, after any job already there; `until` bounds the wait for the turn
     /// and the job together. Busy: the turn was not obtained in time and nothing ran. Rejected: the
     /// worker takes no more jobs, and the job did not run. TimedOut: no answer (the deadline
-    /// passed, request_stop() was called, or the job threw). Abandoned: an earlier call was TimedOut, so the job did not run.
+    /// passed, request_stop() was called, or the job threw). Abandoned: an earlier call was
+    /// TimedOut, so the job did not run.
     [[nodiscard]] BoundedStatus run(std::chrono::steady_clock::time_point until, Job job) {
         std::unique_lock lock{mtx_};
         cv_.wait_until(lock, until, [this] { return stop_ || abandoned_ || !busy_; });
@@ -102,7 +105,8 @@ public:
         cv_.notify_all();
     }
 
-    /// For tests: waits until the context is destroyed and the thread has answered for the last time.
+    /// For tests: waits until the context is destroyed and the thread has answered for the last
+    /// time.
     [[nodiscard]] bool wait_exited(std::chrono::milliseconds limit) {
         std::unique_lock lock{mtx_};
         return cv_.wait_for(lock, limit, [this] { return exited_; });

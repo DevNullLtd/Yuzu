@@ -161,9 +161,8 @@ TEST_CASE("bounded store: each value kind round-trips", "[bounded_store][agent]"
     BoundedStore store = opened(scratch.path("a.db"));
     ok(store, "CREATE TABLE t(v)");
     const std::vector<StoreValue> values{
-        std::monostate{},          std::int64_t{-9223372036854775807},
-        std::string{"a\0b", 3},    std::string{},
-        std::vector<std::uint8_t>{0, 255}, std::vector<std::uint8_t>{}};
+        std::monostate{}, std::int64_t{-9223372036854775807}, std::string{"a\0b", 3},
+        std::string{},    std::vector<std::uint8_t>{0, 255},  std::vector<std::uint8_t>{}};
     for (const auto& value : values)
         ok(store, "INSERT INTO t VALUES(?1)", {value});
     const StoreResult read = run(store, "SELECT v FROM t ORDER BY rowid");
@@ -193,8 +192,8 @@ TEST_CASE("bounded store: the row cap and the byte cap set truncated", "[bounded
     CHECK(!fits.truncated);
     CHECK(fits.rows.size() == 3);
     // A write with RETURNING is applied in full however few rows come back.
-    const StoreResult cut = run(store, "UPDATE t SET v = 'z' RETURNING v", {},
-                                {.max_rows = 1, .max_bytes = 100});
+    const StoreResult cut =
+        run(store, "UPDATE t SET v = 'z' RETURNING v", {}, {.max_rows = 1, .max_bytes = 100});
     CHECK(cut.truncated);
     CHECK(cut.sqlite_rc == SQLITE_OK);
     CHECK(count(store, "SELECT count(*) FROM t WHERE v = 'z'") == 3);
