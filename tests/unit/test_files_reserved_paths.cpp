@@ -38,6 +38,18 @@ namespace fs = std::filesystem;
 namespace rsv = yuzu::filesystem::reserved;
 namespace sup = yuzu::test::filesystem_dispatcher_support;
 
+namespace {
+/// A fixture directory under its canonical spelling: the bounded reads follow no link, and macOS /var is one.
+struct CanonicalDir {
+    yuzu::test::TempDir tmp;
+    fs::path path;
+    explicit CanonicalDir(const char* prefix) : tmp{prefix} {
+        fs::create_directories(tmp.path);
+        path = fs::canonical(tmp.path);
+    }
+};
+} // namespace
+
 TEST_CASE("is_agent_reserved_path: dirs match themselves and descendants on a segment boundary",
           "[agent][filesystem_plugin][reserved]") {
     rsv::Set s;
@@ -129,7 +141,7 @@ TEST_CASE("is_agent_reserved_path: the agent's rotated log generations (spdlog n
 #ifndef _WIN32
 TEST_CASE("is_same_file_as_open_fd: a regular file open as a descriptor is matched by identity, a sibling and a non-regular fd are not",
           "[agent][filesystem_plugin][reserved][stdio]") {
-    yuzu::test::TempDir root{"yuzu_test_fs_stdio_"};
+    CanonicalDir root{"yuzu_test_fs_stdio_"};
     std::error_code mkec;
     fs::create_directories(root.path, mkec);
     REQUIRE_FALSE(mkec);
@@ -298,7 +310,7 @@ TEST_CASE("files plugin: read/search/file_hash/get_acl refuse the agent's own pa
         SKIP("files plugin did not load");
     }
 
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_"};
     std::error_code ec;
     const auto data_dir = root.path / "data";
     const auto other = root.path / "other";
@@ -384,7 +396,7 @@ TEST_CASE("files plugin: identity, /proc, exists, walkers and shutdown (WP06 F55
     if (!handle.has_value() || !handle->descriptor()) {
         SKIP("files plugin did not load");
     }
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved2_"};
+    CanonicalDir root{"yuzu_test_fs_reserved2_"};
     std::error_code ec;
     const auto data_dir = root.path / "data";
     fs::create_directories(data_dir, ec);
@@ -467,7 +479,7 @@ TEST_CASE("files plugin: a hard link to a file in an UNREADABLE reserved subdire
     }
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_hl_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_hl_"};
     std::error_code ec;
     const auto data_dir = root.path / "data";
     const auto locked = data_dir / "locked";
@@ -519,7 +531,7 @@ void run_hardlink_shape(const char* label, bool key_in_subdir, fs::perms data_di
         SKIP("running as root: chmod does not hide a directory from root");
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_shape_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_shape_"};
     std::error_code ec;
     const auto parent = root.path / "parent";
     const auto data_dir = parent / "data";
@@ -619,7 +631,7 @@ TEST_CASE("files plugin: another process's /proc exe, cwd, root and fd links are
         SKIP("no /proc/<ppid>/cwd on this host: no procfs link to cross");
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    yuzu::test::TempDir root{"yuzu_test_fs_proclink_"};
+    CanonicalDir root{"yuzu_test_fs_proclink_"};
     std::error_code ec;
     fs::create_directories(root.path / "data", ec);
     fs::create_directories(root.path / "ok", ec);
@@ -671,10 +683,7 @@ TEST_CASE(
     "[agent][filesystem_plugin][reserved][stdio]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    yuzu::test::TempDir root{"yuzu_test_fs_stderr_"};
-    std::error_code mkec;
-    fs::create_directories(root.path, mkec);
-    REQUIRE_FALSE(mkec);
+    CanonicalDir root{"yuzu_test_fs_stderr_"};
     const auto log = root.path / "yuzu-agent.stderr.log";
     const auto other = root.path / "other.log";
     for (const auto& p : {log, other}) {
@@ -706,7 +715,7 @@ TEST_CASE(
     "[agent][filesystem_plugin][reserved][symlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_dl_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_dl_"};
     std::error_code ec;
     const auto data_dir = root.path / "data";
     const auto other = root.path / "other";
@@ -757,7 +766,7 @@ TEST_CASE("files plugin: create_temp and create_temp_dir refuse a prefix or suff
           "[agent][filesystem_plugin][reserved]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_tmp_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_tmp_"};
     std::error_code ec;
     const auto data_dir = root.path / "data";
     const auto other = root.path / "other";
@@ -795,7 +804,7 @@ TEST_CASE("files plugin: a reserved path that did not exist at init is followed 
           "[agent][filesystem_plugin][reserved][symlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_late_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_late_"};
     std::error_code ec;
     const auto other = root.path / "other";
     fs::create_directories(other, ec);
@@ -823,7 +832,7 @@ TEST_CASE("files plugin: a reserved path the agent cannot stat does not deny unr
         SKIP("running as root: chmod does not hide a directory from root");
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_unrel_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_unrel_"};
     std::error_code ec;
     const auto parent = root.path / "parent";
     const auto data_dir = parent / "data";
@@ -862,7 +871,7 @@ TEST_CASE("files plugin: a reserved name behind a link chain longer than the hop
     // Exactly 40 reaches the plugin's own kMaxLinkHops cap branch on Linux (on macOS the kernel
     // refuses first: the assertion is the same, the branch differs).
     for (const int hops : {41, 40, 28}) {
-        yuzu::test::TempDir root{"yuzu_test_fs_reserved_chain_"};
+        CanonicalDir root{"yuzu_test_fs_reserved_chain_"};
         std::error_code dec;
         fs::create_directories(root.path, dec);
         const fs::path real_root = fs::canonical(root.path, dec);
@@ -908,7 +917,7 @@ TEST_CASE("files plugin: write_content refuses a dangling NTFS junction leaf",
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor())
         SKIP("files plugin did not load");
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_jn_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_jn_"};
     std::error_code ec;
     const auto data_dir = root.path / "data";
     const auto other = root.path / "other";
@@ -940,7 +949,7 @@ TEST_CASE("files plugin: write_content refuses every alias spelling of an absent
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor())
         SKIP("files plugin did not load");
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_alias_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_alias_"};
     std::error_code ec;
     const auto keys = root.path / "keys";
     fs::create_directories(keys, ec);
@@ -971,7 +980,7 @@ TEST_CASE("files plugin: list_dir lists a file whose name the code page cannot h
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor())
         SKIP("files plugin did not load");
-    yuzu::test::TempDir root{"yuzu_test_fs_nonacp_"};
+    CanonicalDir root{"yuzu_test_fs_nonacp_"};
     std::error_code mkec;
     fs::create_directories(root.path, mkec); // TempDir names the directory, it does not create it
     REQUIRE_FALSE(mkec);
@@ -1001,7 +1010,7 @@ TEST_CASE("files plugin: a 70-link chain at a reserved name refuses every read",
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor())
         SKIP("files plugin did not load");
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_chain70_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_chain70_"};
     std::error_code ec;
     fs::create_directories(root.path, ec);
     const auto ok = root.path / "ok.txt";

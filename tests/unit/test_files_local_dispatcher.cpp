@@ -105,7 +105,60 @@ yuzu::shared::fs_read::Chunk busy_chunk(const std::string&, std::uint64_t, std::
     return c;
 }
 
+// A file of g_fed_size bytes of 'a' with a '\n' ending every MiB, served by the chunk seam.
+std::atomic<std::uint64_t> g_fed_size{0};
+
+yuzu::shared::fs_read::Chunk fed_chunk(const std::string&, std::uint64_t offset, std::size_t max_bytes) {
+    constexpr std::uint64_t kMiB = 1 << 20;
+    const std::uint64_t size = g_fed_size;
+    const auto n = static_cast<std::size_t>((std::min<std::uint64_t>)(max_bytes, offset < size ? size - offset : 0));
+    yuzu::shared::fs_read::Chunk c;
+    c.status = yuzu::shared::fs_read::ReadStatus::ok;
+    c.stamp.dev = c.stamp.id = 1;
+    c.stamp.size = size;
+    c.bytes.resize(n);
+    std::fill_n(c.bytes.data(), n, 'a');
+    for (std::size_t i = static_cast<std::size_t>(kMiB - 1 - offset % kMiB); i < n; i += kMiB)
+        c.bytes.data()[i] = '\n';
+    c.eof = n < max_bytes; // end of file is a short read
+    return c;
+}
+
 } // namespace
+
+TEST_CASE("files plugin: read takes a file of exactly 100 MB and refuses one byte more",
+          "[agent][filesystem_plugin][read]") {
+    const auto plugin_path = find_filesystem_plugin();
+    if (plugin_path.empty()) {
+        require_plugin_or_skip();
+        return;
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    REQUIRE(handle.has_value());
+
+    yuzu::test::TempDir dir{"yuzu_test_fs_cap_"};
+    fs::create_directories(dir.path);
+    const std::string path = (fs::canonical(dir.path) / "fed.txt").generic_string(); // never opened: the seam answers
+
+    yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_file_content_for_test(nullptr, false); }};
+    yuzu::agent::detail::set_file_content_for_test(&fed_chunk, true);
+    const auto read = [&](std::uint64_t size) {
+        g_fed_size = size;
+        const std::array<YuzuParam, 2> params{{{"path", path.c_str()}, {"limit", "1"}}};
+        yuzu::agent::LocalDispatcher d;
+        return d.run(handle->descriptor(), "read", params);
+    };
+
+    constexpr std::uint64_t kCap = std::uint64_t{100} << 20;
+    const auto at_cap = read(kCap);
+    CHECK(at_cap.rc == 0);
+    CHECK(at_cap.captured.find("total_lines|100\n") != std::string::npos);
+    CHECK(at_cap.captured.find("file_size|104857600") != std::string::npos);
+
+    const auto over = read(kCap + 1);
+    CHECK(over.rc == 1);
+    CHECK(over.captured.find("error|file too large") != std::string::npos);
+}
 
 TEST_CASE("files plugin: file_hash reads through the bounded chunk reads",
           "[agent][filesystem_plugin][file_hash]") {

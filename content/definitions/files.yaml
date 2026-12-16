@@ -710,13 +710,15 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.files.read
   displayName: Read File Contents
-  version: 0.3.0
+  version: 0.4.0
   description: >
     Read lines from a text file on the endpoint with pagination support.
     Returns lines with 1-based line numbers, total line count, and file
     size. Binary files are detected and rejected. Maximum file size is
-    100 MB, maximum lines per request is 10000. Paths are canonicalized;
-    optional base_dir restricts access.
+    100 MB, maximum lines per request is 10000, and a read not finished
+    within 120 seconds answers timed_out. A link anywhere in the path is
+    refused (on macOS name /private/tmp, not /tmp); optional base_dir
+    restricts access.
   tags: [filesystem, diagnostics, log-analysis]
 
 spec:

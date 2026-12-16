@@ -1,21 +1,27 @@
 /**
  * test_files_read.cpp — Unit tests for files plugin read action
  *
- * Tests the path validation and read parameter logic.
- * Actual plugin read is tested via integration; these unit tests
- * cover the validation helpers and edge cases.
+ * The line splitting and the read action through the built plugin, plus a copy of
+ * the path validation the other path actions apply.
  */
 
+#include "files_dispatcher_test_support.hpp"
+#include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
+
+#include <file_content_stream.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
+namespace fsd = yuzu::test::filesystem_dispatcher_support;
 
 namespace {
 
@@ -147,113 +153,53 @@ TEST_CASE("FilesystemRead: validate_path outside base_dir", "[filesystem][read]"
 
 // ── Read parameter validation ──────────────────────────────────────────────
 
-TEST_CASE("FilesystemRead: offset defaults", "[filesystem][read]") {
-    // Offset default is 1 (1-based), limit default 100
-    int offset = 1;
-    int limit = 100;
-    CHECK(offset >= 1);
-    CHECK(limit > 0);
-    CHECK(limit <= 10000);
-}
+// ── The read action ────────────────────────────────────────────────────────
 
-TEST_CASE("FilesystemRead: limit max 10000", "[filesystem][read]") {
-    int limit = 10000;
-    CHECK(limit <= 10000);
-
-    int over_limit = 10001;
-    int capped = std::min(over_limit, 10000);
-    CHECK(capped == 10000);
-}
-
-TEST_CASE("FilesystemRead: CRLF line ending stripped", "[filesystem][read]") {
-    TempFile tf("line1\r\nline2\r\nline3\r\n", "yuzu_test_crlf.txt");
-
-    std::ifstream f(tf.path);
-    std::string line;
-    int count = 0;
-    while (std::getline(f, line)) {
-        // Strip trailing \r
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        ++count;
-        CHECK(line.find('\r') == std::string::npos);
-    }
-    CHECK(count == 3);
-}
-
-TEST_CASE("FilesystemRead: binary detection via NUL byte", "[filesystem][read]") {
-    TempFile tf(std::string("hello\0world", 11), "yuzu_test_binary.txt");
-
-    // Read first 512 bytes and check for NUL
-    std::ifstream f(tf.path, std::ios::binary);
-    char buf[512]{};
-    f.read(buf, sizeof(buf));
-    auto bytes_read = f.gcount();
-
-    bool is_binary = false;
-    for (std::streamsize i = 0; i < bytes_read; ++i) {
-        if (buf[i] == '\0') {
-            is_binary = true;
-            break;
+TEST_CASE("feed_lines gives the lines std::getline gives, wherever the pieces are cut", "[filesystem][read]") {
+    for (const std::string_view text : {"", "\n", "a", "a\nb", "a\nb\n", "a\r\n\r\nbcd"}) {
+        std::vector<std::string> want;
+        std::istringstream in{std::string{text}};
+        for (std::string line; std::getline(in, line);)
+            want.push_back(line);
+        for (std::size_t step = 1; step <= 4; ++step) {
+            std::vector<std::string> got;
+            std::string carry;
+            for (std::size_t at = 0; at < text.size(); at += step)
+                yuzu::shared::fs_read::feed_lines(carry, text.substr(at, step),
+                                                  [&](std::string_view line) { got.emplace_back(line); });
+            if (!carry.empty())
+                got.push_back(carry);
+            CHECK(got == want);
         }
     }
-    CHECK(is_binary == true);
 }
 
-TEST_CASE("FilesystemRead: empty file", "[filesystem][read]") {
-    TempFile tf("", "yuzu_test_empty.txt");
+TEST_CASE("files plugin: read pages through a file by line and refuses a binary one",
+          "[filesystem][read][filesystem_plugin]") {
+    auto plugin = fsd::load_or_fail();
+    if (!plugin)
+        return;
+    const fsd::Tree t; // canonical: the reads follow no link
+    const std::string text = t.write("lines.txt", "one\r\ntwo\nthree").string();
+    const std::string empty = t.write("empty.txt", "").string();
+    const std::string binary = t.write("binary.bin", std::string_view{"a\0b\n", 4}).string();
 
-    std::ifstream f(tf.path);
-    std::string line;
-    int count = 0;
-    while (std::getline(f, line))
-        ++count;
-    CHECK(count == 0);
-}
+    const auto read = [&](const std::string& path, std::vector<YuzuParam> params = {}) {
+        params.push_back({"path", path.c_str()});
+        yuzu::agent::LocalDispatcher d;
+        return d.run(plugin->descriptor, "read", params);
+    };
+    using Rows = std::vector<std::string>;
 
-TEST_CASE("FilesystemRead: line counting", "[filesystem][read]") {
-    std::string content;
-    for (int i = 1; i <= 50; ++i) {
-        content += "Line " + std::to_string(i) + "\n";
-    }
-    TempFile tf(content, "yuzu_test_lines.txt");
+    const auto whole = read(text);
+    CHECK(whole.rc == 0);
+    CHECK(fsd::captured_rows(whole.captured) ==
+          Rows{"line|1|one", "line|2|two", "line|3|three", "total_lines|3", "file_size|14"});
+    CHECK(fsd::captured_rows(read(text, {{"offset", "2"}, {"limit", "1"}}).captured) ==
+          Rows{"line|2|two", "total_lines|3", "file_size|14"});
+    CHECK(fsd::captured_rows(read(empty).captured) == Rows{"total_lines|0", "file_size|0"});
 
-    std::ifstream f(tf.path);
-    std::string line;
-    int count = 0;
-    while (std::getline(f, line))
-        ++count;
-    CHECK(count == 50);
-}
-
-TEST_CASE("FilesystemRead: offset and limit simulation", "[filesystem][read]") {
-    std::string content;
-    for (int i = 1; i <= 20; ++i) {
-        content += "Line " + std::to_string(i) + "\n";
-    }
-    TempFile tf(content, "yuzu_test_offset.txt");
-
-    // Simulate reading lines 5-10 (offset=5, limit=6)
-    std::ifstream f(tf.path);
-    std::string line;
-    int line_num = 0;
-    int offset = 5;
-    int limit = 6;
-    int collected = 0;
-    std::vector<std::string> output;
-
-    while (std::getline(f, line)) {
-        ++line_num;
-        if (line_num < offset)
-            continue;
-        if (collected >= limit)
-            break;
-        output.push_back(line);
-        ++collected;
-    }
-
-    REQUIRE(output.size() == 6);
-    CHECK(output[0] == "Line 5");
-    CHECK(output[5] == "Line 10");
+    const auto refused = read(binary);
+    CHECK(refused.rc == 1);
+    CHECK(fsd::captured_rows(refused.captured) == Rows{"error|file appears to be binary"});
 }

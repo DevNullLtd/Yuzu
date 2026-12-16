@@ -24,6 +24,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -116,6 +117,20 @@ stream_content(const ContentChunkFn& read, const StreamLimits& limits,
         if (slice.stop == ReadStop::complete)
             return ended(StreamEnd::ok);
     }
+}
+
+/// Hands `on_line` every line of the content that `piece` closes with a '\n' (the '\n' dropped), joined to what
+/// `carry` held, and keeps the rest in `carry`. After the last piece a non-empty `carry` is the last line, so the
+/// lines are the ones std::getline gives.
+template <class OnLine>
+void feed_lines(std::string& carry, std::string_view piece, OnLine&& on_line) {
+    for (std::size_t end = piece.find('\n'); end != std::string_view::npos; end = piece.find('\n')) {
+        carry += piece.substr(0, end);
+        piece.remove_prefix(end + 1);
+        on_line(std::string_view{carry});
+        carry.clear();
+    }
+    carry += piece;
 }
 
 struct DigestResult {

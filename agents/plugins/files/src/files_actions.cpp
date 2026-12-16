@@ -51,7 +51,7 @@
 #include "file_search_os.hpp"      // os_normalise_root, the front door's injected normaliser
 #include "file_search_request.hpp" // judge_action_path
 #include <atomic_file_write.hpp> // yuzu::shared::write_file_atomic
-#include <file_content_stream.hpp> // yuzu::shared::fs_read::digest_content
+#include <file_content_stream.hpp> // the streamed reads: digest_content, stream_content, feed_lines
 #include <local_path_policy.hpp> // yuzu::shared::local_path: UNC / device / non-fixed-drive refusal
 #include <wire_utf8.hpp>         // yuzu::shared::scrub_wire_bytes
 #include <network_fstype.hpp>
@@ -845,6 +845,29 @@ yuzu::filesystem::action_mounts::MountList action_refused_mounts(const std::stri
     return std::move(judged->path);
 }
 
+// The most read takes of one file, and how long the whole read may take.
+inline constexpr std::uint64_t kContentMaxBytes = std::uint64_t{100} << 20;
+inline constexpr std::chrono::seconds kContentReadLimit{120};
+
+// The bounded read of one named file, or nothing once the refusal row is written: the agent's own files are refused,
+// and without the whole mount table a dead network mount could not be refused before the open.
+[[nodiscard]] std::optional<yuzu::shared::fs_read::ContentChunkFn> content_reader(yuzu::CommandContext& ctx,
+                                                                                const std::string& target) {
+    if (yuzu::filesystem::make_reserved_check()(target)) {
+        ctx.write_output("error|path is not accessible");
+        return std::nullopt;
+    }
+    auto mounts = action_refused_mounts(target);
+    if (!mounts.complete) {
+        ctx.write_output("error|mount_table_unreadable");
+        return std::nullopt;
+    }
+    return [target, refused = std::move(mounts.mounts)](std::uint64_t offset, std::size_t max_bytes) {
+        return yuzu::agent::read_file_content_chunk(target, refused, offset, max_bytes,
+                                                    yuzu::agent::kFileContentDeadline);
+    };
+}
+
 // The most file_hash reads, and how long it may take.
 inline constexpr std::uint64_t kFileHashMaxBytes = std::uint64_t{10} << 30;
 inline constexpr std::chrono::seconds kFileHashLimit{300};
@@ -928,12 +951,12 @@ bool atomic_write_file(const fs::path& target, std::string_view content) {
 //
 // One row per file action, in the order of the plugin's actions() list. Legs reflect what
 // this TU does TODAY, read directly off the #ifdef structure below:
-//   - exists/list_dir/create_temp/create_temp_dir/read/search_dir/search_content/
-//     replace/write_content/append/delete_lines are pure std::filesystem /
+//   - exists/list_dir/create_temp/create_temp_dir/search_content/replace/
+//     write_content/append/delete_lines are pure std::filesystem /
 //     std::ifstream / std::ofstream / yuzu_create_temp_{file,dir} calls —
 //     native, in-process, every OS (rung 1).
-//   - file_hash: SHA-256 in-process over agent-core's bounded chunk reads
-//     (read_file_content_chunk), every OS (rung 1).
+//   - read, file_hash: agent-core's bounded chunk reads (read_file_content_chunk),
+//     split into lines or hashed with SHA-256 in-process, every OS (rung 1).
 //   - get_acl: Windows uses GetNamedSecurityInfo/DACL enumeration (native,
 //     rung 1). Linux reads the system.posix_acl_access/_default xattrs via
 //     getxattr (no libacl); macOS reads ACL_TYPE_EXTENDED via acl_get_file —
@@ -982,9 +1005,9 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         "read",
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::ifstream", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::ifstream", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::ifstream", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
     },
     {
         "get_acl",
@@ -1220,24 +1243,13 @@ struct FileActions {
             ctx.write_output(std::format("error|unsupported algorithm: {}", algorithm));
             return 1;
         }
-        if (yuzu::filesystem::make_reserved_check()(*target)) {
-            ctx.write_output("error|path is not accessible");
+        const auto chunks = content_reader(ctx, *target);
+        if (!chunks)
             return 1;
-        }
-        // Without the whole mount table a dead network mount could not be refused before the open.
-        const auto mounts = action_refused_mounts(*target);
-        if (!mounts.complete) {
-            ctx.write_output("error|mount_table_unreadable");
-            return 1;
-        }
         namespace fr = yuzu::shared::fs_read;
         const auto now = [] { return std::chrono::steady_clock::now(); };
         const auto hashed = fr::digest_content(
-            [&](std::uint64_t offset, std::size_t max_bytes) {
-                return yuzu::agent::read_file_content_chunk(*target, mounts.mounts, offset, max_bytes,
-                                                            yuzu::agent::kFileContentDeadline);
-            },
-            {.max_bytes = kFileHashMaxBytes, .deadline = now() + kFileHashLimit}, now,
+            *chunks, {.max_bytes = kFileHashMaxBytes, .deadline = now() + kFileHashLimit}, now,
             [] { return yuzu::agent::subprocess_cancel_requested(); });
         if (hashed.read.end != fr::StreamEnd::ok) {
             ctx.write_output(std::format("error|{}", stream_failure(hashed.read)));
@@ -1323,32 +1335,12 @@ struct FileActions {
             return 1;
         }
 
-        auto base_dir = params.get("base_dir");
-        if (!front_door(ctx, path, base_dir))
+        const auto target = front_door(ctx, path, params.get("base_dir"));
+        if (!target)
             return 1;
-        auto validated = validate_path(path, base_dir);
-        if (validated.empty()) {
-            ctx.write_output("error|path is not accessible or outside allowed base directory");
+        const auto chunks = content_reader(ctx, *target);
+        if (!chunks)
             return 1;
-        }
-
-        std::error_code ec;
-        if (!fs::is_regular_file(validated, ec)) {
-            ctx.write_output("error|path is not a regular file");
-            return 1;
-        }
-
-        auto file_size = fs::file_size(validated, ec);
-        if (ec)
-            file_size = 0;
-
-        // Cap at 100 MB
-        constexpr std::uintmax_t kMaxReadSize = 100ULL * 1024 * 1024;
-        if (file_size > kMaxReadSize) {
-            ctx.write_output(
-                std::format("error|file too large ({} bytes, max {})", file_size, kMaxReadSize));
-            return 1;
-        }
 
         // Parse offset and limit
         int offset = 1; // 1-based line number
@@ -1379,56 +1371,45 @@ struct FileActions {
                 limit = kMaxLimit;
         }
 
-        // Binary detection: probe first 512 bytes for NUL
-        {
-            std::ifstream probe(validated, std::ios::binary);
-            char buf[512]{};
-            probe.read(buf, sizeof(buf));
-            auto bytes_read = probe.gcount();
-            for (std::streamsize i = 0; i < bytes_read; ++i) {
-                if (buf[i] == '\0') {
-                    ctx.write_output("error|file appears to be binary");
-                    return 1;
-                }
-            }
-        }
-
-        // Read lines with offset and limit
-        std::ifstream f(validated);
-        if (!f) {
-            ctx.write_output("error|failed to open file");
+        namespace fr = yuzu::shared::fs_read;
+        std::vector<std::string> rows; // written only once the whole file was read
+        std::string carry;
+        std::uint64_t total_lines = 0;
+        const auto take = [&](std::string_view line) {
+            if (++total_lines < static_cast<std::uint64_t>(offset) || rows.size() >= static_cast<std::size_t>(limit))
+                return;
+            if (line.ends_with('\r'))
+                line.remove_suffix(1);
+            rows.push_back(std::format("line|{}|{}", total_lines, line));
+        };
+        bool first = true;
+        bool binary = false;
+        const auto now = [] { return std::chrono::steady_clock::now(); };
+        const auto result = fr::stream_content(
+            *chunks, {.max_bytes = kContentMaxBytes, .deadline = now() + kContentReadLimit}, now,
+            [] { return yuzu::agent::subprocess_cancel_requested(); },
+            [&](std::string_view piece) {
+                // Binary detection: a NUL in the first 512 bytes of the first chunk.
+                binary = std::exchange(first, false) && piece.substr(0, 512).find('\0') != std::string_view::npos;
+                if (!binary)
+                    fr::feed_lines(carry, piece, take);
+                return !binary;
+            });
+        if (binary) {
+            ctx.write_output("error|file appears to be binary");
             return 1;
         }
-
-        std::string line;
-        int line_num = 0;
-        int collected = 0;
-        int total_lines = 0;
-
-        while (std::getline(f, line)) {
-            ++line_num;
-            ++total_lines;
-
-            if (line_num < offset)
-                continue;
-            if (collected >= limit) {
-                // Keep counting total lines
-                while (std::getline(f, line))
-                    ++total_lines;
-                break;
-            }
-
-            // Strip trailing \r for CRLF
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-
-            ctx.write_output(std::format("line|{}|{}", line_num, line));
-            ++collected;
+        if (result.end != fr::StreamEnd::ok) {
+            ctx.write_output(std::format("error|{}", stream_failure(result)));
+            return 1;
         }
+        if (!carry.empty())
+            take(carry);
 
+        for (const auto& row : rows)
+            ctx.write_output(row);
         ctx.write_output(std::format("total_lines|{}", total_lines));
-        ctx.write_output(std::format("file_size|{}", file_size));
+        ctx.write_output(std::format("file_size|{}", result.bytes));
         return 0;
     }
 
