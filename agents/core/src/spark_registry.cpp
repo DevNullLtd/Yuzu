@@ -48,10 +48,10 @@
  *   - unwatch(): mark inactive, disarm the wait, hand the whole RegWatch to a
  *     detached drain worker (`drain_lane_`) that performs the blocking callback
  *     drain and closes the handles. O(microseconds) on the control path.
- *   - on_fire(): records the observation gap and launches the re-arm probe
- *     (launch-and-poll, never a bounded wait on the pool thread - amendment
- *     8), then emits the known-good fire with mu_ released; a timed retry
- *     backstop replaces the old code's deaf-forever failure.
+ *   - on_fire(): records the observation gap, emits the known-good fire with
+ *     mu_ released, then launches the re-arm probe (launch-and-poll, never a
+ *     bounded wait on the pool thread - amendment 8); a timed retry backstop
+ *     replaces the old code's deaf-forever failure.
  *   - a joined `sweeper_` thread polls outstanding probes/drains, commits late
  *     results, retries on a schedule, and is the SINGLE producer of fault()
  *     edges and synthetic fires (dispatched with mu_ released).
@@ -2554,28 +2554,8 @@ public:
                 nudge_locked();
             }
         }
-        std::optional<DetachedCall<ProbeResult>> stale;
-        if (job) {
-            // Launch-and-poll (amendment 8): never park one of the four pool
-            // threads waiting on a probe. The sweeper commits the result.
-            auto lr = probe_lane_.launch(std::move(*job));
-            std::lock_guard lk(mu_);
-            if (w.active && !stopping_ && w.probe == ProbeState::Pending && w.probe_gen == gen &&
-                !w.call) {
-                if (lr.status == DetachedLaunch::Launched) {
-                    probe_launched_.fetch_add(1, std::memory_order_relaxed);
-                    w.call = std::move(lr.call);
-                } else {
-                    defer_admission_locked(w, lr.status);
-                }
-                nudge_locked();
-            } else if (lr.call) {
-                stale = std::move(lr.call); // reservation cancelled (retired) - abandon off-lock
-                probe_discarded_.fetch_add(1, std::memory_order_relaxed);
-                if (stopping_ && !stale->done())
-                    quarantined_.fetch_add(1, std::memory_order_relaxed); // sg-6: parked across stop
-            }
-        }
+        // Fire before the re-arm is launched: a consumer may be fixing this change, and
+        // the launch starts a thread. Every debt the re-arm carries is already recorded.
         // Fire with mu_ RELEASED: emit re-enters the engine under its own lock, and
         // an inline consumer re-arming would take our mu_ -> deadlock if held.
         // GUARDED: this runs inside a TP_WAIT callback, where an escaping exception
@@ -2597,6 +2577,28 @@ public:
                                  ::yuzu::log_key_token(w.spark_key));
                 } catch (...) {
                 }
+            }
+        }
+        std::optional<DetachedCall<ProbeResult>> stale;
+        if (job) {
+            // Launch-and-poll (amendment 8): never park one of the four pool
+            // threads waiting on a probe. The sweeper commits the result.
+            auto lr = probe_lane_.launch(std::move(*job));
+            std::lock_guard lk(mu_);
+            if (w.active && !stopping_ && w.probe == ProbeState::Pending && w.probe_gen == gen &&
+                !w.call) {
+                if (lr.status == DetachedLaunch::Launched) {
+                    probe_launched_.fetch_add(1, std::memory_order_relaxed);
+                    w.call = std::move(lr.call);
+                } else {
+                    defer_admission_locked(w, lr.status);
+                }
+                nudge_locked();
+            } else if (lr.call) {
+                stale = std::move(lr.call); // reservation cancelled (retired) - abandon off-lock
+                probe_discarded_.fetch_add(1, std::memory_order_relaxed);
+                if (stopping_ && !stale->done())
+                    quarantined_.fetch_add(1, std::memory_order_relaxed); // sg-6: parked across stop
             }
         }
         // `stale` (if any) destroyed here: an abandon, the worker self-disposes.

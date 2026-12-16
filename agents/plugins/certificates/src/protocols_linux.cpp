@@ -12,7 +12,7 @@
 
 #if defined(__linux__)
 #include <fs_walk_posix.hpp>
-#include <posix_secure_read.hpp>
+#include <mount_table_read.hpp>
 #endif
 
 namespace yuzu::certificates_protocols {
@@ -20,10 +20,10 @@ namespace yuzu::certificates_protocols {
 #if defined(__linux__)
 
 Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
-    // The network mounts of this process's mount table. A table that cannot be read in full refuses every
-    // read and listing (mount_table_unreadable): it is not an empty host.
-    const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", 16 * 1024 * 1024);
-    const RefusedMounts mounts = linux_refused_mounts(table.ok(), table.data);
+    // The strict network mounts of this process's mount table (every FUSE client the list does not know to be local,
+    // and an overlay over a network mount, are refused too). A table that cannot be had in full, or has a row the
+    // parser cannot take, refuses every read and listing (mount_table_unreadable): it is not an empty host.
+    const RefusedMounts mounts = yuzu::shared::fs_walk::read_strict_network_mounts(16 * 1024 * 1024);
     const auto ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(
         yuzu::shared::fs_walk::make_fs_ops(mounts.value_or(std::vector<std::string>{})));
     Boundaries b;

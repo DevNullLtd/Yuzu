@@ -653,7 +653,7 @@
       },
       "default": null,
       "definition_id": "windows.registry.delete_user_value",
-      "description": "The registry value name to delete. Empty deletes the key's default value.",
+      "description": "The registry value name to delete. Empty deletes the key's default value. The Actions tab does not send an empty name: use POST /api/command and leave name out.\n",
       "name": "name",
       "required": true,
       "type": "string"
@@ -815,9 +815,9 @@
       "constraints": null,
       "default": null,
       "definition_id": "windows.registry.get_value",
-      "description": "The value name to read, e.g. \"ProductName\".",
+      "description": "The value name to read, e.g. \"ProductName\". Omitted or empty reads the key's default value.",
       "name": "name",
-      "required": true,
+      "required": false,
       "type": "string"
     },
     {
@@ -884,7 +884,7 @@
       },
       "default": null,
       "definition_id": "windows.registry.set_user_value",
-      "description": "The registry value name to write. Empty writes the key's default value. At most 16,383 bytes.",
+      "description": "The registry value name to write. Empty writes the key's default value. The Actions tab does not send an empty name: use POST /api/command and leave name out. At most 16,383 bytes.\n",
       "name": "name",
       "required": true,
       "type": "string"
@@ -956,7 +956,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "windows.registry.set_value",
-      "description": "The value name to write, e.g. \"InstallPath\". Empty writes the key's default value. At most 16,383 bytes.\n",
+      "description": "The value name to write, e.g. \"InstallPath\". Empty writes the key's default value. The Actions tab does not send an empty name: use POST /api/command and leave name out. At most 16,383 bytes.\n",
       "name": "name",
       "required": true,
       "type": "string"
@@ -1287,7 +1287,7 @@
     {
       "columns": [
         {
-          "description": "The resolved profile display name the value was read from — falls back to the caller's own username/sid input, then the resolved sid, but is never fabricated and never empty (ADR-0024 D11). Values: free text.",
+          "description": "The resolved profile display name the value was read from — falls back to the caller's own username/sid input, then the resolved sid, but is never fabricated and never empty (ADR-3018 D11). Values: free text.",
           "example": "jsmith",
           "name": "username",
           "platforms": [
@@ -1372,7 +1372,7 @@
           "values": null
         },
         {
-          "description": "The resolved profile folder name (the last path component of ProfileImagePath); rendered \"-\" when it cannot be resolved — never falls back to the sid (ADR-0024 D11). Values: free text or \"-\".",
+          "description": "The resolved profile folder name (the last path component of ProfileImagePath); rendered \"-\" when it cannot be resolved — never falls back to the sid (ADR-3018 D11). Values: free text or \"-\".",
           "example": "jsmith",
           "name": "profile_name",
           "platforms": [
@@ -2195,10 +2195,12 @@
     ],
     "changelog": [
       "changelog.d/10013-registry-sweeper-spin.fixed.md",
+      "changelog.d/2146-registry-get-value-default.fixed.md",
       "changelog.d/7658-spark-registry-verify-counters.added.md",
       "changelog.d/7877-registry-ancestor-chain.security.md",
       "changelog.d/7877-registry-emit-delivery-outcome.fixed.md",
       "changelog.d/8188-registry-verify-lane.changed.md",
+      "changelog.d/8421-guard-registry-from-chars.fixed.md",
       "changelog.d/9019-registry-verify-undecided-and-ancestor.security.md"
     ],
     "definitions": [

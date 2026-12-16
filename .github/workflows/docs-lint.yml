@@ -151,6 +151,15 @@ jobs:
         run: |
           node --version
           YUZU_REQUIRE_NODE=1 python3 tests/test_exec_drawer_behaviour.py
+          YUZU_REQUIRE_NODE=1 python3 tests/test_operate_live_retry_behaviour.py
+          YUZU_REQUIRE_NODE=1 python3 tests/test_dashboard_gap_reread_behaviour.py
+
+      # #2146: the Actions tab's Run helper refuses a parameter it would otherwise leave out. The
+      # meson entry skips without node, so run it here too and fail rather than skip.
+      - name: Hardware action Run behaviour
+        run: |
+          node --version
+          YUZU_REQUIRE_NODE=1 python3 tests/test_hw_run_action_behaviour.py
 
       # OpenAPI authoring: a dev-side author adding an operation to rest_api_v1.cpp meets the C++
       # completeness tests one kind of mistake per full Linux build (no operationId, then the
@@ -271,6 +280,18 @@ jobs:
 
       - name: File search read tier tripwire self-test
         run: python3 -I tests/test_file_search_read_tier_tripwire.py --selftest
+
+      # #7858: a group role row the store refuses to create grants nothing, but its denies apply.
+      # Every reader of management_group_roles is classified (the allow-only visibility join appends
+      # the one refused-role filter; the resolver input, listings and writes must not), the resolver
+      # consults the refused-role predicate on its allow arm, and the refused list has one copy.
+      # Best-effort lexical; the behaviour tests are the real gate. The self-test mutates the sources
+      # in memory and proves each mutation is named.
+      - name: Group role authority filter tripwire (#7858)
+        run: python3 -I tests/test_group_role_authority_filter_lexical.py
+
+      - name: Group role authority filter tripwire self-test (#7858)
+        run: python3 -I tests/test_group_role_authority_filter_lexical.py --selftest
 
       # G01: server.cpp keeps handing the policy evaluator its capability registry (an evaluator
       # without one refuses every dispatch, so a dropped line stops every policy and no unit test
@@ -479,6 +500,12 @@ jobs:
       - name: Forensics tier wiring gate self-test (#4990)
         run: python3 -I tests/test_forensics_tier_wiring_lexical_selftest.py
 
+      # #2146: server.cpp's wiring of the device action list (REST, MCP and the Actions tab), and
+      # the InstructionDefinition:Read rule over its definition-derived parameters. No unit test
+      # exercises that wiring; the gate deletes each pinned statement in memory to prove itself.
+      - name: Device action list wiring gate (#2146)
+        run: python3 -I tests/test_device_actions_wiring_lexical.py
+
       # #9163: DispatchCaller::record_owner is stamped in derive_dispatch_caller and read only at
       # the dispatch-record call in build_classified_command; the gate runs its own self-test.
       - name: Record owner read-site gate (#9163)
@@ -626,6 +653,13 @@ jobs:
         env:
           YUZU_REQUIRE_PYYAML: '1'
         run: python3 -I tests/test_metadata_action_flavor.py
+
+      # The one bounded way the lints run git on the real repository (#9637):
+      # scripts/ci/bounded_git.py's self-tests, and the check that every lint
+      # listing files with `git ls-files` uses it or records why not. Stdlib
+      # only.
+      - name: Bounded git helper
+        run: python3 -I tests/test_bounded_git.py
 
       # Agent-bundle release verification (#7529): build-agent-bundle.sh
       # verifies SHA256SUMS' cosign signature (exact identity per signing era)

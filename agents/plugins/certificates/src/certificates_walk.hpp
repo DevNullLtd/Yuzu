@@ -103,7 +103,7 @@ inline constexpr std::size_t kMaxWalkPathBytes = 240;
 /// thing.
 [[nodiscard]] constexpr std::size_t sealed_bytes_of_deepest_position(std::size_t depth) noexcept {
     const std::size_t walker_token =
-        4 + 4 * ((50 + depth * (2 + fsr::kMaxNameBytes + 16) + 2 + fsr::kMaxNameBytes + 2) / 3);
+        4 + 4 * ((57 + depth * (2 + fsr::kMaxNameBytes + 23) + 2 + fsr::kMaxNameBytes + 2) / 3);
     const std::size_t position = walker_token + 1 + 20 + 1 + (7 * 20 + 6) + 1 + 20 + 1 + 1;
     const std::size_t body = 3 + 16 + 8 + 8 + 4 + 4 + 4 + 2 + position + 16 + 4;
     return 4 + 4 * ((body + 2) / 3) + 1 + 32;
@@ -133,18 +133,12 @@ struct WalkVolumes {
     std::vector<WalkUnit> units;
     std::vector<WalkNote> notes;
     std::vector<std::string> user_roots; ///< Windows: the labels of the profile directories (`/D:/Profiles/alice`)
+    /// Windows: the drives and ProfileList these volumes were judged from, so a scan stage of the same slice judges the same
+    /// facts (read_once) instead of reading the list again.
+    std::optional<scan::WindowsFacts> windows;
 };
 
-/// A macOS path below a volume mounted at `/Volumes/<name>`, spelled as that volume spells it (its own root is `/`):
-/// `/Volumes/X/Users/jsmith` is `/Users/jsmith`. The path itself when it is not below such a volume, or is the volume's
-/// own root.
-[[nodiscard]] constexpr std::string_view without_volume(std::string_view path) noexcept {
-    constexpr std::string_view kVolumes = "/Volumes/";
-    if (!path.starts_with(kVolumes))
-        return path;
-    const std::size_t slash = path.find('/', kVolumes.size());
-    return slash == std::string_view::npos || slash == kVolumes.size() ? path : path.substr(slash);
-}
+using scan::without_volume;
 
 /// ADR-3010 D10a: a path in a user profile directory of Windows or macOS. Linux homes are read, so false there. On
 /// macOS the shared rule (`/Users/<name>`, `/private/var/root`) is applied to the path and to the path below its
@@ -153,15 +147,7 @@ struct WalkVolumes {
 /// walker's path `D:/Profiles/alice` is the label `/D:/Profiles/alice` (one helper builds it), compared with the
 /// `/<volume>/Users/<name>` rule and with the profile directories the profile list named (`user_roots`).
 [[nodiscard]] inline bool in_user_dir(std::string_view path, fsr::Os os, std::span<const std::string> user_roots) {
-    switch (os) {
-    case fsr::Os::linux_os: return false;
-    case fsr::Os::macos: return fsr::is_user_profile_path(path, os) || fsr::is_user_profile_path(without_volume(path), os);
-    case fsr::Os::windows: {
-        const std::string label = "/" + std::string(path);
-        return fsr::is_user_profile_path(label, os) || fsr::under_user_root(label, user_roots);
-    }
-    }
-    return false;
+    return scan::in_user_profile(path, os, user_roots); // the classifier's user rule: one rule for the scan and the walk
 }
 
 [[nodiscard]] inline bool in_user_dir(std::string_view path, const WalkVolumes& v) {
@@ -184,7 +170,8 @@ struct WalkVolumes {
         v.notes.push_back({"walk:mounts", {"inaccessible", "read_failed"}});
     } else {
         bool dropped = plan->volumes_dropped != 0;
-        for (const fsr::Unit& u : plan->units) {
+        for (const fsr::Unit* tree : fsr::trees(*plan)) { // every tree of a container is a disk source of its own
+            const fsr::Unit& u = *tree;
             if (in_user_dir(u.walk_root, v))
                 continue;
             if (u.mount_point.size() > kMaxWalkPathBytes) {
@@ -211,64 +198,28 @@ struct WalkVolumes {
     return v;
 }
 
+/// The units and notes of one mount-table read, on a POSIX host: a table that was not read (nullopt: a failed or capped
+/// read, more mount points than the reader keeps) or one holding a line that yielded no entry is no table, since a
+/// mount the walk did not see could be a network mount, so it plans nothing and volumes_of gives the one failed note;
+/// otherwise the plan is built from "/" and judged by volumes_of. Both POSIX shells make this one call over
+/// fsw::read_mount_table.
+[[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os) {
+    std::optional<fsr::VolumePlan> plan;
+    if (table && table->malformed == 0)
+        plan = fsr::build_plan(*table, "/", os);
+    return volumes_of(plan, os);
+}
+
 // ---- Windows: the drives and the profile list, judged whole ----
 
-/// Win32 codes of the profile list walk (the shell static_asserts them against the SDK values).
-inline constexpr long kErrorSuccess = 0;
-inline constexpr long kErrorNoMoreItems = 259;
-
-enum class DriveClass { fixed, not_fixed, unknown };
-struct WinDrive {
-    char letter = 'C'; ///< upper case, 'A' to 'Z': windows_volumes compares it with the upper-cased letter of a profile path
-    DriveClass cls = DriveClass::unknown;
-};
-
-/// What the shell found when it opened one profile's directory without following a reparse point and listed nothing.
-enum class ProfileRoot { ok, absent, link, unknown };
-
-struct ProfileFact {
-    std::string sid;
-    std::string path;      ///< ProfileImagePath, expanded; empty when the value is absent
-    bool unreadable = false;
-    ProfileRoot root = ProfileRoot::unknown;
-};
-
-/// The ProfileList read as the shell made it, copied whole with no filter: the registry codes (win_profiles.hpp,
-/// ProfileListEnumeration), the cap and truncated flags, the count of failed SID-key or ProfileImagePath reads, and
-/// every record.
-struct ProfileListFacts {
-    long root_rc = kErrorSuccess;
-    long last_rc = kErrorNoMoreItems;
-    long probe_rc = kErrorNoMoreItems;
-    bool at_cap = false;
-    bool truncated = false;
-    std::size_t record_failures = 0;
-    std::vector<ProfileFact> records;
-};
-
-/// `C:\Users\jsmith` as the label `/C:/Users/jsmith`, the spelling the walker gives the same directory. nullopt for a path
-/// with no drive letter or no component, and for one with an empty, `.` or `..` component (`C:\Users\\jsmith`,
-/// `C:\Users\.\jsmith`): such a label is not the walker's, so the profile it names would be walked while a note says it is
-/// not. A trailing separator is trimmed.
-[[nodiscard]] inline std::optional<std::string> profile_label(std::string_view path) {
-    std::string label = "/";
-    for (const char c : path)
-        label += c == '\\' ? '/' : c;
-    while (label.size() > 1 && label.back() == '/')
-        label.pop_back();
-    const bool drive = label.size() >= 5 && ((label[1] >= 'A' && label[1] <= 'Z') || (label[1] >= 'a' && label[1] <= 'z')) &&
-                       label[2] == ':' && label[3] == '/';
-    if (!drive)
-        return std::nullopt;
-    for (std::size_t at = 4; at <= label.size();) { // the components below the drive: each one a name
-        const std::size_t end = (std::min)(label.find('/', at), label.size());
-        const std::string_view part = std::string_view(label).substr(at, end - at);
-        if (part.empty() || part == "." || part == "..")
-            return std::nullopt;
-        at = end + 1;
-    }
-    return label;
-}
+using scan::DriveClass;
+using scan::kErrorNoMoreItems;
+using scan::kErrorSuccess;
+using scan::ProfileFact;
+using scan::ProfileListFacts;
+using scan::ProfileRoot;
+using scan::profile_label;
+using scan::WinDrive;
 
 /// The units and notes of a Windows device. The profile list is judged WHOLE, before any record is dropped: a list that
 /// could not be read in full, or one whose profile directory is, or is reached through, a link or a mount point (its
@@ -277,41 +228,13 @@ struct ProfileListFacts {
 [[nodiscard]] inline WalkVolumes windows_volumes(std::span<const WinDrive> drives, const ProfileListFacts& facts) {
     WalkVolumes v;
     v.os = fsr::Os::windows;
-    bool failed = facts.root_rc != kErrorSuccess || facts.record_failures != 0 ||
-                  (!facts.at_cap && facts.last_rc != kErrorNoMoreItems) ||
-                  (facts.at_cap && facts.probe_rc != kErrorNoMoreItems && facts.probe_rc != kErrorSuccess) ||
-                  std::ranges::any_of(facts.records, [](const ProfileFact& r) { return r.unreadable; });
-    const bool cut = facts.truncated || (facts.at_cap && facts.probe_rc == kErrorSuccess);
-    bool linked = false;
-    std::vector<std::string> roots;
-    for (const ProfileFact& rec : facts.records) {
-        if (yuzu::profiles::is_system_sid(rec.sid) || rec.path.empty())
-            continue; // a `.bak` entry is not dropped: its folder can hold a user's data
-        const auto label = profile_label(rec.path);
-        if (!label) {
-            failed = true;
-            continue;
-        }
-        const char letter = static_cast<char>(std::toupper(static_cast<unsigned char>((*label)[1])));
-        if (!std::ranges::any_of(drives, [&](const WinDrive& d) { return d.cls == DriveClass::fixed && d.letter == letter; }))
-            continue; // no unit of this plan reaches it
-        switch (rec.root) {
-        case ProfileRoot::ok: roots.push_back(*label); break;
-        case ProfileRoot::absent: break;
-        case ProfileRoot::link: linked = true; break;
-        case ProfileRoot::unknown: failed = true; break;
-        }
-    }
+    scan::ProfileJudgement judged = scan::judge_profile_list(drives, facts);
     if (drives.empty()) // a running Windows device has a system drive: no letter is a drive list that could not be read
         v.notes.push_back({"walk:disks", {"inaccessible", "read_failed"}});
-    if (failed) {
-        v.notes.push_back({"walk:profiles", {"inaccessible", "read_failed"}});
-    } else if (linked) {
-        v.notes.push_back({"walk:profiles", {"not_attempted", "root_is_link"}});
-    } else if (cut) {
-        v.notes.push_back({"walk:profiles", {"partial", "walk_budget"}});
+    if (const auto status = judged.status()) {
+        v.notes.push_back({"walk:profiles", *status});
     } else {
-        v.user_roots = std::move(roots);
+        v.user_roots = std::move(judged.roots);
         for (const WinDrive& d : drives) {
             const std::string root = std::string(1, d.letter) + ":/";
             switch (d.cls) {
@@ -342,20 +265,9 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
 }
 
 [[nodiscard]] inline cd::FileLeg pruned(cd::FileLeg leg, std::shared_ptr<const WalkVolumes> volumes) {
-    if (leg.fs.list)
-        leg.fs.list = [inner = std::move(leg.fs.list), volumes](const std::string& dir, std::size_t cap) {
-            fsw::ListResult r = inner(dir, cap);
-            retype_pruned(dir, r.entries, *volumes);
-            return r;
-        };
-    if (leg.fs.list_page)
-        leg.fs.list_page = [inner = std::move(leg.fs.list_page), volumes](const std::string& dir, const fsw::ListFloor& floor,
-                                                                         std::size_t cap, const std::function<bool()>& stop) {
-            fsw::ListResult r = inner(dir, floor, cap, stop);
-            retype_pruned(dir, r.entries, *volumes);
-            return r;
-        };
-    return leg;
+    return scan::retyped_listings(std::move(leg), [volumes = std::move(volumes)](const std::string& dir, std::vector<fsw::DirEntry>& entries) {
+        retype_pruned(dir, entries, *volumes);
+    });
 }
 
 // ---- the sources ----
@@ -385,7 +297,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     // a `.ssh` or `.gnupg` directory on a disk, the unit's root included (a disk mounted in or below one), is read by
     // file name only, under the owner and one-link rule (ADR-3010 D4), the rule a `scan` root applies: no owner of its
     // own, so the owner is that of the file's own directory
-    fr.key_dir = scan::general_key_dir(unit.walk_root);
+    fr.dir_rule = scan::scan_dir_rule({unit.walk_root, kWalkDiskDepth}, leg.stop, nullptr, nullptr);
     fr.sniff_hit = scan::sniff_hit;
     fr.parse_signature = scan::signature_parser(); // a signed image on a disk is read by range, as a `scan` root reads it
     fr.verify_multi_chunk = true;
@@ -420,6 +332,16 @@ struct WalkCtx {
 
 using PlanFn = std::function<std::vector<cd::Source>()>;
 using VolumesFn = std::function<WalkVolumes()>;
+
+/// `read` wrapped so it runs once: the scan stage and the volume stage of one slice share one read of the disks and, on
+/// Windows, one ProfileList.
+[[nodiscard]] inline VolumesFn read_once(VolumesFn read) {
+    return [read = std::move(read), cache = std::make_shared<std::shared_ptr<const WalkVolumes>>()] {
+        if (!*cache)
+            *cache = std::make_shared<const WalkVolumes>(read());
+        return **cache;
+    };
+}
 using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<bool()>& stop)>;
 
 /// The stages of one walk slice. `discover_plan` and `scan_plan` are those actions' own plans; `read_volumes` reads the

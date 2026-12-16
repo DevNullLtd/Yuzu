@@ -37,6 +37,7 @@
 // there is no cycle.
 #include "mcp_stream_bridge.hpp"
 #include "stream_budget.hpp"
+#include "stream_revalidate.hpp"
 
 #include <array>
 #include <atomic>
@@ -92,6 +93,8 @@ inline constexpr std::chrono::milliseconds kMcpStreamTickDefault{3000};
 /// cached token would not have re-hit the backend within that window anyway
 /// (Decision 15(i) — no mass kill on a blip).
 inline constexpr std::chrono::milliseconds kMcpRevalidateGraceDefault{60000};
+static_assert(kMcpRevalidateGraceDefault == stream_revalidate::kRevalidateGraceDefault,
+              "the neutral grace default and the MCP one are the same figure");
 
 /// Decision 15: how long a streamed-POST response stays open before it is closed
 /// with `kCapExpired`. The execution is NOT cancelled - it continues server-side
@@ -215,7 +218,8 @@ std::string make_stream_closed_frame(McpStreamClose reason, std::string_view cor
 /// This is an ALIAS of the auth layer's own type, not an MCP-specific one: the
 /// answer is produced by auth and merely consumed here, and the next held-open
 /// surface to want per-tick re-validation (`/api/v1/events`, #2056) must not have
-/// to name an MCP type to get it.
+/// to name an MCP type to get it. The grace machine that consumes it lives in
+/// `stream_revalidate.hpp` for the same reason.
 using StreamRevalidate = auth::CredentialCheck;
 
 /// Re-validate the credential that opened a stream, against the principal the
@@ -714,74 +718,11 @@ private:
     yuzu::Gauge* gauge_streams_handover_ = nullptr;
 };
 
-/// The per-tick credential re-validation grace state machine, extracted from McpStreamPump
-/// (2f PR 3b) so the streamed-POST pump (McpPostPump) can share it byte-for-byte. Fed one
-/// StreamRevalidate verdict per tick, it owns ALL of the grace/jitter/staleness state and
-/// decides whether the stream continues or must close — and with which reason — WITHOUT touching
-/// the wire: the pump owns `stream_->close` and the close frame, this owns only the policy.
-///
-/// The distinctions are load-bearing (Decision 15(c)/(i), CH-4, #2367):
-///   * kRevoked       — authoritative revocation, an IMMEDIATE kill (no grace).
-///   * kIndeterminate — the auth backend is unreachable (NOT a revocation): ride a bounded,
-///                      per-stream-jittered grace window rather than cut every live stream at the
-///                      same instant (the correlated-brownout mass-kill, ADR-0006).
-///   * kValid         — the store was asked and answered: an authoritative confirmation.
-///   * kValidStale    — a positive answer served from a cache of known max age (#2367): clamp the
-///                      grace floor forward by at most one window so cache residency and the grace
-///                      window can never ADD.
-class RevalidateGrace {
-public:
-    struct Config {
-        std::chrono::milliseconds grace = kMcpRevalidateGraceDefault;
-        std::chrono::milliseconds jitter_max{0};    ///< max extra per-stream grace, chosen once
-        std::chrono::milliseconds max_staleness{0};  ///< #2367; 0 = answers always authoritative
-    };
-
-    using Clock = std::function<std::chrono::steady_clock::time_point()>;
-
-    /// What the pump must do after feeding a verdict.
-    enum class Outcome {
-        kContinue,               ///< stream lives (healthy, or riding a bounded grace window)
-        kCloseCredentialRevoked, ///< authoritative revocation — kill now
-        kCloseAuthUnavailable,   ///< grace window expired, or an unknown verdict (fail closed)
-    };
-
-    /// `last_authoritative_ok_` seeds to now(): attach performed a fresh authoritative
-    /// authentication before this exists, and seeding to the epoch would make the very first
-    /// indeterminate tick compute an instantly-expired deadline.
-    RevalidateGrace(Config cfg, Clock clock)
-        : cfg_(std::move(cfg)), clock_(std::move(clock)), last_authoritative_ok_(now()) {}
-
-    /// Feed one tick's verdict; updates grace state and returns the wire outcome.
-    Outcome on_verdict(StreamRevalidate verdict);
-
-private:
-    std::chrono::steady_clock::time_point now() const {
-        return clock_ ? clock_() : std::chrono::steady_clock::now();
-    }
-    /// Drop the current indeterminate-grace spell. Called from BOTH the kValid and kValidStale
-    /// arms — a cache hit is as much a confirmation as a read-through (#2367); round-1's BLOCKING
-    /// bug was exactly one arm clearing the deadline while the other left it armed.
-    void clear_grace_deadline_() {
-        grace_start_.reset();
-        grace_deadline_.reset();
-    }
-
-    Config cfg_;
-    Clock clock_;
-    // When the credential was last confirmed AUTHORITATIVELY (store asked and answered), as
-    // opposed to served from cache (#2367). The indeterminate grace deadline is measured from
-    // HERE, so a stream cannot extend its life by riding cached answers then collecting a full
-    // fresh window once they expire.
-    std::chrono::steady_clock::time_point last_authoritative_ok_;
-    // Where the current indeterminate spell's budget is measured from (the last authoritative
-    // confirmation, NOT the moment the store first failed to answer).
-    std::optional<std::chrono::steady_clock::time_point> grace_start_;
-    // = grace_start_ + grace + a per-stream jitter chosen once when grace_start_ is set. Because
-    // grace_start_ is backdated it can already be in the past when armed, so the expiry test runs
-    // on the arming tick too.
-    std::optional<std::chrono::steady_clock::time_point> grace_deadline_;
-};
+/// The per-tick credential re-validation grace machine. It moved to the neutral
+/// `stream_revalidate.hpp` (#7815) so a non-MCP stream can use it without naming an
+/// MCP type; the alias keeps every existing MCP spelling (`mcp::RevalidateGrace`,
+/// `RevalidateGrace::Config`, `RevalidateGrace::Outcome`) valid and unchanged.
+using RevalidateGrace = stream_revalidate::RevalidateGrace;
 
 /// The content-provider body of one live GET stream.
 ///

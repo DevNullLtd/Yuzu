@@ -425,3 +425,50 @@ TEST_CASE("schedule_params_contain_unretained_key is true for a cursor and false
     CHECK_FALSE(schedule_params_contain_unretained_key(R"({"grant_secret":"x"})"));
     CHECK_FALSE(schedule_params_contain_sensitive_key(R"({"cursor":"fsv1.x"})"));
 }
+
+// The four components actions take an optional `cursor` and an optional `root`. The cursor is the agent's own
+// sealed resume token: no record, approval subject or schedule holds one, while the root is an ordinary
+// parameter and is kept.
+TEST_CASE("components: the cursor is erased from the execution record, the approval subject and refused in a schedule, "
+          "the root is kept",
+          "[server][sensitive_params]") {
+    const auto holds_token = [](const nlohmann::json& j) { return j.dump().find("sealed-token") != std::string::npos; };
+    // the execution record
+    const auto record =
+        redact_sensitive_instruction_params({{"root", "/opt/app"}, {"cursor", "cc1.sealed-token-a.mac"}, {"kinds", "java"}});
+    CHECK(record.at("root") == "/opt/app");
+    CHECK(record.at("kinds") == "java");
+    CHECK_FALSE(record.contains("cursor"));
+    // the approval subject: a direct call, a bundle step and a definition run
+    const nlohmann::json direct = {{"plugin", "components"},
+                                   {"action", "java"},
+                                   {"params", {{"root", "/opt/app"}, {"cursor", "cc1.sealed-token-a.mac"}}}};
+    REQUIRE(holds_token(direct));
+    nlohmann::json next_slice = direct;
+    next_slice["params"]["cursor"] = "cc1.sealed-token-b.mac";
+    const auto a = redact_tool_args_for_ticket(direct);
+    REQUIRE(a.has_value());
+    CHECK_FALSE(holds_token(*a));
+    CHECK(a->at("params").at("root") == "/opt/app");
+    CHECK(a->dump() == redact_tool_args_for_ticket(next_slice)->dump()); // every slice binds one subject
+    const nlohmann::json bundle = {{"steps", nlohmann::json::array({{{"plugin", "components"},
+                                                                    {"action", "native"},
+                                                                    {"params", {{"cursor", "cc1.sealed-token-step.mac"},
+                                                                                {"root", "/opt/app"}}}}})}};
+    REQUIRE(holds_token(bundle));
+    const auto b = redact_tool_args_for_ticket(bundle);
+    REQUIRE(b.has_value());
+    CHECK_FALSE(holds_token(*b));
+    CHECK(b->at("steps").at(0).at("params").at("root") == "/opt/app");
+    const nlohmann::json run = {{"definition_id", "crossplatform.components.python"},
+                                {"params", {{"cursor", "cc1.sealed-token-run.mac"}, {"root", "/opt/app"}}},
+                                {"approval_id", "unused"}};
+    REQUIRE(holds_token(run));
+    const auto c = redact_tool_args_for_ticket(run);
+    REQUIRE(c.has_value());
+    CHECK_FALSE(holds_token(*c));
+    CHECK(c->at("params").at("root") == "/opt/app");
+    // a schedule refuses a cursor and accepts a root
+    CHECK(schedule_params_contain_unretained_key(R"({"root":"/opt/app","cursor":"cc1.x.y"})"));
+    CHECK_FALSE(schedule_params_contain_unretained_key(R"({"root":"/opt/app"})"));
+}

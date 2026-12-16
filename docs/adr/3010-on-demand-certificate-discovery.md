@@ -30,6 +30,8 @@ drops most of a certificate; the daily-sync inventory of ADR-0070 (#9309) stores
 a schedule. An operator who asks "which devices hold a certificate signed with SHA-1, or issued by
 this CA, or expiring in 30 days" has no answer that does not wait for a sync.
 
+Every statement in this ADR that a directory, a file or a file's content is not read is about the `certificates` plugin. The Imprint plugin (ADR-3019) is a separate decision: it reads and hashes files in user-profile directories as the service account, as the ADR-3003 Update of 2026-12-13 records.
+
 ## Decision
 
 ### D1. `discover` is an on-demand action beside the ADR-0070 daily sync
@@ -52,9 +54,10 @@ answer carries is the sealed token, stored like every other row of the plugin, i
 Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`, `scan`, `walk`) carries
 `StoredRowTier::ForensicsRead`. The tier is per plugin because the response store records the
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
-new read path, permission or audit verb is added: a stored certificates result is read through
-the paths every restricted plugin uses, which need the global `Forensics:Read` permission and
-write `response.forensics.read`. The tier of a stored row is decided when the row is read, by the
+permission or audit verb is added. An operator reads a stored certificates result through the paths
+every restricted plugin uses, which need the global `Forensics:Read` permission and write
+`response.forensics.read`; the one server-internal read beside them is the policy evaluator's verdict
+read (`ResponseTierFilter::policy_verdict_read`, one call site). The tier of a stored row is decided when the row is read, by the
 plugin that wrote it. With RBAC off, which is how it ships, the reader is an Administrator. RBAC controls
 are out of scope here.
 
@@ -62,9 +65,14 @@ What the tier means for a certificates action, stated once:
 
 - Nothing is published to the live output stream for any caller, and the text of a failure is reduced
   before it reaches a sink.
-- A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched, but its answer
-  is withheld from the evaluator, so the target reads `unknown`; a check on `certificates.scan` or `certificates.walk` is gated
-  (D10, D12) and shows `blocked`, because it is refused before anything is sent.
+- A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched and the
+  policy evaluator reads its stored answer for one purpose, the verdict. `policy_status` stores `compliant`,
+  `non_compliant` or `error` and the fixed token `{"reason":"restricted_answer"}`; no row, value or excerpt of the
+  answer is copied to a policy result, a log line, an audit row or a metric label, so a reader without
+  `Forensics:Read` sees the verdict and nothing else. Storing a fragment that checks one of these actions, or a
+  policy that uses such a fragment, needs the global `Forensics:Read` permission. A check on `certificates.scan`,
+  `certificates.walk` or `certificates.delete` is gated (D10, D12) and shows `blocked`, because it is refused
+  before anything is sent. (Owner ruling 2026-12-14.)
 - A certificates result cannot seed a result set.
 - The demo pack's certificates chart is empty for a reader without `Forensics:Read`.
 
@@ -169,7 +177,7 @@ through `/etc/apt`). macOS and Windows have no system OpenPGP keyring location, 
 directories are not `discover`'s: they are `scan`'s, on Linux (D10a), and the per-user directories of macOS and Windows
 stay the one `scan:user_profiles` row. Source ids are `linux:ssh:/etc/ssh`, `mac:ssh:/private/etc/ssh` and
 `win:ssh:<path>` with kind `machine`, and `linux:openpgp:<root>` with kind `trust`. A mount table that cannot be read
-refuses the Linux and macOS sources as it refuses the trust roots (`inaccessible`, `read_failed`); a ProgramData lookup
+in full, or on Linux has a row the parser cannot take, refuses the Linux and macOS sources as it refuses the trust roots (`inaccessible`, `read_failed`); a ProgramData lookup
 that fails is one failing source, `win:ssh`, with the same state and reason.
 
 **Firmware sources.** `discover` and `walk` (through the `discover` stage of its plan) also read the certificates held in
@@ -320,9 +328,15 @@ when the list shifted, and at the first entry when it is gone (a duplicate, neve
 that moves, ahead of the resume point between two slices is not delivered, and nothing reports a gap. A `discover` or `scan` file source lists a directory whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the
 file search uses): a directory over it is skipped whole, none of its entries is read, and its source is `partial` with
 `walk_budget`. Only the disk root of `walk` (D12) sets `paged_dirs`; no other certificates source does. There a directory over
-the cap is read in pages. The page listing is interruptible: it asks the slice's stop hook as it reads names and answers an
-interrupted page, and a read already in flight is not interrupted. It builds no entry for a name the page cannot take; the
-Windows leg converts each name before that test (#9607). A file source resumes by name between two slices, so an entry created below the
+the cap is read in pages. A page is served from the names of one pass over the directory: the leg keeps the smallest names of
+that pass (a byte-bounded set, 8 MiB by default) and gives the pages after the first from it for as long as the directory
+reports the identity the pass read, and a directory whose names do not fit the set takes a further pass for each refill.
+One pass is the unit the slice budget must fit: a pass that outlasts the slice makes no progress in that slice, the next
+slice makes the same pass, and the walker's stall governor counts it. The pass is interruptible: it asks the slice's stop hook
+as it reads names (the POSIX leg on the first name and every 1,024; the Windows leg before each 64 KiB batch of records)
+and answers an interrupted page, and a call already in flight is not interrupted. It builds no entry for a name the page
+cannot take, and the Windows leg compares a UTF-16 name with the page's floor without converting it (#9607). The names and
+types of a page are those of the pass that read them: an entry created after the pass is not in the pages it serves. A file source resumes by name between two slices, so an entry created below the
 resume point between two slices is not visited, and nothing reports a gap. A replayed cursor repeats
 its slice and never skips. The
 `(id, occ_id)` pair is the dedupe key of an `occ` row and the join key of its `prop` rows.
@@ -491,11 +505,12 @@ private key file, a certificate file (`*.crt`, `*.pem`) and an extensionless fil
 parsed only when root or the owner of its CONTAINING directory owns it and it has one hard link, otherwise it is
 `partial` with `owner_or_link_refused`; the directory's owner is the owner field of one listing of that directory, and a
 directory whose owner is unknown (a failed listing; the Windows leg reports none) refuses its files before any read. A
-key directory that a dedicated root of the same plan reads (a passwd home's `~/.ssh` or `~/.gnupg`) is left to that root,
-on a component boundary, so each file is read by one source. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
+key directory that a dedicated root of the same plan reads (a passwd home's `~/.ssh` or `~/.gnupg`) is left to that root
+by every other root, on a component boundary and in both nestings (a key directory below a root, and a root that starts at or
+below a key directory), so each file is read by one source. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
 Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
 directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
-system drive. **The per-user profile directories of Windows and macOS are not read.** Nothing
+system drive. **The per-user profile directories of Windows and macOS are not read by the `certificates` plugin.** Nothing
 measured them under antivirus, cloud placeholders or consent prompts, so each is one coverage row,
 `not_attempted` with `user_dir_unmeasured`; Linux local-user NSS profiles are read (no placeholder or prompt
 exists there, and a network or autofs home is refused by the mount check). The tables are a starting point: the
@@ -526,7 +541,7 @@ store `partial` with `reparse_point_not_read`. Each object found in a layer carr
 (the first tag that reaches the layer), `image.refs`, `image.layer`, `image.container` and `image.path`. An absent store is
 `complete` with `absent`; a store that the account may not read is `inaccessible` with `permission_denied`, which is what a
 packaged agent on its unprivileged account reports, since the store root belongs to root; a mount table that cannot be read
-gives each store `inaccessible` with `read_failed`. No other container store is read and no row names one. macOS and Windows
+in full, or on Linux has a row the parser cannot take, gives each store `inaccessible` with `read_failed`. No other container store is read and no row names one. macOS and Windows
 give one row, `scan:container_layers`, `unsupported` with `not_supported_here`.
 
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
@@ -596,18 +611,48 @@ ruled on 2026-12-06 that the parameter `keystore_secret_ref` names a secret (a k
 namespace, ADR-3011), never a value: no password is a parameter value, a stored parameter, an audit row or part of
 the cursor. The agent reads the secret the reference names once, on the execute thread, as a pointer valid until the
 call returns, hands that pointer to the keystore readers and keeps no copy of it. A call that names a reference and is
-given no secret reads nothing: it answers `invalid` with `secret_not_delivered`. On a machine root the candidates, in
+given no secret reads nothing: it answers `invalid` with `secret_not_delivered`. In a machine directory (below) the candidates, in
 order, are the delivered secret, then none, the empty password and Java's default: a PKCS#12 is tried with all four, a
 JKS, JCEKS or BKS with the delivered secret, the empty password and Java's default (a null password skips a Java
 store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity
 value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead, the delivered secret
-first there too, and each such try is a decrypt the budget is asked for first). **The delivered secret is used on
-machine roots only, never on a container layer or a profile payload, and a profile's own password is never read.** A root
-that belongs to a local account (on Linux each per-user profile directory: a root with a
-user; an account whose name field is empty is left out and counted) is scanned with the candidates a scan that names
-no reference tries and never with the delivered secret: a PKCS#12 there is tried with none, the empty password and
-Java's default, a JKS, JCEKS or BKS with the empty password and Java's default, and no row from such a root says
-`operator_password`. A container layer (D10a) is scanned the same way. A PKCS#12 payload of a profile is tried with none, the
+first there too, and each such try is a decrypt the budget is asked for first). **The delivered secret is used in machine directories only, never on a container layer or a profile payload, and a profile's
+own password is never read.** *Amendment (2026-12-12).* ONE classifier, `classify_dir` (`certificates_scan.hpp`), decides for every directory a
+root reads whether it is a **user**, **key** or **machine** directory, and its verdict is the only input of the
+candidate rule, the parser, whether the delivered secret is tried, the owner and one-link rule of the read, and the
+walk's user-directory test: a directory is classified by who can write it, never by which table or root reached it.
+A directory is a **user directory** when it is, or lies below, a home:
+on Linux the home of any account `/etc/passwd` names (a service account's too, whatever its uid; an account whose home is
+`/`, `/nonexistent` or empty has no home), on macOS a path under `/Users/<name>` or `/private/var/root` (the same
+below a `/Volumes/<name>` volume), on Windows a path under `<volume>:\Users\<name>` or a profile directory the
+ProfileList names, wherever it is kept and whether or not it exists when the list is read, except the profile
+directories of the three system accounts (LocalSystem, LocalService and NetworkService: S-1-5-18, S-1-5-19 and
+S-1-5-20), which are not user directories. A directory is a **key
+directory** when it is, or lies below, a directory named `.ssh` or `.gnupg` (the outermost such component decides, in
+ASCII lower case): it is read by file name only, under the owner and one-link rule (D4), and never with the delivered
+secret. The two tests run in an order that depends on the OS. On Windows and macOS the user test comes first: a user
+directory there is never entered, so nothing below one is a key directory. On Linux the key test comes first: a home is
+read, and a key directory in it is read by file name under its owner rule. Every directory that is neither is a
+**machine directory**, and only a machine directory is tried with the delivered secret. A user directory is read on Linux (D10a) with the candidates a scan that
+names no reference tries and never with the delivered secret: a PKCS#12 there is tried with none, the empty password
+and Java's default, a JKS, JCEKS or BKS with the empty password and Java's default, and no row from it says
+`operator_password`; so a home below `/srv`, `/opt` or `/usr/local/etc` is read by the root above it with no secret,
+while a directory of that root that is nobody's home is read with it. On Windows and macOS a user directory is not
+entered, from any root: a scan root that is, or lies below, one answers `not_attempted` with `user_dir_unmeasured` and is
+not opened. A dedicated `.ssh` or `.gnupg` root of an account reads its own directory and nothing else, and
+every other root leaves that directory to it, in both nestings (a key directory below a root, and a root that starts at
+or below a key directory), so each file is read by one source. **The accounts input is read once per slice and
+is part of no cursor.** Linux: `/etc/passwd`, every account in it, not only the at most 64 whose homes a scan reads
+(uid 0 and from 1000); a passwd that could not be read (one over the read bound included) or that has a line the plan
+cannot read (fewer than seven fields, a uid that is no number, a home that is not a usable path) is not a whole list: no
+directory is then a machine directory, the delivered secret reaches none, and the directories are read as user directories
+(a key directory is still read by file name); the `scan:users` row reports it as `partial` with `walk_budget`. Windows: the ProfileList, read through the one shell function the walk
+uses and judged whole by the one function the walk uses (`judge_profile_list`) before any root is walked: a list that
+could not be read in full, a path with no drive-absolute label, a profile directory whose state is unknown, a truncated
+or capped list, or a profile directory that is, or is reached through, a link or a mount point, walks no root, and each
+root is one coverage row with the walk's state and reason (`inaccessible` with `read_failed`, `not_attempted` with
+`root_is_link`, `partial` with `walk_budget`); a walk's scan stage takes the snapshot the walk already read. macOS: no
+list, a path rule. A container layer (D10a) is scanned the same way, with no secret. A PKCS#12 payload of a profile is tried with none, the
 empty password and Java's default, and with neither the delivered secret nor the password the profile gives that payload,
 which is a sibling key the profile reader never looks at. The row says which opened it (`ks.opened_with`: `operator_password`, `no_password`,
 `empty_password`, `default_password` or `not_verified`) and never says the password. Because the delivered secret is
@@ -616,13 +661,18 @@ it. A password is tried on offline keystore files only, never on a keychain, tok
 derivation an attempt needs is charged to the file's budget (D10d), whose limits are the ones D10d states; a JKS or
 JCEKS check derives no key. The text of the password reaches no row, cursor, log line, audit row or stored parameter;
 the UTF-16 form a JKS or JCEKS digest needs, each digest and each derived key are wiped on every exit, a throw
-included. **Residuals.** A keystore reached as a per-user root is never tried with the delivered secret, so a local
-account that places keystore files in its own profile directories (the four the scan walks below a home) learns
-nothing about the secret from that walk, by rows or by timing. A home that is itself below a machine root (a service
-account whose home is under `/srv`, `/opt` or `/usr/local/etc`) is also walked as that machine root, so a file its
-account writes anywhere in the home, within that root's depth and those profile directories included, is tried with
-the secret, and that account has the machine-root oracle below. On a machine root the guess oracle remains. Whoever
-can place a keystore file under a root of the machine table learns, for each planted file, whether its password equals
+included. **Residuals.** A keystore in a user directory is never tried with the delivered secret, wherever the root that reaches
+it sits, so a local account that places keystore files in its own home (a service account's home below `/srv` or `/opt`
+included) learns nothing about the secret from that walk, by rows or by timing. The claim is bounded by the account
+list: an account the operating system resolves by a name service and `/etc/passwd` does not name (the read of the file
+has no enumeration call that avoids a lookup, ADR-3008 D7) has no home in the list, and a home of such an account below a
+machine root is a machine directory; a macOS home kept outside `/Users`, a volume's `/Users` and `/private/var/root`
+is a machine directory (the rule is a path rule); a Windows profile the ProfileList does not name and that is not under a
+`Users` directory is a machine directory; and so is the profile directory of LocalSystem, LocalService or NetworkService,
+which the ProfileList names and the one judgement shared with the walk's drive plan leaves out of the user directories
+(all three default under the Windows directory, which no scan root reaches, so it is a machine directory only where an
+administrator kept one below a scan root). In a machine directory the guess oracle remains. Whoever
+can place a keystore file in a machine directory of a root of the machine table learns, for each planted file, whether its password equals
 the configured secret, and needs no row to do it. On Linux (`/etc`, `/opt`, `/srv`, `/usr/local/etc`, `/usr/lib/jvm`
 and `/usr/java`) an ordinary account cannot write there on a default install, and an operator or a service may have
 made it so; on Windows an ordinary account can, on a default install, create files under `ProgramData` and folders at
@@ -643,16 +693,28 @@ can be reported twice and its later rows can carry another `ks.opened_with` or a
 certificate is left out.
 ADR-3011's residuals apply, among them that a gateway-routed agent is sent no secret. **No private key is parsed or
 returned:** key bags and key entries are skipped by their length without being parsed, and
-`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. The buffer a read returns (the
-sniff, the read and the second read), each decrypted safe, each derived key, the decoded body of each PEM relative block
-and its stripped base64 text are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
-(`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled when a read failed or a chunk call threw,
-OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it), the base64 decode temporary of one de-armored OpenPGP line,
-what the base64 decoder had produced when it refused the body of a PEM relative block,
-the document tree of each container-store metadata file read through `with_json` (`repositories.json`, `layers.json`,
-`images.json` and `containers.json`: tags, ids and container metadata) and the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and the base64 text of an
-accepted data element until the document guard frees them: **freed, not wiped**, and the profile reader has unit cases and no fuzz target). The shared reader has other callers, so
-wiping it is a change of its own and not part of this one. A tier 2 file is read whole only on a certificate or PKCS#7
+`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. These buffers hold a file's bytes in a wiping
+type (`SecretBuffer`, `agents/shared/secret_bytes.hpp`) from the read to the owner's destruction: each chunk the shared file
+reader (`agents/shared/fs_read.hpp`) assembles, the buffer a read returns (the sniff, the read and the second read), each
+decrypted safe, each derived key, the decoded body of each PEM relative block and its stripped base64 text, the
+de-armored bytes of an OpenPGP block and the DER of each found item. The type's destructor is the only wipe site of the
+buffers it owns: it zeroes the whole capacity, and a block a growing read gave up is zeroed when it is replaced, a throw
+included. **Not held in a wiping type**, each with its reason: OpenSSL's own working copies of a decoded PKCS#12 (its
+structure does not expose them); the JSON tree built for a JWK, the document tree of each container-store metadata file
+read through `with_json` (`repositories.json`, `layers.json`, `images.json` and `containers.json`: tags, ids and
+container metadata) and the parser's transient copy of each token of an image configuration (library-owned
+allocations); the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and
+the base64 text of an accepted data element until the document guard frees them, and the profile reader has unit cases
+and no fuzz target); the protocols parsers' string copies (#9493); the header bytes of a signed PE or Mach-O image (the
+plain copy `RangeReader::read` hands the header locators: public file structure); the vectors an OS certificate-store
+call returns and the vector a firmware-variable read returns (the OS call hands back a plain vector); the bytes of an
+accepted OpenPGP certificate (`PgpCertBytes::bytes`, the splitter's working string and the fingerprint buffer: a stream
+with a secret packet delivers no certificate), of an accepted keybox certificate (`KeyboxCert::bytes`), the public blob
+of an accepted SSH key (`SshObject::blob`, `ReadKey::blob`) and the canonical bytes of an accepted JWK (`JwkKey::canonical`:
+public key members only); the working state of the hash while a found object's bytes are digested (its block buffer
+holds the last bytes of the input) and a digest that travels through a return slot the compiler does not elide;
+the decoded body of a sealed cursor token (a signed state value handed to the caller in clear) and the DER of an NSS
+certificate row (a plain row copy). A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
 bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
 
@@ -667,7 +729,7 @@ header first, whole, versioned and alone; an OpenPGP or X.509 blob under 16 octe
 cap that keeps the walk going to the end; GnuPG's own 5 MiB blob limit, tested before the length check; a keyblock that
 frames as an OpenPGP stream and ends exactly at its stated length); a blob flagged secret, or a keyblock holding a tag
 5 or 7 packet, means no object from that keybox. Of a keybox only the keyblocks are read, never GnuPG's index, ownertrust,
-validity, timestamps or checksum. The de-armored bytes of a public key block are held in a buffer, reserved up front so that it never reallocates, that the wipe guard of the file path zeroes when the parse ends; the per-line base64 decode temporary is freed, not wiped (a block labelled public can still hold a secret packet, which makes the whole file yield no object, and a line is not capped, so the decode temporary of one line is bounded only by the 16 MiB file window).
+validity, timestamps or checksum. The de-armored bytes of a public key block and the per-line base64 decode temporary are wiping types, zeroed when their owner is destroyed (a block labelled public can still hold a secret packet, which makes the whole file yield no object, and a line is not capped, so the decode temporary of one line is bounded only by the 16 MiB file window).
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
@@ -721,8 +783,7 @@ read is a gap, never `absent` (a file that is gone, or has become a link or a no
 first read is not reported, as a link at listing is not, with one exception: a link in a layer of a container store is not
 read and ends its store `partial` with `reparse_point_not_read`, D10a); a certificate that does not decode is a `cert` row with decode `failed`; a text that
 names a keystore alias or friendly name is escaped by the row layer; the buffer a read returns and each decrypted
-safe are zero when the parse ends, a throw included (what the shared reader held before it returned is freed,
-not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
+safe are zero when their owner is destroyed, a throw included (D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
 drop the `secret_param` declaration from the scan row and the `keystore_secret_ref` parameter.
 
 ### D11. The `protocols` action
@@ -761,9 +822,10 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   a file with such a block is `not_a_certificate`), and takes the SHA-256 of the DER, so `cert_id` is the `id` of
   discover's `cert` row by shared code, not by a copied recipe. A thumbprint is one bounded system-store find
   (`read_cert_store_item_by_sha1`, ADR-3008 D6) that returns only the identity, in a store whose name passed
-  `valid_cert_store_name`. A `presented` binding that names a file with several certificates takes the first, in
+  `valid_cert_store_name` (valid UTF-8 of 1 to 255 UTF-16 units with no backslash, control byte, DEL or NUL, and not only dots: any
+  name a system store's registry key can hold). A `presented` binding that names a file with several certificates takes the first, in
   block order, so a chain file names its leaf. A certificate file can hold a private key block: it is read into a
-  buffer zeroed on every exit (its capacity, though not the heap blocks a growing read freed: #9493) and no block
+  buffer zeroed on every exit (its whole capacity, and each block a growing read gave up) and no block
   labelled as a key is decoded.
 - **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap. An unsupported
   source, a host with no system crypto-policies, and a binding unresolved by a host fact or a fixed rule are not
@@ -835,7 +897,7 @@ directory, where it opens only the names D4 admits there, by file name and never
 or the sniff, and parses a file only when the stamp of the read that delivered its bytes says root or the owner of the file's
 own directory and one hard link; a directory whose owner is not known refuses its files before any read, and a refused file is
 `partial` with `owner_or_link_refused`. This is the rule a `scan` root applies (D4), through the one helper both actions use
-(`general_key_dir`) (owner amendment, 2026-12-08). Outside those directories a
+(`scan_dir_rule`) (owner amendment, 2026-12-08). Outside those directories a
 name the rule skips (`.key` among them) is never opened, and a name it recognises without a reader (`cert8.db`) is
 `unsupported` with `format_unsupported` and is not read.
 
@@ -848,7 +910,7 @@ unit that holds a store and can read it reaches them again as it reaches any fil
 reported by each);
 only the store source's rows carry the `image.*` properties and only its read reports a link in a layer.
 
-**D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
+**D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read by `certificates` and are named in one note, `not_attempted` with
 `user_dir_unmeasured` (#9317, #9311); Linux homes are read. On macOS the rule is a path rule: `/Users/<name>` (not
 `/Users/Shared`), `/private/var/root`, and the same paths below a volume mounted at `/Volumes/<name>`; a macOS home kept anywhere
 else is read. The rule is applied to every entry of a
@@ -862,7 +924,7 @@ walk it) walks no drive and says so in the note `walk:profiles`.
 reads busy, answers `busy` with the cursor it was given, builds no plan and reads nothing. The file search's slice governor paces
 every listing and read at a half duty cycle and ends the slice when the device stays busy; a slice ends after 60 seconds.
 
-**Deadline sizing (#9610).** A POSIX page is one full pass of its directory. The walker's list deadline (20 seconds) plus a file's
+**Deadline sizing (#9610).** A page is served from one full pass over its directory (kept for the pages after it, D8), and that pass is what the deadline sizes. The walker's list deadline (20 seconds) plus a file's
 read deadline (30) fit the 60 second action budget (`static_assert`): a floor, not a proof, because a sniffed file read in more than
 one chunk makes three reads, each under its own deadline. What bounds a file is the three-tries rule of D10f. The list deadline is
 more than six times the slowest healthy enumeration measured: the largest real directory on a local Windows host (below), 2.97 s at most. A
@@ -870,9 +932,10 @@ seeded directory of 1,000,000 entries listed with a warm cache took 0.85 s at mo
 a local Windows host; the README's Privileges table has each figure and its scope). The largest real directory found by a read-only scan of one volume of each host (the Windows system volume, the macOS data volume and the Linux lane's root filesystem), listed warm: 37,379 entries under the Windows directory on a local Windows host took 2.83 to 2.87 s in three runs (14.3 percent of the deadline; 2.81 to 2.97 s on a confirming pass), 21,604 entries under a user home on a local Mac host 0.012 to 0.018 s, and 3,372 entries on a local Linux lane 0.002 s or less (the README's Privileges table and deadline-sizing bullet give each figure's scope). A cold cache is not yet measured. The Windows 11 proofs ran on an ARM64 virtual machine with the x64 agent under emulation: the junction at `ProfileList`, the synthetic sync root (skipped whole, no fetch callback) and the antivirus cost (0.159 of one core on the first walk, 0.012 on the repeat) are in the README.
 
 **Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401), and so does
-the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through a size-capped no-follow read (up to
-16 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over 16,384 entries is no plan: it
-reads `inaccessible` with `read_failed` and no disk is walked, the bound the file search and the macOS shell hold. On Windows the
+the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through the shared reader (`read_mount_table`), streamed and never held
+whole (up to 256 MiB, a line up to 1 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over
+16,384 distinct mount points, a row that does not parse, or one the reader cannot take in full is no plan: it reads `inaccessible` with
+`read_failed` and no disk is walked, the bound the file search and the component inventory hold. On Windows the
 plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives`, `GetDriveTypeW` once
 per letter (and again inside each root-state open), the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
 the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is

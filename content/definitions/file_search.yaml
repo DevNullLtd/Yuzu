@@ -49,21 +49,41 @@ metadata:
     stating whether everything under the root was searched, and so does one that reads failed
     (an internal_error may be the search row alone), so an empty result is never confusable
     with a failed or partial one. An answer whose search row reads invalid or busy is the
-    search row alone: it searched nothing new and has no coverage or cursor row. A busy answer
+    search row alone, with no coverage row and no resume cursor row: it searched nothing new. The
+    one addition is the start-token cursor row on the first slice of an approved search that
+    answers busy or failed; sent back with the same approval_id and arguments, it runs the
+    search again as a first step. A busy answer
     (another search holds the slot, two workers blocked in volumes are still recorded, or the
     device is busy) does not end the search: repeat the same call later.
     Only local filesystem types on the allow-list are searched; every other mount in the mount
-    table the slice read is named by its own volume row with the reason. A search of more than
+    table the slice read is named by its own volume row with the reason. A root of * alone is every
+    local volume of the device: on Linux and macOS it plans exactly as /, and on Windows every volume
+    the system lists is searched from its own mount point. On Windows the listing of the volumes and the
+    query of each share one 10 second budget; a host whose volumes do not all answer inside it ends the
+    slice with the reason mount_table_unreadable (a search of one volume, named as the root, does not
+    need the others to answer), and a volume that could not be queried is named by its own volume row
+    with the reason volume_unreadable while the others are searched. On Linux the overlay mounted at / in
+    a container is searched when every layer it names is a local directory (a layer on or under a network
+    mount reads network_mount, a layer that cannot be judged from its spelling reads fstype_not_allowed).
+    On macOS the volumes of one APFS container are one unit, a search of / or * also searches the part of
+    the data volume that no firmlink names (every file once), reading firmlinks_only for the data volume
+    when the verified firmlinks were not read in time, and an APFS snapshot mounted away from the root is
+    named by its volume row with the reason snapshot (name the snapshot's mount point as the root to
+    search it). A removable volume or attached disk image, and a hidden (nobrowse) volume of an APFS
+    container other than the one that holds the root, is named by its volume row with the reason
+    fstype_not_allowed and its type read removable or nobrowse (name its mount point as the root to search
+    it). A search of more than
     one slice is not a snapshot. On by default on every OS (an operator can switch it off with
     the plugin kill switch); a non-administrator needs an approval, and
     over the MCP execute_instruction tool one approval covers the whole search (the first slice
     spends it, and each later slice that carries the cursor rides it for 24 hours, or until the
     approval's 7-day lifetime ends, whichever comes first); a bundle step, a workflow step and
     a schedule need one approval per call or occurrence. What is stored is readable only with
-    Forensics:Read, and the next cursor reaches a caller only as a stored row, so a
-    non-administrator without Forensics:Read can start a search under an approval and cannot
-    continue it. Linux, macOS and Windows are searched; on Windows only fixed local volumes are
-    searched, one volume per search, through no-reparse opens, and a cloud placeholder or
+    Forensics:Read, and the next cursor reaches a caller only as a stored row, so
+    execute_instruction refuses to launch a search under an approval for a non-administrator
+    without a global Forensics:Read (reason forensics_read_required), before any approval ticket
+    is created or consumed. Linux, macOS and Windows are searched; on Windows only fixed local volumes are
+    searched (a named root is one volume, a root of * is every one), through no-reparse opens, and a cloud placeholder or
     offline folder is never opened for use or listed, and such a file is never read or
     recalled, with a filter too (it is then a version_unreadable gap); the walk names such a file in its match row. A whole-volume search by an
     elevated agent of an NTFS volume on a device with no seek penalty on a reported bus other
@@ -96,17 +116,22 @@ spec:
         type: string
         displayName: Search Root
         description: >
-          The absolute directory to search from. On Linux and macOS a root of / is the whole filesystem. A
+          The absolute directory to search from, or * alone for every local volume of the device, at most 64 per search. On Linux
+          and macOS a root of / is the whole filesystem and * plans exactly as /. A
           trailing slash is ignored; empty, . and .. components, a doubled slash and a NUL
-          byte are refused. On Windows the root is a drive path (C:\Users or C:/Users) or a
-          volume GUID path (\\?\Volume{guid}\dir), and rows name paths in the form
-          /C:/Users/x or /Volume{guid}/dir; a network (UNC) root is refused with root_unc and
+          byte are refused. On Windows the root is a drive path (C:\Users or C:/Users), a
+          volume GUID path (\\?\Volume{guid}\dir) or the label spelling the rows use, /C:/Users/x
+          or /Volume{guid}/dir (no backslash in it), which also names a volume with no drive letter;
+          * is every volume of the host, each searched from its own mount point, with the listing
+          and the query of the volumes under one 10 second budget (an overrun ends the slice with
+          mount_table_unreadable; name one volume as the root to search it); a network (UNC) root is
+          refused with root_unc and
           any other device or NT-namespace form with root_device_path. A root that is a link,
           does not exist or is not a directory is refused with its own token (root_is_link,
           root_not_found, root_not_a_directory).
         validation:
           maxLength: 4096
-          pattern: '^(/|[A-Za-z]:[\\/]|\\\\\?\\[Vv][Oo][Ll][Uu][Mm][Ee]\{)'
+          pattern: '^(\*$|/|[A-Za-z]:[\\/]|\\\\\?\\[Vv][Oo][Ll][Uu][Mm][Ee]\{)'
       pattern:
         type: string
         displayName: Name Pattern
@@ -170,10 +195,14 @@ spec:
         type: string
         displayName: Declared Product
         description: >
-          Optional, Windows only. Keep only files whose PE header declares this product name
-          (ProductName of the first version string table), compared ASCII-case-insensitively
-          for equality, not as a substring. 1 to 128 bytes of well-formed UTF-8 with no control
-          byte (otherwise bad_product). On Linux and macOS the parameter is refused with
+          Optional, Windows only. Keep only files whose PE header declares a product name
+          (ProductName of the first version string table) that matches this pattern, compared
+          ASCII-case-insensitively. The pattern is the name pattern language: * matches any run of
+          characters and ? any one character, and every other byte is itself, so a value with no
+          wildcard matches only a product name equal to it, not a fragment of one (*office*
+          matches Microsoft Office Professional). At most 4 *; 1 to 128 bytes of well-formed UTF-8
+          with no control byte (otherwise bad_product). A file whose declared ProductName is over
+          256 bytes cannot be judged and is a version_unreadable gap, never a silent miss. On Linux and macOS the parameter is refused with
           product_unsupported, never silently matched against nothing. Needs kinds=files
           (otherwise filter_kinds) and combines with version: a file must satisfy both.
         validation:
@@ -204,7 +233,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'match: the size in bytes, or "-" for a directory, a file that could not be opened or a placeholder that is never opened. extents: the extents, each logical:physical:length:flags joined by commas, or "-" for none; flags are resident, delalloc, shared, compressed, encrypted, unwritten, unallocated and btrfs_logical joined by +, or "-". version: the product version the file declares (PE only), or "-". volume: the reason the volume was not fully searched (none, budget_entries, budget_time, budget_rows, cancelled, fstype_not_allowed, network_mount, private_namespace, stalled, unstable, duplicate_mount, behind_network_mount, max_slices, firmlinks_only, device_busy, ntfs_read_failed; permission_denied, other_device and unsupported are reserved and never written by this version, and mount_table_unreadable, mount_table_changed and source_changed appear only as the reason of the search row). coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, the slice number.'
+        description: 'match: the size in bytes, or "-" for a directory, a file that could not be opened or a placeholder that is never opened. extents: the extents, each logical:physical:length:flags joined by commas, or "-" for none; flags are resident, delalloc, shared, compressed, encrypted, unwritten, unallocated and btrfs_logical joined by +, or "-". version: the product version the file declares (PE only), or "-". volume: the reason the volume was not fully searched (none, budget_entries, budget_time, budget_rows, cancelled, fstype_not_allowed, network_mount, private_namespace, stalled, unstable, duplicate_mount, behind_network_mount, max_slices, firmlinks_only, device_busy, ntfs_read_failed, volume_unreadable, snapshot; permission_denied, other_device and unsupported are reserved and never written by this version, and mount_table_unreadable, mount_table_changed and source_changed appear only as the reason of the search row). coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, the slice number.'
         example: '48213'
         platforms: [windows, linux, darwin]
       - name: field_5

@@ -57,6 +57,8 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // (rest_api_v1.cpp) and legacy GET /api/executions/{id}/children
     // (execution_routes.cpp) handlers' shared (securable, operation) gate.
     {"get_execution_children", "Execution", "Read", true},
+    // Pinned against GET /api/v1/executions/{id}/targets (rest_api_v1.cpp).
+    {"get_execution_targets", "Execution", "Read", true},
     // #4029 (api-parity Batch A content/catalog half): instruction-definition
     // read twins, pinned against instruction_definition_model.hpp / the new
     // GET /api/v1/instructions* routes (rest_api_v1.cpp).
@@ -119,6 +121,9 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"get_dex_device_app_perf", "GuaranteedState", "Read", true},
     // #2146 PR B: the per-device live read twin (POST /api/v1/dex/devices/{id}/live).
     {"get_device_live", "GuaranteedState", "Read", true},
+    // #2146: the Actions lens twin (GET /api/v1/hardware/{id}/actions): the route's first gate is
+    // the scoped Inventory:Read, the handler also decides the scoped Execution:Execute.
+    {"list_device_actions", "Inventory", "Read", true},
     // #2146 PR D: the two per-device DEX echo read twins (POST /api/v1/dex/devices/{id}/perf-live and
     // /procperf-live): the route's first gate is the scoped GuaranteedState:Read, the handler also decides
     // the scoped Execution:Execute.

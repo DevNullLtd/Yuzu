@@ -4592,7 +4592,7 @@ groups:
       # AS INTENDED, not store unhealth -- a single hostile/misbehaving agent
       # sending malformed command_ids would otherwise page this "store
       # degraded"-flavored alert for its own bad input, exactly the false-page
-      # class the inventory sibling's reason!="stale" exclusion exists to
+      # class the inventory sibling's reason exclusions exist to
       # avoid (yuzu_inventory_ingest_dropped_total, above). Excluded here the
       # same way; by (reason) so a genuine store_not_open/pool_acquire_timeout/
       # query_error drop stays distinguishable from a benign malformed-input
@@ -6144,6 +6144,55 @@ groups:
             once the store recovers.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#4-push-to-agents"
 
+      # #5612. Both thresholds are first guesses with no fleet data behind them: after a large
+      # policy bump shed is expected while the replica budget drains, so the shed alert needs
+      # more than 30 sheds per 10 minutes (a lone shed every few minutes is noise) for 30.
+      # observability-conventions.md asks for an expected transient to be suppressed by a metric
+      # of the event that explains it. No metric here tells a slow healthy drain from a stall, so
+      # a long drain fires this: about 23 minutes of shedding is enough, because the 10m window
+      # keeps the condition true after it stops. In a model (not a measurement) at 8 ms per push and
+      # the default budget, a replica's drain lasts that long from about 12,000 agents when every
+      # heartbeat arrives at once, and from about 86,000 when heartbeats are evenly spread.
+      - alert: YuzuGuardianReconcileShedding
+        expr: sum(increase(yuzu_server_guardian_reconciles_total{result="shed"}[10m])) > 30
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Guardian reconcile shed condition has held for 30 minutes"
+          description: >-
+            For 30 minutes, more than 30 heartbeat reconciles had been shed in the previous 10
+            (yuzu_server_guardian_reconciles_total{result="shed"}: admission budget or
+            per-second ceiling exhausted, or in-flight cap reached), so agents that are behind
+            the policy generation stay behind longer. A long, healthy drain after a policy
+            change on a large fleet also fires this: if result="sent" is still rising and the
+            shedding ends with the drain, no action is needed. Otherwise compare yuzu_server_guardian_reconcile_budget_balance_ms (negative: the budget is
+            in debt) and yuzu_server_guardian_reconcile_in_flight (near 256: pushes are stuck
+            in a store call or a send). Add replicas, or raise the budget only if push duration
+            is flat and Postgres has headroom.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#sizing-the-guardian-reconcile-budget"
+
+      - alert: YuzuGuardianAgentsPersistentlyBehind
+        expr: sum by (job) (max_over_time(yuzu_server_guardian_agents_persistently_behind[5m])) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agents are not catching up with the Guardian policy generation"
+          description: >-
+            About {{ $value }} agent(s) (summed across core replicas, so one agent can be
+            counted more than once) were re-pushed until the server slowed them to one push every
+            300 s and have not acknowledged the current rule set since. The usual cause is a
+            rule that fails to arm on the endpoint; if many gateway agents are counted at once,
+            check that the server can reach the gateway. Find agents in the server log
+            ("is persistently behind") or in the guaranteed_state.reconcile audit rows that
+            repeat for one agent, then read that agent's log and fix the rule or endpoint.
+            Restarting the agent or editing policy without fixing the cause does not by itself
+            clear this count; a server restart clears it until the agent is counted again. A
+            disconnected agent leaves the count after about 11 minutes (longer on a very large
+            fleet), and this alert clears about 5 minutes after the count does.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#agents-that-stay-behind"
+
       # A Guardian push the server WITHHELD because the rule set in scope for an agent serializes
       # to more than the push size limit (guardian::serialize_push_bounded). The push is never
       # truncated, so the agent keeps the rules it has and nothing converges until the set is
@@ -6332,6 +6381,9 @@ groups:
             its prior state (usually pending, but read its status). Check the status of any
             request that has more "attempted" rows than outcome rows (compare counts per
             target_id; the example query is in the runbook).
+            The SSE stream close rows (api.v1.events.close, execution.live_close and
+            events.stream.close) feed this counter too: the stream is closed anyway and the
+            row is lost (yuzu_server_sse_stream_close_audit_failed_total counts those).
           runbook_url: "docs/ops-runbooks/audit-store-clock-guard.md"
 
       # #2360 retention clock guard. The guard declines a cleanup pass that would
@@ -7070,7 +7122,8 @@ groups:
             version-skew incident to fix by reprovisioning matching builds.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventorySectionDeltaMismatch
-        # A delta or component_inventory section that did not verify is rolled back alone
+        # cutover-ok: a database savepoint rollback, not an earlier build
+        # A delta or components section that did not verify is rolled back alone
         # (the facet keeps its previously held rows and hash) and nacked, so the agent
         # resends that facet in full, which repairs a delta that went out of step. An isolated
         # mismatch is expected (an agent restored from a snapshot, a report racing a
@@ -7221,10 +7274,13 @@ groups:
         # Generic InventoryStore ingest is intentionally fail-soft. Alert on a
         # sustained rate, not a single event: transient pool pressure can
         # self-heal on a later changed/full report. reason="stale" is excluded
-        # because clock-step suppression is expected to self-clear. The reason
-        # dimension is pre-seeded, so absent() remains a scrape/config signal.
+        # because clock-step suppression is expected to self-clear; reason="invalid_key"
+        # and reason="source_limit" because they are refusals of an entry, not a
+        # persistence fault, and YuzuInventoryReportEntriesRefused covers them.
+        # The reason dimension is pre-seeded, so absent() remains a scrape/config
+        # signal.
         expr: |
-          sum(rate(yuzu_inventory_ingest_dropped_total{reason!="stale"}[15m])) by (reason) > 0
+          sum(rate(yuzu_inventory_ingest_dropped_total{reason!~"stale|invalid_key|source_limit"}[15m])) by (reason) > 0
         for: 15m
         labels:
           severity: warning
@@ -7233,8 +7289,36 @@ groups:
           description: >-
             Generic inventory writes have been dropped for 15 minutes. Check
             yuzu_pg_pool_* for saturation or connection failures and the server
-            InventoryStore warnings. The alert excludes reason="stale"; firing
-            reasons indicate unavailable storage, bad keys, or query failures.
+            InventoryStore warnings. Firing reasons indicate unavailable storage,
+            query failures or pool exhaustion. reason="stale" is excluded, and so
+            are reason="invalid_key" and reason="source_limit", which
+            YuzuInventoryReportEntriesRefused reports.
+          runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
+      - alert: YuzuInventoryReportEntriesRefused
+        # A generic report entry the store REFUSES (a blank or over-bound key, or a new source
+        # name from an agent at the source limit) is acknowledged,
+        # not stored and not retried until the entry changes or the weekly full report, so it
+        # is too sparse for the sustained rate above ever to see. increase over a day with NO
+        # hold (the YuzuCertInventoryReportsRejected shape): one refusal a day is enough. The
+        # reason series is pre-seeded at 0.
+        expr: |
+          sum by (reason) (increase(yuzu_inventory_ingest_dropped_total{reason=~"invalid_key|source_limit"}[1d])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Generic inventory report entries refused ({{ $labels.reason }})"
+          description: >-
+            The generic inventory store refused at least one report entry in the last
+            day. invalid_key is a blank source name or agent id, a source name over 128
+            bytes or an agent id over 256 bytes. source_limit is a new source name from a
+            device that already holds 1000: find what is producing new source names
+            there and stop it; stored rows go only with a device decommission, which
+            is irreversible. Find the agent in the server log, in the InventoryStore:
+            upsert rejected WARN. A blank key is logged every time. The other two
+            WARNs are sampled; only debug logging names every such refusal
+            (InventoryStore: upsert refused (key over the bound), upsert refused
+            (source limit)). The alert clearing does not mean the cause is fixed: an entry
+            re-sent only with the weekly full report is still refused.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventoryReadDegraded
         # An AUTHORITATIVE inventory read (query_software / get_agent_software)
@@ -7389,6 +7473,8 @@ groups:
         # list, the MCP list and update, the Settings page, the dashboard scope
         # picker and the DEX, Pre-flight and VERIFY pickers read through the
         # checked twins and report the degrade instead.
+        # The group-ROLE listing (REST and MCP) counts here too, through
+        # get_group_roles_checked, and answers 503 / a retryable error.
         # reason = store_not_open | pool_acquire_timeout | query_error.
         expr: |
           sum(rate(yuzu_server_mgmt_group_read_degrade_total[5m])) by (reason) > 0
@@ -7405,7 +7491,9 @@ groups:
             caller (e.g. the DEX app-perf group trend, /auto VERIFY compare,
             or GET /api/v1/management-groups/{id} and its MCP twin — both now
             on get_group_checked for the group row as well as
-            get_members_checked for the member list), or — for the legacy
+            get_members_checked for the member list, and the group-role
+            listing GET /api/v1/management-groups/{id}/roles and MCP
+            list_management_group_roles, on get_group_roles_checked), or — for the legacy
             get_group()/get_members() wrappers' remaining callers (#4907) —
             received a flat not-found / an empty member list rather than the
             real row/membership, which for the dashboard scope picker is a
@@ -8223,8 +8311,9 @@ groups:
             alert clears up to about 5 minutes after the backlog drains (the window is
             left-open). No per-device view of the underlying tag exists: this gauge is a fleet
             sum and the alert cannot name the affected endpoints. If you ship agent logs to a
-            central store, search them for "failed to persist captured baseline" and for the
-            ERROR lines logged at stop; otherwise check the logs on the affected hosts. Fix the
+            central store, search them for "failed to persist captured baseline", the warning
+            "could not re-check rule" (a failed re-check read) and the ERROR lines logged at
+            stop; otherwise check the logs on the affected hosts. Fix the
             store first (a full or read-only data directory, permissions, a locked
             kv_store.db). A graceful restart while the store is still failing loses the staged
             capture, because the stop-time flush uses the same store. After the store is
@@ -8261,12 +8350,13 @@ groups:
   #           sweep stopped. Correlate with yuzu_fleet_net_*/agent-online gauges before
   #           reading this as a spark problem.
 
-  # ── yuzu-fleet-spark-mechanism: ACTIVE, Windows File and Registry only (#2084) ──
+  # ── yuzu-fleet-spark-mechanism: ACTIVE, Windows File and Registry (#2084), Windows and Linux Service (#8988) ──
   # A fleet CAPABILITY DEFICIT: agents reporting the Spark engine running, minus agents listing
   # the mechanism in yuzu.spark_mechs (an agent leaves out a mechanism that is inert or was
   # never registered). Both are server gauges rebuilt each sweep on each core replica.
   #
-  # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml):
+  # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml; the
+  # Service rules copy the shape and carry their own cases, SV1 to SV14):
   #  - The deficit is computed from one evaluation instant, THEN carried. A max_over_time on
   #    each operand instead subtracts peaks taken at different times: while one inert agent's
   #    counts move between two replicas it reads 0 and the alert does not fire (SM10).
@@ -8290,6 +8380,18 @@ groups:
   #
   # severity=warning: both inputs are agent-self-reported inside the heartbeat trust boundary.
   # The threshold, window and hold are not derived from fleet data.
+  #
+  # The Service rules (#8988) are two rules, one per OS, so that the Linux one can be silenced
+  # on its own. Service is registered on Windows and Linux (macOS has no mechanism: never select
+  # it, the rule would fire for as long as macOS agents report). The Linux rule also counts every
+  # agent that never offers `service`: an agent with no systemd system bus (typically a
+  # container), a host with a bus but no systemd owner, and an agent built with
+  # -Dsystemd_guard=auto or disabled where libsystemd was absent. Where such agents report, the
+  # Linux rule stays firing, and silencing it also hides real Linux Service failures. A bus or
+  # worker that flaps produces healthy samples that restart the hold, so a flapping fleet may
+  # never fire (SV9 pins this; hysteresis is #9508). A worker that wedges in its idle wait, or a
+  # Windows thread that another component terminates while parked there, is not reported inert; a
+  # failed wait or an exception is (worker_dead).
   #
   # YuzuSparkRegistryVerifyLaneSaturated (#7658, cases RV1 to RV17) is a different shape: it reads
   # ONE MAX gauge, yuzu_fleet_spark_registry_verify_workers_active_max (the largest verification
@@ -8371,6 +8473,60 @@ groups:
             by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
             with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+      - alert: YuzuSparkServiceMechanismInertWindows
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="windows",mechanism="service"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: service
+        annotations:
+          summary: "SparkEngine service mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the service mechanism. That can include a double count or a value carried after reporting
+            stops. No endpoint and no cause are named: check the {{ $labels.os }} agent logs (the
+            runbook lists the log lines and the limits). Legacy Guardian does not enforce through
+            Spark (prefer_spark is off) and its service guard runs its own worker, but it needs the
+            same service manager access: an agent refused that access at start is degraded in both.
+            A resolved alert is not proof of repair: a server restart, even with only one server,
+            can reset the 10 minute hold or resolve the alert, and a worker that flaps can keep
+            restarting the hold.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
+      - alert: YuzuSparkServiceMechanismInertLinux
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="linux"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="linux",mechanism="service"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="linux"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: service
+        annotations:
+          summary: "SparkEngine service mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the service mechanism. That can include a double count or a value carried after reporting
+            stops. Every agent that never lists the service mechanism is counted too: one with no
+            systemd system bus (typically a container), a bus without systemd, or a build without
+            libsystemd. This stays firing while such agents report, and silencing it also hides real
+            Linux Service failures. No endpoint and no cause are named: check the {{ $labels.os }}
+            agent logs (the runbook lists the log lines and the limits). Legacy Guardian does not
+            enforce through Spark (prefer_spark is off), but its Linux service guard uses the same
+            bus and libsystemd, so it cannot watch units on those agents either. A resolved alert is
+            not proof of repair: a server restart, even with only one server, can reset the 10
+            minute hold or resolve the alert, and a worker that flaps can keep restarting the hold.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
       - alert: YuzuSparkRegistryVerifyLaneSaturated
         expr: |
           last_over_time((
@@ -8576,8 +8732,8 @@ groups:
   #     #  3. Slow-but-alive: a fleet under moderate KV contention (passes ~minutes,
   #     #     phase-staggered) can hold the MAX above threshold continuously while
   #     #     every worker is healthy. Confirm via maint_exceptions (flat = hung or
-  #     #     died-earlier; climbing = throwing) AND agent uptime/restart state before
-  #     #     paging.
+  #     #     loop ended at the last-resort catch; climbing = throwing, ~1/s = a caught
+  #     #     loop fault every cycle) AND agent uptime/restart state before paging.
   #     # FLIP-DAY BOOTSTRAP: this is a hard cutover - the family goes from absent
   #     # everywhere to present everywhere in one release. Pre-provisioned dashboard
   #     # panels referencing these series show "No Data" pre-flip (expected, not an
@@ -8596,9 +8752,10 @@ groups:
   #           The worst endpoint's time since its last replay page pass that made
   #           progress or verified a clean idle backlog exceeds 10x the 30 s cadence
   #           (#2452). The worker there is dead/hung/throwing (climbing maint_exceptions
-  #           means throwing NOW; a flat value means hung, OR the loop died earlier -
-  #           loop death increments that counter once and logs a `critical` line, check
-  #           the agent log) - OR its passes are stalling short of progress:
+  #           means throwing NOW - about 1/s is a caught loop fault every cycle, #2469; a
+  #           flat value means hung, OR the loop ended at its last-resort catch - one
+  #           increment and a `critical` line, check the agent log) - OR its passes are
+  #           stalling short of progress:
   #           token-starved, read-failing, boot-barrier-stalled, window-blocked
   #           (headroom), or quarantining every candidate. Correlate with
   #           page_read_failures / headroom_blocked_seconds / quarantined to tell which;
@@ -9788,9 +9945,10 @@ groups:
             More than 20% of the devices collecting the facet label reported constrained,
             timeout or oversize, with at least 20 collecting devices, for 24h. Read
             GET /api/v1/inventory/software/plugin-health for the per-status split.
-      # The daily component collection (one walk for all kinds, 45 s and 400,000 directory entries
-      # per cycle). yuzu_software_facet_devices_at_limit{facet} counts the devices whose full or
-      # delta section carries lim=1 (a cycle that ended at a limit); it has no status label, so it
+      # The daily component collection (one pass for all kinds: at most 8 slices of 45 s and 6 minutes
+      # per collection). yuzu_software_facet_devices_at_limit{facet} counts the devices whose full or
+      # delta section carries lim=1 (a collection that ended unfinished, at its slice or time limit or
+      # at a slice the device refused); it has no status label, so it
       # and the denominator carry the same labels and match one to one. A ratio over on (facet) with
       # a sum by (facet) denominator would be a many-to-one matching error as soon as two replicas
       # report. Every replica exports its own snapshot, so the share and the 20-device floor are
@@ -9800,13 +9958,13 @@ groups:
         expr: |
           max by (job, facet) (
             (
-              yuzu_software_facet_devices_at_limit{facet="component_inventory"}
-              / sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"})
+              yuzu_software_facet_devices_at_limit{facet="components"}
+              / sum without (status) (yuzu_software_facet_devices{facet="components",status=~"full|delta"})
               > 0.05
             )
             and
             (
-              sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"}) >= 20
+              sum without (status) (yuzu_software_facet_devices{facet="components",status=~"full|delta"}) >= 20
             )
           )
         for: 24h
@@ -9816,16 +9974,16 @@ groups:
           summary: "More than 5% of the devices that sent component rows ended their last cycle at a limit"
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/daily-sync.md#the-component-cycle-at-the-limit"
           description: >-
-            More than 5% of the devices that sent component rows ended their last collection at
-            the 45 second or 400,000 directory entry limit of one cycle, with at least 20 such
+            More than 5% of the devices that sent component rows ended their last collection
+            unfinished, at its 8 slice or 6 minute limit or at a slice the device refused, with at least 20 such
             devices, for 24h. This is the kill criterion for the daily component collection. The
             limits are fixed in the agent and change only with an agent release. If the share
             stays above 5%, switch kinds off fleet-wide, native first, with the action-level
-            kill switch (PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native
+            kill switch (PUT /api/v1/plugin-config/components/kill-switch?action=native
             with enabled false in the body). Kinds share one walk, so read each kind's own
             on-demand action on a few at-limit devices to see which walk is largest. List the
             devices with GET /api/v1/inventory/software/hosts?component_coverage=incomplete and
-            read each device's token: lim=1 beside a kind marked part is a walk the budget ended.
+            read each device's token: lim=1 beside a kind marked part is a pass that ended unfinished.
 
   - name: yuzu-delivery
     # Webhook and offload-target delivery backlog. Each store hands deliveries to its own

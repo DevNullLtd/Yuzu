@@ -554,6 +554,12 @@ int main(int argc, char* argv[]) {
                  "server-side runtime toggle.")
         ->envname("YUZU_AGENT_INVENTORY_DISABLE");
 
+    app.add_flag("--spark-fix-disable", cfg.spark_fix_disable,
+                 "Stop the Guardian Spark detection path from fixing: an enforce rule it "
+                 "detects is reported as drift and nothing is written. Rules run by the "
+                 "legacy guards are not affected. Boot-time only.")
+        ->envname("YUZU_AGENT_SPARK_FIX_DISABLE");
+
     app.add_flag("--spark-disable", cfg.spark_disable,
                  "Disable the SparkEngine detection engine (ADR-0021 Stage-2): it is never "
                  "instantiated, watches nothing, and reports no capability or health "
@@ -628,7 +634,7 @@ int main(int argc, char* argv[]) {
         // fails them, so an out-of-range env setting would be ignored without a word.
         ->envname("YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL");
 
-    // SLE (ADR-0024 Decision 11): how the software_licensing source records a
+    // SLE (ADR-3018 Decision 11): how the software_licensing source records a
     // detected per-user licence's local profile name. hash (default) = a
     // per-agent keyed pseudonym HMAC-SHA256(k_agent, profile)/16-hex; collect =
     // the raw profile name (opt-in); omit = no identifier (user_scope still marks
@@ -981,7 +987,7 @@ int main(int argc, char* argv[]) {
                  "exec'd child processes do not inherit them",
                  *effective_caps);
 #endif
-    // SLE (ADR-0024 D11): echo the effective user_ref mode ONCE at startup — the
+    // SLE (ADR-3018 D11): echo the effective user_ref mode ONCE at startup — the
     // per-agent HMAC key (k_agent) is NEVER logged (roadmap R16), only the mode.
     spdlog::info("software_licensing user_ref mode: {}", cfg.license_scan_user_ref);
     spdlog::info("outbound destination guard: loopback destinations {}",

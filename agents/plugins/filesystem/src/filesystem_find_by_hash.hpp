@@ -38,6 +38,7 @@
 #include "filesystem_acl_parsers.hpp" // yuzu::filesystem::acl::row_field (row-field escaping)
 
 #include <macos_dataless_off.hpp> // yuzu::shared::DatalessMaterializationOff (self-gated to __APPLE__)
+#include <network_fstype.hpp>    // yuzu::shared::under_network_mount (the one path-on-a-mount matcher)
 #include <sha256.hpp>             // yuzu::shared::Sha256
 
 #include <atomic>
@@ -241,50 +242,6 @@ format_outcome_rows(const WalkOutcome& o, std::string_view count_label = kCountL
 
 // -- Network mounts -----------------------------------------------------------------------------
 
-/// True when `path` is a mount point in `mounts` or lies under one. A pure string comparison on a
-/// path boundary ("/mnt/nfs" covers "/mnt/nfs/x" but not "/mnt/nfsx"), so it can run before any
-/// call that touches the path. A mount of "/" covers everything.
-[[nodiscard]] inline bool is_under_mount(std::string_view path,
-                                         const std::vector<std::string>& mounts) {
-    for (const auto& mount : mounts) {
-        std::string_view m{mount};
-        while (m.size() > 1 && m.back() == '/')
-            m.remove_suffix(1);
-        if (m.empty())
-            continue;
-        if (m == "/" || path == m)
-            return true;
-        if (path.size() > m.size() && path.compare(0, m.size(), m) == 0 &&
-            (path[m.size()] == '/'
-#ifdef _WIN32
-             || path[m.size()] == '\\'
-#endif
-             ))
-            return true;
-    }
-    return false;
-}
-
-/// macOS firmlinked volume: a mount the system creates is listed as `/System/Volumes/Data/<path>`
-/// and is the same object as `/<path>`; a firmlink is not a symlink, so a prefix compare cannot
-/// tell the spellings apart (docs/darwin-compat.md).
-inline constexpr std::string_view kDataVolume = "/System/Volumes/Data";
-
-/// Adds the other spelling of every mount (stripped / Data-volume form; never "/") so a root
-/// matches under either. Pure: no stat, no realpath.
-inline void add_data_volume_aliases(std::vector<std::string>& mounts) {
-    std::vector<std::string> aliases;
-    for (const std::string_view m : mounts) {
-        if (m.size() <= kDataVolume.size() && m.starts_with(kDataVolume))
-            continue; // the Data volume's own root: no alias
-        if (m.starts_with(kDataVolume) && m[kDataVolume.size()] == '/')
-            aliases.emplace_back(m.substr(kDataVolume.size()));
-        else if (m.size() > 1 && m.front() == '/')
-            aliases.push_back(std::string{kDataVolume} + std::string{m});
-    }
-    mounts.insert(mounts.end(), aliases.begin(), aliases.end());
-}
-
 /// The root as the pre-validation guard judges it: absolute (a lexical join with the working
 /// directory; touches nothing) and lexically normalised, so "/mnt/nfs/", "/mnt//nfs",
 /// "/mnt/./nfs", "/mnt/x/../nfs" and a relative spelling all name the mount. On failure `ec` is set
@@ -301,7 +258,7 @@ inline void add_data_volume_aliases(std::vector<std::string>& mounts) {
 [[nodiscard]] inline bool root_lexically_under_mount(std::string_view raw_root,
                                                      const std::vector<std::string>& mounts) {
     std::error_code ec;
-    return is_under_mount(lexical_root(raw_root, ec).string(), mounts);
+    return yuzu::shared::under_network_mount(lexical_root(raw_root, ec).string(), mounts);
 }
 
 // -- Budget -------------------------------------------------------------------------------------
@@ -465,7 +422,7 @@ WalkOutcome walk_bounded(const std::string& root, int max_depth, const WalkLimit
     // The root first: a root under a network mount is refused before any syscall names it, and an
     // unreadable root is counted -- skip_permission_denied would otherwise turn it into a clean,
     // empty end iterator.
-    if (is_under_mount(root, env.network_mounts)) {
+    if (yuzu::shared::under_network_mount(root, env.network_mounts)) {
         c.skipped_network_mount = 1;
         return out;
     }
@@ -500,7 +457,8 @@ WalkOutcome walk_bounded(const std::string& root, int max_depth, const WalkLimit
         // A mount point under a walked directory is refused BEFORE lstat can block on it. With no
         // mount list there is nothing to compare, so the path is not even converted to a string
         // (on MSVC path::string() can throw for a name the ANSI code page cannot hold).
-        if (!env.network_mounts.empty() && is_under_mount(path.string(), env.network_mounts)) {
+        if (!env.network_mounts.empty() &&
+            yuzu::shared::under_network_mount(path.string(), env.network_mounts)) {
             ++c.skipped_network_mount;
             it.disable_recursion_pending();
         } else if (const fs::file_status st = entry.symlink_status(ec); ec) {

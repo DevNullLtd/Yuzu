@@ -236,6 +236,9 @@ struct StateRollup {
     // it is excluded from total(); every surface that draws a compliance figure from this
     // rollup shows it beside the figure, never a clean headline over it.
     int64_t uncertain = 0;
+    // Offline agents whose last reported state is errored (#7553). Not a bucket: those pairs are
+    // already in unk.
+    int64_t off_err = 0;
     int64_t total() const { return ok + drift + err + unk + notimpl; }
 };
 std::unordered_map<std::string, StateRollup>
@@ -249,6 +252,8 @@ rollup_by_rule(const std::vector<yuzu::server::GuardianAgentRuleStatus>& rows,
         else if (st == "drifted") ++c.drift;
         else if (st == "errored") ++c.err;
         else ++c.unk;
+        if (s.state == "errored" && !online.count(s.agent_id))
+            ++c.off_err;
         if (s.order_uncertain || s.projection_pending)
             ++c.uncertain;
     }
@@ -807,6 +812,7 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
     // log), a quiet guard does not vanish from "needs attention" once its events age out.
     int64_t cc_ok = 0, cc_drift = 0, cc_err = 0, cc_unk = 0, cc_notimpl = 0, cc_uncertain = 0;
     int guards_drifting = 0, drift_instances = 0, guards_errored = 0;
+    int guards_errored_offline = 0; // errored on offline agents only (#7553)
     for (const auto& r : rules) {
         auto it = by_rule.find(r.rule_id);
         if (it == by_rule.end()) continue;
@@ -815,6 +821,7 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
         cc_uncertain += c.uncertain;
         if (c.drift > 0) { ++guards_drifting; drift_instances += static_cast<int>(c.drift); }
         if (c.err > 0) ++guards_errored;
+        else if (c.off_err > 0) ++guards_errored_offline;
     }
     // notimpl is IN the denominator on purpose: you are not "100% compliant" when
     // targeted Macs/Linux boxes can't be enforced, so the headline % must drop.
@@ -968,7 +975,12 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
     html += navcard(std::to_string(fail), fail ? "bad" : "good", "Enforcement failures", "last 7d",
                     "gsGoView('guard','drift')");
     html += navcard(std::to_string(guards_errored), guards_errored ? "bad" : "good", "Unhealthy Guards",
-                    "errored / watch-deaf now", "gsGoView('guard','unhealthy')");
+                    "errored / watch-deaf now" +
+                        (guards_errored_offline > 0
+                             ? " &middot; " + std::to_string(guards_errored_offline) +
+                                   " more on offline agents only"
+                             : std::string{}),
+                    "gsGoView('guard','unhealthy')");
     html += "</div>";
 
     // Last 24 hours: one more rule_activity() call with a 24 h window (the 7-day
@@ -1418,14 +1430,27 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
         res.set_content(guardian::render_guard_form(banner), "text/html; charset=utf-8");
     };
 
+    // A refused create writes the same `denied` row the REST and MCP twins write
+    // (`guaranteed_state.rule.create`, GuaranteedState, detail = the refusal text). No rule id
+    // exists yet, so the target is empty, as on the same-site refusal. Set-and-proceed like the
+    // dashboard's other denied rows: a lost row sets `Sec-Audit-Failed` and the banner still
+    // renders. The text may echo operator-typed form input (the trigger type), so it passes
+    // `log_key_token`, which folds control bytes and line breaks before the audit store sees it.
+    auto refuse = [&](const std::string& msg) {
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.create",
+                                            "denied", "GuaranteedState", std::string{},
+                                            ::yuzu::log_key_token(msg));
+        fail(msg);
+    };
+
     if (!store_ || !store_->is_open())
         return fail("Guardian store unavailable.");
 
     const std::string name = get("name");
     if (name.empty())
-        return fail("Name is required.");
+        return refuse("Name is required.");
     if (name.size() > guardian::kRuleNameMaxBytes)
-        return fail(std::string(guardian::kRuleNameText) + ".");
+        return refuse(std::string(guardian::kRuleNameText) + ".");
     // One "Mode" control (Watch | Enforce) replaces the old enforcement-mode +
     // remediation-action pair. Watch = observe & alert (no write-back); Enforce =
     // auto-remediate. The dashboard speaks "Watch"; the stored enforcement_mode
@@ -1440,7 +1465,7 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     const std::string trigger = get("trigger_type").empty() ? "registry-value-equals" : get("trigger_type");
     auto sa = guardian::assemble_spark_assertion(trigger, get);
     if (sa.error)
-        return fail(*sa.error);
+        return refuse(*sa.error);
 
     // Remediation params = the resilience policy. Only include fields the operator
     // actually set so blanks fall through to defaults rather than being rejected as
@@ -1470,7 +1495,7 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     auto spec = guardian::derive_rule_spec(body, name, /*version=*/1, /*enabled=*/true,
                                            enforcement_mode);
     if (spec.error)
-        return fail(spec.error->message);
+        return refuse(spec.error->message);
 
     GuaranteedStateRuleRow row;
     row.rule_id = slugify(name) + "-" + short_id(); // matches [A-Za-z0-9._-]+
@@ -1502,10 +1527,11 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     const std::string now = format_iso_utc(now_epoch_seconds());
     row.created_at = now;
     row.updated_at = now;
-    if (auto session = auth_fn_(req, res)) {
-        row.created_by = session->username;
-        row.updated_by = session->username;
-    }
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // 401 written: the gate's credential is gone, so nothing is created
+    row.created_by = session->username;
+    row.updated_by = session->username;
 
     if (auto r = store_->create_rule(row); !r) {
         if (guardian_rule_error_is_store_fault(r.error())) {
@@ -1616,10 +1642,11 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     Baseline b;
     b.name = name;
     b.description = get("description");
-    if (auto session = auth_fn_(req, res)) {
-        b.created_by = session->username;
-        b.updated_by = session->username;
-    }
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // as the Guard create: nothing is created
+    b.created_by = session->username;
+    b.updated_by = session->username;
     auto created = baseline_store_->create_baseline(b);
     if (!created)
         return fail("Create failed: " + std::string(strip_conflict_prefix(created.error())));
@@ -1725,10 +1752,11 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // it, clearing the flag and converging the fleet to the new set. Format: a JSON
     // array of rule_id strings (parsed back in baseline_store.cpp).
     b->deployed_snapshot = nlohmann::json(*members_result).dump();
-    if (auto session = auth_fn_(req, res)) {
-        b->deployed_by = session->username;
-        b->updated_by = session->username;
-    }
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // 401 written: the gate's credential is gone, so nothing is deployed
+    b->deployed_by = session->username;
+    b->updated_by = session->username;
     if (auto r = baseline_store_->update_baseline(*b); !r) {
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
@@ -1838,8 +1866,10 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     // Rename only — preserve lifecycle + deploy stamps + description (the form has
     // no description field, so don't let an absent value wipe it).
     b->name = name;
-    if (auto session = auth_fn_(req, res))
-        b->updated_by = session->username;
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // as the Guard create: nothing is saved
+    b->updated_by = session->username;
     if (auto r = baseline_store_->update_baseline(*b); !r)
         return fail("Save failed: " + std::string(strip_conflict_prefix(r.error())));
     if (auto r = baseline_store_->set_members(baseline_id, member_ids); !r)

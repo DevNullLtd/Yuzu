@@ -35,7 +35,6 @@
 
 #include "remote_access_audit_legs.hpp"
 
-#include <network_fstype.hpp>
 #include <posix_dir_walk.hpp>
 #include <posix_secure_read.hpp>
 
@@ -94,20 +93,6 @@ inline FileReadLike hop_failure(int err) {
     out.error = err == ELOOP ? ReadErr::symlink_refused : ReadErr::io;
     out.err = err;
     return out;
-}
-
-/// Cap on the mount table read: fs.mount-max (100,000 mounts) at ~160 bytes a line, so a
-/// container-dense node still reads in full (a smaller cap read as "unreadable" and switched the
-/// whole network-mount guard off). procfs reports st_size 0; the reader streams to the cap.
-inline constexpr std::size_t kMountinfoCap = 16 * 1024 * 1024;
-
-/// The Linux mount table via the bounded no-follow reader; nullopt when it cannot be read in full.
-inline std::optional<std::vector<std::string>> linux_mountinfo_prefixes(const std::string& path,
-                                                                        std::size_t cap = kMountinfoCap) {
-    const auto r = yuzu::shared::read_file_no_follow(path, cap);
-    if (!r.ok())
-        return std::nullopt;
-    return yuzu::shared::network_mount_points(r.data);
 }
 
 /// One readlink hop of a configured home parent. A root that is not a link, a single home, and

@@ -174,7 +174,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        across the five registered per-agent stores, erasing the device's
        inventory, installed-software, device-CI, app-perf and
        detected-licence rows, including the
-       ADR-0024 Decision-11 pseudonymous `user_ref` personal data (this is
+       ADR-3018 Decision-11 pseudonymous `user_ref` personal data (this is
        the wired GDPR Art. 17 whole-device erasure path). Publishing a
        fleet-data destructor as an MCP tool hands an autonomous worker a
        one-call, unrecoverable data-loss primitive. The twin is withheld
@@ -187,7 +187,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        ledgered as `exception:#2102 revisit:2027-01-13`.
      - **Scoped to the destructive verb only — the capability's read half
        has its twin from day one.** `GET /api/v1/sle/agents/{id}` ships
-       alongside the MCP twin `query_software_licenses` (ADR-0024
+       alongside the MCP twin `query_software_licenses` (ADR-3018
        Decision 9), so SLE *discovery* is fully reachable on both surfaces.
        Only the erasure verb is REST-only; this is not a capability-wide
        twin gap.
@@ -200,7 +200,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        erasure would destroy its own evidence), and truthful per-store
        committed-delete status (a rolled-back store reports `Failed` → 500,
        never a false `decommissioned:true`).
-     - Design record: `docs/adr/0024-software-licensing-entitlements.md`
+     - Design record: `docs/adr/3018-software-licensing-entitlements.md`
        (Decisions 9 and 11); operator-facing behavior:
        `docs/user-manual/software-licensing.md`; wire reference: the
        OpenAPI document (`/sle/agents/{agent_id}`).
@@ -925,7 +925,14 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      tripwires, not proofs: the check compares gate labels, not effect (REST
      reads the management-group axis, MCP the service-scope axis), a row whose
      `rest_v1_twin` or `mcp_twin` is null compares nothing, and the checks read
-     source text, so the first gate call in a handler is taken as its gate and
+     source text, so the first gate call in a handler is taken as its gate (a call to a
+     helper on the closed `_FIXED_PAIR_GATES` list, pinned by `_FIXED_PAIR_GATES_MAX`, is read
+     as the gate the helper's body makes and as a further gate the twin must match by calling
+     the same helper; its entries are `admit_approval_read`, owner ruling 2026-12-13, and
+     `refuse_owner_request`, which refuses an owner-mode request through the same
+     `Approval:Read` gate and never admits (on its own it does not count as a route's gate),
+     owner ruling 2026-12-14, both #4654;
+     raising the pin needs a ruling recorded here) and
      each further gate call must agree or be matched, one to one, by a gate call the MCP
      handler makes, and, for a row with a REST object twin whose MCP handler body can be
      derived, that handler's gate call for a pair other than the tool's declared
@@ -2202,6 +2209,10 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        the gate's own `403` (the failure row reads `permission_revoked`); the MCP
        tool compares the principal first and answers `caller_unresolved` in both
        cases.
+     - Update (#7815): a request is now held to one credential, so the second
+       account's credential is refused rather than resolved. The re-run gates
+       answer `401`, not that account's `403`, and both surfaces write
+       `caller_unresolved` naming it as `now=<principal>`.
      - Wire reference: `docs/user-manual/mcp.md` (row 246) and
        `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`.
      - Recorded by the change author; ADR-owner acceptance pending.
@@ -2209,7 +2220,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      only, the MCP twin is a recorded exception).** `GET
      /api/v1/inventory/software/hosts` gains `component_coverage=incomplete`,
      which lists the devices that report installed software but have no
-     `component_inventory` facet row reading `current` (a device that never
+     `components` facet row reading `current` (a device that never
      sent the section, one whose collector is disabled, one whose last section
      was status-only or carried a partial marker, and a newly enrolled device
      until its second collection), and `component_kind` (java, native, python
@@ -2824,6 +2835,136 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      - **MCP page budget.** An MCP results page is cut at 1 MiB of stored row
        bytes (the route: 4 MiB), always holds its first entry, and one answer is
        at most 4 MiB, not counting the caller's request id.
+     - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-12-13 - Guardian fleet status `errored_rules` changes meaning in
+     place (#7553).** `GET /api/v1/guaranteed-state/status` and MCP
+     `get_guardian_status` count a rule in `errored_rules` only when an online
+     agent reports it errored; `offline_errored_rules` is new. The per-agent
+     route and tool keep their counts and add `agent_online`. All four answer a
+     retryable `503` (MCP: an error) when agent presence cannot be read.
+     - **Owner rulings 2026-12-13.** Online-only `errored_rules` with a separate
+       offline figure on REST, MCP and the dashboard; per-agent counts kept;
+       "online" means a session on any replica for REST and MCP, while the
+       dashboard stays on its own server's sessions.
+     - **Versioning basis.** A change to a field's semantics is breaking under
+       `docs/api-versioning-policy.md`. It ships in place, on `/api/v1` and
+       under the same tool name, without a deprecation window. Owner ruling
+       2026-12-13: the product is pre-production with no external consumer yet,
+       so the version increment is waived for this change. The announcement is
+       the `Breaking` changelog fragment and the upgrade note in
+       `docs/user-manual/upgrading.md`.
+     - **Earlier statement superseded.** The 2026-08-15 entry says no MCP tool
+       reads `errored_rules`; `get_guardian_status` does. That entry is not
+       edited.
+   - **2026-12-13 - the execution target list route (`GET
+     /api/v1/executions/{id}/targets`) is REST only for now; its MCP twin is
+     owed and recorded as an exception.** The route serves one page of a run's
+     recorded target list, including the devices the dispatch never reached
+     (offline, not_sent, withheld, quarantined): they have no per-device status
+     row, so they never appear in the per-device expansion of `GET
+     /api/v1/executions/{id}`. It is audited: a served page writes one
+     `execution.targets.fetch` row, and a caller whose fleet-read scope is
+     engaged and who asks about a run it cannot see writes a denied row of the
+     same verb (`docs/user-manual/audit-log.md`). The routed invariant is "REST
+     and MCP, or a recorded ledger exception", so the absent tool is recorded
+     rather than left implicit. The owner ruled the exception for this change
+     on 2026-12-13, and this entry records that ruling; the revisit date is the
+     one the file search entries above use, and moves with the row.
+     - **A dated exception.** The v1-keyed row
+       `get.api-v1-executions-param-targets` in
+       `scripts/ci/api-parity/executions.json` reads
+       `exception:#5963 revisit:2027-01-31`, is pinned in
+       `STRICT_EXCEPTION_PINS`, and counts untwinned, which is why
+       `BASELINE_UNTWINNED` rose by one (189 to 190). #5963 is the standing
+       tracker for REST routes that have no MCP tool; this route is added to its
+       table once this change is on dev. The row is retired, and the baseline
+       lowered, when the tool lands. The tool calls
+       `ExecutionTracker::get_targets_checked` and `execution_targets_visible`,
+       so the admission rule and the audit row are specified once.
+     - **The exception relaxes no control.** The route requires the fleet-read
+       check (`Execution:Read`), applies the caller's scope in the query before
+       the page limit, answers a run that does not exist and a run the caller
+       cannot see with the same 404, never admits a service-scoped token because
+       its minting account dispatched the run, and answers 503 without rows when
+       the audit row of a served page cannot be saved. The parity ledger carries
+       the matching paragraph (`docs/api-parity-ledger.md`, "Execution target
+       list route with its MCP twin owed"). Wire reference:
+       `docs/user-manual/rest-api.md`; audit row:
+       `docs/user-manual/audit-log.md`.
+     - Recorded by the change author; ADR-owner acceptance pending.
+
+   - **2026-12-13 - the file search start-token retry (#8890) is answered only
+     for a first step that MCP `execute_instruction` dispatched under an
+     approval; it has no REST twin, and the REST route to an approved search is
+     the file search job.** A first step of `file_search.search` that is `busy`
+     or `failed` answers one start token, which the approved caller sends back
+     with the same `approval_id` and arguments to run the search again under
+     the spent approval. The routed invariant is "REST and MCP, or a recorded
+     ledger exception", so the absent REST path is recorded here.
+     - **What the code shows.** The device answers a start token only for a
+       call that carries the reserved `approval_binding` parameter. The server
+       sets it from `DispatchCaller::continuation_binding`, and the MCP
+       `execute_instruction` handler is the one place that sets that field, only
+       beside its `Ticket` stamp (`mcp_server.cpp`; the `binding-wiring` rule of
+       `tests/test_file_search_source_tripwire.py` pins the single stamp, its one
+       argument to the dispatch chokepoint and the plugin's one read). REST's
+       execute routes redeem no ticket for a raw plugin action
+       (`dispatch_caller.hpp`, site 2: "REST has no ticket flow"), so they have
+       no spent approval to retry under.
+     - **The REST route to an approved search is the file search job.** Its
+       tick sets no binding (`dispatch_caller.hpp`, site 4), so the device
+       answers it no start token, and the runner retries a first slice itself
+       (`file_search_job_rules.hpp`, `next_device_step`): a `busy` answer is not
+       a stall and ends a device only after 120 in a row (`busy_limit`); a
+       `failed` answer is one stall and the third ends the device `failed`.
+     - **The exception relaxes no control.** The start token rides the same
+       cover as any cursor: the same principal, the same arguments and the
+       cover window, with no new call of `ApprovalManager::covers_continuation`.
+       It opens only for the binding of the approval and the approved caller.
+       Design: `docs/security-reviews/1398-dispatch-approval-gate-design.md`
+       (the `continuation_binding` paragraph); wire reference:
+       `docs/user-manual/mcp.md` ("Retrying a first step").
+     - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-12-14 - `list_device_actions` refuses an engine credential that
+     `GET /api/v1/hardware/{id}/actions` admits (#2146).** The two read the same
+     list behind the same pair, `Inventory:Read` and `Execution:Execute` on the
+     device. Apart from `/mcp/v1/` admission, which refuses a tierless
+     credential for every tool (#4309), they differ for this one caller class.
+     - **What the code shows.** An engine credential's MCP tier is always
+       `readonly` (`api_token_store.cpp`). The REST route's scoped gate decides
+       an engine principal by its RBAC grants before any tier check. The MCP
+       handler checks the tier first, which refuses `Execution:Execute` to
+       `readonly`, and its remediation names the REST route
+       (`mcp_server.cpp`). Pinned in `test_mcp_hardware_actions.cpp`.
+     - **The exception relaxes no control.** MCP is the narrower surface, REST
+       still requires both grants for the device, and neither surface
+       dispatches anything.
+     - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-12-15 - the execution target list route has its MCP twin,
+     `get_execution_targets`; the 2026-12-13 exception for it is retired.** The
+     tool gates on the same fleet-read check (`Execution:Read`), reads through
+     `ExecutionTracker::get_targets_checked`, admits through
+     `execution_targets_visible`, writes the same `execution.targets.fetch`
+     verb and builds its body with the route's builder
+     (`execution_targets_page_json`). The exception row, its
+     `STRICT_EXCEPTION_PINS` entry and the ledger paragraph that recorded the
+     tool as owed are removed, and `BASELINE_UNTWINNED` falls by one (189 to
+     188). The surfaces differ as follows.
+     - **Input is strict.** A `limit` outside 1 to 1000 and an argument the
+       tool does not know are refused; the route clamps the limit.
+     - **Filters are JSON arrays** (`disposition`, `outcome`), where the route
+       takes comma-separated query parameters. The filter vocabulary is the
+       same on both, `none` included. The tool takes 1 to 8 `disposition`
+       items and 1 to 9 `outcome` items; the route sets no count on its
+       tokens, repeats included.
+     - **A served page writes two audit rows,** `execution.targets.fetch` and
+       the generic `mcp.get_execution_targets`, and serves no rows when either
+       cannot be saved. The route writes the first only.
+     - **A lost denied row is reported as `error.data.audit_persisted:false`,**
+       where the route sets `Sec-Audit-Failed: true`.
+     - **The success row detail differs.** The tool writes
+       `surface=mcp rows=<n>`, with no correlation id; the route writes
+       `REST target list cid=<id> rows=<n>`.
      - Recorded by the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)

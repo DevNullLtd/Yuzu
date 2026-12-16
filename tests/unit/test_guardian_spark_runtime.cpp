@@ -492,6 +492,23 @@ std::shared_ptr<GuardianSparkRuntime> make_rt(std::shared_ptr<FakeReader> r,
         [] { return clk::time_point{} + std::chrono::milliseconds(tick.fetch_add(1000)); });
 }
 
+// The up-4 double-fault residue (fault point 1, then fault point 7 in the firewall loop)
+// is complete only when finalize_arm_compensation's catch has taken registry_mu_ a second
+// time and set the claim's compensation_finished and dispatch = Queued, the two things
+// reap_stranded_claims_locked checks before it will touch the claim. That catch runs on the
+// io_executor_ worker AFTER the backend's disarm has returned, so `disarms == 1` and a queue
+// depth of 1 are both true before it. A maintenance pass that runs in between sees a claim
+// still compensating and reaps nothing, and nothing later in the test reaps it (in
+// production the next heartbeat's pass does): nightly #10225 (ASan, 2026-12-12 and 12-13).
+// Wait instead until no io_executor_ worker is alive, which is after the worker's payload,
+// finalize_arm_compensation included, has returned. That holds only while nothing else in the
+// test keeps an io_executor_ worker alive (a hung backend call would time this wait out).
+void await_double_fault_residue(const GuardianSparkRuntime& rt) {
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rt.io_executor_stats_for_test().active_total == 0; },
+        std::chrono::seconds(10)));
+}
+
 // F5 (6b/6c): a PER-TEST clock the test explicitly advances, unlike make_rt's TU-global
 // clock above which auto-advances +1s on every call regardless of which test invoked it.
 // The M1 refresh/demotion intervals are minutes-scale - driving them off an uncontrolled
@@ -12380,6 +12397,7 @@ TEST_CASE("up-4 (#4221): a Queued, withdrawn head with no outcome (a double-faul
     // run - that part is unaffected by either fault seam.
     REQUIRE(yuzu::test::spin_until([&] { return b->disarms.load() == 1; },
                                    std::chrono::seconds(10)));
+    await_double_fault_residue(*rt); // finalize has returned: Queued, compensation_finished
 
     // The residue itself: still queued, no receipt resolution, no further sweep has
     // touched it (neither expire_overdue_claims's own overdue-arm scan - this claim
@@ -12437,6 +12455,7 @@ TEST_CASE("up-4/ch-1 (#4221, Gate 8 governance follow-up): fault point 9 - an al
     rt->set_drain_gap_hook_for_test({});
     REQUIRE(yuzu::test::spin_until([&] { return b->disarms.load() == 1; },
                                    std::chrono::seconds(10)));
+    await_double_fault_residue(*rt); // finalize has returned: Queued, compensation_finished
     REQUIRE(rt->claim_queue_depth_for_test(key) == 1);
     const auto failures_before = rt->claim_drain_failures();
 
@@ -14365,9 +14384,11 @@ TEST_CASE("#5322: a blocking waiter is woken by the pass that reaper-synthesizes
 
     REQUIRE(yuzu::test::spin_until([&] { return hook_fired.load(std::memory_order_acquire); },
                                    10s));
-    // The compensating disarm has run (compensation_finished) and the residue is in place:
+    // The compensating disarm has run and, once finalize_arm_compensation has returned
+    // (compensation_finished), the residue is in place:
     // one Queued claim, no outcome, so the waiter is still blocked.
     REQUIRE(yuzu::test::spin_until([&] { return b->disarms.load() == 1; }, 10s));
+    await_double_fault_residue(*rt); // finalize has returned: Queued, compensation_finished
     REQUIRE(yuzu::test::spin_until([&] { return rt->claim_queue_depth_for_test(key) == 1; }, 10s));
     REQUIRE_FALSE(waiter_done.load(std::memory_order_acquire));
 
@@ -14426,9 +14447,11 @@ TEST_CASE("#5322: a blocking waiter is woken by a synthesizing pass even when th
 
     REQUIRE(yuzu::test::spin_until([&] { return hook_fired.load(std::memory_order_acquire); },
                                    10s));
-    // The compensating disarm has run (compensation_finished) and the residue is in place:
+    // The compensating disarm has run and, once finalize_arm_compensation has returned
+    // (compensation_finished), the residue is in place:
     // one Queued claim, no outcome, so the waiter is still blocked.
     REQUIRE(yuzu::test::spin_until([&] { return b->disarms.load() == 1; }, 10s));
+    await_double_fault_residue(*rt); // finalize has returned: Queued, compensation_finished
     REQUIRE(yuzu::test::spin_until([&] { return rt->claim_queue_depth_for_test(key) == 1; }, 10s));
     REQUIRE_FALSE(waiter_done.load(std::memory_order_acquire));
 
@@ -17443,4 +17466,95 @@ TEST_CASE("#5718 case 20: a rule that cannot emit a compliant verdict is never m
     // A skip that marked a rule wakes the drain worker exactly once.
     CHECK(wakes->load() - wakes_before == 1);
     rig.rt->set_pending_initial_waker({});
+}
+
+// ── Ruling 108 / #9907 item 1 (Spark half): a drift that follows a REPORTED compliant edge is
+// not folded by the window an earlier drift opened. The outbox coalesces Compliance entries to
+// the latest per rule, so every step DRAINS before the next: that makes every intermediate verdict
+// (each drift and each compliant edge) observable, where an undrained sequence leaves only the
+// last queued payload (a size-only check cannot tell the fixed decider from the broken one). The
+// clock is a SettableClock, so each step sits inside the 72 s debounce window (the
+// Registry/Service default) by construction.
+
+namespace {
+struct DriftAfterCompliantRig {
+    std::shared_ptr<FakeReader> reader = std::make_shared<FakeReader>();
+    std::shared_ptr<FakeBackend> backend = std::make_shared<FakeBackend>();
+    SettableClock clock;
+    std::shared_ptr<GuardianSparkRuntime> rt;
+    SparkSpec spec = reg_spec("HKLM", "Software\\Yuzu9907");
+    std::string key = spark_key(spec);
+    DriftAfterCompliantRig() { rt = make_rt_with_clock(reader, backend, clock); }
+    void arm(bool enforce) {
+        auto a = registry_rule("r1", "v", "good");
+        a.debounce_ms = 72000;
+        a.enforce = enforce;
+        REQUIRE(rt->attach_rule("r1", spec, a, true));
+        (void)drain_all(*rt); // arm-time entries are not what these tests assert on
+    }
+    /// Set the registry value, advance the clock, run one event pass, drain, return the entries.
+    std::vector<OutboxEntry> pass(const char* value, std::int64_t advance_ms,
+                                  EvalReason reason = EvalReason::Event) {
+        reader->reg_snap = read_known(RegistrySnapshot{.present = true, .value = value});
+        clock.advance(advance_ms);
+        rt->evaluate_key(key, reason);
+        return drain_all(*rt);
+    }
+};
+} // namespace
+
+TEST_CASE("drift after a reported compliant edge inside the window is reported (audit rule)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/false);
+    const auto d1 = rig.pass("bad", 1000);
+    REQUIRE(d1.size() == 1);
+    CHECK_FALSE(d1[0].drift.compliant);
+    const auto ok = rig.pass("good", 10000);
+    REQUIRE(ok.size() == 1);
+    CHECK(ok[0].drift.compliant);
+    const auto d2 = rig.pass("bad", 10000); // 20 s after the first drift: inside 72 s
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+    CHECK(d2[0].event_id != d1[0].event_id);
+    CHECK(d2[0].seq > d1[0].seq);
+}
+
+TEST_CASE("drift after a reported compliant edge inside the window is reported (enforce, no fix observer)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig; // no set_fix_observer: --spark-fix-disable shape
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    REQUIRE(rig.pass("good", 10000).size() == 1);
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+}
+
+TEST_CASE("persistent drift with no compliant read between still folds inside the window (#3388 guard)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/false);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    // Repeated reads arrive as convergence sweeps, the reason the scheduler dispatches.
+    CHECK(rig.pass("bad", 60000, EvalReason::Convergence).empty()); // +60 s: inside 72 s, folded
+    const auto later = rig.pass("bad", 12000, EvalReason::Convergence); // +72 s: window elapsed
+    REQUIRE(later.size() == 1);
+    CHECK_FALSE(later[0].drift.compliant);
+}
+
+TEST_CASE("drifts folded before a compliant edge are carried into the next reported drift (audit rule)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/false);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    CHECK(rig.pass("bad", 10000).empty()); // folded: suppressed = 1
+    const auto ok = rig.pass("good", 10000);
+    REQUIRE(ok.size() == 1);
+    CHECK(ok[0].drift.compliant);
+    CHECK(ok[0].drift.collapsed_count == 0); // the edge never carries the count
+    const auto d2 = rig.pass("bad", 10000); // inside the window of the first drift
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+    CHECK(d2[0].drift.collapsed_count == 1);
 }

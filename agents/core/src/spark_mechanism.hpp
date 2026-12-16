@@ -875,7 +875,8 @@ struct FileMechanismTestControls {
     /// change the world, then shorten it.
     std::chrono::milliseconds path_verify_interval{0};
     /// How long a lost path may wait for its cancelled read's completion before
-    /// the stuck-drain observation (a counter and one warn) is made. Production
+    /// it is treated as stuck: counted and warned once, then the read is set aside
+    /// (lost path or retired watch) within the parked-read bounds. Production
     /// default 30 s. Zero leaves the current value unchanged.
     std::chrono::milliseconds path_lost_stuck_deadline{0};
     /// Runs on the detached verification worker, with no lock, before the real
@@ -963,6 +964,21 @@ struct FileMechanismTestControls {
     /// before stopping. The worker is detached and never joined, and the hook is copied into
     /// it: capture shared state by value, never a test local by reference. Null clears it.
     std::function<void(std::wstring_view dir)> probe_post_open_hook;
+    /// #7875: runs under the mechanism's lock before each CancelIoEx the File mechanism
+    /// issues for a watched or shelter directory's read outside stop() (a path loss, the
+    /// sweep's re-cancel of a lost path or of a parked stuck read, an unwatch, a superseded
+    /// shelter), with that directory. Returning true skips that cancel, so the read stays
+    /// outstanding as it would on a redirector that never completes a cancelled read; a real
+    /// change in the directory still completes it. It must not call into the mechanism.
+    /// Null clears it.
+    std::function<bool(std::wstring_view dir)> cancel_block_hook;
+    /// #7875: while true, stop()'s own cancels are skipped for directories the
+    /// cancel_block_hook names too, so stop() waits out its drain budget and takes its
+    /// quarantine route. Replaced on every call.
+    bool cancel_block_in_stop{false};
+    /// #7875: the cap on reads parked as stuck (production kStuckReadCap). Zero leaves it
+    /// unchanged.
+    std::size_t stuck_read_cap{0};
     /// Added to the retiring count in the half-cap gate of sentinel-driven shelter
     /// invalidation ONLY (never in the refusal of a new watch, and never in the exported
     /// retiring figure), so a test can hold that gate closed without a real undrained read.
@@ -1039,6 +1055,18 @@ struct FileMechanismDebugCounters {
     std::uint64_t verify_launch_failed{0}; ///< verify launches attempted and failed to start a thread
                                            ///< (retried); a launch never attempted is not counted
     std::uint64_t path_lost_stuck{0};      ///< lost paths whose drain outlasted the stuck deadline
+    /// #7875: a lost path whose cancelled read outlasted the stuck deadline is handed to a fresh
+    /// watch object, which re-establishes; the old object keeps the read, its buffer and its
+    /// handle, parked as a stuck read until the read completes (or stop() quarantines it).
+    std::uint64_t path_lost_escalated{0};  ///< stuck lost-path reads handed to a fresh watch object
+    std::uint64_t stuck_read_refused{0};   ///< escalations refused (that path already has a parked
+                                           ///< stuck read, or the parked set is at its cap); once per episode
+    std::uint64_t stuck_read_from_retiring{0}; ///< retired watches whose cancelled read outlasted the stuck
+                                               ///< deadline, moved out of retiring_ into the parked set
+    std::uint64_t stuck_read_drained{0};   ///< parked stuck reads whose completion finally arrived
+    std::uint64_t stuck_read_reaped_in_stop{0}; ///< parked reads stop() found outstanding and counted in its reap
+    std::uint64_t stuck_read_quarantined{0};    ///< parked stuck reads stop() quarantined (completion never seen)
+    std::size_t stuck_reads{0};            ///< gauge: reads parked as stuck (counted apart from retiring)
     std::uint64_t path_lost_drained_ok{0}; ///< lost-path drains whose completion carried `ok`
     std::uint64_t path_lost_flaps{0};      ///< path losses with no decided verify since the re-establishment
                                            ///< (the retry doubles 30 s to 300 s across them)

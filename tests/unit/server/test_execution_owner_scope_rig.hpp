@@ -230,7 +230,47 @@ struct ExecutionOwnerRig {
         return {{"Cookie", "yuzu_session=" + session_token}};
     }
 
+    /// Revoke an API token the way production does (`ApiTokenStore::revoke_token`, the call the
+    /// REST and dashboard revoke routes make). `raw_token` is the bearer value `mint` returned.
+    void revoke_token(const std::string& raw_token) {
+        auto row = api_tokens->validate_token(raw_token);
+        REQUIRE(row.has_value());
+        auto revoked = api_tokens->revoke_token(row->token_id);
+        REQUIRE(revoked.has_value());
+        REQUIRE(*revoked);
+    }
+
+    /// End a cookie session the way a sign-out does (`AuthManager::invalidate_session`).
+    /// `session_token` is the value `cookie_session` returned.
+    void sign_out(const std::string& session_token) {
+        REQUIRE(auth_mgr.invalidate_session(session_token));
+    }
+
     // ── the single real session source ─────────────────────────────────────────
+
+    // ── two credentials on one request (#7815) ─────────────────────────────────
+
+    struct TwoCredentials {
+        Headers headers;
+        std::function<void()> end_first; ///< ends the credential a request is admitted on
+    };
+    /// mina's credential plus a second one behind it, by precedence. `second` is "same user"
+    /// (cookie, then mina's bearer token), "other user" (cookie, then bob's) or "second token"
+    /// (mina's bearer token, then another of hers in X-Yuzu-Token).
+    TwoCredentials two_credentials(const std::string& second) {
+        if (second == "second token") {
+            Headers h = bearer(creds.mina);
+            h["X-Yuzu-Token"] = mint("mina");
+            return {std::move(h), [this] { revoke_token(creds.mina); }};
+        }
+        const auto first = cookie_session("mina");
+        Headers h = cookie(first);
+        h["Authorization"] = "Bearer " + (second == "other user" ? creds.bob : creds.mina);
+        return {std::move(h), [this, first] { sign_out(first); }};
+    }
+
+    /// Runs on each admit `fleet_read_fn` hands out, after the gate answered.
+    std::function<void(server::authz::FleetReadGate&)> on_admit;
 
     AuthFn auth_fn() {
         return [this](const httplib::Request& req,
@@ -249,10 +289,15 @@ struct ExecutionOwnerRig {
     FleetReadFn fleet_read_fn() {
         return [this](const httplib::Request& req, httplib::Response& res, const std::string& t,
                       const std::string& o) -> server::authz::FleetReadGate {
-            auto result = auth->require_fleet_read(req, res, t, o);
+            std::optional<server::auth::Session> session;
+            auto result = auth->require_fleet_read(req, res, t, o, &session);
             if (!result)
                 return {};
-            return {true, result->visible_for_query()};
+            server::authz::FleetReadGate gate{true, result->visible_for_query(),
+                                              std::move(session)};
+            if (on_admit)
+                on_admit(gate);
+            return gate;
         };
     }
     ListReadFn list_read_fn() {

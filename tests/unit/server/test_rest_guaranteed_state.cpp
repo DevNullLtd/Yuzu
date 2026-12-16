@@ -46,6 +46,7 @@
 #include "live_outcome.hpp" // the closed outcome vocabulary the pre-seeding walks
 #include "live_model.hpp" // kMaxLiveRows: the parser bound the cap-hit test crosses
 #include "rest_api_v1.hpp"
+#include "request_credential_pin.hpp"
 #include "test_dex_perf_api_double.hpp"
 #include "test_events_table_lock.hpp"
 #include "test_forensics_tier_fixture.hpp" // #4990
@@ -179,6 +180,10 @@ struct LiveOsApi final : yuzu::server::DeviceApi {
 };
 
 struct RestGsHarness {
+    // #7553: what the GuardianApi's online-agent provider answers. A test that expects an errored
+    // count names its online agents here; `presence_degraded` answers "could not read".
+    std::vector<std::string> online_agents;
+    bool presence_degraded{false};
     // The live route's device-OS lookup (see LiveOsApi): "linux" for every device unless a test says
     // otherwise.
     std::shared_ptr<LiveOsApi> live_os_api = std::make_shared<LiveOsApi>();
@@ -286,6 +291,8 @@ struct RestGsHarness {
     std::unique_ptr<AuthRoutes> auth_routes_;
 
     std::string session_user{"alice"};
+    /// The stub auth_fn holds the request to one credential, as `resolve_session` does.
+    bool pinned_auth{false};
     auth::Role session_role{auth::Role::admin};
     // Non-empty simulates a service-scoped API token session (SEC-3: the
     // fleet-wide /guaranteed-state/events branch denies these outright, since
@@ -688,7 +695,7 @@ struct RestGsHarness {
                            : RestApiV1::CommandDispatchFn{};
 
         auto auth_fn = [this](const httplib::Request&,
-                              httplib::Response&) -> std::optional<auth::Session> {
+                              httplib::Response& res) -> std::optional<auth::Session> {
             if (session_user.empty())
                 return std::nullopt;
             auth::Session s;
@@ -696,6 +703,12 @@ struct RestGsHarness {
             s.role = session_role;
             s.token_scope_service = session_token_scope_service;
             s.auth_source = session_auth_source;
+            if (pinned_auth && !yuzu::server::request_pin::admits(s)) {
+                res.status = 401;
+                res.set_content(R"({"error":{"code":401,"retry_after_ms":null}})",
+                                "application/json");
+                return std::nullopt;
+            }
             return s;
         };
 
@@ -983,8 +996,13 @@ struct RestGsHarness {
         // constructor param's own doc comment (seam-bypass tripwire testing).
         std::shared_ptr<yuzu::server::GuardianApi> guardian_api_local =
             guardian_api_override ? guardian_api_override
-                                  : yuzu::server::make_local_guardian_api(store.get(),
-                                                                           baseline_store.get());
+                                  : yuzu::server::make_local_guardian_api(
+                                      store.get(), baseline_store.get(),
+                                      [this]() -> std::optional<std::vector<std::string>> {
+                                          if (presence_degraded)
+                                              return std::nullopt;
+                                          return online_agents;
+                                      });
 
         // A cookie session's write must name this site in Origin or Referer (POST /push
         // enforces it), so every request carries a same-site Host and Origin as a browser's
@@ -3900,6 +3918,7 @@ TEST_CASE("REST gs.status: errored_rules is real, census-derived and DISTINCT-ru
     // stay the documented placeholder 0. Rules seeded first — errored_rules is
     // intersected against the live catalogue (adversarial-review finding).
     RestGsHarness h;
+    h.online_agents = {"WS-1", "WS-2"}; // #7553: errored_rules counts online agents
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
                 ->status == 201);
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r2", "rule-2"))
@@ -3929,6 +3948,7 @@ TEST_CASE("REST gs.status: an event for a rule that does not exist adds no censu
     // live rule only); the live-catalogue intersection in the route remains as
     // defense in depth.
     RestGsHarness h;
+    h.online_agents = {"WS-1"}; // #7553: errored_rules counts online agents
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r-live", "live"))
                 ->status == 201);
     h.seed_status("e1", "WS-1", "r-live", "guard.unhealthy", "2026-06-20T10:00:00Z");
@@ -3952,6 +3972,7 @@ TEST_CASE("REST gs.status: with the foreign key removed, an errored census row f
     // census row can be arranged and that intersection observed; with the key in place the
     // test above cannot reach it.
     RestGsHarness h;
+    h.online_agents = {"WS-1"}; // #7553: errored_rules counts online agents
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r-live", "live"))
                 ->status == 201);
     h.seed_status("e1", "WS-1", "r-live", "guard.unhealthy", "2026-06-20T10:00:00Z");
@@ -4040,6 +4061,7 @@ TEST_CASE("REST gs.status: an elevated session is admitted unfiltered without an
           "(SEC-7 regression pinned at the route surface where it shipped)",
           "[pg][rest][guaranteed_state][status][adr0017]") {
     RestGsHarness h;
+    h.online_agents = {"WS-1"}; // #7553: errored_rules counts online agents
     h.rbac_.set_rbac_enabled(true); // enforcement in effect; no roles/grants created
     h.session_user = "elevated_user";
 
@@ -4060,6 +4082,7 @@ TEST_CASE("REST gs.status: a global GuaranteedState:Read grant sees the unfilter
           "(AdmitAll)",
           "[pg][rest][guaranteed_state][status][adr0017]") {
     RestGsHarness h;
+    h.online_agents = {"WS-1", "WS-2"}; // #7553: errored_rules counts online agents
     h.rbac_.set_rbac_enabled(true);
     REQUIRE(h.rbac_.create_role({"GsReader", "", false, 0}).has_value());
     REQUIRE(h.rbac_.set_permission({"GsReader", "GuaranteedState", "Read", "allow"}).has_value());
@@ -4088,6 +4111,7 @@ TEST_CASE("REST gs.status: a management-group-confined grant scopes errored_rule
           "authorize_list_read was ever reached)",
           "[pg][rest][guaranteed_state][status][adr0017]") {
     RestGsHarness h;
+    h.online_agents = {"WS-1", "WS-2"}; // #7553: errored_rules counts online agents
     h.rbac_.set_rbac_enabled(true);
     REQUIRE(h.rbac_.create_role({"GsReader", "", false, 0}).has_value());
     REQUIRE(h.rbac_.set_permission({"GsReader", "GuaranteedState", "Read", "allow"}).has_value());
@@ -4139,6 +4163,7 @@ TEST_CASE("REST gs.status: AdmitScoped with zero visible agents contributes noth
     // no agents.
     REQUIRE(h.mgmt_.assign_role({*gid, "user", "dana", "GsReader"}).has_value());
     h.session_user = "dana";
+    h.online_agents = {"WS-1"}; // online, so only confinement can give 0
 
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
                 ->status == 201);
@@ -4151,6 +4176,7 @@ TEST_CASE("REST gs.status: AdmitScoped with zero visible agents contributes noth
     CHECK(res->status == 200);
     auto j = nlohmann::json::parse(res->body);
     CHECK(j["data"]["errored_rules"].get<int>() == 0);
+    CHECK(j["data"]["offline_errored_rules"].get<int>() == 0);
     CHECK(j["data"]["total_rules"].get<int>() == 1); // unaffected - global catalogue size
 }
 
@@ -4196,6 +4222,7 @@ TEST_CASE("REST gs.status: a guard.errored lifecycle event counts as an errored 
     // guard.errored (the #2818 spark subscription-death detach) must reach errored_rules
     // on both the fleet and the per-agent status routes, exactly like guard.unhealthy.
     RestGsHarness h;
+    h.online_agents = {"WS-1"}; // #7553: errored_rules counts online agents
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
                 ->status == 201);
     h.seed_status("e1", "WS-1", "r1", "guard.errored", "2026-06-20T10:00:00Z");
@@ -4457,6 +4484,51 @@ TEST_CASE("REST gs.rules: PUT re-authors structured spec (no silent drop)",
     CHECK(spec["remediation"]["params"]["mode"].get<std::string>() == "bounded");
     CHECK(spec["remediation"]["params"]["max_attempts"].get<std::string>() == "2");
     CHECK((*stored)->version == 2);
+}
+
+// #10159. A structured body re-authors the Guard, so it is re-checked; a metadata-only body keeps
+// the stored spec, so a rule stored by an older build can still be edited.
+TEST_CASE("REST gs.rules: unwritable DWORD expected is refused on create and re-authoring, a stored "
+          "one stays editable",
+          "[pg][rest][guaranteed_state][crud][validation]") {
+    RestGsHarness h;
+    auto body = [](const std::string& id, const std::string& expected) {
+        auto j = nlohmann::json::parse(make_structured_body(id, id + "-guard", "enforce", {{"mode", "persist"}}));
+        j["assertion"]["params"]["expected"] = expected;
+        return j.dump();
+    };
+
+    auto refused = h.sink.Post("/api/v1/guaranteed-state/rules", body("r-hex", "0x10"));
+    REQUIRE(refused);
+    CHECK(refused->status == 400);
+    CHECK(refused->body.find("assertion.params.expected") != std::string::npos);
+    auto none = h.store->get_rule("r-hex");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", body("r-dec", "16"))->status == 201);
+    auto upd = h.sink.Put("/api/v1/guaranteed-state/rules/r-dec", body("r-dec", "0x10"));
+    REQUIRE(upd);
+    CHECK(upd->status == 400);
+    auto kept = h.store->get_rule("r-dec");
+    REQUIRE(kept.has_value());
+    REQUIRE(kept->has_value());
+    CHECK((*kept)->version == 1);
+
+    GuaranteedStateRuleRow row;
+    row.rule_id = "r-old";
+    row.name = "old-guard";
+    row.yaml_source = "name: example\n";
+    row.enforcement_mode = "audit";
+    row.severity = "high";
+    row.spec_json =
+        R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equals",)"
+        R"("params":{"value_type":"REG_DWORD","expected":"0x10"}}})";
+    REQUIRE(h.store->create_rule(row).has_value());
+    auto meta = h.sink.Put("/api/v1/guaranteed-state/rules/r-old",
+                           nlohmann::json{{"name", "old-guard-renamed"}}.dump());
+    REQUIRE(meta);
+    CHECK(meta->status == 200);
 }
 
 TEST_CASE("REST gs.rules: PUT with an incomplete structured body → 400 (not silently dropped)",
@@ -7629,10 +7701,14 @@ TEST_CASE("REST dex/devices/{id}/live: a credential that resolves to a different
     // (newline, `=`, space) is tokenised by `audit_token` so it cannot forge a field or a line.
     const std::vector<std::pair<std::string, std::string>> seconds = {
         {"mallory", "mallory"}, {"evil\nx=y z", "evil_x_y_z"}};
+    // Pinned: the second account is refused by the request pin instead of resolving.
+    const bool pinned = GENERATE(false, true);
+    INFO("request pin: " << pinned);
     for (const auto& [second, token] : seconds) {
     INFO("second principal: " << token);
     RestGsHarness h(true, true, true, true, &pool);
     h.session_user = "alice";
+    h.pinned_auth = pinned;
     h.on_audit = [&](const std::string& result) {
         if (result == "requested")
             h.session_user = second; // the next authentication yields someone else
@@ -10875,6 +10951,7 @@ TEST_CASE("REST gs.status: a decommission erases the device's census and pending
           "a re-registered device starts clean (#5675)",
           "[pg][rest][guaranteed_state][decommission]") {
     RestGsHarness h;
+    h.online_agents = {"WS-1", "WS-2"}; // #7553: errored_rules counts online agents
     h.seed_rule("r1", "rule-1");
     h.seed_rule("r2", "rule-2");
     h.seed_rule("r3", "rule-3");
@@ -13541,22 +13618,26 @@ TEST_CASE("REST dex perf-live and procperf-live: an unreadable gate at the re-de
             CHECK(h.live_dispatches == 0);
             CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
         }
-        DYNAMIC_SECTION(r.name << " a credential that resolves to a different principal") {
-            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
-            RestGsHarness h(true, true, true, true, &pool);
-            h.on_audit = [&](const std::string& result) {
-                if (result == "requested")
-                    h.session_user = "evil\nx=y z";
-            };
-            auto res = h.sink.Post(dex_echo_path(r), "");
-            REQUIRE(res);
-            CHECK(res->status == 401);
-            CHECK(h.live_dispatches == 0);
-            REQUIRE(h.audit_log.size() == 2);
-            CHECK(h.audit_log[1].detail.find("caller_unresolved now=evil_x_y_z") == 0);
-            CHECK(h.audit_log[1].detail.find('\n') == std::string::npos);
-            CHECK(h.audit_principals[1] == "alice");
-        }
+        for (const bool pinned : {false, true})
+            DYNAMIC_SECTION(r.name
+                            << " a credential that resolves to a different principal, pinned="
+                            << pinned) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                h.pinned_auth = pinned;
+                h.on_audit = [&](const std::string& result) {
+                    if (result == "requested")
+                        h.session_user = "evil\nx=y z";
+                };
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                CHECK(res->status == 401);
+                CHECK(h.live_dispatches == 0);
+                REQUIRE(h.audit_log.size() == 2);
+                CHECK(h.audit_log[1].detail.find("caller_unresolved now=evil_x_y_z") == 0);
+                CHECK(h.audit_log[1].detail.find('\n') == std::string::npos);
+                CHECK(h.audit_principals[1] == "alice");
+            }
     }
 }
 
@@ -14516,4 +14597,85 @@ TEST_CASE("REST gs.baselines (seam-bypass tripwire): both routes answer via Guar
     REQUIRE(one);
     CHECK(one->status == 200);
     CHECK(nlohmann::json::parse(one->body)["data"]["name"] == "seam-only-baseline");
+}
+
+// ── #7553: errored_rules counts online agents only ──
+
+TEST_CASE("REST gs.status: an offline agent's errored rule moves to offline_errored_rules, and the "
+          "per-agent route keeps its counts with agent_online false",
+          "[pg][rest][guaranteed_state][status]") {
+    RestGsHarness h;
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
+                ->status == 201);
+    h.seed_status("e1", "WS-1", "r1", "guard.unhealthy", "2026-06-20T10:00:00Z");
+
+    const auto data = [&](const char* path) {
+        auto res = h.sink.Get(path, h.status_route_headers());
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return nlohmann::json::parse(res->body)["data"];
+    };
+    auto fleet = data("/api/v1/guaranteed-state/status");
+    CHECK(fleet["errored_rules"].get<int>() == 0);
+    CHECK(fleet["offline_errored_rules"].get<int>() == 1);
+    auto device = data("/api/v1/guaranteed-state/status/WS-1");
+    CHECK(device["errored_rules"].get<int>() == 1);
+    CHECK_FALSE(device["agent_online"].get<bool>());
+
+    h.online_agents = {"WS-1"};
+    fleet = data("/api/v1/guaranteed-state/status");
+    CHECK(fleet["errored_rules"].get<int>() == 1);
+    CHECK(fleet["offline_errored_rules"].get<int>() == 0);
+    CHECK(data("/api/v1/guaranteed-state/status/WS-1")["agent_online"].get<bool>());
+
+    h.presence_degraded = true;
+    for (const char* path :
+         {"/api/v1/guaranteed-state/status", "/api/v1/guaranteed-state/status/WS-1"}) {
+        auto res = h.sink.Get(path, h.status_route_headers());
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->body.find("errored_rules") == std::string::npos);
+        const auto error = nlohmann::json::parse(res->body)["error"];
+        CHECK(error["message"] == "guaranteed-state or agent presence read degraded");
+        CHECK(error["retry_after_ms"] == 5000);
+    }
+}
+
+TEST_CASE("REST gs.status: a confined caller counts neither offline nor out-of-scope agents",
+          "[pg][rest][guaranteed_state][status][adr0017]") {
+    RestGsHarness h;
+    h.rbac_.set_rbac_enabled(true);
+    REQUIRE(h.rbac_.create_role({"GsReader", "", false, 0}).has_value());
+    REQUIRE(h.rbac_.set_permission({"GsReader", "GuaranteedState", "Read", "allow"}).has_value());
+    ManagementGroup g;
+    g.name = "RegionA";
+    g.membership_type = "static";
+    auto gid = h.mgmt_.create_group(g);
+    REQUIRE(gid.has_value());
+    REQUIRE(h.mgmt_.add_member(*gid, "WS-1").has_value());
+    REQUIRE(h.mgmt_.assign_role({*gid, "user", "carol", "GsReader"}).has_value());
+    h.session_user = "carol";
+
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
+                ->status == 201);
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r2", "rule-2"))
+                ->status == 201);
+    h.seed_status("e1", "WS-1", "r1", "guard.unhealthy", "2026-06-20T10:00:00Z"); // visible
+    h.seed_status("e2", "WS-2", "r2", "guard.unhealthy", "2026-06-20T10:00:00Z"); // hidden
+    h.online_agents = {"WS-2"}; // the only online agent is out of scope
+
+    const auto fleet = [&] {
+        auto res = h.sink.Get("/api/v1/guaranteed-state/status", h.status_route_headers());
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return nlohmann::json::parse(res->body)["data"];
+    };
+    auto j = fleet();
+    CHECK(j["errored_rules"].get<int>() == 0);         // empty intersection: 0, not the fleet
+    CHECK(j["offline_errored_rules"].get<int>() == 1); // WS-1's r1 only
+
+    h.online_agents = {"WS-1", "WS-2"};
+    j = fleet();
+    CHECK(j["errored_rules"].get<int>() == 1);
+    CHECK(j["offline_errored_rules"].get<int>() == 0);
 }

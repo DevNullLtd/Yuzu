@@ -1,0 +1,312 @@
+/**
+ * mount_table_read.hpp -- the bounded reading of a mount table: the chunk and line loop that streams a
+ * /proc/<pid>/mountinfo-format table, the stream readers over it, and the one read of the host's table per OS
+ * (read_mount_table, read_strict_network_mounts, read_network_mounts). One reading of the table for the file search,
+ * the component inventory, the certificates walk and the plugins that judge a path against it.
+ *
+ * Linux reads /proc/<pid>/mountinfo hop by hop from "/", streamed, never held whole. macOS reads
+ * getmntinfo_r_np(MNT_NOWAIT), the kernel's cache. Every parsed mount goes to a rule before anything is dropped:
+ * keep_mounts for a table, StrictNetworkMounts for the strict reading (the path guard's, and the certificates discover,
+ * scan and protocols reads on Linux), which refuses a table with a row the parser cannot take.
+ *
+ * Read-only, no process, no network. Header-only (agents/shared is header-only by rule): every function is inline.
+ * The whole body is compiled out on Windows, which has no mount table.
+ */
+#pragma once
+
+#if !defined(_WIN32)
+
+#include <network_fstype.hpp>
+#if defined(__linux__)
+#include <posix_secure_read.hpp>
+#elif defined(__APPLE__)
+#include <macos_network_mounts.hpp>
+#endif
+
+#include <cerrno>
+#include <cstddef>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <sys/types.h>
+#include <unistd.h>
+
+namespace yuzu::shared::fs_walk {
+
+/// A real mountinfo table runs to tens of megabytes on a container host; past this it is refused.
+inline constexpr std::size_t kMaxMountTable = 256u * 1024 * 1024;
+
+/// Test seam: one read(2) of the mount table. Bytes read, 0 at end of table, or -1 with errno set.
+using ReadChunk = std::function<ssize_t(char* buf, std::size_t len)>;
+
+/// The most distinct mount points one mount-table read keeps (the entries `keep` accepts, the last entry of
+/// a mount point replacing an earlier one: an overmount shadows what it covers). A table with more is a
+/// failed read, never a truncated one.
+inline constexpr std::size_t kMaxKeptMounts = 16'384;
+
+/// The most bytes of overlay options one kept table holds for the overlays other than the root's: the layers an
+/// overlay root can rest on. Past it an overlay is kept without options, so a layer on it is unjudged, never local.
+inline constexpr std::size_t kMaxOverlayOptionBytes = 8u * 1024 * 1024;
+
+/// Predicate over one parsed mount: true keeps it.
+using MountKeep = std::function<bool(const shared::MountEntry&)>;
+
+namespace posix_detail {
+
+inline constexpr std::size_t kMountChunk = 64 * 1024;
+inline constexpr std::size_t kMaxMountLine = 1024 * 1024; // a real line is a few KiB; an overlay ~100 KiB
+
+// A container host's table runs to tens of megabytes, so it is streamed line-wise rather than held
+// whole. A line longer than kMaxMountLine is a failure, not skipped: skipping would hide a mount from
+// the guard. Every completed line is length-checked, not just the unfinished tail. `take` is handed each
+// batch of COMPLETE lines (and last the unterminated tail) and answers false to abandon the read. false
+// when the table cannot be had in full.
+template <typename Take>
+[[nodiscard]] inline bool stream_mount_lines(const ReadChunk& read_chunk, std::size_t max_total, Take&& take) {
+    std::string chunk(kMountChunk, '\0');
+    std::string pending; // the unfinished last line of what has been read so far
+    std::size_t total = 0;
+    for (;;) {
+        const ssize_t n = read_chunk(chunk.data(), chunk.size());
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false; // never the part read so far
+        }
+        if (n == 0)
+            break;
+        total += static_cast<std::size_t>(n);
+        if (total > max_total)
+            return false;
+        pending.append(chunk, 0, static_cast<std::size_t>(n));
+        std::size_t start = 0;
+        for (std::size_t nl; (nl = pending.find('\n', start)) != std::string::npos; start = nl + 1)
+            if (nl - start > kMaxMountLine)
+                return false;
+        if (start > 0) {
+            if (!take(std::string_view{pending}.substr(0, start)))
+                return false;
+            pending.erase(0, start);
+        }
+        if (pending.size() > kMaxMountLine)
+            return false;
+    }
+    return take(std::string_view{pending});
+}
+
+} // namespace posix_detail
+
+/// The entries a mount-table read has kept so far: the table, and the index of each mount point in it.
+struct KeptMounts {
+    shared::MountTable table;
+    std::unordered_map<std::string, std::size_t> at; // mount point -> its index in table.entries
+    std::size_t overlay_bytes{0};                    // options kept for overlays other than the root's
+};
+
+/// THE keep-and-bound rule of a mount-table read, applied to one parsed batch: an entry `keep` accepts (an empty
+/// `keep` accepts all) is kept, the last entry of a mount point replacing an earlier one (an overmount shadows what it
+/// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. false when the batch would make more than `max_kept` DISTINCT
+/// mount points: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
+[[nodiscard]] inline bool keep_mounts(KeptMounts& kept, shared::MountTable batch, const MountKeep& keep,
+                                      std::size_t max_kept) {
+    kept.table.malformed += batch.malformed;
+    for (auto& e : batch.entries) {
+        if (keep && !keep(e)) {
+            // A later mount the rule refuses still covers the earlier one at its mount point: drop what it shadows.
+            if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
+                const std::size_t gone = it->second;
+                kept.table.entries.erase(kept.table.entries.begin() + static_cast<std::ptrdiff_t>(gone));
+                kept.at.erase(it);
+                for (auto& [point, index] : kept.at)
+                    if (index > gone)
+                        --index;
+            }
+            continue;
+        }
+        // A kept table holds no options but overlays' (the rule of a container's root filesystem reads its layers and
+        // those of the overlays they rest on, shared::overlay_backing): the root overlay's always, any other's while
+        // the table's total is within kMaxOverlayOptionBytes. The strict rule reads them as parsed.
+        const bool overlay = e.fstype == "overlay";
+        if (overlay && e.mount_point != "/" && kept.overlay_bytes + e.super_options.size() <= kMaxOverlayOptionBytes)
+            kept.overlay_bytes += e.super_options.size();
+        else if (!overlay || e.mount_point != "/")
+            std::string().swap(e.super_options);
+        if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
+            kept.table.entries[it->second] = std::move(e);
+            continue;
+        }
+        if (kept.table.entries.size() >= max_kept)
+            return false;
+        kept.at.emplace(e.mount_point, kept.table.entries.size());
+        kept.table.entries.push_back(std::move(e));
+    }
+    return true;
+}
+
+/// Streams a /proc/<pid>/mountinfo-format table through `read_chunk` and returns the entries `keep`
+/// accepts (an empty `keep` accepts all), with the malformed-line count of the whole table. It shares
+/// one chunk and line loop with read_strict_network_mounts_stream and hands every batch of complete lines to
+/// shared::mount_entries(), so the table is never held whole. nullopt when the table cannot be had in full (a failed
+/// read, a table over `max_total`, a line over 1 MiB) and when more than `max_kept` distinct mount points are kept: a
+/// mount the caller did not see is not "no mount".
+[[nodiscard]] inline std::optional<shared::MountTable>
+read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
+                          std::size_t max_total = kMaxMountTable, std::size_t max_kept = kMaxKeptMounts) {
+    KeptMounts kept;
+    const bool ok = posix_detail::stream_mount_lines(read_chunk, max_total, [&](std::string_view lines) {
+        return keep_mounts(kept, shared::mount_entries(lines), keep, max_kept);
+    });
+    if (!ok)
+        return std::nullopt;
+    return std::move(kept.table);
+}
+
+/// The mount points of the strict network mounts (shared::StrictNetworkMounts) in a /proc/<pid>/mountinfo-format
+/// table streamed through `read_chunk`: every batch of complete lines is parsed (shared::mount_entries) and its entries
+/// go to the rule, and the answer is asked for once, after the whole table, so an overlay listed before its backing
+/// mount is decided against it, whatever the chunking. nullopt when the table cannot be had in full (a failed read, a
+/// table over `max_total`, a line over 1 MiB) and when a line yields no entry (mount_entries counts it malformed, an
+/// unterminated last line included): a caller never reads past a row it cannot parse, and never gets the part read so
+/// far.
+[[nodiscard]] inline std::optional<std::vector<std::string>>
+read_strict_network_mounts_stream(const ReadChunk& read_chunk, std::size_t max_total = kMaxMountTable) {
+    shared::StrictNetworkMounts rule;
+    const bool ok = posix_detail::stream_mount_lines(read_chunk, max_total, [&rule](std::string_view lines) {
+        const shared::MountTable batch = shared::mount_entries(lines);
+        if (batch.malformed != 0)
+            return false; // a row the parser cannot take abandons the read
+        for (const auto& e : batch.entries)
+            rule.add(e);
+        return true;
+    });
+    if (!ok)
+        return std::nullopt;
+    return rule.finish();
+}
+
+/// The network mounts one mount-table read found, and whether that is all of them. `mounts` holds every well-formed
+/// network mount that was parsed (empty when the read failed). `complete` is false when the read failed or a line
+/// could not be parsed: a caller that must not miss a mount refuses the table on it, and one that walks anyway keeps
+/// `mounts` as a partial guard beside the token.
+struct NetworkMounts {
+    std::vector<std::string> mounts;
+    bool complete{false};
+};
+
+/// The keep rule of the network-mount reads: an entry of a listed network filesystem type (shared::is_network_fstype).
+[[nodiscard]] inline bool keeps_network_mount(const shared::MountEntry& e) {
+    return shared::is_network_fstype(e.fstype);
+}
+
+/// A mount-table read already kept to the network entries, as the one reduction every consumer shares. Pure: no read,
+/// no OS call. A failed read (nullopt) is an incomplete answer with no mounts; a line the parser refused leaves the
+/// mounts it did parse and makes the answer incomplete.
+[[nodiscard]] inline NetworkMounts network_mounts_of(const std::optional<shared::MountTable>& table) {
+    NetworkMounts out;
+    if (!table)
+        return out;
+    out.mounts.reserve(table->entries.size());
+    for (const auto& e : table->entries)
+        out.mounts.push_back(e.mount_point);
+    out.complete = table->malformed == 0;
+    return out;
+}
+
+/// The mounts of a read that is whole: nullopt unless `read.complete`, so a caller that must not plan with part of a
+/// guard (a read that failed, or a line the parser refused) gets no list at all. Pure: no read, no OS call.
+[[nodiscard]] inline std::optional<std::vector<std::string>> whole_mounts(NetworkMounts read) {
+    if (!read.complete)
+        return std::nullopt;
+    return std::move(read.mounts);
+}
+
+#if defined(__linux__)
+
+namespace posix_detail {
+
+/// /proc/<pid>/mountinfo reached hop by hop from "/" with no link followed (/proc/self is itself a link), and
+/// `use(read_chunk)` over the open file. nullopt when it cannot be opened. `use` answers an optional, which is what this
+/// returns.
+template <typename Use>
+[[nodiscard]] inline auto with_mountinfo(Use&& use) -> decltype(use(std::declval<const ReadChunk&>())) {
+    const shared::DirOpen top = shared::open_dir_no_follow("/");
+    if (!top.opened())
+        return std::nullopt;
+    const shared::DirOpen proc = shared::open_dir_no_follow_at(top.dir.fd(), "proc");
+    if (!proc.opened())
+        return std::nullopt;
+    const std::string pid = std::to_string(::getpid());
+    const shared::DirOpen mine = shared::open_dir_no_follow_at(proc.dir.fd(), pid.c_str());
+    if (!mine.opened())
+        return std::nullopt;
+    const shared::FileOpen table = shared::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
+    if (!table.opened())
+        return std::nullopt;
+    return use(ReadChunk{[fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); }});
+}
+
+} // namespace posix_detail
+
+/// The host's mount table, streamed through `keep` (an empty `keep` accepts all). nullopt when it cannot be had in
+/// full: see read_mount_entries_stream.
+[[nodiscard]] inline std::optional<shared::MountTable> read_mount_table(const MountKeep& keep,
+                                                                       std::size_t max_kept = kMaxKeptMounts) {
+    return posix_detail::with_mountinfo(
+        [&](const ReadChunk& chunk) { return read_mount_entries_stream(chunk, keep, kMaxMountTable, max_kept); });
+}
+
+/// The host's strict network mounts (read_strict_network_mounts_stream over its mount table); nullopt when the table
+/// cannot be had in full or a line of it cannot be parsed, which a caller must treat as a refusal, never as "no network
+/// mounts".
+[[nodiscard]] inline std::optional<std::vector<std::string>>
+read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
+    return posix_detail::with_mountinfo(
+        [&](const ReadChunk& chunk) { return read_strict_network_mounts_stream(chunk, max_total); });
+}
+
+/// The host's network mounts: /proc/<pid>/mountinfo through read_mount_table, keeping the listed network types.
+[[nodiscard]] inline NetworkMounts read_network_mounts() {
+    return network_mounts_of(read_mount_table(keeps_network_mount));
+}
+
+#elif defined(__APPLE__)
+
+/// The host's mount table: getmntinfo_r_np(MNT_NOWAIT), the kernel's cache, answered without a call into any server.
+/// The same keep rule as the Linux read; a table of zero entries is a failed read (the root mount is always listed),
+/// as is one with more kept mounts than `max_kept`.
+[[nodiscard]] inline std::optional<shared::MountTable> read_mount_table(const MountKeep& keep,
+                                                                       std::size_t max_kept = kMaxKeptMounts) {
+    return shared::with_macos_mount_table([&](const struct statfs* table, int n) -> std::optional<shared::MountTable> {
+        KeptMounts kept;
+        if (!keep_mounts(kept, shared::macos_mount_entries(table, n), keep, max_kept))
+            return std::nullopt;
+        return std::move(kept.table);
+    });
+}
+
+/// The host's strict network mounts: a mount is one when its filesystem type is a network one
+/// (shared::is_network_mount_fstype), with the Data-volume spelling of each (macos_network_mounts.hpp). The kernel's
+/// table is not a byte stream, so there is no byte bound to take.
+[[nodiscard]] inline std::optional<std::vector<std::string>> read_strict_network_mounts(std::size_t = kMaxMountTable) {
+    return shared::read_macos_network_mounts();
+}
+
+/// The host's network mounts: the kernel's table filtered to the network types, each in both Data-volume spellings
+/// (read_macos_network_mounts). The table has no line to fail to parse, so it is complete whenever it was read.
+[[nodiscard]] inline NetworkMounts read_network_mounts() {
+    auto mounts = shared::read_macos_network_mounts();
+    if (!mounts)
+        return {};
+    return {std::move(*mounts), true};
+}
+
+#endif
+
+} // namespace yuzu::shared::fs_walk
+
+#endif // !defined(_WIN32)

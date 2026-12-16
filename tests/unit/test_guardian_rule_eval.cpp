@@ -341,3 +341,88 @@ TEST_CASE("kMaxFileHashBytes: generous relative to the default, bounded well und
     CHECK(kMaxFileHashBytes > 64ull * 1024 * 1024); // strictly above the default - a real ceiling
     CHECK(kMaxFileHashBytes < 4ull * 1024 * 1024 * 1024); // headroom under the 32-bit size_t boundary
 }
+
+TEST_CASE("eval verdict: a steady compliant pass is Compliant though Silent",
+          "[spark][eval][fix]") {
+    const auto a = registry_eq("good");
+    RuleEvalState s;
+    const auto read = read_known(RegistrySnapshot{.present = true, .value = "good"});
+    (void)eval_registry(a, read, s, 0, at_ms(0));
+    const auto out = eval_registry(a, read, s, 0, at_ms(10));
+    REQUIRE(out.status == EvalStatus::Silent);
+    CHECK(out.verdict == ComplianceVerdict::Compliant);
+    CHECK(out.drift.detected_value == "good");
+    CHECK(out.drift.compliant);
+}
+
+TEST_CASE("eval verdict: a drift folded by the debounce is Drifted and keeps its values",
+          "[spark][eval][fix]") {
+    const auto a = registry_eq("good");
+    RuleEvalState s;
+    const auto read = read_known(RegistrySnapshot{.present = true, .value = "bad"});
+    const auto first = eval_registry(a, read, s, 5, at_ms(0));
+    REQUIRE(first.status == EvalStatus::Emit);
+    CHECK(first.verdict == ComplianceVerdict::Drifted);
+    const auto folded = eval_registry(a, read, s, 9, at_ms(10));
+    REQUIRE(folded.status == EvalStatus::Silent);
+    CHECK(folded.verdict == ComplianceVerdict::Drifted);
+    CHECK(folded.drift.rule_id == "r");
+    CHECK(folded.drift.guard_type == "registry");
+    CHECK(folded.drift.detected_value == "bad");
+    CHECK(folded.drift.expected_value == "good");
+    CHECK(folded.drift.detection_latency_us == 9);
+    CHECK_FALSE(folded.drift.compliant);
+}
+
+TEST_CASE("eval verdict: an unreadable target is Unknown", "[spark][eval][fix]") {
+    RuleEvalState s;
+    const auto out = eval_service(service(AssertionKind::ServiceRunning),
+                                  read_unknown<ServiceRunState>("denied"), s, at_ms(0));
+    REQUIRE(out.status == EvalStatus::Unhealthy);
+    CHECK(out.verdict == ComplianceVerdict::Unknown);
+}
+
+// Ruling 108 / #9907 item 1: the exact bad, good, bad sequence the criterion-4 rig
+// run observed as ONE drift entry. Third read is inside the debounce window of the
+// first drift but follows a reported compliant edge, so it must emit.
+TEST_CASE("eval_registry: bad, good, bad inside the window reports the second drift",
+          "[spark][eval][fix]") {
+    auto a = registry_eq("good");
+    a.debounce_ms = 72000;
+    RuleEvalState s;
+    const auto bad = read_known(RegistrySnapshot{.present = true, .value = "bad"});
+    const auto good = read_known(RegistrySnapshot{.present = true, .value = "good"});
+    REQUIRE(eval_registry(a, bad, s, 0, at_ms(0)).status == EvalStatus::Emit);
+    REQUIRE(eval_registry(a, good, s, 0, at_ms(10000)).status == EvalStatus::Emit); // compliant edge
+    const auto out = eval_registry(a, bad, s, 0, at_ms(20000)); // 20 s < 72 s window
+    REQUIRE(out.status == EvalStatus::Emit);
+    CHECK_FALSE(out.drift.compliant);
+    CHECK(out.verdict == ComplianceVerdict::Drifted);
+}
+
+TEST_CASE("eval_registry: persistent drift with no compliant read between still folds",
+          "[spark][eval][fix]") {
+    auto a = registry_eq("good");
+    a.debounce_ms = 72000;
+    RuleEvalState s;
+    const auto bad = read_known(RegistrySnapshot{.present = true, .value = "bad"});
+    REQUIRE(eval_registry(a, bad, s, 0, at_ms(0)).status == EvalStatus::Emit);
+    REQUIRE(eval_registry(a, bad, s, 0, at_ms(60000)).status == EvalStatus::Silent); // #3388 guard
+    REQUIRE(eval_registry(a, bad, s, 0, at_ms(72000)).status == EvalStatus::Emit);
+}
+
+TEST_CASE("eval_service: stopped, running, stopped inside the window reports the second drift",
+          "[spark][eval][fix]") {
+    // Linux Service runs with emit_compliant_edge=true (#4044): the compliant edge must clear
+    // the window here too.
+    auto a = service(AssertionKind::ServiceRunning);
+    a.debounce_ms = 72000;
+    RuleEvalState s;
+    REQUIRE(eval_service(a, read_known(ServiceRunState::Stopped), s, at_ms(0)).status ==
+            EvalStatus::Emit);
+    REQUIRE(eval_service(a, read_known(ServiceRunState::Running), s, at_ms(10000)).status ==
+            EvalStatus::Emit); // compliant edge
+    const auto out = eval_service(a, read_known(ServiceRunState::Stopped), s, at_ms(20000));
+    REQUIRE(out.status == EvalStatus::Emit);
+    CHECK_FALSE(out.drift.compliant);
+}
