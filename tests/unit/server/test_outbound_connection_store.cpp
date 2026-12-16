@@ -1,0 +1,917 @@
+/**
+ * test_outbound_connection_store.cpp -- PR 1.3 (outbound REST engine): the Postgres connection
+ * store (outbound_connection_store.hpp): schema, writes, what is sealed (read back with the codec
+ * itself; the store opens no credential), failure posture and a scan for leaked credential bytes.
+ *
+ * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
+ * (docs/postgres-store-playbook.md §7). The cases without that tag need no database.
+ */
+#include "outbound_connection_store.hpp"
+
+#include "key_provider.hpp"
+#include "kek_op_lock.hpp"
+#include "outbound_connection_support.hpp"
+#include "outbound_credential_injection.hpp"
+#include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
+#include "pg/secret_codec.hpp"
+
+#include "../test_helpers.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <libpq-fe.h>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
+#include <yuzu/metrics.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace yuzu::server::outbound;
+using Err = ConnectionError;
+using yuzu::server::FileKeyProvider;
+using yuzu::server::pg::PgConn;
+using yuzu::server::pg::PgPool;
+using yuzu::server::pg::PgResult;
+using yuzu::server::pg::SecretCodec;
+using yuzu::test::as_bytes;
+using yuzu::test::spec_for;
+
+namespace {
+
+constexpr const char* kDegrade = "yuzu_server_outbound_connection_read_degrade_total";
+
+const DefinitionCatalogue& catalogue() {
+    static const DefinitionCatalogue kCatalogue = yuzu::test::connection_catalogue();
+    return kCatalogue;
+}
+
+void run_sql(const std::string& dsn, const std::string& sql) {
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult res{PQexec(conn.get(), sql.c_str())};
+    INFO(sql << " -> " << PQerrorMessage(conn.get()));
+    REQUIRE(res.ok());
+}
+
+/// True when the statement is refused by the database.
+bool sql_refused(const std::string& dsn, const std::string& sql) {
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult res{PQexec(conn.get(), sql.c_str())};
+    return !res.ok();
+}
+
+/// Every row's first column, newline separated.
+std::string query(const std::string& dsn, const std::string& sql) {
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult res{PQexec(conn.get(), sql.c_str())};
+    INFO(sql << " -> " << PQerrorMessage(conn.get()));
+    REQUIRE(res.ok());
+    std::string out;
+    for (int i = 0; i < PQntuples(res.get()); ++i)
+        out += std::string{i ? "\n" : ""} + PQgetvalue(res.get(), i, 0);
+    return out;
+}
+
+void setup_template(const std::string& dsn) {
+    yuzu::test::TempDir keys;
+    FileKeyProvider provider(keys.path);
+    SecretCodec codec(provider);
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    if (PQstatus(conn.get()) != CONNECTION_OK)
+        throw std::runtime_error("outboundconn template: connect failed");
+    PgPool pool{{.conninfo = dsn, .size = 1}};
+    OutboundConnectionStore store{pool, codec, catalogue()};
+    if (!store.is_open())
+        throw std::runtime_error("outboundconn template: store failed to migrate");
+    if (!codec.init(conn.get()).has_value())
+        throw std::runtime_error("outboundconn template: secret codec init failed");
+    // The KEK lives in this process's temporary keys directory, which is gone when a clone runs.
+    PgResult reset{PQexec(conn.get(), "DELETE FROM secrets.kek_meta")};
+    if (!reset.ok())
+        throw std::runtime_error("outboundconn template: kek_meta reset failed");
+}
+
+yuzu::test::PgTestTemplate conn_tpl{"outboundconn", &setup_template};
+
+/// An ephemeral database cloned from the template, with its own keys, codec, pool and store, in
+/// the order server.cpp builds them.
+struct Fixture {
+    yuzu::test::TempDir keys;
+    std::unique_ptr<FileKeyProvider> provider;
+    std::unique_ptr<SecretCodec> codec;
+    std::optional<yuzu::test::PostgresTestDb> db;
+    std::optional<PgPool> pool;
+    yuzu::MetricsRegistry metrics;
+    std::unique_ptr<OutboundConnectionStore> store;
+
+    explicit Fixture(bool init_codec = true, std::size_t pool_size = 4) {
+        if (yuzu::test::pg_admin_dsn_env() == nullptr)
+            SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+        db.emplace(conn_tpl);
+        INFO("fixture status (blank == database came up OK): " << db->error());
+        REQUIRE(db->available());
+        provider = std::make_unique<FileKeyProvider>(keys.path);
+        codec = std::make_unique<SecretCodec>(*provider);
+        pool.emplace(PgPool::Options{.conninfo = db->dsn(), .size = pool_size});
+        REQUIRE(pool->valid());
+        store = std::make_unique<OutboundConnectionStore>(*pool, *codec, catalogue());
+        REQUIRE(store->is_open());
+        store->set_metrics(&metrics);
+        if (init_codec) {
+            PgConn conn{PQconnectdb(db->dsn().c_str())};
+            REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+            REQUIRE(codec->init(conn.get()).has_value());
+        }
+    }
+
+    [[nodiscard]] std::string dsn() const { return db->dsn(); }
+    void sql(const std::string& text) const { run_sql(dsn(), text); }
+    [[nodiscard]] std::string value(const std::string& text) const { return query(dsn(), text); }
+    [[nodiscard]] double degrades(const char* reason) {
+        return metrics.counter(kDegrade, {{"reason", reason}}).value();
+    }
+
+    /// An update with the revision the row has now (1 when it cannot be read).
+    auto update(std::int64_t id, const ConnectionSpec& spec,
+                const std::optional<CredentialInput>& credential) {
+        const auto now = store->get(id);
+        return store->update(id, now ? now->revision : 1, spec, credential);
+    }
+
+    std::int64_t create(const ConnectionSpec& spec, std::string_view user = "",
+                        std::string_view secret = "s3cret-token") {
+        std::optional<CredentialInput> cred;
+        if (spec.auth != AuthScheme::None)
+            cred = CredentialInput{as_bytes(user), as_bytes(secret)};
+        const auto id = store->create(spec, cred);
+        INFO(connection_error_name(id ? Err::kCount : id.error()));
+        REQUIRE(id.has_value());
+        return *id;
+    }
+    Connection get(std::int64_t id) {
+        const auto c = store->get(id);
+        REQUIRE(c.has_value());
+        return *c;
+    }
+
+    /// The stored blob of `id`, as bytes.
+    std::vector<std::uint8_t> blob(std::int64_t id) const {
+        const auto text = value("SELECT encode(credential, 'hex') FROM "
+                                "outbound_connection_store.connection WHERE id = " +
+                                std::to_string(id));
+        const auto nibble = [](char c) {
+            return c <= '9' ? c - '0' : c - 'a' + 10;
+        };
+        std::vector<std::uint8_t> out;
+        for (std::size_t i = 0; i + 1 < text.size(); i += 2)
+            out.push_back(static_cast<std::uint8_t>(nibble(text[i]) * 16 + nibble(text[i + 1])));
+        return out;
+    }
+    /// Decrypt `bytes` as the credential of row `id`.
+    auto decrypt(std::int64_t id, const std::vector<std::uint8_t>& bytes) {
+        return codec->decrypt(SecretCodec::SecretId{"outbound_connection_store", "connection",
+                                                    "credential",
+                                                    SecretCodec::encode_bigint_pk(id)},
+                              bytes);
+    }
+    /// The sealed plaintext of `id`, decrypted with the codec and split: after the version byte 1,
+    /// host, port, path prefix, scheme, key header, user and secret, each with a u32-BE length.
+    std::vector<std::string> sealed(std::int64_t id) {
+        const auto plain = decrypt(id, blob(id));
+        REQUIRE(plain.has_value());
+        const auto all = plain->span();
+        REQUIRE(!all.empty());
+        REQUIRE(all[0] == 1);
+        std::vector<std::string> fields;
+        for (std::size_t pos = 1; pos < all.size();) {
+            REQUIRE(all.size() - pos >= 4);
+            std::size_t n = 0;
+            for (std::size_t j = 0; j < 4; ++j)
+                n = (n << 8) | all[pos + j];
+            pos += 4;
+            REQUIRE(all.size() - pos >= n);
+            fields.emplace_back(all.begin() + static_cast<std::ptrdiff_t>(pos),
+                                all.begin() + static_cast<std::ptrdiff_t>(pos + n));
+            pos += n;
+        }
+        REQUIRE(fields.size() == 7);
+        return fields;
+    }
+};
+
+/// The error of a result, or kCount when it holds a value: a wrong success fails the check instead
+/// of aborting in `.error()`.
+template <class T> Err error_of(const std::expected<T, Err>& result) {
+    return result ? Err::kCount : result.error();
+}
+
+std::string hex(std::string_view s) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    for (const char c : s) {
+        const auto b = static_cast<unsigned char>(c);
+        out += kDigits[b >> 4];
+        out += kDigits[b & 0xF];
+    }
+    return out;
+}
+
+std::string base64(std::string_view s) {
+    std::string out;
+    detail::append_base64(out, s);
+    return out;
+}
+
+std::string url_encoded(std::string_view s) {
+    static constexpr char kDigits[] = "0123456789ABCDEF";
+    std::string out;
+    for (const char c : s) {
+        const auto b = static_cast<unsigned char>(c);
+        if (std::isalnum(b) || c == '-' || c == '.' || c == '_' || c == '~') {
+            out += c;
+        } else {
+            out += '%';
+            out += kDigits[b >> 4];
+            out += kDigits[b & 0xF];
+        }
+    }
+    return out;
+}
+
+/// Captures the default logger for one case (restored in the destructor).
+class LogCapture {
+public:
+    LogCapture() : saved_(spdlog::default_logger()) {
+        sink_ = std::make_shared<spdlog::sinks::ostream_sink_mt>(stream_);
+        auto logger = std::make_shared<spdlog::logger>("outbound_connection_capture", sink_);
+        logger->set_level(spdlog::level::trace);
+        logger->set_pattern("%v");
+        spdlog::set_default_logger(logger);
+    }
+    ~LogCapture() { spdlog::set_default_logger(saved_); }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+    [[nodiscard]] std::string text() const { return stream_.str(); }
+
+private:
+    std::ostringstream stream_;
+    std::shared_ptr<spdlog::sinks::ostream_sink_mt> sink_;
+    std::shared_ptr<spdlog::logger> saved_;
+};
+
+} // namespace
+
+// ── no database needed ─────────────────────────────────────────────────────
+
+TEST_CASE("connection store: a store that did not open refuses everything",
+          "[outbound_connection]") {
+    // An unparseable DSN gives an invalid pool, so the store never opens.
+    PgPool pool{{.conninfo = "this is not a conninfo string"}};
+    yuzu::test::TempDir keys;
+    FileKeyProvider provider(keys.path);
+    SecretCodec codec(provider);
+    yuzu::MetricsRegistry metrics;
+    OutboundConnectionStore store{pool, codec, catalogue()};
+    REQUIRE_FALSE(store.is_open());
+    store.set_metrics(&metrics);
+    const auto count = [&](const char* reason) {
+        return metrics.counter(kDegrade, {{"reason", reason}}).value();
+    };
+    for (const char* reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
+        CHECK(metrics.serialize().find(std::string{kDegrade} + "{reason=\"" + reason + "\"} 0") !=
+              std::string::npos);
+    CHECK(codec.registered_columns().empty());
+
+    const auto spec = spec_for(AuthScheme::None);
+    CHECK(error_of(store.create(spec, std::nullopt)) == Err::StoreUnavailable);
+    CHECK(error_of(store.update(1, 1, spec, std::nullopt)) == Err::StoreUnavailable);
+    CHECK(error_of(store.set_paused(1, true)) == Err::StoreUnavailable);
+    CHECK(error_of(store.remove(1)) == Err::StoreUnavailable);
+    CHECK(count("store_not_open") == 0); // writes are not reads
+    CHECK(error_of(store.get(1)) == Err::StoreUnavailable);
+    CHECK(error_of(store.list()) == Err::StoreUnavailable);
+    CHECK(count("store_not_open") == 2);
+}
+
+// ── schema ─────────────────────────────────────────────────────────────────
+
+TEST_CASE("connection store[pg]: a fresh database is migrated", "[pg][outbound_connection]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    yuzu::test::TempDir keys;
+    FileKeyProvider provider(keys.path);
+    SecretCodec codec(provider);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    OutboundConnectionStore store{pool, codec, catalogue()};
+    REQUIRE(store.is_open());
+    CHECK(query(db.dsn(),
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = "
+                "'outbound_connection_store' ORDER BY 1") == "connection\nconnection_definition");
+    const auto columns = codec.registered_columns();
+    REQUIRE(columns.size() == 1);
+    CHECK(columns[0].store == "outbound_connection_store");
+    CHECK(columns[0].table == "connection");
+    CHECK(columns[0].column == "credential");
+    CHECK(columns[0].pk_column == "id");
+    // A second registration of the column is refused, so a second store on the codec is not open.
+    OutboundConnectionStore again{pool, codec, catalogue()};
+    CHECK_FALSE(again.is_open());
+}
+
+TEST_CASE("connection store[pg]: a broken or foreign schema leaves the store closed",
+          "[pg][outbound_connection]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    yuzu::test::TempDir keys;
+    FileKeyProvider provider(keys.path);
+    SecretCodec codec(provider);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    SECTION("a table without a recorded version") {
+        run_sql(db.dsn(), "CREATE SCHEMA outbound_connection_store;"
+                          "CREATE TABLE outbound_connection_store.connection (x int)");
+    }
+    SECTION("a migration that fails") {
+        run_sql(db.dsn(), "CREATE SCHEMA outbound_connection_store;"
+                          "CREATE TYPE outbound_connection_store.connection AS (x int)");
+    }
+    OutboundConnectionStore store{pool, codec, catalogue()};
+    CHECK_FALSE(store.is_open());
+    CHECK(codec.registered_columns().empty());
+}
+
+// ── writes and reads ───────────────────────────────────────────────────────
+
+TEST_CASE("connection store[pg]: create, get and list round trip each scheme",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    std::vector<std::int64_t> ids;
+    std::vector<ConnectionSpec> specs;
+    int n = 0;
+    for (const auto auth : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic,
+                            AuthScheme::ApiKeyHeader}) {
+        auto spec = spec_for(auth, "c" + std::to_string(n++));
+        spec.host = n == 2 ? "2606:4700::1111" : "records.example.com";
+        spec.port = static_cast<std::uint16_t>(8000 + n);
+        std::swap(spec.allowed[0], spec.allowed[1]); // stored in any order
+        ids.push_back(f.create(spec, auth == AuthScheme::Basic ? "user" : ""));
+        std::swap(spec.allowed[0], spec.allowed[1]); // read back sorted
+        specs.push_back(spec);
+    }
+    const auto listed = f.store->list();
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 4);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        INFO(i);
+        const auto c = f.get(ids[i]);
+        CHECK(c.id == ids[i]);
+        CHECK(c.spec == specs[i]);
+        CHECK_FALSE(c.paused);
+        CHECK(c.created_at > 0);
+        CHECK(c.updated_at == c.created_at);
+        CHECK((*listed)[i].id == ids[i]);
+        CHECK((*listed)[i].spec == specs[i]);
+    }
+    CHECK(f.value("SELECT (credential IS NULL)::int FROM outbound_connection_store.connection "
+                  "ORDER BY id") == "1\n0\n0\n0");
+
+    auto empty = spec_for(AuthScheme::None, "nothing_allowed");
+    empty.allowed = {};
+    CHECK(f.get(f.create(empty)).spec.allowed.empty());
+}
+
+TEST_CASE("connection store[pg]: a refused write stores nothing", "[pg][outbound_connection]") {
+    Fixture f;
+    auto spec = spec_for(AuthScheme::BearerStatic);
+    const CredentialInput good{as_bytes(""), as_bytes("tok")};
+    const CredentialInput spaced{as_bytes(""), as_bytes("t k")};
+    auto bad = spec;
+    bad.host = "10.0.0.1";
+    CHECK(error_of(f.store->create(bad, good)) == Err::DestinationRefused);
+    CHECK(error_of(f.store->create(spec, std::nullopt)) == Err::CredentialRequired);
+    CHECK(error_of(f.store->create(spec, spaced)) == Err::BadCredential);
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::None), good)) == Err::CredentialNotWanted);
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "0");
+
+    const auto id = f.create(spec);
+    CHECK(error_of(f.update(id, bad, good)) == Err::DestinationRefused);
+    CHECK(error_of(f.update(id, spec, spaced)) == Err::BadCredential);
+    CHECK(f.get(id).spec == spec);
+}
+
+TEST_CASE("connection store[pg]: the slug is unique and cannot change",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::None, "one");
+    const auto id = f.create(spec);
+    CHECK(error_of(f.store->create(spec, std::nullopt)) == Err::SlugTaken);
+    auto renamed = spec;
+    renamed.slug = "two";
+    CHECK(error_of(f.update(id, renamed, std::nullopt)) == Err::SlugImmutable);
+    CHECK(f.get(id).spec.slug == "one");
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection_definition") == "2");
+}
+
+TEST_CASE("connection store[pg]: the store holds at most kMaxConnections",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    f.sql("INSERT INTO outbound_connection_store.connection (slug, host, port, auth_scheme) "
+          "SELECT 's' || g, 'h.example', 443, 'none' FROM generate_series(1, " +
+          std::to_string(kMaxConnections - 1) + ") g");
+    f.create(spec_for(AuthScheme::None, "last"));
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::None, "over"), std::nullopt)) ==
+          Err::TooManyConnections);
+    const auto listed = f.store->list();
+    REQUIRE(listed.has_value());
+    CHECK(listed->size() == kMaxConnections);
+}
+
+TEST_CASE("connection store[pg]: the allowed list is replaced with the row, or not at all",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::None);
+    const auto id = f.create(spec);
+    auto next = spec;
+    next.allowed = {{"other_api", "ping"}};
+    REQUIRE(f.update(id, next, std::nullopt).has_value());
+    CHECK(f.get(id).spec.allowed == next.allowed);
+
+    f.sql("CREATE FUNCTION public.refuse_insert() RETURNS trigger LANGUAGE plpgsql AS "
+          "$$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;"
+          "CREATE TRIGGER refuse_insert BEFORE INSERT ON "
+          "outbound_connection_store.connection_definition FOR EACH ROW "
+          "EXECUTE FUNCTION public.refuse_insert()");
+    auto broken = spec;
+    broken.host = "other.example.com";
+    CHECK(error_of(f.update(id, broken, std::nullopt)) == Err::DbError);
+    CHECK(f.get(id).spec == next);
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::None, "second"), std::nullopt)) ==
+          Err::DbError);
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+}
+
+TEST_CASE("connection store[pg]: pause, resume, remove and a missing id",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic));
+    f.sql("UPDATE outbound_connection_store.connection SET created_at = 1, updated_at = 1");
+    REQUIRE(f.store->set_paused(id, true).has_value());
+    CHECK(f.get(id).paused);
+    CHECK(f.get(id).updated_at > 1);
+    CHECK(f.get(id).created_at == 1);
+    REQUIRE(f.store->set_paused(id, false).has_value());
+    CHECK_FALSE(f.get(id).paused);
+
+    REQUIRE(f.store->remove(id).has_value());
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection_definition") == "0");
+    CHECK(error_of(f.store->get(id)) == Err::NotFound);
+    CHECK(error_of(f.store->set_paused(id, true)) == Err::NotFound);
+    CHECK(error_of(f.store->remove(id)) == Err::NotFound);
+    CHECK(error_of(f.update(id, spec_for(AuthScheme::None), std::nullopt)) == Err::NotFound);
+    const auto listed = f.store->list();
+    REQUIRE(listed.has_value());
+    CHECK(listed->empty());
+}
+
+// ── credentials ────────────────────────────────────────────────────────────
+
+TEST_CASE("connection store[pg]: a change of destination needs the credential again",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::ApiKeyHeader);
+    const auto id = f.create(spec, "", "first-key");
+    const auto refused = [&](const char* what, const ConnectionSpec& next) {
+        INFO(what);
+        const auto r = f.update(id, next, std::nullopt);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == Err::CredentialRequired);
+    };
+    auto next = spec;
+    next.host = "other.example.com";
+    refused("host", next);
+    next = spec;
+    next.port = 444;
+    refused("port", next);
+    next = spec;
+    next.path_prefix = "/a";
+    refused("path prefix", next);
+    next = spec;
+    next.auth = AuthScheme::BearerStatic;
+    next.api_key_header = "";
+    refused("scheme", next);
+    next = spec;
+    next.api_key_header = "X-Api-Key";
+    refused("key header", next);
+    CHECK(f.get(id).spec == spec);
+
+    // Unchanged destination: the stored credential stays.
+    next = spec;
+    next.allowed = {{"example_api", "ping"}};
+    REQUIRE(f.update(id, next, std::nullopt).has_value());
+    CHECK(f.sealed(id)[6] == "first-key");
+
+    // A new destination with a credential.
+    next.host = "other.example.com";
+    REQUIRE(f.update(id, next, CredentialInput{as_bytes(""), as_bytes("second-key")}).has_value());
+    CHECK(f.sealed(id)[0] == "other.example.com");
+    CHECK(f.sealed(id)[6] == "second-key");
+
+    // To no authentication: the blob goes. Back again: a credential is needed.
+    auto none = next;
+    none.auth = AuthScheme::None;
+    none.api_key_header = "";
+    CHECK(error_of(f.update(id, none, CredentialInput{as_bytes(""), as_bytes("x")})) ==
+          Err::CredentialNotWanted);
+    REQUIRE(f.update(id, none, std::nullopt).has_value());
+    CHECK(f.value("SELECT (credential IS NULL)::int FROM outbound_connection_store.connection") ==
+          "1");
+    CHECK(error_of(f.update(id, next, std::nullopt)) == Err::CredentialRequired);
+}
+
+TEST_CASE("connection store[pg]: the sealed plaintext is the destination and the exact credential",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const std::string user = "caf\xC3\xA9 user";
+    const std::string secret = std::string("p\0:\xFF w", 6);
+    const auto basic = f.create(spec_for(AuthScheme::Basic, "basic_one"), user, secret);
+    CHECK(f.sealed(basic) == std::vector<std::string>{"records.example.com", "443", "/a/b", "basic",
+                                                      "", user, secret});
+    const auto bearer = f.create(spec_for(AuthScheme::BearerStatic, "bearer_one"), "", "tok+/=");
+    CHECK(f.sealed(bearer) == std::vector<std::string>{"records.example.com", "443", "/a/b",
+                                                       "bearer_static", "", "", "tok+/="});
+    auto keyed = spec_for(AuthScheme::ApiKeyHeader, "key_one");
+    keyed.host = "2606:4700::1111";
+    keyed.port = 8443;
+    keyed.path_prefix = "";
+    const auto key = f.create(keyed, "", "k");
+    CHECK(f.sealed(key) == std::vector<std::string>{"2606:4700::1111", "8443", "", "api_key_header",
+                                                    "X-Service-Key", "", "k"});
+
+    // A change of scheme alone is a new destination: it needs the credential and is sealed anew.
+    auto changed = spec_for(AuthScheme::BearerStatic, "basic_one");
+    CHECK(error_of(f.update(basic, changed, std::nullopt)) == Err::CredentialRequired);
+    REQUIRE(f.update(basic, changed, CredentialInput{as_bytes(""), as_bytes("t2")}).has_value());
+    CHECK(f.sealed(basic)[3] == "bearer_static");
+}
+
+TEST_CASE("connection store[pg]: a blob belongs to its row, and the CHECKs tie it to the scheme",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::ApiKeyHeader), "", "bound-key");
+    const auto other = f.create(spec_for(AuthScheme::ApiKeyHeader, "other"), "", "other-key");
+    CHECK(f.decrypt(id, f.blob(id)).has_value());
+    CHECK_FALSE(f.decrypt(id, f.blob(other)).has_value()); // another row's blob
+    auto tampered = f.blob(id);
+    tampered.back() ^= 1;
+    CHECK_FALSE(f.decrypt(id, tampered).has_value());
+
+    const std::string table = "UPDATE outbound_connection_store.connection SET ";
+    const std::string where = " WHERE id = " + std::to_string(id);
+    CHECK(sql_refused(f.dsn(), table + "credential = NULL" + where));
+    CHECK(sql_refused(f.dsn(), table + "auth_scheme = 'none', api_key_header = ''" + where));
+}
+
+TEST_CASE("connection store[pg]: without an initialised codec no credential is written",
+          "[pg][outbound_connection]") {
+    Fixture f{/*init_codec=*/false};
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::BearerStatic),
+                                   CredentialInput{as_bytes(""), as_bytes("tok")})) ==
+          Err::StoreUnavailable);
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "0");
+    const auto id = f.create(spec_for(AuthScheme::None));
+    auto spec = spec_for(AuthScheme::BearerStatic);
+    CHECK(error_of(f.update(id, spec, CredentialInput{as_bytes(""), as_bytes("tok")})) ==
+          Err::StoreUnavailable);
+    CHECK(f.get(id).spec.auth == AuthScheme::None);
+}
+
+TEST_CASE("connection store[pg]: a KEK rotation rewraps the credential",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "rotate-me");
+    const std::string version = "SELECT encode(substring(credential from 2 for 4), 'hex') FROM "
+                                "outbound_connection_store.connection";
+    CHECK(f.value(version) == "00000001");
+    PgConn conn{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    REQUIRE(f.codec->rotate_kek(conn.get()).has_value());
+    REQUIRE(f.codec->rewrap_all(conn.get()).has_value());
+    CHECK(f.value(version) == "00000002");
+    CHECK(f.sealed(id)[6] == "rotate-me");
+}
+
+// ── concurrent writers ─────────────────────────────────────────────────────
+
+namespace {
+
+/// Joins on scope exit. Declare before the connection that blocks the thread, so that a failing
+/// check releases the lock first.
+struct Joiner {
+    std::thread thread;
+    Joiner() = default;
+    Joiner(const Joiner&) = delete;
+    Joiner& operator=(const Joiner&) = delete;
+    ~Joiner() { join(); }
+    void join() {
+        if (thread.joinable())
+            thread.join();
+    }
+};
+
+/// Wait until `n` backends of this database wait for a lock.
+void wait_for_lock_waiters(const Fixture& f, int n) {
+    for (int i = 0; i < 400; ++i) {
+        if (std::stoi(f.value("SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                              "current_database() AND wait_event_type = 'Lock'")) >= n)
+            return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    FAIL("no " << n << " lock waiters");
+}
+
+std::string kek_version_of(const Fixture& f, std::int64_t id) {
+    return f.value("SELECT encode(substring(credential from 2 for 4), 'hex') FROM "
+                   "outbound_connection_store.connection WHERE id = " +
+                   std::to_string(id));
+}
+
+/// Stops a write between its row statement and its allowed list until commit() is called.
+struct ListLock {
+    PgConn conn;
+    explicit ListLock(const Fixture& f) : conn{PQconnectdb(f.dsn().c_str())} {
+        exec("BEGIN");
+        exec("LOCK TABLE outbound_connection_store.connection_definition IN SHARE MODE");
+    }
+    void commit() { exec("COMMIT"); }
+    void exec(const char* sql) const { REQUIRE(PgResult{PQexec(conn.get(), sql)}.ok()); }
+};
+
+/// A KEK operation as the rotate and rewrap routes hold it: the cluster-wide lock, taken without
+/// waiting, on its own connection.
+struct KekOp {
+    PgConn conn;
+    std::optional<yuzu::server::detail::KekOpLockGuard> held;
+    explicit KekOp(const Fixture& f) : conn{PQconnectdb(f.dsn().c_str())} {
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    }
+    /// What a route asking now would be answered.
+    yuzu::server::detail::KekOpLockAttempt attempt() {
+        const auto got = yuzu::server::detail::try_lock_kek_op(conn.get());
+        if (got == yuzu::server::detail::KekOpLockAttempt::kAcquired)
+            held.emplace(conn.get());
+        return got;
+    }
+    void release() { held.reset(); }
+};
+
+constexpr auto kBusy = yuzu::server::detail::KekOpLockAttempt::kConflict;
+constexpr auto kTaken = yuzu::server::detail::KekOpLockAttempt::kAcquired;
+
+} // namespace
+
+TEST_CASE("connection store[pg]: an update with a stale revision changes nothing",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "first");
+    const auto read = f.get(id);
+    CHECK(read.revision == 1);
+
+    auto one = read.spec;
+    one.allowed = {{"example_api", "ping"}};
+    REQUIRE(f.store->update(id, read.revision, one, std::nullopt).has_value());
+    CHECK(f.get(id).revision == 2);
+
+    auto two = read.spec;
+    two.host = "other.example.com";
+    const CredentialInput second{as_bytes(""), as_bytes("second")};
+    CHECK(error_of(f.store->update(id, read.revision, two, second)) == Err::Changed);
+    CHECK(f.get(id).spec == one);
+    CHECK(f.get(id).revision == 2);
+    CHECK(f.sealed(id)[6] == "first");
+
+    // Pausing is not an update: the revision stays.
+    REQUIRE(f.store->set_paused(id, true).has_value());
+    CHECK(f.get(id).revision == 2);
+    REQUIRE(f.store->update(id, 2, two, second).has_value());
+    CHECK(f.get(id).revision == 3);
+    CHECK(f.get(id).paused);
+}
+
+TEST_CASE("connection store[pg]: a credential write during a KEK operation is refused at once",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+    const auto late = spec_for(AuthScheme::BearerStatic, "late");
+    KekOp rotation{f};
+    REQUIRE(rotation.attempt() == kTaken);
+
+    // The pool's lock_timeout is 10 s: a write that waited for the lock would take that long.
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(error_of(f.store->create(late, cred)) == Err::StoreUnavailable);
+    CHECK(error_of(f.store->update(id, 1, spec, cred)) == Err::StoreUnavailable);
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+    CHECK(f.get(id).revision == 1);
+    CHECK(f.sealed(id)[6] == "old");
+
+    // Once the rotation is over the same writes succeed, under the new key.
+    REQUIRE(f.codec->rotate_kek(rotation.conn.get()).has_value());
+    rotation.release();
+    const auto created = f.store->create(late, cred);
+    REQUIRE(created.has_value());
+    CHECK(kek_version_of(f, *created) == "00000002");
+    REQUIRE(f.store->update(id, 1, spec, cred).has_value());
+    CHECK(kek_version_of(f, id) == "00000002");
+    CHECK(f.sealed(id)[6] == "new");
+}
+
+TEST_CASE("connection store[pg]: a KEK operation is answered busy while a credential is written",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto existing = f.create(spec_for(AuthScheme::BearerStatic, "existing"), "", "old");
+    const auto written_while_busy = [&](auto write) {
+        std::optional<bool> wrote;
+        Joiner writer;
+        ListLock lock{f};
+        KekOp operation{f};
+        writer.thread = std::thread([&] { wrote = write(); });
+        wait_for_lock_waiters(f, 1);
+        CHECK(operation.attempt() == kBusy);
+        operation.release();
+        lock.commit();
+        writer.join();
+        CHECK(wrote == true);
+        CHECK(operation.attempt() == kTaken); // the lock ends with the write
+    };
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+    written_while_busy(
+        [&] { return f.store->create(spec_for(AuthScheme::BearerStatic), cred).has_value(); });
+    written_while_busy([&] {
+        return f.store->update(existing, 1, spec_for(AuthScheme::BearerStatic, "existing"), cred)
+            .has_value();
+    });
+}
+
+TEST_CASE("connection store[pg]: a write that seals nothing takes no part in a KEK operation",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    KekOp operation{f};
+    REQUIRE(operation.attempt() == kTaken);
+    // A new connection without a credential, a kept credential, pause, remove.
+    const auto open_one = f.create(spec_for(AuthScheme::None, "open_one"));
+    auto kept = spec;
+    kept.allowed = {};
+    CHECK(f.store->update(id, 1, kept, std::nullopt).has_value());
+    CHECK(f.store->set_paused(id, true).has_value());
+    CHECK(f.store->remove(open_one).has_value());
+}
+
+TEST_CASE("connection store[pg]: a credential write bounds how long it may sit idle holding the "
+          "KEK operation lock",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    // Record the setting of the transaction that writes a row.
+    f.sql("CREATE TABLE public.seen (value text);"
+          "CREATE FUNCTION public.note_bound() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+          "INSERT INTO public.seen VALUES "
+          "(current_setting('idle_in_transaction_session_timeout')); RETURN NEW; END $$;"
+          "CREATE TRIGGER note_bound BEFORE INSERT OR UPDATE ON "
+          "outbound_connection_store.connection FOR EACH ROW EXECUTE FUNCTION public.note_bound()");
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    REQUIRE(f.update(id, spec, CredentialInput{as_bytes(""), as_bytes("new")}).has_value());
+    CHECK(f.value("SELECT value FROM public.seen") == "15s\n15s");
+    // A connection whose own setting is stricter keeps it.
+    PgPool strict{
+        {.conninfo = f.dsn() + " options='-c idle_in_transaction_session_timeout=5s'", .size = 2}};
+    FileKeyProvider provider(f.keys.path);
+    SecretCodec codec(provider);
+    OutboundConnectionStore second{strict, codec, catalogue()};
+    REQUIRE(second.is_open());
+    PgConn conn{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(codec.init(conn.get()).has_value());
+    f.sql("DELETE FROM public.seen");
+    REQUIRE(second
+                .create(spec_for(AuthScheme::BearerStatic, "strict_one"),
+                        CredentialInput{as_bytes(""), as_bytes("tok")})
+                .has_value());
+    CHECK(f.value("SELECT value FROM public.seen") == "5s");
+}
+
+// ── failure posture ────────────────────────────────────────────────────────
+
+TEST_CASE("connection store[pg]: a failing query is an error and is counted",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic));
+    const auto snapshot = f.get(id);
+    f.sql("DROP TABLE outbound_connection_store.connection_definition;"
+          "DROP TABLE outbound_connection_store.connection");
+    CHECK(error_of(f.store->get(id)) == Err::DbError);
+    CHECK(error_of(f.store->list()) == Err::DbError);
+    CHECK(f.degrades("query_error") == 2);
+    CHECK(error_of(f.store->set_paused(id, true)) == Err::DbError);
+    CHECK(error_of(f.store->remove(id)) == Err::DbError);
+    CHECK(error_of(f.store->update(id, snapshot.revision, snapshot.spec, std::nullopt)) ==
+          Err::DbError);
+    const auto created = f.store->create(spec_for(AuthScheme::None, "after"), std::nullopt);
+    REQUIRE_FALSE(created.has_value());
+    CHECK(created.error() == Err::DbError);
+    CHECK(f.degrades("query_error") == 2); // writes are not reads
+}
+
+TEST_CASE("connection store[pg]: no connection within the bound is StoreUnavailable and counted",
+          "[pg][outbound_connection]") {
+    Fixture f{true, 1};
+    const auto held = f.pool->try_acquire_for(std::chrono::seconds(5));
+    REQUIRE(held);
+    CHECK(error_of(f.store->get(1)) == Err::StoreUnavailable);
+    CHECK(f.degrades("pool_acquire_timeout") == 1);
+    CHECK(error_of(f.store->set_paused(1, true)) == Err::StoreUnavailable);
+    CHECK(f.degrades("pool_acquire_timeout") == 1);
+}
+
+TEST_CASE("connection store[pg]: an unreachable database is never an empty answer",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::None));
+    f.db->drop_now();
+    const auto gone = [](Err e) {
+        return e == Err::DbError || e == Err::StoreUnavailable;
+    };
+    const auto got = f.store->get(id);
+    REQUIRE_FALSE(got.has_value());
+    CHECK(gone(got.error()));
+    const auto listed = f.store->list();
+    REQUIRE_FALSE(listed.has_value());
+    CHECK(gone(listed.error()));
+    CHECK(f.degrades("query_error") + f.degrades("pool_acquire_timeout") >= 2);
+}
+
+// ── leak scan ──────────────────────────────────────────────────────────────
+
+TEST_CASE("connection store[pg]: T-LEAK no credential byte in a row, a log line or an audit detail",
+          "[pg][outbound_connection][security]") {
+    LogCapture logs;
+    Fixture f;
+    std::string audit;
+    f.codec->set_audit_hook([&](std::string_view verb, const std::string& detail) {
+        audit += std::string{verb} + " " + detail + "\n";
+    });
+
+    const std::string user = "leak user+name";
+    const std::string basic_secret = "Basic S3cret/with space&=?%";
+    const std::string bearer_secret = "Bearer+S3cret/value==&?";
+    const std::string key_secret = "Key+S3cret/value==&?";
+    const auto basic = f.create(spec_for(AuthScheme::Basic, "leak_basic"), user, basic_secret);
+    const auto bearer =
+        f.create(spec_for(AuthScheme::BearerStatic, "leak_bearer"), "", bearer_secret);
+    const auto key = f.create(spec_for(AuthScheme::ApiKeyHeader, "leak_key"), "", key_secret);
+    for (const auto id : {basic, bearer, key}) {
+        REQUIRE(f.store->set_paused(id, true).has_value());
+    }
+    // Drive the codec's failure path too, so that the audit hook has output to scan.
+    CHECK_FALSE(f.decrypt(basic, f.blob(bearer)).has_value());
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::Basic, "leak_basic"),
+                                   CredentialInput{as_bytes(user), as_bytes(basic_secret)})) ==
+          Err::SlugTaken);
+
+    const std::string rows =
+        f.value("SELECT row_to_json(t)::text FROM outbound_connection_store.connection t") +
+        f.value("SELECT row_to_json(t)::text FROM outbound_connection_store.connection_definition "
+                "t");
+    REQUIRE(rows.find("leak_basic") != std::string::npos); // the scan reads the rows
+    REQUIRE(audit.find("secret.decrypt_failure") != std::string::npos);
+    REQUIRE(logs.text().find("outbound_connection_store") != std::string::npos);
+
+    std::vector<std::string> needles{user, basic_secret, bearer_secret, key_secret,
+                                     base64(user + ":" + basic_secret)};
+    for (std::size_t i = 0; i < 4; ++i) {
+        const std::string raw = needles[i];
+        needles.push_back(base64(raw));
+        needles.push_back(url_encoded(raw));
+        needles.push_back(hex(raw));
+    }
+    for (const auto& needle : needles) {
+        INFO("needle " << needle);
+        CHECK(rows.find(needle) == std::string::npos);
+        CHECK(logs.text().find(needle) == std::string::npos);
+        CHECK(audit.find(needle) == std::string::npos);
+    }
+    f.codec->set_audit_hook({});
+}

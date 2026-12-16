@@ -80,6 +80,15 @@ call together.
   cannot be built) is `Rejected` in `hash_file_handle_bounded` and in `read_tag_ea_bounded` and
   `write_tag_ea_bounded`: no worker starts, and the duplicate of the handle closes on the calling thread.
   The tag attribute calls wait behind a healthy call inside their own deadline (`SlotWait::within_deadline`).
+- Update (2026-12-16, ADR-3012): `read_open_descriptors` on Windows also uses a probe lane, one thread
+  per listing that runs the queries on each duplicated handle. A query that does not answer inside its
+  stall wait parks that thread and the listing starts another; at most 32 threads are parked across
+  listings, each counted until its duplicate is closed. A parked thread is never joined, holds only its
+  own state and its duplicate, ends when the OS answers, and nothing waits for it at process exit. A
+  handle is duplicated only once a probe thread can take it, and that thread, not the slot's worker,
+  closes the duplicate (D3): closing one can block for as long as the query could. The listing's worker
+  releases the slot as usual. This is an exception to "at most one thread per function is ever
+  abandoned" for this function only.
 
 ### D3. The worker owns every resource
 
@@ -92,6 +101,10 @@ call together.
   `Rejected`, a spent budget) closes its unused duplicate on the calling thread.
 - This covers COM (the VSS walk). It applies unchanged to a future `DeviceIoControl`, `ioctl` or
   IOKit call, each of which gets its own core function.
+- Update (2026-12-16, ADR-3012): the duplicates `read_open_descriptors` makes of another process's
+  handles on Windows are owned by the probe thread that queries each, never by the slot's worker or the
+  caller: every duplicate is closed on a probe thread, so a close that blocks holds that thread, counted
+  against the cap of D2, and not the slot.
 
 ### D4. Reporting
 
@@ -299,17 +312,27 @@ is `Completed` with `listed` false and no rows. The measured worst healthy time 
 
 `yuzu::agent::read_open_descriptors` (`agents/core/include/yuzu/agent/open_descriptor_read.hpp`,
 `kOpenDescriptorsDeadline` 30000 ms, `g_open_descriptor_slot`) bounds one listing of what one process, or every
-process up to 16,384, has open, on Linux and macOS; on Windows it answers `Completed` with `unsupported` and starts
-no worker. One deadline covers the wait for the slot and, on Linux, the `/proc` walk, the agent's own four network
+process up to 16,384, has open, on Linux, macOS and Windows. One deadline covers the wait for the slot and, on Linux, the `/proc` walk, the agent's own four network
 tables once, for a named pid whose directory is absent one read of this process's own mount table (1 MiB at most),
 and for each process the two directory opens, two `stat` reads and, for each descriptor, one
 `readlinkat` and one `statx`; on macOS, the one pid listing and for each process the two resource-usage reads, the
-descriptor list and one libproc record per descriptor. The worker takes no new process or descriptor after three
-quarters of the deadline, so a listing the budget cut returns `Completed` with `cut_time_budget` and the rows it
+descriptor list and one libproc record per descriptor; on Windows, the one process snapshot, the four owner-pid
+tables, the one handle snapshot, for each process one open and two time samples, and for each File handle one
+duplicate and its queries on the probe lane (D2 update). The worker takes no new process or descriptor after three
+quarters of the deadline (on Windows one stall wait earlier), so a listing the budget cut returns `Completed` with `cut_time_budget` and the rows it
 has, while a call that did not complete returns an empty list with outcome `failed`. Its test seam is declared in
 `agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam or the reader, and
 `tests/test_open_descriptors_lexical.py` fails on any plugin text that does. The measured worst healthy
 time is reported in the pull request. What a listing proves, and what it does not, is ADR-3012.
+
+Measurement for the Windows leg of `read_open_descriptors` (2026-12-16, one Windows 11 x64 host, about 101,000
+handles of which 4,500 to 4,700 were File handles, an optimised MSVC build of a throwaway program that makes the
+same calls, not committed and not the shipped reader, the host not guaranteed idle and shared with another build for
+the LocalSystem runs): with a 250 ms stall wait the first listing of the whole host took 5,711 ms as an
+administrator with the debug privilege and 5,859 ms as LocalSystem, of which 5,591 and 5,620 ms were stall waits on
+22 stuck objects, and later listings by the administrator's process took 104 to 439 ms. The 30,000 ms deadline is
+5.1 times the worst first listing at that wait. With a 1,000 ms stall wait the first listing took 21,318 and
+22,358 ms. A host that measures a healthy listing over 7,500 ms raises the constant.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
@@ -408,7 +431,7 @@ They are valid callers:
 | Criterion | Answer |
 |---|---|
 | A recorded decision on bounding OS calls, covering COM, `DeviceIoControl`, `ioctl` and IOKit, and in-flight resources | D1 and D3. The `disk_actions` `volumes` reads are `read_volumes`; its `smart` reads are not converted (D7, #3925). |
-| A shared primitive is safe against unload, and the `bounded_wait.hpp` limits are met or superseded | D1, D2 and D5. The worker runs agent-core code; at most one is abandoned per function; a refusal at the 64-call ceiling is `Rejected`, reported as `deadline_exceeded`; plugin use is superseded. |
+| A shared primitive is safe against unload, and the `bounded_wait.hpp` limits are met or superseded | D1, D2 and D5. The worker runs agent-core code; at most one is abandoned per function (the probe lane of D2's 2026-12-16 update excepted); a refusal at the 64-call ceiling is `Rejected`, reported as `deadline_exceeded`; plugin use is superseded. |
 | The `filesystem_posture` VSS read adopts the outcome and its hazard banner is removed or narrowed | It calls `read_vss_snapshots`; the banner is gone and the plugin README states the 15 s bound. |
 | A test or documented manual procedure shows a wedged provider no longer exhausts the dispatch pool | Test: `tests/unit/test_bounded_single_flight.cpp`, `a stalled slot does not wedge the thread pool`: with the call still blocked, all twelve tasks on a four-thread pool finish (one `TimedOut`, the rest `Abandoned` or `Busy`) and a later plain task runs. Per reader, for example `tests/unit/test_win_vss_snapshots.cpp`: a never-returning reader times out, the next call is `Abandoned` without starting a reader, then the slot recovers. Manual procedure below. |
 
@@ -436,7 +459,8 @@ the D7 list and stay there.
 ## Consequences
 
 - A hung service costs one blocked agent-core thread per function instead of a dispatch worker per
-  command. The blocked thread stays until the OS call returns or the process exits.
+  command (the probe lane of D2's 2026-12-16 update can hold up to its parked cap). The blocked thread
+  stays until the OS call returns or the process exits.
 - A new blocking call means a new core function, its own slot and constant, and a portable result
   type the plugin's decisions can be unit-tested on.
 - Capped reads report a partial list where an uncapped read would have streamed everything.

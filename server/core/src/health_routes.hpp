@@ -183,6 +183,9 @@ class TagStore;
 class GuaranteedStateStore; // + fragment summary
 class BaselineStore;        // + fragment summary
 class OffloadTargetStore;
+namespace outbound {
+class OutboundConnectionStore;
+} // namespace outbound
 class WebhookStore;
 class CaStore;
 class UpdateRegistry;
@@ -432,6 +435,7 @@ struct Deps {
     GuaranteedStateStore* guaranteed_state_store{nullptr};
     BaselineStore* baseline_store{nullptr};
     OffloadTargetStore* offload_target_store{nullptr};
+    outbound::OutboundConnectionStore* outbound_connection_store{nullptr};
     WebhookStore* webhook_store{nullptr};
     CaStore* ca_store{nullptr};
     UpdateRegistry* update_registry{nullptr};

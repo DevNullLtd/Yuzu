@@ -150,6 +150,10 @@ ONE_ONE_FILES = (
     "server/core/src/outbound_pack.cpp",
     "tests/unit/server/outbound_header_names.hpp",
     "tests/unit/server/test_outbound_pack.cpp",
+    "server/core/src/outbound_connection.hpp",
+    "server/core/src/outbound_connection.cpp",
+    "tests/unit/server/outbound_connection_support.hpp",
+    "tests/unit/server/test_outbound_connection.cpp",
 )
 
 # The only two 1.1 files that may include outbound_transport.hpp (checks 1 and 2).
@@ -309,7 +313,9 @@ def check2(files):
     )
 
 
-# --- check 3: no target yet, mutant only ------------------------------------------------------
+# --- check 3: who may include an outbound store -----------------------------------------------
+# The two files outside the engine that wire and probe the connection store.
+STORE_INCLUDERS = ("server/core/src/health_routes.cpp", "server/core/src/server.cpp")
 def check3(files):
     """No outbound_*_store.hpp include from a file whose own name does not start `outbound_`
     (or `test_outbound_`)."""
@@ -373,6 +379,31 @@ def check13(server_text):
     return ["no failure branch for the result of load_packs"]
 
 
+# --- the connection codec's wiring (check 14) ------------------------------------------------
+_ENROL_RE = re.compile(r"\bkek_enrolled_codecs\s*\(\s*\)\s*const\s*\{(.*?)\n    \}", re.DOTALL)
+_CODEC = "outbound_secret_codec_"
+
+
+def check14(server_text):
+    """Problems with the connection store's wiring in server.cpp: its codec not enrolled in
+    kek_enrolled_codecs(), `init` not called after the store is made, the codec not reset before
+    `auth_key_provider_.reset()`. A source scan: it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+    enrolled = _ENROL_RE.search(code)
+    if enrolled is None or f"out.push_back({_CODEC}.get())" not in enrolled.group(1):
+        problems.append(_CODEC + " is not in kek_enrolled_codecs()")
+    made = re.search(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>", code)
+    init = re.search(r"\b" + _CODEC + r"->init\s*\(", code)
+    if made is None or init is None or init.start() < made.start():
+        problems.append(_CODEC + "->init() is not called after the store is made")
+    reset = re.search(r"\b" + _CODEC + r"\.reset\s*\(\s*\)", code)
+    provider = re.search(r"\bauth_key_provider_\.reset\s*\(\s*\)", code)
+    if reset is None or provider is None or provider.start() < reset.start():
+        problems.append(_CODEC + " is not reset before auth_key_provider_")
+    return problems
+
+
 # --- the live run ----------------------------------------------------------------------------
 def real_check7_hits(root=ROOT):
     return check7(read_scope(root, CHECK7_SCOPE))
@@ -425,6 +456,44 @@ class Check2RealTree(unittest.TestCase):
             self.assertTrue(
                 any(i.endswith("outbound_transport.hpp") for i in _INCLUDE_RE.findall(files[rel])),
                 rel)
+
+
+class Check3And14RealTree(unittest.TestCase):
+    def test_only_the_two_wiring_files_include_an_outbound_store(self):
+        files = {}
+        for p in sorted((ROOT / "server/core/src").rglob("*")):
+            if p.suffix in (".cpp", ".hpp"):
+                files[p.relative_to(ROOT).as_posix()] = p.read_text(
+                    encoding="utf-8", errors="replace")
+        # equality, so it is not vacuous: both allowed files do include the store header
+        self.assertEqual(sorted(STORE_INCLUDERS), check3(files))
+
+    def test_the_connection_codec_is_wired(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check14(text))
+
+
+class Check14Mutants(unittest.TestCase):
+    GOOD = """
+    x = std::make_unique<outbound::OutboundConnectionStore>(*p, *outbound_secret_codec_, *c);
+    auto r = outbound_secret_codec_->init(lease.get());
+    outbound_secret_codec_.reset();
+    auth_key_provider_.reset();
+    [[nodiscard]] std::vector<pg::SecretCodec*> kek_enrolled_codecs() const {
+        out.push_back(outbound_secret_codec_.get());
+    }
+"""
+
+    def test_check14(self):
+        self.assertEqual([], check14(self.GOOD))
+        for old, new in (
+                ("out.push_back(outbound_secret_codec_.get());", ""),
+                ("auto r = outbound_secret_codec_->init(lease.get());", ""),
+                ("outbound_secret_codec_.reset();\n", ""),
+                ("    outbound_secret_codec_.reset();\n    auth_key_provider_.reset();",
+                 "    auth_key_provider_.reset();\n    outbound_secret_codec_.reset();")):
+            self.assertIn(old, self.GOOD)
+            self.assertTrue(check14(self.GOOD.replace(old, new)), old)
 
 
 class Check6RealTree(unittest.TestCase):
