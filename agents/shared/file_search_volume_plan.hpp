@@ -484,7 +484,8 @@ namespace detail {
 /// Whether a mount-table entry is kept for the plan of `root` (the reader's keep rule, so the table is never held
 /// whole): in scope of the root (at or under it, or containing it), any entry for the all-volumes root, every
 /// network-type or strict-network (bare or unlisted FUSE) mount and, on Linux, every overlay: the plan never walks
-/// these out of scope, but the judgement of an overlay root's layers reads them.
+/// these out of scope, but the judgement of an overlay root's layers reads them. On macOS also a mount the Data tree
+/// reaches under its Data spelling: the root at, under or above that spelling.
 [[nodiscard]] inline bool kept_for_plan(const yuzu::shared::MountEntry& e, std::string_view root, Os os) {
     // Compared in the plan's own spelling, so a root typed in another case keeps the mounts the plan will judge.
     const std::string mount = detail::plan_spelling(os, e.mount_point);
@@ -622,15 +623,15 @@ struct NetworkSpelling {
                (root_over_network && strictly_in(m.mount_point, "/"));
     };
 
-    // A root spelled through the Data volume can lie on a volume of a type no search enters, mounted on a firmlinked
-    // directory and listed under its root-relative path: refused when named as listed, so refused here too. With no
-    // verified firmlink pair nothing shows the two spellings are two directories, so the root is refused as well.
+    // A root spelled through the Data volume can lie on a volume of a type no search enters, listed under its
+    // root-relative path: refused when named as listed, so refused here too. The firmlink list is not consulted: a
+    // pair on or under a mount is never verified, so the list cannot show that the two spellings are two directories.
     const auto refused_under_data = [&](std::string_view walk_root) -> const MountEntry* {
         if (os == Os::macos && in(walk_root, detail::kMacosDataVolume))
             for (const auto& m : table.entries) {
                 const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
                 if (listed.size() > 1 && !network_typed(m) && !yuzu::shared::is_searchable_local_fstype(m.fstype) &&
-                    !in(listed, "/System/Volumes") && (!has_verified_firmlinks || on_firmlink(listed)) &&
+                    !in(listed, "/System/Volumes") &&
                     in(walk_root, std::string{detail::kMacosDataVolume} + listed))
                     return &m;
             }

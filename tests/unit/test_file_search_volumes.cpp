@@ -1775,12 +1775,13 @@ TEST_CASE("file_search volumes: a named Data root has a row for a refused volume
         CHECK(std::ranges::find(data.prune, "/System/Volumes/Data/usr/local/disk") != data.prune.end());
     }
     // at or below the volume, spelled through the Data volume: refused as it is when named as listed
-    // the table as the reader keeps it, with the firmlink pairs verified and with none
+    // the table as the reader keeps it, with every firmlink pair verified, with the volume's own pair not verified
+    // and with none
     for (const char* rest : {"/usr/local/disk", "/usr/local/disk/sub"}) {
         const std::string root = std::string{"/System/Volumes/Data"} + rest;
-        for (const bool verified : {true, false}) {
-            CAPTURE(rest, verified);
-            auto table = verified ? with_firmlinks(m, kLinks) : m.table();
+        for (const auto& table_as_read : {with_firmlinks(m, kLinks), with_firmlinks(m, {{"/Users", "Users"}}), m.table()}) {
+            CAPTURE(rest, table_as_read.firmlinks.has_value());
+            auto table = table_as_read;
             std::erase_if(table.entries, [&](const auto& e) { return !fsr::kept_for_plan(e, root, Os::macos); });
             const VolumePlan p = build_plan(table, root, Os::macos);
             CHECK(p.units.empty());
