@@ -58,6 +58,8 @@ permit_test_() ->
                      fun refused_registers_get_successive_turns/0}},
       {timeout, 30, {"a recovered server shortens the turns given out next",
                      fun turns_come_near_again_when_the_server_recovers/0}},
+      {timeout, 30, {"a short stall of the server does not lengthen the turns",
+                     fun a_short_stall_does_not_lengthen_the_turns/0}},
       {timeout, 30, {"callers with a very short deadline use no turns",
                      fun short_deadlines_use_no_turns/0}},
       {timeout, 30, {"a caller with a very long deadline does not skip the outlook bound",
@@ -243,18 +245,18 @@ wait_too_long_is_half_of_the_time_left() ->
 
 %% One permit and calls of 1 s, so one turn a second: registers refused one
 %% after the other are told to return one after the other, not all at once, and
-%% never more than half a minute away.
+%% never more than a minute away.
 refused_registers_get_successive_turns() ->
     application:set_env(yuzu_gw, upstream_register_concurrency, 1),
     _ = yuzu_gw_test_upstream:start_upstream(),
     Holders = full_at(1000),
-    Returns = [refused_for(30000) || _ <- lists:seq(1, 40)],
+    Returns = [refused_for(30000) || _ <- lists:seq(1, 80)],
     %% After about 15 waiting, less the lead of 5 s.
     ?assert(hd(Returns) > 5000),
     ?assert(hd(Returns) < 20000),
     ?assertEqual(Returns, lists:sort(Returns)),
     ?assert(length(lists:usort(Returns)) > 8),
-    ?assertEqual(30000, lists:last(Returns)),
+    ?assertEqual(60000, lists:last(Returns)),
     kill(Holders).
 
 %% The server was slow and has recovered: the turns given out while it was slow
@@ -264,8 +266,8 @@ turns_come_near_again_when_the_server_recovers() ->
     application:set_env(yuzu_gw, upstream_register_concurrency, 1),
     _ = yuzu_gw_test_upstream:start_upstream(),
     Slow = full_at(1000),
-    _ = [refused_for(30000) || _ <- lists:seq(1, 40)],
-    ?assertEqual(30000, refused_for(30000)),
+    _ = [refused_for(30000) || _ <- lists:seq(1, 80)],
+    ?assertEqual(60000, refused_for(30000)),
     kill(Slow),
     await_register(fun(#{held := H, waiting := W}) -> H =:= 0 andalso W =:= 0 end),
     _ = [begin {ok, P} = ask(30000), ok = yuzu_gw_upstream_regulator:done(P) end
@@ -273,6 +275,19 @@ turns_come_near_again_when_the_server_recovers() ->
     %% The pace is about 22 ms now, so four places in the queue are about 90 ms.
     Holders = busy(3),
     ?assert(refused_for(100) < 5000),
+    kill(Holders).
+
+%% A few calls that a stall held up must not send agents away for long: five
+%% calls of 1 s after calls of 20 ms raise the pace of the queue bound to about
+%% 160 ms, which would price 300 turns at 48 s.
+a_short_stall_does_not_lengthen_the_turns() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    _ = [teach(20) || _ <- lists:seq(1, 20)],
+    _ = [teach(1000) || _ <- lists:seq(1, 5)],
+    Holders = busy(80),
+    _ = [refused_for(21000) || _ <- lists:seq(1, 220)],
+    ?assert(refused_for(21000) < 6000),
     kill(Holders).
 
 %% A caller with a very short deadline is refused for almost any queue, so it

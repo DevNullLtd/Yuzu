@@ -142,12 +142,14 @@
 %%% return is ?RETURN_LEAD_MS before the turn, so that the queue does not run
 %%% dry when the server turns out faster, and at most ?RETURN_MAX_MS away.
 %%%
-%%% What is kept is the NUMBER of turns ahead, used up as time passes at the
-%%% current pace, not the time of the last one: when a slow server recovers, the
-%%% turns given out next are near again at once. Agents sent away during the
-%%% slow spell keep the time they were told, which is why ?RETURN_MAX_MS is short:
-%%% with 60 s instead of 30 s, a simulated enrolment that met a 5 s stall took
-%%% 102 s instead of 73 s, most of the rest with idle permits.
+%%% What is kept is the NUMBER of turns ahead, used up as time passes, not the
+%%% time of the last one, and the pace that prices a turn is the lower of two
+%%% averages, a fast and a steady one. So a short stall of the server does not send
+%%% agents away for the maximum (it raises only the fast average), and after a
+%%% long slow spell the turns given out next are near again at once (the fast
+%%% average falls). The maximum is long on purpose: agents refused again and again
+%%% lengthen their own delays too, and with one enrollment token the line is
+%%% minutes long.
 %%%
 %%% A turn is advice, not a reservation: an agent that does not return, or
 %%% returns early, holds nothing. Only a caller that came with a real agent's
@@ -213,6 +215,13 @@
 %% The weight of one finished call in the pace average: at 48 permits the
 %% average follows a change of the server's speed within a few rounds of calls.
 -define(PACE_WEIGHT, 1 / 32).
+%% The same for the steady average, in which one call counts for at most
+%% ?STEADY_PACE_CLIP times the average: the calls that a stall of a few seconds
+%% held up (one or two for each permit) raise it by less than half, however long
+%% they took, and a server that stays ten times slower is followed within about
+%% 600 calls.
+-define(STEADY_PACE_WEIGHT, 1 / 512).
+-define(STEADY_PACE_CLIP, 3).
 %% The most of a caller's time that counts for the outlook bound: the agent
 %% daemon's deadline for a Register (kRegisterTimeout, agents/core/src/agent.cpp).
 -define(OUTLOOK_MAX_MS, 30000).
@@ -220,7 +229,7 @@
 -define(TURN_MIN_LEFT_MS, 20000).
 -define(RETURN_LEAD_MS, 5000).
 -define(RETURN_MIN_MS, 1000).
--define(RETURN_MAX_MS, 30000).
+-define(RETURN_MAX_MS, 60000).
 
 %% Cell slots: held then waiting, per class, in this order.
 -define(SLOT_REGISTER_HELD, 1).
@@ -264,6 +273,8 @@
     %% how long a Register holds its permit, in ms (a moving average), or
     %% `undefined' before the first one finished
     pace     = undefined :: float() | undefined,
+    %% the same, hardly moved by a short stall; set whenever pace is
+    steady = undefined :: float() | undefined,
     %% the turns still ahead for refused Registers, the queue included, as of
     %% turns_at (monotonic ms); see drain_turns/2
     turns    = 0.0 :: float(),
@@ -586,9 +597,10 @@ next_turn(register, Left, Now, #st{pace = Pace, waiting = #{register := W}} = St
 next_turn(_Class, _Left, _Now, St) ->
     {overloaded, St}.
 
-%% The ms between two turns (never 0: it is divided by).
-turn_ms(#st{pace = Pace, limit = #{register := L}}) ->
-    max(0.001, Pace / L).
+%% The ms between two turns (never 0: it is divided by). The lower of the two
+%% averages: a stall raises only the fast one, a recovery lowers it at once.
+turn_ms(#st{pace = Pace, steady = Steady, limit = #{register := L}}) ->
+    max(0.001, min(Pace, Steady) / L).
 
 %% Use up the turns that passed since they were last counted, at the pace (and
 %% the limit) in force until now: called before either of them changes.
@@ -600,16 +612,18 @@ drain_turns(Now, St) ->
 
 %% A permit of Class, granted at Since, came back: take the time into the pace,
 %% unless it says nothing about how long a call takes.
-measure(register, Since, How, #st{pace = Pace} = St) when How =/= unused ->
+measure(register, Since, How, #st{pace = Pace, steady = Steady} = St) when How =/= unused ->
     Ms = erlang:convert_time_unit(erlang:monotonic_time() - Since, native, microsecond) / 1000,
     case Pace of
         _ when How =:= killed, (Pace =:= undefined orelse Ms =< Pace) ->
             St;
         undefined ->
-            St#st{pace = Ms};
+            St#st{pace = Ms, steady = Ms};
         _ ->
             St1 = drain_turns(erlang:monotonic_time(millisecond), St),
-            St1#st{pace = Pace + (Ms - Pace) * ?PACE_WEIGHT}
+            St1#st{pace = Pace + (Ms - Pace) * ?PACE_WEIGHT,
+                   steady = Steady + (min(Ms, Steady * ?STEADY_PACE_CLIP) - Steady)
+                                * ?STEADY_PACE_WEIGHT}
     end;
 measure(_Class, _Since, _How, St) ->
     St.
