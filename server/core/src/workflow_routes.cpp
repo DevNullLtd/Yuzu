@@ -4645,6 +4645,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                             why = " needs an approval this install does not carry: ";
                         else if (a.denial_reason == "kill_switched")
                             why = " is switched off by its kill switch: ";
+                        else if (a.denial_reason == "second_person_required")
+                            why = " needs a second person's approval, which no grant lifts while "
+                                  "four-eyes is enforcing: ";
                         else if (a.denial_reason == "unclassified" || a.denial_reason == "ambiguous")
                             why = " is not an action policy evaluation can dispatch: ";
                         return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what +

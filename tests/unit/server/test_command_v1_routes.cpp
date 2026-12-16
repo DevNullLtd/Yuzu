@@ -1536,6 +1536,38 @@ TEST_CASE("POST /api/v1/commands: a secret denial at build time is worded by its
     }
 }
 
+TEST_CASE("POST /api/v1/commands: the pre-send dry run answers both four-eyes reasons by cause, the "
+          "unreadable-state one with the retry hint (C-1, the path production takes first)",
+          "[server][command_v1][dispatch][security][four_eyes]") {
+    struct Row {
+        detail::DispatchDenialReason reason;
+        int status;
+        const char* token;
+        bool retryable;
+    };
+    const Row rows[] = {
+        {detail::DispatchDenialReason::SecondPersonRequired, 403, "second_person_required", false},
+        {detail::DispatchDenialReason::FourEyesStateUnknown, 500, "four_eyes_state_unknown", true},
+    };
+    for (const auto& row : rows) {
+        INFO(row.token);
+        Rig rig;
+        rig.facts = {.legacy_open = true};
+        rig.authorize_denial =
+            detail::DispatchDenial{row.reason, "Infrastructure", authz::Operation::Write};
+        const auto res = rig.post(kRead);
+        REQUIRE(res != nullptr);
+        CHECK(res->status == row.status);
+        const auto err = body_of(res)["error"];
+        CHECK(err["reason"] == row.token);
+        if (row.retryable)
+            CHECK(err["retry_after_ms"] == 5000);
+        else
+            CHECK(err["retry_after_ms"].is_null());
+        CHECK(rig.dispatch_calls == 0);
+    }
+}
+
 TEST_CASE("POST /api/v1/commands: a permission withdrawn inside the execution-row write (the session, "
           "Execution:Execute at the route gate, the pair's own securable, or a chokepoint dry run that "
           "refuses) dispatches nothing, cancels the row; failure row reason=permission_revoked (#7110)",

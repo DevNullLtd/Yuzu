@@ -35,7 +35,8 @@
 ///   3. per step: the instruction exists (unknown -> 400); the shared chokepoint's dry run for its
 ///      (plugin, action) admits THIS caller, once per distinct pair (RBAC, the ExecuteGate against
 ///      the caller's real `approval_provenance`, the all-OS kill switch) -> kDispatchDenied (403,
-///      not retryable); then its approval mode admits this caller (`auto` always; `role-gated` only
+///      not retryable; `second_person_required` under its own token) or, when the four-eyes state
+///      could not be read, kDispatchDeniedRetryable (500, retryable); then its approval mode admits this caller (`auto` always; `role-gated` only
 ///      for `caller.principal_is_admin`, which already mirrors the JIT-elevation-aware
 ///      `effective_role`; `always` and any unknown mode never).
 ///      A consumed MCP approval ticket does NOT relax either check: it is not a stamping site for
@@ -573,7 +574,8 @@ enum class WorkflowExecuteStatus {
     kInvalidWorkflow,            ///< the workflow has no steps (400)
     kUnknownInstruction,         ///< a step names an instruction that does not exist (400)
     kApprovalRequired,           ///< a step's approval mode does not admit this caller (403)
-    kDispatchDenied,             ///< the chokepoint dry run refuses this caller a step's pair (403, not retryable)
+    kDispatchDenied,             ///< the chokepoint dry run refuses this caller a step's pair (403, not retryable); reason `dispatch_denied`, or `second_person_required` (four-eyes is enforcing; no grant lifts it)
+    kDispatchDeniedRetryable,    ///< the dry run could not decide because a read failed (reason `four_eyes_state_unknown`: the four-eyes state could not be read): 500, retryable
     kUnclassifiedStep,           ///< a step's plugin.action is not in the capability catalogue (400)
     kDestructiveUntargeted,      ///< a Destructive/Forensics step is not explicitly targeted (400)
     kDestructiveNoVisibleTarget, ///< ... or every named agent is outside the caller's view (404)

@@ -2688,6 +2688,10 @@ Quarantine a device.
 > | `403` | RBAC on: the caller's own `Security:Execute` grant is not global (for example it is held only through a management group, or the caller is an administrator only through a JIT elevation), **or the RBAC store could not be read** (a transient failure reads the same as a denial) | `forbidden` |
 > | `400` | The `firewall.quarantine` pair cannot be classified | `unclassified` or `ambiguous` |
 > | `403` | Other chokepoint refusals map the same way (`kill_switched`, `anonymous_operator`); neither is reachable for this pair today, because quarantine is exempt from the per-action kill switch and an unauthenticated request ends at the `401` | `kill_switched`, `anonymous_operator` |
+> | `403` | Four-eyes is enforcing, so an operator quarantine or release is refused whoever the caller is ([four-eyes.md](four-eyes.md)); no grant lifts it | `second_person_required` |
+> | `500` | This server's four-eyes flag is off and it could not read the four-eyes state; the answer carries `retry_after_ms` `5000` | `four_eyes_state_unknown` |
+>
+> The label in the last column is also the machine-readable `error.reason` of the answer.
 > | `401` | The request's second session look-up named a different principal than the first (for example a session cookie lapsed and a bearer token for another account is on the same request); written as a `quarantine.enable` row with `result=denied` and `detail` `authenticated principal changed during the request now=<second account>` (the account name has control bytes, spaces, commas, `=` and `;` replaced by `_` and is cut at 128 bytes), naming the first account as the actor | none |
 > | `500` | The dispatch check is not wired on this server (also written as a `quarantine.enable` row with `result=failure`) | none |
 > | `500` | The audit identity writer is not wired on this server (misconfiguration; written as a `quarantine.enable` row with `result=failure` and `detail` `audit identity writer not configured`) | none |
@@ -8255,7 +8259,10 @@ allowed to dispatch its `plugin.action` (RBAC on the action's securable, the act
 admin-or-approval gate judged against the caller's real administrator status, and the action's kill
 switch), else `403 dispatch_denied` naming the step, which is permanent for that caller (`retry_after_ms:
 null`, retrying cannot help; the chokepoint's own reason is in the audit row and in
-`yuzu_server_dispatch_denied_total{reason}`); and its approval mode must admit the caller (`auto`
+`yuzu_server_dispatch_denied_total{reason}`), except that a step that changes a device while four-eyes
+is enforcing is refused `403 second_person_required` (permanent; no grant lifts it) and, when this server
+could not read the four-eyes state, `500 four_eyes_state_unknown` (`retry_after_ms: 5000`), each under its
+own token and never as `dispatch_denied`; and its approval mode must admit the caller (`auto`
 always; `role-gated` only for an administrator, JIT elevation included; `always` or an unknown mode
 never, `403 approval_required` naming the step). A step whose `plugin.action` is not in the
 capability catalogue is refused (`400 step_unclassified`). A Destructive or Forensics step needs
@@ -8282,6 +8289,8 @@ nothing is sent.
 | `400` | `rejected` | The engine refused the run after the preflight; `error.message` carries its reason, and a closing `failure` audit row is written. |
 | `403` | `approval_required` | A step's approval mode does not admit the caller. |
 | `403` | `dispatch_denied` | The caller may not dispatch a step's `plugin.action`. Not retryable. |
+| `403` | `second_person_required` | Four-eyes is enforcing and a step changes a device. No grant lifts it. Not retryable. |
+| `500` | `four_eyes_state_unknown` | The server could not read its four-eyes state, so it refuses every step that changes a device. `retry_after_ms: 5000`; nothing was sent. |
 | `404` | `workflow_not_found` | Unknown or soft-deleted workflow. |
 | `404` | `destructive_no_visible_target` | A Destructive or Forensics step whose named agents are all outside the caller's view. |
 | `422` | `idempotency_key_conflict` | The `Idempotency-Key` is already bound to a DIFFERENT request (another workflow, or another set of agent ids). Terminal: nothing was sent, `error.execution_id` names the run the key is bound to. Use a new key for a different request. |

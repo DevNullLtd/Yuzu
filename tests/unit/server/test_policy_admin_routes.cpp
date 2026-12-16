@@ -2527,6 +2527,11 @@ TEST_CASE("classify_authority_refusal and dispatch_denial_is_outage: one mapping
     for (const auto reason : {R::Unclassified, R::Ambiguous, R::AnonymousOperator, R::ApprovalRequired,
                               R::SecretNotConfigured, R::SecretUnavailable, R::SecretNotUtf8})
         CHECK_FALSE(dispatch_denial_is_outage(reason, true, true));
+    // Four-eyes: an unreadable state is an outage whatever the other reads say (the server
+    // enforces until a read succeeds); a second-person refusal is a definite answer.
+    CHECK(dispatch_denial_is_outage(R::FourEyesStateUnknown, false, false));
+    CHECK(dispatch_denial_is_outage(R::FourEyesStateUnknown, true, true));
+    CHECK_FALSE(dispatch_denial_is_outage(R::SecondPersonRequired, true, true));
 }
 
 TEST_CASE("decide_exec_visible_reads_available (clause 4): availability comes from the reads "

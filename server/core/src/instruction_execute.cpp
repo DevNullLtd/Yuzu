@@ -140,6 +140,11 @@ Refusal dispatch_denied_refusal(const Ports& ports, const InstructionDefinition&
     std::string reason(detail::to_string(denial.reason));
     bump(ports, "yuzu_server_dispatch_denied_total", {{"reason", reason}});
     Refusal r = make_refusal(RefusalKind::kDispatchDenied, std::move(reason), {});
+    // The hint follows the refusal's class, as the send-time answer does: a failed read
+    // (`secret_unavailable`, `four_eyes_state_unknown`) is retryable and carries it; a refusal
+    // no retry can lift carries none.
+    if (zero_reach_denial(denial.reason).retryable)
+        r.retry_after_ms = kRetryAfterMs;
     r.denial = denial;
     r.plugin = def.plugin;
     r.action = def.action;

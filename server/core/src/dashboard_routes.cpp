@@ -199,16 +199,19 @@ static std::string respond_echo_dispatch_denied(httplib::Response& res,
                                                 const detail::DispatchDenial& denial,
                                                 std::string_view action) {
     const std::string token(detail::to_string(denial.reason));
-    const auto cls =
-        describe_dispatch_denial(denial.reason, "echo", std::string(action), denial,
-                                 DenialSurface::kRest)
-            .cls;
-    res.status = cls == DispatchDenialClass::kPermissionDenied ? 403 : 500;
-    const std::string message = "Not permitted: " + token;
+    const auto text = describe_dispatch_denial(denial.reason, "echo", std::string(action), denial,
+                                               DenialSurface::kRest);
+    res.status = text.cls == DispatchDenialClass::kPermissionDenied ? 403 : 500;
+    // A grant verdict reads "Not permitted"; a refusal that is not one (the two four-eyes
+    // reasons) takes the shared wording of its cause, so the operator is not sent to look for a
+    // missing grant. The wording holds only server literals and the pair named above.
+    const std::string message = is_grant_verdict(denial.reason)
+                                    ? "Not permitted: " + token
+                                    : text.message + ". " + text.remediation;
     // The Echo page swaps no 4xx/5xx body: the toast is what the operator sees.
     res.set_header("HX-Trigger", refusal_toast_header(message.c_str()));
-    res.set_content("<span class=\"echo-row-error\" data-reason=\"" + token + "\">" + message +
-                        "</span>",
+    res.set_content("<span class=\"echo-row-error\" data-reason=\"" + token + "\">" +
+                        html_escape(message) + "</span>",
                     "text/html; charset=utf-8");
     return token;
 }

@@ -1591,7 +1591,10 @@ static const ToolDef kTools[] = {
      "own approval instead), and you must be allowed to dispatch its plugin.action (RBAC, the "
      "action's admin-or-approval gate, the action's kill switch): if not, the whole call is "
      "refused with a permission error (-32003), reason dispatch_denied, naming the step, permanently for you (retrying "
-     "will not help) and nothing is sent. An approval ticket for this call does NOT lift either "
+     "will not help) and nothing is sent. A step that changes a device while four-eyes is enforcing is "
+     "refused under its own reason instead: second_person_required (-32003, permanent) or, when the "
+     "server could not read its four-eyes state, four_eyes_state_unknown (-32603, retry_after_ms "
+     "5000). An approval ticket for this call does NOT lift either "
      "check. A Destructive-classified step needs the explicit agent_ids (always true here) and "
      "at least one of them visible to you, else the call is refused; a Forensics step needs "
      "exactly one agent id. A step whose plugin.action is not in the capability catalogue "
@@ -3466,23 +3469,25 @@ static const ToolDef kTools[] = {
      "ticket) and read authority are separate: a caller without Forensics:Read gets an EMPTY "
      "result that looks like a run still in flight, so confirm that grant before polling for such "
      "a pair. "
-     "DENIAL DISCRIMINATION (#3687): a dispatch-authorization denial is a JSON-RPC error whose "
-     "error.data.reason is one of the six machine-readable values \"unclassified\", "
-     "\"ambiguous\", \"anonymous_operator\", \"forbidden\", \"approval_required\", "
-     "\"kill_switched\" - branch on this field, not on error.message text, which is prose and may "
-     "change. "
+     "DENIAL DISCRIMINATION (#3687): a dispatch-authorization denial, decided before anything is "
+     "sent, is a JSON-RPC error whose error.data.reason is one of the machine-readable values "
+     "\"unclassified\", \"ambiguous\", \"anonymous_operator\", \"forbidden\", "
+     "\"approval_required\", \"kill_switched\", \"second_person_required\" (four-eyes is "
+     "enforcing and the action changes a device: no grant lifts it and this build has no way to "
+     "approve one; permanent, retry_after_ms null) or \"four_eyes_state_unknown\" (the server "
+     "could not read its four-eyes state, so it refuses every device change; transient, "
+     "retry_after_ms 5000) - branch on this field, not on error.message text, which is prose and "
+     "may change. "
      "ZERO-AGENTS DISCRIMINATION (#3424/#3511): a SUCCESS envelope with agents_reached=0 also "
      "carries a status enum, not just \"no_agents_reached\" - branch on status, not message text. "
-     "\"dispatch_denied\" (the dispatch chokepoint refused the command at send time, after the "
-     "authorization check above passed) always carries a reason, one of the eleven denial reasons: "
-     "the six above, \"secret_not_configured\" (the action takes a stored secret and the "
-     "reference you named is not a configured secret: a caller mistake), "
-     "\"secret_unavailable\" (the stored secret could not be read), "
-     "\"secret_not_utf8\" (the stored secret is not valid UTF-8 text), "
-     "\"second_person_required\" (four-eyes is enforcing and the action changes a device: no "
-     "grant lifts it and this build has no way to approve one) and \"four_eyes_state_unknown\" "
-     "(the server could not read its four-eyes state, so it refuses every change). It is "
-     "PERMANENT (retry_after_ms null) except \"secret_unavailable\" and "
+     "\"dispatch_denied\" (the dispatch chokepoint refused the command at send time) always "
+     "carries a reason, one of the eleven denial reasons: the eight above, which the check above "
+     "normally answers first (as the JSON-RPC error, so the two four-eyes reasons usually reach "
+     "you that way and arrive here only when the four-eyes state changed between the check and the "
+     "send), \"secret_not_configured\" (the action takes a stored secret and the reference you "
+     "named is not a configured secret: a caller mistake), \"secret_unavailable\" (the stored "
+     "secret could not be read) and \"secret_not_utf8\" (the stored secret is not valid UTF-8 "
+     "text). It is PERMANENT (retry_after_ms null) except \"secret_unavailable\" and "
      "\"four_eyes_state_unknown\", which are transient (retry_after_ms 5000); its message holds "
      "the remediation. "
      "\"invalid_scope\" and \"quarantined\" and \"plugin_not_found\" and \"kill_switched_os\" are "
@@ -3623,16 +3628,19 @@ static const ToolDef kTools[] = {
      "that is not a permission verdict also carries a reason key, and its message holds the "
      "remediation: secret_not_configured (the secret reference names no configured secret, a "
      "caller mistake), secret_not_utf8 (the stored secret is not valid UTF-8 text), "
-     "secret_unavailable, second_person_required (four-eyes is enforcing and the action changes "
-     "a device; no grant lifts it), four_eyes_state_unknown (the server could not read its "
-     "four-eyes state), and unclassified or ambiguous (the action left the "
-     "catalogue between the check and the send); only secret_unavailable and "
-     "four_eyes_state_unknown are retryable. "
+     "secret_unavailable, and unclassified or ambiguous (the action left the catalogue between "
+     "the check and the send); only secret_unavailable is retryable here. The two four-eyes "
+     "reasons, second_person_required (four-eyes is enforcing and the action changes a device; no "
+     "grant lifts it; permanent) and four_eyes_state_unknown (the server could not read its "
+     "four-eyes state; transient, retry_after_ms 5000), usually arrive earlier as the JSON-RPC "
+     "error below and reach this envelope only when the four-eyes state changed between the check "
+     "and the send. "
      "target_resolution_failed, containment_unreadable, route_unreadable, os_gate_unreadable and "
      "no_agents_reached are transient (retry_after_ms 5000). no_targets means nothing you may "
      "dispatch to matched (scope and broadcast consider only connected agents). A dispatch-authorization denial is a JSON-RPC error whose "
      "error.data.reason is one of unclassified, ambiguous, anonymous_operator, forbidden, "
-     "approval_required, kill_switched, or permission_revoked (-32003, permanent): the "
+     "approval_required, kill_switched, second_person_required, four_eyes_state_unknown, or "
+     "permission_revoked (-32003, permanent): the "
      "permission, the credential or the administrator standing a role-gated definition requires "
      "was withdrawn after the 'requested' row; nothing was dispatched and the execution row is "
      "cancelled. A per-device definition takes the ADR-1007 concurrency "
@@ -10455,8 +10463,14 @@ McpServer::HandlerFn McpServer::build_handler(
                         text_code = kInternalError;
                         break;
                     }
-                    std::string data = R"({"correlation_id":")" + cid +
-                                       R"(","retry_after_ms":null,"remediation":)";
+                    // A failed read (`secret_unavailable`, `four_eyes_state_unknown`) is retryable and
+                    // carries the hint the send-time answer carries; the rest carry none.
+                    const std::string retry_after_json =
+                        yuzu::server::zero_reach_denial(denial.reason).retryable
+                            ? std::to_string(yuzu::server::kRetryableDenialRetryAfterMs)
+                            : std::string("null");
+                    std::string data = R"({"correlation_id":")" + cid + R"(","retry_after_ms":)" +
+                                       retry_after_json + R"(,"remediation":)";
                     data += text.remediation.empty() ? std::string("null")
                                                      : json_quoted_string(text.remediation);
                     data += R"(,"reason":")" + std::string(reason_label) + R"(")";
@@ -11191,6 +11205,14 @@ McpServer::HandlerFn McpServer::build_handler(
                     // stable token a worker branches on.
                     res.set_content(a4_error(kPermissionDenied, out.message, out.remediation, -1,
                                              cid, audit_ok, out.reason),
+                                    "application/json");
+                    return;
+                case WES::kDispatchDeniedRetryable:
+                    // A read failed (the four-eyes state): nothing was sent and a later attempt
+                    // can succeed, so it carries the hint the send-time refusal carries.
+                    res.set_content(a4_error(kInternalError, out.message, out.remediation,
+                                             yuzu::server::kRetryableDenialRetryAfterMs, cid,
+                                             audit_ok, out.reason),
                                     "application/json");
                     return;
                 case WES::kRunCapReached:
@@ -28595,7 +28617,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     // status `dispatch_denied` with its reason, never
                     // `no_agents_reached`. The same arm carries the three ADR-3011
                     // secret refusals, which the dry run cannot see (it
-                    // evaluates no parameters), so nine reasons reach it.
+                    // evaluates no parameters), and the two four-eyes refusals
+                    // (`second_person_required`, `four_eyes_state_unknown`), which
+                    // the dry run decides first and which reach this arm only
+                    // when the four-eyes mode changes between the dry run and
+                    // the send, so eleven reasons reach it.
                     //
                     // PRIORITY, matching /api/command's own cascade
                     // (command_routes.cpp): containment_unreadable first (a
@@ -28627,7 +28653,9 @@ McpServer::HandlerFn McpServer::build_handler(
                         zero_status = "dispatch_denied";
                         zero_message = text.message + ". " + text.remediation;
                         zero_retry_after_ms_json =
-                            zero_reach_denial(denial.reason).retryable ? "5000" : "null";
+                            zero_reach_denial(denial.reason).retryable
+                                ? std::to_string(kRetryableDenialRetryAfterMs)
+                                : "null";
                     } else if (dispatch_outcome.scope_parse_error) {
                         // #3424/#3511 fix-round (PR review): this field has
                         // existed since #881/dispatch_scope_ladder.hpp, set by

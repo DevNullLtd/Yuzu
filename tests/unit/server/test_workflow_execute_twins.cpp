@@ -121,6 +121,8 @@ struct Fx {
     // store. `rbac_denied`: securables the caller holds no grant on. `killed`: "plugin.action".
     std::set<std::string> rbac_denied;
     std::set<std::string> killed;
+    // When set, the chokepoint dry run refuses every pair with this denial (the four-eyes cases).
+    std::optional<detail::DispatchDenial> force_denial;
     std::vector<std::string> authorize_calls; // "plugin.action", in call order
     std::vector<DispatchCaller> dispatched_callers;
     std::vector<std::vector<std::string>> dispatched_ids;
@@ -483,6 +485,8 @@ struct Fx {
                                  std::string_view action)
                 -> std::expected<CommandCapability, detail::DispatchDenial> {
                 authorize_calls.push_back(std::string(plugin) + "." + std::string(action));
+                if (force_denial)
+                    return std::unexpected(*force_denial);
                 auto decision = detail::classify_and_authorize_dispatch(
                     caps, c, plugin, action,
                     [this](std::string_view, std::string_view securable, authz::Operation) {
@@ -1511,6 +1515,39 @@ TEST_CASE("workflow execute: the chokepoint's own verdict is used, per cause (RB
     }
 }
 
+TEST_CASE("workflow execute: the precheck answers the two four-eyes reasons by cause, never as "
+          "dispatch_denied, and sends nothing (C-2)",
+          "[workflow][twin][security][authorize][four_eyes]") {
+    struct Row {
+        detail::DispatchDenialReason reason;
+        WorkflowExecuteStatus status;
+        const char* token;
+        bool retryable;
+    };
+    const Row rows[] = {
+        {detail::DispatchDenialReason::SecondPersonRequired, WorkflowExecuteStatus::kDispatchDenied,
+         "second_person_required", false},
+        {detail::DispatchDenialReason::FourEyesStateUnknown,
+         WorkflowExecuteStatus::kDispatchDeniedRetryable, "four_eyes_state_unknown", true},
+    };
+    for (const auto& row : rows) {
+        INFO(row.token);
+        Fx f;
+        f.force_denial = detail::DispatchDenial{row.reason, "Infrastructure", authz::Operation::Write};
+        const auto o = f.run();
+        REQUIRE(o.status == row.status);
+        CHECK(o.reason == row.token);
+        CHECK(o.retryable == row.retryable);
+        CHECK_FALSE(o.remediation.empty());
+        CHECK(o.message.find("step-i-ro") != std::string::npos);
+        CHECK(f.counted_denials == std::vector<std::string>{row.token});
+        CHECK_FALSE(f.engine_called);
+        CHECK_FALSE(f.dispatched_anything());
+        REQUIRE(f.audit_details.size() == 1);
+        CHECK(f.audit_details[0].find(std::string("reason=") + row.token) != std::string::npos);
+    }
+}
+
 TEST_CASE("workflow execute: the chokepoint is asked once per DISTINCT step pair, with the caller's real "
           "DispatchCaller",
           "[workflow][twin][security][authorize]") {
@@ -2370,6 +2407,40 @@ TEST_CASE("POST /api/v1/workflows/{id}/execute: a caller-level denial of any ste
     admin.fx.defs["i-gated"] = def("i-gated", kGatedPlugin, kGatedAction);
     CHECK(admin.sink.Post("/api/v1/workflows/wf-1/execute", R"({"agent_ids":["a1"]})")->status ==
           202);
+}
+
+TEST_CASE("POST /api/v1/workflows/{id}/execute: the precheck answers the two four-eyes reasons by "
+          "cause (403 and a retryable 500 with retry_after_ms 5000), never dispatch_denied (C-2)",
+          "[workflow][twin][rest][security][authorize][four_eyes]") {
+    struct Row {
+        detail::DispatchDenialReason reason;
+        int status;
+        const char* token;
+        bool retryable;
+    };
+    const Row rows[] = {
+        {detail::DispatchDenialReason::SecondPersonRequired, 403, "second_person_required", false},
+        {detail::DispatchDenialReason::FourEyesStateUnknown, 500, "four_eyes_state_unknown", true},
+    };
+    for (const auto& row : rows) {
+        INFO(row.token);
+        Rest r;
+        r.fx.force_denial =
+            detail::DispatchDenial{row.reason, "Infrastructure", authz::Operation::Write};
+        const auto res = r.sink.Post("/api/v1/workflows/wf-1/execute", R"({"agent_ids":["a1"]})");
+        REQUIRE(res);
+        INFO(res->body);
+        CHECK(res->status == row.status);
+        const auto j = body_of(*res);
+        CHECK(at_path(j, "/error/reason") == row.token);
+        if (row.retryable)
+            CHECK(at_path(j, "/error/retry_after_ms") == 5000);
+        else
+            CHECK(at_path(j, "/error/retry_after_ms").is_null());
+        CHECK_FALSE(at_path(j, "/error/remediation").get<std::string>().empty());
+        CHECK_FALSE(r.fx.dispatched_anything());
+        CHECK_FALSE(r.fx.engine_called);
+    }
 }
 
 TEST_CASE("POST /api/v1/workflows/{id}/execute: no step reaching any agent is a 503 with the cause, the "

@@ -1137,7 +1137,12 @@ prepare_workflow_execute(const WorkflowExecutePorts& ports, const WorkflowExecut
                 const bool unclassified =
                     denial.reason == detail::DispatchDenialReason::Unclassified ||
                     denial.reason == detail::DispatchDenialReason::Ambiguous;
-                deny_audit(unclassified ? "step_unclassified" : "dispatch_denied",
+                // A refusal that is not a grant verdict (`second_person_required`,
+                // `four_eyes_state_unknown`) is audited and answered under its own token, never
+                // as a missing grant.
+                const bool grant_verdict = is_grant_verdict(denial.reason);
+                deny_audit(unclassified ? "step_unclassified"
+                                        : (grant_verdict ? "dispatch_denied" : denial_token),
                            (unclassified ? std::string{} : " denial=" + denial_token) +
                                step_detail);
                 if (unclassified)
@@ -1147,11 +1152,16 @@ prepare_workflow_execute(const WorkflowExecutePorts& ports, const WorkflowExecut
                                "step_unclassified"));
                 const auto text = describe_dispatch_denial(denial.reason, def.plugin, def.action,
                                                            denial, DenialSurface::kRest);
-                WorkflowExecuteOutcome o =
-                    refuse(WorkflowExecuteStatus::kDispatchDenied,
-                           "workflow step '" + step.label + "' (" + def.plugin + "." + def.action +
-                               "): " + text.message,
-                           "dispatch_denied");
+                // By class (`zero_reach_denial`): a failed read is a retryable 500 under its own
+                // token, a permission-class refusal a permanent 403 (`dispatch_denied` for a grant
+                // verdict, its own token otherwise).
+                const auto answer = zero_reach_denial(denial.reason);
+                WorkflowExecuteOutcome o = refuse(
+                    answer.retryable ? WorkflowExecuteStatus::kDispatchDeniedRetryable
+                                     : WorkflowExecuteStatus::kDispatchDenied,
+                    "workflow step '" + step.label + "' (" + def.plugin + "." + def.action +
+                        "): " + text.message,
+                    std::string(answer.token), answer.retryable);
                 o.remediation = text.remediation;
                 if (denial.reason == detail::DispatchDenialReason::ApprovalRequired) {
                     // The shared wording advises a supervised token's ticket flow, which is false

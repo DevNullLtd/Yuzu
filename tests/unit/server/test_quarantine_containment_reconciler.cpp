@@ -3410,13 +3410,13 @@ namespace {
 /// (server.cpp `quarantine_replay_dispatch_fn`: a system caller stamped StoredContainmentReplay),
 /// through the real chokepoint over the full production catalogue with four-eyes ENFORCING, and
 /// records the pairs it would refuse. An empty list means every send below would have gone out.
-void judge_under_four_eyes(ReconRig& rig, std::vector<std::string>& refused) {
+void judge_under_four_eyes(ReconRig& rig, std::vector<std::string>& refused,
+                           ApprovalProvenance provenance = ApprovalProvenance::StoredContainmentReplay) {
     static const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
     auto previous = rig.dispatch.on_dispatch;
-    rig.dispatch.on_dispatch = [&rig, &refused, previous] {
+    rig.dispatch.on_dispatch = [&rig, &refused, previous, provenance] {
         const auto& call = rig.dispatch.calls.back();
-        const DispatchCaller caller{.system = true,
-                                    .approval_provenance = ApprovalProvenance::StoredContainmentReplay};
+        const DispatchCaller caller{.system = true, .approval_provenance = provenance};
         const auto decision = yuzu::server::detail::classify_and_authorize_dispatch(
             registry, caller, call.plugin, call.action,
             [](std::string_view, std::string_view, authz::Operation) { return false; },
@@ -3464,9 +3464,54 @@ TEST_CASE("four-eyes enforcing: the reconciler still sends a release it owes",
     CHECK(rig.count_sent("firewall.release") == 1);
 }
 
+// Negative control: the same sends under a system caller that is NOT stamped StoredContainmentReplay
+// are refused while four-eyes enforces, so the two cases above pass because of the stamp and not
+// because the judge admits every system caller.
+TEST_CASE("four-eyes enforcing: an unstamped system caller is refused the same containment sends",
+          "[pg][quarantine][reconciler][four_eyes]") {
+    RECON_RIG(rig);
+    std::vector<std::string> refused;
+    judge_under_four_eyes(rig, refused, ApprovalProvenance::None);
+    rig.quarantine();
+    rig.run(2);
+    REQUIRE_FALSE(rig.dispatch.calls.empty());
+    CHECK(rig.sent().front() == "firewall.quarantine");
+    REQUIRE_FALSE(refused.empty());
+    CHECK(refused.front() == "firewall.quarantine");
+}
+
 #undef RECON_RIG
 
 // ── Cases that need no rig ────────────────────────────────────────────────────
+
+// The replay stamp admits exactly the closed firewall containment set (quarantine, release,
+// quarantine_allow) for a SYSTEM caller while four-eyes enforces, and nothing else: an unstamped
+// system caller and a stamped OPERATOR caller are both refused on every one of them.
+TEST_CASE("four-eyes enforcing: the stored-containment replay admits the whole closed firewall set "
+          "(quarantine_allow included) and only for a stamped system caller",
+          "[quarantine][reconciler][four_eyes]") {
+    static const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    const auto allow_all = [](std::string_view, std::string_view, authz::Operation) { return true; };
+    const DispatchCaller stamped{.system = true,
+                                 .approval_provenance = ApprovalProvenance::StoredContainmentReplay};
+    const DispatchCaller unstamped{.system = true};
+    const DispatchCaller operator_stamped{
+        .principal = "alice",
+        .principal_is_admin = true,
+        .approval_provenance = ApprovalProvenance::StoredContainmentReplay};
+    for (const char* action : {"quarantine", "release", "quarantine_allow"}) {
+        INFO(action);
+        CHECK(yuzu::server::detail::classify_and_authorize_dispatch(
+                  registry, stamped, "firewall", action, allow_all, nullptr, FourEyesMode::Enforcing)
+                  .has_value());
+        for (const auto* caller : {&unstamped, &operator_stamped}) {
+            const auto r = yuzu::server::detail::classify_and_authorize_dispatch(
+                registry, *caller, "firewall", action, allow_all, nullptr, FourEyesMode::Enforcing);
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error().reason == yuzu::server::detail::DispatchDenialReason::SecondPersonRequired);
+        }
+    }
+}
 
 TEST_CASE("QuarantineContainmentReconciler::seed_metrics: every series exists at 0 before the first tick, "
           "every result label is present, and the last-tick gauge starts at boot time",

@@ -41,6 +41,8 @@ struct HttpShape {
         return {500, false};
     case S::kStoreFailed:
         return {503, true};
+    case S::kDispatchDeniedRetryable: // a read failed (the four-eyes state): the same 500 a send-time refusal gives
+        return {500, true};
     case S::kWorkflowNotFound:
     case S::kDestructiveNoVisibleTarget:
         return {404, false};

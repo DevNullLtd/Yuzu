@@ -255,6 +255,66 @@ TEST_CASE("four-eyes: named pairs from the plan", "[server][dispatch][four_eyes]
     }
 }
 
+TEST_CASE("four-eyes: StoredContainmentReplay is never approval provenance for an OPERATOR caller on a "
+          "gated row, in either mode",
+          "[server][dispatch][four_eyes]") {
+    // An operator who is not an administrator and carries the replay marker is judged as if it
+    // carried no approval: the gate still asks for one (ApprovalRequired) while four-eyes is off,
+    // and the row is refused while it is enforcing (the in-scope reason, else the gate's own).
+    std::size_t admin_or_approval = 0, always_approval = 0;
+    for (const auto& row : all_rows()) {
+        if (row.system_reserved ||
+            (row.execute_gate != ExecuteGate::AdminOrApproval &&
+             row.execute_gate != ExecuteGate::AlwaysApproval))
+            continue;
+        (row.execute_gate == ExecuteGate::AdminOrApproval ? admin_or_approval : always_approval)++;
+        INFO(row.plugin << "." << row.action);
+        const DispatchCaller operator_with_marker{
+            .principal = "alice",
+            .principal_is_admin = false,
+            .approval_provenance = ApprovalProvenance::StoredContainmentReplay};
+        const auto off = classify_and_authorize_dispatch(registry(), operator_with_marker,
+                                                         row.plugin, row.action, always_allow,
+                                                         nullptr, FourEyesMode::NotEnforcing);
+        REQUIRE_FALSE(off.has_value());
+        CHECK(off.error().reason == DispatchDenialReason::ApprovalRequired);
+        const auto on = classify_and_authorize_dispatch(registry(), operator_with_marker,
+                                                        row.plugin, row.action, always_allow,
+                                                        nullptr, FourEyesMode::Enforcing);
+        REQUIRE_FALSE(on.has_value());
+        CHECK(on.error().reason == (requires_second_person(row)
+                                        ? DispatchDenialReason::SecondPersonRequired
+                                        : DispatchDenialReason::ApprovalRequired));
+    }
+    CHECK(admin_or_approval > 0);
+    // No operator-reachable catalogue row carries AlwaysApproval today, so that arm is a pin for the
+    // day one does: the loop above judges it the same way and nothing here needs one to exist.
+    (void)always_approval;
+}
+
+TEST_CASE("four-eyes: RBAC is judged first, so an operator without the grant gets forbidden, never "
+          "second_person_required",
+          "[server][dispatch][four_eyes]") {
+    const auto deny_all = [](std::string_view, std::string_view, authz::Operation) { return false; };
+    std::size_t checked = 0;
+    for (const auto mode : {FourEyesMode::Enforcing, FourEyesMode::StateUnknown}) {
+        for (const auto& row : all_rows()) {
+            if (!requires_second_person(row))
+                continue;
+            for (const bool admin : {false, true}) {
+                const DispatchCaller op{.principal = "alice", .principal_is_admin = admin};
+                INFO(row.plugin << "." << row.action << " admin=" << admin);
+                const auto r = classify_and_authorize_dispatch(registry(), op, row.plugin,
+                                                               row.action, deny_all, nullptr, mode);
+                REQUIRE_FALSE(r.has_value());
+                CHECK(r.error().reason == DispatchDenialReason::Forbidden);
+                ++checked;
+            }
+        }
+    }
+    CHECK(checked == 2 * 49 * 2);
+}
+
 TEST_CASE("four-eyes: a gated read (file_search.search) answers as today, continuation included",
           "[server][dispatch][four_eyes]") {
     const std::unordered_map<std::string, std::string> with_cursor{{"cursor", "fs1.x"}};
