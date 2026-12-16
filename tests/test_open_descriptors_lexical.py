@@ -164,6 +164,15 @@ WIN_FACTORY = re.compile(r"\blane\s*\.\s*ask\s*\(\s*key\s*,\s*kDescriptorProbeSt
 WIN_OBJECT_READ = re.compile(r"\b(?:entry|key)\s*\.\s*object\b")
 WIN_OBJECT_KEY = re.compile(r"\bProbeKey\s+key\s*\{\s*entry\s*\.\s*object\s*,")
 WIN_JOB_OWNS = re.compile(r"\breturn\s+WinProbeJob\s*\{\s*std\s*::\s*move\s*\(\s*duplicate\s*\)\s*,")
+# The job names its duplicate as it takes it, and the name is the member after the duplicate, so it is
+# destroyed before the close.
+WIN_HELD_MADE = re.compile(r"\bmake_unique\s*<\s*HeldProbeHandle\s*>\s*\(\s*g_probe_registry\s*\)")
+WIN_HELD_NAMED = re.compile(
+    r"\bheld\s*->\s*hold\s*\(\s*::\s*GetCurrentProcessId\s*\(\s*\)\s*,\s*reinterpret_cast\s*<\s*std\s*::\s*"
+    r"uintptr_t\s*>\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*\)\s*\)\s*;\s*return\s+WinProbeJob\s*\{\s*std\s*::\s*"
+    r"move\s*\(\s*duplicate\s*\)\s*,\s*std\s*::\s*move\s*\(\s*held\s*\)")
+WIN_HELD_ORDER = re.compile(r"\bKernelHandle\s+duplicate\s*;\s*std\s*::\s*unique_ptr\s*<\s*HeldProbeHandle\s*>\s*"
+                            r"held\s*;")
 WIN_STUCK_FIRST = re.compile(r"\blane\s*\.\s*stuck\s*\(\s*key\s*\).*?\bDuplicateHandle\b", re.S)
 # A handle that was not asked about, or did not answer, reads stalled: never as a described one.
 WIN_STUCK_ANSWER = re.compile(r"\bif\s*\(\s*lane\s*\.\s*stuck\s*\(\s*key\s*\)\s*\)\s*return\s*\{\s*\.stalled"
@@ -223,6 +232,9 @@ def win_findings(win: str) -> list[str]:
     once(WIN_DUPLICATE, "the duplicate has no access, is not inheritable and is owned at once")
     once(WIN_FACTORY, "the duplicate is made by the factory the lane calls")
     once(WIN_JOB_OWNS, "the probe job takes the duplicate")
+    once(WIN_HELD_MADE, "the duplicate's name is in the probe registry")
+    once(WIN_HELD_NAMED, "the duplicate is named before the job takes it")
+    once(WIN_HELD_ORDER, "the duplicate's name is destroyed before its close")
     once(WIN_OBJECT_READ, "the object address is read once")
     once(WIN_OBJECT_KEY, "the object address builds the probe key")
     if not WIN_STUCK_FIRST.search(ident):
@@ -286,6 +298,12 @@ def win_self_check(win: str) -> list[str]:
              "owned at once"),
             ("a job without the duplicate",
              swap("WinProbeJob{std::move(duplicate),", "WinProbeJob{KernelHandle{},"), "takes the duplicate"),
+            ("an unnamed duplicate", swap("held->hold(", "held->skip("), "is named before"),
+            ("a name in another registry",
+             swap("HeldProbeHandle>(g_probe_registry)", "HeldProbeHandle>(other)"), "in the probe registry"),
+            ("a name that outlives the close",
+             swap("KernelHandle duplicate;", "KernelHandle duplicate; int between;"),
+             "destroyed before its close"),
             ("an object address in a log", add("log(entry.object);"), "read once"),
             ("a key's address in a log", add("log(key.object);"), "read once"),
             ("a key without the address", swap("ProbeKey key{entry.object,", "ProbeKey key{0,"),

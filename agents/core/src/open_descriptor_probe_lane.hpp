@@ -17,6 +17,10 @@
  * returns, before the job is destroyed; a retire that lands while the job is being destroyed lists it
  * until that destruction ends. The thread ends by itself and posts nothing; the next ask starts
  * another. The parked count is capped, so a lane never gathers stuck threads without limit.
+ *
+ * A duplicate is itself a handle, of the process that reads. A job names its own in the registry
+ * (HeldProbeHandle), and every lane of that registry reads it as stuck while it is named, so no
+ * listing duplicates or queries a duplicate a probe holds, parked or running.
  */
 
 #include <algorithm>
@@ -79,13 +83,27 @@ public:
         const std::lock_guard lock{mutex_};
         return parked_;
     }
-    /// Whether a listed probe is of the object `key` names. A probe is unlisted before its job
-    /// releases what it holds, unless the retire lands during that release: it then stays listed
-    /// until the job is destroyed.
+    /// Whether a listed probe is of the object `key` names, or `key` is a handle some job holds (the
+    /// same pid and value). A probe is unlisted before its job releases what it holds, unless the
+    /// retire lands during that release: it then stays listed until the job is destroyed.
     [[nodiscard]] bool stuck(const ProbeKey& key) const {
         const std::lock_guard lock{mutex_};
         return std::ranges::any_of(
-            listed_, [&key](const ProbeKey& entry) { return same_stuck_object(entry, key); });
+                   listed_,
+                   [&key](const ProbeKey& entry) { return same_stuck_object(entry, key); }) ||
+               std::ranges::any_of(held_, [&key](const ProbeKey& entry) {
+                   return entry.pid == key.pid && entry.value == key.value;
+               });
+    }
+    /// Names `node`'s one entry as held. The node exists beforehand, so this never allocates.
+    std::list<ProbeKey>::iterator hold(std::list<ProbeKey>& node) noexcept {
+        const std::lock_guard lock{mutex_};
+        held_.splice(held_.end(), node);
+        return std::prev(held_.end());
+    }
+    void forget(std::list<ProbeKey>::iterator entry) noexcept {
+        const std::lock_guard lock{mutex_};
+        held_.erase(entry);
     }
     /// Waits until no lane thread exists or `until` passes; returns how many still do.
     [[nodiscard]] std::size_t wait_idle(std::chrono::steady_clock::time_point until) const {
@@ -124,8 +142,34 @@ private:
     mutable std::mutex mutex_;
     mutable std::condition_variable changed_;
     std::list<ProbeKey> listed_;
+    std::list<ProbeKey> held_; ///< only `pid` and `value` are set
     std::size_t parked_{0};
     std::size_t threads_{0};
+};
+
+/// The name of one duplicate a job holds, for as long as this lives. Built before the duplicate is
+/// made, so naming it never allocates. Its owner destroys it before the duplicate is closed: a value
+/// the OS reuses after the close is never skipped for it.
+class HeldProbeHandle {
+public:
+    explicit HeldProbeHandle(std::shared_ptr<ProbeRegistry> registry)
+        : registry_(std::move(registry)) {}
+    HeldProbeHandle(const HeldProbeHandle&) = delete;
+    HeldProbeHandle& operator=(const HeldProbeHandle&) = delete;
+    ~HeldProbeHandle() {
+        if (entry_)
+            registry_->forget(*entry_);
+    }
+    /// Once: `value` is the handle value in the process `pid`, the one that holds the duplicate.
+    void hold(std::uint32_t pid, std::uint64_t value) noexcept {
+        node_.front() = {.pid = pid, .value = value};
+        entry_ = registry_->hold(node_);
+    }
+
+private:
+    const std::shared_ptr<ProbeRegistry> registry_;
+    std::list<ProbeKey> node_ = std::list<ProbeKey>(1);
+    std::optional<std::list<ProbeKey>::iterator> entry_;
 };
 
 /// One lane thread counted in its registry for as long as this lives.

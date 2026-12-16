@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+using yuzu::agent::detail::HeldProbeHandle;
 using yuzu::agent::detail::ProbeKey;
 using yuzu::agent::detail::ProbeLane;
 using yuzu::agent::detail::ProbeMiss;
@@ -69,6 +70,7 @@ struct FakeJob {
     int block_at{0};
     std::string answer{"answer"};
     std::shared_ptr<Hold> hold{}; ///< keeps the destructor from returning
+    std::unique_ptr<HeldProbeHandle> held{};
 
     explicit FakeJob(std::shared_ptr<Trace> t, std::shared_future<void> g = {}, int at = 0)
         : trace(std::move(t)), gate(std::move(g)), block_at(at) {}
@@ -378,4 +380,45 @@ TEST_CASE("probe lane: a stuck object is skipped by its address, else by its exa
     CHECK_FALSE(lane.stuck(addressed)); // the object is probed again
     CHECK_FALSE(lane.stuck(unaddressed));
     CHECK(lane.ask(addressed, kLong, make_job(trace)));
+}
+
+TEST_CASE("probe lane: a handle some probe holds is stuck until its name is destroyed",
+          "[open_descriptors][bounded_os_call][agent]") {
+    auto registry = std::make_shared<ProbeRegistry>();
+    const ProbeLane<FakeJob> other{registry, 4}; // another listing's lane
+    const ProbeKey own{.object = 0, .pid = 5, .created = 100, .value = 8};
+    {
+        HeldProbeHandle held{registry};
+        CHECK_FALSE(other.stuck(own));
+        held.hold(5, 8);
+        CHECK(other.stuck(own));
+        CHECK(other.stuck({0xFFFF'A801'0000'1000, 5, 100, 8})); // with an address too
+        CHECK_FALSE(other.stuck({0, 5, 100, 12}));
+        CHECK_FALSE(other.stuck({0, 6, 100, 8}));
+    }
+    CHECK_FALSE(other.stuck(own)); // a reuse of the value is asked about
+}
+
+TEST_CASE("probe lane: a parked job's own duplicate is stuck although no address matches",
+          "[open_descriptors][bounded_os_call][agent]") {
+    auto registry = std::make_shared<ProbeRegistry>();
+    std::promise<void> release;
+    // The probe asks about a handle of process 10; its duplicate is handle 8 of process 5.
+    const ProbeKey target{.object = 0, .pid = 10, .created = 100, .value = 4};
+    const ProbeKey duplicate{.object = 0, .pid = 5, .created = 200, .value = 8};
+    {
+        ProbeLane<FakeJob> lane{registry, 4};
+        const std::shared_future<void> gate = release.get_future().share();
+        auto held = std::make_unique<HeldProbeHandle>(registry);
+        REQUIRE_FALSE(lane.ask(target, kStall, [&]() noexcept -> std::optional<FakeJob> {
+            held->hold(5, 8);
+            FakeJob job{std::make_shared<Trace>(), gate, 1};
+            job.held = std::move(held);
+            return job;
+        }));
+        CHECK(lane.stuck(duplicate));
+        release.set_value();
+    }
+    REQUIRE(registry->wait_idle(soon()) == 0);
+    CHECK_FALSE(registry->stuck(duplicate));
 }

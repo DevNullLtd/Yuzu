@@ -7,6 +7,8 @@
  *     nothing else; no privilege is enabled;
  *   - a handle is duplicated once, with no access and not inheritable, only when a probe thread can
  *     take the job that queries it; that job owns the duplicate, so only a probe thread closes it;
+ *   - the job names its duplicate in the registry until just before the close, so no listing
+ *     duplicates or queries a duplicate a probe holds;
  *   - the three queries on a duplicate (device type, standard information, name) are made only by
  *     the probe job, on a probe lane, and stop once that thread is retired;
  *   - a handle snapshot holds kernel object addresses: they are in-memory keys and reach no row,
@@ -319,6 +321,8 @@ bool copy_object_name(const unsigned char (&info)[kNameInfoBytes], std::u16strin
 /// and allocates nothing: the name goes into the capacity the reader reserved.
 struct WinProbeJob {
     KernelHandle duplicate;
+    /// Declared after `duplicate`, so destroyed first: the value is forgotten before it is closed.
+    std::unique_ptr<HeldProbeHandle> held;
     NtApi nt;
     sh::WinFileFacts facts;
 
@@ -359,9 +363,9 @@ struct WinProbeJob {
     }
 };
 
-/// One handle: skipped when it matches a stuck probe, else asked about on the lane, which has the
-/// duplicate made only once a probe thread can take it. Only that thread closes it: a close can
-/// block for as long as the query could.
+/// One handle: skipped when it matches a stuck probe or is a duplicate a probe holds, else asked
+/// about on the lane, which has the duplicate made only once a probe thread can take it. Only that
+/// thread closes it: a close can block for as long as the query could.
 sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, const NtApi& nt,
                                 const sh::WinHandleEntry& entry, std::uint64_t created) {
     const ProbeKey key{entry.object, entry.pid, created, entry.value};
@@ -369,6 +373,7 @@ sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, co
         return {.stalled = true};
     std::u16string name;
     name.reserve(kNameUnits); // here: nothing between the duplicate and its hand-over may throw
+    auto held = std::make_unique<HeldProbeHandle>(g_probe_registry);
     DWORD refused = 0;
     auto answered = lane.ask(
         key, kDescriptorProbeStall, [&]() noexcept -> std::optional<WinProbeJob> {
@@ -381,7 +386,9 @@ sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, co
                 refused = ::GetLastError();
                 return std::nullopt;
             }
-            return WinProbeJob{std::move(duplicate), nt, {.name = std::move(name)}};
+            held->hold(::GetCurrentProcessId(), reinterpret_cast<std::uintptr_t>(duplicate.get()));
+            return WinProbeJob{std::move(duplicate), std::move(held), nt,
+                               {.name = std::move(name)}};
         });
     if (answered)
         return {.facts = std::move(*answered)};

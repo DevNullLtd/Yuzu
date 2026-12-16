@@ -174,6 +174,13 @@ between.
   the same handle). The address is the handle snapshot's: a value reused before it is duplicated (W7)
   lists the probe under the earlier object's address, so another object there can read `stalled` until
   the probe ends, and the stuck one can cost one more thread inside the cap.
+- **Windows: the reader's own duplicates.** A duplicate is a handle of the agent process, so a
+  listing that reads that process meets it. The probe job names its duplicate, by the agent's pid and
+  the handle value, from when it is made until just before it is closed. An entry that names one,
+  parked or still running, in this listing's lane or another's, is not duplicated or queried: it reads
+  `stalled`, so the agent process's outcome is then `partial_enumeration_error`. This holds with or
+  without object addresses. A handle that reuses the value of a duplicate still named when an earlier
+  handle snapshot's entry is checked reads `stalled` in that listing only.
 - **Windows: closing a duplicate can block** for as long as the query on it could (measured: a pipe or
   socket with a read pending after its owner closed, and a share-0 file with a lock waited for, until
   the owner process ended). So a handle is duplicated only once a probe thread can take it, every
@@ -182,8 +189,7 @@ between.
   `stalled`.
 - **Windows: the parked cap is shared.** Once 32 probes are parked, every further handle of every
   process reads `stalled`, in that listing and later ones, until one ends; any local process can keep
-  it there, and on a token that reads object addresses as zero the agent's own parked duplicates add to
-  it. The list still reads `listed`.
+  it there. The list still reads `listed`.
 - **Windows: what a held duplicate changes for its owner** (measured). On a synchronous pipe or socket
   with a read pending, the owner's close call returns at once where it would otherwise wait; the peer
   learns of the close no later. On an overlapped socket the owner's close does not abort a pending
