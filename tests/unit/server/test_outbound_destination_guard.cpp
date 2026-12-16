@@ -403,3 +403,70 @@ TEST_CASE("destination policy: a refusal uses the closed verdict and cause label
     CHECK(std::string{destination_cause(DestinationVerdict::ResolverBusy)} == "destination_resolver_busy");
     CHECK(std::string{vet_resolved_addresses("h.example", kLegacy, {"not-an-address"}).refused_class}.empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// public_only (PR 1.3): the tier of the connection store's destinations.
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("destination policy: public_only allows exactly the public class, for every class value",
+          "[outbound_destination_guard][security]") {
+    using Tier = DestinationPolicy::AddressTier;
+    for (unsigned v = 0; v < 256; ++v) {
+        const auto c = static_cast<oidc_class>(v);
+        INFO(v);
+        CHECK((detail::class_ruling(Tier::PublicOnly, c) == detail::ClassRuling::Allow) ==
+              (c == oidc_class::Public));
+    }
+}
+
+TEST_CASE("destination policy: public_only per class, literal and resolved paths agree",
+          "[outbound_destination_guard][security]") {
+    const auto policy = DestinationPolicy::public_only();
+    CHECK(policy.tier() == DestinationPolicy::AddressTier::PublicOnly);
+    struct Row {
+        const char* addr;
+        const char* label;
+    };
+    const Row refused[] = {{"127.0.0.1", "loopback"},
+                           {"::1", "loopback"},
+                           {"10.0.0.5", "private"},
+                           {"172.16.0.1", "private"},
+                           {"192.168.0.1", "private"},
+                           {"100.64.0.1", "carrier-grade-nat"},
+                           {"fd00::1", "unique-local"},
+                           {"192.0.2.1", "non-global"},
+                           {"64:ff9b:1::a00:5", "non-global"},
+                           {"::ffff:10.0.0.5", "private"},
+                           {"64:ff9b::a00:5", "private"},
+                           {"2002:a00:5::", "private"},
+                           {"169.254.169.254", "link-local"},
+                           {"168.63.129.16", "cloud-metadata"},
+                           {"0.0.0.0", "unspecified"},
+                           {"224.0.0.1", "multicast"},
+                           {"240.0.0.1", "reserved"}};
+    for (const auto& r : refused) {
+        const auto cls = yuzu::server::oidc::egress::classify_literal(r.addr);
+        REQUIRE(cls.has_value());
+        check_both(policy, r.addr, kRefused, yuzu::server::oidc::egress::class_name(*cls));
+    }
+    for (const char* good : {"93.184.216.34", "2606:4700::1111", "::ffff:93.184.216.34"})
+        check_both(policy, good, kAllow);
+}
+
+TEST_CASE("destination policy: public_only refuses a name with any private answer",
+          "[outbound_destination_guard][security]") {
+    const auto policy = DestinationPolicy::public_only();
+    const auto verdict = [&](const std::vector<std::string>& addrs) {
+        auto lookup = [addrs](const std::string&) {
+            return answer(addrs);
+        };
+        return vet_delivery_destination("https://m.example/x", policy, std::chrono::seconds(1),
+                                        lookup)
+            .verdict;
+    };
+    CHECK(verdict({"93.184.216.34"}) == kAllow);
+    CHECK(verdict({"10.0.0.7"}) == kRefused);
+    CHECK(verdict({"93.184.216.34", "10.0.0.7"}) == kRefused);
+    CHECK(verdict({"127.0.0.1", "93.184.216.34"}) == kRefused);
+    CHECK(vet_delivery_destination("https://10.0.0.7/x", policy).verdict == kRefused);
+}
