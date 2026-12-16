@@ -41308,6 +41308,60 @@ TEST_CASE("MCP search_agents_by_tag: the published key and value bounds are enfo
     }
 }
 
+TEST_CASE("MCP search_agents_by_tag: a non-string key or value is refused, never read as empty",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response&, const std::string&,
+                                   const std::string&) -> yuzu::server::authz::FleetReadGate {
+        return {true, std::nullopt};
+    };
+    ts.start();
+
+    const auto call_args = [&](const nlohmann::json& args) {
+        ts.audit_log.clear();
+        return ts.call(nlohmann::json({{"jsonrpc", "2.0"},
+                                       {"method", "tools/call"},
+                                       {"id", 7004},
+                                       {"params", {{"name", "search_agents_by_tag"},
+                                                   {"arguments", args}}}})
+                           .dump());
+    };
+    const auto expect_refused = [&](const nlohmann::json& args) {
+        auto res = call_args(args);
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(res->body.find("agent-") == std::string::npos);
+        CHECK_FALSE(wrote_search_tag_audit(ts.audit_log));
+    };
+
+    SECTION("a non-string value would have meant every agent holding the key") {
+        expect_refused({{"key", "role"}, {"value", 5}});
+        expect_refused({{"key", "role"}, {"value", nullptr}});
+        expect_refused({{"key", "role"}, {"value", {{"a", 1}}}});
+        expect_refused({{"key", "role"}, {"value", nlohmann::json::array()}});
+    }
+    SECTION("a missing or non-string key is refused") {
+        expect_refused(nlohmann::json::object());
+        expect_refused({{"value", "web"}});
+        expect_refused({{"key", 5}});
+        expect_refused({{"key", nullptr}});
+    }
+    SECTION("an omitted value and a string value are still served") {
+        auto res = call_args({{"key", "role"}});
+        REQUIRE(res);
+        CHECK(search_tag_ids(res).size() == 4);
+        res = call_args({{"key", "role"}, {"value", ""}});
+        REQUIRE(res);
+        CHECK(search_tag_ids(res).size() == 4);
+    }
+}
+
 TEST_CASE("MCP search_agents_by_tag: a denying gate answers before an unsafe key is judged",
           "[pg][mcp][integration][tag][confinement]") {
     yuzu::test::TagStorePg tag_bundle;

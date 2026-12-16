@@ -39,7 +39,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **New operation.** `POST /api/v1/tags/query` is `postTagsQuery`, typed, and no existing `operationId` changed, so a generated client only gains one method. It returns the complete list of matching agents the caller may see (field `agents`; the MCP tool names the list `agent_ids`), with no paging, no cap and no truncation flag, in no defined order. A confined caller's empty list does not show that the tag is absent fleet-wide. See [the REST API reference](rest-api.md#post-apiv1tagsquery).
 
-**Also.** The MCP tool `search_agents_by_tag` now enforces the bounds its input schema advertised: a `key` over 64 bytes, a `value` over 448 bytes, or a byte below `0x20` in either is refused with `-32602` (before, the schema said `maxLength` but the handler accepted any size). A confined result is the object `{agent_ids, scope_basis}` in the text content where an unconfined one stays the bare array.
+**Also.** The MCP tool `search_agents_by_tag` now enforces the bounds its input schema advertised: a `key` over 64 bytes, a `value` over 448 bytes, or a byte below `0x20` in either is refused with `-32602` (before, the schema said `maxLength` but the handler accepted any size), and so is a missing or non-string `key` or a present non-string `value` (`null` included), which used to be read as an empty string and, for `value`, meant every agent holding the key. A confined result is the object `{agent_ids, scope_basis}` in the text content where an unconfined one stays the bare array.
 
 ## Behaviour change: an agent that stays behind the Guardian policy is re-pushed less often (#5612)
 
