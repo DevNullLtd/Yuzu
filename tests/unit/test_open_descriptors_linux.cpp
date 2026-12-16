@@ -1003,3 +1003,18 @@ TEST_CASE("a stat call that fails for another cause is an error and the walk goe
     CHECK(p.error == EIO);
     CHECK(numbers(p) == std::vector<std::uint64_t>{4});
 }
+
+// ── the model fields the Windows listing fills ──────────────────────────────
+
+TEST_CASE("the endpoint states keep their numbers and the per-process Windows fields start empty",
+          "[open_descriptors][agent]") {
+    static_assert(static_cast<int>(EndpointState::none) == 0);
+    static_assert(static_cast<int>(EndpointState::joined) == 1);
+    static_assert(static_cast<int>(EndpointState::not_ip) == 2);
+    static_assert(static_cast<int>(EndpointState::not_in_tables) == 3);
+    static_assert(static_cast<int>(EndpointState::unavailable) == 4);
+    static_assert(static_cast<int>(EndpointState::pid_only) == 5);
+    const ProcessDescriptors process;
+    CHECK(process.pid_endpoints.empty());
+    CHECK(process.stalled == 0);
+}

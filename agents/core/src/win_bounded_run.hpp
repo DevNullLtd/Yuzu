@@ -64,7 +64,7 @@ template <typename Result, typename Fn>
 Result run_bounded_read(SingleFlightSlot& slot, std::chrono::milliseconds deadline,
                         std::string_view what, Fn fn) {
     auto flight = ::yuzu::agent::detail::bounded_single_flight(
-        slot, deadline, SlotWait::within_deadline, std::move(fn),
+        slot, deadline, SlotWait::within_deadline, std::move(fn), /*give_up=*/nullptr,
         LateReturnLog{std::string(what), std::chrono::steady_clock::now()});
     Result out = flight.value ? std::move(*flight.value) : Result{};
     out.status = flight.status;

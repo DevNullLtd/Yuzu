@@ -25,6 +25,7 @@
  * template taking the slot by reference: production binds agent-core's slots, tests bind their own.
  */
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -131,12 +132,15 @@ struct NoLateReturn {
 
 /// Runs `fn` on a detached worker, one at a time per `slot`, and gives the caller its thread back
 /// within `deadline`, which covers the wait for the slot and the call together. `fn` must own
-/// everything it touches (it can outlive this frame), and `slot` must outlive it. `on_late` is
-/// called on the worker, once, when the call returns after the caller gave up on it (the slot was
-/// abandoned): it owns everything it touches, as `fn` does, and does not throw.
+/// everything it touches (it can outlive this frame), and `slot` must outlive it. `give_up` (may be
+/// null) is a stop flag: once set, the wait for the call ends within yuzu::shared::kGiveUpGrace and the
+/// call reads TimedOut (bounded_wait.hpp). `on_late` is called on the worker, once, when the call returns
+/// after the caller gave up on it, at the deadline or on the flag (the slot was abandoned): it owns
+/// everything it touches, as `fn` does, and does not throw.
 template <typename Fn, typename OnLate = NoLateReturn>
 auto bounded_single_flight(SingleFlightSlot& slot, std::chrono::milliseconds deadline,
-                           SlotWait wait, Fn fn, OnLate on_late = {})
+                           SlotWait wait, Fn fn, const std::atomic<bool>* give_up = nullptr,
+                           OnLate on_late = {})
     -> BoundedFlight<std::invoke_result_t<Fn&>> {
 #if defined(YUZU_AGENT_CORE_CONSUMER) && !defined(YUZU_BOUNDED_DRIVER_TEST_IMAGE)
     // A plugin image can be unloaded under the detached worker running its code.
@@ -183,7 +187,7 @@ auto bounded_single_flight(SingleFlightSlot& slot, std::chrono::milliseconds dea
         } releaser{slot, on_late};
         return fn();
     };
-    auto r = yuzu::shared::bounded_call_ex(remaining, std::move(worker));
+    auto r = yuzu::shared::bounded_call_ex(remaining, std::move(worker), give_up);
     switch (r.status) {
     case yuzu::shared::BoundedCallStatus::Completed:
         out.status = BoundedStatus::Completed;

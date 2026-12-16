@@ -398,6 +398,26 @@ TEST_CASE("a caller queued behind a call that times out is answered Abandoned",
     CHECK(recovers(slot));
 }
 
+TEST_CASE("a set give_up flag ends the wait for a stalled call long before its deadline",
+          "[bounded_os_call][agent]") {
+    static yuzu::agent::SingleFlightSlot slot;
+    Gate gate;
+    const yuzu::test::ScopeExit open_gate{[&] { gate.open(); }};
+    const std::atomic<bool> stop{true};
+    yuzu::test::must_return_within(20s, "the given-up call", [&] {
+        const auto r = yuzu::agent::detail::bounded_single_flight(
+            slot, std::chrono::minutes{10}, yuzu::agent::SlotWait::none,
+            [opened = gate.opened] {
+                opened.wait();
+                return 1;
+            },
+            &stop);
+        CHECK(r.status == yuzu::agent::BoundedStatus::TimedOut);
+        CHECK_FALSE(r.value);
+    });
+    CHECK(slot.try_acquire().result == yuzu::agent::SingleFlightSlot::Acquire::abandoned);
+}
+
 TEST_CASE("a Rejected admission leaves the slot free", "[bounded_os_call][agent]") {
     using yuzu::shared::detail::g_outstanding_bounded_calls;
     using yuzu::shared::detail::kMaxOutstandingBoundedCalls;
@@ -566,7 +586,7 @@ TEST_CASE("the late-return hook runs once for a worker that returns after its ca
                 opened.wait();
                 return 1;
             },
-            on_late);
+            /*give_up=*/nullptr, on_late);
     });
     CHECK(first.status == BoundedStatus::TimedOut);
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
@@ -578,7 +598,7 @@ TEST_CASE("the late-return hook runs once for a worker that returns after its ca
     CHECK(late->load() == 1);
 
     // a worker that answers in time never calls it
-    const auto timely = bounded_single_flight(slot, 5000ms, SlotWait::within_deadline, [] { return 2; }, on_late);
+    const auto timely = bounded_single_flight(slot, 5000ms, SlotWait::within_deadline, [] { return 2; }, /*give_up=*/nullptr, on_late);
     CHECK(timely.status == BoundedStatus::Completed);
     CHECK(late->load() == 1);
 }
