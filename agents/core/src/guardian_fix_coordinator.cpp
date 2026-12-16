@@ -158,6 +158,7 @@ struct Rule {
     std::uint64_t job{0};          ///< the write in flight for this generation, or 0
     bool dirty{false};             ///< drift seen while that write was in flight
     bool waiting{false};           ///< refused admission; recheck when any write finishes
+    bool refused{false};           ///< behind a call not yet complete; outlives `waiting`
     Stall stall{Stall::None};      ///< the held report; a write's own is kept on its Job
     bool stall_stored{false};      ///< it reached the outbox, so release sends the verdict again
     bool act_on_next_drift{false}; ///< sticky: survives Unknown and a lost pass
@@ -496,7 +497,16 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     }
 
     /// Under state_mu.
-    void drop_stall_report(const Job& j) noexcept { erase_stall(j.rule_id, j.generation); }
+    void drop_stall_report(const Job& j) noexcept {
+        if (erase_stall(j.rule_id, j.generation) == 0)
+            return;
+        // It may have been the report of the rule held behind another call: owed again,
+        // and release_held() clears that if nothing holds the rule any more.
+        if (const auto it = rules.find(j.rule_id); it != rules.end() &&
+                                                   it->second.generation == j.generation &&
+                                                   it->second.stall == Stall::Said)
+            it->second.stall = Stall::Owed;
+    }
 
     [[nodiscard]] static IoClass class_of(const Rule& r) {
         return r.assertion.kind == AssertionKind::RegistryEquals ? IoClass::Registry
@@ -522,8 +532,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     }
 
     /// Under state_mu.
-    void erase_stall(const std::string& rule_id, std::uint64_t generation) noexcept {
-        std::erase_if(pending, [&](const Record& rec) {
+    std::size_t erase_stall(const std::string& rule_id, std::uint64_t generation) noexcept {
+        return std::erase_if(pending, [&](const Record& rec) {
             return rec.stalled && rec.rule_id == rule_id && rec.generation == generation;
         });
     }
@@ -607,6 +617,13 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         }
     }
 
+    /// A job on this target whose pass is not complete, returned or not. Under state_mu.
+    [[nodiscard]] bool tracked(IoClass cls, const std::string& target) const {
+        return std::any_of(jobs.begin(), jobs.end(), [&](const auto& e) {
+            return e.second.cls == cls && e.second.target == target;
+        });
+    }
+
     /// A write of this target has not come back, whichever path started it. Under state_mu.
     [[nodiscard]] bool write_out(IoClass cls, const std::string& target) const {
         return std::any_of(jobs.begin(), jobs.end(), [&](const auto& e) {
@@ -646,6 +663,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             // thread) holds the key. Writes of this pass are all back.
             if (write_out(cls, r.target) || rule_writing(rule_id)) {
                 r.waiting = true;
+                r.refused = true;
                 r.act_on_next_drift = true;
                 note_held(rule_id, r);
                 return 0;
@@ -1083,6 +1101,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         if (enabled.load() && (busy_keys.contains({cls, r.target}) || write_out(cls, r.target) ||
                                rule_writing(s.rule_id))) {
             r.waiting = true;
+            r.refused = true;
             r.act_on_next_drift = true;
             alert_if_due(s);
             note_held(s.rule_id, r);
@@ -1110,6 +1129,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
 
     /// May this rule write now? Sets the wake a refusal needs.
     bool admit(const std::string& rule_id, Rule& r, TimePoint now) {
+        r.refused = false; // asked only of a rule nothing holds back
         if (!enabled.load()) {
             r.act_on_next_drift = true;
             return false;
@@ -1329,6 +1349,9 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             } catch (...) {}
         }
         for (auto& [rule_id, other] : rules) {
+            // The refusal stands while any call on the target is still tracked.
+            if (other.refused && !tracked(class_of(other), other.target))
+                other.refused = false;
             if (other.waiting) {
                 other.waiting = false;
                 post_recheck(other.key);
@@ -1351,7 +1374,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             // generation of the job's own rule is marked too.
             for (auto& [rule_id, r] : rules)
                 // Not one that has read compliant since: `dirty` outlives that verdict.
-                if ((r.waiting || r.dirty) && r.last_verdict != ComplianceVerdict::Compliant &&
+                if ((r.refused || r.dirty) && r.last_verdict != ComplianceVerdict::Compliant &&
                     r.stall == Stall::None && class_of(r) == j.cls && r.target == j.target &&
                     !own_unreturned(rule_id, r.generation))
                     r.stall = Stall::Owed;

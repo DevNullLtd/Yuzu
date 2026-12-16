@@ -23,8 +23,11 @@
  * IFixPort::report_stalled. So is each rule refused a write behind a call that is past its
  * deadline (an edited generation of the same rule, a sibling rule of the key): that rule
  * is not fixed either, and nothing else says why. A call that is back but whose pass is not
- * still holds the key. While a rule is held, its report is made again after any later
- * drift or result record, so "errored" stays the server's last word; a compliant verdict
+ * still holds the key,
+ * except that an event on another spelling of the same registry path has its own thread and
+ * can still write it, after which new drifts of the key are no longer refused. While a rule
+ * is held, its report is made again after
+ * any later drift or result record, so "errored" stays the server's last word; a compliant verdict
  * ends it. When the hold ends, a rule whose report was stored has its verdict sent again.
  * Those reports are not counted in stalled_writes(), which counts writes. A key whose
  * thread has been busy 5 s is no longer given its events, and one already waiting
