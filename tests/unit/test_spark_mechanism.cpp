@@ -30392,13 +30392,15 @@ TEST_CASE("Registry spark (real mechanism): a target created between a moved-she
 
 // #9604, the staged re-arm fails: the shelter moved, the verdict staged the re-arm, and the
 // re-arm's probe throws once. The watch takes the ordinary backend retry: one fault, no retry
-// inside the backoff, one recovery onto the surviving ancestor, and the target's appearance
-// still fires once. An Ancestor watch reports coverage None until the target is committed.
+// inside the backoff and one recovery. The target is created after the fault and before the
+// retry starts, so only the appearance bit carried over from the failed re-arm can report it,
+// and it fires once. An Ancestor watch reports coverage None until the target is committed.
 // The hook counts matching calls from the apply that enables verification: call 1 is the
 // verification, call 2 the re-arm it stages, call 3 the retry. It is passed again at the later
 // apply, because applying controls without a hook clears it.
-// Mutation pinned: fail_backend_locked with `w.next_retry_at = Clock::now()` -> the retry runs
-// inside the backoff.
+// Mutations pinned: fail_backend_locked with `w.next_retry_at = Clock::now()` -> the retry runs
+// inside the backoff; fail_backend_locked clearing `w.rearm_from_ancestor` -> the retry commits
+// the target and reports nothing.
 TEST_CASE("Registry spark (real mechanism): a failed re-arm staged by a moved-shelter verdict "
           "faults once, retries after the backoff and still reports the appearance (#9604)",
           "[spark][mechanism][windows][5719][9604]") {
@@ -30439,8 +30441,13 @@ TEST_CASE("Registry spark (real mechanism): a failed re-arm staged by a moved-sh
     REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     h.apply(ctl(60s, true)); // no further verification; the hook stays for the retry
     CHECK(first_fault_reason(h) == "registry probe threw");
-    REQUIRE(eventually([&] { return committed_names(h, 0, rig.s); }, kDeafBound));
+    const auto fired0 = h.fired(0);
+    REQUIRE(rig.create_target());
+    // The retry has not started, so it is the first probe that can see the target.
+    REQUIRE(calls->matching.load(std::memory_order_acquire) == 2);
+    REQUIRE(eventually([&] { return h.fired(0) > fired0; }, kDeafBound));
     REQUIRE(eventually([&] { return recovered_events(h) >= 1; }, kDeafBound));
+    CHECK(eventually([&] { return committed_names(h, 0, rig.target); }, kDeafBound));
     const auto failed_at = calls->failed_at.load(std::memory_order_acquire);
     const auto retried_at = calls->retried_at.load(std::memory_order_acquire);
     REQUIRE(failed_at != 0);
@@ -30450,10 +30457,6 @@ TEST_CASE("Registry spark (real mechanism): a failed re-arm staged by a moved-sh
     CHECK(faulted_events(h) == 1);
     CHECK(recovered_events(h) == 1);
     CHECK(h.counters().verify_ancestor_recommitted == 1);
-
-    const auto fired0 = h.fired(0);
-    REQUIRE(rig.create_target());
-    REQUIRE(eventually([&] { return h.fired(0) > fired0; }, kDeafBound));
     CHECK(eventually(
         [&] { return deaf_coverage(h.engine, h.subs[0]) == SparkCoverage::Notification; },
         kDeafBound));
@@ -30954,6 +30957,7 @@ TEST_CASE("Registry spark (real mechanism): a shelter constrained at establishme
     require_deny_refuses_notify(rig.b, "the deny ACE on the key below the shelter");
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.health_grace = 30000ms; // the staged re-arm must not trip the grace fault: not under test
         c.chain = false; // pre-chain oracle (A-6c audit)
         c.warn_holdoff = 0ms; // a new refusal episode on the same watch must warn again (#8848: W24)
         c.caller_wait_budget = 5000ms; // the first commit is made inside watch()
