@@ -29,7 +29,8 @@ inline void register_four_eyes_options(CLI::App& app, Config& cfg) {
                  "PREVIEW, do not enable in production. Require a second person's approval for "
                  "every action that changes a device. This build has no way to approve one yet, "
                  "so with this on every such action is refused, except three system pushes "
-                 "(__guard__.push_rules, asset_tags.sync, __sync__.settings; see "
+                 "(__guard__.push_rules, asset_tags.sync, __sync__.settings) and the "
+                 "re-apply of a device quarantine the server has already stored (see "
                  "docs/user-manual/four-eyes.md). Turning it on is recorded in the "
                  "database; a later start without it refuses to start unless "
                  "--four-eyes-acknowledge-disable is also given.")

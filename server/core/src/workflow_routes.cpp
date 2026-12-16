@@ -4242,7 +4242,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                            {"message", text.message},
                            {"remediation", text.remediation},
                            {"reason", std::string(detail::to_string(build_denial->reason))},
-                           {"retry_after_ms", internal ? nlohmann::json(5000) : nlohmann::json(nullptr)},
+                           {"retry_after_ms", internal ? nlohmann::json(kRetryableDenialRetryAfterMs) : nlohmann::json(nullptr)},
                            {"correlation_id", detail::ensure_correlation_id(res)}}},
                          {"meta", {{"api_version", "v1"}}}})
                         .dump(),

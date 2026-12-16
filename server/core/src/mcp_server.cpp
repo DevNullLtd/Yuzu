@@ -3629,7 +3629,7 @@ static const ToolDef kTools[] = {
      "remediation: secret_not_configured (the secret reference names no configured secret, a "
      "caller mistake), secret_not_utf8 (the stored secret is not valid UTF-8 text), "
      "secret_unavailable, and unclassified or ambiguous (the action left the catalogue between "
-     "the check and the send); of these four only secret_unavailable is retryable. The two "
+     "the check and the send); of these, only secret_unavailable is retryable. The two "
      "four-eyes reasons, second_person_required (four-eyes is enforcing and the action changes a "
      "device; no grant lifts it; permanent) and four_eyes_state_unknown (the server could not "
      "read its four-eyes state; transient, retry_after_ms 5000), usually arrive earlier as the "
@@ -3692,7 +3692,10 @@ static const ToolDef kTools[] = {
      "(plugin,action). Mirrors POST /api/v1/bundles. Requires Execution:Execute. A "
      "service-scoped token is also held to its ITServiceOwner ceiling for Execution:Execute and for every "
      "step; one step outside it refuses the whole call before anything is sent (-32003), so this "
-     "tool is not a way around a token's ceiling.",
+     "tool is not a way around a token's ceiling. While four-eyes is enforcing, a step that "
+     "changes a device refuses the whole call and nothing is sent: second_person_required "
+     "(-32003, permanent; no grant lifts it) or, when the server could not read its four-eyes "
+     "state, four_eyes_state_unknown (-32603, retry_after_ms 5000); data.reason names which.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"description":"The single target device — a bundle targets one device"},)j"
      R"j("steps":{"type":"array","minItems":1,"maxItems":32,"description":"1-32 plugin actions to fan out","items":{"type":"object","properties":{)j"
@@ -4271,7 +4274,10 @@ static const ToolDef kTools[] = {
      "gateway-attached agent the frame is only queued; confirming isolation requires a follow-up "
      "firewall.quarantine_status read returning status|active. The whitelist is at most 32 bare "
      "IPv4 or IPv6 addresses. A record whose release was requested reads status releasing; a "
-     "call on it is refused until the device confirms the release.",
+     "call on it is refused until the device confirms the release. While four-eyes is "
+     "enforcing, the call is refused before any record is written: second_person_required "
+     "(-32003, permanent; no grant lifts it) or, when the server could not read its four-eyes "
+     "state, four_eyes_state_unknown (-32603, retry_after_ms 5000); data.reason names which.",
      R"j({"type":"object","properties":{)j"
      // #2444 item 1: mirror the handler's own limits so an oversized/off-charset
      // reason or whitelist is refused by schema instead of burning an
