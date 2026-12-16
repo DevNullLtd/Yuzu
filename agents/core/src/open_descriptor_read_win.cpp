@@ -33,6 +33,7 @@
 
 #include "guard_win_handle.hpp"
 #include "open_descriptor_probe_lane.hpp"
+#include "open_descriptor_read_seam.hpp"
 
 #include <yuzu/agent/open_descriptor_read.hpp> // kOpenDescriptorsDeadline
 
@@ -434,5 +435,13 @@ read_windows_descriptors(std::optional<std::uint32_t> only,
 }
 
 } // namespace yuzu::agent::detail
+
+namespace yuzu::agent {
+
+std::size_t parked_descriptor_probes_for_test(std::chrono::milliseconds wait) {
+    return detail::g_probe_registry->wait_idle(std::chrono::steady_clock::now() + wait);
+}
+
+} // namespace yuzu::agent
 
 #endif // _WIN32
