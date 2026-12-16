@@ -508,7 +508,10 @@ TEST_CASE("bounded store: a lock wait lasts busy_timeout_ms and answers SQLITE_B
     BoundedStore brief = scratch.opened(path, {.busy_timeout_ms = 50});
     ok(store, "CREATE TABLE t(v)");
     WriteLock lock{path};
-    const StoreResult short_wait = run(brief, "INSERT INTO t VALUES(1)");
+    StoreResult short_wait;
+    must_return_within(kHung, "exec with a short busy timeout and a long deadline", [&] {
+        short_wait = brief.exec("INSERT INTO t VALUES(1)", {}, kAll, 1h);
+    });
     CHECK(short_wait.status == BoundedStatus::Completed);
     CHECK(short_wait.sqlite_rc == SQLITE_BUSY);
     // A lock released during the wait lets the statement through.
@@ -585,7 +588,7 @@ TEST_CASE("bounded store: only close() checkpoints; a stop or destruction leaves
                 store.request_stop(); // idle: no call is running
         }
         REQUIRE(exited(30s));
-        CHECK(std::filesystem::exists(scratch.root / (std::string{name} + "-wal")));
+        CHECK(std::filesystem::file_size(scratch.root / (std::string{name} + "-wal")) > 0);
     }
 }
 
@@ -611,7 +614,8 @@ TEST_CASE("bounded store: a close that times out is Abandoned afterwards and lea
         }
         REQUIRE(exited(30s));
     }
-    CHECK(std::filesystem::exists(scratch.root / "a.db-wal"));
+    // A checkpoint would leave the file in place but empty.
+    CHECK(std::filesystem::file_size(scratch.root / "a.db-wal") > 0);
 }
 
 TEST_CASE("bounded store: open and close keep their deadlines", "[bounded_store][agent]") {
