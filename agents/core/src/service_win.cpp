@@ -123,7 +123,7 @@ DWORD WINAPI handler_ex(DWORD control, DWORD /*event_type*/, LPVOID /*event_data
         // the SCM's patience in a worst case.
         //
         // That margin is for ONE watchdog. AgentImpl::stop() and run()'s teardown ScopeExit
-        // each arm their own, independently-budgeted 20s watchdog, and in the worst case the
+        // (and run()'s inline final-teardown block before it) each arm their own, independently-budgeted 20s watchdog, and in the worst case the
         // two compose SEQUENTIALLY in wall-clock time (agent.cpp's kShutdownDeadlineGrace
         // comment has the exact call-graph reasoning) - up to ~40s total, past this 30s hint,
         // with neither individual watchdog firing (external review, PR #3737). In that specific
