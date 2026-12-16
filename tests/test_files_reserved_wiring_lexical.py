@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lexical pin: the filesystem plugin's reserved-path decision (path_is_reserved_unguarded) keeps
+"""Lexical pin: the files plugin's reserved-path decision (path_is_reserved_unguarded) keeps
 its NUL refusal, its POSIX /dev/fd refusal, its macOS /.vol/ refusal and its per-decision
 re-resolution of the reserved set. These rules cannot be driven through the plugin seam on Linux
 (a NUL is truncated before the plugin; /.vol and macOS /dev/fd do not exist here), so a deleted call
@@ -11,13 +11,51 @@ It also pins the /proc link legs (#8072): the caller's spelling is judged before
 `path_is_reserved_unguarded`, `validate_path_impl` and `validate_path_or_parent_impl`, the
 magic-link probe runs after the existing existence check, and `ioc` judges the same spelling before
 its mount judge and probes after it. A resolved /proc link answers as its target, so no runtime test
-of the resolved path can notice a deleted call."""
+of the resolved path can notice a deleted call.
+
+It pins that every dispatched action reaches the refusal (the content and write actions through their one
+admission step), and that the search digest hashes no file the decision refuses."""
 import pathlib
 import re
 import sys
 
 SRC = pathlib.Path(__file__).resolve().parent.parent / "agents/plugins/files/src/files_actions.cpp"
 IOC_SRC = pathlib.Path(__file__).resolve().parent.parent / "agents/plugins/ioc/src/ioc_plugin.cpp"
+SEARCH_SRC = SRC.parent
+
+# The call by which each dispatched action reaches the reserved-path refusal. The names are read from the
+# dispatcher, so a new action with no entry here fails.
+ACTION_GUARDS = {
+    "exists": "path_is_reserved_raw(path)",
+    "list_dir": "path_is_reserved(entry.path())",
+    "file_hash": "content_reader(ctx, *target)",
+    "read": "content_reader(ctx, *target)",
+    "search_content": "content_reader(ctx, *target)",
+    "replace": "read_original(ctx, *target)",
+    "delete_lines": "read_original(ctx, *target)",
+    "write_content": "admit_target(ctx, *target)",
+    "append": "admit_target(ctx, *target)",
+    "create_temp": "create_temp_entry(ctx,",
+    "create_temp_dir": "create_temp_entry(",
+    "get_acl": "validate_path(path, base_dir)",
+    "get_signature": "validate_path(path, base_dir)",
+    "get_version_info": "validate_path(path, base_dir)",
+}
+# The steps those calls go through: (function, the whole statement that refuses).
+GUARD_STEPS = (
+    ("admit_target(yuzu::CommandContext& ctx,",
+     "if (yuzu::filesystem::make_reserved_check()(target)) { "
+     'ctx.write_output("error|path is not accessible"); return std::nullopt; }'),
+    ("content_reader(yuzu::CommandContext& ctx,",
+     "auto refused = admit_target(ctx, target); if (!refused) return std::nullopt;"),
+    ("read_original(yuzu::CommandContext& ctx,",
+     "auto refused = admit_target(ctx, target); if (!refused) return std::nullopt;"),
+    ("int create_temp_entry(", "auto refused = admit_target(ctx, *target); if (!refused) return 1;"),
+    ("std::string validate_path_impl(", "if (is_reserved_canonical(canonical.string()))"),
+    ("std::string validate_path_or_parent_impl(",
+     "if (is_reserved_canonical((canonical_parent / fs::path(path_str).filename()).string()))"),
+    ("bool is_reserved_canonical(", "return path_is_reserved_raw(canonical);"),
+)
 
 
 def strip_comments(text: str) -> str:
@@ -133,13 +171,16 @@ def main() -> int:
     if not re.search(r"constexpr int kMaxLinkHops = 40;", re.sub(r"\s+", " ", code)):
         problems.append("kMaxLinkHops is not the pinned 40")
     check_proc_link_legs(code, flat, flat_code, problems)
+    check_action_guards(code, problems)
+    selftest_action_guards(code, problems)
+    check_digest_hook(problems)
     ioc = strip_comments((pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else IOC_SRC).read_text())
     check_ioc_proc_link_legs(ioc, problems)
     for p in problems:
         print("FAIL:", p)
     if problems:
         return 1
-    print("filesystem reserved-path wiring lexical gate: OK")
+    print("files reserved-path wiring lexical gate: OK")
     return 0
 
 
@@ -182,6 +223,42 @@ def check_walk_cache_wiring(code: str, flat: str, problems: list) -> None:
 
 def in_order(text: str, first: str, second: str) -> bool:
     return first in text and second in text and text.index(first) < text.index(second)
+
+
+def check_action_guards(code: str, problems: list) -> None:
+    actions = re.findall(r"return actions\.do_(\w+)\(ctx, params\);", code)
+    if sorted(actions) != sorted(ACTION_GUARDS):
+        problems.append(f"the dispatched actions differ from the guarded list: {sorted(actions)}")
+    steps = [(f"int do_{name}(", ACTION_GUARDS[name]) for name in actions if name in ACTION_GUARDS]
+    for head, statement in steps + list(GUARD_STEPS):
+        if statement not in re.sub(r"\s+", " ", body(code, head)):
+            problems.append(f"{head.split('(')[0]} lost its reserved-path guard: {statement}")
+
+
+def selftest_action_guards(code: str, problems: list) -> None:
+    for old, new in (("make_reserved_check()(target)", "make_reserved_check()({})"),
+                     ("const auto chunks = content_reader(ctx, *target);", "const auto chunks = open(*target);"),
+                     ("return actions.do_append(ctx, params);", "return actions.do_extra(ctx, params);")):
+        caught: list = []
+        check_action_guards(code.replace(old, new, 1), caught)
+        if old not in code or not caught:
+            problems.append(f"selftest: the action-guard check does not catch a change of {old!r}")
+
+
+def check_digest_hook(problems: list) -> None:
+    """find_by_hash is the one search action that reads contents: every file passes the decision first."""
+    for file, statement in (
+        ("file_search_os.hpp", "if (!reserved || reserved(path)) return {.reserved = true, .digest = {}};"),
+        ("file_search_driver.hpp",
+         "!in.sha256.empty() && in.make_reserved_check ? in.make_reserved_check() : ReservedCheck{};"),
+        ("file_search_shell.cpp", "b.make_reserved_check = make_reserved;"),
+        ("file_search_plugin.cpp", "run_live_slice(req, &yuzu::filesystem::make_reserved_check)"),
+    ):
+        flat = re.sub(r"\s+", " ", strip_comments((SEARCH_SRC / file).read_text()))
+        if statement not in flat:
+            problems.append(f"{file} lost the digest guard: {statement}")
+        elif file == "file_search_os.hpp" and not in_order(flat, statement, "digest_content("):
+            problems.append("search_digest must judge the path before it hashes")
 
 
 def check_proc_link_legs(code: str, flat: str, flat_code: str, problems: list) -> None:
