@@ -160,6 +160,8 @@ namespace detail {
 YUZU_EXPORT void set_walk_read_hook_for_test(void (*hook)()) noexcept;
 /// Test seam: run on the worker before every read of a file's bytes (Linux and macOS; null: nothing).
 YUZU_EXPORT void set_walk_file_read_hook_for_test(void (*hook)()) noexcept;
+/// Test seam: while set, the thread scope answers as when macOS refuses to switch dataless materialisation off.
+YUZU_EXPORT void set_walk_dataless_failure_for_test(bool fail) noexcept;
 } // namespace detail
 
 } // namespace yuzu::agent

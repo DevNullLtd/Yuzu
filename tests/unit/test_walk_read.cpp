@@ -126,6 +126,33 @@ TEST_CASE("walk read: a read that never returns holds its own volume's slot and 
     }));
 }
 
+#if defined(__APPLE__)
+TEST_CASE("walk read: nothing is opened or read when cloud files cannot be kept unmaterialised", "[walk_read][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_dataless_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto dir = std::filesystem::canonical(tmp.path);
+    std::ofstream(dir / "a", std::ios::binary) << "abc";
+    static std::atomic<int> reads;
+    reads = 0;
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] { ++reads; });
+    yuzu::agent::detail::set_walk_dataless_failure_for_test(true);
+    const yuzu::test::ScopeExit restore{[] {
+        yuzu::agent::detail::set_walk_dataless_failure_for_test(false);
+        yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
+    }};
+    const yuzu::agent::WalkVolume volume{dir.string(), {}, "apfs"};
+    const auto page = yuzu::agent::read_walk_page(volume, dir.string(), {}, 10, nullptr, 30s);
+    CHECK(page.status == yuzu::agent::BoundedStatus::Rejected);
+    CHECK(page.list.entries.empty());
+    CHECK(yuzu::agent::read_walk_stamp(volume, dir.string(), "a", nullptr, 30s).status ==
+          yuzu::agent::BoundedStatus::Rejected);
+    CHECK(yuzu::agent::hash_walk_file(volume, (dir / "a").string(), {}, nullptr, 30s).status ==
+          yuzu::agent::BoundedStatus::Rejected);
+    CHECK(reads.load() == 0);
+    CHECK_FALSE(yuzu::agent::walk_thread_scope());
+}
+#endif
+
 TEST_CASE("walk read: a stalled worker holds neither the caller nor the next call once the stop flag is set",
           "[walk_read][bounded_os_call][agent]") {
     std::promise<void> release;

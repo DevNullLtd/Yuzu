@@ -104,6 +104,7 @@ SingleFlightSlot& g_mounts_slot = win::detail::new_slot();
 
 std::atomic<void (*)()> g_test_hook{nullptr};
 std::atomic<void (*)()> g_test_file_read{nullptr};
+std::atomic<bool> g_test_dataless_failure{false};
 
 /// One read on a worker that holds the walk's thread scope. `fn` owns everything it touches.
 template <typename Result, typename Fn>
@@ -166,7 +167,7 @@ public:
     /// could download a cloud file inside a read the deadline cannot interrupt, so no work runs.
     [[nodiscard]] bool safe() const noexcept {
 #if defined(__APPLE__)
-        return dataless_off_.engaged();
+        return dataless_off_.engaged() && !g_test_dataless_failure.load();
 #else
         return true;
 #endif
@@ -498,6 +499,7 @@ namespace detail {
 
 void set_walk_read_hook_for_test(void (*hook)()) noexcept { g_test_hook.store(hook); }
 void set_walk_file_read_hook_for_test(void (*hook)()) noexcept { g_test_file_read.store(hook); }
+void set_walk_dataless_failure_for_test(bool fail) noexcept { g_test_dataless_failure.store(fail); }
 
 } // namespace detail
 
