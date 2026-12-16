@@ -5246,7 +5246,6 @@ and handler resolves again. One principal per request is therefore enforced as o
   which validate the cookie directly.
 - `mcp::revalidate_attached` opens a scope for each recheck of an MCP stream, pinned to the
   attach credential.
-
 - An audit row or analytics event written after the pinned credential stopped resolving
   still names the request's first actor. That record is never an authorization input.
 

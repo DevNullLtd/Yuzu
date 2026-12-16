@@ -1579,7 +1579,7 @@ The `Decommission:Delete` grant is the authority for this removal, including fro
 
 ## Behaviour change: an MCP stream follows the credential it was opened with
 
-A `GET` or streamed `POST` stream on `/mcp/v1/` ends with `credential_revoked` when the credential it was opened with stops authenticating. After a token rotation, open a new stream with the new token on the same `Mcp-Session-Id`.
+A `GET` or streamed `POST` stream on `/mcp/v1/` ends with `credential_revoked` when the credential it was opened with stops authenticating. After a token rotation, open a new stream with the new token on the same `Mcp-Session-Id`. Do not re-send a streamed `POST` to do so, because its command may already have been dispatched; poll `get_execution_status` by `execution_id`.
 
 ## ⚠️ Breaking: SSE execution streams revalidate the caller and end at a maximum lifetime (#7815, #3788)
 
