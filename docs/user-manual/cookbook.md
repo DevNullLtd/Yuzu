@@ -358,11 +358,11 @@ result.found == true
 
 ---
 
-### 1.4 Filesystem (`filesystem`)
+### 1.4 Files (`files`)
 
 Secure file operations with path canonicalization. Demonstrates parameter-heavy definitions and the `base_dir` security constraint.
 
-#### Key Actions (15 total)
+#### Key Actions (18 total)
 
 | Action | Definition ID | Type | Description |
 |---|---|---|---|
@@ -370,7 +370,7 @@ Secure file operations with path canonicalization. Demonstrates parameter-heavy 
 | `list_dir` | `crossplatform.files.list_dir` | question | List directory contents |
 | `file_hash` | `crossplatform.files.file_hash` | question | SHA-256 hash of a file |
 | `read` | `crossplatform.files.read` | question | Read file contents (size-limited) |
-| `search` | `crossplatform.files.search_content` | question | Search file for pattern matches |
+| `search_content` | `crossplatform.files.search_content` | question | Search file for pattern matches |
 | `replace` | `crossplatform.files.replace` | action | Find and replace in a file |
 | `write_content` | `crossplatform.files.write_content` | action | Write content to a file |
 | `create_temp` | `crossplatform.files.create_temp` | question | Create a secure temp file |
