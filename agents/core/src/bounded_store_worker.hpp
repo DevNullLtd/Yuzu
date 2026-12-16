@@ -13,8 +13,9 @@
  *
  * A caller never waits past its deadline. One that gives up on a running job, or a job that throws,
  * ends the worker for good: later calls answer Abandoned, and the thread destroys the context when
- * the job returns. Completed or TimedOut is decided once, under the mutex. request_stop() gives a
- * waiting caller its thread back at once and refuses later calls.
+ * the job returns. Completed or TimedOut is decided once, under the mutex. request_stop() answers
+ * every waiting caller TimedOut at once and refuses later calls with Rejected; a worker ended
+ * before the stop keeps answering Abandoned.
  */
 
 #include <atomic>
@@ -70,15 +71,24 @@ public:
     /// Runs `job` on the worker, after any job already there; `until` bounds the wait for the turn
     /// and the job together. Busy: the turn was not obtained in time and nothing ran. Rejected: the
     /// worker takes no more jobs, and the job did not run. TimedOut: no answer (the deadline
-    /// passed, request_stop() was called, or the job threw). Abandoned: an earlier call was
-    /// TimedOut, so the job did not run.
+    /// passed, request_stop() was called while this caller waited, or the job threw). Abandoned:
+    /// the worker was ended by an earlier call, so the job did not run.
     [[nodiscard]] BoundedStatus run(std::chrono::steady_clock::time_point until, Job job) {
         std::unique_lock lock{mtx_};
-        cv_.wait_until(lock, until, [this] { return stop_ || abandoned_ || !busy_; });
-        if (stop_)
-            return BoundedStatus::Rejected;
-        if (abandoned_)
+        if (ended_)
             return BoundedStatus::Abandoned;
+        if (stop_ || closed_)
+            return BoundedStatus::Rejected;
+        ++turn_waiters_;
+        cv_.notify_all();
+        cv_.wait_until(lock, until, [this] { return stop_ || ended_ || closed_ || !busy_; });
+        --turn_waiters_;
+        if (ended_)
+            return BoundedStatus::Abandoned;
+        if (stop_) // this caller was waiting when the stop came
+            return BoundedStatus::TimedOut;
+        if (closed_)
+            return BoundedStatus::Rejected;
         // A spent budget on a free worker starts nothing either.
         if (busy_ || std::chrono::steady_clock::now() >= until)
             return BoundedStatus::Busy;
@@ -105,6 +115,12 @@ public:
         cv_.notify_all();
     }
 
+    /// For tests: waits until a caller is waiting for the turn.
+    [[nodiscard]] bool wait_queued(std::chrono::milliseconds limit) {
+        std::unique_lock lock{mtx_};
+        return cv_.wait_for(lock, limit, [this] { return turn_waiters_ > 0; });
+    }
+
     /// For tests: waits until the context is destroyed and the thread has answered for the last
     /// time.
     [[nodiscard]] bool wait_exited(std::chrono::milliseconds limit) {
@@ -122,6 +138,7 @@ private:
 
     void give_up_locked() noexcept {
         abandoned_ = true;
+        ended_ = !stop_; // a give-up caused by the stop leaves later calls Rejected
         if (!exited_) {
             counted_ = true;
             ++g_abandoned_store_workers;
@@ -151,8 +168,10 @@ private:
                     threw = true;
                 }
                 const std::lock_guard lock{mtx_};
-                if (threw)
+                if (threw) {
                     abandoned_ = true;
+                    ended_ = !stop_;
+                }
                 if (!keep) {
                     last = true;
                     break;
@@ -166,7 +185,7 @@ private:
             --g_abandoned_store_workers;
         if (last) {
             if (!abandoned_)
-                stop_ = true; // a normal last job: later calls are Rejected
+                closed_ = true; // a normal last job: later calls are Rejected
             done_ = true;
         }
         exited_ = true;
@@ -178,7 +197,10 @@ private:
     Job job_;
     bool busy_ = false;
     bool done_ = false;
-    bool stop_ = false;
+    bool stop_ = false;   // request_stop()
+    bool closed_ = false; // a last job finished
+    bool ended_ = false;  // a give-up or a throw before any stop: later calls are Abandoned
+    int turn_waiters_ = 0;
     std::atomic<bool> abandoned_{false}; // written under mtx_, read by the running job without it
     bool counted_ = false;
     bool exited_ = false;

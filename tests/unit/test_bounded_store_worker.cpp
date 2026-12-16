@@ -268,3 +268,75 @@ TEST_CASE("store worker: stop ends an in-flight wait and refuses later calls",
     CHECK(*ran == 0);
     CHECK(g_abandoned_store_workers == 0);
 }
+
+TEST_CASE("store worker: a caller waiting for the turn when a stop comes is TimedOut",
+          "[bounded_store][agent]") {
+    const auto worker = started();
+    const auto gate = std::make_shared<Gate>();
+    const auto ran = std::make_shared<std::atomic<int>>(0);
+    BoundedStatus first = BoundedStatus::Rejected;
+    BoundedStatus queued = BoundedStatus::Rejected;
+    {
+        const GateOpener opener{gate};
+        {
+            Joined holder{[&] {
+                first = worker->run(std::chrono::steady_clock::now() + 1h, blocked_on(gate));
+            }};
+            CHECK(gate->wait_entered());
+            Joined waiter{[&] {
+                must_return_within(kHung, "queued run ended by request_stop", [&] {
+                    queued = worker->run(std::chrono::steady_clock::now() + 1h,
+                                         [ran](Context&, const std::atomic<bool>&) {
+                                             ++*ran;
+                                             return true;
+                                         });
+                });
+            }};
+            CHECK(worker->wait_queued(30s));
+            worker->request_stop();
+        }
+        CHECK(first == BoundedStatus::TimedOut);
+        CHECK(queued == BoundedStatus::TimedOut);
+        CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; }) ==
+              BoundedStatus::Rejected);
+    }
+    REQUIRE(worker->wait_exited(30s));
+    CHECK(*ran == 0);
+}
+
+TEST_CASE("store worker: a stop leaves an ended worker answering Abandoned",
+          "[bounded_store][agent]") {
+    const auto worker = started();
+    CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) -> bool {
+        throw std::runtime_error{"x"};
+    }) == BoundedStatus::TimedOut);
+    worker->request_stop();
+    CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; }) ==
+          BoundedStatus::Abandoned);
+    CHECK(worker->wait_exited(30s));
+}
+
+TEST_CASE("store worker: a caller waiting for the turn of an ended worker is Abandoned",
+          "[bounded_store][agent]") {
+    const auto worker = started();
+    const auto gate = std::make_shared<Gate>();
+    BoundedStatus first = BoundedStatus::Rejected;
+    BoundedStatus queued = BoundedStatus::Rejected;
+    {
+        const GateOpener opener{gate};
+        Joined holder{[&] {
+            first = worker->run(std::chrono::steady_clock::now() + 2 * kMissed, blocked_on(gate));
+        }};
+        CHECK(gate->wait_entered());
+        Joined waiter{[&] {
+            must_return_within(kHung, "queued run behind an ended worker", [&] {
+                queued = worker->run(std::chrono::steady_clock::now() + 1h,
+                                     [](Context&, const std::atomic<bool>&) { return true; });
+            });
+        }};
+        CHECK(worker->wait_queued(30s));
+    }
+    CHECK(first == BoundedStatus::TimedOut);
+    CHECK(queued == BoundedStatus::Abandoned);
+    CHECK(worker->wait_exited(30s));
+}
