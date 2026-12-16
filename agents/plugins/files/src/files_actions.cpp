@@ -68,14 +68,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <regex>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -741,10 +739,6 @@ std::string validate_path_or_parent_ex(std::string_view raw_path, std::string_vi
     }
 }
 
-std::string validate_path_or_parent(std::string_view raw_path, std::string_view base_dir) {
-    return validate_path_or_parent_ex(raw_path, base_dir, nullptr);
-}
-
 // ── network-mount list of the path actions (#5624, #6478) ──
 
 // The mount points a path action must not touch, acquired ONCE per dispatch BEFORE any call that
@@ -1190,7 +1184,7 @@ struct FileActions {
 
         auto base_dir = params.get("base_dir");
 
-        // Refuse a network/device path UP FRONT. validate_path_or_parent answers "" both for
+        // Refuse a network/device path UP FRONT. validate_path_or_parent_ex answers "" both for
         // "refused" and for "does not exist", so the refusal is decided here, before it, and the action
         // never touches the raw caller path (a refused UNC path would be stat'ed as LocalSystem).
         if (const auto refusal = path_refusal(path); yuzu::shared::local_path::refused(refusal)) {
@@ -1206,7 +1200,7 @@ struct FileActions {
             return 1;
         }
 
-        // For exists check, use validate_path_or_parent (path may not exist)
+        // For exists check, use validate_path_or_parent_ex (path may not exist)
         bool validate_threw = false;
         auto validated = validate_path_or_parent_ex(path, base_dir, &validate_threw);
         if (validate_threw) {

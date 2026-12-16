@@ -112,7 +112,7 @@ def main() -> int:
         if not re.search(rx, target):
             problems.append(f"whole-statement pin {name!r} not found (condition weakened or removed)")
     check_walk_cache_wiring(code, flat, problems)
-    # path_bytes must be EXACTLY the non-throwing shared converter, validate_path / validate_path_or_parent
+    # path_bytes must be EXACTLY the non-throwing shared converter, validate_path / validate_path_or_parent_ex
     # must turn any throw into a refusal, and do_exists must tell a throw apart from "does not exist".
     flat_code = re.sub(r"\s+", " ", code)
     if "std::string path_bytes(const fs::path& p) { return yuzu::filesystem::action_mounts::path_utf8(p); }" not in flat_code:
