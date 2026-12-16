@@ -2350,6 +2350,36 @@ TEST_CASE("revalidate_attached: a stream's recheck answers for the credential it
           auth::CredentialCheck::kRevoked);
 }
 
+TEST_CASE("revalidate_attached: a recheck looks up only the attach token", "[pg][auth][stream]") {
+    namespace mcp = yuzu::server::mcp;
+    AuthRoutesFixture f;
+    const auto attach = f.mint_token();
+    const auto other = f.mint_token();
+    const mcp::StreamRevalidateFn recheck = [&f](const httplib::Request& r,
+                                                 const std::string& principal) {
+        return f.ar->revalidate_stream(r, principal, auth::CredentialReadMode::kAuthoritative);
+    };
+    httplib::Request req;
+    req.set_header("Authorization", "Bearer " + attach);
+    req.set_header("X-Yuzu-Token", other);
+    request_pin::end_request();
+    const auto admitted = f.ar->resolve_session(req);
+    REQUIRE(admitted.has_value());
+    {
+        yuzu::server::pg::PgConn saboteur{PQconnectdb(f.api_tokens.dsn().c_str())};
+        REQUIRE(PQstatus(saboteur.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{
+            PQexec(saboteur.get(), "DROP TABLE api_token_store.api_tokens")};
+        REQUIRE(r.ok());
+    }
+    // The attach token cannot be read: unknown. With it absent from the request, the other
+    // token is not read at all, so an unreadable store does not soften the refusal.
+    CHECK(mcp::revalidate_attached(recheck, *admitted, req, "test_user") ==
+          auth::CredentialCheck::kIndeterminate);
+    CHECK(mcp::revalidate_attached(recheck, *admitted, request_with_header("X-Yuzu-Token", other),
+                                   "test_user") == auth::CredentialCheck::kRevoked);
+}
+
 TEST_CASE("revalidate_attached: a recheck that throws leaves no request scope open",
           "[auth][stream]") {
     namespace mcp = yuzu::server::mcp;

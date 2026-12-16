@@ -824,6 +824,10 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(
     for (const auto& raw : candidates) {
         if (raw.empty() || raw.size() > auth::kMaxApiTokenLength || !api_token_store_)
             continue;
+        // Inside a pinned scope, a token other than the pinned one is skipped without a store
+        // read: its lookup, failed or not, has no say in the answer.
+        if (!request_pin::admits_token(api_token_store_->token_id_of(raw)))
+            continue;
         const auto checked = api_token_store_->validate_token_checked(
             raw, reads_durable_row(mode) ? ApiTokenStore::TokenReadMode::kAuthoritative
                                          : ApiTokenStore::TokenReadMode::kCached);
