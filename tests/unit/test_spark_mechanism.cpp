@@ -36075,13 +36075,13 @@ TEST_CASE("Registry chain (real mechanism): an event verification that moves the
     REQUIRE(eventually([&] { return gate.arrival_parked_count() == 1; }, kDeafBound));
     const auto held = h.counters();
     CHECK(held.chain_debt_owed_now == 1);
-    CHECK(held.chain_same_resync == 0);
+    CHECK(held.chain_verify_same == 0); // the moved verdict is not a decided Same
     gate.release_one();
     REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
     REQUIRE(quiesced(h));
     CHECK_FALSE(gate.arrival_timed_out());
     const auto c = h.counters();
-    CHECK(c.chain_same_resync >= 1); // the later verification decided, and that settled the debt
+    CHECK(c.chain_verify_same >= 1); // the later verification decided, and that settled the debt
     CHECK(c.chain_verify_launched >= 2);
     CHECK(c.verify_launched == 0); // no periodic verification can have rescued it
     CHECK(c.verify_ancestor_recommitted == 1);
