@@ -81,6 +81,10 @@ fuzz_targets = {
     'sources': files('fuzz_file_search_glob.cpp'),
     'deps': [],
   },
+  'fuzz_file_search_regex': {
+    'sources': files('fuzz_file_search_regex.cpp'),
+    'deps': [],
+  },
   'fuzz_session_bridge_wire': {
     'sources': files('fuzz_session_bridge_wire.cpp'),
     'deps': [],

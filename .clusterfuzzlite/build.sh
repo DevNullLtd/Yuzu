@@ -71,6 +71,9 @@ build_target fuzz_file_search_names \
 build_target fuzz_file_search_glob \
   "$SRC_DIR/tests/fuzz/fuzz_file_search_glob.cpp"
 
+build_target fuzz_file_search_regex \
+  "$SRC_DIR/tests/fuzz/fuzz_file_search_regex.cpp"
+
 # The frame codec takes the typed result enums and stream budgets from the SDK header.
 build_target fuzz_session_bridge_wire \
   "-I$SRC_DIR/sdk/include" \
