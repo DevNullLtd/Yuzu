@@ -81,6 +81,7 @@ all() ->
      rpc_proxy_inventory,
      rpc_notify_stream_status,
      rpc_forward_guardian_message,
+     rpc_forward_guardian_message_held_then_delivered,
      rpc_unimplemented_method_status_shape,
      rpc_http_level_error_shape,
      replay_adopts_existing_session,
@@ -140,6 +141,11 @@ do_init_per_suite(Config) ->
     %% Set up telemetry (ignore errors if already set up).
     catch yuzu_gw_telemetry:setup(),
 
+    %% The Guardian hold table, which yuzu_gw_sup owns in production; this suite
+    %% starts the modules one by one, so the suite process owns it here.
+    yuzu_gw_guardian_store:delete_table(),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+
     %% Start gateway modules — NO mocking.
     start_module(yuzu_gw_registry),
 
@@ -163,6 +169,7 @@ end_per_suite(_Config) ->
     catch _:_ -> ok
     end,
     stop_upstream_channel(),
+    yuzu_gw_guardian_store:delete_table(),
     ok.
 
 init_per_testcase(_TC, Config) ->
@@ -457,6 +464,67 @@ rpc_forward_guardian_message(_Config) ->
     after
         telemetry:detach(Tap)
     end.
+
+%% @doc Guardian frames the gateway cannot send are held, and the real server receives
+%% every one of them once it can be reached: the client channel points at a dead
+%% port, five frames are forwarded and stay in the hold table (the breaker is not
+%% moved by them), then the upstream process is stopped and started again against
+%% the real server, which indexes the held frames again and delivers them. The
+%% server's own insert counter proves each was marshalled and stored; the
+%% gateway's counters balance: accepted = delivered + lost + held.
+rpc_forward_guardian_message_held_then_delivered(_Config) ->
+    Agents = [rpc_agent_id(<<"held-guardian-agent">>, I) || I <- lists:seq(1, 5)],
+    [{ok, _} = yuzu_gw_upstream:proxy_register(make_register_req(A)) || A <- Agents],
+    Labels = ["status=\"inserted\""],
+    Name = "yuzu_server_guardian_event_store_duration_seconds_count",
+    Count = fun(Metric, L) ->
+                case prometheus_counter:value(Metric, L) of undefined -> 0; V -> V end
+            end,
+    Total = fun(Metric, Reasons) -> lists:sum([Count(Metric, [R]) || R <- Reasons]) end,
+    Lost = [<<"ttl">>, <<"attempts">>, <<"rejected">>, <<"crashed">>],
+    Accepted0 = Count(yuzu_gw_guardian_forward_accepted_total, []),
+    Delivered0 = Count(yuzu_gw_guardian_forward_delivered_total, []),
+    Lost0 = Total(yuzu_gw_guardian_forward_lost_total, Lost),
+    Before = server_metric(Name, Labels),
+    %% No route to the server: the upstream process runs against a dead port.
+    catch gen_server:stop(yuzu_gw_upstream),
+    timer:sleep(100),
+    start_upstream_channel("127.0.0.1", 59999),
+    {ok, Up1} = yuzu_gw_upstream:start_link(),
+    unlink(Up1),
+    Tag = home_id(),
+    [begin
+         Event = iolist_to_binary([pb_string(1, <<"gw-real-upstream-held-rule">>),
+                                   pb_string(3, <<"drift.detected">>),
+                                   pb_string(19, <<"gw-real-held-", Tag/binary, "-",
+                                                   (integer_to_binary(I))/binary>>)]),
+         Frame = #{command_id => <<>>, plugin => <<"__guard__">>, action => <<"event">>,
+                   payload => Event},
+         ok = yuzu_gw_upstream:forward_guardian_message(A, Frame)
+     end || {I, A} <- lists:zip(lists:seq(1, 5), Agents)],
+    %% Every send fails and is held again; none is lost, the server got none.
+    ok = wait_until(fun() ->
+        Count(yuzu_gw_guardian_forward_accepted_total, []) - Accepted0 =:= 5
+            andalso lists:sum([Count(yuzu_gw_guardian_forward_retried_total, [R])
+                               || R <- [<<"transport">>, <<"timeout">>, <<"status">>]]) > 0
+    end, 20000),
+    ?assertEqual(5, maps:get(count, yuzu_gw_guardian_store:counts())),
+    ?assertEqual(0, Total(yuzu_gw_guardian_forward_lost_total, Lost) - Lost0),
+    ?assertEqual(0, metric_delta(Before, server_metric(Name, Labels))),
+    %% The upstream process goes and comes back against the real server: the table kept
+    %% the frames, and the new process indexes them again.
+    catch gen_server:stop(yuzu_gw_upstream),
+    timer:sleep(100),
+    set_channel(default_endpoint()),
+    {ok, Up2} = yuzu_gw_upstream:start_link(),
+    unlink(Up2),
+    ok = wait_until(fun() ->
+        metric_delta(Before, server_metric(Name, Labels)) =:= 5
+    end, 30000),
+    ok = wait_until(fun() -> maps:get(count, yuzu_gw_guardian_store:counts()) =:= 0 end, 10000),
+    ?assertEqual(5, Count(yuzu_gw_guardian_forward_delivered_total, []) - Delivered0),
+    ?assertEqual(0, Total(yuzu_gw_guardian_forward_lost_total, Lost) - Lost0),
+    ?assertEqual(5, Count(yuzu_gw_guardian_forward_accepted_total, []) - Accepted0).
 
 %% @doc A method the server does not implement: the real server answers HTTP 200
 %% with grpc-status 12 in a trailers-only response, and the client reports it as
