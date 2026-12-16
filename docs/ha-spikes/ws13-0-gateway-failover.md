@@ -323,7 +323,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
    and a graceful stop of a DNS-addressed gateway about 16 s (the Failover table; no graceful stop was run behind a VIP).
    No agent log in any of the 45 runs contains the gateway's "the gateway is busy" refusal. But the gateway
    returns that only when its register wait queue is full (10,000 entries by default), which a fleet of 300
-   agents cannot fill, so its absence says nothing about capacity. (A later control, `ws13-0-refusal-positive-control.md`, showed the refusal does reach an agent log when a gateway refuses, so a search for the line is a working detector; it says nothing about capacity either.) What the data show is the time to recover,
+   agents cannot fill, so its absence says nothing about capacity. (A later single-run control, `ws13-0-refusal-positive-control.md`, showed that the `overloaded` refusal, and only that one of the gateway's five retryable refusals, reaches an agent log when a gateway refuses. It does not detect the other four texts, does not show that the logs of these 45 runs are complete, and says nothing about capacity.) What the data show is the time to recover,
    with registration peaks up to 28 per second at 300 agents.
 
 10. **After the agent-port-only fault, commands to agents that had re-attached elsewhere were sometimes lost

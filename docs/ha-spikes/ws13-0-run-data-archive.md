@@ -20,7 +20,7 @@ reach it.
 | `run-F2-vip-112524` (F2, run 2) | 116 | `16e26dba9b97e4a60c5fd491839654ccd26326d2123da30add07b947edd03c4a` |
 | `run-F2-vip-163410` (F2, run 3) | 117 | `087555d50d1b3f58a16704b8167fd67bbd5068674298b9888ca23e23d0ad65aa` |
 | `run-F3-vip-170729` (F3) | 121 | `5dcf13ae53b31ec2b2eb804cac2b970dd800bfe75a3f84c7a8292e601baded4e` |
-| `refusal-control` (this control) | 7 (six files plus their manifest) | `refusal-control.files.sha256` lists each file; the agent logs are one tarball, `1e26d64af321681f…` |
+| `refusal-control` (this control) | 8 (seven files plus their manifest) | `refusal-control.files.sha256` lists each file; the agent logs are one tarball, `1e26d64af321681f…` |
 
 Each run directory holds the 100 agents' logs, the three gateways' logs, the server log, `summary.json`,
 `recovery.txt`, `dispatch.csv`, `routes.csv`, `gw.csv`, `agent_map.csv`, the fault timestamps and, where the
@@ -52,3 +52,5 @@ written, not who wrote them.
 
 From the archive directory, `sha256sum -c tarballs.sha256` verifies the four run tarballs, and extracting one and
 running `sha256sum -c` against its `*.files.sha256` from inside the extracted run directory verifies every file.
+For the control, run `sha256sum -c refusal-control.files.sha256` from inside `refusal-control/`; `tarballs.sha256`
+does not cover it.
