@@ -118,8 +118,7 @@ struct Fixture {
     yuzu::MetricsRegistry metrics;
     std::unique_ptr<OutboundConnectionStore> store;
 
-    explicit Fixture(bool init_codec = true, std::size_t pool_size = 4,
-                     int lock_timeout_ms = 10000) {
+    explicit Fixture(bool init_codec = true, std::size_t pool_size = 4) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr)
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         db.emplace(conn_tpl);
@@ -127,8 +126,7 @@ struct Fixture {
         REQUIRE(db->available());
         provider = std::make_unique<FileKeyProvider>(keys.path);
         codec = std::make_unique<SecretCodec>(*provider);
-        pool.emplace(PgPool::Options{
-            .conninfo = db->dsn(), .size = pool_size, .lock_timeout_ms = lock_timeout_ms});
+        pool.emplace(PgPool::Options{.conninfo = db->dsn(), .size = pool_size});
         REQUIRE(pool->valid());
         store = std::make_unique<OutboundConnectionStore>(*pool, *codec, catalogue());
         REQUIRE(store->is_open());
@@ -710,48 +708,33 @@ TEST_CASE("connection store[pg]: an update with a stale revision changes nothing
     CHECK(f.get(id).paused);
 }
 
-TEST_CASE("connection store[pg]: a create during a KEK rotation waits and seals under the new key",
+TEST_CASE("connection store[pg]: a credential write during a KEK operation is refused at once",
           "[pg][outbound_connection][security]") {
     Fixture f;
-    std::optional<OutboundConnectionStore::Result<std::int64_t>> created;
-    Joiner writer;
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+    const auto late = spec_for(AuthScheme::BearerStatic, "late");
     KekOp rotation{f};
     REQUIRE(rotation.attempt() == kTaken);
-    writer.thread = std::thread([&] {
-        created = f.store->create(spec_for(AuthScheme::BearerStatic),
-                                  CredentialInput{as_bytes(""), as_bytes("tok")});
-    });
-    wait_for_lock_waiters(f, 1);
-    REQUIRE(f.codec->rotate_kek(rotation.conn.get()).has_value());
-    rotation.release();
-    writer.join();
-    REQUIRE(created.has_value());
-    REQUIRE(created->has_value());
-    CHECK(kek_version_of(f, **created) == "00000002");
-    CHECK(f.sealed(**created)[6] == "tok");
-}
 
-TEST_CASE("connection store[pg]: an update during a KEK rotation waits and seals under the new key",
-          "[pg][outbound_connection][security]") {
-    Fixture f;
-    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "old");
-    auto next = spec_for(AuthScheme::BearerStatic);
-    next.host = "other.example.com";
-    std::optional<OutboundConnectionStore::Result<void>> updated;
-    Joiner writer;
-    KekOp rotation{f};
-    REQUIRE(rotation.attempt() == kTaken);
-    writer.thread = std::thread([&] {
-        updated = f.store->update(id, 1, next, CredentialInput{as_bytes(""), as_bytes("new")});
-    });
-    wait_for_lock_waiters(f, 1);
+    // The pool's lock_timeout is 10 s: a write that waited for the lock would take that long.
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(error_of(f.store->create(late, cred)) == Err::StoreUnavailable);
+    CHECK(error_of(f.store->update(id, 1, spec, cred)) == Err::StoreUnavailable);
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+    CHECK(f.get(id).revision == 1);
+    CHECK(f.sealed(id)[6] == "old");
+
+    // Once the rotation is over the same writes succeed, under the new key.
     REQUIRE(f.codec->rotate_kek(rotation.conn.get()).has_value());
     rotation.release();
-    writer.join();
-    REQUIRE(updated.has_value());
-    REQUIRE(updated->has_value());
+    const auto created = f.store->create(late, cred);
+    REQUIRE(created.has_value());
+    CHECK(kek_version_of(f, *created) == "00000002");
+    REQUIRE(f.store->update(id, 1, spec, cred).has_value());
     CHECK(kek_version_of(f, id) == "00000002");
-    CHECK(f.sealed(id)[0] == "other.example.com");
     CHECK(f.sealed(id)[6] == "new");
 }
 
@@ -782,30 +765,52 @@ TEST_CASE("connection store[pg]: a KEK operation is answered busy while a creden
     });
 }
 
-TEST_CASE("connection store[pg]: a write that seals nothing takes no part in a KEK operation, and "
-          "one that cannot wait long enough stores nothing",
+TEST_CASE("connection store[pg]: a write that seals nothing takes no part in a KEK operation",
           "[pg][outbound_connection]") {
-    Fixture f{true, 4, /*lock_timeout_ms=*/200};
+    Fixture f;
     const auto spec = spec_for(AuthScheme::BearerStatic);
     const auto id = f.create(spec, "", "old");
     KekOp operation{f};
     REQUIRE(operation.attempt() == kTaken);
-    const CredentialInput cred{as_bytes(""), as_bytes("new")};
-
-    CHECK(error_of(f.store->create(spec_for(AuthScheme::BearerStatic, "late"), cred)) ==
-          Err::StoreUnavailable);
-    CHECK(error_of(f.store->update(id, 1, spec, cred)) == Err::StoreUnavailable);
-    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
-    CHECK(f.get(id).revision == 1);
-    CHECK(f.sealed(id)[6] == "old");
-
-    // No credential is sealed: a new connection without one, a kept credential, pause, remove.
+    // A new connection without a credential, a kept credential, pause, remove.
     const auto open_one = f.create(spec_for(AuthScheme::None, "open_one"));
     auto kept = spec;
     kept.allowed = {};
     CHECK(f.store->update(id, 1, kept, std::nullopt).has_value());
     CHECK(f.store->set_paused(id, true).has_value());
     CHECK(f.store->remove(open_one).has_value());
+}
+
+TEST_CASE("connection store[pg]: a credential write bounds how long it may sit idle holding the "
+          "KEK operation lock",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    // Record the setting of the transaction that writes a row.
+    f.sql("CREATE TABLE public.seen (value text);"
+          "CREATE FUNCTION public.note_bound() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+          "INSERT INTO public.seen VALUES "
+          "(current_setting('idle_in_transaction_session_timeout')); RETURN NEW; END $$;"
+          "CREATE TRIGGER note_bound BEFORE INSERT OR UPDATE ON "
+          "outbound_connection_store.connection FOR EACH ROW EXECUTE FUNCTION public.note_bound()");
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    REQUIRE(f.update(id, spec, CredentialInput{as_bytes(""), as_bytes("new")}).has_value());
+    CHECK(f.value("SELECT value FROM public.seen") == "15s\n15s");
+    // A connection whose own setting is stricter keeps it.
+    PgPool strict{
+        {.conninfo = f.dsn() + " options='-c idle_in_transaction_session_timeout=5s'", .size = 2}};
+    FileKeyProvider provider(f.keys.path);
+    SecretCodec codec(provider);
+    OutboundConnectionStore second{strict, codec, catalogue()};
+    REQUIRE(second.is_open());
+    PgConn conn{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(codec.init(conn.get()).has_value());
+    f.sql("DELETE FROM public.seen");
+    REQUIRE(second
+                .create(spec_for(AuthScheme::BearerStatic, "strict_one"),
+                        CredentialInput{as_bytes(""), as_bytes("tok")})
+                .has_value());
+    CHECK(f.value("SELECT value FROM public.seen") == "5s");
 }
 
 // ── failure posture ────────────────────────────────────────────────────────
