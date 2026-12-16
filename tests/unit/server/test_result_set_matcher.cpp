@@ -438,15 +438,11 @@ TEST_CASE("matcher: declared columns leave echo and json matching unchanged",
 }
 
 // ── declared columns wider than a key/value plugin's key + remainder schema (#5624) ──
-// find_by_hash declares row_kind/path/size on the key/value `filesystem` plugin and OPTS IN to an
-// every-pipe split with `discriminator: true` on its first column. The matcher then takes a row
-// as a data row only when its field count equals the declared width, so the 9-field
-// `truncated|...` trailer and the 2-field `matches_found|N` summary are never data rows. A
-// definition without the key (search, search_dir, a stored 0.3.0 find_by_hash) keeps the
-// key + remainder split and never matches a wider declaration.
-// The schemas are literal copies (this binary has no YAML loader), in the object form
-// embed_content.py stores; the shipped find_by_hash definition is pinned to the same names, types,
-// row_kind values and `discriminator` by tests/test_files_definition.py.
+// A definition that OPTS IN with `discriminator: true` on its first column is split on every pipe,
+// and a row is a data row only when its field count equals the declared width, so a longer trailer
+// and a two-field summary are never data rows. Without the key a definition keeps the key +
+// remainder split and never matches a wider declaration. The schemas below are literal ones in the
+// object form embed_content.py stores (this binary has no YAML loader): fixtures of the matcher.
 namespace {
 const char* kFindByHashSchema =
     R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
@@ -836,6 +832,36 @@ TEST_CASE("matcher: list_dir's four-field wire row is not a row of its three dec
                           R"({"name":"entry_size","type":"int64"}])",
                           "files");
     CHECK_FALSE(response_matches(m.dump(), kOk, "entry|foo.txt|file|12"));
+}
+
+// The walk actions of the `files` plugin declare row_kind plus field_1..field_6 with row_kind the
+// discriminator (names and keys pinned on the shipped definitions by tests/test_files_definition.py);
+// search_dir also opts in to partialWhenConstrained, find_by_hash does not.
+TEST_CASE("matcher: files search_dir and find_by_hash match rows bind by declared position",
+          "[result_set][matcher]") {
+    const std::string found =
+        "match|/srv/data/a.pdf|file|00000000000000fd:0000000000a1b2c3|48213|1763251200|system\n"
+        "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass\n"
+        "search|ok|-|-|seq=1|q=0011aabb|links_skipped=0";
+    const std::string none = "coverage|partial|slices=1|prior_gaps=0|consistency=single_pass\n"
+                             "search|ok|-|-|seq=1|q=0011aabb|links_skipped=0";
+    for (const bool partial : {false, true}) {
+        CAPTURE(partial);
+        std::string schema = partial ? R"({"partialWhenConstrained":true,"columns":[)" : R"({"columns":[)";
+        schema += R"({"name":"row_kind","type":"string","discriminator":true})";
+        for (int i = 1; i <= 6; ++i)
+            schema += R"(,{"name":"field_)" + std::to_string(i) + R"(","type":"string"})";
+        schema += "]}";
+        CHECK(matches(schema.c_str(), "row_kind", "eq", "match", found));
+        CHECK(matches(schema.c_str(), "field_1", "eq", "/srv/data/a.pdf", found));
+        CHECK(matches(schema.c_str(), "field_2", "eq", "file", found));
+        CHECK(matches(schema.c_str(), "field_4", "eq", "48213", found));
+        CHECK_FALSE(matches(schema.c_str(), "field_1", "eq", "/srv/data/b.pdf", found));
+        CHECK_FALSE(matches(schema.c_str(), "row_kind", "eq", "match", none));
+        nlohmann::json m{{"column", "row_kind"}, {"op", "eq"}, {"value", "match"}};
+        bind_declared_columns(m, schema, "files");
+        CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained) == partial);
+    }
 }
 
 TEST_CASE("matcher: a two-column definition over a key/value plugin is unchanged",

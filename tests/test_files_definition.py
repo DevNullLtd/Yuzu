@@ -404,5 +404,19 @@ class SearchDirDefinition(unittest.TestCase):
         self.assertIs(_search_dir()["spec"]["result"]["partialWhenConstrained"], True)
 
 
+class PathActionDefinitions(unittest.TestCase):
+    def test_list_dir_columns_are_the_wire_row_after_its_tag(self):
+        columns = _by_id("crossplatform.files.list_dir")["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], ["entry_name", "entry_type", "entry_size"])
+        source = (PLUGIN_SRC / "files_actions.cpp").read_text(encoding="utf-8")
+        self.assertIn('std::format("entry|{}|{}|{}", yuzu::filesystem::acl::row_field(entry_name), '
+                      "entry_type, entry_size)", source)
+
+    def test_no_definition_states_a_forensics_read_requirement(self):
+        for doc in _docs() + [_search_dir()]:
+            with self.subTest(definition=doc["metadata"]["id"]):
+                self.assertNotIn("forensics", yaml.safe_dump(doc).lower())
+
+
 if __name__ == "__main__":
     unittest.main()

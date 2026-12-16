@@ -512,6 +512,19 @@ TEST_CASE("Kill switch: an action-level row overrides an inherited plugin-level 
     CHECK(entry->action == "audit");
 }
 
+TEST_CASE("Kill switch: an action-level ON under the files plugin-level OFF runs that action alone",
+          "[pg][store][plugin_config][killswitch]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    REQUIRE(w.store.set_kill_switch("files", "", false, "lockdown", "alice").has_value());
+    REQUIRE(w.store.set_kill_switch("files", "search", true, "search still needed", "alice")
+                .has_value());
+
+    CHECK(w.store.action_allowed("files", "search"));
+    for (const char* action : {"search_dir", "read", "write_content", ""})
+        CHECK_FALSE(w.store.action_allowed("files", action));
+}
+
 TEST_CASE("Wave 7: seed_kill_switch_default_off seeds a disabled plugin-level row",
           "[pg][store][plugin_config][killswitch]") {
     YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);

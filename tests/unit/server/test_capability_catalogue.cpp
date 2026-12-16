@@ -838,6 +838,7 @@ TEST_CASE("capability catalogue: the files rows pin their exact classification",
         CHECK(r.stored_rows == StoredRowTier::Ordinary);
         const bool walks = r.action == "find_by_hash" || r.action == "search_dir";
         CHECK(r.continuation_param == (walks ? "cursor" : ""));
+        CHECK(approval_continuation::covered_param(r) == (walks ? "cursor" : ""));
         CHECK((r.execute_gate == ExecuteGate::AdminOrApproval) ==
               (std::ranges::find(gated, r.action) != gated.end()));
     }

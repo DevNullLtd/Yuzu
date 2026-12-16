@@ -27,6 +27,7 @@
 #include "analytics_event_store.hpp"
 #include "execution_tracker.hpp"
 #include "forensics_error_detail.hpp"
+#include "forensics_read_audit.hpp"
 #include "live_model.hpp" // the live kind table: every plugin the live read can dispatch
 #include "notification_store.hpp"
 #include "pg/pg_exec.hpp"
@@ -1478,17 +1479,43 @@ TEST_CASE("tracker error_detail: a message with an embedded NUL is recorded with
     }
 }
 
-// File search rows are ordinary stored rows: the plugin is not in the derived set, so a reader with
-// no Forensics:Read is served them and the fixed-plugin polls admit them.
-TEST_CASE("file_search stores ordinary rows: it is not in the Forensics plugin set",
+// `files` rows are ordinary stored rows: the plugin is not in the derived set, so a reader with no
+// Forensics:Read is served them, the fixed-plugin polls admit them and a result set may be built
+// from them.
+TEST_CASE("files stores ordinary rows: it is not in the Forensics plugin set",
           "[server][forensics_tier][security]") {
     const auto& set = test::forensics_plugin_set();
     CHECK_FALSE(set.contains("files"));
-    CHECK_FALSE(set.contains("FILE_SEARCH")); // the fold is ASCII-case-blind
+    CHECK_FALSE(set.contains("FILES")); // the fold is ASCII-case-blind
     const auto filter = ResponseTierFilter::exclude(set, authz::deny_all());
     CHECK(filter.admits("files"));
     CHECK(filter.admits(test::kOrdinaryPlugin));
     CHECK(ResponseTierFilter::for_fixed_plugin_poll(&set).admits("files"));
+    CHECK(plugin_may_seed_result_set("files", &set));
+}
+
+TEST_CASE("a stored files.search_dir reply is served to a reader with no Forensics:Read and "
+          "counted by no response.forensics.read row",
+          "[pg][server][forensics_tier][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, forensics_leaks_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResponseStore store{pool};
+    REQUIRE(store.is_open());
+    const auto& set = test::forensics_plugin_set();
+    for (const char* plugin : {"files", "browser_inventory"}) { // the plugin column decides
+        StoredResponse r;
+        r.instruction_id = "files-0a1b";
+        r.agent_id = "agent-1";
+        r.status = 1;
+        r.plugin = plugin;
+        r.output = "match|/var/log|directory";
+        store.store(r);
+    }
+    const auto rows = store.query("files-0a1b", ResponseTierFilter::exclude(set, authz::deny_all()));
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK(rows->front().plugin == "files");
+    CHECK_FALSE(summarize_forensics_served(*rows, &set).any());
 }
 
 TEST_CASE("tracker error_detail: a stored free-text error of an interaction execution is reduced "
