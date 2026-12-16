@@ -22,8 +22,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h> // before windows.h
+#include <ws2tcpip.h> // inet_ntop
 #include <windows.h>
-
+#include <iphlpapi.h> // GetExtendedTcpTable, GetExtendedUdpTable
 #include <winioctl.h> // FILE_DEVICE_*
 #include <winternl.h> // NTSTATUS, IO_STATUS_BLOCK, UNICODE_STRING (after windows.h)
 
@@ -36,6 +38,7 @@
 
 #include <open_descriptors_win.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -164,6 +167,79 @@ const NtApi* nt_api() {
     const bool complete =
         resolved.system && resolved.volume && resolved.file && resolved.object && resolved.to_dos;
     return complete ? &resolved : nullptr;
+}
+
+// The owner-pid row layouts pin the offsets the shared parser reads; the rows of each table follow
+// its 32-bit count.
+using sh::detail::kWinTables;
+static_assert(sizeof(MIB_TCPROW_OWNER_PID) == kWinTables[0].row);
+static_assert(offsetof(MIB_TCPROW_OWNER_PID, dwLocalAddr) == kWinTables[0].local_addr);
+static_assert(offsetof(MIB_TCPROW_OWNER_PID, dwLocalPort) == kWinTables[0].local_port);
+static_assert(offsetof(MIB_TCPROW_OWNER_PID, dwOwningPid) == kWinTables[0].pid);
+static_assert(offsetof(MIB_TCPROW_OWNER_PID, dwRemoteAddr) == kWinTables[0].remote_addr);
+static_assert(offsetof(MIB_TCPROW_OWNER_PID, dwRemotePort) == kWinTables[0].remote_port);
+static_assert(offsetof(MIB_TCPROW_OWNER_PID, dwState) == kWinTables[0].state);
+static_assert(sizeof(MIB_TCP6ROW_OWNER_PID) == kWinTables[1].row);
+static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, ucLocalAddr) == kWinTables[1].local_addr);
+static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, dwLocalPort) == kWinTables[1].local_port);
+static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, dwOwningPid) == kWinTables[1].pid);
+static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, ucRemoteAddr) == kWinTables[1].remote_addr);
+static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, dwRemotePort) == kWinTables[1].remote_port);
+static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, dwState) == kWinTables[1].state);
+static_assert(sizeof(MIB_UDPROW_OWNER_PID) == kWinTables[2].row);
+static_assert(offsetof(MIB_UDPROW_OWNER_PID, dwLocalAddr) == kWinTables[2].local_addr);
+static_assert(offsetof(MIB_UDPROW_OWNER_PID, dwLocalPort) == kWinTables[2].local_port);
+static_assert(offsetof(MIB_UDPROW_OWNER_PID, dwOwningPid) == kWinTables[2].pid);
+static_assert(sizeof(MIB_UDP6ROW_OWNER_PID) == kWinTables[3].row);
+static_assert(offsetof(MIB_UDP6ROW_OWNER_PID, ucLocalAddr) == kWinTables[3].local_addr);
+static_assert(offsetof(MIB_UDP6ROW_OWNER_PID, dwLocalPort) == kWinTables[3].local_port);
+static_assert(offsetof(MIB_UDP6ROW_OWNER_PID, dwOwningPid) == kWinTables[3].pid);
+static_assert(offsetof(MIB_TCPTABLE_OWNER_PID, table) == sizeof(DWORD));
+static_assert(offsetof(MIB_TCP6TABLE_OWNER_PID, table) == sizeof(DWORD));
+static_assert(offsetof(MIB_UDPTABLE_OWNER_PID, table) == sizeof(DWORD));
+static_assert(offsetof(MIB_UDP6TABLE_OWNER_PID, table) == sizeof(DWORD));
+
+/// One owner-pid table: sized by a first call, then filled under the cap in at most two attempts,
+/// since the table can grow between them. Empty on any failure.
+template <class Call> std::vector<unsigned char> fetch_owner_pid_table(const Call& call) {
+    std::vector<unsigned char> buf;
+    DWORD size = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const DWORD rc = call(buf.empty() ? nullptr : buf.data(), &size);
+        if (rc == NO_ERROR && !buf.empty())
+            return buf;
+        if (rc != ERROR_INSUFFICIENT_BUFFER || size > sh::kWinEndpointTableCap)
+            break;
+        buf.resize(size);
+    }
+    return {};
+}
+
+/// The 4 or 16 address bytes of a table row as text.
+std::string address_text(std::span<const unsigned char> bytes) {
+    in6_addr address{}; // room for either family
+    std::memcpy(&address, bytes.data(), bytes.size());
+    char text[INET6_ADDRSTRLEN]{};
+    ::inet_ntop(bytes.size() == 4 ? AF_INET : AF_INET6, &address, text, sizeof text);
+    return text;
+}
+
+/// The TCP and UDP tables with their owning pids, both families. A table that could not be read
+/// makes the whole answer incomplete.
+sh::WinEndpointTables read_endpoint_tables() {
+    const auto tcp = [](ULONG family) {
+        return fetch_owner_pid_table([family](void* out, DWORD* size) {
+            return ::GetExtendedTcpTable(out, size, FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0);
+        });
+    };
+    const auto udp = [](ULONG family) {
+        return fetch_owner_pid_table([family](void* out, DWORD* size) {
+            return ::GetExtendedUdpTable(out, size, FALSE, family, UDP_TABLE_OWNER_PID, 0);
+        });
+    };
+    const std::array<std::vector<unsigned char>, 4> raw{tcp(AF_INET), tcp(AF_INET6), udp(AF_INET),
+                                                        udp(AF_INET6)};
+    return sh::parse_win_endpoint_tables({raw[0], raw[1], raw[2], raw[3]}, address_text);
 }
 
 /// The system handle snapshot; empty on any failure and past the ceiling. Only a successful fill is
@@ -307,8 +383,8 @@ sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, co
 
 } // namespace
 
-/// One listing: the process snapshot, then the handle snapshot with NUL held open across it, then
-/// each process's handles in turn on one probe lane.
+/// One listing: the process snapshot, then the endpoint tables, then the handle snapshot with NUL
+/// held open across it, then each process's handles in turn on one probe lane.
 yuzu::shared::OpenDescriptorList
 read_windows_descriptors(std::optional<std::uint32_t> only,
                          std::chrono::steady_clock::time_point started,
@@ -327,7 +403,9 @@ read_windows_descriptors(std::optional<std::uint32_t> only,
             processes, reinterpret_cast<std::uintptr_t>(processes.data()),
             only ? std::numeric_limits<std::size_t>::max() : sh::kMaxProcessDetailRows),
         only);
-    const sh::WinEndpointTables tables{.complete = false}; // no table is read
+    // After the process snapshot and before any closing sample, so an entry of a pid whose
+    // identity holds is that process's.
+    const sh::WinEndpointTables tables = read_endpoint_tables();
     const KernelHandle probe = open_null_device();
     const sh::WinFileHandles files =
         sh::collect_file_handles(fetch_system_handle_snapshot(*nt), ::GetCurrentProcessId(),
