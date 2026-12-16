@@ -503,7 +503,7 @@ get no owner disjunct on any execution surface (#5557), because a service-scoped
 username is its minter: every visibility and mutation-admission decision takes its ownership key from
 `execution_owner_key(session)` (`execution_scope_rules.hpp`), which is empty for such a session, so it
 sees an execution only once an agent in its service scope has a status row for it (a row is written
-when an agent's response arrives; the cohort rule above is unchanged). The per-target list `GET /api/v1/executions/{id}/targets` also admits it on a target row of an in-scope agent and serves only the rows of in-scope agents. Real dispatch attribution and
+when an agent's response arrives; the cohort rule above is unchanged). The per-target list (`GET /api/v1/executions/{id}/targets` and MCP `get_execution_targets`) also admits it on a target row of an in-scope agent and serves only the rows of in-scope agents. Real dispatch attribution and
 audit identity still use the session's own username. A service scope with no tagged agent is an
 engaged-empty scope and sees nothing. Full account: `docs/auth-architecture.md`'s "Sixth migration".
 
@@ -600,9 +600,8 @@ notify. Three rules keep publishers independent of how fast a client reads:
    slowly costs bounded memory instead of a held publisher. The MCP stream's sink queue uses
    `enqueue_capped` with a count alone; its replay ring has its own byte cap. Every
    provider takes the count with its batch and writes an `events-dropped` frame ahead of
-   the events that follow the gap (`detail::events_dropped_frame` on the legacy `/events`
-   and workflow streams; the `/api/v1/events` envelope with its `execution_id` on that
-   route).
+   the events that follow the gap (`detail::format_dropped_marker`, with the `execution_id`
+   on `/api/v1/events` and `/sse/executions/{id}` and without it on the legacy `/events`).
 3. **The sweep never waits on a channel.** `gc_terminal_channels` claims the sweep
    with a compare-and-swap on `last_gc_at_ms_` before it starts, and takes each
    channel mutex with `try_lock`, skipping a busy channel (in use, so not a victim).
@@ -759,12 +758,15 @@ than letting them go silent.
   `yuzu_server_sse_api_replay_gap_total`. The dashboard sibling does
   NOT emit this — adding it there is a follow-up.
 - **Per-connection queue cap.** `SseSinkState::queue` is bounded at
-  `kPerConnectionQueueCapDefault=500` (event_bus.hpp) with drop-oldest
-  semantics. Drops accumulate in `SseSinkState::dropped_total` and the
+  `kPerConnectionQueueCapDefault=500` events and `kPerConnectionQueueBytesDefault`
+  (8 MiB) (event_bus.hpp) with drop-oldest semantics. Drops accumulate in `SseSinkState::dropped_total` and the
   content provider emits one `events-dropped` envelope per batch on the
   next wake, then resets the counter. The dashboard sibling (`/sse/executions/{id}`)
-  and the legacy `/events` stream enforce the same cap and write the same frame
-  without the `execution_id` field.
+  and the legacy `/events` stream enforce the same bounds and write the same frame
+  (the legacy one without the `execution_id` field). All three count the discarded
+  frames on `yuzu_server_sse_stream_frames_dropped_total{surface}` (#7815);
+  `/api/v1/events` also keeps its older
+  `yuzu_server_sse_api_queue_overflow_total{route="events"}`.
 - **Restart loss.** The bus is in-process and in-memory. On server
   restart the buffer is empty; clients that reconnect with
   `Last-Event-ID` after a restart will not receive events that occurred
@@ -863,6 +865,249 @@ than letting them go silent.
   (see the ID-ordering contract below). Until it ships, cross-replica failover
   reconnect is not covered.
 
+### SSE stream revalidation and lifetime (#7815, #3788)
+
+**This section is the one place the bound is stated.** Every other document cites it and does not
+restate the numbers.
+
+It covers the three held-open execution streams: `GET /api/v1/events`, the dashboard's
+`GET /sse/executions/{id}` and the legacy `GET /events`. The MCP streams revalidate on their own pump
+(see `docs/mcp-server.md`) and are not changed by it.
+
+**The rule.** A stream lives only while a fresh request carrying the same credential would be admitted
+as the same principal with the same fleet-read scope. Any difference closes it. The check is the
+existing `require_fleet_read` gate run unchanged, so a future change to what that gate admits changes
+what keeps a stream open; nothing here copies its logic. The owning account of a human API token is
+not checked, because a fresh request with that token is not checked against it either.
+
+**One credential per attach.** A request can carry a session cookie and an API token at once, and the
+server takes the first that still works. A stream uses one of them: the session its fleet-read gate
+admitted serves ownership, the stream lease, the route's own audit rows and the recheck. Every other
+lookup on the attach path, the legacy route's second gate included, must answer with the same
+credential (user, credential kind, token, MCP tier, service scope and principal kind), or the attach is
+refused (`401` or `503`) before the lease and the bus subscription. This is the attach's case of the
+rule every request follows, "One credential per request" in `docs/auth-architecture.md`. A recheck answered by another credential,
+the same user's included, closes the stream as `credential_revoked`. If a session cookie on the request
+could not be read, such an answer is unknown instead: it confirms nothing and the stream rides the
+outage grace. A gate's own refusal row names the
+request's first actor.
+
+**One exception to "any difference closes it".** With RBAC enforcement off, a replica whose cached view
+of that setting is older than its 5 s refresh bound has the gate skip its legacy-open arm, so a caller
+with no grant would read as refused or narrowed although nothing changed. A recheck therefore samples
+the view before and after the gate. If either sample is stale, a `Forbidden` is treated as unreadable, a
+narrowed admit equal to the attach-time scope confirms the stream, and a narrowed admit that differs is
+not acted on and rides the outage grace below. The stream keeps its attach-time scope and never widens.
+An unfiltered admit is taken as it is, and an invariant violation still closes at once. The cost: neither
+a real `Forbidden` nor a real change of scope given in that state is acted on until the view recovers or
+the grace runs out, about 40 s from the last good RBAC refresh.
+
+**Known limit.** A view that goes stale and recovers again inside one gate call is not seen.
+
+**Fixed constants, no server flag.**
+
+| Constant | Value | Meaning |
+|---|---|---|
+| Recheck tick | 10 s, plus a per-tick jitter of up to 2 s | How long after one recheck returns the next one is due. The first check is jittered too. |
+| Outage grace | 30 s, plus a per-stream jitter of up to 5 s | How long a stream survives when a recheck cannot be completed (the auth, RBAC, management-group or tag store cannot answer), measured from the last authoritative confirmation, which is dated no later than when that recheck was asked. |
+| Maximum lifetime | 30 min, less a per-stream jitter of up to 3 min | Every stream ends between 27 and 30 minutes of age, whether or not anything changed. |
+
+**What closes a stream, and the reason it reports.** The reason is a closed set and is the same on the
+wire, in the audit row and on the counter. The event name of the final frame follows from the reason
+(see the close protocol below).
+
+| Reason | Cause |
+|---|---|
+| `credential_revoked` | The token is revoked, expired or rebound; the cookie session is signed out, wiped, past its absolute expiry or past its idle window; the account was deactivated or deleted; an engine principal was disabled or deleted. |
+| `authority_changed` | The gate's answer or its scope differs from the one the stream attached with: a grant removed, a group membership change, an agent retagged out of a service scope, JIT elevation lapsed or revoked, RBAC enforcement switched in a way that changes the gate's answer (a caller whose answer stays the same stays connected), or the scope **grew**. Growth closes too, so the reconnect replays under the new scope rather than a stream mixing two. The scope of a confined caller is a set of agent ids, so ordinary fleet activity that changes it (enrolment, removal, retag, a dynamic group refresh) closes the stream the same way. An invariant violation, or a gate answer the watch cannot interpret, also closes as `authority_changed` (`cause=invariant`). |
+| `auth_unavailable` | A recheck could not be completed for longer than the outage grace: a store could not answer, or the stale RBAC view above. A failed re-read of an idle-looking cookie session counts here, not as a revocation. During the grace the stream keeps its attach-time scope and never widens. Nothing was found wrong with the caller, so the final frame is `stream-renew`. |
+| `lifetime_expired` | The stream reached the maximum lifetime. Nothing about the caller changed, so the final frame is `stream-renew`. |
+
+A definitive refusal closes on that tick, except a `Forbidden` read while the RBAC view is stale (the
+exception above). An invariant violation or an unknown verdict from the gate
+closes at once. `GET /events` stays open only if the credential is valid, the session is not
+service-scoped and the gate admits with no scope for both `Response:Read` and `Execution:Read`.
+Multi-factor proof age is not an input to `require_fleet_read`, so a stream does not close when a
+proof ages out.
+
+**The bound, per credential type.** A close happens within the recheck tick, plus the provider's
+wake (at most 3 s), plus the staleness of the credential read itself. A recheck that falls due while a
+batch is being written stops the writing after the current frame, and the rest goes out on a later pass
+if the stream continues; a single write blocked on a stalled reader can still delay the check.
+
+| Credential | Staleness of the read | Typical total |
+|---|---|---|
+| API token or engine token | none: one authoritative read, which sees a revoke committed on any replica | about 10 to 15 s |
+| Cookie session | the durable session generation is polled at most once per second; a session served from the cache more than 5 s after the last successful poll is not counted as confirmed | about 10 to 15 s; while the poll fails, the outage bound below |
+| A change to a grant, group or tag | the RBAC and management-group stores' own generation refresh, on top of the tick | about 10 to 15 s plus that refresh |
+
+A stream lives on the replica that accepted it and rechecks against the shared store, so a change
+committed on another replica is seen by the same bound. The bound is for a reachable store; an
+unreadable one is covered by the outage grace above, then the close. That includes a cookie session
+whose store read fails: the stream recheck counts it as unreadable, not as revoked. The MCP stream pump
+and the workflow step boundary share the credential walk and still treat it as revoked.
+
+**The bound when a store cannot answer.** The grace deadline is judged on every pass of the stream, not
+only on a recheck, so the close (`auth_unavailable`) lands about 30 to 35 s after the last authoritative
+confirmation. Two things move that figure:
+
+- A cookie session, elevated or not, answered from the session cache after more than 5 s without a
+  successful generation poll is not a confirmation. A definitive refusal or a changed scope still
+  closes the stream at once; otherwise it rides the grace, measured from that last poll, so the cached
+  session does not add to the bound. This costs no database read and does not change ordinary
+  requests, which the cache may still serve for up to 30 s, or the MCP and workflow rechecks.
+- The grace runs from the last confirmation, dated from when that recheck was asked (not when it
+  returned), and not from the first failed read. If a pass or a recheck was
+  itself held up for longer than the grace, the first unreadable answer closes the stream at once, with
+  no further grace.
+
+**Limit: a database that stops answering without closing the connection.** The recheck runs on the
+stream's own worker, so nothing judges the grace while it is parked. A query already sent to a frozen
+database has no client-side deadline that this feature controls, so the recheck, and with it the stream,
+can stay open and silent well past the grace. A live run against a paused Postgres saw streams do so for
+about 150 seconds and then resume. No metric or alert reports a parked recheck (queue drops during one
+are counted only when the stream's next pass runs). A server shutdown does not interrupt a parked recheck or a parked
+close-row write either: if one outlasts the 15 s listener bound, the process force-exits and skips the
+rest of its teardown. A recheck that asks two permissions (the legacy `/events`) does not start the
+second one once the server is stopping; it reads as Degraded. A definitive answer already read, such as a
+revoked credential, a refusal or a changed scope, can still close the stream with its frame and audit
+row.
+
+A recheck of a cookie session does **not** slide its idle window: the session read used for rechecks
+adjudicates expiry exactly as a request does and skips only the activity update. A reconnect is a
+request, and does slide it. With `--session-inactivity-secs` shorter than a stream's lifetime (27 to 30
+minutes), one open stream alone no longer keeps a session alive (the recheck that finds it idle closes the
+stream as `credential_revoked`). With a longer idle timeout, each renewal reconnect slides the window, so
+an unattended page can stay signed in up to the 8 hour session lifetime. Requests a page makes on its own,
+such as a detail refresh after an event, count as activity too.
+
+**Why a lifetime at all.** The server does not end these streams when the execution completes: the
+provider returns only when the subscription is closed, the server is shutting down or a write fails.
+A client that stays connected after `execution-completed` would otherwise hold an HTTP worker and a
+stream lease indefinitely. The cap bounds that. Ending a stream shortly after `execution-completed`
+is not part of this change.
+
+**The close protocol.** On a close decision the provider writes one final frame, ends the body and lets
+the existing releaser return the lease and the bus subscription. What happens to the frames it still
+held depends on the reason:
+
+- `credential_revoked`, `authority_changed` and `auth_unavailable`: none of them is written, including a
+  pending `replay-gap` or `events-dropped` marker.
+- `lifetime_expired`: nothing was found wrong with the caller, so on all three routes the pending frames
+  are written before `stream-renew`, for as long as no recheck or grace deadline falls due. On
+  `GET /api/v1/events` and `/sse/executions/{id}` a remainder cut off that way is dropped with no marker;
+  it is still in the ring, so a reconnect replays it unless the execution has finished, when the
+  reconnect gets `410`. On the legacy `/events` the remainder is counted in a last `events-dropped` frame
+  whose `reason` is `stream renewed before these events were written`.
+
+On the two execution routes an unwritten frame stays in that replica's ring (about 1000 events), so an
+authorised reconnect to the same replica can replay it; event ids are per replica. The legacy `/events`
+bus has no ring and sends no `id:` lines: an unwritten frame is gone, anything published between a close
+and the reconnect is not delivered, and nothing marks that gap. Command results remain readable through
+the response routes.
+
+- The final frame is `event: stream-closed` for `credential_revoked` and `authority_changed`, and
+  `event: stream-renew` for `auth_unavailable` and `lifetime_expired`, with **no `id:` line** either way,
+  so the client's `Last-Event-ID` does not advance, and an SSE `retry:` line. `close_event_name`
+  (`stream_authority_api.cpp`) is the one place that picks the name. The frame is built by the route,
+  never published on the bus and never passed through `classify_execution_event_for_scope`. Its data is
+  `{"type":"<the event name>","reason":"<closed set>","retry_after_ms":<n>,"correlation_id":"<id>"}`,
+  plus `execution_id` on `GET /api/v1/events`. `retry_after_ms` is jittered per stream (default range
+  1000 to 5000 ms) and is the delay the server wants before a reconnect. The two event names are the same
+  on all three surfaces, so there is still one taxonomy. `stream-closed` says access was found to be gone
+  or different, so a client that stops on it (the htmx client of the legacy stream stops on the event
+  named by `sse-close` and nothing else) is stopped only then. Neither an unconfirmed authority nor the
+  lifetime cap says that.
+- The body ends with a clean chunked terminator and the response carries `Connection: close`, so the
+  socket closes at once and a client can tell a deliberate close from a network drop. Measured on
+  cpp-httplib 0.59.0: without `Connection: close` the terminator is sent but the socket stays in
+  keep-alive, which holds a worker that no lease counts; returning without the terminator is a truncated
+  body.
+- Reconnect: `EventSource` reconnects by itself after the `retry:` delay the frame carries, 1 to 5 s (the
+  EventSource specification's reconnection time; the earlier measurement of about 3 s was made with a
+  spec implementation before the frame carried a `retry:` line, and this timing was not measured in a
+  browser), and sends `Last-Event-ID` where the route numbers its events. The reconnect is a fresh
+  request through the full attach path: `401` after a revoke, `403` or `404` after an authority loss,
+  `410` if the execution is terminal, otherwise a replay from the in-memory ring projected under the
+  **new** scope (`GET /api/v1/events` adds `replay-gap` if the ring has moved on). The durable
+  `event_outbox` is not read by these handlers.
+- What a refused reconnect means depends on the frame before it. After `stream-closed`, a `401`, `403`,
+  `404` or `410` means stop. After `stream-renew`, a refusal, `401` and `403` included, is retryable with
+  backoff, because a store outage refuses a valid credential too; `404` or `410` means the execution is
+  not visible or has finished.
+- **The dashboard's own clients.** The executions drawer and the Executions page (`yuzu-operate.js`) act
+  on the `reason` of a `stream-closed` frame. For `credential_revoked`, and for a reason they cannot
+  read, they stop and re-read the run once. For `authority_changed` they read the run detail and reattach
+  if it is still admitted and unfinished: the first time after about 1 s, doubling up to 5 minutes while
+  streams keep being closed within a minute of opening. If a reconnect is refused and the stream had been
+  open, they retry from 1 s doubling to 60 s. Each wait is shortened by up to a quarter. On either path a
+  finished run, a `403` or a `404` stops them; a sign-in redirect, a `401`, a server error or no answer
+  retries. After 30 tries with no successful open a watch ends, and the Executions page
+  and the drawer show "Live updates unavailable.". A session that has really expired looks the same as an
+  outage, so the Executions page shows "Reconnecting" until then. Each read that reaches the server writes
+  an `execution.detail.view` row and counts as session activity. A stream that never opened is not retried.
+- The legacy `/events` markup carries `sse-close="stream-closed"` (the dashboard console, the groups page
+  and the Settings pending-agents section), so it stops on that frame, whatever its reason, and otherwise
+  reconnects, with the htmx extension's own backoff if refused. On the dashboard console's element
+  `sse-connect` must stay the last attribute: its 10 s heartbeat watchdog removes and re-adds it, and any
+  other order makes htmx open a second stream. The console is also the exception to stopping: the
+  watchdog re-attaches, and the refused connection carries no frame to stop on. A live browser run saw it
+  keep retrying, refused with `403` and backing off to about once a minute, after a grant was removed
+  while the session stayed valid (each refused attach writes a denial row); after a session revoke the
+  page left for the sign-in page.
+- **Dropped frames on those pages.** On `events-dropped` the dashboard console shows "Live updates were
+  missed" and re-reads the agent list about a second later. It re-reads the current results page once
+  output has been quiet for 2 s, or after 15 s if output never pauses and then again when it does; that
+  forced read may duplicate or miss rows. Rows are re-read only while the tab's own Send is within the
+  last 5 minutes, and not after Clear. Command status and timing are not re-read, so the notice stays
+  until the next Send or Clear. The groups page and the Settings section re-read the pending-agent queue.
+- The client behaviour above was checked with node tests and, against a stub server, in headless Chrome
+  (per the commits that made it), not against a real server.
+
+**Evidence.** Only a server-initiated close for `credential_revoked`, `authority_changed` or
+`auth_unavailable` writes an audit row (the last one too, although its frame is `stream-renew`), one verb
+per surface (`api.v1.events.close`, `execution.live_close`, `events.stream.close`), under the principal,
+role and class the stream attached with, because the credential may no longer resolve. The row's `result`
+is `success`; `target_type` is `Execution` and `target_id` the raw execution id on the two execution
+routes, and both are empty on the legacy `/events` (it is fleet-wide); `detail` is
+`reason=<reason> cause=<cause> cid=<correlation id> role_as_of=attach`, where `cause` is one of
+`credential_revoked`, `scope_shrunk`, `scope_grew`, `forbidden`, `degraded_grace_expired`, `invariant`.
+`lifetime_expired` and a client disconnect are counted and not audited, to keep the volume down;
+`execution.live_subscribe` and `api.v1.events.subscribe` already write a row per reconnect (#9086, #700); the
+legacy `/events` writes no subscribe row.
+The gate's own audit rows are suppressed during a recheck, so a degraded store does not write one row per
+stream per tick. The close row stands in for them only when it is written (next paragraph).
+
+**The close row is best-effort.** It is attempted once, with no retry queue, and it goes to the same
+PostgreSQL the auth stores use, so an `auth_unavailable` close caused by a database outage will usually
+lose it. A failed write does not hold the stream open. What remains then is the server log (the
+`sse stream closed by the server` line with surface, reason, cause and correlation id; a
+`close audit row not saved` warning; and, when the audit store refused the write,
+`audit_log_for_principal: AuditStore::log failed` with the action, principal and target id),
+`yuzu_server_sse_stream_close_audit_failed_total{surface}`, and
+`yuzu_server_audit_emit_failed_total`, which the shipped `YuzuAuditPersistFailures` alert watches.
+
+The counter is `yuzu_server_sse_stream_closes_total{surface,reason}`: `surface` is `api_events`,
+`dashboard_exec` or `legacy_events`, and `reason` is the four wire reasons plus `client_disconnect`, which
+exists on the counter only (never on the wire, never audited). It counts each close the server decides,
+before the frame is written, and each client departure that a failed write notices; a departure that is
+not noticed, and a stream ended by server shutdown, are not counted. No alert rule ships for it. The
+design of the row suppression and of the session injection behind it is recorded in
+`docs/security-reviews/sse-stream-revalidation-injection-2026-12.md`.
+
+**Standing invariants.**
+
+- Every delivered frame still passes `classify_execution_event_for_scope` in the route block; the
+  listener's scope is captured by value and never mutated. A change of scope closes the stream, it does
+  not swap the scope.
+- The recheck runs on the stream's own worker with no sink mutex held, after the queue has been
+  swapped out; nothing in it may throw out of the provider (an exception is an indeterminate answer).
+  Publishers on the same execution are not blocked while a recheck is parked.
+- A stream leases from the one `StreamBudget`; no parallel counter. No new thread is created.
+- An unwired recheck seam answers `503` at attach on all three routes, never a stream with no recheck.
+- A new execution stream surface uses the same watch and the same close frame, and needs its own
+  tripwire like any new bus consumer.
+
 ## Catastrophic invariants (routed-concern detail)
 
 These are the clauses `.claude/routed-concerns.md` routes here (#1634, PR #3793 review).
@@ -932,7 +1177,7 @@ Clock guard, outage hold and caps: [clock-guarded-retention.md](clock-guarded-re
 
 **Confined callers** receive coverage counted over their visible agents only, with `population` and `deadline_at` null; event payloads carry no coverage data. `overlay_server_outcomes` adds the sweep's `timed_out` and `unknown` targets to the confined counts of the REST list, detail and summary routes (legacy and v1), the dashboard, and MCP `list_executions`, `get_execution_status` and `summarize_working_set`. The v1 detail read and `get_execution_status` then take a recorded run's confined counts from coverage, with `agents_responded` including both made-up gateway outcomes. The `include=agents` rows and KPI (REST v1 and MCP, confined or not) apply the same overlay, so a given-up target is listed as `timed_out` or `unknown`; never-reached targets are not listed. The Instructions drawer applies it to its summary strip, device grid and table, confined or not: such a target counts as failed and shows no exit code or duration. If that read fails the drawer serves the stored rows under a notice that the figures may be incomplete. Its re-reads are issued from the run's row, so htmx runs them after the row's first load.
 
-**The per-target list read** (`GET /api/v1/executions/{id}/targets`, `ExecutionTracker::get_targets_checked`) is the one read that lists targets the dispatch never reached. It reads `execution_target` directly (keyset on `agent_id`, the primary key, no new index), so `offline`, `not_sent`, `withheld` and `quarantined` devices appear with no `agent_exec_status` row behind them. A device held back by containment is listed as `quarantined`, or `withheld` when the gate names no cause, never missing. The reader's scope argument is required and has no default: a confined caller's visible agent set is pushed into the SQL before `LIMIT` (an engaged but empty set matches nothing). Admission is `execution_targets_visible` in `execution_scope_rules.hpp`: the ordinary execution visibility rule, or an engaged scope that can see at least one target row of the run, so a confined caller is admitted to a run whose only visible device was never reached. A service-scoped session is never admitted by ownership (it takes `execution_owner_key`). The page carries the run's `targets_state` and `targets_incomplete` (read from the `executions` row in the same transaction); `population` is null for a confined caller. `population` is `connected_only` for a scope or broadcast dispatch, which lists only devices connected when it was resolved, so a device that was not connected is not in the list: compare with the device list, or dispatch by ids or group when absent devices must be seen. A failed read is counted under `method="get_targets"` on the read-degrade counter and answered `503`.
+**The per-target list read** (`GET /api/v1/executions/{id}/targets` and MCP `get_execution_targets`, both over `ExecutionTracker::get_targets_checked`) is the one read that lists targets the dispatch never reached. It reads `execution_target` directly (keyset on `agent_id`, the primary key, no new index), so `offline`, `not_sent`, `withheld` and `quarantined` devices appear with no `agent_exec_status` row behind them. A device held back by containment is listed as `quarantined`, or `withheld` when the gate names no cause, never missing. The reader's scope argument is required and has no default: a confined caller's visible agent set is pushed into the SQL before `LIMIT` (an engaged but empty set matches nothing). Admission is `execution_targets_visible` in `execution_scope_rules.hpp`: the ordinary execution visibility rule, or an engaged scope that can see at least one target row of the run, so a confined caller is admitted to a run whose only visible device was never reached. A service-scoped session is never admitted by ownership (it takes `execution_owner_key`). The page carries the run's `targets_state` and `targets_incomplete` (read from the `executions` row in the same transaction); `population` is null for a confined caller. `population` is `connected_only` for a scope or broadcast dispatch, which lists only devices connected when it was resolved, so a device that was not connected is not in the list: compare with the device list, or dispatch by ids or group when absent devices must be seen. A failed read is counted under `method="get_targets"` on the read-degrade counter and answered `503` (a retryable error on MCP).
 
 ## HA WS-2a — durable event outbox (ADR-2002 §5)
 

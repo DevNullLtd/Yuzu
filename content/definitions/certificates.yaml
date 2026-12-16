@@ -1318,16 +1318,19 @@ metadata:
     variables and the shim's MOK lists; macOS and Windows report those two sources, and every OS the TPM
     source, unsupported with the reason not_supported_here), then the fixed locations of the scan action,
     then the disks. The disks are every local mount that the file search's volume plan keeps on Linux and macOS (the
-    local filesystems on its allow-list) and every fixed drive on Windows, each walked to 45 directory
+    local filesystems on its allow-list; in a container the overlay mounted at / when every layer it names is a
+    local directory, and on macOS the volumes of one APFS container as one unit) and every fixed drive on
+    Windows, each walked to 45 directory
     levels below its root, so a directory deeper than that is partial with walk_budget. A directory over
     50,000 entries is read in pages when its listing reports the identity of the directory; a listing that
     reports none is partial with walk_budget and none of its entries is read. Each mount the walk refuses
     has a coverage row: a network or pseudo filesystem, a private namespace, a second mount of one
-    filesystem, a filesystem mounted beneath a network mount and, on macOS, the data volume (it is read
-    through the system volume) are not walked and each has a row, not_attempted (partial for the data
+    filesystem, a filesystem mounted beneath a network mount, on macOS an APFS snapshot mounted away from the
+    root and the data volume (it is read through the system volume, and the part of it that no firmlink names
+    is not walked) are not walked and each has a row, not_attempted (partial for the data
     volume) with the reason network_mount, fstype_not_allowed, private_namespace, duplicate_mount,
-    behind_network_mount or firmlinks_only, so a walk from the root of a system is partial wherever a mount
-    is refused. A drive that is not fixed is not walked on Windows. The per-user profile directories of
+    behind_network_mount, snapshot or firmlinks_only, so a walk from the root of a system is partial wherever
+    a mount is refused. A drive that is not fixed is not walked on Windows. The per-user profile directories of
     Windows and macOS are not read and are named in one coverage row, not_attempted with the reason
     user_dir_unmeasured; on macOS that is a path rule (/Users/<name> except /Users/Shared, /private/var/root
     and the same paths below a volume mounted at /Volumes/<name>), so a macOS home kept anywhere else is

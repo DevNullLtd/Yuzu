@@ -783,32 +783,32 @@ regress:
    store read, ahead of the window-disabled hatch, which in turn precedes the
    SAML denial and the store read (so a window of 0 or less lets SAML through the 41 `kRequired` rows). A `kFactorCredential` row takes a different order: after the engine denial its window becomes the approver window, so the hatch is unreachable for it, and any non-local session is refused `403` before the store read;
    (g) a gated request authorised by a principal other than the one the check passed:
-   the binding removed while handlers still resolve more than once. One principal per request: once the central check passes a gated request,
-   every `AuthRoutes::resolve_session` call for that request yields the same principal or
-   none, and a pass is honoured only for the principal that earned it. The principal is
-   identified by the principal class exactly, plus a fingerprint of principal kind, auth
-   source and username. The binding is armed with the pass and kept until the end of the
-   request, even after the pass is spent: `resolve_session` applies it on every credential
-   path (cookie, Bearer, `X-Yuzu-Token`) through `detail::step_up_binding_admits`, and a
-   resolution that would land on another principal returns no session, so the route answers
-   its ordinary no-session response (usually `401`; approve and reject answer `503` with
+   the request credential pin removed or bypassed. One credential per request
+   (`request_credential_pin.hpp`, `docs/auth-architecture.md` "One credential per
+   request"): every `AuthRoutes::resolve_session` call for a request yields the credential it
+   was first authenticated with or none, and a pass is honoured only for the principal that
+   earned it. That principal is identified by the principal class exactly, plus a
+   fingerprint of principal kind, auth source and username. The chokepoint holds the request
+   to the credential it decided on, until the end of the request, even after the pass is
+   spent: a resolution that would land on another credential returns no session, so the
+   route answers its ordinary no-session response (usually `401`; approve and reject answer `503` with
    `retry_after_ms` 5000 when the change falls between the handler's two resolutions). The few direct validators that do not go through
    `resolve_session` (the elevation routes, the login and SSO callbacks, the MFA enrolment
    confirm, the SCIM bearer, stream revalidation) do not authorise a gated handler; a source
-   scan pins that list. The stash and the binding are thread-local: a resolution made on
-   another thread is unbound (admitted, as for any non-gated request), and no `kRequired`
+   scan pins that list. The stash and the pin are thread-local: a resolution made on
+   another thread is unpinned (admitted, as for any non-gated request), and no `kRequired`
    route resolves off the worker thread today. The in-handler `step_up_fn` reuses the central
    verdict only through the per-request pass: a handler session that differs refuses the
    pass, spends it, and is evaluated afresh, which is the path that answers an engine
    principal `403` with a wired store. A fingerprint that cannot be computed fails closed:
    the chokepoint answers `503` (reached only after the decision passes, so an engine or a
-   SAML session still gets its `403`), and consume and the binding check refuse. The identity
+   SAML session still gets its `403`), and consume refuses. The identity
    omits the role, the proof timestamps, `mcp_tier` and `token_scope_service`; that is
-   sufficient because one request resolves one cookie session record, or a token session
+   sufficient because the pin holds one request to one cookie session, or one token session
    that the decision exempts (both `api_token` and `mcp_token`) before it reads role, scope
    or proof. Chokepoint PR 2: the pass and the in-handler calls may be deleted once handlers
    consume the centrally resolved session or the repeated resolves are removed (#6200); the
-   binding stays until then, and ideally then carries the resolved session itself. (h) a local enrolled proof judged anywhere but `judge_local_mfa_binding` (`mfa_factor_state.hpp`, shared by the central check and the approver gate); a `kFactorCredential` row made hatch-exempt or admitting a non-local session; a binding read that ignores `binding_enforced`; a Settings Disable clear that does not compare the admitted factor generation under the row lock (`MfaDisableOwner::commit`, through `auth_sql::clear_mfa_factor_in_txn`, with the Settings handler passing `admission->factor_gen`).
+   pin stays until then. (h) a local enrolled proof judged anywhere but `judge_local_mfa_binding` (`mfa_factor_state.hpp`, shared by the central check and the approver gate); a `kFactorCredential` row made hatch-exempt or admitting a non-local session; a binding read that ignores `binding_enforced`; a Settings Disable clear that does not compare the admitted factor generation under the row lock (`MfaDisableOwner::commit`, through `auth_sql::clear_mfa_factor_in_txn`, with the Settings handler passing `admission->factor_gen`).
    Also: (i) a route served with no stage, or a stage that runs before the body is read: a stage
    not installed for the server (or installed after the first route, so that route is left
    unwrapped), a registration that bypasses the sink, or an `ExemptNoStage` beyond the plaintext

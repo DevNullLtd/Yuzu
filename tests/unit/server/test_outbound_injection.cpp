@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "outbound_header_names.hpp"
 #include "outbound_sweep_support.hpp"
 
 using namespace yuzu::server::outbound;
@@ -300,6 +301,21 @@ TEST_CASE("T20 no fault carries a credential byte (EC 9 sentinel scan starts her
     CHECK(secret.empty());
     for (std::size_t i = 0; i < 64; ++i)
         CHECK(block[i] == '\0');
+}
+
+TEST_CASE("T20 override and hop names, and names with other bytes, are BadHeaderName",
+          "[outbound_injection]") {
+    for (const auto n : yuzu::test::kOverrideAndHopHeaders) {
+        for (const bool upper : {false, true}) {
+            const auto name = yuzu::test::header_in_case(n, upper);
+            INFO(name);
+            check_refused(AuthScheme::ApiKeyHeader, "", "secret", name, Fault::BadHeaderName);
+        }
+    }
+    for (const auto n : yuzu::test::kNonAlnumHeaderNames) {
+        INFO(n);
+        check_refused(AuthScheme::ApiKeyHeader, "", "secret", std::string{n}, Fault::BadHeaderName);
+    }
 }
 
 TEST_CASE("T-SWEEP auth scheme: every scheme injects", "[outbound_injection]") {
