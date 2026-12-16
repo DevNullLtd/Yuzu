@@ -77,6 +77,10 @@ struct BundleHarness {
     /// #4990: when set, the audit write for THIS verb fails (returns false); others persist.
     std::string fail_audit_verb;
     std::string principal = "alice";
+    /// #7815: when >= 0, only the first `auth_live_calls` look-ups counted in `auth_calls` resolve
+    /// (401 after that): a credential that stops resolving part-way through a request.
+    int auth_live_calls = -1;
+    int auth_calls = 0;
     bool is_admin = true;
     /// #9162: non-empty makes the harness session a service-scoped API token.
     std::string token_scope_service;
@@ -124,7 +128,12 @@ struct BundleHarness {
         REQUIRE(store.is_open());
 
         auto auth_fn = [this](const httplib::Request&,
-                              httplib::Response&) -> std::optional<auth::Session> {
+                              httplib::Response& res) -> std::optional<auth::Session> {
+            ++auth_calls;
+            if (auth_live_calls >= 0 && auth_calls > auth_live_calls) {
+                res.status = 401;
+                return std::nullopt;
+            }
             auth::Session s;
             s.username = principal;
             s.role = is_admin ? auth::Role::admin : auth::Role::user;
@@ -1060,4 +1069,32 @@ TEST_CASE("POST /api/v1/bundles: a step params key with a NUL or control byte is
               .counter("yuzu_server_dispatch_target_rejected_total",
                        {{"route", "bundle"}, {"reason", "param_key_invalid"}})
               .value() == 2.0);
+}
+
+// #7815: both bundle routes resolve the caller again for the principal they dispatch or collate
+// as; when that yields nothing they stop, and never carry on as an empty principal.
+TEST_CASE("bundle routes stop when the caller no longer resolves", "[pg][bundle][rest][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BundleHarness h(pool);
+    const char* body = R"({"agent_id":"agent-1","steps":[{"plugin":"os_info","action":"uptime"}]})";
+    int status = 0;
+    const auto exec_id =
+        h.post("/api/v1/bundles", body, status)["data"]["bundle_id"].get<std::string>();
+    REQUIRE(status == 202);
+    h.calls.clear();
+
+    h.auth_calls = 0;
+    h.auth_live_calls =
+        1; // the POST route's first look-up resolves; the one it dispatches as does not
+    (void)h.post("/api/v1/bundles", body, status);
+    CHECK(h.auth_calls == 2);
+    CHECK(status == 401);
+    CHECK(h.calls.empty());
+
+    h.auth_calls = 0;
+    h.auth_live_calls = 0;
+    (void)h.get("/api/v1/bundles/" + exec_id, status);
+    CHECK(h.auth_calls == 1);
+    CHECK(status == 401);
 }

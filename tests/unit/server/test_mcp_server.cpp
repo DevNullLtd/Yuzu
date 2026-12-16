@@ -88,6 +88,7 @@
 #include "software_normalization_pack.hpp"   // SAM-29: kSoftwareNormalizationSeed
 #include "software_read_routes.hpp"                  // SAM-35: REST parity for the read tools
 #include "test_forensics_tier_fixture.hpp" // #4990: the Forensics tier fixture
+#include "request_credential_pin.hpp"
 #include "test_route_sink.hpp"  // M.9 PR-2b: in-process sink for that REST half
 #include "test_instruction_execute_rig.hpp" // #2146: Ports rig (no Postgres) for execute_instruction_definition
 #include "test_partial_send_dispatch.hpp" // dispatch_throwing_on_nth_send
@@ -1640,6 +1641,8 @@ struct McpTestServer {
     /// the bundle collate IDOR path (dispatch as owner, collate as a stranger).
     /// Defaults preserve the historical "admin test-user" behavior.
     std::string mock_username{"test-user"};
+    /// The mock auth_fn holds the request to one credential, as `resolve_session` does.
+    bool mock_pinned{false};
     yuzu::server::auth::Role mock_role{yuzu::server::auth::Role::admin};
 
     /// Engine-principal deny-belt (PR 4.3 §9): defaults MATCH
@@ -1739,6 +1742,11 @@ private:
             s.auth_source = mock_auth_source;
             s.api_token_id = mock_api_token_id;
             s.token_scope_service = mock_token_scope_service;
+            if (mock_pinned && !yuzu::server::request_pin::admits(s)) {
+                res.status = 401;
+                res.set_content(R"({"error":"unauthorized"})", "application/json");
+                return std::nullopt;
+            }
             return s;
         };
 
@@ -16440,9 +16448,14 @@ TEST_CASE("MCP get_device_live: a credential that resolves to a different princi
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     const std::vector<std::pair<std::string, std::string>> seconds = {
         {"mallory", "mallory"}, {"evil\nx=y z", "evil_x_y_z"}};
+    // Pinned: the second account is refused by the request pin instead of resolving.
+    const bool pinned = GENERATE(false, true);
+    INFO("request pin: " << pinned);
     for (const auto& [second, token] : seconds) {
         INFO("second principal: " << token);
+        const yuzu::server::request_pin::RequestScope pin_scope;
         LiveMcpFixture f{db.dsn()};
+        f.ts.mock_pinned = pinned;
         f.put_row("live-cmd-1", "WS-1", 1, "uptime_display|1d");
         wire_mg_session_writer(f.ts);
         f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
@@ -72035,7 +72048,11 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live (#7110): a permission or
         }
         SECTION(std::string(t.read) + ": a credential that resolves to a different principal is "
                                       "caller_unresolved and is named as one token") {
+            const bool pinned = GENERATE(false, true);
+            INFO("request pin: " << pinned);
+            const yuzu::server::request_pin::RequestScope pin_scope;
             LiveMcpFixture f{db.dsn()};
+            f.ts.mock_pinned = pinned;
             f.put_row("live-cmd-1", "WS-1", 1, t.good);
             wire_mg_session_writer(f.ts);
             f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
