@@ -242,6 +242,9 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     const Handle file{::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                     CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
     REQUIRE(file);
+    // A duplicate shares the file object, so anything read through it would move this offset.
+    DWORD stored = 0;
+    REQUIRE(::WriteFile(file.get(), "abc", 3, &stored, nullptr));
     const Handle null_device{::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                            nullptr, OPEN_EXISTING, 0, nullptr)};
     REQUIRE(null_device);
@@ -339,6 +342,7 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     write_byte();
     REQUIRE(read_done_f.wait_for(10s) == std::future_status::ready);
     CHECK(received == 'x');
+    CHECK(::SetFilePointer(file.get(), 0, nullptr, FILE_CURRENT) == 3);
     // Every probe thread has ended, so its duplicate is closed; no handle was closed twice.
     CHECK(yuzu::agent::parked_descriptor_probes_for_test(10s) == 0);
     CHECK(handle_count() == before);
