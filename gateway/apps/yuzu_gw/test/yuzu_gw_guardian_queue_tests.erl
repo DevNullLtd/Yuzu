@@ -421,3 +421,54 @@ lazy_remove_agrees_with_a_list_model_under_a_random_run_test() ->
     ?assertEqual(lists:sum([length(L) || L <- maps:values(Model)]), yuzu_gw_guardian_queue:size(Q)),
     [?assertEqual([{I, 0} || I <- maps:get(Ag, Model)], yuzu_gw_guardian_queue:agent_entries(Ag, Q))
      || Ag <- Agents].
+
+%% The sweep removes entries while nothing is sent (the breaker is open): the index
+%% must not keep what it removed. Many admit-then-expire cycles for the same agents,
+%% no next/2: the cells it keeps stay within a small constant of the live entries.
+removals_without_next_do_not_grow_the_index_test() ->
+    Agents = [a, b, c],
+    Cycle = fun(Round, Q0) ->
+                Ids = [{Round, I} || I <- lists:seq(1, 40)],
+                Q1 = lists:foldl(
+                       fun({R, I} = Id, Acc) ->
+                           Ag = lists:nth((I rem 3) + 1, Agents),
+                           {queued, A} = yuzu_gw_guardian_queue:put(Ag, Id, 0, 0, Acc),
+                           _ = R,
+                           A
+                       end, Q0, Ids),
+                %% keep two live entries per round, remove the rest
+                lists:foldl(fun({_, I} = Id, Acc) when I > 2 ->
+                                {ok, _, A} = yuzu_gw_guardian_queue:remove(Id, Acc), A;
+                               (_, Acc) -> Acc
+                            end, Q1, Ids)
+            end,
+    Rounds = 500,
+    Q = lists:foldl(Cycle, q(), lists:seq(1, Rounds)),
+    Live = yuzu_gw_guardian_queue:size(Q),
+    ?assertEqual(Rounds * 2, Live),
+    %% the cells it keeps are bounded by a small constant of the live entries
+    %% (a live cell, plus a cell and a tombstone per dead entry, dead <= live or < 8 per agent)
+    ?assert(yuzu_gw_guardian_queue:internal_size(Q) =< 3 * Live + 3 * 14).
+
+removing_every_entry_of_an_agent_empties_it_at_once_test() ->
+    Ids = lists:seq(1, 5),
+    Q0 = put_all(a, Ids, q()),
+    Q1 = lists:foldl(fun(Id, Acc) -> {ok, a, A} = yuzu_gw_guardian_queue:remove(Id, Acc), A end,
+                     Q0, Ids),
+    ?assertEqual(0, yuzu_gw_guardian_queue:size(Q1)),
+    ?assertEqual(0, yuzu_gw_guardian_queue:internal_size(Q1)),
+    ?assertEqual(empty, yuzu_gw_guardian_queue:next(0, Q1)).
+
+compaction_keeps_order_and_a_retried_head_test() ->
+    Ids = lists:seq(1, 40),
+    Q0 = put_all(a, Ids, q()),
+    {a, 1, 0, Q1} = take(0, Q0),
+    %% remove 2..30 (more than half of the FIFO is dead: it is compacted on the way)
+    Q2 = lists:foldl(fun(Id, Acc) -> {ok, a, A} = yuzu_gw_guardian_queue:remove(Id, Acc), A end,
+                     Q1, lists:seq(2, 30)),
+    ?assertEqual([{I, 0} || I <- lists:seq(31, 40)], yuzu_gw_guardian_queue:agent_entries(a, Q2)),
+    %% dead entries (a cell and a tombstone each) are at most as many as the live ones
+    ?assert(yuzu_gw_guardian_queue:internal_size(Q2) =< 3 * 10),
+    {ok, 1, Due, Q3} = yuzu_gw_guardian_queue:retry(a, 0, Q2),
+    {a, 1, 1, Q4} = take(Due, Q3),
+    {a, 31, 0, _} = take(Due, deliver(a, Q4)).

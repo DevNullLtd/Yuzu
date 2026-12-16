@@ -47,10 +47,14 @@
 %%% - `remove/2' takes a queued entry out of the index without sending it (the
 %%%   caller expired it). An entry in flight cannot be removed: its result is
 %%%   still to come. The removal is LAZY and O(1): the id leaves the id map (so
-%%%   the counts are right at once) and a per-agent tombstone is recorded, while
-%%%   the entry itself stays in the agent's FIFO until `next/2' pops it and, seeing
-%%%   the tombstone, skips it. An agent left with nothing queued stays where it is
-%%%   until `next/2' reaches it and forgets it.
+%%%   the counts are right at once) and a tombstone is recorded, while the entry
+%%%   itself stays in the agent's FIFO until `next/2' pops it and, seeing the
+%%%   tombstone, skips it. `next/2' may never run for a long time (the caller sends
+%%%   nothing while its breaker is open and only removes), so the FIFO is compacted
+%%%   by `remove/2' itself once more than half of it is dead (and at least 8 entries,
+%%%   or all of it): O(1) amortized, and the garbage an agent holds is bounded by its
+%%%   live entries. An agent left with nothing queued stays where it is until
+%%%   `next/2' reaches it and forgets it.
 %%% - Ids are unique across the index. `put/5' of an id that is already held
 %%%   (queued or in flight) is reported `duplicate' and changes nothing, so a
 %%%   recovery scan and a late wake-up that name the same entry cannot queue it
@@ -70,12 +74,15 @@
 
 -export([new/0, new/1, put/5, next/2, retry/3, done/3, remove/2, next_due/1, backoff_ms/2,
          size/1, queued/1, in_flight/1, agent_entries/2, agent_in_flight/2, fails/2,
-         contains/2]).
+         contains/2, internal_size/1]).
 
 -export_type([t/0, agent/0, id/0]).
 
 -define(BASE_BACKOFF_MS, 500).
 -define(MAX_BACKOFF_MS, 15000).
+%% remove/2 compacts an agent's FIFO when more than half of it is dead and at least
+%% this many entries are (or all of it is).
+-define(COMPACT_MIN_DEAD, 8).
 
 -type agent() :: term().
 -type id() :: term().
@@ -87,6 +94,8 @@
 
 -record(ag, {
     fifo     :: queue:queue(entry()),
+    len      = 0 :: non_neg_integer(),   %% entries in fifo, removed (dead) ones included
+    dead     = 0 :: non_neg_integer(),   %% of those, entries remove/2 took out
     inflight = none :: none | entry(),
     fails    = 0 :: non_neg_integer(),
     due      = ?READY :: integer(),
@@ -131,7 +140,7 @@ put(AgentId, Id, Attempts, Now, #gq{agents = Agents, ids = Ids} = Q)
             {duplicate, Q};
         false ->
             Ag0 = maps:get(AgentId, Agents, #ag{fifo = queue:new()}),
-            Ag1 = Ag0#ag{fifo = queue:in({Id, Attempts}, Ag0#ag.fifo)},
+            Ag1 = Ag0#ag{fifo = queue:in({Id, Attempts}, Ag0#ag.fifo), len = Ag0#ag.len + 1},
             Q1 = Q#gq{ids = Ids#{Id => AgentId}},
             {queued, place(AgentId, Ag1, Now, Q1)}
     end.
@@ -148,13 +157,14 @@ next(Now, Q0) when is_integer(Now) ->
     case queue:out(Ring) of
         {{value, AgentId}, Ring1} ->
             #ag{fifo = Fifo} = Ag = maps:get(AgentId, Agents),
-            case pop_live(AgentId, Fifo, Q#gq.tombs) of
-                {empty, Tombs1} ->
+            case pop_live(AgentId, Fifo, Q#gq.tombs, 0) of
+                {empty, Tombs1, _Dropped} ->
                     %% Emptied by remove/2 while it waited: forget the agent.
                     next(Now, Q#gq{ring = Ring1, agents = maps:remove(AgentId, Agents),
                                    tombs = Tombs1});
-                {{Id, Attempts} = Entry, Fifo1, Tombs1} ->
-                    Ag1 = Ag#ag{fifo = Fifo1, inflight = Entry, loc = none},
+                {{Id, Attempts} = Entry, Fifo1, Tombs1, Dropped} ->
+                    Ag1 = Ag#ag{fifo = Fifo1, inflight = Entry, loc = none,
+                                len = Ag#ag.len - Dropped - 1, dead = Ag#ag.dead - Dropped},
                     {ok, AgentId, Id, Attempts,
                      Q#gq{ring = Ring1, agents = Agents#{AgentId := Ag1}, tombs = Tombs1,
                           inflight_n = Q#gq.inflight_n + 1}}
@@ -181,8 +191,8 @@ retry(AgentId, Now, #gq{agents = Agents, rand = Rand} = Q) when is_integer(Now) 
             Fails = Fails0 + 1,
             Due = Now + backoff_ms(Fails, Rand()),
             Attempts1 = Attempts + 1,
-            Ag1 = Ag#ag{fifo = queue:in_r({Id, Attempts1}, Fifo), inflight = none,
-                        fails = Fails, due = Due},
+            Ag1 = Ag#ag{fifo = queue:in_r({Id, Attempts1}, Fifo), len = Ag#ag.len + 1,
+                        inflight = none, fails = Fails, due = Due},
             Q1 = Q#gq{inflight_n = Q#gq.inflight_n - 1},
             {ok, Attempts1, Due, place(AgentId, Ag1, Now, Q1)};
         _ ->
@@ -214,17 +224,20 @@ done(AgentId, Outcome, #gq{agents = Agents, ids = Ids} = Q)
 remove(Id, #gq{ids = Ids, agents = Agents, tombs = Tombs} = Q) ->
     case Ids of
         #{Id := AgentId} ->
-            #ag{inflight = InFlight} = maps:get(AgentId, Agents),
+            #ag{inflight = InFlight, dead = Dead} = Ag = maps:get(AgentId, Agents),
             case InFlight of
                 {Id, _} ->
                     {error, in_flight};
                 _ ->
                     %% Lazy: the FIFO is left alone (a filter over it would cost
-                    %% the agent's whole depth per removal); next/2 skips the entry.
+                    %% the agent's whole depth per removal); next/2 skips the entry,
+                    %% and the FIFO is compacted once most of it is dead.
                     Key = {AgentId, Id},
+                    Tombs1 = Tombs#{Key => maps:get(Key, Tombs, 0) + 1},
+                    {Ag1, Tombs2} = maybe_compact(AgentId, Ag#ag{dead = Dead + 1}, Tombs1),
                     {ok, AgentId,
-                     Q#gq{ids = maps:remove(Id, Ids),
-                          tombs = Tombs#{Key => maps:get(Key, Tombs, 0) + 1}}}
+                     Q#gq{ids = maps:remove(Id, Ids), tombs = Tombs2,
+                          agents = Agents#{AgentId := Ag1}}}
             end;
         _ ->
             {error, unknown}
@@ -268,7 +281,9 @@ in_flight(#gq{inflight_n = N}) ->
 -spec agent_entries(agent(), t()) -> [entry()].
 agent_entries(AgentId, #gq{agents = Agents, tombs = Tombs}) ->
     case Agents of
-        #{AgentId := #ag{fifo = Fifo}} -> live_entries(AgentId, queue:to_list(Fifo), Tombs);
+        #{AgentId := #ag{fifo = Fifo}} ->
+            {Live, _} = live_entries(AgentId, queue:to_list(Fifo), Tombs),
+            Live;
         _ -> []
     end.
 
@@ -293,34 +308,55 @@ fails(AgentId, #gq{agents = Agents}) ->
 contains(Id, #gq{ids = Ids}) ->
     maps:is_key(Id, Ids).
 
+%% @doc The number of cells the index keeps beyond the held ids: entries still in
+%% agents' FIFOs (removed ones included) plus tombstones. For tests and diagnostics.
+-spec internal_size(t()) -> non_neg_integer().
+internal_size(#gq{agents = Agents, tombs = Tombs}) ->
+    maps:fold(fun(_, #ag{len = Len}, Acc) -> Acc + Len end, 0, Agents) + map_size(Tombs).
+
 %%%===================================================================
 %%% Internal
 %%%===================================================================
 
 %% Pop the head entry of an agent's FIFO that is still held, discarding the
-%% tombstoned ones in front of it. `empty' when nothing live is left.
-pop_live(AgentId, Fifo, Tombs) ->
+%% tombstoned ones in front of it (Dropped counts them). `empty' when nothing live
+%% is left.
+pop_live(AgentId, Fifo, Tombs, Dropped) ->
     case queue:out(Fifo) of
         {empty, _} ->
-            {empty, Tombs};
+            {empty, Tombs, Dropped};
         {{value, {Id, _} = Entry}, Fifo1} ->
             Key = {AgentId, Id},
             case Tombs of
-                #{Key := 1} -> pop_live(AgentId, Fifo1, maps:remove(Key, Tombs));
-                #{Key := N} -> pop_live(AgentId, Fifo1, Tombs#{Key := N - 1});
-                _           -> {Entry, Fifo1, Tombs}
+                #{Key := 1} -> pop_live(AgentId, Fifo1, maps:remove(Key, Tombs), Dropped + 1);
+                #{Key := N} -> pop_live(AgentId, Fifo1, Tombs#{Key := N - 1}, Dropped + 1);
+                _           -> {Entry, Fifo1, Tombs, Dropped}
             end
     end.
 
-live_entries(_AgentId, [], _Tombs) ->
-    [];
-live_entries(AgentId, [{Id, _} = Entry | Rest], Tombs) ->
-    Key = {AgentId, Id},
-    case Tombs of
-        #{Key := 1} -> live_entries(AgentId, Rest, maps:remove(Key, Tombs));
-        #{Key := N} -> live_entries(AgentId, Rest, Tombs#{Key := N - 1});
-        _           -> [Entry | live_entries(AgentId, Rest, Tombs)]
-    end.
+%% The entries of a FIFO (as a list, head first) that are still held, and the
+%% tombstones with the ones consumed on the way taken out.
+live_entries(AgentId, List, Tombs) ->
+    {Rev, Tombs1} =
+        lists:foldl(fun({Id, _} = Entry, {Acc, T}) ->
+                        Key = {AgentId, Id},
+                        case T of
+                            #{Key := 1} -> {Acc, maps:remove(Key, T)};
+                            #{Key := N} -> {Acc, T#{Key := N - 1}};
+                            _           -> {[Entry | Acc], T}
+                        end
+                    end, {[], Tombs}, List),
+    {lists:reverse(Rev), Tombs1}.
+
+%% Drop the dead entries of an agent's FIFO when more than half of it is dead and at
+%% least ?COMPACT_MIN_DEAD are (or all of it is): a walk that pays for itself, because
+%% it follows at least as many removals as it keeps entries.
+maybe_compact(AgentId, #ag{fifo = Fifo, len = Len, dead = Dead} = Ag, Tombs)
+  when Dead * 2 > Len, (Dead >= ?COMPACT_MIN_DEAD orelse Dead =:= Len) ->
+    {Live, Tombs1} = live_entries(AgentId, queue:to_list(Fifo), Tombs),
+    {Ag#ag{fifo = queue:from_list(Live), len = Len - Dead, dead = 0}, Tombs1};
+maybe_compact(_AgentId, Ag, Tombs) ->
+    {Ag, Tombs}.
 
 clamp01(R) when R < 0.0 -> 0.0;
 clamp01(R) when R > 1.0 -> 1.0;

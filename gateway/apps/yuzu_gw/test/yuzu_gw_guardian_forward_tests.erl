@@ -720,15 +720,18 @@ ttl_sweep_burst_clears_in_slices() ->
 sweep_chain_is_never_duplicated() ->
     trip_open(),
     Total = 2500,
-    seed_expired(Total, false, false),
+    %% suspended before the rows exist: the process's own 1 s tick cannot sweep them
     ok = sys:suspend(yuzu_gw_upstream),
     try
+        seed_expired(Total, false, false),
         State0 = sys:get_state(yuzu_gw_upstream),
         {noreply, S1} = yuzu_gw_upstream:handle_info(guardian_tick, State0),
         ?assertEqual(true, element(up_index(gsweep), S1)),
         ?assertEqual(1, queued(guardian_sweep_continue)),
         {Slices, SEnd} = sweep_chain(S1, 1),
+        %% at least two slices, and every slice clears at least one entry
         ?assert(Slices >= 2),
+        ?assert(Slices =< Total + 1),
         ?assertEqual(false, element(up_index(gsweep), SEnd)),
         ?assertEqual(0, queued(guardian_sweep_continue)),
         ?assertEqual(Total, c(forward_lost, ttl)),
@@ -761,9 +764,10 @@ sweep_chain(State, Slices) ->
 dequeue_expiry_is_sliced() ->
     trip_open(),
     Total = 20000,
-    Seqs = seed_expired(Total, true, false),
+    %% suspended before the rows exist: the process's own 1 s tick cannot touch them
     ok = sys:suspend(yuzu_gw_upstream),
     try
+        Seqs = seed_expired(Total, true, false),
         State0 = sys:get_state(yuzu_gw_upstream),
         Indexed = lists:foldl(
                     fun({I, Seq}, S) ->
@@ -779,6 +783,7 @@ dequeue_expiry_is_sliced() ->
         ?assertEqual(1, queued(guardian_drain_continue)),
         {Slices, SEnd} = drain_chain(S2, 1),
         ?assert(Slices >= 2),
+        ?assert(Slices =< Total + 1),
         ?assertEqual(false, element(up_index(gdrain_cont), SEnd)),
         ?assertEqual(Total, c(forward_lost, ttl)),
         ?assertEqual(0, held()),
