@@ -3,7 +3,9 @@
 
 The reader looks at EVERY process on the host, so what it may do is pinned in source text:
   * Windows: one OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION only, one OpenProcessToken with
-    TOKEN_QUERY; no privilege, no memory, thread, terminate or image-path call, nothing opens a file;
+    TOKEN_QUERY on that handle, and two token queries (integrity level, elevation), each on that
+    token; no account lookup, no privilege, no memory, thread, terminate or image-path call, nothing
+    opens a file;
   * macOS: libproc reads only, each call naming an allow-listed flavour; no task port, no Mach VM,
     no path call; a descriptor is counted, never described, and the descriptor table's size is never
     read;
@@ -39,14 +41,22 @@ OPEN_PROCESS = re.compile(r"\bOpenProcess\b")
 OPEN_PROCESS_CALL = re.compile(
     r"\bOpenProcess\s*\(\s*PROCESS_QUERY_LIMITED_INFORMATION\s*,\s*FALSE\s*,\s*\w+\s*\)")
 OPEN_TOKEN = re.compile(r"\bOpenProcessToken\b")
-OPEN_TOKEN_CALL = re.compile(r"\bOpenProcessToken\s*\(\s*[^,]*,\s*TOKEN_QUERY\s*,")
+OPEN_TOKEN_CALL = re.compile(
+    r"\bOpenProcessToken\s*\(\s*process\.get\(\)\s*,\s*TOKEN_QUERY\s*,")
 TOKEN_NAME = re.compile(r"\bTOKEN_\w+")
 TOKEN_ALLOWED = {"TOKEN_QUERY", "TOKEN_MANDATORY_LABEL", "TOKEN_ELEVATION"}
+# The information classes read from a token, each by one call on the listed process's own token.
+TOKEN_CLASS = re.compile(r"\bToken[A-Z]\w*")
+TOKEN_CLASS_ALLOWED = {"TokenIntegrityLevel", "TokenElevation", "TokenIsElevated"}
+TOKEN_READ = re.compile(r"\bGetTokenInformation\b")
+TOKEN_READ_CALL = re.compile(r"\bGetTokenInformation\s*\(\s*token\.get\(\)\s*,\s*(\w+)\s*,")
+TOKEN_CLASSES_READ = ["TokenElevation", "TokenIntegrityLevel"]
 BANS = re.compile(
     r"\b(AdjustTokenPrivileges|LookupPrivilegeValue\w*|SeDebugPrivilege|SE_DEBUG_NAME|"
     r"DuplicateHandle|ReadProcessMemory|VirtualQueryEx|OpenThread|CreateRemoteThread\w*|"
     r"TerminateProcess|QueryFullProcessImageName\w*|GetProcessImageFileName\w*|"
     r"GetModuleFileNameEx\w*|CreateFile\w*|K32\w+|EnumProcess\w*|"
+    r"LookupAccountSid\w*|LookupAccountName\w*|LsaLookup\w*|ConvertSidToStringSid\w*|"
     r"task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
     r"processor_set_tasks\w*|task_threads|task_info|(?:mach_)?vm_\w+|ptrace|"
     r"proc_pidpath|proc_regionfilename|proc_pidfdinfo|proc_fd|proc_fdtype|pbi_nfiles)\b")
@@ -116,6 +126,14 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         for m in TOKEN_NAME.finditer(ident):
             if m.group(0) not in TOKEN_ALLOWED:
                 out.append(f"{name}: names the token right {m.group(0)}")
+        for m in TOKEN_CLASS.finditer(ident):
+            if m.group(0) not in TOKEN_CLASS_ALLOWED:
+                out.append(f"{name}: names the token class {m.group(0)}")
+        reads = len(TOKEN_CLASSES_READ) if name == TU else 0
+        if len(TOKEN_READ.findall(ident)) != reads:
+            out.append(f"{name}: GetTokenInformation must appear exactly {reads} time(s)")
+        elif reads and sorted(TOKEN_READ_CALL.findall(ident)) != TOKEN_CLASSES_READ:
+            out.append(f"{name}: GetTokenInformation does not read each class once from token.get()")
         for m in INCLUDE.finditer(code):
             path = m.group(1)
             if "plugins/" in path or path.rsplit("/", 1)[-1].startswith("echo_"):
@@ -209,6 +227,22 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a token right joined by a number",
          swap("TOKEN_QUERY, &raw_token", "TOKEN_QUERY | 0x0002, &raw_token"),
          "OpenProcessToken is not called with the limited right"),
+        ("a third token query",
+         add("GetTokenInformation(token.get(), TokenElevation, &e, sizeof e, &size);"),
+         "GetTokenInformation must appear exactly 2"),
+        ("another token class", swap("TokenElevation, &elevation", "TokenGroups, &elevation"),
+         "token class TokenGroups"),
+        ("a variable token class",
+         swap("token.get(), TokenElevation", "token.get(), wanted"), "each class once"),
+        ("one class queried twice",
+         swap("token.get(), TokenElevation", "token.get(), TokenIntegrityLevel"),
+         "each class once"),
+        ("a query of this process's token",
+         swap("token.get(), TokenElevation", "GetCurrentProcessToken(), TokenElevation"),
+         "each class once"),
+        ("a token open on this process",
+         swap("OpenProcessToken(process.get()", "OpenProcessToken(GetCurrentProcess()"),
+         "OpenProcessToken is not called with the limited right"),
         ("a constant deadline",
          swap("g_process_detail_slot, deadline,",
               "g_process_detail_slot, kProcessDetailDeadline,"), "one bounded read"),
@@ -227,7 +261,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         "K32EnumProcesses", "EnumProcessModules", "EnumProcesses", "task_for_pid", "task_read_for_pid",
         "task_inspect_for_pid", "task_name_for_pid", "processor_set_tasks", "task_threads",
         "task_info", "mach_vm_read", "vm_region", "ptrace", "proc_pidpath", "proc_regionfilename",
-        "proc_pidfdinfo", "proc_fd", "proc_fdtype", "pbi_nfiles")]
+        "proc_pidfdinfo", "proc_fd", "proc_fdtype", "pbi_nfiles", "LookupAccountSidW",
+        "LookupAccountNameW", "LsaLookupSids2", "ConvertSidToStringSidW")]
 
     errs = []
     got = findings(tu, public, shared)
@@ -254,7 +289,10 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
             ("plugin include in a header", detail, add('#include "echo_proc_perf.hpp"'),
              "plugin header"),
             ("open in a header", win, add("OpenProcess(0, FALSE, pid);"),
-             "OpenProcess must appear exactly 0")):
+             "OpenProcess must appear exactly 0"),
+            ("token query in a header", win,
+             add("GetTokenInformation(t, TokenElevation, &e, sizeof e, &n);"),
+             "GetTokenInformation must appear exactly 0")):
         mutated = dict(shared, **{path: mutate(shared[path])})
         if not any(expected in f for f in findings(tu, public, mutated)):
             errs.append(f"self-check: did not flag the shared mutant: {name}")

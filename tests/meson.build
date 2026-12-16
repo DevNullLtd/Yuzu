@@ -5498,9 +5498,10 @@ test('imprint source tripwire',
   timeout: 30,
 )
 
-# The full-listing process detail reader looks at every process: one limited open, a token query,
-# a libproc flavour allow-list, the no-follow /proc route and no plugin include are pinned in source
-# text. Lexical; carries its own mutation self-test.
+# The full-listing process detail reader looks at every process: one limited open, two token queries
+# (integrity level, elevation) on that process's own token, no account lookup, a libproc flavour
+# allow-list, the no-follow /proc route and no plugin include are pinned in source text. Lexical;
+# carries its own mutation self-test.
 test('process detail reader lexical gate',
   _python3_test,
   args: [files('test_process_detail_read_lexical.py')],
