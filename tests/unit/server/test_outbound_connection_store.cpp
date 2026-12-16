@@ -9,6 +9,7 @@
 #include "outbound_connection_store.hpp"
 
 #include "key_provider.hpp"
+#include "kek_op_lock.hpp"
 #include "outbound_connection_support.hpp"
 #include "outbound_credential_injection.hpp"
 #include "pg/pg_pool.hpp"
@@ -117,7 +118,8 @@ struct Fixture {
     yuzu::MetricsRegistry metrics;
     std::unique_ptr<OutboundConnectionStore> store;
 
-    explicit Fixture(bool init_codec = true, std::size_t pool_size = 4) {
+    explicit Fixture(bool init_codec = true, std::size_t pool_size = 4,
+                     int lock_timeout_ms = 10000) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr)
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         db.emplace(conn_tpl);
@@ -125,7 +127,8 @@ struct Fixture {
         REQUIRE(db->available());
         provider = std::make_unique<FileKeyProvider>(keys.path);
         codec = std::make_unique<SecretCodec>(*provider);
-        pool.emplace(PgPool::Options{.conninfo = db->dsn(), .size = pool_size});
+        pool.emplace(PgPool::Options{
+            .conninfo = db->dsn(), .size = pool_size, .lock_timeout_ms = lock_timeout_ms});
         REQUIRE(pool->valid());
         store = std::make_unique<OutboundConnectionStore>(*pool, *codec, catalogue());
         REQUIRE(store->is_open());
@@ -656,6 +659,27 @@ struct ListLock {
     void exec(const char* sql) const { REQUIRE(PgResult{PQexec(conn.get(), sql)}.ok()); }
 };
 
+/// A KEK operation as the rotate and rewrap routes hold it: the cluster-wide lock, taken without
+/// waiting, on its own connection.
+struct KekOp {
+    PgConn conn;
+    std::optional<yuzu::server::detail::KekOpLockGuard> held;
+    explicit KekOp(const Fixture& f) : conn{PQconnectdb(f.dsn().c_str())} {
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    }
+    /// What a route asking now would be answered.
+    yuzu::server::detail::KekOpLockAttempt attempt() {
+        const auto got = yuzu::server::detail::try_lock_kek_op(conn.get());
+        if (got == yuzu::server::detail::KekOpLockAttempt::kAcquired)
+            held.emplace(conn.get());
+        return got;
+    }
+    void release() { held.reset(); }
+};
+
+constexpr auto kBusy = yuzu::server::detail::KekOpLockAttempt::kConflict;
+constexpr auto kTaken = yuzu::server::detail::KekOpLockAttempt::kAcquired;
+
 } // namespace
 
 TEST_CASE("connection store[pg]: an update with a stale revision changes nothing",
@@ -686,22 +710,20 @@ TEST_CASE("connection store[pg]: an update with a stale revision changes nothing
     CHECK(f.get(id).paused);
 }
 
-TEST_CASE("connection store[pg]: a create that races a KEK rotation seals again under the new key",
+TEST_CASE("connection store[pg]: a create during a KEK rotation waits and seals under the new key",
           "[pg][outbound_connection][security]") {
     Fixture f;
-    PgConn rotator{PQconnectdb(f.dsn().c_str())};
-    REQUIRE(PQstatus(rotator.get()) == CONNECTION_OK);
     std::optional<OutboundConnectionStore::Result<std::int64_t>> created;
     Joiner writer;
-    ListLock lock{f};
+    KekOp rotation{f};
+    REQUIRE(rotation.attempt() == kTaken);
     writer.thread = std::thread([&] {
         created = f.store->create(spec_for(AuthScheme::BearerStatic),
                                   CredentialInput{as_bytes(""), as_bytes("tok")});
     });
     wait_for_lock_waiters(f, 1);
-    // The row is not committed, so the rotation's re-wrap does not see it.
-    REQUIRE(f.codec->rotate_kek(rotator.get()).has_value());
-    lock.commit();
+    REQUIRE(f.codec->rotate_kek(rotation.conn.get()).has_value());
+    rotation.release();
     writer.join();
     REQUIRE(created.has_value());
     REQUIRE(created->has_value());
@@ -709,31 +731,23 @@ TEST_CASE("connection store[pg]: a create that races a KEK rotation seals again 
     CHECK(f.sealed(**created)[6] == "tok");
 }
 
-TEST_CASE("connection store[pg]: an update that races a KEK rotation seals again under the new key",
+TEST_CASE("connection store[pg]: an update during a KEK rotation waits and seals under the new key",
           "[pg][outbound_connection][security]") {
     Fixture f;
     const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "old");
-    PgConn rotator{PQconnectdb(f.dsn().c_str())};
-    REQUIRE(PQstatus(rotator.get()) == CONNECTION_OK);
     auto next = spec_for(AuthScheme::BearerStatic);
     next.host = "other.example.com";
     std::optional<OutboundConnectionStore::Result<void>> updated;
-    bool rotated = false;
     Joiner writer;
-    Joiner rotation;
-    ListLock lock{f};
+    KekOp rotation{f};
+    REQUIRE(rotation.attempt() == kTaken);
     writer.thread = std::thread([&] {
         updated = f.store->update(id, 1, next, CredentialInput{as_bytes(""), as_bytes("new")});
     });
     wait_for_lock_waiters(f, 1);
-    // The re-wrap reads the old blob and then waits for the row the update holds.
-    rotation.thread =
-        std::thread([&] { rotated = f.codec->rotate_kek(rotator.get()).has_value(); });
-    wait_for_lock_waiters(f, 2);
-    lock.commit();
+    REQUIRE(f.codec->rotate_kek(rotation.conn.get()).has_value());
+    rotation.release();
     writer.join();
-    rotation.join();
-    CHECK(rotated);
     REQUIRE(updated.has_value());
     REQUIRE(updated->has_value());
     CHECK(kek_version_of(f, id) == "00000002");
@@ -741,40 +755,57 @@ TEST_CASE("connection store[pg]: an update that races a KEK rotation seals again
     CHECK(f.sealed(id)[6] == "new");
 }
 
-TEST_CASE("connection store[pg]: a failed second seal is an error, and the row is stored",
-          "[pg][outbound_connection]") {
+TEST_CASE("connection store[pg]: a KEK operation is answered busy while a credential is written",
+          "[pg][outbound_connection][security]") {
     Fixture f;
-    f.sql("CREATE FUNCTION public.refuse_update() RETURNS trigger LANGUAGE plpgsql AS "
-          "$$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;"
-          "CREATE TRIGGER refuse_update BEFORE UPDATE ON outbound_connection_store.connection "
-          "FOR EACH ROW EXECUTE FUNCTION public.refuse_update()");
-    PgConn rotator{PQconnectdb(f.dsn().c_str())};
-    REQUIRE(PQstatus(rotator.get()) == CONNECTION_OK);
-    std::optional<OutboundConnectionStore::Result<std::int64_t>> created;
-    Joiner writer;
-    ListLock lock{f};
-    writer.thread = std::thread([&] {
-        created = f.store->create(spec_for(AuthScheme::BearerStatic),
-                                  CredentialInput{as_bytes(""), as_bytes("tok")});
+    const auto existing = f.create(spec_for(AuthScheme::BearerStatic, "existing"), "", "old");
+    const auto written_while_busy = [&](auto write) {
+        std::optional<bool> wrote;
+        Joiner writer;
+        ListLock lock{f};
+        KekOp operation{f};
+        writer.thread = std::thread([&] { wrote = write(); });
+        wait_for_lock_waiters(f, 1);
+        CHECK(operation.attempt() == kBusy);
+        operation.release();
+        lock.commit();
+        writer.join();
+        CHECK(wrote == true);
+        CHECK(operation.attempt() == kTaken); // the lock ends with the write
+    };
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+    written_while_busy(
+        [&] { return f.store->create(spec_for(AuthScheme::BearerStatic), cred).has_value(); });
+    written_while_busy([&] {
+        return f.store->update(existing, 1, spec_for(AuthScheme::BearerStatic, "existing"), cred)
+            .has_value();
     });
-    wait_for_lock_waiters(f, 1);
-    REQUIRE(f.codec->rotate_kek(rotator.get()).has_value());
-    lock.commit();
-    writer.join();
-    REQUIRE(created.has_value());
-    CHECK(error_of(*created) == Err::DbError);
-    CHECK(error_of(f.store->create(spec_for(AuthScheme::BearerStatic),
-                                   CredentialInput{as_bytes(""), as_bytes("tok")})) ==
-          Err::SlugTaken);
-    const auto listed = f.store->list();
-    REQUIRE(listed.has_value());
-    REQUIRE(listed->size() == 1);
-    const auto id = listed->front().id;
-    CHECK(kek_version_of(f, id) == "00000001");
-    // A re-wrap brings it onto the active key.
-    f.sql("DROP TRIGGER refuse_update ON outbound_connection_store.connection");
-    REQUIRE(f.codec->rewrap_all(rotator.get()).has_value());
-    CHECK(kek_version_of(f, id) == "00000002");
+}
+
+TEST_CASE("connection store[pg]: a write that seals nothing takes no part in a KEK operation, and "
+          "one that cannot wait long enough stores nothing",
+          "[pg][outbound_connection]") {
+    Fixture f{true, 4, /*lock_timeout_ms=*/200};
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    KekOp operation{f};
+    REQUIRE(operation.attempt() == kTaken);
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::BearerStatic, "late"), cred)) ==
+          Err::StoreUnavailable);
+    CHECK(error_of(f.store->update(id, 1, spec, cred)) == Err::StoreUnavailable);
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+    CHECK(f.get(id).revision == 1);
+    CHECK(f.sealed(id)[6] == "old");
+
+    // No credential is sealed: a new connection without one, a kept credential, pause, remove.
+    const auto open_one = f.create(spec_for(AuthScheme::None, "open_one"));
+    auto kept = spec;
+    kept.allowed = {};
+    CHECK(f.store->update(id, 1, kept, std::nullopt).has_value());
+    CHECK(f.store->set_paused(id, true).has_value());
+    CHECK(f.store->remove(open_one).has_value());
 }
 
 // ── failure posture ────────────────────────────────────────────────────────
