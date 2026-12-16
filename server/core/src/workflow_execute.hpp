@@ -738,7 +738,8 @@ struct WorkflowRunOutcomeSeries {
 ///   succeeded    none
 ///   partial      none
 ///   interrupted  server_shutdown
-///   failed       a zero-reach cause (8), run_failed, dispatch_exception (the run threw)
+///   failed       a zero-reach cause or chokepoint denial (17), run_failed, dispatch_exception (the
+///                run threw)
 ///   aborted      deadline_exceeded, server_shutdown, credential_revoked,
 ///                credential_indeterminate, late_denied, definition_changed, a four-eyes token
 ///                (`second_person_required`, `four_eyes_state_unknown`) or a zero-reach cause of
@@ -747,10 +748,11 @@ struct WorkflowRunOutcomeSeries {
 
 /// The `reason` label of a run `drive_run` classified (`o.run_outcome` is set): the cause that
 /// cut it short, in the order the closing audit row's `reason=` reads it (the deadline, then the
-/// server stopping, then the credential check), then the dominant zero-reach cause of a run that
-/// reached nobody, then, for an `aborted` run that did send, the four-eyes token of a four-eyes
-/// stop, else the first step refused at send time (`late_denied`, or `definition_changed`), and
-/// `none` otherwise. A value outside the closed vocabulary is folded to `none`, never emitted: the
+/// server stopping, then the credential check), then the cause of a run that reached nobody (the
+/// first step that reached nobody; a four-eyes refusal there is its token, which the row's
+/// `reason=` reads too), then, for an `aborted` run that did send, and for the label alone (the
+/// closing row carries no `reason=` for it), the four-eyes token of a four-eyes stop, else the
+/// first step refused at send time (`late_denied`, or `definition_changed`), and `none` otherwise. A value outside the closed vocabulary is folded to `none`, never emitted: the
 /// label stays bounded whatever a future classifier change puts in `o.reason`. The thrown run is
 /// not judged here (`kRunFailed` is `failed` / `dispatch_exception`).
 [[nodiscard]] std::string_view workflow_run_outcome_reason(const WorkflowExecuteOutcome& o);

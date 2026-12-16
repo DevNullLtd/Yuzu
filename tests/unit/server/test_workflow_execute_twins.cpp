@@ -1692,8 +1692,6 @@ TEST_CASE("workflow execute: a four-eyes refusal that a retry gets past does not
     CHECK(f.events.back() == "audit:success");
 }
 
-// A refusal that a retry got past on one step, then a refusal that stands on a later step: each is
-// audited at its own send, the run stops at the second, and the answer is the aborted class.
 // Case (d): a refusal in attempt one, then attempt two reaches nobody for ANOTHER cause. The step's
 // last attempt did not end on a four-eyes refusal, so the engine does not stop the run for one (its
 // `refusal_stop` is reset every attempt) and neither does the sequence: the run is not a four-eyes
@@ -1733,6 +1731,8 @@ TEST_CASE(
     CHECK(std::count(f.events.begin(), f.events.end(), "audit:denied") == 1);
 }
 
+// A refusal that a retry got past on one step, then a refusal that stands on a later step: each is
+// audited at its own send, the run stops at the second, and the answer is the aborted class.
 TEST_CASE("workflow execute: a refusal a retry got past, then a refusal that stands, audits both "
           "and stops at the second",
           "[workflow][twin][security][authorize][four_eyes]") {

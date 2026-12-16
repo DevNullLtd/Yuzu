@@ -105,6 +105,14 @@
 //     server.cpp's legacy forward read none: `/api/command` builds the command itself and answers
 //     its denial from that build step, through the same wording. See
 //     `ConfinedDispatchOutcome::denied`.
+//   - four-eyes refusal then a stop (#6498): when a retryable refusal (`four_eyes_state_unknown`)
+//     is followed by the run's 60 second deadline or a server shutdown before the step's retry is
+//     sent, workflow_routes.cpp's workflow execute route answers the refusal (with a
+//     `(run stopped: ...)` note on its `denied` row), while the shared REST v1 / MCP sequence
+//     (`workflow_execute.cpp`) answers `deadline_exceeded` or `server_shutdown`. Both write the
+//     step's `denied (late)` row. The legacy tracker forgets a refusal only when a later
+//     attempt reaches the dispatch callback, the sequence judges by the last attempt the engine
+//     announced.
 
 #include "dispatch_confined_arms.hpp"
 #include "dispatch_denial.hpp" // DispatchDenialClass, dispatch_denial_class, denial_http_status

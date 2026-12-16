@@ -1226,9 +1226,11 @@ struct RunProgress {
     /// The four-eyes refusal each step's send last ended on: the attempt it was made on and its
     /// token (the last refusal of an attempt wins, as the engine's own `refusal_stop` does). A
     /// step is audited once however many attempts it took (a refused `four_eyes_state_unknown`
-    /// is retried). `late_denied` is judged from this after the run: only a refusal the step's
-    /// LAST announced attempt ended on counts, so a later attempt that failed for another cause,
-    /// or one the run's deadline stopped before it was made, leaves the refusal behind.
+    /// is retried), and its `denied` row names the step's FIRST refusal. `late_denied` is judged from this
+    /// after the run: only a refusal the step's LAST announced attempt ended on counts, so when a
+    /// later attempt failed for another cause, or the run's deadline or a shutdown stopped it before
+    /// it was made (the engine announces an attempt first), the refusal no longer counts: the run is
+    /// not a four-eyes stop, and the step's `denied` row stays on the record.
     struct FourEyesLast {
         int attempt{1};
         std::string token;

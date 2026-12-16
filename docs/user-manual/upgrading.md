@@ -46,7 +46,8 @@ With the flag on, a workflow step that is refused ends its run at that step what
 The dashboard route `POST /api/workflows/{id}/execute` then answers the refusal: `403` or `500` with
 `error.reason` when nothing had been sent, and `202` with `status: "aborted"` when an earlier step had been
 sent (read the body `status`, not only the HTTP code). The REST v1 route and MCP `execute_workflow` report
-the same stop as `aborted` with the refusal token as `reason`. The policy-fragment and product-pack
+the same stop as `aborted` with the refusal token as `reason` once something was sent; a refusal at the first step is their ordinary
+nothing-reached answer, with the token as `reason`. The policy-fragment and product-pack
 authoring routes carry the refusal's token (for example `second_person_required`) in `error.reason`.
 
 ## ⚠️ Breaking: `version_gte` / `version_lte` compare exact digit strings, and a version with a suffix matches neither (#10161)

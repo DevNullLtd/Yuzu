@@ -33,14 +33,18 @@ four_eyes_stop_error(detail::DispatchDenialReason reason, std::string message, b
     return refused;
 }
 
-/// The four-eyes refusal a dashboard-route run is standing on, judged the way the engine judges
-/// its own `refusal_stop`: the refusal the LAST attempt of the current step ended on. The
-/// engine forgets its refusal when it starts a new attempt and stops the run only on one that
-/// survives to the end of the step, so this must forget at the same moment: when a later attempt
-/// of a step actually REACHES the dispatch callback, and not when the engine merely announces it.
-/// The engine announces an attempt (`WorkflowRunControl::on_attempt`) before it asks whether the
-/// run may go on (the deadline, a shutdown), so an attempt that never sends has already been
-/// announced; clearing there would forget a refusal no retry ever got past.
+/// The four-eyes refusal a dashboard-route run is standing on: the refusal the LAST attempt of the
+/// current step ended on, as the engine's own `refusal_stop` is, except when a stop pre-empts a
+/// retry. The engine resets its `refusal_stop` when it starts an attempt, before it asks whether
+/// the run may go on, so a retry that the deadline or a shutdown stops leaves the engine with no
+/// refusal standing (and the REST v1 / MCP sequence, which judges by the last announced attempt,
+/// answers the stop). This tracker forgets later, deliberately: when a later attempt of a step
+/// actually REACHES the dispatch callback, and not when the engine merely announces it. The engine
+/// announces an attempt (`WorkflowRunControl::on_attempt`) before it asks whether the run may go
+/// on, so an attempt that never sends has already been announced; clearing there would forget a
+/// refusal no retry ever got past, and the dashboard route answers that refusal, with a
+/// `(run stopped: ...)` note, rather than the stop. A retry that does reach the dispatch makes
+/// both forget the refusal before it, so the two agree whenever a retry is actually made.
 ///
 /// Call order the route keeps: `on_attempt` from the control hook, `on_dispatch` first thing in
 /// the dispatch callback, `refused` when that dispatch ended in a four-eyes refusal. Items of one
