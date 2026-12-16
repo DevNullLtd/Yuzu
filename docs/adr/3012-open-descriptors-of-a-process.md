@@ -46,7 +46,8 @@ for the text of the link and `statx` for the type, inode and link count; macOS a
 record of the descriptor's type; Windows duplicates a File handle with no access rights and asks the
 duplicate for its device type, standard information and name. `tests/test_open_descriptors_lexical.py`
 pins the calls in source text, and a unit case lists this process while it holds a pipe with unread bytes and a file at a
-non-zero offset and checks both afterwards.
+non-zero offset and checks both afterwards (on Windows the pipe has a read pending, which a byte written after the
+listing reaches).
 
 ### D2. A row
 
