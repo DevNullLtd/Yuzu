@@ -18,6 +18,8 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "secret_wipe_probe.hpp"
+
 #include <file_search_load.hpp>
 #include <fs_read.hpp>
 
@@ -27,13 +29,16 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace fr = yuzu::shared::fs_read;
+namespace ys = yuzu::shared;
 namespace fsl = yuzu::shared::file_search;
 using Clock = std::chrono::steady_clock;
+using yuzu::test::WipeProbe;
 using namespace std::chrono_literals;
 
 namespace {
@@ -62,7 +67,7 @@ struct Source {
         c.status = fr::ReadStatus::ok;
         c.stamp = stamp();
         if (off < data.size())
-            c.bytes = data.substr(static_cast<std::size_t>(off), asked);
+            c.bytes = ys::SecretBytes(std::string_view(data).substr(static_cast<std::size_t>(off), asked));
         c.eof = c.bytes.size() < asked;
         return c;
     }
@@ -75,7 +80,7 @@ struct Source {
                 on_call(n);
             if (script)
                 if (auto c = script(n))
-                    return *c;
+                    return std::move(*c);
             return ok_chunk(off, asked);
         };
     }
@@ -130,7 +135,7 @@ TEST_CASE("fs_read: a byte budget ends budget_bytes at next_offset and a resume 
     const fr::ReadResult rest =
         fr::read_bounded(src.fn(), first.next_offset, budget(8 * kMiB, clock), clock.fn(), {}, first.stamp);
     CHECK(rest.stop == fr::ReadStop::complete);
-    CHECK(first.bytes + rest.bytes == src.data);
+    CHECK(std::string(first.bytes.view()) + std::string(rest.bytes.view()) == src.data);
     CHECK(rest.next_offset == src.data.size());
 }
 
@@ -308,6 +313,68 @@ TEST_CASE("fs_read: a read that ends before its first chunk has no stamp, and it
     }
 }
 
+TEST_CASE("fs_read: every exit of stamped_chunk wipes the buffer it read", "[fs_read][wipe]") {
+    const fr::FileStamp a{1, 2, 10, 100, 0, 100, 0};
+    fr::FileStamp b = a;
+    b.mtime_ns += 1;
+    struct Exit {
+        const char* what;
+        bool first_stamp;   // the first stamp answers
+        bool read_answers;  // the read answers
+        bool second_stamp;  // the second stamp answers
+        bool same;          // and equals the first
+        bool second_throws; // the second stamp call throws
+        bool keeps;         // the chunk keeps the bytes (only ok does)
+    };
+    const Exit exits[] = {
+        {"no first stamp", false, true, true, true, false, false},
+        {"the read answers nothing", true, false, true, true, false, false},
+        {"no second stamp", true, true, false, true, false, false},
+        {"the stamps differ", true, true, true, false, false, false},
+        {"ok", true, true, true, true, false, true},
+        {"the second stamp call throws", true, true, true, true, true, false},
+    };
+    for (const Exit& e : exits) {
+        INFO(e.what);
+        WipeProbe probe;
+        const void* block = nullptr;
+        int stamps = 0;
+        const auto stamp = [&]() -> std::optional<fr::FileStamp> {
+            if (++stamps == 1)
+                return e.first_stamp ? std::optional<fr::FileStamp>{a} : std::nullopt;
+            if (e.second_throws)
+                throw std::runtime_error("stamp");
+            if (!e.second_stamp)
+                return std::nullopt;
+            return e.same ? a : b;
+        };
+        const auto read = [&]() -> std::optional<ys::SecretBytes> {
+            if (!e.read_answers)
+                return std::nullopt;
+            ys::SecretBytes bytes(std::string_view("abcd"));
+            block = bytes.data();
+            return std::optional<ys::SecretBytes>{std::move(bytes)};
+        };
+        {
+            std::optional<fr::Chunk> chunk;
+            if (e.second_throws) {
+                CHECK_THROWS(chunk = fr::stamped_chunk(stamp, read, 8));
+            } else {
+                chunk = fr::stamped_chunk(stamp, read, 8);
+                CHECK((chunk->status == fr::ReadStatus::ok) == e.keeps);
+            }
+            if (block != nullptr) {
+                // a refused read has been wiped by now; a kept one is wiped when the chunk is
+                CHECK(WipeProbe::wiped_once(block, 4) == !e.keeps);
+            }
+        }
+        if (block != nullptr)
+            CHECK(WipeProbe::wiped_once(block, 4));
+        else
+            CHECK(WipeProbe::count() == 0);
+    }
+}
+
 TEST_CASE("fs_read: stamped_chunk stamps before and after the read, in that order (P1)", "[fs_read]") {
     const fr::FileStamp a{1, 2, 10, 100, 0, 100, 0};
     std::string order;
@@ -315,9 +382,9 @@ TEST_CASE("fs_read: stamped_chunk stamps before and after the read, in that orde
         order += 's';
         return a;
     };
-    const auto read_ok = [&]() -> std::optional<std::string> {
+    const auto read_ok = [&]() -> std::optional<ys::SecretBytes> {
         order += 'r';
-        return std::string("abcd");
+        return ys::SecretBytes(std::string_view("abcd"));
     };
 
     SECTION("an untouched file is ok, with eof on a short read") {
@@ -374,7 +441,7 @@ TEST_CASE("fs_read: stamped_chunk stamps before and after the read, in that orde
         CHECK(order == "s"); // nothing was read
 
         order.clear();
-        const auto no_read = [&]() -> std::optional<std::string> {
+        const auto no_read = [&]() -> std::optional<ys::SecretBytes> {
             order += 'r';
             return std::nullopt;
         };
@@ -416,7 +483,7 @@ TEST_CASE("fs_read: the creation time is carried by a stamp but is no part of it
     // the torn-read check does not see it, and the chunk hands it on
     int n = 0;
     const auto stamp = [&]() -> std::optional<fr::FileStamp> { return ++n == 1 ? a : with_birth; };
-    const fr::Chunk c = fr::stamped_chunk(stamp, [] { return std::optional<std::string>("abcd"); }, 4);
+    const fr::Chunk c = fr::stamped_chunk(stamp, [] { return std::optional<ys::SecretBytes>(ys::SecretBytes(std::string_view("abcd"))); }, 4);
     CHECK(c.status == fr::ReadStatus::ok);
     REQUIRE(c.stamp.birth_s.has_value());
     CHECK(*c.stamp.birth_s == 1600000000);
@@ -452,7 +519,7 @@ TEST_CASE("fs_read: the owner and the link count are information: stamps that di
     // the torn-read check does not see them, and the chunk hands them on
     int n = 0;
     const auto stamp = [&]() -> std::optional<fr::FileStamp> { return ++n == 1 ? a : with_both; };
-    const fr::Chunk c = fr::stamped_chunk(stamp, [] { return std::optional<std::string>("abcd"); }, 4);
+    const fr::Chunk c = fr::stamped_chunk(stamp, [] { return std::optional<ys::SecretBytes>(ys::SecretBytes(std::string_view("abcd"))); }, 4);
     CHECK(c.status == fr::ReadStatus::ok);
     CHECK(c.stamp.owner == 0);
     CHECK(c.stamp.links == 1);
@@ -534,7 +601,7 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
         src.script = [&](std::size_t) {
             fr::Chunk c = src.ok_chunk(0, 100);
             c.bytes.resize(11);
-            return std::optional<fr::Chunk>{c};
+            return std::optional<fr::Chunk>{std::move(c)};
         };
         const fr::ReadResult r = run(src, 0, 10);
         CHECK(r.stop == fr::ReadStop::failed);
@@ -547,7 +614,7 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
             fr::Chunk c = src.ok_chunk(0, 100);
             c.bytes.clear();
             c.eof = false;
-            return std::optional<fr::Chunk>{c};
+            return std::optional<fr::Chunk>{std::move(c)};
         };
         const fr::ReadResult r = run(src, 0, 100);
         CHECK(r.status == fr::ReadStatus::invalid);
@@ -558,7 +625,7 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
         src.script = [&](std::size_t) {
             fr::Chunk c = src.ok_chunk(0, 10);
             c.eof = true; // ten bytes asked and ten delivered: not a short read
-            return std::optional<fr::Chunk>{c};
+            return std::optional<fr::Chunk>{std::move(c)};
         };
         const fr::ReadResult r = run(src, 0, 10);
         CHECK(r.stop == fr::ReadStop::failed);
@@ -571,7 +638,7 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
         src.script = [&](std::size_t) {
             fr::Chunk c = src.ok_chunk(0, 9);
             c.eof = true;
-            return std::optional<fr::Chunk>{c};
+            return std::optional<fr::Chunk>{std::move(c)};
         };
         const fr::ReadResult r = run(src, 0, 10);
         CHECK(r.stop == fr::ReadStop::complete);
@@ -582,7 +649,7 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
         src.script = [&](std::size_t) {
             fr::Chunk c = src.ok_chunk(0, 4);
             c.eof = false;
-            return std::optional<fr::Chunk>{c};
+            return std::optional<fr::Chunk>{std::move(c)};
         };
         const std::uint64_t near_end = std::numeric_limits<std::uint64_t>::max() - 2;
         const fr::ReadResult r = run(src, near_end, 4);
@@ -689,4 +756,139 @@ TEST_CASE("fs_read: every status has its own token", "[fs_read]") {
     CHECK(fr::to_token(S::placeholder) == "placeholder");
     CHECK(fr::to_token(S::mount_refused) == "mount_refused");
     CHECK(fr::to_token(S::busy) == "busy");
+}
+
+TEST_CASE("fs_read: every exit of read_bounded wipes every block it held", "[fs_read][wipe]") {
+    struct Block {
+        const void* p;
+        std::size_t cap;
+    };
+    // the chunk function a read is given: it records the block of every chunk it hands out
+    const auto tracked = [](Source& src, std::vector<Block>& blocks) -> fr::ReadChunkFn {
+        return [&src, &blocks, inner = src.fn()](std::uint64_t off, std::size_t asked) {
+            fr::Chunk c = inner(off, asked);
+            if (c.bytes.data() != nullptr)
+                blocks.push_back({c.bytes.data(), c.bytes.capacity()});
+            return c;
+        };
+    };
+    using Run = std::function<fr::ReadResult(Source&, FakeClock&, const fr::ReadChunkFn&)>;
+    struct Exit {
+        std::string what;
+        bool assembled; // at least one chunk was appended before the exit, so the result held a block
+        bool throws;
+        Run run;
+    };
+    constexpr std::size_t kChunk = 64 * kKiB;
+    const auto plain = [](std::uint64_t max_bytes, std::size_t chunk, std::function<bool()> stop = {}) -> Run {
+        return [=](Source&, FakeClock& clock, const fr::ReadChunkFn& fn) {
+            return fr::read_bounded(fn, 0, budget(max_bytes, clock, chunk), clock.fn(), stop);
+        };
+    };
+    // a script that answers every call but number `at` in the ordinary way
+    const auto at_call = [&](std::size_t at, std::function<fr::Chunk(Source&, std::uint64_t, std::size_t)> make) -> Run {
+        return [=](Source& src, FakeClock& clock, const fr::ReadChunkFn& fn) {
+            src.script = [&src, at, make](std::size_t n) -> std::optional<fr::Chunk> {
+                if (n != at)
+                    return std::nullopt;
+                return make(src, n * kChunk, kChunk);
+            };
+            return fr::read_bounded(fn, 0, budget(8 * kMiB, clock, kChunk), clock.fn());
+        };
+    };
+    std::vector<Exit> exits;
+    exits.push_back({"an invalid chunk size", false, false, plain(8 * kMiB, 0)});
+    exits.push_back({"a stop before the first chunk", false, false, plain(8 * kMiB, kChunk, [] { return true; })});
+    exits.push_back({"a stop after one chunk", true, false, [&](Source&, FakeClock& clock, const fr::ReadChunkFn& fn) {
+                         std::size_t asks = 0;
+                         return fr::read_bounded(fn, 0, budget(8 * kMiB, clock, kChunk), clock.fn(),
+                                                 [&asks] { return ++asks == 2; });
+                     }});
+    exits.push_back({"the time budget spent after one chunk", true, false,
+                     [](Source& src, FakeClock& clock, const fr::ReadChunkFn& fn) {
+                         src.on_call = [&clock](std::size_t) { clock.t += 7200s; };
+                         return fr::read_bounded(fn, 0, budget(8 * kMiB, clock, kChunk), clock.fn());
+                     }});
+    exits.push_back({"the byte budget", true, false, plain(100 * kKiB, kChunk)});
+    exits.push_back({"a complete read", true, false, plain(8 * kMiB, kChunk)});
+    for (const auto s : {fr::ReadStatus::not_found, fr::ReadStatus::link, fr::ReadStatus::not_regular,
+                         fr::ReadStatus::placeholder, fr::ReadStatus::mount_refused, fr::ReadStatus::permission_denied,
+                         fr::ReadStatus::refused, fr::ReadStatus::io, fr::ReadStatus::busy, fr::ReadStatus::partial,
+                         fr::ReadStatus::unanswered, fr::ReadStatus::changed, fr::ReadStatus::invalid})
+        exits.push_back({"a chunk that answers " + std::string(fr::to_token(s)) + " after one good chunk", true, false,
+                         at_call(1, [s](Source&, std::uint64_t, std::size_t) { return bad(s); })});
+    exits.push_back({"a chunk with more bytes than asked", true, false,
+                     at_call(1, [](Source& src, std::uint64_t off, std::size_t asked) { return src.ok_chunk(off, asked * 2); })});
+    exits.push_back({"a chunk with no bytes and no end of file", true, false,
+                     at_call(1, [](Source& src, std::uint64_t off, std::size_t asked) {
+                         fr::Chunk c = src.ok_chunk(off, asked);
+                         c.bytes = ys::SecretBytes{};
+                         c.eof = false;
+                         return c;
+                     })});
+    exits.push_back({"a chunk that claims the end with as many bytes as were asked", true, false,
+                     at_call(1, [](Source& src, std::uint64_t off, std::size_t asked) {
+                         fr::Chunk c = src.ok_chunk(off, asked);
+                         c.eof = true;
+                         return c;
+                     })});
+    exits.push_back({"a chunk that carries the offset past the largest one", false, false,
+                     [](Source& src, FakeClock& clock, const fr::ReadChunkFn& fn) {
+                         src.script = [&src](std::size_t) {
+                             fr::Chunk c = src.ok_chunk(0, 4);
+                             c.eof = false;
+                             return std::optional<fr::Chunk>{std::move(c)};
+                         };
+                         return fr::read_bounded(fn, (std::numeric_limits<std::uint64_t>::max)() - 2,
+                                                 budget(4, clock, 4), clock.fn());
+                     }});
+    exits.push_back({"a stamp that differs between chunks", true, false,
+                     at_call(1, [](Source& src, std::uint64_t off, std::size_t asked) {
+                         fr::Chunk c = src.ok_chunk(off, asked);
+                         c.stamp.mtime_ns += 1;
+                         return c;
+                     })});
+    exits.push_back({"a chunk function that throws on the first call", false, true,
+                     at_call(0, [](Source&, std::uint64_t, std::size_t) -> fr::Chunk { throw std::runtime_error("chunk"); })});
+    exits.push_back({"a chunk function that throws on a later call", true, true,
+                     at_call(2, [](Source&, std::uint64_t, std::size_t) -> fr::Chunk { throw std::runtime_error("chunk"); })});
+    exits.push_back({"a stop hook that throws", true, true, [](Source&, FakeClock& clock, const fr::ReadChunkFn& fn) {
+                         std::size_t asks = 0;
+                         return fr::read_bounded(fn, 0, budget(8 * kMiB, clock, kChunk), clock.fn(), [&asks] {
+                             if (++asks == 2)
+                                 throw std::runtime_error("stop");
+                             return false;
+                         });
+                     }});
+    exits.push_back({"a clock that throws", true, true, [](Source&, FakeClock& clock, const fr::ReadChunkFn& fn) {
+                         std::size_t reads = 0;
+                         const std::function<Clock::time_point()> now = [&reads, &clock]() -> Clock::time_point {
+                             if (++reads == 2)
+                                 throw std::runtime_error("clock");
+                             return clock.t;
+                         };
+                         return fr::read_bounded(fn, 0, budget(8 * kMiB, clock, kChunk), now);
+                     }});
+
+    for (const Exit& e : exits) {
+        INFO(e.what);
+        WipeProbe probe;
+        Source src{pattern(200 * kKiB), {}, {}, {}};
+        FakeClock clock;
+        std::vector<Block> blocks;
+        const fr::ReadChunkFn chunk = tracked(src, blocks);
+        bool threw = false;
+        try {
+            const fr::ReadResult r = e.run(src, clock, chunk);
+            (void)r; // the result goes out of scope here, and the block it holds with it
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw == e.throws);
+        for (const Block& b : blocks)
+            CHECK(WipeProbe::wiped(b.p)); // every chunk the reader was handed
+        CHECK(WipeProbe::every_record_zero());
+        // the control: a block was held, so the log has the chunks and, when one was appended, the assembled block
+        CHECK(WipeProbe::count() >= blocks.size() + (e.assembled ? 1 : 0));
+    }
 }

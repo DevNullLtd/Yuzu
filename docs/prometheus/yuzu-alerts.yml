@@ -7122,7 +7122,8 @@ groups:
             version-skew incident to fix by reprovisioning matching builds.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventorySectionDeltaMismatch
-        # A delta or component_inventory section that did not verify is rolled back alone
+        # cutover-ok: a database savepoint rollback, not an earlier build
+        # A delta or components section that did not verify is rolled back alone
         # (the facet keeps its previously held rows and hash) and nacked, so the agent
         # resends that facet in full, which repairs a delta that went out of step. An isolated
         # mismatch is expected (an agent restored from a snapshot, a report racing a
@@ -9943,9 +9944,10 @@ groups:
             More than 20% of the devices collecting the facet label reported constrained,
             timeout or oversize, with at least 20 collecting devices, for 24h. Read
             GET /api/v1/inventory/software/plugin-health for the per-status split.
-      # The daily component collection (one walk for all kinds, 45 s and 400,000 directory entries
-      # per cycle). yuzu_software_facet_devices_at_limit{facet} counts the devices whose full or
-      # delta section carries lim=1 (a cycle that ended at a limit); it has no status label, so it
+      # The daily component collection (one pass for all kinds: at most 8 slices of 45 s and 6 minutes
+      # per collection). yuzu_software_facet_devices_at_limit{facet} counts the devices whose full or
+      # delta section carries lim=1 (a collection that ended unfinished, at its slice or time limit or
+      # at a slice the device refused); it has no status label, so it
       # and the denominator carry the same labels and match one to one. A ratio over on (facet) with
       # a sum by (facet) denominator would be a many-to-one matching error as soon as two replicas
       # report. Every replica exports its own snapshot, so the share and the 20-device floor are
@@ -9955,13 +9957,13 @@ groups:
         expr: |
           max by (job, facet) (
             (
-              yuzu_software_facet_devices_at_limit{facet="component_inventory"}
-              / sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"})
+              yuzu_software_facet_devices_at_limit{facet="components"}
+              / sum without (status) (yuzu_software_facet_devices{facet="components",status=~"full|delta"})
               > 0.05
             )
             and
             (
-              sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"}) >= 20
+              sum without (status) (yuzu_software_facet_devices{facet="components",status=~"full|delta"}) >= 20
             )
           )
         for: 24h
@@ -9971,16 +9973,16 @@ groups:
           summary: "More than 5% of the devices that sent component rows ended their last cycle at a limit"
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/daily-sync.md#the-component-cycle-at-the-limit"
           description: >-
-            More than 5% of the devices that sent component rows ended their last collection at
-            the 45 second or 400,000 directory entry limit of one cycle, with at least 20 such
+            More than 5% of the devices that sent component rows ended their last collection
+            unfinished, at its 8 slice or 6 minute limit or at a slice the device refused, with at least 20 such
             devices, for 24h. This is the kill criterion for the daily component collection. The
             limits are fixed in the agent and change only with an agent release. If the share
             stays above 5%, switch kinds off fleet-wide, native first, with the action-level
-            kill switch (PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native
+            kill switch (PUT /api/v1/plugin-config/components/kill-switch?action=native
             with enabled false in the body). Kinds share one walk, so read each kind's own
             on-demand action on a few at-limit devices to see which walk is largest. List the
             devices with GET /api/v1/inventory/software/hosts?component_coverage=incomplete and
-            read each device's token: lim=1 beside a kind marked part is a walk the budget ended.
+            read each device's token: lim=1 beside a kind marked part is a pass that ended unfinished.
 
   - name: yuzu-delivery
     # Webhook and offload-target delivery backlog. Each store hands deliveries to its own

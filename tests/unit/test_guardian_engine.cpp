@@ -509,6 +509,42 @@ TEST_CASE("GuardianEngine: start_local on fresh KV reports zero rules",
     CHECK(f.engine->policy_generation() == 0);
 }
 
+TEST_CASE("GuardianEngine: a stored policy generation loads only as a whole unsigned decimal",
+          "[guardian][engine][start][generation]") {
+    // A value that is not a whole in-range unsigned decimal is treated as absent (0); "007"
+    // is accepted as 7, matching parse_guardian_decimal's behaviour for the boot epoch. The KV
+    // read returns a C string, so a stored "5\0" reads back as "5": only a value that begins
+    // with NUL (an empty read) can be pinned through the store.
+    // The embedded-NUL cases are covered by the direct parse_guardian_decimal test in
+    // test_guardian_boot_epoch.cpp.
+    struct Case {
+        std::string_view stored;
+        std::uint64_t expected;
+    };
+    const Case cases[] = {
+        {"5", 5},
+        {"007", 7},
+        {"18446744073709551615", 18446744073709551615ULL},
+        {"5abc", 0},
+        {"", 0},
+        {"+5", 0},
+        {"-5", 0},
+        {" 5", 0},
+        {"5 ", 0},
+        {"18446744073709551616", 0},
+        {std::string_view("\0", 1), 0},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.stored);
+        GuardianFixture f;
+        REQUIRE(f.kv->set(GuardianEngine::kv_namespace(), "meta:policy_generation",
+                          std::string(c.stored)));
+        GuardianEngine reloaded(f.kv.get(), "agent-test");
+        REQUIRE(reloaded.start_local().has_value());
+        CHECK(reloaded.policy_generation() == c.expected);
+    }
+}
+
 TEST_CASE("GuardianEngine: apply_rules persists rules and bumps generation",
           "[guardian][engine][apply]") {
     GuardianFixture f;
@@ -595,6 +631,24 @@ TEST_CASE("GuardianEngine: a full_sync below the held generation is refused and 
     REQUIRE_FALSE(f.engine->apply_rules(unlabelled).has_value());
     CHECK(f.engine->lower_generation_refusals() == 2);
     CHECK(f.engine->rule_count() == 1);
+}
+
+TEST_CASE("GuardianEngine: a malformed stored generation leaves the stale-full_sync window open",
+          "[guardian][engine][apply][full_sync][generation]") {
+    GuardianFixture f;
+    REQUIRE(f.kv->set(GuardianEngine::kv_namespace(), "meta:policy_generation", "5abc"));
+    GuardianEngine reloaded(f.kv.get(), "agent-test");
+    REQUIRE(reloaded.start_local().has_value());
+    REQUIRE(reloaded.policy_generation() == 0);
+
+    // Treated as absent: a full_sync at generation 3 is accepted, not refused as below 5.
+    gpb::GuaranteedStatePush p;
+    p.set_full_sync(true);
+    p.set_policy_generation(3);
+    *p.add_rules() = GuardianFixture::make_rule("r-3", "three");
+    REQUIRE(reloaded.apply_rules(p).has_value());
+    CHECK(reloaded.policy_generation() == 3);
+    CHECK(reloaded.lower_generation_refusals() == 0);
 }
 
 TEST_CASE("GuardianEngine: a full_sync at the held generation is still applied, a higher one too",

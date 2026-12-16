@@ -20,7 +20,7 @@ WalkVolumes read_walk_volumes() {
 }
 
 cd::FileLeg make_walk_leg(const WalkUnit& unit, const std::function<bool()>& stop) {
-    return cd::make_posix_file_leg(unit.prune, stop);
+    return cd::make_held_posix_file_leg(unit.walk_root, unit.prune, stop);
 }
 
 } // namespace yuzu::certificates_walk

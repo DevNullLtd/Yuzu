@@ -1430,14 +1430,27 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
         res.set_content(guardian::render_guard_form(banner), "text/html; charset=utf-8");
     };
 
+    // A refused create writes the same `denied` row the REST and MCP twins write
+    // (`guaranteed_state.rule.create`, GuaranteedState, detail = the refusal text). No rule id
+    // exists yet, so the target is empty, as on the same-site refusal. Set-and-proceed like the
+    // dashboard's other denied rows: a lost row sets `Sec-Audit-Failed` and the banner still
+    // renders. The text may echo operator-typed form input (the trigger type), so it passes
+    // `log_key_token`, which folds control bytes and line breaks before the audit store sees it.
+    auto refuse = [&](const std::string& msg) {
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.create",
+                                            "denied", "GuaranteedState", std::string{},
+                                            ::yuzu::log_key_token(msg));
+        fail(msg);
+    };
+
     if (!store_ || !store_->is_open())
         return fail("Guardian store unavailable.");
 
     const std::string name = get("name");
     if (name.empty())
-        return fail("Name is required.");
+        return refuse("Name is required.");
     if (name.size() > guardian::kRuleNameMaxBytes)
-        return fail(std::string(guardian::kRuleNameText) + ".");
+        return refuse(std::string(guardian::kRuleNameText) + ".");
     // One "Mode" control (Watch | Enforce) replaces the old enforcement-mode +
     // remediation-action pair. Watch = observe & alert (no write-back); Enforce =
     // auto-remediate. The dashboard speaks "Watch"; the stored enforcement_mode
@@ -1452,7 +1465,7 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     const std::string trigger = get("trigger_type").empty() ? "registry-value-equals" : get("trigger_type");
     auto sa = guardian::assemble_spark_assertion(trigger, get);
     if (sa.error)
-        return fail(*sa.error);
+        return refuse(*sa.error);
 
     // Remediation params = the resilience policy. Only include fields the operator
     // actually set so blanks fall through to defaults rather than being rejected as
@@ -1482,7 +1495,7 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     auto spec = guardian::derive_rule_spec(body, name, /*version=*/1, /*enabled=*/true,
                                            enforcement_mode);
     if (spec.error)
-        return fail(spec.error->message);
+        return refuse(spec.error->message);
 
     GuaranteedStateRuleRow row;
     row.rule_id = slugify(name) + "-" + short_id(); // matches [A-Za-z0-9._-]+

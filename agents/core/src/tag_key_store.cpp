@@ -49,7 +49,6 @@ TagKeyOpen unavailable(TagKeyReason reason) {
 /// could.
 Loaded load(const TagKeyOps& ops, const std::filesystem::path& file) {
     TagKeyFileRead read = ops.read_file(file);
-    const tk::WipeOnExit wipe_read{read.bytes};
     if (read.absent)
         return Loaded{TagKeyReason::none, true, {}};
     if (read.reason != TagKeyReason::none)
@@ -57,18 +56,17 @@ Loaded load(const TagKeyOps& ops, const std::filesystem::path& file) {
     if (read.bytes.size() > tk::kMaxFileBytes)
         return refused(TagKeyReason::oversize);
 
-    std::string unwrapped;
-    const tk::WipeOnExit wipe_unwrapped{unwrapped};
-    std::string_view payload_bytes = read.bytes;
+    yuzu::shared::SecretBytes unwrapped;
+    std::string_view payload_bytes = read.bytes.view();
     if (ops.unwrap) {
-        const auto blob = tk::decode_envelope(read.bytes);
+        const auto blob = tk::decode_envelope(read.bytes.view());
         if (!blob)
             return refused(reason_of(blob.error()));
         auto plain = ops.unwrap(*blob);
         if (!plain)
             return refused(TagKeyReason::unwrap_failed);
         unwrapped = std::move(*plain);
-        payload_bytes = unwrapped;
+        payload_bytes = unwrapped.view();
     }
     const auto decoded = tk::decode_payload(payload_bytes);
     if (!decoded)
@@ -102,21 +100,18 @@ private:
 TagKeyReason create(const TagKeyOps& ops, const std::filesystem::path& data_dir,
                     const std::filesystem::path& file, std::uint8_t generation, bool replace, bool& published) {
     published = false;
-    tk::Key key{};
-    const tk::WipeOnExit wipe_key{key};
-    if (!ops.random(key.data(), key.size()))
+    yuzu::shared::SecretArray<tk::kKeyBytes> key{};
+    if (!ops.random(key.value.data(), key.value.size()))
         return TagKeyReason::io_error;
-    std::string payload = tk::encode_payload(generation, key);
-    const tk::WipeOnExit wipe_payload{payload};
-    std::string envelope;
-    const tk::WipeOnExit wipe_envelope{envelope};
-    std::string_view to_write = payload;
+    const yuzu::shared::SecretBytes payload = tk::encode_payload(generation, key.value);
+    yuzu::shared::SecretBytes envelope;
+    std::string_view to_write = payload.view();
     if (ops.wrap) {
-        const auto blob = ops.wrap(payload);
+        const auto blob = ops.wrap(payload.view());
         if (!blob)
             return TagKeyReason::io_error;
-        envelope = tk::encode_envelope(*blob);
-        to_write = envelope;
+        envelope = tk::encode_envelope(blob->view());
+        to_write = envelope.view();
     }
     const TagKeyTempWrite temp = ops.write_temp(data_dir, to_write);
     if (temp.reason != TagKeyReason::none)
@@ -141,14 +136,16 @@ TagKey::TagKey(std::uint8_t generation, const std::array<unsigned char, 32>& key
     : key_(key), generation_(generation) {}
 
 TagKey::TagKey(TagKey&& other) noexcept : key_(other.key_), generation_(other.generation_) {
-    const tk::WipeOnExit wipe_source{other.key_};
+    yuzu::shared::SecretArray<tk::kKeyBytes> source; // takes the key out of `other` and wipes it at the end of the scope
+    source.value.swap(other.key_);
 }
 
 TagKey& TagKey::operator=(TagKey&& other) noexcept {
     if (this != &other) {
         key_ = other.key_;
         generation_ = other.generation_;
-        const tk::WipeOnExit wipe_source{other.key_};
+        yuzu::shared::SecretArray<tk::kKeyBytes> source;
+        source.value.swap(other.key_);
     }
     return *this;
 }

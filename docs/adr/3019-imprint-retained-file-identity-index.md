@@ -327,7 +327,7 @@ capability is built.
 | Field | Size | Purpose |
 |---|---|---|
 | Format version | 1 byte | Lets the format change |
-| Flags | 1 byte | Reserved |
+| Flags | 1 byte | Bits 0 and 1 carry the device key's generation; the other six bits are zero |
 | SHA-256 of the content | 32 bytes | The identity |
 | Authentication code | 16 bytes | A keyed MAC, under the device's key, over the fields above and the file's own volume, file id, incarnation, size and modification time, which are read from the file when the tag is checked and never stored in it |
 

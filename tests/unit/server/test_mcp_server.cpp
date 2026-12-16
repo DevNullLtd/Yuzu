@@ -54822,6 +54822,90 @@ TEST_CASE("MCP inventory tools: get_agent_inventory defaults to a page of 1000, 
               .size() == 7);
 }
 
+// Kills: the MCP twin materialising a version_gte set without counting a device whose version
+// could not be compared, so the set reads complete (the REST twin has the same test).
+TEST_CASE("MCP create_result_set_from_inventory_query: a device with a non-comparable version "
+          "makes the set partial",
+          "[pg][mcp][integration][inventory][result-sets][version][unjudged]") {
+    yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::server::InventoryStore inventory{rs_bundle.pool()};
+    REQUIRE(inventory.is_open());
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.start();
+    inventory.upsert("agent-ok", "software", R"({"version":"1.0.0"})", 100);
+    inventory.upsert("agent-build", "software", R"({"version":"1.0.0+build5"})", 100);
+    inventory.upsert("agent-old", "software", R"({"version":"0.5.0"})", 100);
+    const nlohmann::json args{
+        {"name", "gte"},
+        {"conditions", nlohmann::json::array({{{"plugin", "software"},
+                                               {"field", "version"},
+                                               {"op", "version_gte"},
+                                               {"value", "1.0.0"}}})}};
+    auto call = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(call.contains("result"));
+    const auto payload = mcp_inventory_text(call);
+    CHECK(payload["device_count"] == 1);
+    CHECK(payload["agents_unanswered"] == 1);
+    CHECK(payload["agents_failed"] == 0);
+    CHECK(payload["partial"] == true);
+    std::string next_member;
+    CHECK(rs_bundle.get()->members(payload["id"].get<std::string>(), "", 100, next_member) ==
+          std::vector<std::string>{"agent-ok"});
+
+    // A scope that needs the set to be complete is refused; a plain reference still resolves.
+    {
+        yuzu::server::detail::EventBus bus;
+        yuzu::MetricsRegistry registry_metrics;
+        yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+        for (const char* id : {"agent-ok", "agent-build", "agent-old"}) {
+            yuzu::agent::v1::AgentInfo info;
+            info.set_agent_id(id);
+            (void)registry.register_agent(info);
+        }
+        const auto owner = payload["owner_principal"].get<std::string>();
+        const auto evaluate = [&](const std::string& expression) {
+            auto parsed = yuzu::scope::parse(expression);
+            REQUIRE(parsed.has_value());
+            return registry.evaluate_scope(*parsed, nullptr, nullptr, rs_bundle.get(), owner);
+        };
+        const auto set_id = payload["id"].get<std::string>();
+        const auto negated = evaluate("NOT from_result_set:" + set_id);
+        REQUIRE_FALSE(negated.has_value());
+        CHECK(negated.error().kind ==
+              yuzu::server::ScopeEvalError::Kind::ResultSetUnusablePermanent);
+        const auto plain = evaluate("from_result_set:" + set_id);
+        REQUIRE(plain.has_value());
+        CHECK(*plain == std::vector<std::string>{"agent-ok"});
+
+        // With a parent, the device counts only when the parent holds it.
+        const auto parent_of = [&](const std::vector<std::string>& ids) {
+            yuzu::server::CreateRequest cr;
+            cr.owner_principal = owner;
+            cr.source_kind = std::string(yuzu::server::source_kind::kManualCurate);
+            auto set = rs_bundle.get()->create_materialized(cr, ids);
+            REQUIRE(set.has_value());
+            return set->id;
+        };
+        const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+            auto child_args = args;
+            child_args["name"] = name;
+            child_args["parent_id"] = parent_id;
+            auto child =
+                mcp_inventory_call(ts, "create_result_set_from_inventory_query", child_args);
+            REQUIRE(child.contains("result"));
+            return mcp_inventory_text(child);
+        };
+        const auto without = child_of(parent_of({"agent-ok", "agent-old"}), "without");
+        CHECK(without["agents_unanswered"] == 0);
+        CHECK(without["partial"] == false);
+        const auto with = child_of(parent_of({"agent-ok", "agent-build"}), "with");
+        CHECK(with["agents_unanswered"] == 1);
+        CHECK(with["partial"] == true);
+    }
+}
+
 // Kills: the MCP twin not asking the store for the per-device limit, not naming the left-out
 // devices, or not recording their number on the audit row.
 TEST_CASE("MCP create_result_set_from_inventory_query: a device over the per-device limit is left "

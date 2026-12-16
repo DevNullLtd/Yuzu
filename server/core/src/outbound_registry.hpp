@@ -2,14 +2,16 @@
 
 /// @file outbound_registry.hpp
 /// The closed, versioned vocabulary of the outbound REST engine (PR 1.1b): the enums a request
-/// definition may use, their stable names, the numeric bounds the validator reads from here, and
-/// the reserved header list. Pure and header-only: no I/O, no store, no transport, no secret type.
+/// definition may use, their stable names, the numeric bounds the validator, the renderer, the
+/// Retry-After reader and the response evaluator read from here, and the reserved header list. Pure
+/// and header-only: no I/O, no store, no transport, no secret type.
 ///
 /// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
 /// (the count, not a value), and `name()` is the spelling a pack uses for each. The rule for
 /// change: adding an enumerator raises `kOutboundRegistryVersion`, and the same change gives it
-/// an implementation and a contract row. Other files include this one; none defines another
-/// spelling of an enumerator or another copy of a bound listed below.
+/// an implementation (and a contract row where the enum has a kRows table). Other files include
+/// this one; none defines another spelling of an enumerator or another copy of a bound listed
+/// below.
 ///
 /// What this registry leaves out on purpose: a lookup or probe read role, an equality filter
 /// dialect, a response-cardinality check and the two guarantee classes that need a lookup or a
@@ -17,10 +19,13 @@
 /// has a caller yet; each would arrive with its caller, as new enumerators, under a new registry
 /// version.
 ///
-/// Used so far by the definition model (outbound_request_definition.hpp). `AuthScheme`,
-/// `BodyEncoding`, `EncoderPosition` and `ThrottleSource` are declarations only so far: no code
-/// in this header or the definition model acts on them; the renderer and the response evaluator
-/// are separate, later code.
+/// Used by the definition model (outbound_request_definition.hpp), the renderer
+/// (outbound_render.hpp), the Retry-After reader (outbound_retry_after.hpp), the response
+/// evaluator (outbound_outcome_rules.hpp) and the credential injector
+/// (outbound_credential_injection.hpp). The renderer acts on `EncoderPosition` and
+/// `BodyEncoding`, and checks the auth header name for `AuthScheme`; the injector acts on
+/// `AuthScheme`; the Retry-After reader acts on `ThrottleSource`; the evaluator acts on
+/// `RuleOutcome` and `ExtractionSource`.
 
 #include <array>
 #include <chrono>
@@ -32,8 +37,11 @@
 
 namespace yuzu::server::outbound {
 
-/// Version of this vocabulary. A change to any enum below or to a bound raises it.
-inline constexpr std::uint32_t kOutboundRegistryVersion = 1;
+/// Version of this vocabulary. A change to any enum below or to a bound raises it. Version 2 (PR
+/// 1.1c-1) added the three bounds that follow kMaxTemplateEntries and widened what
+/// kMaxRequestBodyBytes bounds. Version 3 (PR 1.1c-2) added kMaxResponseBodyBytes and
+/// kMaxExtractedBytes.
+inline constexpr std::uint32_t kOutboundRegistryVersion = 3;
 
 /// Whether a request may change the vendor's state.
 enum class Effect : std::uint8_t { Read, Mutation, kCount };
@@ -190,11 +198,12 @@ template <class E>
 }
 
 // --- bounds ------------------------------------------------------------------------------------
-// The numeric bounds the validator reads from here. The contract doc lists these and the rest.
+// The numeric bounds the validator, the renderer, the Retry-After reader and the response evaluator
+// read from here. The contract doc lists these and the rest.
 // Not here, as literals in outbound_request_definition.cpp: the 64-byte name length, the 20 and 5
 // byte worst cases of an Integer and a Boolean in a header value, and the 100 to 599 status range.
 
-/// Largest request body, in bytes. So far it bounds the serialised body template.
+/// Largest request body, in bytes: the serialised body template and the rendered body.
 inline constexpr std::size_t kMaxRequestBodyBytes = 256 * 1024;
 /// Longest value a String variable may declare as its own bound.
 inline constexpr std::size_t kMaxStringVariableBytes = 4096;
@@ -210,6 +219,17 @@ inline constexpr std::size_t kMaxNotProcessed = 16;
 inline constexpr std::size_t kMaxExtractionsPerDefinition = 16;
 /// Most path segments, query parameters or headers in one definition.
 inline constexpr std::size_t kMaxTemplateEntries = 32;
+/// Longest rendered request target (path, then "?" and the query when there is one), in bytes.
+inline constexpr std::size_t kMaxPathAndQueryBytes = 8192;
+/// A Retry-After delay longer than this is held as this (366 days).
+inline constexpr std::chrono::seconds kMaxRetryAfterSaturation{366LL * 24 * 3600};
+/// Longest request life a Retry-After comparison counts (72 hours): the horizon is capped here.
+inline constexpr std::chrono::seconds kRetryAfterHorizonCap{72 * 3600};
+/// Largest response body the evaluator parses, in bytes. The unit tests pin it equal to the
+/// transport's cap (`OutboundBodyCap::StatusOnly`); this header cannot include that one.
+inline constexpr std::size_t kMaxResponseBodyBytes = 1024 * 1024;
+/// Longest value one extraction may keep, in bytes.
+inline constexpr std::size_t kMaxExtractedBytes = 1024;
 /// Shortest and longest window in which a vendor treats a repeated key as a repeat.
 inline constexpr std::chrono::seconds kMinDedupWindow{1};
 inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};

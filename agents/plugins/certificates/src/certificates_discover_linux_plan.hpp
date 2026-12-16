@@ -70,7 +70,7 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
             };
         } else {
             s.read = file_reader(FileRoot{s.id, s.kind, std::string(root), std::string(root),
-                                          [p11kit_only](const std::string& name, std::string& bytes) {
+                                          [p11kit_only](const std::string& name, std::string_view bytes) {
                                               return parse_cert_file(name, bytes, p11kit_only);
                                           }},
                                  leg);

@@ -1,0 +1,211 @@
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-15 · interactive user (elevated) · (rows sampled evenly to 60 per action; application, vendor and library names in paths, names and anchor columns redacted) · leg-hash 79dccbdf856e
+== action=java
+status|java|constrained|windows:components:dir_unreadable
+comp|java|jarredacted1|21.0.9|manifest|C:/Program Files/App1/dir1/java/jre/lib/jarredacted1.jar|110123|1761488996|App1
+comp|java|jarredacted2|9.4.5.0|filename|C:/Program Files/App1/dir1/java/lib/dir2/jarredacted2.jar|647745|1768953600|App1
+comp|java|jarredacted3|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App1/dir1/java/lib/jarredacted3.jar|8489689|1768953600|App1
+comp|java|jarredacted4|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App1/dir1/java/lib/jarredacted4.jar|3904240|1768953600|App1
+comp|java|jarredacted5||unreadable|C:/Program Files/App1/dir1/java/lib/modules/dir3/jarredacted5.jar|707261|1768953600|App1
+comp|java|jarredacted3|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App1/dir1/java/lib/modules/dir4/jarredacted3.jar|8489689|1768953600|App1
+comp|java|jarredacted6|1.0.108.cl251220251117-0302|pom|C:/Program Files/App1/dir1/web/bin/tools/jarredacted6.jar|2566|1763361440|App1
+comp|java|jarredacted7|1.0.108.cl251220251117-0302|manifest|C:/Program Files/App1/dir1/web/bin/tools/jarredacted7.jar|1110|1763361440|App1
+comp|java|jarredacted8|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir5/jarredacted8.jar|9100|1763361440|App1
+comp|java|jarredacted9|1.2.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir5/jarredacted9.jar|65026|1763361440|App1
+comp|java|jarredacted10|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir5/jarredacted10.jar|7921|1763361440|App1
+comp|java|jarredacted11|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir6/jarredacted11.jar|4591|1763361440|App1
+comp|java|jarredacted12|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir6/jarredacted12.jar|103398|1763361440|App1
+comp|java|jarredacted13|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir6/jarredacted13.jar|27726|1763361440|App1
+comp|java|jarredacted14|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir7/jarredacted14.jar|18103|1763361440|App1
+comp|java|jarredacted15|1.1.108|filename|C:/Program Files/App1/dir1/web/dev/dir8/dir5/jarredacted15.jar|4103|1763361440|App1
+comp|java|jarredacted16|1.1.108|filename|C:/Program Files/App1/dir1/web/dev/dir8/dir5/jarredacted16.jar|6219|1763361440|App1
+comp|java|jarredacted17|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/dir8/dir5/jarredacted17.jar|5124|1763361440|App1
+comp|java|jarredacted18|1.1.108|filename|C:/Program Files/App1/dir1/web/dev/dir8/dir6/jarredacted18.jar|23320|1763361440|App1
+comp|java|jarredacted19|1.4.108|filename|C:/Program Files/App1/dir1/web/dev/dir8/dir9/jarredacted19.jar|91651|1763361440|App1
+comp|java|jarredacted20|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted20.jar|12468|1763361440|App1
+comp|java|jarredacted21|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted21.jar|64966|1763361440|App1
+comp|java|jarredacted22|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted22.jar|22825|1763361440|App1
+comp|java|jarredacted23|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted23.jar|12848|1763361440|App1
+comp|java|jarredacted24|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted24.jar|41574|1763361440|App1
+comp|java|jarredacted25|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted25.jar|73455|1763361440|App1
+comp|java|jarredacted26|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted26.jar|427876|1763361440|App1
+comp|java|jarredacted27|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted27.jar|17583|1763361440|App1
+comp|java|jarredacted28|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted28.jar|277699|1763361440|App1
+comp|java|jarredacted29|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted29.jar|1219370|1763361440|App1
+comp|java|jarredacted30|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted30.jar|3134950|1763361440|App1
+comp|java|jarredacted31|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted31.jar|83930|1763361440|App1
+comp|java|jarredacted32|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted32.jar|6053|1763361440|App1
+comp|java|jarredacted33|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted33.jar|855321|1763361440|App1
+comp|java|jarredacted34|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted34.jar|301009|1763361440|App1
+comp|java|jarredacted35|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted35.jar|142562|1763361440|App1
+comp|java|jarredacted36|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted36.jar|200383|1763361440|App1
+comp|java|jarredacted37|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted37.jar|58266|1763361440|App1
+comp|java|jarredacted38|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted38.jar|81557|1763361440|App1
+comp|java|jarredacted39|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted39.jar|104451|1763361440|App1
+comp|java|jarredacted40|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted40.jar|23774|1763361440|App1
+comp|java|jarredacted41|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted41.jar|53992|1763361440|App1
+comp|java|jarredacted42|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted42.jar|915616|1763361440|App1
+comp|java|jarredacted43|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted43.jar|189716|1763361440|App1
+comp|java|jarredacted44|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted44.jar|7706|1763361440|App1
+comp|java|jarredacted45|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted45.jar|101156|1763361440|App1
+comp|java|jarredacted46|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted46.jar|65370|1763361440|App1
+comp|java|jarredacted47|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted47.jar|853847|1763361440|App1
+comp|java|jarredacted48|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted48.jar|32844|1763361440|App1
+comp|java|jarredacted49|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted49.jar|84699|1763361440|App1
+comp|java|jarredacted50|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted50.jar|146172|1763361440|App1
+comp|java|jarredacted51|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted51.jar|51296|1763361440|App1
+comp|java|jarredacted52|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted52.jar|67805|1763361440|App1
+comp|java|jarredacted53|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted53.jar|383051|1763361440|App1
+comp|java|jarredacted54|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted54.jar|14615|1763361442|App1
+comp|java|jarredacted55|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted55.jar|1040087|1763361442|App1
+comp|java|jarredacted56|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted56.jar|328756|1763361442|App1
+comp|java|jarredacted57|1.82.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted57.jar|645450|1763361442|App1
+comp|java|jarredacted58|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted58.jar|5553|1763361442|App1
+comp|java|jarredacted59||unreadable|C:/Program Files/App1/dir1/web/dir10/dir11/jarredacted59.ear|10114904|1769003148|App1
+gap|C:/Program Files/App2/dir12/dir13|permission_denied
+coverage|partial|slices=1|prior_gaps=0|consistency=single_pass
+[result_status] CONSTRAINED / PARTIAL / windows:components:dir_unreadable
+
+== action=native
+status|native|constrained|windows:components:dir_unreadable
+comp|native|libredacted60|26.5.0.0|pe|C:/Program Files/App3/libredacted60.dll|101888|1792584000|App3
+comp|native|libredacted61||unreadable|C:/Program Files/App4/dir14/dir14/libredacted61.dll|28880|1748255540|App4
+comp|native|libredacted62|6.6.3.0|pe|C:/Program Files/App4/dir14/dir14/dir15/dir16/libredacted62.dll|33488|1748255602|App4
+comp|native|libredacted63|10.0.26100.9818|pe|C:/Program Files/App5/dir17/dir18/libredacted63.dll|1712128|1794373730|App5
+comp|native|libredacted64||unreadable|C:/Program Files/App6/dir19/bin/libredacted64.dll|39699|1787237738|App6
+comp|native|libredacted65||unreadable|C:/Program Files/App6/dir19/dir20/dir21/libredacted65.dll|788364|1787237738|App6
+comp|native|libredacted66||unreadable|C:/Program Files/App6/dir22/bin/libredacted66.dll|108205|1787237740|App6
+comp|native|libredacted67||unreadable|C:/Program Files/App6/dir22/lib/dir23/dir24/dir25/dir26/dir27/libredacted67.dll|426047|1787237742|App6
+comp|native|libredacted68|9.405.0.26021|pe|C:/Program Files/App1/dir1/bin/libredacted68.dll|113272|1768953600|App1
+comp|native|libredacted69|9.4.5.0|pe|C:/Program Files/App1/dir1/bin/libredacted69.dll|14968|1768953600|App1
+comp|native|libredacted70|9.405.0.26021|pe|C:/Program Files/App1/dir1/dir28/libredacted70.dll|834680|1768953600|App1
+comp|native|libredacted71|10.0.17763.132|pe|C:/Program Files/App1/dir1/java/jre/bin/libredacted71.dll|31672|1761497128|App1
+comp|native|libredacted72|21.0.9.0|pe|C:/Program Files/App1/dir1/java/jre/bin/libredacted72.dll|92040|1761497220|App1
+comp|native|libredacted73|10.0.22621.5040|pe|C:/Program Files/App7/dir29/bin/libredacted73.dll|22328|1786486580|App7
+comp|native|libredacted74|0.19.8.0|pe|C:/Program Files/App8/dir30/bin/libredacted74.dll|475769|1781167804|App8
+comp|native|libredacted75|18.0.4.0|pe|C:/Program Files/App8/dir30/lib/libredacted75.dll|23040|1781167804|App8
+comp|native|libredacted76|10.0.26100.1742|pe|C:/Program Files/App9/bin/libredacted76.dll|22080|1792603614|App9
+comp|native|libredacted77|10.0.27108.1016|pe|C:/Program Files/App10/dir31/libredacted77.dll|2365472|1762430228|App10
+comp|native|libredacted78|1.8.0.0|pe|C:/Program Files/App10/dir31/libredacted78.dll|35360|1762288730|App10
+comp|native|libredacted79|8.0.23.53103|pe|C:/Program Files/App10/dir31/libredacted79.dll|157960|1698766578|App10
+comp|native|libredacted80|8.0.23.53103|pe|C:/Program Files/App10/dir31/libredacted80.dll|661784|1698766694|App10
+comp|native|libredacted81|17.7496.0.1|pe|C:/Program Files/App2/dir12/dir32/libredacted81.dll|55200|1791883136|App2
+comp|native|libredacted82||unreadable|C:/Program Files/App2/dir12/libredacted82.dll|1209656|1791883136|App2
+comp|native|libredacted83|12.0.26100.7019|pe|C:/Program Files/App11/libredacted83.dll|503808|1791883122|App11
+comp|native|libredacted84|8.0.3326.52219|pe|C:/Program Files/App12/shared/dir33/dir34/libredacted84.dll|804688|1792716842|App12
+comp|native|libredacted85|8.0.3326.52219|pe|C:/Program Files/App12/shared/dir33/dir34/libredacted85.dll|489296|1792716790|App12
+comp|native|libredacted86|9.0.2226.52218|pe|C:/Program Files/App12/shared/dir33/dir35/libredacted86.dll|55080|1792714004|App12
+comp|native|libredacted87|9.0.2226.52218|pe|C:/Program Files/App12/shared/dir33/dir35/libredacted87.dll|2127656|1792714026|App12
+comp|native|libredacted88|5.12.0.0|pe|C:/Program Files (x86)/App4/dir36/dir37/dir38/libredacted88.dll|32968|1577869302|App4
+comp|native|libredacted89|17.0.157.0|pe|C:/Program Files (x86)/App5/dir39/dir40/libredacted89.dll|104992|1720556086|App5
+comp|native|libredacted90|17.0.36015.10|pe|C:/Program Files (x86)/App13/dir41/dir42/dir43/libredacted90.dll|26216|1744717036|App13
+comp|native|libredacted91|10.0.27200.1019|pe|C:/Program Files (x86)/App7/dir44/dir45/dir46/libredacted91.dll|1042280|1796841225|App7
+comp|native|libredacted92|158.0.4370.61|pe|C:/Program Files (x86)/App7/dir47/dir45/dir48/libredacted92.dll|16200|1796266802|App7
+comp|native|libredacted93|14.51.36247.0|pe|C:/Program Files (x86)/App7/dir49/dir48/libredacted93.dll|41224|1796266740|App7
+comp|native|libredacted94|5.0.0.1|pe|C:/Program Files (x86)/App7/dir49/dir50/libredacted94.dll|4608840|1796851688|App7
+comp|native|libredacted95|1.3.327.25|pe|C:/Program Files (x86)/App7/dir51/dir52/libredacted95.dll|28552|1797068168|App7
+comp|native|libredacted96|17.0.37708.7|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir57/libredacted96.dll|25912|1791839080|App14
+comp|native|libredacted97|17.14.305.26414|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir60/dir61/libredacted97.dll|22880|1791839080|App14
+comp|native|libredacted98|17.14.2099.59265|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir62/dir63/libredacted98.dll|20320|1791839081|App14
+comp|native|libredacted99|17.8.8.15457|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir65/dir66/libredacted99.dll|14768|1791839089|App14
+comp|native|libredacted100|17.14.95.15710|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir65/dir67/libredacted100.dll|128864|1791839089|App14
+comp|native|libredacted101|17.12.39058.40848|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir68/dir69/libredacted101.dll|30656|1791839089|App14
+comp|native|libredacted102|16.201.32314.1|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir68/dir63/libredacted102.dll|57744|1791839089|App14
+comp|native|libredacted103|4.84.1.0|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir70/dir71/libredacted103.dll|1184056|1791839089|App14
+comp|native|libredacted104|4.7.15.10044|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir70/dir71/dir72/libredacted104.dll|16184|1791839089|App14
+comp|native|libredacted105|17.14.305.26414|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir73/dir74/libredacted105.dll|20360|1791839092|App14
+comp|native|libredacted106|6.14.3.1|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir75/dir76/libredacted106.dll|74272|1791838994|App14
+comp|native|libredacted107|6.14.3.1|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir75/dir77/libredacted107.dll|15944|1791838994|App14
+comp|native|libredacted108|17.14.19.35741|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir78/libredacted108.dll|62856|1791839091|App14
+comp|native|libredacted109|17.14.19.35741|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir78/dir67/libredacted109.dll|15240|1791839091|App14
+comp|native|libredacted110|17.0.37502.0|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir79/libredacted110.Dll|181088|1791839097|App14
+comp|native|libredacted111|5.0.20.51904|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir81/libredacted111.dll|71048|1791839101|App14
+comp|native|libredacted112|17.1400.26.30806|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir81/dir66/libredacted112.dll|15672|1791839101|App14
+comp|native|libredacted113|2.21.27.643|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir81/dir72/libredacted113.dll|28728|1791839101|App14
+comp|native|libredacted114|17.1400.26.30806|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir82/dir83/dir84/libredacted114.dll|24376|1791839101|App14
+comp|native|libredacted115|17.1400.25.11701|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir85/dir86/dir61/libredacted115.dll|15392|1791839102|App14
+comp|native|libredacted116|17.0.33617.297|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir85/libredacted116.dll|22416|1791839102|App14
+comp|native|libredacted117|4.6.26011.1|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir85/dir87/libredacted117.dll|28624|1791839102|App14
+comp|native|libredacted118|17.1400.25.11701|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir85/dir87/dir63/libredacted118.dll|16928|1791839102|App14
+comp|native|libredacted119|17.700.23.20404|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir85/dir84/libredacted119.dll|16320|1791839102|App14
+gap|C:/Program Files/App2/dir12/dir13|permission_denied
+coverage|partial|slices=1|prior_gaps=0|consistency=single_pass
+[result_status] CONSTRAINED / PARTIAL / windows:components:dir_unreadable
+
+== action=python
+status|python|unsupported|windows:planned
+[result_status] UNAVAILABLE / UNKNOWN / windows:planned
+
+== action=node
+status|node|unsupported|windows:planned
+[result_status] UNAVAILABLE / UNKNOWN / windows:planned
+
+== action=sweep
+status|sweep|supported|-
+status|java|constrained|windows:components:dir_unreadable
+status|python|unsupported|windows:planned
+status|node|unsupported|windows:planned
+status|native|constrained|windows:components:dir_unreadable
+comp|java|jarredacted1|21.0.9|manifest|C:/Program Files/App1/dir1/java/jre/lib/jarredacted1.jar|110123|1761488996|App1
+comp|java|jarredacted120|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir5/jarredacted120.jar|3922|1763361440|App1
+comp|java|jarredacted121|1.1.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted121.jar|105606|1763361440|App1
+comp|java|jarredacted122|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted122.jar|5909|1763361440|App1
+comp|java|jarredacted123|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted123.jar|20169|1763361440|App1
+comp|java|jarredacted124|1.1.108.cl251220251120-1334|filename|C:/Program Files/App1/dir1/web/lib/jarredacted124.jar|2050286|1765287332|App1
+comp|native|libredacted125|6.6.3.0|pe|C:/Program Files/App4/dir14/dir14/libredacted125.dll|1967824|1748255122|App4
+comp|native|libredacted126|6.6.3.0|pe|C:/Program Files/App4/dir14/dir14/plugins/dir88/libredacted126.dll|33488|1748255568|App4
+comp|native|libredacted127|10.0.26100.3037|pe|C:/Program Files/App5/dir89/dir90/libredacted127.dll|118784|1741164295|App5
+comp|native|libredacted128|0.20.6.0|pe|C:/Program Files/App6/dir19/bin/libredacted128.dll|92520|1787237738|App6
+comp|native|libredacted129|8.14.0.60815|pe|C:/Program Files/App6/dir19/dir20/dir21/libredacted129.dll|19776|1787237738|App6
+comp|native|libredacted130||unreadable|C:/Program Files/App6/dir22/bin/libredacted130.dll|652490|1787237740|App6
+comp|native|libredacted131||unreadable|C:/Program Files/App6/dir22/lib/dir23/dir24/dir25/dir91/libredacted131.dll|29142|1787237742|App6
+comp|native|libredacted132|9.405.0.26021|pe|C:/Program Files/App1/dir1/bin/libredacted132.dll|113784|1768953600|App1
+comp|native|libredacted133|9.4.5.0|pe|C:/Program Files/App1/dir1/bin/libredacted133.dll|14968|1768953600|App1
+comp|native|libredacted134|9.405.0.26021|pe|C:/Program Files/App1/dir1/dir28/libredacted134.dll|128632|1768953600|App1
+comp|native|libredacted135|10.0.17763.132|pe|C:/Program Files/App1/dir1/java/jre/bin/libredacted135.dll|33208|1761497156|App1
+comp|native|libredacted136|9.405.0.26021|pe|C:/Program Files/App1/dir1/java/dir92/libredacted136.dll|59000|1768953600|App1
+comp|native|libredacted137|21.0.12.1|pe|C:/Program Files/App7/dir29/bin/libredacted137.dll|36152|1786486654|App7
+comp|native|libredacted138|18.0.4.0|pe|C:/Program Files/App8/dir30/lib/libredacted138.dll|32768|1781167804|App8
+comp|native|libredacted139|10.0.26100.1742|pe|C:/Program Files/App9/bin/libredacted139.dll|26152|1792603614|App9
+comp|native|libredacted140|3.0.5.0|pe|C:/Program Files/App10/libredacted140.dll|184648|1793313018|App10
+comp|native|libredacted141|1.8.0.0|pe|C:/Program Files/App10/dir31/libredacted141.dll|21536|1762288730|App10
+comp|native|libredacted142|8.0.23.53103|pe|C:/Program Files/App10/dir31/libredacted142.dll|47376|1698766592|App10
+comp|native|libredacted143|8.0.23.53103|pe|C:/Program Files/App10/dir31/libredacted143.dll|50464|1698764472|App10
+comp|native|libredacted144|17.7496.0.1|pe|C:/Program Files/App2/dir12/dir32/libredacted144.dll|25488|1791883136|App2
+comp|native|libredacted145|10.0.22000.1|pe|C:/Program Files/App15/dir93/dir94/dir95/dir96/dir97/dir98/dir99/libredacted145.dll|159744|1622859486|App15
+comp|native|libredacted146|8.0.3326.52219|pe|C:/Program Files/App12/shared/dir33/dir34/libredacted146.dll|30544|1792716864|App12
+comp|native|libredacted147|8.0.3326.52219|pe|C:/Program Files/App12/shared/dir33/dir34/libredacted147.dll|16680|1792716790|App12
+comp|native|libredacted148|9.0.2226.52218|pe|C:/Program Files/App12/shared/dir33/dir35/libredacted148.dll|2848552|1792714002|App12
+comp|native|libredacted149|9.0.2226.52218|pe|C:/Program Files/App12/shared/dir33/dir35/libredacted149.dll|124752|1792714030|App12
+comp|native|libredacted150|5.12.0.0|pe|C:/Program Files (x86)/App4/dir36/dir37/dir100/dir101/libredacted150.dll|22232|1577869314|App4
+comp|native|libredacted151|10.0.26100.9818|pe|C:/Program Files (x86)/App5/dir39/dir18/libredacted151.dll|1565184|1794373730|App5
+comp|native|libredacted152|158.0.4370.61|pe|C:/Program Files (x86)/App7/dir44/dir45/dir48/dir102/libredacted152.dll|601408|1796266788|App7
+comp|native|libredacted153|3.2.0.0|pe|C:/Program Files (x86)/App7/dir44/dir45/dir46/libredacted153.dll|936800|1796841225|App7
+comp|native|libredacted154|159.0.4402.55|pe|C:/Program Files (x86)/App7/dir47/dir45/dir103/dir104/x86/libredacted154.dll|5923184|1796851729|App7
+comp|native|libredacted155|159.0.4402.55|pe|C:/Program Files (x86)/App7/dir49/dir103/libredacted155.dll|3646832|1796851674|App7
+comp|native|libredacted156|1.3.327.25|pe|C:/Program Files (x86)/App7/dir51/dir52/libredacted156.dll|28000|1797068168|App7
+comp|native|libredacted157|17.0.37411.7|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir105/libredacted157.dll|73056|1791839098|App14
+comp|native|libredacted158|17.14.305.26414|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir60/libredacted158.dll|427360|1791839081|App14
+comp|native|libredacted159|17.14.2099.59265|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir62/dir66/libredacted159.dll|19848|1791839081|App14
+comp|native|libredacted160|17.12.39058.40848|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir65/dir66/libredacted160.dll|24624|1791839089|App14
+comp|native|libredacted161|17.12.39058.40848|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir65/dir67/libredacted161.dll|15808|1791839089|App14
+comp|native|libredacted162|17.14.95.15710|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir68/dir66/libredacted162.dll|16224|1791839089|App14
+comp|native|libredacted163||unreadable|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir68/dir106/dir107/dir108/libredacted163.dll|2615648|1791839089|App14
+comp|native|libredacted104|4.7.15.10044|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir64/dir70/dir71/dir109/libredacted104.dll|15712|1791839089|App14
+comp|native|libredacted164|17.14.35.3079|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir110/dir84/libredacted164.dll|15736|1791839081|App14
+comp|native|libredacted165|6.14.3.1|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir75/dir61/libredacted165.dll|18968|1791838994|App14
+comp|native|libredacted166|6.14.3.1|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir75/dir74/libredacted166.dll|15392|1791838994|App14
+comp|native|libredacted167|6.14.3.1|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir75/dir111/libredacted167.dll|15904|1791838994|App14
+comp|native|libredacted168|17.14.19.35741|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir78/dir67/libredacted168.dll|16776|1791839091|App14
+comp|native|libredacted169|17.0.37502.0|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir112/libredacted169.dll|31584|1791839097|App14
+comp|native|libredacted170|17.12.18.39952|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir81/dir61/libredacted170.dll|23472|1791839101|App14
+comp|native|libredacted171|17.1400.25.11701|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir81/dir74/libredacted171.dll|16456|1791839101|App14
+comp|native|libredacted172|17.1400.25.11701|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir81/dir67/libredacted172.dll|23096|1791839101|App14
+comp|native|libredacted114|17.1400.26.30806|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir82/x64/dir109/libredacted114.dll|22840|1791839101|App14
+comp|native|libredacted173|17.1400.25.11701|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir85/dir86/dir113/libredacted173.dll|15904|1791839102|App14
+comp|native|libredacted174|4.6.25714.1|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir85/dir87/libredacted174.dll|21152|1791839102|App14
+comp|native|libredacted175|17.1400.25.11701|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir85/dir87/dir84/libredacted175.dll|15896|1791839102|App14
+comp|native|libredacted118|17.1400.25.11701|pe|C:/Program Files (x86)/App14/dir53/dir54/dir55/dir56/dir58/dir59/dir80/dir85/dir66/libredacted118.dll|16936|1791839102|App14
+gap|C:/Program Files/App2/dir12/dir13|permission_denied
+coverage|partial|slices=1|prior_gaps=0|consistency=single_pass
+[result_status] CONSTRAINED / PARTIAL / windows:components:dir_unreadable
+
