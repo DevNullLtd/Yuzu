@@ -15,8 +15,14 @@
 %%%   entry's id. The entries of one agent are in admission order when one
 %%%   process admits for that agent at a time, which is how the gateway calls it
 %%%   (the agent's own process).
-%%% - Three bounds, checked in this order: per agent (`agent_full'), node-wide
-%%%   entry count (`queue_full') and node-wide frame bytes (`bytes_full').
+%%% - Four bounds, checked in this order: per agent entry count and per agent
+%%%   frame bytes (both refuse as `agent_full'), node-wide entry count
+%%%   (`queue_full') and node-wide frame bytes (`bytes_full'). The per agent byte
+%%%   bound is derived, not an operator key: max(5 MiB, guardian_hold_max_bytes
+%%%   div 16) (see `agent_bytes_limit/1'). Without it the entry
+%%%   cap alone lets one agent of ~4 MiB frames take the whole byte budget (512 x 4 MiB
+%%%   is 2 GiB) and leave every other agent `bytes_full'; the floor keeps one
+%%%   maximum-size frame admissible whatever the byte budget is.
 %%%   A refusal NEVER evicts or alters a held entry and leaves every counter as it
 %%%   found it. The bounds are reserved with atomic counters before the row is
 %%%   written, so the stored totals never exceed a bound; under concurrent
@@ -48,20 +54,23 @@
 %%% invalid value is logged and replaced by its default):
 %%%   guardian_hold_max            entries, node-wide        250000   (1000 .. 1000000)
 %%%   guardian_hold_max_bytes      frame bytes, node-wide    256 MiB  (1 MiB .. 1 GiB)
+%%%                                when unset, the default is clamped to 0.15 of the
+%%%                                memory limit the memory shedder reads, when that is
+%%%                                known (an explicit value is never clamped)
 %%%   guardian_hold_max_per_agent  entries per agent         512      (16 .. 10000)
 %%%   guardian_hold_ttl_ms         hold time to live         600000   (10000 .. 600000)
 %%%
 %%% Table layout (an `ordered_set', so the lowest sequence number, the oldest held
 %%% entry, is `ets:first/1' and `oldest/0' reads it without copying a frame):
-%%% `{Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts, InFlight}' per entry, `{{agent, AgentId}, Count}' per agent that holds
-%%% entries, and one `{meta, Atomics, Max, MaxBytes, MaxPerAgent, TtlMs}' row.
+%%% `{Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts, InFlight}' per entry, `{{agent, AgentId}, Count, Bytes}' per agent
+%%% that holds entries (both counters move in one atomic update), and one `{meta, Atomics, Max, MaxBytes, MaxPerAgent, TtlMs}' row.
 %%% The atomics hold the node-wide entry count, the byte total and the sequence.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_store).
 
--export([ensure_table/0, delete_table/0, admit/2, admit/3, take/1, release/2, delete/1,
-         scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
+-export([ensure_table/0, ensure_table/1, delete_table/0, admit/2, admit/3, take/1, release/2, delete/1,
+         scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0]).
 
@@ -70,6 +79,15 @@
 -define(DEFAULT_MAX, 250000).
 -define(DEFAULT_MAX_BYTES, 268435456).          %% 256 MiB
 -define(DEFAULT_MAX_PER_AGENT, 512).
+-define(MIN_MAX_BYTES, 1048576).
+%% One agent's share of the byte budget is 1/16 of it, never below 5 MiB: the largest
+%% request the server accepts is 4 MiB (yuzu_gw_upstream), so a frame the forward could
+%% deliver always fits, with 1 MiB of headroom for the frame's own framing.
+-define(AGENT_BYTES_DIVISOR, 16).
+-define(AGENT_BYTES_FLOOR, 5242880).
+%% The default byte budget is at most this fraction of the memory limit, so the hold
+%% cannot alone take the memory the shedder's high-water mark (0.75) is measured from.
+-define(MEMORY_FRACTION, 0.15).
 -define(DEFAULT_TTL_MS, 600000).
 
 -define(I_COUNT, 1).
@@ -94,14 +112,24 @@
 %% later change of the environment has no effect on an existing table.
 -spec ensure_table() -> ok.
 ensure_table() ->
+    ensure_table(fun yuzu_gw_memory_shedder:system_memory_bytes/0).
+
+%% @doc ensure_table/0 with the memory limit read through MemoryFun (the shedder's
+%% own source in production; a stub in tests). It returns the limit in bytes or
+%% `undefined' when none is known, in which case the byte default stays 256 MiB.
+-spec ensure_table(fun(() -> non_neg_integer() | undefined)) -> ok.
+ensure_table(MemoryFun) when is_function(MemoryFun, 0) ->
     case ets:whereis(?TABLE) of
         undefined ->
             ?TABLE = ets:new(?TABLE, [named_table, public, ordered_set, {read_concurrency, true},
                                       {write_concurrency, true}]),
             Atomics = atomics:new(3, [{signed, true}]),
             Max = yuzu_gw_env:env_int(guardian_hold_max, ?DEFAULT_MAX, 1000, 1000000),
-            MaxBytes = yuzu_gw_env:env_int(guardian_hold_max_bytes, ?DEFAULT_MAX_BYTES,
-                                           1048576, 1073741824),
+            Default = default_max_bytes_logged(MemoryFun),
+            %% env_int/4 returns Default for an unset or invalid key, so only a valid
+            %% explicit value escapes the clamp.
+            MaxBytes = yuzu_gw_env:env_int(guardian_hold_max_bytes, Default,
+                                           ?MIN_MAX_BYTES, 1073741824),
             PerAgent = yuzu_gw_env:env_int(guardian_hold_max_per_agent, ?DEFAULT_MAX_PER_AGENT,
                                            16, 10000),
             Ttl = yuzu_gw_env:env_int(guardian_hold_ttl_ms, ?DEFAULT_TTL_MS, 10000, 600000),
@@ -109,6 +137,35 @@ ensure_table() ->
             ok;
         _ ->
             ok
+    end.
+
+%% @doc The byte budget used when the operator sets none, for a memory limit of
+%% MemoryLimit bytes (`undefined' when none is known): 256 MiB, or 0.15 of the limit
+%% when that is smaller, never below the 1 MiB floor of the key's range.
+-spec default_max_bytes(non_neg_integer() | undefined) -> pos_integer().
+default_max_bytes(MemoryLimit) when is_integer(MemoryLimit), MemoryLimit >= 0 ->
+    max(?MIN_MAX_BYTES, min(?DEFAULT_MAX_BYTES, trunc(MemoryLimit * ?MEMORY_FRACTION)));
+default_max_bytes(_Unknown) ->
+    ?DEFAULT_MAX_BYTES.
+
+%% The default for a table being created: only an unset key reaches it (an explicit
+%% value never does, see ensure_table/1), so the info line is logged for a clamped
+%% default only.
+default_max_bytes_logged(MemoryFun) ->
+    Limit = try MemoryFun() catch _:_ -> undefined end,
+    case default_max_bytes(Limit) of
+        ?DEFAULT_MAX_BYTES ->
+            ?DEFAULT_MAX_BYTES;
+        Clamped ->
+            case application:get_env(yuzu_gw, guardian_hold_max_bytes) of
+                undefined ->
+                    logger:info("Guardian hold byte budget clamped to ~b bytes (default ~b): "
+                                "0.15 of the ~b byte memory limit; set guardian_hold_max_bytes "
+                                "to choose another", [Clamped, ?DEFAULT_MAX_BYTES, Limit]);
+                _ ->
+                    ok
+            end,
+            Clamped
     end.
 
 %% @doc Delete the table (a test cleanup; production never deletes it).
@@ -143,23 +200,26 @@ admit(AgentId, Frame, NowMs) when is_integer(NowMs) ->
 do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, NowMs) ->
     Bytes = frame_bytes(Frame),
     AgentKey = {agent, AgentId},
-    AgentN = ets:update_counter(?TABLE, AgentKey, {2, 1}, {AgentKey, 0}),
-    case AgentN > PerAgent of
+    %% The agent's entry count and byte total move in ONE atomic update, so a
+    %% concurrent release never sees one without the other.
+    [AgentN, AgentB] = ets:update_counter(?TABLE, AgentKey, [{2, 1}, {3, Bytes}],
+                                          {AgentKey, 0, 0}),
+    case AgentN > PerAgent orelse AgentB > agent_bytes_limit(MaxBytes) of
         true ->
-            agent_release(AgentId),
+            agent_release(AgentId, Bytes),
             {error, agent_full};
         false ->
             case atomics:add_get(A, ?I_COUNT, 1) > Max of
                 true ->
                     atomics:sub(A, ?I_COUNT, 1),
-                    agent_release(AgentId),
+                    agent_release(AgentId, Bytes),
                     {error, queue_full};
                 false ->
                     case atomics:add_get(A, ?I_BYTES, Bytes) > MaxBytes of
                         true ->
                             atomics:sub(A, ?I_BYTES, Bytes),
                             atomics:sub(A, ?I_COUNT, 1),
-                            agent_release(AgentId),
+                            agent_release(AgentId, Bytes),
                             {error, bytes_full};
                         false ->
                             Seq = atomics:add_get(A, ?I_SEQ, 1),
@@ -199,7 +259,7 @@ delete(Seq) ->
             [{meta, A, _, _, _, _}] = ets:lookup(?TABLE, meta),
             atomics:sub(A, ?I_BYTES, Bytes),
             atomics:sub(A, ?I_COUNT, 1),
-            agent_release(AgentId),
+            agent_release(AgentId, Bytes),
             ok;
         [] ->
             ok
@@ -264,9 +324,22 @@ counts() ->
 -spec agent_count(term()) -> non_neg_integer().
 agent_count(AgentId) ->
     case ets:lookup(?TABLE, {agent, AgentId}) of
-        [{_, N}] -> N;
+        [{_, N, _}] -> N;
         [] -> 0
     end.
+
+%% @doc The frame bytes held for AgentId.
+-spec agent_bytes(term()) -> non_neg_integer().
+agent_bytes(AgentId) ->
+    case ets:lookup(?TABLE, {agent, AgentId}) of
+        [{_, _, B}] -> B;
+        [] -> 0
+    end.
+
+%% @doc One agent's byte bound for a node-wide byte budget of MaxBytes.
+-spec agent_bytes_limit(pos_integer()) -> pos_integer().
+agent_bytes_limit(MaxBytes) ->
+    max(?AGENT_BYTES_FLOOR, MaxBytes div ?AGENT_BYTES_DIVISOR).
 
 %% @doc The bounds in force on the existing table, or the defaults when there is
 %% none.
@@ -310,12 +383,12 @@ row_entry({Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts, InFlight}) ->
     #{seq => Seq, agent => AgentId, frame => Frame, bytes => Bytes,
       admitted_ms => AdmittedMs, attempts => Attempts, in_flight => InFlight}.
 
-%% Give back one unit of the agent's count; remove the row only if it is 0 at
-%% that instant (select_delete is atomic per object, so a concurrent admission
-%% that has already raised it keeps the row).
-agent_release(AgentId) ->
+%% Give back one entry and Bytes of the agent's share; remove the row only if its
+%% count is 0 at that instant (select_delete is atomic per object, so a concurrent
+%% admission that has already raised it keeps the row).
+agent_release(AgentId, Bytes) ->
     AgentKey = {agent, AgentId},
-    case ets:update_counter(?TABLE, AgentKey, {2, -1}, {AgentKey, 1}) of
-        0 -> _ = ets:select_delete(?TABLE, [{{AgentKey, 0}, [], [true]}]), ok;
+    case ets:update_counter(?TABLE, AgentKey, [{2, -1}, {3, -Bytes}], {AgentKey, 1, Bytes}) of
+        [0, _] -> _ = ets:select_delete(?TABLE, [{{AgentKey, 0, '_'}, [], [true]}]), ok;
         _ -> ok
     end.

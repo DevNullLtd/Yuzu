@@ -101,6 +101,14 @@ guardian_forward_test_() ->
        {timeout, 30, fun terminate_keeps_the_table/0}},
       {"guardian_forward_max_inflight can only lower the limit",
        {timeout, 30, fun max_inflight_only_lowers/0}},
+      {"CH-5: one agent of large frames is refused by its byte share, the others are accepted",
+       {timeout, 30, fun byte_hog_is_refused_others_accepted/0}},
+      {"qe-2: the real encoder refuses a request over 4 MiB and accepts one at the bound",
+       {timeout, 30, fun encode_request_size_bound/0}},
+      {"qe-2: an oversized frame through the real encode path is lost as rejected on attempt 1",
+       {timeout, 30, fun oversized_frame_is_rejected_through_the_real_encoder/0}},
+      {"a result that reached the mailbox behind the deadline timer is used, not counted as a timeout",
+       {timeout, 30, fun late_result_beats_the_deadline/0}},
       {"reserved_streams stays 61", fun reserved_streams_is_61/0},
       {"the classification of every result shape", fun classification/0}
      ]}.
@@ -144,6 +152,7 @@ cleanup(#{owner := Owner, handler := Id}) ->
     catch ets:delete(?CNT),
     persistent_term:erase({?MODULE, behavior}),
     persistent_term:erase({?MODULE, other}),
+    persistent_term:erase({?MODULE, encode}),
     ok.
 
 new_tables() ->
@@ -188,7 +197,7 @@ restart_upstream(Env) ->
 
 %% The mocked client. A Guardian forward goes to the test's behaviour fun (called in
 %% the worker); every other RPC (a proxied registration) to the "other" fun.
-mock_unary(_Metadata, Path, Request, _Def, Opts) ->
+mock_unary(_Metadata, Path, Request, Def, Opts) ->
     case binary:match(Path, <<"ForwardGuardianMessage">>) of
         nomatch ->
             (persistent_term:get({?MODULE, other}))();
@@ -197,6 +206,12 @@ mock_unary(_Metadata, Path, Request, _Def, Opts) ->
             N = ets:update_counter(?CNT, calls, 1),
     true = ets:insert(?CNT, {last_timeout, maps:get(timeout, Opts)}),
             true = ets:insert(?CALLS, {N, Agent, Frame}),
+            %% A test that sets `encode' runs the request through the REAL marshal fun
+            %% (the one do_rpc_planned gives the client), as grpcbox does before sending.
+            case persistent_term:get({?MODULE, encode}, false) of
+                true  -> _ = (maps:get(marshal, Def))(Request), ok;
+                false -> ok
+            end,
             (persistent_term:get({?MODULE, behavior}))(N, Agent, Frame)
     end.
 
@@ -773,6 +788,106 @@ refusals_are_lost_not_accepted() ->
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b1">>, Big),
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b2">>, Big),
     ?assertEqual(1, c(forward_lost, bytes_full)).
+
+%% CH-5 (sec-1 fairness): with the breaker open nothing drains, so the hold fills. One
+%% agent of 1 MiB frames takes only its own byte share (1/16 of the budget, never below
+%% 5 MiB); ten agents of small frames are all accepted; every refusal is agent_full and
+%% the counters balance.
+byte_hog_is_refused_others_accepted() ->
+    yuzu_gw_guardian_store:delete_table(),
+    application:set_env(yuzu_gw, guardian_hold_max_bytes, 100 * 1048576),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    trip_open(),
+    Hog = <<"agent-hog">>,
+    Big = #{plugin => <<"__guard__">>, action => <<"event">>,
+            payload => binary:copy(<<0>>, 1048576)},
+    Share = yuzu_gw_guardian_store:agent_bytes_limit(100 * 1048576),
+    Fit = Share div yuzu_gw_guardian_store:frame_bytes(Big),
+    ?assert(Fit >= 5),
+    ?assert(Fit < 512),
+    [ok = yuzu_gw_upstream:forward_guardian_message(Hog, Big) || _ <- lists:seq(1, Fit + 4)],
+    Others = [agent(I) || I <- lists:seq(1, 10)],
+    [fwd(A, 1) || A <- Others],
+    barrier(),
+    ?assertEqual(Fit + 10, c(forward_accepted)),
+    ?assertEqual(4, c(forward_lost, agent_full)),
+    ?assertEqual(0, c(forward_lost, bytes_full)),
+    ?assertEqual(0, c(forward_lost, queue_full)),
+    ?assertEqual(Fit, yuzu_gw_guardian_store:agent_count(Hog)),
+    ?assert(yuzu_gw_guardian_store:agent_bytes(Hog) =< Share),
+    ?assertEqual([1 || _ <- Others], [yuzu_gw_guardian_store:agent_count(A) || A <- Others]),
+    ?assertEqual(Fit + 10, held()),
+    ?assertEqual(0, calls()),
+    assert_balanced().
+
+%% qe-2: the bound is on the encoded request, measured by the real encode_request/2.
+encode_request_size_bound() ->
+    Type = 'yuzu.gateway.v1.ForwardGuardianRequest',
+    Max = 4194304,
+    Req = fun(N) -> #{agent_id => <<"agent-1">>,
+                      response => #{plugin => <<"__guard__">>, action => <<"event">>,
+                                    payload => binary:copy(<<0>>, N)}} end,
+    Size = fun(N) -> byte_size(gateway_pb:encode_msg(Req(N), Type)) end,
+    %% the largest payload whose request still fits, found on the real encoder
+    N0 = lists:last([N || N <- lists:seq(Max - 64, Max), Size(N) =< Max]),
+    ?assertEqual(Max, Size(N0)),
+    ?assertEqual(Max, byte_size(yuzu_gw_upstream:encode_request(Req(N0), Type))),
+    ?assertError({yuzu_gw_local_encode_failed, error, request_too_large},
+                 yuzu_gw_upstream:encode_request(Req(N0 + 1), Type)),
+    ?assert(byte_size(yuzu_gw_upstream:encode_request(Req(N0 - 100), Type)) < Max).
+
+%% qe-2: an oversized frame is admitted (it is under the agent's byte share), runs the
+%% real encoder in the worker, and ends as lost{rejected} after ONE attempt; one just
+%% under the bound reaches the client and is delivered.
+oversized_frame_is_rejected_through_the_real_encoder() ->
+    persistent_term:put({?MODULE, encode}, true),
+    Over = #{plugin => <<"__guard__">>, action => <<"event">>,
+             payload => binary:copy(<<0>>, 4194304 + 1)},
+    ok = yuzu_gw_upstream:forward_guardian_message(agent(1), Over),
+    await(fun() -> c(forward_lost, rejected) =:= 1 end),
+    ?assertEqual(1, calls()),
+    ?assertEqual(0, c(forward_retried)),
+    ?assertEqual(0, held()),
+    Under = #{plugin => <<"__guard__">>, action => <<"event">>,
+              payload => binary:copy(<<0>>, 4194304 - 1024)},
+    ok = yuzu_gw_upstream:forward_guardian_message(agent(2), Under),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    ?assertEqual(2, calls()),
+    ?assertEqual(1, c(forward_lost, rejected)),
+    assert_balanced().
+
+%% Round 1 edge: the worker's answer can arrive after the deadline message and before
+%% the handler runs. The upstream is suspended past the deadline, the worker is
+%% released (its result lands behind the timer message), then the upstream resumes: the
+%% result is used, so the send is delivered and never counted as a timeout.
+late_result_beats_the_deadline() ->
+    application:set_env(yuzu_gw, upstream_rpc_timeout_ms, 100),
+    block_workers(),
+    fwd(agent(1), 1),
+    {W, _} = entered(),
+    barrier(),
+    Up = whereis(yuzu_gw_upstream),
+    ok = sys:suspend(Up),
+    try
+        %% 100 ms + the 2 s margin: the timer message arrives while suspended
+        await(fun() -> mailbox_has(Up, fun({timeout, _, {guardian_deadline, _}}) -> true;
+                                          (_) -> false end) end),
+        release(W, acked()),
+        await(fun() -> mailbox_has(Up, fun({guardian_result, _, _}) -> true;
+                                          (_) -> false end) end)
+    after
+        ok = sys:resume(Up)
+    end,
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    barrier(),
+    ?assertEqual(0, c(forward_retried, timeout)),
+    ?assertEqual(1, calls()),
+    ?assertEqual(0, held()),
+    assert_balanced().
+
+mailbox_has(Pid, Pred) ->
+    {messages, Msgs} = process_info(Pid, messages),
+    lists:any(Pred, Msgs).
 
 unavailable_without_a_table() ->
     yuzu_gw_guardian_store:delete_table(),

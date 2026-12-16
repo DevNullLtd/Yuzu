@@ -2669,6 +2669,13 @@ a retry, and counts every event it gives up on, by reason.
   on every attempt ends as `lost{reason="crashed"}` after its attempt limit, not as a crash loop.
 - **Full store.** An event that does not fit is refused and counted lost (`queue_full`,
   `bytes_full` or `agent_full`) at the moment of arrival. A held event is never evicted to make room.
+  `agent_full` means this agent holds as many events as `guardian_hold_max_per_agent` or as many
+  bytes as its share of `guardian_hold_max_bytes` (1/16, at least 5 MiB), so one agent sending large
+  frames cannot take the whole byte budget from the others.
+- **Byte budget on a small container.** When `guardian_hold_max_bytes` is not set and the gateway can
+  read a memory limit (the same one the memory shedder uses: the smaller of host memory and the cgroup
+  limit), the default is the smaller of 256 MiB and 0.15 of that limit, and the gateway logs one info
+  line with both numbers when it clamps. A value you set yourself is never clamped.
 
 Optional application environment keys of `yuzu_gw`, with the valid range of each (there is no
 environment variable and no shipped `sys.config` entry; the defaults apply when a key is not set):
@@ -2676,8 +2683,8 @@ environment variable and no shipped `sys.config` entry; the defaults apply when 
 | Key | Default | Valid range | Meaning |
 |---|---|---|---|
 | `guardian_hold_max` | 250,000 | 1,000 to 1,000,000 | Held events for the whole node |
-| `guardian_hold_max_bytes` | 256 MiB | 1 MiB to 1 GiB | Bytes held for the whole node, counted as the full size of each stored frame (every field the agent sent, not the payload alone) |
-| `guardian_hold_max_per_agent` | 512 | 16 to 10,000 | Held events for one agent |
+| `guardian_hold_max_bytes` | 256 MiB, or 0.15 of the gateway's memory limit when that is smaller (see below) | 1 MiB to 1 GiB | Bytes held for the whole node, counted as the full size of each stored frame (every field the agent sent, not the payload alone). One agent may hold at most 1/16 of it, never less than 5 MiB, whatever its entry count: an agent past that share is refused as `agent_full` |
+| `guardian_hold_max_per_agent` | 512 | 16 to 10,000 | Held events for one agent (an agent also has the byte share described above; either bound refuses as `agent_full`) |
 | `guardian_hold_ttl_ms` | 600,000 (10 minutes) | 10,000 to 600,000 | How long an event may stay held before it ends as `lost{reason="ttl"}` |
 | `guardian_forward_max_inflight` | 50 | 1 to 50 | Forwards in flight; it can only lower the limit, so the 61 streams set aside for the lanes that take no permit do not change |
 

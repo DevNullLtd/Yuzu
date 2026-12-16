@@ -1032,7 +1032,7 @@ metric_specs() ->
             {name, yuzu_gw_guardian_forward_lost_total},
             {labels, [reason]},
             {help, "Guardian forwards the gateway gave up on, by reason: queue_full, "
-                   "bytes_full, agent_full and unavailable (refused at admission, never "
+                   "bytes_full, agent_full (one agent's entries or its share of the bytes) and unavailable (refused at admission, never "
                    "accepted), ttl (held too long), attempts (the server answered an "
                    "error 8 times), rejected (the server says the request is wrong), "
                    "crashed (the send's worker died, or this process restarted with the send in "

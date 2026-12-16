@@ -16,9 +16,15 @@
 %% Run Fun with a fresh table whose bounds come from Env (a proplist of the
 %% application keys); every other bound is its default.
 with_store(Env, Fun) ->
+    %% No memory limit known: the byte default is the fixed 256 MiB, whatever box this
+    %% runs on.
+    with_store(Env, fun() -> undefined end, Fun).
+
+%% As with_store/2 with the memory limit the table sees given by MemFun.
+with_store(Env, MemFun, Fun) ->
     ok = yuzu_gw_guardian_store:delete_table(),
     [application:set_env(yuzu_gw, K, V) || {K, V} <- Env],
-    ok = yuzu_gw_guardian_store:ensure_table(),
+    ok = yuzu_gw_guardian_store:ensure_table(MemFun),
     try Fun()
     after
         yuzu_gw_guardian_store:delete_table(),
@@ -426,3 +432,185 @@ oldest_idle_skips_an_entry_in_flight_test() ->
 oldest_idle_without_a_table_is_none_test() ->
     ok = yuzu_gw_guardian_store:delete_table(),
     ?assertEqual(none, yuzu_gw_guardian_store:oldest_idle()).
+
+%%--------------------------------------------------------------------
+%% Per-agent byte share (sec-1 fairness)
+%%--------------------------------------------------------------------
+
+agent_byte_share_is_derived_test() ->
+    MiB = 1048576,
+    %% 1/16 of the budget, never below 5 MiB
+    ?assertEqual(16 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(256 * MiB)),
+    ?assertEqual(5 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(16 * MiB)),
+    ?assertEqual(5 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(1 * MiB)),
+    ?assertEqual(64 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(1024 * MiB)).
+
+one_agent_cannot_take_the_byte_budget_test() ->
+    MiB = 1048576,
+    with_store([{guardian_hold_max_bytes, 100 * MiB}], fun() ->
+        Share = yuzu_gw_guardian_store:agent_bytes_limit(100 * MiB),
+        Big = frame_of_size(MiB),
+        Fit = Share div fb(Big),
+        Seqs = [admit_ok(<<"hog">>, Big) || _ <- lists:seq(1, Fit)],
+        Before = yuzu_gw_guardian_store:counts(),
+        ?assertEqual({error, agent_full}, yuzu_gw_guardian_store:admit(<<"hog">>, Big, 0)),
+        %% a refusal leaves every counter and every entry as it found them
+        ?assertEqual(Before, yuzu_gw_guardian_store:counts()),
+        ?assertEqual(Fit, yuzu_gw_guardian_store:agent_count(<<"hog">>)),
+        ?assertEqual(Fit * fb(Big), yuzu_gw_guardian_store:agent_bytes(<<"hog">>)),
+        ?assertEqual(Seqs, [maps:get(seq, E) || E <- yuzu_gw_guardian_store:scan()]),
+        %% another agent still has room, then the hog's share frees as its entries go
+        _ = admit_ok(<<"other">>, Big),
+        ok = yuzu_gw_guardian_store:delete(hd(Seqs)),
+        _ = admit_ok(<<"hog">>, Big),
+        [ok = yuzu_gw_guardian_store:delete(S) || S <- tl(Seqs)],
+        ?assertEqual(fb(Big), yuzu_gw_guardian_store:agent_bytes(<<"hog">>))
+    end).
+
+a_frame_over_the_share_floor_is_still_admissible_alone_test() ->
+    %% budget 1 MiB: the share floor (5 MiB) keeps a 4 MiB frame admissible for the
+    %% agent; the node bound then decides
+    with_store([{guardian_hold_max_bytes, 1048576}], fun() ->
+        ?assertEqual({error, bytes_full},
+                     yuzu_gw_guardian_store:admit(<<"a">>, frame_of_size(4194304), 0)),
+        ?assertEqual(0, yuzu_gw_guardian_store:agent_count(<<"a">>)),
+        ?assertEqual(0, yuzu_gw_guardian_store:agent_bytes(<<"a">>))
+    end).
+
+agent_row_is_gone_when_the_agent_holds_nothing_test() ->
+    with_store([], fun() ->
+        S = admit_ok(<<"a">>, frame(1)),
+        ?assertEqual([{{agent, <<"a">>}, 1, fb(frame(1))}], ets:lookup(yuzu_gw_guardian_hold, {agent, <<"a">>})),
+        ok = yuzu_gw_guardian_store:delete(S),
+        ?assertEqual([], ets:lookup(yuzu_gw_guardian_hold, {agent, <<"a">>}))
+    end).
+
+%%--------------------------------------------------------------------
+%% Concurrent admission (qe-3)
+%%--------------------------------------------------------------------
+
+%% Offer Per frames from each of N processes (Agent(I) names process I's agent) and
+%% return {Accepted, Refused}: lists of Result per offer.
+offer_concurrently(N, Per, AgentOf, FrameOf) ->
+    Parent = self(),
+    Pids = [spawn_link(fun() ->
+                Rs = [yuzu_gw_guardian_store:admit(AgentOf(I), FrameOf(I, J), 0)
+                      || J <- lists:seq(1, Per)],
+                Parent ! {done, self(), Rs}
+            end) || I <- lists:seq(1, N)],
+    lists:append([receive {done, P, Rs} -> Rs after 30000 -> error(timeout) end || P <- Pids]).
+
+assert_balanced_totals(Results, Reason) ->
+    Accepted = [S || {ok, S} <- Results],
+    Refused = [R || {error, R} <- Results],
+    ?assertEqual(length(Results), length(Accepted) + length(Refused)),
+    ?assert(lists:all(fun(R) -> R =:= Reason end, Refused)),
+    %% every accepted entry is held once, and the totals are exactly theirs
+    Held = yuzu_gw_guardian_store:scan(),
+    ?assertEqual(lists:sort(Accepted), lists:sort([maps:get(seq, E) || E <- Held])),
+    ?assertEqual(length(Accepted), maps:get(count, yuzu_gw_guardian_store:counts())),
+    ?assertEqual(lists:sum([maps:get(bytes, E) || E <- Held]),
+                 maps:get(bytes, yuzu_gw_guardian_store:counts())),
+    Accepted.
+
+concurrent_admitters_at_the_node_byte_cap_test() ->
+    with_store([{guardian_hold_max_bytes, 1048576}], fun() ->
+        Frame = frame_of_size(100 * 1024),
+        Results = offer_concurrently(20, 10, fun(I) -> {agent, I} end, fun(_, _) -> Frame end),
+        Accepted = assert_balanced_totals(Results, bytes_full),
+        ?assert(length(Accepted) >= 1),
+        ?assert(maps:get(bytes, yuzu_gw_guardian_store:counts()) =< 1048576),
+        ?assert(length(Accepted) * fb(Frame) =< 1048576)
+    end).
+
+concurrent_admitters_at_the_node_entry_cap_test() ->
+    with_store([{guardian_hold_max, 1000}], fun() ->
+        Results = offer_concurrently(20, 100, fun(I) -> {agent, I} end,
+                                     fun(I, J) -> frame(I * 1000 + J) end),
+        Accepted = assert_balanced_totals(Results, queue_full),
+        ?assert(length(Accepted) =< 1000),
+        ?assert(length(Accepted) >= 900)
+    end).
+
+concurrent_admitters_at_the_per_agent_entry_cap_test() ->
+    with_store([{guardian_hold_max_per_agent, 16}], fun() ->
+        Results = offer_concurrently(8, 10, fun(_) -> same end,
+                                     fun(I, J) -> frame(I * 100 + J) end),
+        Accepted = assert_balanced_totals(Results, agent_full),
+        ?assert(length(Accepted) =< 16),
+        ?assert(length(Accepted) >= 1),
+        ?assertEqual(length(Accepted), yuzu_gw_guardian_store:agent_count(same))
+    end).
+
+concurrent_admitters_at_the_per_agent_byte_cap_test() ->
+    MiB = 1048576,
+    with_store([{guardian_hold_max_bytes, 100 * MiB}], fun() ->
+        Share = yuzu_gw_guardian_store:agent_bytes_limit(100 * MiB),
+        Frame = frame_of_size(MiB),
+        Results = offer_concurrently(8, 4, fun(_) -> same end, fun(_, _) -> Frame end),
+        Accepted = assert_balanced_totals(Results, agent_full),
+        ?assert(length(Accepted) >= 1),
+        ?assert(yuzu_gw_guardian_store:agent_bytes(same) =< Share),
+        ?assertEqual(length(Accepted) * fb(Frame), yuzu_gw_guardian_store:agent_bytes(same))
+    end).
+
+concurrent_admit_and_delete_leave_no_agent_row_test() ->
+    with_store([], fun() ->
+        Results = offer_concurrently(8, 20, fun(I) -> {agent, I rem 2} end,
+                                     fun(I, J) -> frame(I * 100 + J) end),
+        [ok = yuzu_gw_guardian_store:delete(S) || {ok, S} <- Results],
+        ?assertEqual(#{count => 0, bytes => 0}, yuzu_gw_guardian_store:counts()),
+        ?assertEqual([], [R || {{agent, _}, _, _} = R <- ets:tab2list(yuzu_gw_guardian_hold)])
+    end).
+
+%%--------------------------------------------------------------------
+%% The byte default follows the memory limit (sre-2)
+%%--------------------------------------------------------------------
+
+default_byte_budget_for_a_memory_limit_test() ->
+    MiB = 1048576,
+    ?assertEqual(256 * MiB, yuzu_gw_guardian_store:default_max_bytes(undefined)),
+    ?assertEqual(256 * MiB, yuzu_gw_guardian_store:default_max_bytes(64 * 1024 * MiB)),
+    %% 0.15 of 1 GiB is below 256 MiB
+    ?assertEqual(trunc(1024 * MiB * 0.15), yuzu_gw_guardian_store:default_max_bytes(1024 * MiB)),
+    %% 0.15 of 1700 MiB is 255 MiB; of 1800 MiB, 270 MiB, so 256 MiB
+    ?assertEqual(trunc(1700 * MiB * 0.15), yuzu_gw_guardian_store:default_max_bytes(1700 * MiB)),
+    ?assertEqual(256 * MiB, yuzu_gw_guardian_store:default_max_bytes(1800 * MiB)),
+    %% never below the range floor of the key
+    ?assertEqual(MiB, yuzu_gw_guardian_store:default_max_bytes(MiB)),
+    ?assertEqual(MiB, yuzu_gw_guardian_store:default_max_bytes(0)).
+
+table_without_a_known_memory_limit_keeps_256_mib_test() ->
+    with_store([], fun() -> undefined end, fun() ->
+        ?assertEqual(268435456, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end),
+    %% a limit that cannot be read is no limit
+    with_store([], fun() -> error(boom) end, fun() ->
+        ?assertEqual(268435456, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end).
+
+table_with_a_small_memory_limit_is_clamped_test() ->
+    MiB = 1048576,
+    with_store([], fun() -> 1024 * MiB end, fun() ->
+        ?assertEqual(trunc(1024 * MiB * 0.15), maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end),
+    %% a roomy host is not clamped
+    with_store([], fun() -> 32 * 1024 * MiB end, fun() ->
+        ?assertEqual(256 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end).
+
+an_explicit_byte_budget_is_never_clamped_test() ->
+    MiB = 1048576,
+    with_store([{guardian_hold_max_bytes, 200 * MiB}], fun() -> 512 * MiB end, fun() ->
+        ?assertEqual(200 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end),
+    %% an explicit value of exactly the default is explicit too
+    with_store([{guardian_hold_max_bytes, 256 * MiB}], fun() -> 512 * MiB end, fun() ->
+        ?assertEqual(256 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end).
+
+an_invalid_byte_budget_falls_back_to_the_clamped_default_test() ->
+    MiB = 1048576,
+    with_store([{guardian_hold_max_bytes, 12}], fun() -> 1024 * MiB end, fun() ->
+        ?assertEqual(trunc(1024 * MiB * 0.15), maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end).

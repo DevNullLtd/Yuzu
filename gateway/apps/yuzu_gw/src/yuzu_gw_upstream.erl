@@ -537,6 +537,7 @@
 -export([endpoint_states/0, avoid_set/0, endpoint_labels/0]).
 -export([do_rpc/6, take_probe_token/2, last_gasp_plan/1, notify_call_mode/2]).  %% for testing (the failover and avoid rules of one call; the probe token)
 -export([classify_guardian_result/1]).  %% for testing (how a Guardian forward's result decides its entry)
+-export([encode_request/2]).  %% for testing (the request size bound, on the real encoder)
 -export([classify_tls_error/1]).  %% for testing (R-3 TLS-error classifier)
 -export([call_timeout/0]).        %% for testing (upstream_call_timeout_ms validation)
 %% The streams the lanes other than the permit pools can hold open on the
@@ -2285,30 +2286,31 @@ handle_info({guardian_result, Pid, Result}, #state{guardian_pids = GPids} = Stat
     %% A Guardian forward worker's answer, sent before it exits (so ahead of its
     %% DOWN). It decides the entry's fate and moves no breaker.
     case maps:find(Pid, GPids) of
-        {ok, {AgentId, Seq, Attempts, false, TRef}} ->
+        {ok, {_AgentId, _Seq, _Attempts, false, TRef}} = Found ->
             _ = erlang:cancel_timer(TRef),
-            Before = notify_counts(State),
-            State1 = guardian_outcome(AgentId, Seq, Attempts, Result, State),
-            Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true, TRef}},
-            {noreply, report_notify_counts(Before, settle(State1#state{guardian_pids = Marked}))};
+            {noreply, guardian_answered(Pid, Found, Result, State)};
         _ ->
             {noreply, State}
     end;
 %% The gateway's deadline on a worker ran out: the worker is killed and the send is
 %% classed as a timeout (held again, the drain window halves). Its exit, which frees
 %% its slot, follows as an 'EXIT' with the entry already answered. A worker that
-%% answered first is already marked and is left alone.
+%% answered first is already marked and is left alone. A result that the worker sent
+%% just before the deadline and that is still in the mailbox is used instead of the
+%% timeout: the send finished, and a timeout would count it as failed.
 handle_info({timeout, TRef, {guardian_deadline, Pid}}, #state{guardian_pids = GPids} = State) ->
     case maps:find(Pid, GPids) of
-        {ok, {AgentId, Seq, Attempts, false, TRef}} ->
+        {ok, {AgentId, _Seq, _Attempts, false, TRef}} = Found ->
             exit(Pid, kill),
-            logger:warning("Guardian forward worker for ~s passed its deadline and was killed",
-                           [yuzu_gw_env:log_text(AgentId)]),
-            Before = notify_counts(State),
-            Result = {error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, <<"gateway deadline">>}},
-            State1 = guardian_outcome(AgentId, Seq, Attempts, Result, State),
-            Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true, TRef}},
-            {noreply, report_notify_counts(Before, settle(State1#state{guardian_pids = Marked}))};
+            receive
+                {guardian_result, Pid, Late} ->
+                    {noreply, guardian_answered(Pid, Found, Late, State)}
+            after 0 ->
+                logger:warning("Guardian forward worker for ~s passed its deadline and was killed",
+                               [yuzu_gw_env:log_text(AgentId)]),
+                Result = {error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, <<"gateway deadline">>}},
+                {noreply, guardian_answered(Pid, Found, Result, State)}
+            end;
         _ ->
             {noreply, State}
     end;
@@ -4217,6 +4219,14 @@ guardian_arm_timer(Due, Now, #state{gtimer = Timer} = State) ->
             Ref = erlang:start_timer(max(1, Due - Now), self(), guardian_due),
             State#state{gtimer = {Due, Ref}}
     end.
+
+%% Settle a worker's entry with Result and mark the worker answered (its exit, which
+%% frees its slot, follows).
+guardian_answered(Pid, {ok, {AgentId, Seq, Attempts, false, TRef}}, Result, State) ->
+    Before = notify_counts(State),
+    State1 = guardian_outcome(AgentId, Seq, Attempts, Result, State),
+    Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true, TRef}},
+    report_notify_counts(Before, settle(State1#state{guardian_pids = Marked})).
 
 %% One send on its own monitored worker. The call shape is the one a forward always
 %% had: never a probe, never failed over, so it feeds no breaker. The worker reports
