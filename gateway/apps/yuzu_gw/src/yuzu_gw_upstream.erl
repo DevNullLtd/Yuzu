@@ -52,8 +52,10 @@
 %%%   worker calls do_rpc with probe false and failover none, and its result goes
 %%%   to this process as {guardian_result, Pid, Result}, which is classified here
 %%%   and never given to record_result/3. The result decides the entry's fate:
-%%%     acknowledged (or an OK with no acknowledged field)  delivered, deleted
-%%%     OK with acknowledged=false                          held again; TTL only
+%%%     OK with acknowledged=true                           delivered, deleted
+%%%     OK with acknowledged=false, or the field absent     held again; TTL only
+%%%       (the decoder reads an absent field as false, so only a test double can
+%%%       reach the classifier with no field; every server success path must set it)
 %%%     a request fault (is_request_fault/1) or a local
 %%%       encode error                                      lost, reason rejected
 %%%     unanswered (refused, lost connection, timeout,
@@ -65,9 +67,13 @@
 %%%     worker died without a result                        held again once, then
 %%%       lost (crashed); a restart of this process counts an entry that was in
 %%%       flight as the same kind of end
+%%%     worker past its deadline (upstream_rpc_timeout_ms   killed, held again as a
+%%%       plus a 2 s margin, kept by a timer here)            timeout
+%%%   Every worker is linked to this process, so none outlives it: a kill of this
+%%%   process takes them down, and a restart then recovers their entries.
 %%%   An entry older than guardian_hold_ttl_ms ends as lost (ttl), at dequeue and by
-%%%   a once a second sweep, so an outage does not keep the table full of expired
-%%%   events. The drain window starts at guardian_forward_max_inflight (50, never
+%%%   a once a second sweep (which skips an entry still in flight, and goes on past
+%%%   it), so an outage does not keep the table full of expired events. The drain window starts at guardian_forward_max_inflight (50, never
 %%%   above the compile-time cap), is halved when the server answers
 %%%   acknowledged=false or a send times out, and grows by one per delivered result,
 %%%   so a retry burst does not hold the server's connection pool saturated.
@@ -564,6 +570,10 @@
 -define(GUARDIAN_HEALTHY_WINDOW_MS, 30000).
 -define(GUARDIAN_CRASH_LIMIT, 2).
 -define(GUARDIAN_SWEEP_BATCH, 1000).
+%% The gateway's own deadline on a Guardian worker: the RPC timeout plus this margin.
+%% The client is trusted to answer within the timeout, but a worker that does not
+%% would hold a drain slot and its agent's FIFO for ever, so this process kills it.
+-define(GUARDIAN_DEADLINE_MARGIN_MS, 2000).
 %% yuzu_gw_heartbeat_buffer sends its BatchHeartbeat chunks one after another.
 -define(HEARTBEAT_FLUSH_STREAMS, 1).
 %% A proxied call gun refused locally (too_many_streams: the connection is at
@@ -970,7 +980,8 @@
     %% MAX_GUARDIAN_INFLIGHT): pid => {AgentId, Seq, StoredAttempts, Reported}.
     %% Reported is true once the worker's result was handled; a DOWN of a worker that
     %% never reported is a crash. Never a frame: those stay in the hold table.
-    guardian_pids   :: #{pid() => {binary(), pos_integer(), non_neg_integer(), boolean()}},
+    guardian_pids   :: #{pid() => {binary(), pos_integer(), non_neg_integer(), boolean(),
+                                   reference()}},
     %% HA WS-4 4.1 — the trust-zone/region cluster id this gateway belongs to
     %% (agents are pinned to one cluster, ADR-2002 §7). Stamped onto every
     %% StreamStatusNotification so the server's routing directory can record
@@ -2092,6 +2103,22 @@ handle_info(last_gasp_deadline, #state{mode = flushing} = State) ->
 handle_info(last_gasp_deadline, State) ->
     {noreply, State};
 
+%% A Guardian worker is linked to this process (so it cannot outlive it), and exits
+%% are trapped: its end arrives here, once, as its only notice. One that ended with no
+%% result is held again once and then given up (guardian_worker_died/4); one already
+%% answered (or killed at its deadline) only frees its slot.
+handle_info({'EXIT', Pid, _Reason}, #state{guardian_pids = GPids} = State)
+  when is_map_key(Pid, GPids) ->
+    Before = notify_counts(State),
+    {{AgentId, Seq, Attempts, Reported, TRef}, GPids1} = maps:take(Pid, GPids),
+    _ = erlang:cancel_timer(TRef),
+    State0 = State#state{guardian_pids = GPids1},
+    State1 = case Reported of
+                 false -> guardian_worker_died(AgentId, Seq, Attempts, State0);
+                 true  -> State0
+             end,
+    {noreply, report_notify_counts(Before, settle(State1))};
+
 %% Exits are trapped (see init/1) only so terminate/2 runs; an exit signal is
 %% otherwise obeyed as if it were not trapped. The regulator is this process's
 %% own: if it goes, this process goes, and the supervisor restarts both. A
@@ -2258,24 +2285,40 @@ handle_info({guardian_result, Pid, Result}, #state{guardian_pids = GPids} = Stat
     %% A Guardian forward worker's answer, sent before it exits (so ahead of its
     %% DOWN). It decides the entry's fate and moves no breaker.
     case maps:find(Pid, GPids) of
-        {ok, {AgentId, Seq, Attempts, false}} ->
+        {ok, {AgentId, Seq, Attempts, false, TRef}} ->
+            _ = erlang:cancel_timer(TRef),
             Before = notify_counts(State),
             State1 = guardian_outcome(AgentId, Seq, Attempts, Result, State),
-            Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true}},
+            Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true, TRef}},
             {noreply, report_notify_counts(Before, settle(State1#state{guardian_pids = Marked}))};
         _ ->
             {noreply, State}
     end;
-handle_info({'DOWN', _MonRef, process, Pid, _Reason},
-            #state{notify_pids = Pids, guardian_pids = GPids} = State) ->
-    %% A finished notify OR guardian-forward worker. Remove from whichever set
-    %% holds it (maps:remove on an absent key is a no-op, so both are safe). A
-    %% notify worker that died before reporting crashed (or was killed): its
-    %% event is lost and counted (`crashed'), not given back, because a payload
-    %% that crashes the worker would crash every retry. A guardian worker that died
-    %% before reporting is held again once and then given up (guardian_worker_died/2).
-    %% A freed notify slot is refilled from the pending store at once, and a replay
-    %% held back for notify headroom may continue.
+%% The gateway's deadline on a worker ran out: the worker is killed and the send is
+%% classed as a timeout (held again, the drain window halves). Its exit, which frees
+%% its slot, follows as an 'EXIT' with the entry already answered. A worker that
+%% answered first is already marked and is left alone.
+handle_info({timeout, TRef, {guardian_deadline, Pid}}, #state{guardian_pids = GPids} = State) ->
+    case maps:find(Pid, GPids) of
+        {ok, {AgentId, Seq, Attempts, false, TRef}} ->
+            exit(Pid, kill),
+            logger:warning("Guardian forward worker for ~s passed its deadline and was killed",
+                           [yuzu_gw_env:log_text(AgentId)]),
+            Before = notify_counts(State),
+            Result = {error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, <<"gateway deadline">>}},
+            State1 = guardian_outcome(AgentId, Seq, Attempts, Result, State),
+            Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true, TRef}},
+            {noreply, report_notify_counts(Before, settle(State1#state{guardian_pids = Marked}))};
+        _ ->
+            {noreply, State}
+    end;
+handle_info({'DOWN', _MonRef, process, Pid, _Reason}, #state{notify_pids = Pids} = State) ->
+    %% A finished notify worker (a Guardian worker is linked, not monitored: see its
+    %% 'EXIT' clause). A notify worker that died before reporting crashed (or was
+    %% killed): its event is lost and counted (`crashed'), not given back, because a
+    %% payload that crashes the worker would crash every retry. A freed notify slot is
+    %% refilled from the pending store at once, and a replay held back for notify
+    %% headroom may continue.
     Before = notify_counts(State),
     State0 = case maps:find(Pid, Pids) of
                  {ok, {Key, Class, _Event, _Gen}} ->
@@ -2286,14 +2329,7 @@ handle_info({'DOWN', _MonRef, process, Pid, _Reason},
                  _ ->
                      State
              end,
-    State00 = case maps:find(Pid, GPids) of
-                  {ok, {GAgent, GSeq, GAttempts, false}} ->
-                      guardian_worker_died(GAgent, GSeq, GAttempts, State0);
-                  _ ->
-                      State0
-              end,
-    State1 = forget_unacked_pid(Pid, State00#state{notify_pids = maps:remove(Pid, Pids),
-                                                   guardian_pids = maps:remove(Pid, GPids)}),
+    State1 = forget_unacked_pid(Pid, State0#state{notify_pids = maps:remove(Pid, Pids)}),
     {noreply, report_notify_counts(Before, settle(State1))};
 
 %% The backoff of a held Guardian forward ended: only the timer the state still
@@ -2565,11 +2601,19 @@ terminate(_Reason, #state{notify_pending = Pending, notify_pids = Pids} = State)
                                "not sent", [Lost])
     end,
     log_held_guardian(),
+    kill_guardian_workers(State),
     stop_regulator(),
     ok;
 terminate(_Reason, _State) ->
     log_held_guardian(),
     stop_regulator(),
+    ok.
+
+%% A worker is linked, so an abnormal stop takes it down already; this covers a stop
+%% with reason `normal', which a link does not carry. Its entry stays marked in
+%% flight in the table, and a restart sends it again.
+kill_guardian_workers(#state{guardian_pids = GPids}) ->
+    _ = [exit(Pid, kill) || Pid <- maps:keys(GPids)],
     ok.
 
 %% Held Guardian forwards are not counted lost here: they live in the table the
@@ -4180,14 +4224,21 @@ guardian_arm_timer(Due, Now, #state{gtimer = Timer} = State) ->
 %% message carries the result only, never the frame.
 spawn_guardian(AgentId, Seq, Attempts, Frame, #state{guardian_pids = GPids} = State) ->
     Server = self(),
-    {Pid, _MonRef} = spawn_monitor(fun() ->
+    Timeout = rpc_timeout(),
+    %% Linked, so the worker dies with this process (a kill included, which no
+    %% terminate/2 sees): none outlives it to send again beside the recovery. Exits
+    %% are trapped, so its own death arrives as an 'EXIT' message. The gateway also
+    %% bounds it: the deadline timer kills a worker that overruns the RPC timeout.
+    Pid = spawn_link(fun() ->
         Request = #{agent_id => AgentId, response => Frame},
         {Result, _Info} = do_rpc('ForwardGuardianMessage', Request, guardian,
-                                 #{}, ?DEFAULT_RPC_TIMEOUT_MS,
+                                 #{}, Timeout,
                                  #{probe => false, failover => none}),
         Server ! {guardian_result, self(), Result}
     end),
-    State#state{guardian_pids = GPids#{Pid => {AgentId, Seq, Attempts, false}}}.
+    TRef = erlang:start_timer(Timeout + ?GUARDIAN_DEADLINE_MARGIN_MS, Server,
+                              {guardian_deadline, Pid}),
+    State#state{guardian_pids = GPids#{Pid => {AgentId, Seq, Attempts, false, TRef}}}.
 
 %% How a Guardian forward's result decides its entry (the module doc's table):
 %%   delivered              the server took it
@@ -4317,13 +4368,14 @@ guardian_lost(AgentId, Seq, Reason, State) ->
     guardian_leave(AgentId, Seq, retired, State).
 
 %% Expire entries that outlived the TTL, oldest first, at most Left of them. An entry
-%% in flight stops the sweep: its result is still to come, and the next dequeue or
-%% sweep sees it. An entry the index does not know yet (its wake-up has not been
-%% handled) is deleted and counted all the same; the wake-up then finds it gone.
+%% in flight is skipped, not a place to stop: its result (or its worker's deadline)
+%% is still to come, and the entries behind it expire meanwhile. An entry the index
+%% does not know yet (its wake-up has not been handled) is deleted and counted all
+%% the same; the wake-up then finds it gone.
 guardian_sweep(_Now, 0, State) ->
     State;
 guardian_sweep(Now, Left, #state{gq = Q, gfails = Fails} = State) ->
-    case yuzu_gw_guardian_store:oldest() of
+    case yuzu_gw_guardian_store:oldest_idle() of
         none ->
             State;
         {Seq, _AgentId, Admitted, _InFlight} ->

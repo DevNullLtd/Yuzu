@@ -2646,21 +2646,26 @@ a retry, and counts every event it gives up on, by reason.
   `acknowledged` field of `false` is retried after a delay per agent that starts at 500 ms and doubles
   to 15 s, each delay multiplied by a random factor between 0.5 and 1.0. An answer that says the
   request itself is bad, and a request the gateway cannot encode, are not retried: they end as
-  `lost{reason="rejected"}`.
+  `lost{reason="rejected"}`. An answer that omits `acknowledged` reads as `false` and is retried; a
+  server that stores a forward must answer `acknowledged=true`.
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a timeout, a stream limit, an unacknowledged
   answer). After 8 answered errors that are not request faults (for example `INTERNAL`), counted only
   while the node delivered some other forward in the last 30 seconds, the event ends as
   `lost{reason="attempts"}`. A send worker that dies without a result is retried once, then the event
-  ends as `lost{reason="crashed"}`.
+  ends as `lost{reason="crashed"}`; an upstream restart with the send in flight counts toward the
+  same limit of two. A send gets the `upstream_rpc_timeout_ms` the other calls get; a worker still
+  out two seconds after that is killed by the gateway and the event is held again as a timeout. A
+  worker never outlives the upstream process, so a restart does not leave a send running beside the
+  recovered one.
 - **Drain window.** The number of forwards in flight starts at `guardian_forward_max_inflight`
   (50), is halved when the server answers a forward as unacknowledged or a forward times out, and grows by
   one for each delivered result, up to that limit. This keeps a retry burst from holding the
   server's connection pool saturated when several gateways drain at once.
 - **A restart of the upstream process loses nothing.** The held events live in a table owned by the
   gateway's supervisor, not in the upstream process. When that process is restarted it rebuilds its
-  queues from the table, puts events that were in flight back with their attempt count raised by
-  one, and counts them in `yuzu_gw_guardian_forward_recovered_total`. A frame that crashes the process
+  queues from the table, indexes every held event again (those that were in flight get their attempt
+  count raised by one) and counts each in `yuzu_gw_guardian_forward_recovered_total`. A frame that crashes the process
   on every attempt ends as `lost{reason="crashed"}` after its attempt limit, not as a crash loop.
 - **Full store.** An event that does not fit is refused and counted lost (`queue_full`,
   `bytes_full` or `agent_full`) at the moment of arrival. A held event is never evicted to make room.
@@ -6190,7 +6195,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_delivered_total` | counter | Held forwards the server answered as delivered, and removed from the store. Created at 0 |
 | `yuzu_gw_guardian_forward_retried_total` | counter | Sends that failed and were held again, by `reason` (`transport`, `timeout`, `status`, `unacknowledged`, `stream_limit`, `crashed`; all created at 0) |
 | `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on, by `reason` (`queue_full`, `bytes_full`, `agent_full`, `unavailable`, `ttl`, `attempts`, `rejected`, `crashed`; all created at 0). Any increase means a Guardian event did not reach the server. See "Guardian forward hold" |
-| `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards put back in a queue after the upstream process restarted. Created at 0 |
+| `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards indexed again after the upstream process restarted, in flight or not. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Superseded by `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now |
 | `yuzu_gw_guardian_forward_held_bytes` | gauge | Bytes held now (the full size of each held frame) |

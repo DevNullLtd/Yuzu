@@ -1035,13 +1035,15 @@ metric_specs() ->
                    "bytes_full, agent_full and unavailable (refused at admission, never "
                    "accepted), ttl (held too long), attempts (the server answered an "
                    "error 8 times), rejected (the server says the request is wrong), "
-                   "crashed (the send's worker died twice). Any increase means a "
+                   "crashed (the send's worker died, or this process restarted with the send in "
+                   "flight, twice over). Any increase means a "
                    "Guardian event did not reach the server"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_recovered_total},
             {labels, []},
-            {help, "Held Guardian forwards indexed again after the upstream process "
-                   "restarted (the hold table survives it)"}]},
+            {help, "Guardian forwards indexed again after the upstream process "
+                   "restarted, whether or not their send was in flight (the hold table "
+                   "survives it)"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_dropped_total},
             {labels, [reason]},

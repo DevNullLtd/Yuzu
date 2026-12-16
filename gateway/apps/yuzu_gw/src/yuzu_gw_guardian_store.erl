@@ -61,7 +61,7 @@
 -module(yuzu_gw_guardian_store).
 
 -export([ensure_table/0, delete_table/0, admit/2, admit/3, take/1, release/2, delete/1,
-         scan/0, oldest/0, counts/0, agent_count/1, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
+         scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0]).
 
@@ -232,6 +232,20 @@ oldest() ->
             end;
         _ ->
             none
+    catch
+        error:badarg -> none
+    end.
+
+%% @doc The oldest held entry that is NOT in flight, same shape as oldest/0 (the
+%% in-flight field is always false). For the TTL sweep: an entry whose send is still
+%% out is skipped, not a place to stop, so one hung send cannot hold back the expiry
+%% of every entry behind it.
+-spec oldest_idle() -> none | {pos_integer(), term(), integer(), false}.
+oldest_idle() ->
+    try ets:select(?TABLE, [{{'$1', '$2', '_', '_', '$3', '_', false},
+                             [{is_integer, '$1'}], [{{'$1', '$2', '$3', false}}]}], 1) of
+        {[Entry], _Continuation} -> Entry;
+        _                        -> none
     catch
         error:badarg -> none
     end.

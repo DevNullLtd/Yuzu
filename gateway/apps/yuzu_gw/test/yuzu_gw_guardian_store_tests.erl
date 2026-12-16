@@ -409,3 +409,20 @@ oldest_is_the_lowest_sequence_without_the_frame_test() ->
 oldest_without_a_table_is_none_test() ->
     ok = yuzu_gw_guardian_store:delete_table(),
     ?assertEqual(none, yuzu_gw_guardian_store:oldest()).
+
+oldest_idle_skips_an_entry_in_flight_test() ->
+    with_store([], fun() ->
+        ?assertEqual(none, yuzu_gw_guardian_store:oldest_idle()),
+        {ok, S1} = yuzu_gw_guardian_store:admit(a, frame(1), 100),
+        {ok, S2} = yuzu_gw_guardian_store:admit(b, frame(2), 200),
+        ?assertEqual({S1, a, 100, false}, yuzu_gw_guardian_store:oldest_idle()),
+        {ok, _} = yuzu_gw_guardian_store:take(S1),
+        ?assertEqual({S1, a, 100, true}, yuzu_gw_guardian_store:oldest()),
+        ?assertEqual({S2, b, 200, false}, yuzu_gw_guardian_store:oldest_idle()),
+        {ok, _} = yuzu_gw_guardian_store:take(S2),
+        ?assertEqual(none, yuzu_gw_guardian_store:oldest_idle())
+    end).
+
+oldest_idle_without_a_table_is_none_test() ->
+    ok = yuzu_gw_guardian_store:delete_table(),
+    ?assertEqual(none, yuzu_gw_guardian_store:oldest_idle()).

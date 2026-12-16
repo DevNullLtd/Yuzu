@@ -28,7 +28,7 @@
 -define(KEYS, [circuit_breaker_failure_threshold, circuit_breaker_reset_timeout_ms,
                circuit_breaker_max_reset_timeout_ms, guardian_forward_max_inflight,
                guardian_hold_max, guardian_hold_max_bytes, guardian_hold_max_per_agent,
-               guardian_hold_ttl_ms, upstream_idle_probe]).
+               guardian_hold_ttl_ms, upstream_idle_probe, upstream_rpc_timeout_ms]).
 -define(EVENTS, [forward_accepted, forward_delivered, forward_retried, forward_lost,
                  forward_recovered, forward_held, forward_dropped]).
 %% Mirror of yuzu_gw_upstream's ?GUARDIAN_ANSWERED_LIMIT and ?MAX_GUARDIAN_INFLIGHT.
@@ -65,6 +65,12 @@ guardian_forward_test_() ->
        {timeout, 60, fun answered_errors_hit_the_attempt_limit_only_when_healthy/0}},
       {"answered errors with nothing delivering never reach the attempt limit",
        {timeout, 60, fun answered_errors_in_an_outage_have_no_limit/0}},
+      {"a send uses the configured upstream_rpc_timeout_ms, not the fixed default",
+       {timeout, 30, fun send_uses_the_configured_rpc_timeout/0}},
+      {"a kill of the upstream process leaves no Guardian worker alive, and none beyond the window",
+       {timeout, 60, fun upstream_kill_leaves_no_worker/0}},
+      {"a worker past the gateway deadline is killed and held again, and the sweep goes past it",
+       {timeout, 60, fun hung_worker_is_killed_and_the_sweep_goes_on/0}},
       {"a worker that dies without a result is held once, then lost as crashed",
        {timeout, 30, fun worker_death_then_crashed/0}},
       {"an entry older than the TTL ends as ttl at dequeue",
@@ -182,13 +188,14 @@ restart_upstream(Env) ->
 
 %% The mocked client. A Guardian forward goes to the test's behaviour fun (called in
 %% the worker); every other RPC (a proxied registration) to the "other" fun.
-mock_unary(_Metadata, Path, Request, _Def, _Opts) ->
+mock_unary(_Metadata, Path, Request, _Def, Opts) ->
     case binary:match(Path, <<"ForwardGuardianMessage">>) of
         nomatch ->
             (persistent_term:get({?MODULE, other}))();
         _ ->
             #{agent_id := Agent, response := Frame} = Request,
             N = ets:update_counter(?CNT, calls, 1),
+    true = ets:insert(?CNT, {last_timeout, maps:get(timeout, Opts)}),
             true = ets:insert(?CALLS, {N, Agent, Frame}),
             (persistent_term:get({?MODULE, behavior}))(N, Agent, Frame)
     end.
@@ -547,6 +554,82 @@ worker_death_then_crashed() ->
     await(fun() -> c(forward_lost, crashed) =:= 1 end),
     await(fun() -> held() =:= 0 end),
     ?assertEqual(2, calls()),
+    assert_balanced().
+
+%% CH-4 (UP-4): the timeout the client is given is upstream_rpc_timeout_ms, as for the
+%% proxied calls, not the fixed 5000 ms.
+send_uses_the_configured_rpc_timeout() ->
+    fwd(agent(1), 1),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    ?assertEqual(5000, ets:lookup_element(?CNT, last_timeout, 2)),
+    application:set_env(yuzu_gw, upstream_rpc_timeout_ms, 15000),
+    fwd(agent(2), 2),
+    await(fun() -> c(forward_delivered) =:= 2 end),
+    ?assertEqual(15000, ets:lookup_element(?CNT, last_timeout, 2)).
+
+%% CH-3 (UP-5): workers are linked to the upstream process, so killing it (which runs no
+%% terminate/2) leaves none of them alive, twice over, and the number alive never
+%% exceeds the window. An entry in flight at both kills is given up as crashed.
+upstream_kill_leaves_no_worker() ->
+    restart_upstream([{guardian_forward_max_inflight, 4}]),
+    block_workers(),
+    [fwd(agent(I), I) || I <- lists:seq(1, 10)],
+    Gen1 = [W || {W, _} <- [entered() || _ <- lists:seq(1, 4)]],
+    barrier(),
+    ?assertEqual(4, map_size(up_get(guardian_pids))),
+    kill_upstream(),
+    await(fun() -> lists:all(fun(W) -> not is_process_alive(W) end, Gen1) end),
+    start_upstream(),
+    Gen2 = [W || {W, _} <- [entered() || _ <- lists:seq(1, 4)]],
+    barrier(),
+    ?assertEqual(4, map_size(up_get(guardian_pids))),
+    ?assertEqual([], [W || W <- Gen1, is_process_alive(W)]),
+    ?assert(length([W || W <- Gen1 ++ Gen2, is_process_alive(W)]) =< 4),
+    kill_upstream(),
+    await(fun() -> lists:all(fun(W) -> not is_process_alive(W) end, Gen1 ++ Gen2) end),
+    behave(fun(_, _, _) -> acked() end),
+    start_upstream(),
+    await(fun() -> held() =:= 0 end),
+    ?assertEqual(10, c(forward_delivered) + c(forward_lost, crashed)),
+    ?assert(c(forward_lost, crashed) >= 1),
+    assert_balanced().
+
+kill_upstream() ->
+    exit(whereis(yuzu_gw_upstream), kill),
+    await(fun() -> whereis(yuzu_gw_upstream) =:= undefined end).
+
+%% CH-2b (UP-10): a send whose RPC never returns is killed at the gateway's deadline
+%% (the RPC timeout plus 2 s) and held again as a timeout, and the expiry sweep does not
+%% stop at it: the entries behind it still end as ttl.
+hung_worker_is_killed_and_the_sweep_goes_on() ->
+    application:set_env(yuzu_gw, upstream_rpc_timeout_ms, 100),
+    block_workers(),
+    fwd(agent(1), 1),
+    {W, _} = entered(),
+    barrier(),
+    trip_open(),
+    Ttl = yuzu_gw_guardian_store:ttl_ms(),
+    Old = erlang:monotonic_time(millisecond) - Ttl - 1000,
+    %% the hung send's own entry is past the TTL too: it is the oldest and in flight
+    [#{seq := Seq1}] = yuzu_gw_guardian_store:scan(),
+    true = ets:update_element(yuzu_gw_guardian_hold, Seq1, {5, Old}),
+    [begin
+         {ok, S} = yuzu_gw_guardian_store:admit(agent(I), frame(I), Old),
+         telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+         gen_server:cast(yuzu_gw_upstream, {guardian_wake, S, agent(I)})
+     end || I <- [2, 3]],
+    barrier(),
+    yuzu_gw_upstream ! guardian_tick,
+    await(fun() -> c(forward_lost, ttl) =:= 2 end),
+    ?assert(is_process_alive(W)),
+    ?assertEqual(1, held()),
+    %% the deadline: the worker is killed, the send counts as a timeout
+    await(fun() -> not is_process_alive(W) end),
+    await(fun() -> c(forward_retried, timeout) =:= 1 end),
+    await(fun() -> map_size(up_get(guardian_pids)) =:= 0 end),
+    yuzu_gw_upstream ! guardian_tick,
+    await(fun() -> c(forward_lost, ttl) =:= 3 end),
+    await(fun() -> held() =:= 0 end),
     assert_balanced().
 
 ttl_at_dequeue() ->
