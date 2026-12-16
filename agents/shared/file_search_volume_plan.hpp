@@ -695,10 +695,12 @@ struct NetworkSpelling {
             u.prune.push_back(n.path);
             u.network.push_back(n.path);
             // The other spelling can be a local directory of its own (a share at /mnt/x and the Data volume's mnt/x),
-            // so the tree that skips it says so, unless the share's own row already stands for both: always for a
-            // root-relative spelling, for a Data one only through a verified firmlink.
+            // so the tree that skips it says so (a Data spelling is in the Data volume's tree alone), unless the share's
+            // own row already stands for both: always for a root-relative spelling, for a Data one only through a
+            // verified firmlink.
             const std::string listed{yuzu::shared::detail::without_trailing_separators(n.mount->mount_point)};
             if (!n.alias || (in(listed, "/System/Volumes") && !in(listed, detail::kMacosDataVolume)) ||
+                (in(n.path, detail::kMacosDataVolume) && !in(u.walk_root, detail::kMacosDataVolume)) ||
                 std::ranges::any_of(by_point, [&](const auto& other) { // another tree or row holds it
                     return strictly_in(other.first, u.walk_root) && in(n.path, other.first);
                 }) ||
