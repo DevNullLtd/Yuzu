@@ -44,7 +44,7 @@ CHECK 5 (mutation request). Every `ExecutionMutationRequest` constructed under s
   from `execution_owner_key(` in the same handler, and a `.username` is never assigned from an owner.
 CHECK 6 (raw-username guards). Every handler (the innermost lambda, or an MCP `if (tool_name == ...)`
   block) that BINDS an owner key to a variable or ternary also carries a `username.empty()` guard on
-  the RAW username, never replaced by a check on the key. The thirteen such handlers are frozen by route
+  the RAW username, never replaced by a check on the key. The fourteen such handlers are frozen by route
   path or tool name. The eleven handlers that only use the key inertly (`.owns(`, a predicate argument,
   `.owner =`) need no guard by design (an empty key owns nothing) and are frozen as a second set.
 CHECK 7 (the key type). `execution_owner_key` is DEFINED exactly once under server/, its body tests
@@ -244,6 +244,8 @@ SCOPE_CALLS: dict[tuple[str, str, str, tuple[str, ...]], tuple[int, str]] = {
     (_SRC + "mcp_server.cpp", "get_children_checked", "scope_arg",
      (_CONF,)):
         (1, "MCP get_execution_children"),
+    (_SRC + "mcp_server.cpp", "get_targets_checked", "scope_arg", (_CONF,)):
+        (1, "MCP get_execution_targets"),
     (_SRC + "mcp_server.cpp", "query_executions_checked", "query_scope",
      ("confined_list_scope(owner,service_scoped?gate.scope:unrestricted)",)):
         (1, "MCP list_executions: the sanctioned scope form (service-scoped sessions engage the "
@@ -285,6 +287,7 @@ BOUND_OWNER_KEYS.update({
     (_SRC + "rest_api_v1.cpp", "/api/v1/executions/([A-Za-z0-9_-]{1,128})/children"): 1,
     (_SRC + "rest_api_v1.cpp", "/api/v1/executions/([A-Za-z0-9_-]{1,128})/targets"): 1,
     (_SRC + "mcp_server.cpp", "get_execution_children"): 1,
+    (_SRC + "mcp_server.cpp", "get_execution_targets"): 1,
     (_SRC + "mcp_server.cpp", "list_executions"): 1,
     (_SRC + "workflow_routes.cpp", "/fragments/executions"): 1,
 })

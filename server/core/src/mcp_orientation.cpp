@@ -77,8 +77,9 @@ constexpr std::string_view kResponses[] = {"query_responses", "aggregate_respons
 // #2146 batch B: cancel_execution and record_execution_rerun join the family - same securable
 // pair (Execution:Execute) as dispatch, but tracker-record-only: neither sends anything to a device.
 constexpr std::string_view kExecutionsAudit[] = {"get_execution_status", "get_execution_children",
-                                                 "list_executions", "query_audit_log",
-                                                 "cancel_execution", "record_execution_rerun"};
+                                                 "get_execution_targets", "list_executions",
+                                                 "query_audit_log", "cancel_execution",
+                                                 "record_execution_rerun"};
 constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_tables",
                                            "get_agent_inventory", "query_installed_software",
                                            "query_software_licenses", "get_agent_app_usage",
