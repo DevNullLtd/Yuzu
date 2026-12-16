@@ -420,20 +420,20 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
 /// (a certificate it did not return has none) and `sign.format` is `format` (`authenticode`, `macho` or `catalogue`). Offsets
 /// are the blob's own (0): the reader adds the blob's place in the file, so one certificate held by two signatures of a file is
 /// two occurrences. ONE BUDGET, EACH CERTIFICATE ADMITTED ONCE: the walker admits every certificate it takes on `budget`, the
-/// outer set first; the outer set is then listed with those charges counted (parse_pkcs7_der's `charged`), and a certificate
-/// of it the walker did not take (a blob the strict walk refuses, or a refusal of the budget) is admitted there. The walker
-/// and the lister can count the outer set apart, so the assembled list is held to the charges once more: a certificate past
-/// their count is admitted there, and at a refusal it and every one after it are dropped. The cap is therefore the budget's
-/// `resource_exhausted`, and no certificate stands in the output that the budget did not admit.
+/// outer set first; the outer set is then listed with the bytes of those admissions (parse_pkcs7_der's `admitted`), and a
+/// certificate of it the walker did not take (one of indefinite length, or a refusal of the budget) is admitted there. The
+/// cap is therefore the budget's `resource_exhausted`, and no certificate stands in the output that the budget did not admit.
 /// Completeness: a walk that ended at the depth or signer-info bound is `partial|walk_budget`, one that met a malformed part
 /// `partial|format_unsupported`, and the certificates found are reported in both; a walk the budget ended (its cap on
 /// certificates or on nested reads, the action's stop, or an allocation failure) is `partial` with the budget's reason and
 /// reports what it found; a blob neither input reads is `partial|unreadable_file`. The SignedData is read and never verified.
 [[nodiscard]] inline cd::ParsedFile signed_data_objects(std::string_view blob, std::string_view format, shc::Budget& budget) {
     cd::ParsedFile out;
-    const std::size_t before = budget.objects();
     const cms::Roles roles = cms::signer_roles(as_bytes(blob), budget);
-    std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob, 0, budget, budget.objects() - before);
+    std::unordered_multiset<std::string_view> admitted;
+    for (const auto der : roles.admitted)
+        admitted.insert(bytes_view(der));
+    std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob, 0, budget, 0, std::move(admitted));
     if (!outer && roles.certs.empty() && roles.stop == cms::Stop::malformed) {
         cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
         return out;
@@ -459,13 +459,6 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
         o.offset = 0;
         o.props.push_back(keystore::text_prop(std::string(kSignRoleKey), role_token(rc.role)));
         out.objects.push_back(std::move(o));
-    }
-    // no certificate past the budget's admissions: one the two readers counted apart is admitted here
-    for (std::size_t i = budget.objects() - before; i < out.objects.size(); ++i) {
-        if (!budget.admit_object(out.objects[i].der.size())) {
-            out.objects.erase(out.objects.begin() + static_cast<std::ptrdiff_t>(i), out.objects.end());
-            break;
-        }
     }
     std::size_t index = 0;
     for (cd::FileObject& o : out.objects) {

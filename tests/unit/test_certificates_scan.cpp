@@ -1403,8 +1403,15 @@ TEST_CASE("scan parser: signed_data_objects charges the caller's budget once per
     const auto full = scan::detail::signed_data_objects(blob, "catalogue", three);
     CHECK(full.objects.size() == 3);
     CHECK(three.objects() == 3);
+    const std::size_t leaf_size = raw_of(corpus::kRsaLeafHex).size();
+    const std::size_t ca_size = raw_of(corpus::kRsaCaHex).size();
+    CHECK(three.bytes() == 2 * leaf_size + ca_size);
     CHECK(three.ok());
     CHECK(full.gaps.empty());
+    // a cap of two: the repeat of the leaf needs an admission of its own
+    sc::Budget two = sc::budget_with_cap(2);
+    CHECK(scan::detail::signed_data_objects(blob, "catalogue", two).objects.size() == 2);
+    CHECK(two.bytes() == leaf_size + ca_size);
     // a cap of one: one object, the budget stops at the objects cap and the file says resource_exhausted
     sc::Budget one = sc::budget_with_cap(1);
     const auto cut = scan::detail::signed_data_objects(blob, "catalogue", one);
@@ -1436,12 +1443,17 @@ TEST_CASE("scan parser: a signature never gives more certificates than the budge
                                                sg::tlv(0x31, sg::Bytes{})}));
     const sg::Bytes whole = sg::sequence(sg::cat({sg::oid("1.2.840.113549.1.7.2"), sg::tlv(0xA0, sd)}));
     const std::string blob(whole.begin(), whole.end());
-    // the control: with room for both, both are delivered
+    // the control: with room for both, both are delivered and each is charged its own octets
     sc::Budget room = sc::budget_with_cap(2);
     CHECK(scan::detail::signed_data_objects(blob, "catalogue", room).objects.size() == 2);
+    CHECK(room.bytes() == leaf.size() + ca.size());
+    // one admission: the CA, which the walker admits, is the certificate delivered
     sc::Budget one = sc::budget_with_cap(1);
     const auto got = scan::detail::signed_data_objects(blob, "catalogue", one);
-    REQUIRE(got.objects.size() <= one.objects());
+    REQUIRE(got.objects.size() == 1);
+    CHECK(std::ranges::equal(got.objects[0].der.view(), std::span(reinterpret_cast<const unsigned char*>(ca.data()), ca.size())));
+    CHECK(one.objects() == 1);
+    CHECK(one.bytes() == ca.size());
     CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
 }
 

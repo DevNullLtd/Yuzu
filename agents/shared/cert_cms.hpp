@@ -357,9 +357,11 @@ inline void note(Stop& stop, Stop why) noexcept {
 /// (Stop::count), and a refusal of the budget, which ends the level where it stands with what was read (Stop::budget):
 /// every certificate is one object admitted by the budget, so the cap on certificates is the budget's and holds over
 /// every nested level. A non-empty `wanted` is the one encapsulated content type the caller reads: another type is
-/// nullopt before the certificate set, so none of its certificates is admitted.
+/// nullopt before the certificate set, so none of its certificates is admitted. A non-null `admitted` receives the bytes of
+/// each certificate the budget admits, one entry per admission, and keeps them when the level reads as nullopt.
 [[nodiscard]] inline std::optional<SignedData> read_level(Bytes der, Budget& budget, Stop* lenient = nullptr,
-                                                          std::string_view wanted = {}) {
+                                                          std::string_view wanted = {},
+                                                          std::vector<Bytes>* admitted = nullptr) {
     // true when the caller keeps what was read through the fault (and the reason is noted); false when it may not.
     const auto fault = [lenient, &budget](Stop why) {
         if (lenient == nullptr)
@@ -454,6 +456,8 @@ inline void note(Stop& stop, Stop why) noexcept {
                     break;
                 }
                 out.certificates.push_back(whole(der, *c));
+                if (admitted != nullptr)
+                    admitted->push_back(out.certificates.back());
             } else if (c->cls == d::kContext) { // an attribute certificate or another choice: not a certificate
                 (void)fault(Stop::malformed);
             } else if (!fault(Stop::malformed)) {
@@ -551,6 +555,7 @@ struct RoledCert {
 struct Roles {
     std::vector<RoledCert> certs;
     Stop stop{Stop::none}; ///< why the walk stopped short, when it did
+    std::vector<std::span<const unsigned char>> admitted{}; ///< the bytes of each admission of the walk, a repeat included
 };
 
 namespace detail {
@@ -726,6 +731,7 @@ struct Walk {
     std::vector<RoledCert> certs;
     std::unordered_map<std::string_view, std::size_t> seen; ///< the bytes of each certificate of `certs`, by index
     Stop stop{Stop::none};
+    std::vector<Bytes> admitted{}; ///< see `Roles::admitted`
 
     /// One more certificate: each distinct byte string once, in the order met, with the role that wins. The cap on
     /// certificates is the budget's (`read_level` admits every certificate it takes), so the list never passes it.
@@ -749,7 +755,7 @@ inline void collect_roles(Bytes der, std::size_t depth, bool timestamp, Walk& w)
         note(w.stop, Stop::budget);
         return;
     }
-    const auto sd = read_level(der, w.budget, &w.stop);
+    const auto sd = read_level(der, w.budget, &w.stop, {}, &w.admitted);
     if (!sd) {
         note(w.stop, cause(w.budget, Stop::malformed));
         return;
@@ -797,7 +803,7 @@ inline void collect_roles(Bytes der, std::size_t depth, bool timestamp, Walk& w)
 [[nodiscard]] inline Roles signer_roles(std::span<const unsigned char> der, Budget& budget) try {
     detail::Walk w{budget};
     detail::collect_roles(der, 0, false, w);
-    return {std::move(w.certs), w.stop};
+    return {std::move(w.certs), w.stop, std::move(w.admitted)};
 } catch (...) {
     budget.note_memory();
     return {{}, Stop::failed}; // an allocation failure: the walk is incomplete, and no bound was reached
