@@ -225,7 +225,31 @@ TEST_CASE("imprint fs posix: the boundary plans this device and carries its own 
     }
 }
 
-TEST_CASE("imprint fs posix: a listing or stamp that does not come back is unanswered, never an empty directory",
+TEST_CASE("imprint fs posix: a stamp that does not come back is unanswered, never an unreadable file",
+          "[imprint][fs]") {
+    static std::shared_future<void> gate;
+    std::promise<void> release;
+    gate = release.get_future().share();
+    RealTree t;
+    t.write("a.txt");
+    const auto cancel = std::make_shared<std::atomic<bool>>(true); // a set flag ends the wait after the grace
+    const UnitFs fs = make_unit_fs(t.unit(), cancel);
+    fsw::DirEntry entry;
+    entry.name = "a.txt";
+    entry.type = fsw::DirEntry::Type::file;
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] { gate.wait(); });
+    yuzu::test::must_return_within(60s, "a stalled stamp", [&] {
+        CHECK(fs.stamp(t.walk(t.root), entry).kind == StampAnswer::Kind::unreadable);
+    });
+    yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+    release.set_value();
+    CHECK(fs.unanswered() == Unanswered::timed_out);
+    const UnitFs again = make_unit_fs(t.unit(), nullptr);
+    CHECK(yuzu::test::spin_until(
+        [&] { return again.stamp(t.walk(t.root), entry).kind == StampAnswer::Kind::stamped; }));
+}
+
+TEST_CASE("imprint fs posix: a listing that does not come back is unanswered, never an empty directory",
           "[imprint][fs]") {
     static std::shared_future<void> gate;
     std::promise<void> release;
