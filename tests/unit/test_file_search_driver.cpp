@@ -1,6 +1,6 @@
 /**
  * test_file_search_driver.cpp -- the request parser, the in-memory state and the one-slice driver of the
- * on-demand file search plugin (agents/plugins/file_search/src/file_search_{request,state,driver}.hpp),
+ * on-demand file search plugin (agents/plugins/files/src/file_search_{request,state,driver}.hpp),
  * proven over fakes only: an in-memory tree with a fake clock (MemTree), a mount table parsed from text, a
  * fake bounded runner and fake legs. No real filesystem, process, clock or sleep is used; a "worker that never
  * returns" is a work function the fake runner keeps and never calls or, where it must be inside a call when it

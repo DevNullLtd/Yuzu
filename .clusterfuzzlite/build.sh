@@ -83,7 +83,7 @@ build_target fuzz_session_bridge_wire \
 # name, so this harness needs the two include paths tests/fuzz/meson.build gives it.
 build_target fuzz_file_search_volume_cursor \
   "-I$SRC_DIR/agents/shared" \
-  "-I$SRC_DIR/agents/plugins/file_search/src" \
+  "-I$SRC_DIR/agents/plugins/files/src" \
   "$SRC_DIR/tests/fuzz/fuzz_file_search_volume_cursor.cpp"
 
 build_target fuzz_ntfs_usn \

@@ -4,7 +4,7 @@
 touching the fuzzed compile closure — the parser families under `server/core/src/`
 and `agents/shared/` (the ordered walker, `fs_walk*.hpp`, among them), the components ZIP reader and native-library (ELF and Mach-O) adapter under
 `agents/plugins/components/src/`, and the file_search sources under
-`agents/plugins/file_search/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` (see the
+`agents/plugins/files/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` (see the
 workflow's `paths:`) — and fuzzes **what the PR changed** for a short budget
 (code-change mode, ASan). Findings surface as the workflow's SARIF / crash
 artifacts — file them as issues; don't fix them inside unrelated PRs.

@@ -99,7 +99,7 @@ fuzz_targets = {
     # bare name. Mirror these -I paths in .clusterfuzzlite/build.sh.
     'inc': [include_directories(
       '../../agents/shared',
-      '../../agents/plugins/file_search/src',
+      '../../agents/plugins/files/src',
     )],
   },
   'fuzz_ntfs_usn': {

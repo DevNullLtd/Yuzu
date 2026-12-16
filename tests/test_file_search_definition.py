@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFINITION = REPO_ROOT / "content" / "definitions" / "file_search.yaml"
 FRAGMENT = (REPO_ROOT / "server" / "core" / "src" / "capability_decls"
             / "plugin_action_catalogue_file_search.hpp")
-PLUGIN_SRC = REPO_ROOT / "agents" / "plugins" / "file_search" / "src"
+PLUGIN_SRC = REPO_ROOT / "agents" / "plugins" / "files" / "src"
 SHARED = REPO_ROOT / "agents" / "shared"
 ROW_HEADERS = [PLUGIN_SRC / "file_search_rows.hpp", PLUGIN_SRC / "file_search_extents.hpp",
                SHARED / "file_search_coverage.hpp", SHARED / "file_search_names.hpp"]

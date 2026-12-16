@@ -9,7 +9,7 @@
 
 /// @file plugin_action_catalogue_file_search.hpp
 /// One fragment of the command capability catalogue: `file_search`'s two actions
-/// (`agents/plugins/file_search/src/file_search_plugin.cpp`). Classified by reading the
+/// (`agents/plugins/files/src/file_search_plugin.cpp`). Classified by reading the
 /// implementation.
 ///
 /// `search` is ReadOnly/None -- the plugin never writes, signals or changes a file. It walks the

@@ -77,12 +77,12 @@ tus=(
     agents/core/src/proc_snapshot_read.cpp # the Windows reader behind the process_introspect leg
     agents/core/src/process_detail_read.cpp # the Windows process listing: snapshot walk and the limited-handle facts
     agents/core/src/open_descriptor_read.cpp # the Windows answer (unsupported, no worker) and the portable descriptor model it includes
-    agents/plugins/file_search/src/file_search_plugin.cpp # the Windows descriptor and pin; checks the portable driver, plan and row headers
-    agents/plugins/file_search/src/file_search_shell.cpp # the OS-neutral shell (slot, worker runner, live slice), compiled on every OS
+    agents/plugins/files/src/file_search_plugin.cpp # the Windows descriptor and pin; checks the portable driver, plan and row headers
+    agents/plugins/files/src/file_search_shell.cpp # the OS-neutral shell (slot, worker runner, live slice), compiled on every OS
     agents/plugins/certificates/src/protocols_win.cpp # the Windows shell of the protocols report
     agents/plugins/certificates/src/protocols_reader.cpp # the bounded content read every protocols shell binds
     agents/core/src/win_cert_store_read.cpp # the Windows system-store reads: the page walk and the find by SHA-1 thumbprint
-    agents/plugins/file_search/src/file_search_win.cpp # the Windows leg: volume, handle-relative leg, the two ioctls, name rule, key, profile roots
+    agents/plugins/files/src/file_search_win.cpp # the Windows leg: volume, handle-relative leg, the two ioctls, name rule, key, profile roots
     agents/core/src/confined_fs_win.cpp # the handle-relative primitive the Windows leg stands on (ReparseDirs, open_file_attributes_at, the id class)
     agents/core/src/file_content_read.cpp # the bounded file content read: the shared Windows leg's attribute-only probe, data open and ranged ReadFile
     agents/core/src/dism_bounded_call.cpp
@@ -158,7 +158,7 @@ for tu in "${tus[@]}"; do
     fi
     # file_search's shell includes agent core's device_load_read.hpp (its walker is agents/shared/fs_walk*.hpp).
     case "$tu" in
-        agents/plugins/file_search/*) extra_inc+=(-I agents/core/src) ;;
+        agents/plugins/files/*) extra_inc+=(-I agents/core/src) ;;
     esac
     if grep -lq "libxml/parser.h" "$src_dir"/*.hpp "$src_dir"/*.cpp 2>/dev/null; then
         if [ -z "$libxml2_include" ]; then

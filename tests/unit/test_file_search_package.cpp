@@ -1,6 +1,6 @@
 /**
  * test_file_search_package.cpp -- the package_files action of the file_search plugin
- * (agents/plugins/file_search/src/file_search_package.hpp), proven over fakes only: a mount table parsed
+ * (agents/plugins/files/src/file_search_package.hpp), proven over fakes only: a mount table parsed
  * from text, a fake database read, a fake probe over a path map, a fake clock and a fake bounded runner.
  * No real filesystem, database, process, clock, thread or sleep is used.
  *

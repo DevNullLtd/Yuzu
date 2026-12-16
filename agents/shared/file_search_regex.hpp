@@ -42,7 +42,7 @@ inline constexpr std::size_t kMaxPatternBytes = 128;
 // OS: the macOS canonicaliser (normalisation and case folding) can expand a name, and the Windows
 // upper-casing sizes its result separately, with nothing checking that it keeps the length. A name
 // either one pushes past this cap is not_evaluated, which the walk records as a `name_too_long` gap
-// (agents/plugins/file_search/src/file_search_driver.hpp), never as a non-match. That gap is the
+// (agents/plugins/files/src/file_search_driver.hpp), never as a non-match. That gap is the
 // intended honest answer, pinned in test_file_search_query.cpp ("A canonicaliser that expands a
 // short name past the cap"); raising the cap only moves where the gap starts.
 inline constexpr std::size_t kMaxCanonicalNameBytes = 4 * 255;

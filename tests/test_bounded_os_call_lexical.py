@@ -63,10 +63,10 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       same open and access-right spellings, since it opens nothing of its own (DuplicateHandle with
       DUPLICATE_SAME_ACCESS);
   (m) no spelling of `read_volume_names` (agents/core/include/yuzu/agent/win_volumes.hpp) in a plugin except
-      file_search/src/file_search_win.cpp, the one caller: the listing of every Windows volume for the all-volumes
+      files/src/file_search_win.cpp, the one caller: the listing of every Windows volume for the all-volumes
       root, which a plugin reaches only through the bounded agent-core function;
   (n) no spelling of `read_macos_firmlinks` (agents/core/include/yuzu/agent/macos_firmlinks_read.hpp) in a plugin
-      except file_search/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
+      except files/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
       search of the root or of every volume search the Data volume once, which a plugin reaches only through the
       bounded agent-core function.
 
@@ -110,9 +110,9 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            # the one consumer of the bounded firmware variable read (ADR-3010 D5: the Secure Boot and MOK sources of `discover` on Linux)
            ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
            # the one consumer of the bounded Windows volume-names listing (the all-volumes root of file_search)
-           ("file_search/src/file_search_win.cpp", "read_volume_names"),
+           ("files/src/file_search_win.cpp", "read_volume_names"),
            # the one consumer of the bounded macOS firmlink read (the all-volumes and root `/` searches on macOS)
-           ("file_search/src/file_search_posix.cpp", "read_macos_firmlinks")}
+           ("files/src/file_search_posix.cpp", "read_macos_firmlinks")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
@@ -122,8 +122,8 @@ GRANDFATHERED = {
     "discovery/src/discovery_plugin.cpp": 1,
     "echo/src/echo_mapdrive_collector.cpp": 1,
     "echo/src/echo_registry_source.cpp": 2,
-    "file_search/src/file_search_shell.cpp": 1,
-    "file_search/src/file_search_win.cpp": 1,
+    "files/src/file_search_shell.cpp": 1,
+    "files/src/file_search_win.cpp": 1,
     "installed_apps/src/installed_apps_pkgdb_read.hpp": 1,
     "ioc/src/ioc_plugin.cpp": 1,
     "power_health/src/power_health_plugin.cpp": 10,
@@ -565,24 +565,24 @@ class BoundedOsCall(unittest.TestCase):
                 self.assert_flagged(other, "names read_efi_variable", edits=self.append(other, line))
 
     def test_selftest_the_volume_names_read_has_one_allowed_caller(self):
-        win = "file_search/src/file_search_win.cpp"
+        win = "files/src/file_search_win.cpp"
         self.assertIn(win, self.srcs)  # else the allowance below is vacuous
         line = "auto r = yuzu::agent::win::read_volume_names(d);"
         self.assertEqual(self.run_gate(edits=self.append(win, line)), [])
         # the same line anywhere else in the plugin tree is the planted second caller
-        for other in ("file_search/src/file_search_posix.cpp", "disk_actions/src/disk_actions_win.cpp"):
+        for other in ("files/src/file_search_posix.cpp", "disk_actions/src/disk_actions_win.cpp"):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_volume_names", edits=self.append(other, line))
-        self.assert_flagged("file_search/src/file_search_win.cpp", "seam for test binaries",
+        self.assert_flagged("files/src/file_search_win.cpp", "seam for test binaries",
                             edits=self.append(win, "auto r = yuzu::agent::win::read_volume_names_for_test(d, l, f);"))
 
     def test_selftest_the_firmlinks_read_has_one_allowed_caller(self):
-        posix = "file_search/src/file_search_posix.cpp"
+        posix = "files/src/file_search_posix.cpp"
         self.assertIn(posix, self.srcs)  # else the allowance below is vacuous
         line = "auto r = yuzu::agent::read_macos_firmlinks(m, d);"
         self.assertEqual(self.run_gate(edits=self.append(posix, line)), [])
         # the same line anywhere else in the plugin tree is the planted second caller
-        for other in ("file_search/src/file_search_win.cpp", "certificates/src/certificates_walk_macos.cpp"):
+        for other in ("files/src/file_search_win.cpp", "certificates/src/certificates_walk_macos.cpp"):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_macos_firmlinks", edits=self.append(other, line))
         self.assert_flagged(posix, "seam for test binaries",

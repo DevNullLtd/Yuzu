@@ -12,7 +12,7 @@ write). The read is ONE exported agent-core function (ADR-3008: the worker owns 
 re-opens the file itself and returns copied values), so the plugin sources still spell no open-for-read, no
 read and no hash. A unit test sees the pure request value (`fiemap_request()`), not the statement that
 copies it into the ioctl, and an open flag set is checked for set bits only (`O_RDONLY` is 0, so a bit test
-cannot see a write flag added beside it). Pinned lexically over `agents/plugins/file_search/src/**`,
+cannot see a write flag added beside it). Pinned lexically over `agents/plugins/files/src/**`,
 `agents/shared/file_search_*` and `agents/shared/win_placeholder_view.hpp` (the thread-scoped cloud-files view
 the search worker and the reader share: it holds the placeholder-mode call, so it is scanned too) (comments
 stripped), as EXACT spellings, never a `write*` or `read_file*`
@@ -131,7 +131,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(HERE)
-PLUGIN_SRC = os.path.join("agents", "plugins", "file_search", "src")
+PLUGIN_SRC = os.path.join("agents", "plugins", "files", "src")
 SHARED = os.path.join("agents", "shared")
 SERVER_SRC = os.path.join("server", "core", "src")
 SERVER_INCLUDE = os.path.join("server", "core", "include")
@@ -154,7 +154,7 @@ SRC_HINT = (" (this gate pins that the file_search plugin spells no call that re
             "bounded header read (read_binary_version(, behind the version and product filters) is called once in "
             "each OS shell and nowhere else; if a rule was legitimately changed, a read beyond that header read, "
             "and any hash, is a NEW action with its own catalogue row: update "
-            "agents/plugins/file_search/README.md and the routed-concerns file_search row first, then "
+            "agents/plugins/files/README.md and the routed-concerns file_search row first, then "
             "tests/test_file_search_source_tripwire.py)")
 COVER_HINT = (" (this gate pins the two production callers of ApprovalManager::covers_continuation, the MCP "
               "execute_instruction arm and the file search job runner's adapter; a third caller is a security "
