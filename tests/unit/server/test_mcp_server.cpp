@@ -88,6 +88,7 @@
 #include "software_normalization_pack.hpp"   // SAM-29: kSoftwareNormalizationSeed
 #include "software_read_routes.hpp"                  // SAM-35: REST parity for the read tools
 #include "test_forensics_tier_fixture.hpp" // #4990: the Forensics tier fixture
+#include "request_credential_pin.hpp"
 #include "test_route_sink.hpp"  // M.9 PR-2b: in-process sink for that REST half
 #include "test_instruction_execute_rig.hpp" // #2146: Ports rig (no Postgres) for execute_instruction_definition
 #include "test_partial_send_dispatch.hpp" // dispatch_throwing_on_nth_send
@@ -1640,6 +1641,8 @@ struct McpTestServer {
     /// the bundle collate IDOR path (dispatch as owner, collate as a stranger).
     /// Defaults preserve the historical "admin test-user" behavior.
     std::string mock_username{"test-user"};
+    /// The mock auth_fn holds the request to one credential, as `resolve_session` does.
+    bool mock_pinned{false};
     yuzu::server::auth::Role mock_role{yuzu::server::auth::Role::admin};
 
     /// Engine-principal deny-belt (PR 4.3 §9): defaults MATCH
@@ -1739,6 +1742,11 @@ private:
             s.auth_source = mock_auth_source;
             s.api_token_id = mock_api_token_id;
             s.token_scope_service = mock_token_scope_service;
+            if (mock_pinned && !yuzu::server::request_pin::admits(s)) {
+                res.status = 401;
+                res.set_content(R"({"error":"unauthorized"})", "application/json");
+                return std::nullopt;
+            }
             return s;
         };
 
@@ -16440,9 +16448,14 @@ TEST_CASE("MCP get_device_live: a credential that resolves to a different princi
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     const std::vector<std::pair<std::string, std::string>> seconds = {
         {"mallory", "mallory"}, {"evil\nx=y z", "evil_x_y_z"}};
+    // Pinned: the second account is refused by the request pin instead of resolving.
+    const bool pinned = GENERATE(false, true);
+    INFO("request pin: " << pinned);
     for (const auto& [second, token] : seconds) {
         INFO("second principal: " << token);
+        const yuzu::server::request_pin::RequestScope pin_scope;
         LiveMcpFixture f{db.dsn()};
+        f.ts.mock_pinned = pinned;
         f.put_row("live-cmd-1", "WS-1", 1, "uptime_display|1d");
         wire_mg_session_writer(f.ts);
         f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
@@ -54809,6 +54822,90 @@ TEST_CASE("MCP inventory tools: get_agent_inventory defaults to a page of 1000, 
               .size() == 7);
 }
 
+// Kills: the MCP twin materialising a version_gte set without counting a device whose version
+// could not be compared, so the set reads complete (the REST twin has the same test).
+TEST_CASE("MCP create_result_set_from_inventory_query: a device with a non-comparable version "
+          "makes the set partial",
+          "[pg][mcp][integration][inventory][result-sets][version][unjudged]") {
+    yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::server::InventoryStore inventory{rs_bundle.pool()};
+    REQUIRE(inventory.is_open());
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.start();
+    inventory.upsert("agent-ok", "software", R"({"version":"1.0.0"})", 100);
+    inventory.upsert("agent-build", "software", R"({"version":"1.0.0+build5"})", 100);
+    inventory.upsert("agent-old", "software", R"({"version":"0.5.0"})", 100);
+    const nlohmann::json args{
+        {"name", "gte"},
+        {"conditions", nlohmann::json::array({{{"plugin", "software"},
+                                               {"field", "version"},
+                                               {"op", "version_gte"},
+                                               {"value", "1.0.0"}}})}};
+    auto call = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(call.contains("result"));
+    const auto payload = mcp_inventory_text(call);
+    CHECK(payload["device_count"] == 1);
+    CHECK(payload["agents_unanswered"] == 1);
+    CHECK(payload["agents_failed"] == 0);
+    CHECK(payload["partial"] == true);
+    std::string next_member;
+    CHECK(rs_bundle.get()->members(payload["id"].get<std::string>(), "", 100, next_member) ==
+          std::vector<std::string>{"agent-ok"});
+
+    // A scope that needs the set to be complete is refused; a plain reference still resolves.
+    {
+        yuzu::server::detail::EventBus bus;
+        yuzu::MetricsRegistry registry_metrics;
+        yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+        for (const char* id : {"agent-ok", "agent-build", "agent-old"}) {
+            yuzu::agent::v1::AgentInfo info;
+            info.set_agent_id(id);
+            (void)registry.register_agent(info);
+        }
+        const auto owner = payload["owner_principal"].get<std::string>();
+        const auto evaluate = [&](const std::string& expression) {
+            auto parsed = yuzu::scope::parse(expression);
+            REQUIRE(parsed.has_value());
+            return registry.evaluate_scope(*parsed, nullptr, nullptr, rs_bundle.get(), owner);
+        };
+        const auto set_id = payload["id"].get<std::string>();
+        const auto negated = evaluate("NOT from_result_set:" + set_id);
+        REQUIRE_FALSE(negated.has_value());
+        CHECK(negated.error().kind ==
+              yuzu::server::ScopeEvalError::Kind::ResultSetUnusablePermanent);
+        const auto plain = evaluate("from_result_set:" + set_id);
+        REQUIRE(plain.has_value());
+        CHECK(*plain == std::vector<std::string>{"agent-ok"});
+
+        // With a parent, the device counts only when the parent holds it.
+        const auto parent_of = [&](const std::vector<std::string>& ids) {
+            yuzu::server::CreateRequest cr;
+            cr.owner_principal = owner;
+            cr.source_kind = std::string(yuzu::server::source_kind::kManualCurate);
+            auto set = rs_bundle.get()->create_materialized(cr, ids);
+            REQUIRE(set.has_value());
+            return set->id;
+        };
+        const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+            auto child_args = args;
+            child_args["name"] = name;
+            child_args["parent_id"] = parent_id;
+            auto child =
+                mcp_inventory_call(ts, "create_result_set_from_inventory_query", child_args);
+            REQUIRE(child.contains("result"));
+            return mcp_inventory_text(child);
+        };
+        const auto without = child_of(parent_of({"agent-ok", "agent-old"}), "without");
+        CHECK(without["agents_unanswered"] == 0);
+        CHECK(without["partial"] == false);
+        const auto with = child_of(parent_of({"agent-ok", "agent-build"}), "with");
+        CHECK(with["agents_unanswered"] == 1);
+        CHECK(with["partial"] == true);
+    }
+}
+
 // Kills: the MCP twin not asking the store for the per-device limit, not naming the left-out
 // devices, or not recording their number on the audit row.
 TEST_CASE("MCP create_result_set_from_inventory_query: a device over the per-device limit is left "
@@ -71951,7 +72048,11 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live (#7110): a permission or
         }
         SECTION(std::string(t.read) + ": a credential that resolves to a different principal is "
                                       "caller_unresolved and is named as one token") {
+            const bool pinned = GENERATE(false, true);
+            INFO("request pin: " << pinned);
+            const yuzu::server::request_pin::RequestScope pin_scope;
             LiveMcpFixture f{db.dsn()};
+            f.ts.mock_pinned = pinned;
             f.put_row("live-cmd-1", "WS-1", 1, t.good);
             wire_mg_session_writer(f.ts);
             f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {

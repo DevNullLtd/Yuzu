@@ -24,6 +24,7 @@
 
 #include "discovery_routes.hpp"
 #include "discovery_store.hpp"
+#include "patch_manager.hpp"
 
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -216,4 +217,37 @@ TEST_CASE("POST /api/discovery/scan: one device of two fails to persist -> 200 p
     REQUIRE(listed.has_value());
     REQUIRE(listed->size() == 1);
     CHECK(listed->front().ip_address == "10.0.0.12");
+}
+
+// #7815: the deploy resolves the caller again for `created_by`; when that yields nothing, no
+// deployment is created (it used to be created as "unknown").
+TEST_CASE("POST /api/patches/deploy creates nothing when the caller no longer resolves",
+          "[discovery_store][pg][routes][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, discovery_scan_route_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PatchManager patches{pool};
+    REQUIRE(patches.is_open());
+    DiscoveryRoutes routes;
+    yuzu::server::test::TestRouteSink sink;
+    auto auth_fn = [](const httplib::Request&,
+                      httplib::Response& res) -> std::optional<auth::Session> {
+        res.status = 401;
+        return std::nullopt;
+    };
+    auto perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                      const std::string&) -> bool {
+        return true;
+    };
+    auto audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
+                       const std::string&, const std::string&, const std::string&) -> bool {
+        return true;
+    };
+    routes.register_routes(sink, auth_fn, perm_fn, audit_fn, /*directory_sync=*/nullptr, &patches,
+                           /*deployment_store=*/nullptr, /*discovery_store=*/nullptr);
+
+    auto res = sink.Post("/api/patches/deploy", R"({"kb_id":"KB1234567","agent_ids":["agent-1"]})",
+                         "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 401);
+    CHECK(patches.list_deployments().empty());
 }

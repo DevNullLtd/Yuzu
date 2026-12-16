@@ -38,29 +38,47 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       plugin: it hashes a handle the caller already holds, bounded and cancellable, and no plugin
       consumes it yet, so ALLOWED holds no entry for it; the file that first does adds one here, on
       purpose, in the change that adds the consumer;
-  (j) over agent-core's own win_file_hash.hpp and win_file_hash.cpp (not plugins): the unit enables no
-      privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
+  (j) over agent-core's own win_file_hash.hpp, win_file_hash.cpp and win_held_file.hpp (not plugins): the
+      unit enables no privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
       spdlog (a failure is a typed outcome, never a log line per file), and the production signature
       of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D5);
-  (k) over agent-core's own win_profile_list_read.hpp and win_profile_list_read.cpp (not plugins): the production
+  (k) no spelling of `read_tag_ea_bounded` or `write_tag_ea_bounded` (agents/core/include/yuzu/agent/win_file_ea.hpp)
+      in a plugin: they read and write one extended attribute of a handle the caller already holds, and no plugin
+      consumes them yet, so ALLOWED holds no entry for either; the file that first does adds one here, on purpose,
+      in the change that adds the consumer;
+  (l) over agent-core's own win_file_ea.hpp and win_file_ea.cpp (not plugins): the unit enables no privilege and
+      opens nothing with backup intent, spells no access right but its own four (FILE_READ_EA, FILE_WRITE_EA,
+      FILE_READ_ATTRIBUTES, SYNCHRONIZE): not GENERIC_*, FILE_GENERIC_*, STANDARD_RIGHTS_*, SPECIFIC_RIGHTS_ALL,
+      FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, FILE_LIST_DIRECTORY, FILE_ADD_FILE,
+      FILE_ADD_SUBDIRECTORY, FILE_EXECUTE, FILE_TRAVERSE, FILE_DELETE_CHILD, FILE_CREATE_PIPE_INSTANCE, WRITE_DAC,
+      WRITE_OWNER, READ_CONTROL, ACCESS_SYSTEM_SECURITY, DELETE, MAXIMUM_ALLOWED or FILE_ALL_ACCESS, and calls no
+      CreateFile (its one open is ReOpenFile on the duplicate), spells no spdlog, makes exactly one NtSetEaFile
+      call, one NtQueryEaFile call and one
+      FILE_WRITE_EA spelling between the two files, gives its two exported functions no std::function and no
+      default argument, makes no second owner of a handle from another owner's `.get()`, and keeps ONE
+      `run(g_file_ea_slot, ...)` call, whose setup takes the duplicate by a move into the one owner `os_ops`
+      empties it into (ADR-3008 D3, D5). The helper that makes the duplicate (win_held_file.hpp) is held to the
+      same open and access-right spellings, since it opens nothing of its own (DuplicateHandle with
+      DUPLICATE_SAME_ACCESS);
+  (m) over agent-core's own win_profile_list_read.hpp and win_profile_list_read.cpp (not plugins): the production
       signature of read_profile_list takes no std::function and no default argument (ADR-3008 D5), and both files
       exist, so the export cannot be moved out from under the gate;
-  (l) no spelling of `enumerate_profile_list`, `enumerate_profile_records` or `enumerate_hku_subkeys_checked`
+  (n) no spelling of `enumerate_profile_list`, `enumerate_profile_records` or `enumerate_hku_subkeys_checked`
       (agents/shared/win_profiles.hpp) in the certificates plugin: the registry walks have no wall-clock bound of
       their own, so its Windows shells read the ProfileList and the HKEY_USERS names through the one bounded
       agent-core call `read_profile_list`, and a WIRED row keeps each shell's handling of an answer that did not
       come (the other plugins that call those helpers are outside this rule);
-  (m) over agent-core's own action_slot.hpp and action_slot.cpp (not plugins): the production functions of the action
+  (o) over agent-core's own action_slot.hpp and action_slot.cpp (not plugins): the production functions of the action
       slot (try_hold_action_slot and the two it calls) take no std::function and no default argument (ADR-3008 D5), and
       both files exist, so the export cannot be moved out from under the gate;
-  (n) over agent-core's own src/keychain_read.cpp (not plugins): kSecMatchLimit is set only inside set_match_limit,
+  (p) over agent-core's own src/keychain_read.cpp (not plugins): kSecMatchLimit is set only inside set_match_limit,
       whose body holds the numeric cap plus one, and kSecMatchLimitAll is spelled nowhere, so no query asks for a whole
       keychain; no CFStringGetCString, CFStringGetCStringPtr or CFStringGetMaximumSizeForEncoding is spelled, and
       cfstring_text judges a string's UTF-8 length with fits_field_bound and returns for one over the bound before it
       builds a buffer; an item's label_over_bound is set from that state of its label, and both trust-settings
       constraint texts keep the cut add_constraint_text reports;
-  (o) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
+  (q) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
       nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
@@ -68,8 +86,10 @@ with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed
 (IOCTL_STORAGE_QUERY_PROPERTY stays allowed: disk_actions and echo use it); (b) sees a direct
 include, not a transitive one; (e) does not see `->detach(`; (f) sees the two public names only,
 not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and (i) see the one public name each;
-(j) sees the two files' text, so a spelling behind a macro or in another file is not seen; (l) sees the three
-public names in the plugin's own files, not a helper that calls them from another plugin's header.
+(j) and (l) see the named files' text, so a spelling behind a macro or in another file is not seen; (l) refuses
+the access-right spellings it lists, so a numeric mask or a right reached through a variable is not seen;
+(k) sees the two public names only; (n) sees the three public names in the plugin's own files, not a helper that
+calls them from another plugin's header.
 Lexical only; the
 self-test plants each violation in memory and requires it flagged.
 """
@@ -207,7 +227,7 @@ UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
 EFI_READ = re.compile(r"\b(read_efi_variable)\b")
 HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded)\b")
-# (l): the unbounded registry walks of agents/shared/win_profiles.hpp, refused in the certificates plugin.
+# (n): the unbounded registry walks of agents/shared/win_profiles.hpp, refused in the certificates plugin.
 PROFILE_HELPERS = re.compile(r"\b(enumerate_profile_list|enumerate_profile_records|enumerate_hku_subkeys_checked)\b")
 # (j): agent-core's handle hash unit, relative to agents/core.
 # (j): os_ops takes the duplicated handle as a move-only value, empties it into the one owner before it builds
@@ -217,20 +237,20 @@ HANDLE_HASH_OPS_OWNER = re.compile(
     r"os_ops\(yuzu::win::NoReparseHandle\s+(\w+)\)[^{]*\{\s*const\s+auto\s+os\s*=\s*std::make_shared<OsFile>\(\)\s*;"
     r"\s*os->held\s*=\s*std::move\(\1\)\s*;")
 HANDLE_HASH_OPS_CALL = re.compile(r"\bos_ops\(\s*std::move\(\s*\w+\s*\)\s*\)")
-HANDLE_HASH_UNIT = ("include/yuzu/agent/win_file_hash.hpp", "src/win_file_hash.cpp")
+HANDLE_HASH_UNIT = ("include/yuzu/agent/win_file_hash.hpp", "src/win_file_hash.cpp", "src/win_held_file.hpp")
 HANDLE_HASH_FORBIDDEN = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
     r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|SetFilePointer(?:Ex)?|spdlog)\b")
 HANDLE_HASH_SIGNATURE = re.compile(r"\bhash_file_handle_bounded\s*\([^)]*(std::function|=)")
-# (k): agent-core's profile list read, relative to agents/core. read_profile_list_for_test is the seam, which may take a
+# (m): agent-core's profile list read, relative to agents/core. read_profile_list_for_test is the seam, which may take a
 # std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
 PROFILE_LIST_UNIT = ("include/yuzu/agent/win_profile_list_read.hpp", "src/win_profile_list_read.cpp")
 PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::function|=)")
-# (m): agent-core's action slot, relative to agents/core. A production function takes no std::function and no default.
+# (o): agent-core's action slot, relative to agents/core. A production function takes no std::function and no default.
 ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
 ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
 KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
-# (o): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
+# (q): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
 ON_LATE_NOTHROW = re.compile(r"static_assert\s*\(\s*std::is_nothrow_move_constructible_v<OnLate>\s*&&\s*"
                              r"std::is_nothrow_invocable_v<OnLate&>\s*,")
@@ -245,6 +265,37 @@ LABEL_OVER_BOUND = re.compile(r"\bFieldText\s+label\s*=\s*cfstring_text\s*\([^;]
 CONSTRAINT_TEXT = re.compile(r"\badd_constraint_text\s*\(")
 CONSTRAINT_CUT = re.compile(r"\bcut\s*=\s*detail::add_constraint_text\s*\([^;]*\)\s*\|\|\s*cut\s*;")
 CFSTRING_TEXT_DEFINITION = re.compile(r"\bFieldText\s+cfstring_text\s*\(")
+FILE_EA = re.compile(r"\b(read_tag_ea_bounded|write_tag_ea_bounded)\b")
+# (l): agent-core's tag attribute unit, relative to agents/core. Its one open is ReOpenFile on the duplicate with
+# attribute rights only (FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES, SYNCHRONIZE), so no other access right
+# the gate can name, no CreateFile and no privilege or backup spelling. A list of spellings: a numeric mask, or a
+# right reached through a macro or a variable, is not seen.
+FILE_EA_UNIT = ("include/yuzu/agent/win_file_ea.hpp", "src/win_file_ea.cpp")
+# The open and access-right spellings: also what the helper that makes the duplicate (win_held_file.hpp) must not
+# spell, since it opens nothing of its own (DuplicateHandle with DUPLICATE_SAME_ACCESS).
+FILE_EA_OPEN_AND_RIGHTS = (
+    r"SeRestorePrivilege|SE_RESTORE_NAME|CreateFile\w*|GENERIC_\w+|FILE_GENERIC_\w+|STANDARD_RIGHTS_\w+|"
+    r"SPECIFIC_RIGHTS_ALL|FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_READ_DATA|FILE_WRITE_ATTRIBUTES|FILE_LIST_DIRECTORY|"
+    r"FILE_ADD_FILE|FILE_ADD_SUBDIRECTORY|FILE_EXECUTE|FILE_TRAVERSE|FILE_DELETE_CHILD|FILE_CREATE_PIPE_INSTANCE|"
+    r"WRITE_DAC|WRITE_OWNER|READ_CONTROL|ACCESS_SYSTEM_SECURITY|DELETE|MAXIMUM_ALLOWED|FILE_ALL_ACCESS")
+FILE_EA_FORBIDDEN = re.compile(
+    r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
+    r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|spdlog|" + FILE_EA_OPEN_AND_RIGHTS + r")\b")
+HELD_FILE_FORBIDDEN = re.compile(r"\b(" + FILE_EA_OPEN_AND_RIGHTS + r")\b")
+HELD_FILE = "src/win_held_file.hpp"
+# What the two files together spell exactly once: the one set, the one query, the one write right.
+FILE_EA_ONCE = (("NtSetEaFile call", re.compile(r"\bNtSetEaFile\s*\(")),
+                ("NtQueryEaFile call", re.compile(r"\bNtQueryEaFile\s*\(")),
+                ("FILE_WRITE_EA spelling", re.compile(r"\bFILE_WRITE_EA\b")))
+FILE_EA_SIGNATURE = re.compile(r"\b(?:read|write)_tag_ea_bounded\s*\([^)]*(std::function|=)")
+FILE_EA_OPS_OWNER = re.compile(
+    r"os_ops\(yuzu::win::NoReparseHandle\s+(\w+)\s*,\s*EaAccess\s+\w+\)[^{]*\{\s*"
+    r"const\s+auto\s+os\s*=\s*std::make_shared<OsFile>\(\)\s*;\s*os->held\s*=\s*std::move\(\1\)\s*;")
+FILE_EA_RUN_SITE = re.compile(r"\brun\(\s*g_file_ea_slot\s*,")
+FILE_EA_RUN_CALL = re.compile(
+    r"\brun\(\s*g_file_ea_slot\s*,\s*\[&(\w+)\s*,\s*access\s*\]\s*\{\s*return\s+os_ops\(\s*std::move\(\s*\1\s*\)"
+    r"\s*,\s*access\s*\)\s*;\s*\}")
+FILE_EA_ALIAS = re.compile(r"\bNoReparseHandle\s+\w+\s*[({]\s*[\w:]+(?:(?:\.|->)\w+)*?(?:\.|->)get\s*\(")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -318,6 +369,10 @@ def scan(name, raw, seam):
             found.append(f"{name}: names {m[1]}, a registry walk with no wall-clock bound: the certificates plugin "
                          "reads the ProfileList and the HKEY_USERS names through the bounded agent-core call "
                          "read_profile_list (ADR-3008)")
+    for m in FILE_EA.finditer(code):
+        if (name, m[1]) not in ALLOWED:
+            found.append(f"{name}: names {m[1]}, the bounded tag attribute call: no plugin names it yet; the file "
+                         "that first does adds itself to ALLOWED here, on purpose (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
 
@@ -334,7 +389,7 @@ def body_of(code, definition):
 
 
 def keychain_problems(rel, code):
-    """(n): the match limit of a keychain query, the buffer of a keychain string and the flags of one over its bound."""
+    """(p): the match limit of a keychain query, the buffer of a keychain string and the flags of one over its bound."""
     found = []
     limit_body, string_body = body_of(code, SET_MATCH_LIMIT_DEFINITION), body_of(code, CFSTRING_TEXT_DEFINITION)
     if len(MATCH_LIMIT.findall(code)) != 1 or len(MATCH_LIMIT.findall(limit_body)) != 1:
@@ -359,22 +414,67 @@ def keychain_problems(rel, code):
 
 def core_sources():
     core = ROOT / "agents" / "core"
-    return {rel: (core / rel).read_text(encoding="utf-8")
-            for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT)}
+    return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT)}
+
+
+def file_ea_problems(core_srcs):
+    """(l): what the tag attribute unit in agent-core must not spell, and the call sites it must keep."""
+    found = [f"{rel}: missing: the tag attribute unit is gated here (ADR-3008)"
+             for rel in FILE_EA_UNIT if rel not in core_srcs]
+    present = [rel for rel in FILE_EA_UNIT if rel in core_srcs]
+    for rel in present:
+        code = blank(core_srcs[rel])
+        for m in FILE_EA_FORBIDDEN.finditer(code):
+            found.append(f"{rel}: spells {m[1]}: the tag attribute calls enable no privilege, open with no backup "
+                         "intent, ask for attribute rights only (the one open is ReOpenFile on the duplicate) and "
+                         "log nothing (ADR-3008)")
+        for m in FILE_EA_SIGNATURE.finditer(code):
+            found.append(f"{rel}: an exported tag attribute function takes {m[1]!r}: no std::function and no "
+                         "default argument (ADR-3008 D5)")
+        for m in FILE_EA_ALIAS.finditer(code):
+            found.append(f"{rel}: makes an owner of a handle from another owner's get(): one owner closes "
+                         "each handle, on the worker (ADR-3008 D3)")
+    if len(present) != len(FILE_EA_UNIT):
+        return found
+    both = "\n".join(blank(core_srcs[rel]) for rel in FILE_EA_UNIT)
+    for what, pattern in FILE_EA_ONCE:
+        n = len(pattern.findall(both))
+        if n != 1:
+            found.append(f"win_file_ea: {n} {what}s, 1 expected: one set, one query and one write right, each "
+                         "behind the one worker (ADR-3008)")
+    source = blank(core_srcs[FILE_EA_UNIT[1]])
+    if not FILE_EA_OPS_OWNER.search(source):
+        found.append(f"{FILE_EA_UNIT[1]}: os_ops does not take a move-only handle and empty it into its one owner "
+                     "before it builds the closures (ADR-3008 D3)")
+    sites, pinned = len(FILE_EA_RUN_SITE.findall(source)), len(FILE_EA_RUN_CALL.findall(source))
+    if (sites, pinned) != (1, 1):
+        found.append(f"{FILE_EA_UNIT[1]}: {pinned} of {sites} run(g_file_ea_slot, ...) sites hand os_ops a moved "
+                     "handle, 1 expected: a second owner can close the handles on the calling thread, after the "
+                     "worker is done (ADR-3008 D3)")
+    return found
 
 
 def core_problems(core_srcs):
-    """(j): what the handle hash unit in agent-core must not spell. (k): the profile list read's signature. (m): the
-    action slot's signatures. (o): the driver's late-return hook."""
+    """(j) and (l): what the handle hash unit and the tag attribute unit in agent-core must not spell. (m): the profile
+    list read's signature. (o): the action slot's signatures. (q): the driver's late-return hook."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
              for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT)
              if rel not in core_srcs]
+    found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
+        if rel in FILE_EA_UNIT:
+            continue
         code = blank(core_srcs[rel])
         if rel in HANDLE_HASH_UNIT:
             for m in HANDLE_HASH_FORBIDDEN.finditer(code):
                 found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
                              "and logs nothing per file (ADR-3008)")
+            if rel == HELD_FILE:
+                for m in HELD_FILE_FORBIDDEN.finditer(code):
+                    found.append(f"{rel}: spells {m[1]}: the helper that makes the duplicate opens nothing of its own and "
+                                 "asks for no access right, so the tag attribute calls keep the attribute rights "
+                                 "their one open asks for (ADR-3008)")
             if rel.endswith("win_file_hash.cpp") and not (HANDLE_HASH_OPS_OWNER.search(code)
                                                           and HANDLE_HASH_OPS_CALL.search(code)):
                 found.append(f"{rel}: os_ops does not take a move-only handle, empty it into its one owner and get it "
@@ -450,6 +550,9 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("set_efi_os_for_test", self.seams)
         self.assertIn("set_efi_syscalls_for_test", self.seams)
         self.assertIn("hash_file_handle_for_test", self.seams)
+        self.assertIn("hash_file_handle_setup_for_test", self.seams)
+        self.assertIn("read_tag_ea_for_test", self.seams)
+        self.assertIn("write_tag_ea_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
         self.assertEqual(core_problems(self.core), [])
 
@@ -499,6 +602,12 @@ class BoundedOsCall(unittest.TestCase):
              "names enumerate_profile_records"),
             ("certificates/src/certificates_walk_win.cpp", "auto h = yuzu::win::enumerate_hku_subkeys_checked();",
              "names enumerate_hku_subkeys_checked"),
+            (new, "auto r = yuzu::agent::win::read_tag_ea_bounded(h, d);", "names read_tag_ea_bounded"),
+            (new, "auto r = yuzu::agent::win::write_tag_ea_bounded(h, v, s, d);", "names write_tag_ea_bounded"),
+            (new, "auto r = yuzu::agent::win::read_tag_ea_for_test(s, f, d);", "seam for test binaries"),
+            (new, "auto r = yuzu::agent::win::write_tag_ea_for_test(s, f, v, e, d);", "seam for test binaries"),
+            (new, "auto r = yuzu::agent::win::hash_file_handle_setup_for_test(s, f, 1, d, c);",
+             "seam for test binaries"),
             # a second plugin caller of the firmware read: any certificates file but the Linux discover shell
             ("certificates/src/certificates_discover_macos.cpp",
              "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVar::db, d);",
@@ -581,7 +690,7 @@ class BoundedOsCall(unittest.TestCase):
                 self.assert_flagged(other, "names read_efi_variable", edits=self.append(other, line))
 
     def test_selftest_the_handle_hash_unit_stays_privilege_free(self):
-        header, source = HANDLE_HASH_UNIT
+        header, source, held = HANDLE_HASH_UNIT
         for rel, line, needle in (
             (source, "HANDLE h = CreateFileW(p, 0, 0, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);",
              "spells FILE_FLAG_BACKUP_SEMANTICS"),
@@ -593,6 +702,10 @@ class BoundedOsCall(unittest.TestCase):
             (source, "SetFilePointerEx(h, o, &n, FILE_CURRENT);", "spells SetFilePointerEx"),
             (source, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
             (header, "inline auto log = spdlog::default_logger();", "spells spdlog"),
+            (held, "auto f = FILE_FLAG_BACKUP_SEMANTICS;", "spells FILE_FLAG_BACKUP_SEMANTICS"),
+            (held, "AdjustTokenPrivileges(t, FALSE, &n, 0, 0, 0);", "spells AdjustTokenPrivileges"),
+            (held, "SetFilePointerEx(h, o, &n, FILE_CURRENT);", "spells SetFilePointerEx"),
+            (held, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
             (header, "YUZU_EXPORT int hash_file_handle_bounded(void* h, std::function<void()> f);", "std::function"),
             (header, "YUZU_EXPORT int hash_file_handle_bounded(void* h, int n = 3);", "'='"),
         ):
@@ -610,8 +723,11 @@ class BoundedOsCall(unittest.TestCase):
                 got = core_problems({**self.core, source: weakened})
                 self.assertEqual(len(got), 1, got)
                 self.assertIn("does not take a move-only handle", got[0])
-        others = {rel: self.core[rel] for rel in (*PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT)}
-        self.assertEqual(len(core_problems({header: self.core[header], **others})), 1)  # a missing file is flagged
+        for rel in HANDLE_HASH_UNIT:  # a missing file is flagged
+            with self.subTest(missing=rel):
+                got = core_problems({k: v for k, v in self.core.items() if k != rel})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and "missing" in got[0], got)
 
     def test_selftest_the_profile_list_read_takes_no_default_or_function(self):
         header, source = PROFILE_LIST_UNIT
@@ -697,6 +813,141 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertTrue(got[0].startswith(header + ":") and "late-return hook" in got[0], got)
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != header})), 1)
 
+    def test_selftest_the_tag_attribute_unit_stays_rights_free_and_single_site(self):
+        header, source = FILE_EA_UNIT
+        for rel, line, needle in (
+            (source, "HANDLE h = CreateFileW(p, 0, 0, 0, OPEN_EXISTING, 0, 0);", "spells CreateFileW"),
+            (source, "HANDLE h = CreateFile2(p, 0, 0, OPEN_EXISTING, 0);", "spells CreateFile2"),
+            (source, "HANDLE h = ::CreateFileA(p, 0, 0, 0, OPEN_EXISTING, 0, 0);", "spells CreateFileA"),
+            (source, "auto f = FILE_FLAG_BACKUP_SEMANTICS;", "spells FILE_FLAG_BACKUP_SEMANTICS"),
+            (source, "AdjustTokenPrivileges(t, FALSE, &n, 0, 0, 0);", "spells AdjustTokenPrivileges"),
+            (source, "auto n = SE_RESTORE_NAME;", "spells SE_RESTORE_NAME"),
+            (source, "RtlAdjustPrivilege(17, 1, 0, &was);", "spells RtlAdjustPrivilege"),
+            (source, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
+            (header, "inline auto log = spdlog::default_logger();", "spells spdlog"),
+            (source, "DWORD r = GENERIC_READ;", "spells GENERIC_READ"),
+            (source, "DWORD r = GENERIC_ALL | FILE_READ_EA;", "spells GENERIC_ALL"),
+            (source, "DWORD r = FILE_WRITE_DATA;", "spells FILE_WRITE_DATA"),
+            (source, "DWORD r = FILE_APPEND_DATA;", "spells FILE_APPEND_DATA"),
+            (source, "DWORD r = FILE_READ_DATA;", "spells FILE_READ_DATA"),
+            (source, "DWORD r = FILE_WRITE_ATTRIBUTES;", "spells FILE_WRITE_ATTRIBUTES"),
+            (source, "DWORD r = WRITE_DAC;", "spells WRITE_DAC"),
+            (source, "DWORD r = WRITE_OWNER;", "spells WRITE_OWNER"),
+            (source, "DWORD r = DELETE | SYNCHRONIZE;", "spells DELETE"),
+            (source, "DWORD r = MAXIMUM_ALLOWED;", "spells MAXIMUM_ALLOWED"),
+            (source, "DWORD r = FILE_ALL_ACCESS;", "spells FILE_ALL_ACCESS"),
+            (source, "DWORD r = FILE_GENERIC_WRITE;", "spells FILE_GENERIC_WRITE"),
+            (source, "DWORD r = FILE_GENERIC_READ | SYNCHRONIZE;", "spells FILE_GENERIC_READ"),
+            (source, "DWORD r = FILE_GENERIC_EXECUTE;", "spells FILE_GENERIC_EXECUTE"),
+            (source, "DWORD r = STANDARD_RIGHTS_ALL;", "spells STANDARD_RIGHTS_ALL"),
+            (source, "DWORD r = STANDARD_RIGHTS_REQUIRED;", "spells STANDARD_RIGHTS_REQUIRED"),
+            (source, "DWORD r = SPECIFIC_RIGHTS_ALL;", "spells SPECIFIC_RIGHTS_ALL"),
+            (source, "DWORD r = FILE_LIST_DIRECTORY;", "spells FILE_LIST_DIRECTORY"),
+            (source, "DWORD r = FILE_ADD_FILE;", "spells FILE_ADD_FILE"),
+            (source, "DWORD r = FILE_ADD_SUBDIRECTORY;", "spells FILE_ADD_SUBDIRECTORY"),
+            (source, "DWORD r = FILE_EXECUTE;", "spells FILE_EXECUTE"),
+            (source, "DWORD r = FILE_TRAVERSE;", "spells FILE_TRAVERSE"),
+            (source, "DWORD r = FILE_DELETE_CHILD;", "spells FILE_DELETE_CHILD"),
+            (source, "DWORD r = FILE_CREATE_PIPE_INSTANCE;", "spells FILE_CREATE_PIPE_INSTANCE"),
+            (source, "DWORD r = READ_CONTROL;", "spells READ_CONTROL"),
+            (source, "DWORD r = ACCESS_SYSTEM_SECURITY;", "spells ACCESS_SYSTEM_SECURITY"),
+            (header, "constexpr DWORD kRights = FILE_GENERIC_WRITE;", "spells FILE_GENERIC_WRITE"),
+            (header, "constexpr DWORD kRights = FILE_LIST_DIRECTORY;", "spells FILE_LIST_DIRECTORY"),
+            (source, "NtSetEaFile(h, &i, b, 1);", "2 NtSetEaFile calls"),
+            (header, "NtSetEaFile(h, &i, b, 1);", "2 NtSetEaFile calls"),
+            (source, "NtQueryEaFile(h, &i, b, 1, 1, 0, 0, 0, 1);", "2 NtQueryEaFile calls"),
+            (source, "DWORD r = FILE_WRITE_EA;", "2 FILE_WRITE_EA spellings"),
+            (header, "YUZU_EXPORT FileEaResult read_tag_ea_bounded(void* h, std::function<void()> f);",
+             "std::function"),
+            (header, "YUZU_EXPORT FileEaResult write_tag_ea_bounded(void* h, int n = 3);", "'='"),
+            (source, "yuzu::win::NoReparseHandle alias{held.get()};", "from another owner's get()"),
+            (source, "yuzu::win::NoReparseHandle alias(os->ea.get());", "from another owner's get()"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith((rel, "win_file_ea")) and needle in got[0], got)
+        source_text = self.core[source]
+        for old, new, needle in (
+            ("os->held = std::move(held_in);", "os->held = held_in;", "does not take a move-only handle"),
+            ("yuzu::win::NoReparseHandle held_in", "std::shared_ptr<OsFile> held_in",
+             "does not take a move-only handle"),
+            ("os_ops(std::move(held), access)", "os_ops(held, access)", "0 of 1 run(g_file_ea_slot"),
+            ("run(\n        g_file_ea_slot,", "run(\n        g_other_slot,", "0 of 0 run(g_file_ea_slot"),
+        ):
+            weakened = source_text.replace(old, new)
+            with self.subTest(weakened=old):
+                self.assertNotEqual(weakened, source_text)
+                got = core_problems({**self.core, source: weakened})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(source) and needle in got[0], got)
+        # a decoy that looks like the call, away from the call site, does not stand in for it
+        decoy = source_text.replace("os_ops(std::move(held), access)", "os_ops(held, access)")
+        decoy += "\nvoid decoy() { auto d = os_ops(std::move(x), access); }\n"
+        got = core_problems({**self.core, source: decoy})
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("0 of 1 run(g_file_ea_slot", got[0])
+        # a second run site, even a clean one, is a second owner chain
+        second = source_text + "\nvoid g() { run(g_file_ea_slot, [&held, access] { return os_ops(std::move(held), access); }, nullptr, d); }\n"
+        got = core_problems({**self.core, source: second})
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("2 of 2 run(g_file_ea_slot", got[0])
+        for rel in FILE_EA_UNIT:  # a missing file is flagged
+            with self.subTest(missing=rel):
+                got = core_problems({k: v for k, v in self.core.items() if k != rel})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and "missing" in got[0], got)
+
+    def test_selftest_the_held_file_helper_opens_nothing_and_asks_for_no_right(self):
+        held = HELD_FILE
+        self.assertIn(held, self.core)
+        for line, needle in (
+            ("HANDLE h = CreateFileW(p, 0, 0, 0, OPEN_EXISTING, 0, 0);", "spells CreateFileW"),
+            ("HANDLE h = CreateFile2(p, 0, 0, OPEN_EXISTING, 0);", "spells CreateFile2"),
+            ("auto n = SE_RESTORE_NAME;", "spells SE_RESTORE_NAME"),
+            ("auto n = SeRestorePrivilege;", "spells SeRestorePrivilege"),
+            ("DWORD r = GENERIC_READ;", "spells GENERIC_READ"),
+            ("DWORD r = FILE_GENERIC_WRITE;", "spells FILE_GENERIC_WRITE"),
+            ("DWORD r = STANDARD_RIGHTS_ALL;", "spells STANDARD_RIGHTS_ALL"),
+            ("DWORD r = SPECIFIC_RIGHTS_ALL;", "spells SPECIFIC_RIGHTS_ALL"),
+            ("DWORD r = FILE_READ_DATA;", "spells FILE_READ_DATA"),
+            ("DWORD r = FILE_WRITE_DATA;", "spells FILE_WRITE_DATA"),
+            ("DWORD r = FILE_APPEND_DATA;", "spells FILE_APPEND_DATA"),
+            ("DWORD r = FILE_WRITE_ATTRIBUTES;", "spells FILE_WRITE_ATTRIBUTES"),
+            ("DWORD r = FILE_LIST_DIRECTORY;", "spells FILE_LIST_DIRECTORY"),
+            ("DWORD r = FILE_ADD_FILE;", "spells FILE_ADD_FILE"),
+            ("DWORD r = FILE_ADD_SUBDIRECTORY;", "spells FILE_ADD_SUBDIRECTORY"),
+            ("DWORD r = FILE_EXECUTE;", "spells FILE_EXECUTE"),
+            ("DWORD r = FILE_TRAVERSE;", "spells FILE_TRAVERSE"),
+            ("DWORD r = FILE_DELETE_CHILD;", "spells FILE_DELETE_CHILD"),
+            ("DWORD r = FILE_CREATE_PIPE_INSTANCE;", "spells FILE_CREATE_PIPE_INSTANCE"),
+            ("DWORD r = WRITE_DAC;", "spells WRITE_DAC"),
+            ("DWORD r = WRITE_OWNER;", "spells WRITE_OWNER"),
+            ("DWORD r = READ_CONTROL;", "spells READ_CONTROL"),
+            ("DWORD r = ACCESS_SYSTEM_SECURITY;", "spells ACCESS_SYSTEM_SECURITY"),
+            ("DWORD r = DELETE | SYNCHRONIZE;", "spells DELETE"),
+            ("DWORD r = MAXIMUM_ALLOWED;", "spells MAXIMUM_ALLOWED"),
+            ("DWORD r = FILE_ALL_ACCESS;", "spells FILE_ALL_ACCESS"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, held: self.core[held] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(held + ":") and needle in got[0], got)
+
+    def test_selftest_the_attribute_rights_and_the_duplicate_are_allowed(self):
+        # What the unit's own open asks for, and what the duplicate is made with, are not findings.
+        allowed = ("DWORD r = FILE_READ_EA | FILE_WRITE_EA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;\n"
+                   "BOOL d = DuplicateHandle(p, h, p, &o, 0, FALSE, DUPLICATE_SAME_ACCESS);\n"
+                   "DWORD s = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE | FILE_FLAG_OPEN_REPARSE_POINT;\n"
+                   "bool b = GetFileType(h) == FILE_TYPE_DISK; auto kFileGenericNote = 1; auto my_DELETE = 2;\n")
+        header, source = FILE_EA_UNIT
+        for rel in (HELD_FILE,):
+            with self.subTest(rel=rel):
+                self.assertEqual(core_problems({**self.core, rel: self.core[rel] + "\n" + allowed}), [])
+        # the unit may spell the write right once more only as the one-spelling rule says, so plant the rest
+        rest = allowed.replace(" | FILE_WRITE_EA", "")
+        self.assertEqual(core_problems({**self.core, source: self.core[source] + "\n" + rest}), [])
+
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"
         self.assert_flagged(name, "lower GRANDFATHERED", table={**GRANDFATHERED, name: 3})
@@ -720,12 +971,24 @@ class BoundedOsCall(unittest.TestCase):
                 '// read_efi_variable(v, d)\nauto x = "read_efi_variable(";\n'
                 'void j() { read_efi_variables(); my_read_efi_variable(); }\n'
                 '// hash_file_handle_bounded(h, 1, d, c, m)\nauto y = "hash_file_handle_bounded(";\n'
-                'void k() { my_hash_file_handle_bounded_x(); }\n')
+                'void k() { my_hash_file_handle_bounded_x(); }\n'
+                '// read_tag_ea_bounded(h, d) write_tag_ea_bounded(h, v, s, d)\nauto z = "write_tag_ea_bounded(";\n'
+                'void l() { my_read_tag_ea_bounded_x(); write_tag_ea_bounded_x(); }\n')
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
         unit = ("// AdjustTokenPrivileges( FILE_FLAG_BACKUP_SEMANTICS SetFilePointerEx( spdlog::warn\n"
                 'auto s = "SeBackupPrivilege spdlog";\n/* hash_file_handle_bounded(h, std::function f = 1) */\n')
-        header, source = HANDLE_HASH_UNIT
-        self.assertEqual(core_problems({**self.core, source: self.core[source] + unit}), [])
+        header, source, held = HANDLE_HASH_UNIT
+        for rel in (source, held):
+            self.assertEqual(core_problems({**self.core, rel: self.core[rel] + unit}), [])
+        ea_unit = ("// CreateFileW( GENERIC_READ DELETE FILE_WRITE_EA NtSetEaFile( NtQueryEaFile( spdlog::warn\n"
+                   'auto s = "AdjustTokenPrivileges FILE_WRITE_DATA NtSetEaFile(";\n'
+                   "/* run(g_file_ea_slot, f) read_tag_ea_bounded(h, std::function f = 1) */\n")
+        for rel in FILE_EA_UNIT:
+            self.assertEqual(core_problems({**self.core, rel: self.core[rel] + ea_unit}), [])
+        rights = ("// FILE_GENERIC_WRITE STANDARD_RIGHTS_ALL FILE_LIST_DIRECTORY CreateFileW( READ_CONTROL\n"
+                  'auto s = "FILE_ADD_FILE FILE_EXECUTE ACCESS_SYSTEM_SECURITY";\n')
+        for rel in (*FILE_EA_UNIT, HELD_FILE):
+            self.assertEqual(core_problems({**self.core, rel: self.core[rel] + rights}), [])
 
 
 if __name__ == "__main__":

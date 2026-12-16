@@ -20,6 +20,7 @@
 #include "me_response.hpp" // shared get_me body builder (REST /api/v1/me + legacy /api/me twin)
 #include "rbac_enforcement_read.hpp" // shared builder behind get_rbac_enforcement (REST twin: GET /api/v1/rbac/enforcement, #6033)
 #include "mcp_policy.hpp"
+#include "request_credential_pin.hpp" // request_pin::refused_principal
 #include "hardware_routes.hpp"   // HardwareRoutes::*Fn: the static_asserts pinning ToolDeps
 #include "mcp_tool_registry.hpp" // ToolRecord/ToolCallContext: the registry seam (merged by catalogue())
 #include "mcp_stream_bridge.hpp" // progress bridge core (2f PR 3a)
@@ -778,7 +779,7 @@ static_assert(kMaxFacetValueBytes == 2048,
 // nine result-set outputSchemas inside kTools[], so the nine copies cannot drift. They sit above the
 // array because scripts/ci/check-api-parity.py refuses a preprocessor line inside it; both are
 // #undef'd right after it.
-#define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, partly completed answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored; a set made from an inventory query also counts the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out). 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
+#define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, partly completed answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored; a set made from an inventory query also counts the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out), and each device whose version_gte or version_lte value could not be compared and that no condition matched. 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
 #define YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j("id","name","owner_principal","created_at","ttl_at","last_used_at","pinned","parent_id","source_kind","status","source_execution_id","device_count","agents_failed","agents_unanswered","partial")j"
 static const ToolDef kTools[] = {
     {"list_agents",
@@ -1803,9 +1804,12 @@ static const ToolDef kTools[] = {
      "`excluded_agent_count` in the result are those of the read, made before `conditions` and "
      "`parent_id` apply, so they can include a device outside the parent set. A parent_id that is "
      "pending or failed is refused -32602 RESULT_SET_NOT_READY; the new set inherits the "
-     "parent's agents_failed and agents_unanswered. REST v1 twin: "
+     "parent's agents_failed and agents_unanswered. A device whose version_gte or version_lte "
+     "value cannot be compared, and that no condition matched, is not judged a non-match: it "
+     "also counts in agents_unanswered (with a `parent_id`, only members of the parent), so the "
+     "set is partial and a NOT scope over it is refused. REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query.",
-     R"j({"type":"object","properties":{"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32},"value":{"type":"string","maxLength":512,"description":"Declared as a string because the in-house schema compiler (mcp_input_schema.cpp) supports a single type per node. The handler also accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
+     R"j({"type":"object","properties":{"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32,"description":"version_gte and version_lte compare dotted all-digit versions; a value with any other segment matches under neither operator."},"value":{"type":"string","maxLength":512,"description":"Declared as a string because the in-house schema compiler (mcp_input_schema.cpp) supports a single type per node. The handler also accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(,"excluded_agents":{"type":"array","maxItems":100,"items":{"type":"string"},"description":"Devices left out of the inventory read for being over the per-device record or byte limit, in byte order, only devices the caller may read"},"excluded_agent_count":{"type":"integer","minimum":0,"description":"Exact number of devices left out for that reason"}},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED
      R"j(,"excluded_agents","excluded_agent_count"]})j"},
@@ -20159,8 +20163,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // which makes the identical choice).
                 std::size_t excluded_by_poison = 0;
                 std::size_t excluded_by_parse_error = 0;
+                std::vector<std::string> unjudged_by_version;
                 auto results = yuzu::server::evaluate_inventory(
-                    eval_req, records, &excluded_by_poison, &excluded_by_parse_error);
+                    eval_req, records, &excluded_by_poison, &excluded_by_parse_error,
+                    &unjudged_by_version);
                 if (excluded_by_poison > 0) {
                     if (metrics) {
                         metrics
@@ -20221,6 +20227,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // inherit_completeness, which assigns the parent's counts.
                 cr.agents_unanswered += inventory_read::unjudged_count(
                     read_info, parent_members ? &*parent_members : nullptr);
+                // A device whose version could not be compared is not a definitive non-member:
+                // count it so the set reads partial and a NOT over it is refused (#10161 review).
+                cr.agents_unanswered += yuzu::server::unjudged_by_version_count(
+                    unjudged_by_version, results, parent_members ? &*parent_members : nullptr);
                 auto created = result_set_store_->create_materialized(cr, members);
                 if (!created) {
                     if (created.error() == ResultSetError::DbError) {
@@ -24808,11 +24818,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // A credential that now resolves to a DIFFERENT principal names that second
                     // principal in the row detail (through `audit_token`: caller-influenced text);
                     // the row itself stays attributed to the session the call began as.
-                    const bool principal_changed = fresh && fresh->username != session->username;
+                    const std::string second = fresh && fresh->username != session->username
+                                                   ? fresh->username
+                                                   : request_pin::refused_principal();
                     const bool row_ok = domain_row(
-                        "failure", principal_changed
-                                       ? withdrawn + " now=" + audit_token(fresh->username)
-                                       : withdrawn);
+                        "failure",
+                        second.empty() ? withdrawn : withdrawn + " now=" + audit_token(second));
                     res.status = 200;
                     if (*outcome == live::LiveOutcome::kGateUnreadable) {
                         res.set_content(
@@ -25699,11 +25710,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // A credential that now resolves to a DIFFERENT principal names that second
                     // principal in the row detail (through `audit_token`: caller-influenced text);
                     // the row itself stays attributed to the session the call began as.
-                    const bool principal_changed = fresh && fresh->username != session->username;
+                    const std::string second = fresh && fresh->username != session->username
+                                                   ? fresh->username
+                                                   : request_pin::refused_principal();
                     const bool row_ok = domain_row(
-                        "failure", principal_changed
-                                       ? withdrawn + " now=" + audit_token(fresh->username)
-                                       : withdrawn);
+                        "failure",
+                        second.empty() ? withdrawn : withdrawn + " now=" + audit_token(second));
                     res.status = 200;
                     if (*outcome == live::LiveOutcome::kGateUnreadable) {
                         res.set_content(

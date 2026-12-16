@@ -56,6 +56,8 @@
 #include "event_bus.hpp"
 #include "execution_event_bus.hpp"
 #include "execution_event_scope.hpp"
+#include "stream_attach.hpp"
+#include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /api/v1/events
 #include "execution_model.hpp" // #4030: shared execution list/agent/kpi/response row builders
 #include "me_response.hpp" // shared GET /api/v1/me + /api/me + MCP get_me body builder
 #include "response_query_model.hpp" // #2146 A2-R2: shared instruction/command-ID-keyed
@@ -76,6 +78,7 @@
 #include "guardian_rule_spec.hpp"
 #include "guardian_schema_registry.hpp"
 #include "http_route_sink.hpp"
+#include "request_credential_pin.hpp"       // request_pin::refused_principal
 #include "instruction_definition_model.hpp" // #4029: shared row/detail/export builders
 #include "inventory_eval.hpp"
 #include "openapi_spec_access.hpp" // external-linkage accessor for discover_routes.cpp / mcp_server.cpp
@@ -1045,10 +1048,12 @@ const std::string& openapi_spec() {
         }
       },
       "ExecutionSseEvent": {
-        "description": "JSON envelope emitted on every /api/v1/events SSE frame. Every bus event carries execution_id and a type that names a step in the published taxonomy. Real bus events (ExecutionBusEvent) and synthetic frames (ExecutionSyntheticEvent) differ in shape; the discriminator is the `type` field. Synthetic frames (replay-gap and events-dropped) carry execution_id, type and the fields listed on ExecutionSyntheticEvent; they have no event_id, timestamp_ms or payload.",
+        "description": "JSON envelope emitted on every /api/v1/events SSE frame. Every bus event carries execution_id and a type that names a step in the published taxonomy. Real bus events (ExecutionBusEvent) and synthetic frames (ExecutionSyntheticEvent) differ in shape; the discriminator is the `type` field. Synthetic frames (replay-gap and events-dropped) carry execution_id, type and the fields listed on ExecutionSyntheticEvent; they have no event_id, timestamp_ms or payload. The final frame of a stream the server ends is either `stream-closed` (ExecutionStreamClosedEvent: the caller's authority is gone or changed) or `stream-renew` (ExecutionStreamRenewEvent: the stream's maximum lifetime (27 to 30 minutes) was reached, or authority could not be confirmed; neither is a finding about the caller). Both name why the server ended the stream and when to reconnect, and carry no `id:` line.",
         "oneOf": [
           {"$ref": "#/components/schemas/ExecutionBusEvent"},
-          {"$ref": "#/components/schemas/ExecutionSyntheticEvent"}
+          {"$ref": "#/components/schemas/ExecutionSyntheticEvent"},
+          {"$ref": "#/components/schemas/ExecutionStreamClosedEvent"},
+          {"$ref": "#/components/schemas/ExecutionStreamRenewEvent"}
         ],
         "discriminator": {
           "propertyName": "type",
@@ -1057,7 +1062,9 @@ const std::string& openapi_spec() {
             "execution-progress": "#/components/schemas/ExecutionBusEvent",
             "execution-completed": "#/components/schemas/ExecutionBusEvent",
             "replay-gap": "#/components/schemas/ExecutionSyntheticEvent",
-            "events-dropped": "#/components/schemas/ExecutionSyntheticEvent"
+            "events-dropped": "#/components/schemas/ExecutionSyntheticEvent",
+            "stream-closed": "#/components/schemas/ExecutionStreamClosedEvent",
+            "stream-renew": "#/components/schemas/ExecutionStreamRenewEvent"
           }
         }
       },
@@ -1084,6 +1091,30 @@ const std::string& openapi_spec() {
           "missing_to": {"type": "integer", "format": "int64", "description": "Highest event_id in the eviction gap (replay-gap only)."},
           "dropped_count": {"type": "integer", "format": "int64", "description": "Number of events dropped from the per-connection queue since the last events-dropped frame on this connection (events-dropped only)."},
           "reason": {"type": "string", "description": "Free-text drop reason; currently always 'per-connection queue cap exceeded' (events-dropped only)."}
+        }
+      },
+      "ExecutionStreamClosedEvent": {
+        "type": "object",
+        "description": "The final frame of a /api/v1/events stream that the SERVER ended because the caller's authority is gone or changed, written as `event: stream-closed`, then an SSE `retry: <retry_after_ms>` line, then this JSON `data:`; the connection then closes cleanly (the HTTP body ends normally and the response carries `Connection: close`). The frame is a synthetic written by the route, never published on the event bus. It carries NO `id:` line, so the client's `Last-Event-ID` is not advanced past an event the bus never numbered. The stream rechecks the caller's authority about every 10 to 12 seconds (credential still valid, Execution:Read still admitted, the set of visible agents unchanged) and ends with this frame when that no longer holds. A stream that could not confirm authority, or that reached its maximum lifetime (27 to 30 minutes), ends with ExecutionStreamRenewEvent instead. Reconnect after `retry_after_ms` (a delay of 1000 to 5000 ms drawn per stream, the same value as the `retry:` line, so a browser EventSource and a hand-written client agree) with `Last-Event-ID` or `?since`: a reconnect is a fresh request that is authenticated and authorised again and replays from the per-execution ring under the caller's CURRENT scope. A reconnect that is refused (401, 403, 404 or 410) means the caller's authority is gone or the execution is finished: stop. A client that does not know this event may ignore it; the connection closing is the signal.",
+        "required": ["type", "reason", "retry_after_ms", "correlation_id", "execution_id"],
+        "properties": {
+          "type": {"type": "string", "enum": ["stream-closed"]},
+          "reason": {"type": "string", "enum": ["credential_revoked", "authority_changed"], "description": "`credential_revoked`: the token or session this stream was opened with is revoked, expired or no longer valid. `authority_changed`: the credential is valid but Execution:Read is no longer admitted, or the agents the caller may see changed (a shrink or a growth; the replay on reconnect uses the new set), or the authorisation answer could not be interpreted (the stream fails closed)."},
+          "retry_after_ms": {"type": "integer", "format": "int64", "minimum": 1000, "maximum": 5000, "description": "Milliseconds the server asks the client to wait before reconnecting; equals the `retry:` line of the same frame."},
+          "correlation_id": {"type": "string", "description": "Server-issued grep token (`req-<hex-ms>-<hex-seq>`) of the request that opened this stream; it is also in the audit row for credential_revoked and authority_changed closes."},
+          "execution_id": {"type": "string", "description": "The execution this stream was subscribed to."}
+        }
+      },
+      "ExecutionStreamRenewEvent": {
+        "type": "object",
+        "description": "The final frame of a /api/v1/events stream that the SERVER ended without finding anything wrong with the caller, written as `event: stream-renew`, then an SSE `retry: <retry_after_ms>` line, then this JSON `data:`; the connection then closes cleanly (`Connection: close`). Two reasons. `lifetime_expired`: the stream reached its maximum lifetime, 27 to 30 minutes chosen per stream (these streams never end on their own when the execution completes, so the cap bounds the worker and the stream lease a connected client can hold). `auth_unavailable`: the server could not confirm the caller's authority (an authentication, role or group store did not answer) for about 30 to 35 seconds after the last confirmation; this close writes an audit row. In both cases reconnect after `retry_after_ms` with `Last-Event-ID` or `?since`: the reconnect is a fresh request that is authenticated and authorised again and replays from the per-execution ring under the caller's CURRENT scope. After this event treat a refused reconnect as retryable with backoff, 401, 403 and 503 included, because a store outage refuses a valid credential too; 404 or 410 means the execution is not visible or is finished: stop. The frame is a synthetic written by the route, never published on the event bus, carries NO `id:` line, and is counted on yuzu_server_sse_stream_closes_total by reason.",
+        "required": ["type", "reason", "retry_after_ms", "correlation_id", "execution_id"],
+        "properties": {
+          "type": {"type": "string", "enum": ["stream-renew"]},
+          "reason": {"type": "string", "enum": ["lifetime_expired", "auth_unavailable"], "description": "`lifetime_expired`: the maximum lifetime (27 to 30 minutes) was reached. `auth_unavailable`: authority could not be confirmed for longer than the grace window."},
+          "retry_after_ms": {"type": "integer", "format": "int64", "minimum": 1000, "maximum": 5000, "description": "Milliseconds the server asks the client to wait before reconnecting; equals the `retry:` line of the same frame."},
+          "correlation_id": {"type": "string", "description": "Server-issued grep token (`req-<hex-ms>-<hex-seq>`) of the request that opened this stream; it is also in the audit row for an auth_unavailable close."},
+          "execution_id": {"type": "string", "description": "The execution this stream was subscribed to."}
         }
       },
       "A4ErrorEnvelope": {
@@ -1817,8 +1848,8 @@ const std::string& openapi_spec() {
       "overview": ["An execution is one dispatch of an instruction to a set of devices. This group has a live view and a stored view. The live view is a Server-Sent Events stream for one running execution, built for agentic workers that need to react as devices report. The stored view lists executions, returns one execution with optional per-device detail, returns its responses, and lists the executions it spawned.", "Every call is confined to what the caller may see. A caller limited to some management groups sees only executions that involve a device in scope, or that they dispatched themselves, and sees counts and event detail trimmed to that scope. A service-scoped API token is the exception: an execution its minting account dispatched is not visible to it merely because that account dispatched it, and it sees an execution only once an agent in its service scope has a status row for it, except on the per-target list, which also admits it on a target row of an in-scope device and serves only the rows of in-scope devices."],
       "how_it_works": [{"title": "Dispatch", "text": "Dispatching an instruction creates an execution with an id. That id is the only handle the stream needs."}, {"title": "Subscribe", "text": "Call the events stream with execution_id. An execution that is missing, or outside your scope, gives the same 404. An execution that has already finished gives 410."}, {"title": "Stream", "text": "Events arrive as JSON envelopes with numeric ids. A heartbeat event keeps the connection alive while nothing else is sent."}, {"title": "Resume", "text": "After a disconnect, reconnect with since or Last-Event-ID to replay what you missed. If the buffer no longer holds those events, a replay-gap event says which ids are missing."}, {"title": "Read final state", "text": "When the execution is complete, read GET /executions/{id}, its responses and its children to get the final picture."}],
       "tables": [{"title": "Stream event types", "caption": "The last column shows what a caller confined to some management groups receives.", "columns": ["Type", "Meaning", "Confined caller"], "rows": [["agent-transition", "One device changed status", "Only devices in scope"], ["execution-progress", "Running totals for the whole execution", "Not sent"], ["execution-completed", "The execution reached a final state", "Status only"], ["heartbeat", "Liveness signal, empty data", "Sent"], ["replay-gap", "Events between missing_from and missing_to are no longer buffered", "Sent"], ["events-dropped", "This connection fell behind and events were discarded", "Sent"]]}],
-      "access": {"permissions": ["Execution:Read, via the fleet-read check, gates /events, /executions, /executions/{id}, /executions/{id}/children and /executions/{id}/targets.", "Response:Read, via the fleet-read check, gates /executions/{id}/responses. It is a different securable from Execution:Read, so holding one does not give the other.", "Execution:Execute and then Execution:Read, via the fleet-read check, gate POST /executions/{id}/cancel and POST /executions/{id}/rerun. Neither sends anything to a device: cancel marks the stored execution cancelled, and rerun creates a pending record."], "audit": ["api.v1.events.subscribe, written on each successful subscribe, and as a denied row when the execution is missing or outside the caller's scope. If the success row cannot be saved the stream still starts and the response carries Sec-Audit-Failed: true. A rejected since writes no success row.", "execution.detail.fetch, written when the responses call succeeds and when the detail call is made with include=agents. Both fail with 503 if the row cannot be saved. The detail call also writes a denied row whenever it answers 404, for every caller class. A service-scoped API token that polls before an agent in its service scope has replied writes one such row per poll.", "execution.targets.fetch, written when the targets call serves a page (503 with Sec-Audit-Failed: true and no rows if the row cannot be saved) and as a denied row when a caller whose fleet-read scope is engaged asks about an execution they cannot see or that does not exist.", "execution.read, written as a denied row by the children call when a caller whose fleet-read scope is engaged (a management-group-confined caller or a service-scoped API token) asks about an execution they cannot see or that does not exist.", "execution.cancel and execution.rerun, written by the cancel and rerun calls: an attempted row before the change (503 with Sec-Audit-Failed: true, and no change, if it cannot be saved), then success, denied or failure. A confined caller's denial is identical for a hidden and a nonexistent execution."], "notes": ["The execution's dispatcher is admitted to see it so that a just-dispatched execution does not look missing. This does not bypass the trimming of counts and events for a confined caller. A service-scoped API token has no dispatcher admission: it sees an execution only once an agent in its service scope has a status row for it, so an execution its minting account dispatched reads as not found until an in-scope agent responds. The per-target list is the exception: it also admits that token on a target row of an in-scope device.", "A plain list, a plain detail call that succeeds and a successful children call write no audit row."]},
-      "good_to_know": [{"label": "Execution id required", "text": "The stream needs execution_id, matching letters, digits, underscore and hyphen, up to 128 characters. There is no stream across all executions."}, {"label": "Replay window", "text": "Replay comes from a bounded in-memory buffer of 1000 events per execution. With neither since nor Last-Event-ID the buffer is replayed from its start. A since that is not one non-negative whole number is a 400, answered before the stream budget is used and before any success audit row is written. A Last-Event-ID header that is malformed gives no error and replays nothing, so the stream is live only."}, {"label": "Slow readers", "text": "Each connection queues up to 500 events. When it is full the oldest are discarded and an events-dropped event reports how many."}, {"label": "Stream limits", "text": "Each open stream uses a worker from the shared stream budget (--max-sse-streams). Over the limit you get 429 with retry_after_ms. A single principal may hold 16 event streams at once."}, {"label": "Paging does not page", "text": "The list returns up to limit rows with no cursor. limit defaults to 100 and is held between 1 and 500, and a limit that is not a whole number is a 400. pagination.total is the number of rows returned, and page_size always reads 50."}, {"label": "Confined view", "text": "For a confined caller, scope_expression and parameter_values read (redacted - confined view), and the agent counts include only devices in scope. Counts can run low because they only include devices that have already responded."}, {"label": "Per-device detail", "text": "include=agents adds per-device rows and a kpi summary. The match is a substring test on the include value, and this expansion is audited."}, {"label": "Responses paging", "text": "The responses call rejects offset with 400 because the order changes while an execution runs. Use limit (up to 1000) and since. Rows have a narrower shape than the general responses calls."}, {"label": "Target list", "text": "The targets call lists every device a dispatch meant to reach, including offline, not_sent, withheld and quarantined ones that have no per-device row elsewhere. It pages by keyset with next_cursor and has_more, and population says whether the list was named (listed) or limited to connected devices (connected_only). A run whose target list was not recorded returns an empty list with an empty targets_state, which is not the same as an empty list for a run that was recorded."}, {"label": "Children cap", "text": "The children call returns at most 100 executions and sets result_truncated_by_cap inside data when there were more. It has no pagination object."}, {"label": "Degraded reads", "text": "If the execution tracker or response store cannot be read, these calls answer 503 with retry_after_ms. They do not answer 404 or an empty list."}],
+      "access": {"permissions": ["Execution:Read, via the fleet-read check, gates /events, /executions, /executions/{id}, /executions/{id}/children and /executions/{id}/targets.", "Response:Read, via the fleet-read check, gates /executions/{id}/responses. It is a different securable from Execution:Read, so holding one does not give the other.", "Execution:Execute and then Execution:Read, via the fleet-read check, gate POST /executions/{id}/cancel and POST /executions/{id}/rerun. Neither sends anything to a device: cancel marks the stored execution cancelled, and rerun creates a pending record."], "audit": ["api.v1.events.subscribe, written on each successful subscribe, and as a denied row when the execution is missing or outside the caller's scope. If the success row cannot be saved the stream still starts and the response carries Sec-Audit-Failed: true. A rejected since writes no success row.", "api.v1.events.close, written when the server ends an events stream with reason credential_revoked, authority_changed or auth_unavailable, under the principal the stream was opened with. A lifetime_expired close and a client disconnect write no row. A row that cannot be saved is logged and counted and the stream closes anyway.", "execution.detail.fetch, written when the responses call succeeds and when the detail call is made with include=agents. Both fail with 503 if the row cannot be saved. The detail call also writes a denied row whenever it answers 404, for every caller class. A service-scoped API token that polls before an agent in its service scope has replied writes one such row per poll.", "execution.targets.fetch, written when the targets call serves a page (503 with Sec-Audit-Failed: true and no rows if the row cannot be saved) and as a denied row when a caller whose fleet-read scope is engaged asks about an execution they cannot see or that does not exist.", "execution.read, written as a denied row by the children call when a caller whose fleet-read scope is engaged (a management-group-confined caller or a service-scoped API token) asks about an execution they cannot see or that does not exist.", "execution.cancel and execution.rerun, written by the cancel and rerun calls: an attempted row before the change (503 with Sec-Audit-Failed: true, and no change, if it cannot be saved), then success, denied or failure. A confined caller's denial is identical for a hidden and a nonexistent execution."], "notes": ["The execution's dispatcher is admitted to see it so that a just-dispatched execution does not look missing. This does not bypass the trimming of counts and events for a confined caller. A service-scoped API token has no dispatcher admission: it sees an execution only once an agent in its service scope has a status row for it, so an execution its minting account dispatched reads as not found until an in-scope agent responds. The per-target list is the exception: it also admits that token on a target row of an in-scope device.", "A plain list, a plain detail call that succeeds and a successful children call write no audit row."]},
+      "good_to_know": [{"label": "Execution id required", "text": "The stream needs execution_id, matching letters, digits, underscore and hyphen, up to 128 characters. There is no stream across all executions."}, {"label": "Replay window", "text": "Replay comes from a bounded in-memory buffer of 1000 events per execution. With neither since nor Last-Event-ID the buffer is replayed from its start. A since that is not one non-negative whole number is a 400, answered before the stream budget is used and before any success audit row is written. A Last-Event-ID header that is malformed gives no error and replays nothing, so the stream is live only."}, {"label": "Slow readers", "text": "Each connection queues up to 500 events and 8 MiB. When it is full the oldest are discarded and an events-dropped event reports how many."}, {"label": "Stream limits", "text": "Each open stream uses a worker from the shared stream budget (--max-sse-streams). Over the limit you get 429 with retry_after_ms. A single principal may hold 16 event streams at once."}, {"label": "Paging does not page", "text": "The list returns up to limit rows with no cursor. limit defaults to 100 and is held between 1 and 500, and a limit that is not a whole number is a 400. pagination.total is the number of rows returned, and page_size always reads 50."}, {"label": "Confined view", "text": "For a confined caller, scope_expression and parameter_values read (redacted - confined view), and the agent counts include only devices in scope. Counts can run low because they only include devices that have already responded."}, {"label": "Per-device detail", "text": "include=agents adds per-device rows and a kpi summary. The match is a substring test on the include value, and this expansion is audited."}, {"label": "Responses paging", "text": "The responses call rejects offset with 400 because the order changes while an execution runs. Use limit (up to 1000) and since. Rows have a narrower shape than the general responses calls."}, {"label": "Target list", "text": "The targets call lists every device a dispatch meant to reach, including offline, not_sent, withheld and quarantined ones that have no per-device row elsewhere. It pages by keyset with next_cursor and has_more, and population says whether the list was named (listed) or limited to connected devices (connected_only). A run whose target list was not recorded returns an empty list with an empty targets_state, which is not the same as an empty list for a run that was recorded."}, {"label": "Children cap", "text": "The children call returns at most 100 executions and sets result_truncated_by_cap inside data when there were more. It has no pagination object."}, {"label": "Degraded reads", "text": "If the execution tracker or response store cannot be read, these calls answer 503 with retry_after_ms. They do not answer 404 or an empty list."}],
       "docs": ["docs/user-manual/rest-api.md", "docs/user-manual/response-store.md"]
     }},
 )json"
@@ -1991,7 +2022,7 @@ const std::string& openapi_spec() {
       "how_it_works": [{"title": "Produce a set", "text": "An inventory query or a direct create fills the set at once. An Echo SQL query or an instruction run dispatches a command to agents and returns a pending set with no members yet."}, {"title": "Wait for answers", "text": "A background pass runs about every two seconds. It fills a pending set when every targeted agent has answered, or after five minutes with whatever has answered by then. Only successful replies that match the set's matcher become members."}, {"title": "Narrow further", "text": "Pass a set as parent_id when producing the next set, or use from_result_set:<id> in a scope expression. The producers that run a query limit it to the devices the earlier set holds."}, {"title": "Keep or expire", "text": "Pin a set to keep it. Unpinned sets are removed by a sweep that runs about every five minutes once their expiry has passed."}],
       "tables": [{"title": "Ways to make a set", "columns": ["Route", "What runs", "Result", "Permission"], "rows": [["POST /result-sets", "Nothing. You supply device_ids", "materialized at once", "Ownership only. Infrastructure:Read scope applies when device_ids is not empty"], ["POST /result-sets/from-inventory-query", "An inventory query on the server", "materialized at once", "Inventory:Read, management group scoped"], ["POST /result-sets/from-echo-query", "SQL sent to agents (echo sql)", "pending, filled later", "Execution:Execute"], ["POST /result-sets/from-instruction-result", "A stored instruction definition sent to agents", "pending, filled later", "Execution:Execute"], ["POST /result-sets/{id}/re-eval", "The set's own source query, run again", "new pending set", "Execution:Execute"]]}, {"title": "Limits", "columns": ["Limit", "Value", "When it is reached"], "rows": [["Default lifetime", "1 hour", "The sweep removes the set unless it is pinned"], ["Sets per owner", "10000", "Creating another set is refused"], ["Members per set", "100000", "A direct create is refused"], ["Response rows read to fill a pending set", "100000", "The set is marked failed, not filled: it reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log"],["Pinned sets per owner", "50", "Pinning another set is refused"], ["Wait for a pending set", "5 minutes", "The set is filled with the replies received so far"], ["Inventory rows read", "5000", "The inventory query is refused, never cut short"], ["SQL text length", "100000 bytes", "The request is refused"], ["List page size", "50 by default, up to 500", "A whole number outside 1 to 500 falls back to 50. Anything that is not a whole number is a 400"], ["Member page size", "1000 by default, up to 10000", "A whole number outside 1 to 10000 falls back to 1000. Anything that is not a whole number is a 400"]]}],
       "access": {"permissions": ["Execution:Execute gates from-echo-query, from-instruction-result and re-eval. The dispatch is limited to devices the caller may reach, so hidden devices are never sent the command.", "Inventory:Read, management group scoped, gates from-inventory-query. Devices outside the caller's scope are left out of the match.", "Infrastructure:Read, management group scoped, gates the members list and is applied before paging. It also gates a direct create whose device_ids list is not empty.", "Infrastructure:Write (create, pin, unpin) and Infrastructure:Delete (delete) are borrowed labels for the MCP tier check. They are not grantable RBAC permissions."], "audit": ["result_set.create, written for each create or re-eval attempt that passes validation. The outcome is success, denied or failure, and the detail carries a reason token. The success row is written after the set exists and a failed write does not undo it. A request refused at validation with a 400 (bad JSON) writes no row, except that a missing or oversized sql, or a sql over a raw capture table (RESULT_SET_REEVAL_STALE_SOURCE), on from-echo-query and re-eval writes a result_set.create row with outcome denied and reason=sql_missing, sql_too_large or stale_source (never the sql text), the same stale_source refusal of an echo.sql instruction, on from-instruction-result and on re-eval of an instruction_result set, writes one with source_kind=instruction_result, and a refusal for a NUL byte in the name, the sql, an instruction parameter or parent_id writes a result_set.create row with outcome denied and reason=field_contains_nul, and a RESULT_SET_SOURCE_NOT_SUPPORTED refusal (a Forensics-tier source) writes one with reason=forensics_source and source_kind. A 409 RESULT_SET_NOT_READY refusal (a pending or failed parent) writes no row.", "result_set.pin, result_set.unpin and result_set.delete, written on success.", "result_set.access, outcome denied, written when an id is not found or not owned by the caller.", "result_set.list, result_set.members and result_set.lineage, outcome failure only, written when the store read fails. Successful reads are not audited.", "result_set.heal, written when re-eval discards a stored query that nests too deeply.", "result_set.create.access_denied, result_set.list.access_denied and the matching verbs for detail, members, lineage, pin, unpin and delete, outcome denied, written when a service-scoped token is refused."], "notes": ["Service-scoped API tokens get a 403 on the nine routes that do not dispatch, and the error names no permission to ask for. The three routes that dispatch (from-echo-query, from-instruction-result, re-eval) rely on the Execution:Execute check instead.", "A token that carries an MCP tier is also held to that tier's policy on create, pin, unpin and delete. Plain sessions and tokens without a tier are not affected by that check.", "Every route here has an MCP twin, for example list_result_sets, create_result_set_from_echo_query and reevaluate_result_set."]},
-      "good_to_know": [{"label": "Pending sets", "text": "The two dispatching producers and re-eval answer 202 with status pending and device_count 0. Poll GET /result-sets/{id} until status is materialized, or watch source_execution_id on the events stream. A direct create and an inventory query answer 201 with the finished set."}, {"label": "After a dispatch", "text": "If the store fails or the quota is hit after the command was already sent, the error message says so and carries the execution id. Do not send the request again. Look up that execution to see what happened."}, {"label": "Nobody reached", "text": "A 503 with RESULT_SET_NO_AGENTS means the command reached no agent. Targets may be unreachable, hidden from the caller, quarantined, or withheld because containment state could not be read. The response does not say which, because hidden devices must stay hidden."}, {"label": "Parent ids", "text": "On the two dispatching producers parent_id may be an rs_ id or the name of one of the caller's own sets. A direct create and the inventory query take the rs_ id only, and the id in a route path is always an rs_ id. A parent_id that is empty or not a string is rejected with 400 and never ignored."}, {"label": "Inventory query", "text": "The query reads at most 5000 inventory rows. If the read is cut short, or a record cannot be parsed, the route answers 503 and creates nothing. A device over the per-device limit (more than 32 records or 1 MiB) is left out unjudged, so the set can be narrower than the true match: the response names it, and the set counts it in agents_unanswered and reads partial. With parent_id, only members of that parent are kept, and a left-out device counts only if it is a member of the parent, or when more than 100 were left out."}, {"label": "Re-eval", "text": "Only sets made by an Echo query or an instruction run can be re-evaluated. The result is a new set, and a named original gives it the same name with the suffix (re-eval). The original is left alone. The caller's current permission and visibility apply, so the new members can differ. It is refused with 400 if the original was built from a parent set that has since been deleted."}, {"label": "Members and counts", "text": "The members list shows only devices the caller can see, and that narrowing happens before the page limit. The device_count on the set record is not narrowed, so it can be larger than what the list returns."}, {"label": "Unknown ids on create", "text": "If any id in device_ids is unknown or hidden from the caller the whole request is refused with 400. The message names up to 20 of them. An unknown id and a hidden one look the same."}, {"label": "Fail-closed reads", "text": "List, members and lineage answer 503 with retry_after_ms 5000 when the store cannot be read. They never return an empty list for a failed read."}, {"label": "Pin and delete", "text": "A pinned set cannot be deleted until it is unpinned, and the 51st pin is refused. A delete answers 200 with deleted true, not 204."}, {"label": "Input checks", "text": "Each inventory condition is checked before the query runs: plugin, field and op must be strings, and the value must be a string, a number (with a comparison operator) or a boolean (with == or !=). A bad condition is a 400. On from-instruction-result a matcher that is present but not a JSON object, or has a malformed threshold, is a 400 and nothing is dispatched."}, {"label": "Who becomes a member", "text": "An Echo query keeps agents that returned at least one row, or every successful responder when include_empty is true. An instruction run with no matcher keeps every successful responder, and its matcher can ask for any response, a minimum number of Echo rows, or a test on one output column. A responder that failed never qualifies."}],
+      "good_to_know": [{"label": "Pending sets", "text": "The two dispatching producers and re-eval answer 202 with status pending and device_count 0. Poll GET /result-sets/{id} until status is materialized, or watch source_execution_id on the events stream. A direct create and an inventory query answer 201 with the finished set."}, {"label": "After a dispatch", "text": "If the store fails or the quota is hit after the command was already sent, the error message says so and carries the execution id. Do not send the request again. Look up that execution to see what happened."}, {"label": "Nobody reached", "text": "A 503 with RESULT_SET_NO_AGENTS means the command reached no agent. Targets may be unreachable, hidden from the caller, quarantined, or withheld because containment state could not be read. The response does not say which, because hidden devices must stay hidden."}, {"label": "Parent ids", "text": "On the two dispatching producers parent_id may be an rs_ id or the name of one of the caller's own sets. A direct create and the inventory query take the rs_ id only, and the id in a route path is always an rs_ id. A parent_id that is empty or not a string is rejected with 400 and never ignored."}, {"label": "Inventory query", "text": "The query reads at most 5000 inventory rows. If the read is cut short, or a record cannot be parsed, the route answers 503 and creates nothing. A device over the per-device limit (more than 32 records or 1 MiB) is left out unjudged, so the set can be narrower than the true match: the response names it, and the set counts it in agents_unanswered and reads partial. With parent_id, only members of that parent are kept, and a left-out device counts only if it is a member of the parent, or when more than 100 were left out. A device whose version_gte or version_lte value could not be compared, and that no condition matched, is counted in agents_unanswered too, so a NOT scope over the set is refused."}, {"label": "Re-eval", "text": "Only sets made by an Echo query or an instruction run can be re-evaluated. The result is a new set, and a named original gives it the same name with the suffix (re-eval). The original is left alone. The caller's current permission and visibility apply, so the new members can differ. It is refused with 400 if the original was built from a parent set that has since been deleted."}, {"label": "Members and counts", "text": "The members list shows only devices the caller can see, and that narrowing happens before the page limit. The device_count on the set record is not narrowed, so it can be larger than what the list returns."}, {"label": "Unknown ids on create", "text": "If any id in device_ids is unknown or hidden from the caller the whole request is refused with 400. The message names up to 20 of them. An unknown id and a hidden one look the same."}, {"label": "Fail-closed reads", "text": "List, members and lineage answer 503 with retry_after_ms 5000 when the store cannot be read. They never return an empty list for a failed read."}, {"label": "Pin and delete", "text": "A pinned set cannot be deleted until it is unpinned, and the 51st pin is refused. A delete answers 200 with deleted true, not 204."}, {"label": "Input checks", "text": "Each inventory condition is checked before the query runs: plugin, field and op must be strings, and the value must be a string, a number (with a comparison operator) or a boolean (with == or !=). A bad condition is a 400. On from-instruction-result a matcher that is present but not a JSON object, or has a malformed threshold, is a 400 and nothing is dispatched."}, {"label": "Who becomes a member", "text": "An Echo query keeps agents that returned at least one row, or every successful responder when include_empty is true. An instruction run with no matcher keeps every successful responder, and its matcher can ask for any response, a minimum number of Echo rows, or a test on one output column. A responder that failed never qualifies."}],
       "docs": ["docs/user-manual/rbac.md"]
     }},
 )json"
@@ -2694,7 +2725,7 @@ const std::string& openapi_spec() {
         // byte-identical to the unsplit form.
         R"json(
     "/events": {
-      "get": {"operationId": "getEvents", "summary": "Subscribe to per-execution live events (JSON SSE)", "tags": ["Events"], "description": "Authenticated JSON Server-Sent Events channel. Gated by the fleet-read check (Execution:Read): an execution with no agent visible to the caller 404s identically to a nonexistent one; a confined subscriber's agent-transition events are filtered to their in-scope agents, execution-progress is withheld, and execution-completed carries only the real terminal status (no fleet-wide counts). Reuses the per-execution event bus that backs the dashboard /sse/executions/{id} route. Each SSE frame carries an `id:`, `event:` (one of `agent-transition`, `execution-progress`, `execution-completed`, plus the synthetic `replay-gap` / `events-dropped` / `heartbeat`), and a JSON `data:` payload conforming to ExecutionSseEvent. Reconnect via `Last-Event-ID` request header OR `?since=<event_id>` query (query wins). A `?since` that is not one non-negative base-10 integer is a 400 (answered before the stream budget is touched and before the success audit row); a malformed `Last-Event-ID` header is served live only (nothing replayed). On reconnect with a cursor above 0, after the per-execution ring buffer has evicted newer events (FIFO, ~1000 events / ~30s window), a synthetic `replay-gap` frame is emitted as the first event so the worker knows state may be inconsistent. A slow consumer that lets the per-connection queue fill receives a synthetic `events-dropped` envelope summarising the drop count rather than silent OOM growth. Delivery is neither exactly once nor guaranteed to be in order: the stream says that something changed and is not the record. An event can arrive more than once, a late one can arrive after newer ones, and an event can be missed with no replay-gap or events-dropped frame, so confirm state with GET /api/v1/executions/{id}, including after execution-completed. Errors use the standard error envelope. Response headers always include X-Correlation-Id; Sec-Audit-Failed: true is set when audit persistence fails.", "parameters": [{"name": "execution_id", "in": "query", "required": true, "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}, "description": "Execution to subscribe to. Required: subscribing to all executions without an execution_id is not supported."}, {"name": "since", "in": "query", "schema": {"type": "integer", "minimum": 0}, "description": "Replay events with id > since. Overrides Last-Event-ID header. A value that is not one non-negative base-10 integer is a 400."}, {"name": "Last-Event-ID", "in": "header", "schema": {"type": "string"}, "description": "Browser EventSource auto-reconnect header. Ignored when `since` is set."}], "responses": {"200": {"description": "SSE stream. Content-Type: text/event-stream. Each `data:` line is an ExecutionSseEvent.", "headers": {"X-Correlation-Id": {"schema": {"type": "string"}}, "Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when audit row persistence failed; subscription still proceeds."}}, "content": {"text/event-stream": {"schema": {"$ref": "#/components/schemas/ExecutionSseEvent"}}}}, "400": {"description": "Missing or malformed execution_id, or a malformed since", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "401": {"description": "Authentication required"}, "403": {"description": "Insufficient permission (Execution:Read)"}, "404": {"description": "Execution not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "410": {"description": "Execution already terminal — subscribe-time stream is no longer available", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "Tracker or event bus not initialised; envelope includes retry_after_ms.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+      "get": {"operationId": "getEvents", "summary": "Subscribe to per-execution live events (JSON SSE)", "tags": ["Events"], "description": "Authenticated JSON Server-Sent Events channel. Gated by the fleet-read check (Execution:Read): an execution with no agent visible to the caller 404s identically to a nonexistent one; a confined subscriber's agent-transition events are filtered to their in-scope agents, execution-progress is withheld, and execution-completed carries only the real terminal status (no fleet-wide counts). Reuses the per-execution event bus that backs the dashboard /sse/executions/{id} route. Each SSE frame carries an `id:`, `event:` (one of `agent-transition`, `execution-progress`, `execution-completed`, plus the synthetic `replay-gap` / `events-dropped` / `heartbeat`), and a JSON `data:` payload conforming to ExecutionSseEvent. The stream is also ended by the server: it rechecks the caller's authority about every 10 to 12 seconds and closes when the credential is revoked, or the visible set of agents changes or authorisation is withdrawn (one final `stream-closed` frame). It also ends when authority could not be confirmed for about 30 to 35 seconds, and after 27 to 30 minutes regardless (one final `stream-renew` frame for either; no `id:` line on either event; an SSE `retry:` line and a JSON body with `reason`, `retry_after_ms`, `correlation_id` and `execution_id`, see ExecutionStreamClosedEvent and ExecutionStreamRenewEvent) and then ends the connection. Reconnect after `retry_after_ms`; after `stream-closed` a refused reconnect means the authority is gone; after `stream-renew` treat a refusal, 401 and 403 included, as retryable with backoff. Reconnect via `Last-Event-ID` request header OR `?since=<event_id>` query (query wins). A `?since` that is not one non-negative base-10 integer is a 400 (answered before the stream budget is touched and before the success audit row); a malformed `Last-Event-ID` header is served live only (nothing replayed). On reconnect with a cursor above 0, after the per-execution ring buffer has evicted newer events (FIFO, ~1000 events / ~30s window), a synthetic `replay-gap` frame is emitted as the first event so the worker knows state may be inconsistent. A slow consumer that lets the per-connection queue fill receives a synthetic `events-dropped` envelope summarising the drop count rather than silent OOM growth. Delivery is neither exactly once nor guaranteed to be in order: the stream says that something changed and is not the record. An event can arrive more than once, a late one can arrive after newer ones, and an event can be missed with no replay-gap or events-dropped frame, so confirm state with GET /api/v1/executions/{id}, including after execution-completed. Errors use the standard error envelope. Response headers always include X-Correlation-Id; Sec-Audit-Failed: true is set when audit persistence fails.", "parameters": [{"name": "execution_id", "in": "query", "required": true, "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}, "description": "Execution to subscribe to. Required: subscribing to all executions without an execution_id is not supported."}, {"name": "since", "in": "query", "schema": {"type": "integer", "minimum": 0}, "description": "Replay events with id > since. Overrides Last-Event-ID header. A value that is not one non-negative base-10 integer is a 400."}, {"name": "Last-Event-ID", "in": "header", "schema": {"type": "string"}, "description": "Browser EventSource auto-reconnect header. Ignored when `since` is set."}], "responses": {"200": {"description": "SSE stream. Content-Type: text/event-stream. Each `data:` line is an ExecutionSseEvent. When the server ends the stream the last frame is `stream-closed` (authority gone or changed) or `stream-renew` (maximum lifetime reached, or authority unconfirmed: reconnect), and the connection closes (`Connection: close`).", "headers": {"X-Correlation-Id": {"schema": {"type": "string"}}, "Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when audit row persistence failed; subscription still proceeds."}}, "content": {"text/event-stream": {"schema": {"$ref": "#/components/schemas/ExecutionSseEvent"}}}}, "400": {"description": "Missing or malformed execution_id, or a malformed since", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "401": {"description": "Authentication required"}, "403": {"description": "Insufficient permission (Execution:Read)"}, "404": {"description": "Execution not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "410": {"description": "Execution already terminal — subscribe-time stream is no longer available", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "Tracker or event bus not initialised; envelope includes retry_after_ms.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },
     "/executions": {
       "get": {"operationId": "getExecutions", "summary": "List executions, fleet-confined", "tags": ["Events"], "description": "REST v1 twin of the dashboard /fragments/executions list fragment and the MCP list_executions tool; all three return the same row shape. Gated on the fleet-read check (Execution:Read), the same check the fragment uses. Rows carry the definition name (resolved + memoized per request) and a truncated last_error_detail preview alongside the existing agents_targeted/responded/success/failure split.", "parameters": [{"name": "definition_id", "in": "query", "required": false, "schema": {"type": "string"}}, {"name": "status", "in": "query", "required": false, "schema": {"type": "string"}}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "default": 100, "maximum": 500}}], "responses": {"200": {"description": "Execution list", "headers": {"X-Correlation-Id": {"schema": {"type": "string"}}}, "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/ExecutionListRow"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}}}}}}, "400": {"description": "Invalid numeric query parameter"}, "401": {"description": "Authentication required"}, "403": {"description": "Insufficient permission (Execution:Read)"}, "503": {"description": "Execution tracker not initialised or degraded; envelope includes retry_after_ms.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
@@ -3126,7 +3157,7 @@ const std::string& openapi_spec() {
       "get": {"operationId": "getEchoRetentionPaused", "summary": "Echo retention-paused source list", "tags": ["Dashboard Echo"], "description": "Requires Infrastructure:Read. JSON twin of GET /fragments/echo/retention-paused: the CALLING OPERATOR'S most recent echo.status scan (per-username state), filtered to the agents that operator can see, one row per (agent, paused source). scan_id is \"\" when the operator has not dispatched a scan yet -- POST /fragments/echo/retention-paused/scan is dashboard-only today (it is a mutating dispatch route). result_truncated_by_cap is true when the scan's response read reached its 10,000-row or 50 MiB cap, so rows and the counters are PARTIAL (a dropped response reads as an agent that never answered); store_degraded is then also true so a client that does not know the newer field still sees the result is incomplete, and result_truncated_by_cap tells a cut apart from a failed read. Cache-Control: no-store, private + Vary: Cookie (per-operator-scoped data). Unaudited on success -- scan/config metadata, not per-device behavioral content (matches this fragment's own today-unaudited posture).", "responses": {"200": {"description": "{data: {scan_id, scan_count, scan_at, agents_responded, agents_with_no_paused_sources, agents_filtered_out_of_scope, store_degraded, result_truncated_by_cap, rows: [{agent_id, agent_display, source, paused_at, hourly_rows, oldest_ts, value_error, enabled_raw}]}}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/EchoRetentionPausedScan"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "RBAC denied (Infrastructure:Read)"}}}
     },
     "/inventory/evaluate": {
-      "post": {"operationId": "postInventoryEvaluate", "summary": "Evaluate inventory conditions across agents", "tags": ["Inventory"], "description": "Always available in a running server; the server refuses to start if the inventory store cannot be built (for example Postgres unreachable at boot). Requires Inventory:Read; a management-group-confined caller is evaluated over its own devices only, and a service-scoped token is refused with 403. Returns agents whose generic-inventory data matches the supplied conditions (all/any combine; any value other than \"any\" means all). A device whose generic records visible to this read are more than 32, or more than 1 MiB (data, both ids and 8 bytes per record), is left out whole and is not judged: excluded_agent_count counts such devices and excluded_agents names at most 100. This is decided before the conditions, so it can name a device that would not have matched.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["conditions"], "properties": {"agent_id": {"type": "string", "description": "Scope to a single agent"}, "combine": {"type": "string", "enum": ["all", "any"], "default": "all", "description": "Any value other than \"any\" is treated as \"all\" (AND)."}, "conditions": {"type": "array", "items": {"type": "object", "properties": {"plugin": {"type": "string"}, "field": {"type": "string"}, "op": {"type": "string", "enum": ["==", "!=", ">", ">=", "<", "<=", "contains", "exists", "version_gte", "version_lte"], "description": "An unrecognized op silently matches nothing for that condition."}, "value": {"oneOf": [{"type": "string"}, {"type": "integer"}, {"type": "boolean"}], "description": "A string, or a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically and exactly, and a stored numeric string counts as a number; JSON integers are exact and every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is refused, so send an integer, or the decimal as a string under >, >=, <, <= (at most 15 significant digits, below 2^53, not subnormal); write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as \"1e16\" (read exactly)), or a boolean for == and != only. Null, an array, an object, or a number/boolean under any other op is refused (400)."}}}}}}}}}, "responses": {"200": {"description": "{data: [{agent_id, match, matched_value, plugin, collected_at}]}. Top-level truncated (bool) and truncated_reason (\"row_cap\", \"byte_cap\" or null) are always present: truncated is true when the underlying read was cut at its row (5000) or 8 MiB aggregate payload cap, and then absent devices may simply not have been read, not non-matching; a read of exactly 5000 rows is not cut. result_truncated_by_cap (bool) is also present, and true, when truncated is true.", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta", "truncated", "truncated_reason", "excluded_agents", "excluded_agent_count"], "properties": {"excluded_agents": {"type": "array", "maxItems": 100, "items": {"type": "string"}, "description": "Devices left out of the read for being over the per-device record or byte limit, in byte order, at most 100, only devices the caller may read."}, "excluded_agent_count": {"type": "integer", "minimum": 0, "description": "Exact number of devices left out for that reason."}, "data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryEvalResult"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "truncated": {"type": "boolean", "description": "True when the inventory read was cut at its 5000-row or 8 MiB cap: absent devices may not have been read, so the answer is not a verdict over the whole fleet. Exact: a read of exactly 5000 rows is not cut."}, "truncated_reason": {"type": ["string", "null"], "enum": ["row_cap", "byte_cap", null], "description": "Which cap cut the read; null when truncated is false. When both bound, byte_cap."}, "result_truncated_by_cap": {"type": "boolean", "description": "Present and true when truncated is true (the earlier flag, kept for existing callers)."}, "results_excluded_by_poison": {"type": "integer", "description": "Present only when non-zero: records skipped for exceeding the JSON nesting guard."}, "results_excluded_by_parse_error": {"type": "integer", "description": "Present only when non-zero: records skipped because their stored data failed to parse."}}}}}}, "400": {"description": "Invalid JSON, agent_id or combine not a JSON string, an agent_id with a byte below 0x20 or over 256 bytes, conditions larger than 500 entries, or a condition that is not an object, has a non-string plugin/field/op, or has a value of a refused type (see the value schema)"}, "403": {"description": "A service-scoped API token (refused before any permission is checked; the audit action is inventory.generic.access_denied and the body names no permission), or a caller without Inventory:Read", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The permission lookup could not be read, or the inventory store is degraded: the error envelope carries retry_after_ms. A store that is not open, or a fleet-read check that is not wired, is a 503 without retry_after_ms."}}}
+      "post": {"operationId": "postInventoryEvaluate", "summary": "Evaluate inventory conditions across agents", "tags": ["Inventory"], "description": "Always available in a running server; the server refuses to start if the inventory store cannot be built (for example Postgres unreachable at boot). Requires Inventory:Read; a management-group-confined caller is evaluated over its own devices only, and a service-scoped token is refused with 403. Returns agents whose generic-inventory data matches the supplied conditions (all/any combine; any value other than \"any\" means all). A device whose generic records visible to this read are more than 32, or more than 1 MiB (data, both ids and 8 bytes per record), is left out whole and is not judged: excluded_agent_count counts such devices and excluded_agents names at most 100. This is decided before the conditions, so it can name a device that would not have matched.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["conditions"], "properties": {"agent_id": {"type": "string", "description": "Scope to a single agent"}, "combine": {"type": "string", "enum": ["all", "any"], "default": "all", "description": "Any value other than \"any\" is treated as \"all\" (AND)."}, "conditions": {"type": "array", "items": {"type": "object", "properties": {"plugin": {"type": "string"}, "field": {"type": "string"}, "op": {"type": "string", "enum": ["==", "!=", ">", ">=", "<", "<=", "contains", "exists", "version_gte", "version_lte"], "description": "An unrecognized op silently matches nothing for that condition. version_gte and version_lte compare dotted all-digit versions; a value with any other segment matches under neither operator."}, "value": {"oneOf": [{"type": "string"}, {"type": "integer"}, {"type": "boolean"}], "description": "A string, or a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically and exactly, and a stored numeric string counts as a number; JSON integers are exact and every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is refused, so send an integer, or the decimal as a string under >, >=, <, <= (at most 15 significant digits, below 2^53, not subnormal); write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as \"1e16\" (read exactly)), or a boolean for == and != only. Null, an array, an object, or a number/boolean under any other op is refused (400)."}}}}}}}}}, "responses": {"200": {"description": "{data: [{agent_id, match, matched_value, plugin, collected_at}]}. Top-level truncated (bool) and truncated_reason (\"row_cap\", \"byte_cap\" or null) are always present: truncated is true when the underlying read was cut at its row (5000) or 8 MiB aggregate payload cap, and then absent devices may simply not have been read, not non-matching; a read of exactly 5000 rows is not cut. result_truncated_by_cap (bool) is also present, and true, when truncated is true.", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta", "truncated", "truncated_reason", "excluded_agents", "excluded_agent_count"], "properties": {"excluded_agents": {"type": "array", "maxItems": 100, "items": {"type": "string"}, "description": "Devices left out of the read for being over the per-device record or byte limit, in byte order, at most 100, only devices the caller may read."}, "excluded_agent_count": {"type": "integer", "minimum": 0, "description": "Exact number of devices left out for that reason."}, "data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryEvalResult"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "truncated": {"type": "boolean", "description": "True when the inventory read was cut at its 5000-row or 8 MiB cap: absent devices may not have been read, so the answer is not a verdict over the whole fleet. Exact: a read of exactly 5000 rows is not cut."}, "truncated_reason": {"type": ["string", "null"], "enum": ["row_cap", "byte_cap", null], "description": "Which cap cut the read; null when truncated is false. When both bound, byte_cap."}, "result_truncated_by_cap": {"type": "boolean", "description": "Present and true when truncated is true (the earlier flag, kept for existing callers)."}, "results_excluded_by_poison": {"type": "integer", "description": "Present only when non-zero: records skipped for exceeding the JSON nesting guard."}, "results_excluded_by_parse_error": {"type": "integer", "description": "Present only when non-zero: records skipped because their stored data failed to parse."}, "results_unjudged_by_version": {"type": "integer", "description": "Present only when non-zero: devices absent from data because a version_gte or version_lte condition could not compare their version (or the operand) and no other condition matched them. Read them as not known, not as non-matching."}}}}}}, "400": {"description": "Invalid JSON, agent_id or combine not a JSON string, an agent_id with a byte below 0x20 or over 256 bytes, conditions larger than 500 entries, or a condition that is not an object, has a non-string plugin/field/op, or has a value of a refused type (see the value schema)"}, "403": {"description": "A service-scoped API token (refused before any permission is checked; the audit action is inventory.generic.access_denied and the body names no permission), or a caller without Inventory:Read", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The permission lookup could not be read, or the inventory store is degraded: the error envelope carries retry_after_ms. A store that is not open, or a fleet-read check that is not wired, is a 503 without retry_after_ms."}}}
     },)json"
         // Fresh literal split (MSVC C2026 16,380-byte cap) — #3992 F2 backfill
         // continues: device-token / result-set CRUD.
@@ -4221,6 +4252,46 @@ authenticate_for_session_audit(const httplib::Request& req, httplib::Response& r
     return session;
 }
 
+// The `denied` row for a request that carried a second account's credential.
+void write_principal_change_row(const RestApiV1::AuditFn& audit, const httplib::Request& req,
+                                const auth::Session& first, const std::string& other,
+                                const std::string& audit_action, const std::string& agent_id) {
+    // `audit_token` first (control bytes, space, `=` and `,` become `_`, so a username cannot
+    // forge a key=value token), then `sanitize_detail_value` for its length cap.
+    const std::string second = detail::sanitize_detail_value(audit_token(other));
+    spdlog::warn("{}: the authenticated principal changed during the request first={} second={}",
+                 audit_action, detail::sanitize_detail_value(audit_token(first.username)), second);
+    audit(req, audit_action, "denied", "Security", agent_id,
+          "authenticated principal changed during the request now=" + second);
+}
+
+// ` now=<account>` for the outcome row of a request that also carried another account's
+// credential, else empty.
+[[nodiscard]] std::string refused_now() {
+    const std::string& other = request_pin::refused_principal();
+    return other.empty() ? std::string{} : " now=" + audit_token(other);
+}
+
+void answer_principal_changed(httplib::Response& res) {
+    res.status = 401;
+    res.set_content(detail::a4_error(res, "the authenticated principal changed during the request",
+                                     {.remediation = "retry the request"}),
+                    "application/json");
+}
+
+// For a gate or a second lookup that answered 401 because the request pin refused another
+// account's credential (`request_credential_pin.hpp`): the same row and body as the comparison
+// below would have produced.
+void refuse_pinned_out_principal(httplib::Response& res, const RestApiV1::AuditFn& audit,
+                                 const httplib::Request& req, const auth::Session& first,
+                                 const std::string& audit_action, const std::string& agent_id) {
+    const std::string& other = request_pin::refused_principal();
+    if (res.status != 401 || other.empty())
+        return;
+    answer_principal_changed(res);
+    write_principal_change_row(audit, req, first, other, audit_action, agent_id);
+}
+
 // The re-resolution a quarantine route does after its scoped gate must name the SAME
 // principal as the first one: a request whose credentials resolve to two different
 // principals was authorized by one and would be attributed to, and checked at the
@@ -4234,17 +4305,8 @@ authenticate_for_session_audit(const httplib::Request& req, httplib::Response& r
                                             const std::string& agent_id) {
     if (again.username == first.username)
         return true;
-    res.status = 401;
-    res.set_content(detail::a4_error(res, "the authenticated principal changed during the request",
-                                     {.remediation = "retry the request"}),
-                    "application/json");
-    // `audit_token` first (control bytes, space, `=` and `,` become `_`, so a username cannot
-    // forge a key=value token), then `sanitize_detail_value` for its length cap.
-    const std::string second = detail::sanitize_detail_value(audit_token(again.username));
-    spdlog::warn("{}: the authenticated principal changed during the request first={} second={}",
-                 audit_action, detail::sanitize_detail_value(audit_token(first.username)), second);
-    audit(req, audit_action, "denied", "Security", agent_id,
-          "authenticated principal changed during the request now=" + second);
+    answer_principal_changed(res);
+    write_principal_change_row(audit, req, first, again.username, audit_action, agent_id);
     return false;
 }
 
@@ -4277,7 +4339,8 @@ void RestApiV1::register_routes(
     std::shared_ptr<const VerifyApi> verify_api, std::shared_ptr<const DeviceApi> device_api,
     std::shared_ptr<const DexApi> dex_api, std::shared_ptr<const DexPerfApi> dex_perf_api,
     std::shared_ptr<const GuardianApi> guardian_api, TierPolicyFn tier_policy_fn,
-    AuthorizeDispatchFn authorize_dispatch_fn) {
+    AuthorizeDispatchFn authorize_dispatch_fn,
+    std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api) {
     HttplibRouteSink sink(svr);
     register_routes(sink, std::move(auth_fn), std::move(perm_fn), std::move(audit_fn), rbac_store,
                     mgmt_store, token_store, quarantine_store, response_store, instruction_store,
@@ -4295,7 +4358,8 @@ void RestApiV1::register_routes(
                     std::move(response_visible_set_fn),
                     std::move(verify_api), std::move(device_api),
                     std::move(dex_api), std::move(dex_perf_api), std::move(guardian_api),
-                    std::move(tier_policy_fn), std::move(authorize_dispatch_fn));
+                    std::move(tier_policy_fn), std::move(authorize_dispatch_fn),
+                    std::move(stream_authority_api));
 }
 
 void RestApiV1::register_routes(
@@ -4322,7 +4386,8 @@ void RestApiV1::register_routes(
     std::shared_ptr<const VerifyApi> verify_api, std::shared_ptr<const DeviceApi> device_api,
     std::shared_ptr<const DexApi> dex_api, std::shared_ptr<const DexPerfApi> dex_perf_api,
     std::shared_ptr<const GuardianApi> guardian_api, TierPolicyFn tier_policy_fn,
-    AuthorizeDispatchFn authorize_dispatch_fn) {
+    AuthorizeDispatchFn authorize_dispatch_fn,
+    std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api) {
 
     spdlog::info("REST API v1: registering routes");
 
@@ -4682,7 +4747,9 @@ void RestApiV1::register_routes(
                       return;
                   }
                   auto session = auth_fn(req, res);
-                  const std::string principal = session ? session->username : std::string{};
+                  if (!session)
+                      return; // auth_fn answered 401: the gate's credential is gone
+                  const std::string principal = session->username;
                   // #1398: JIT-elevation-aware, matching every other session-derived
                   // caller — threaded into bundle_orch->dispatch() below so an
                   // admin's bundle step on an AdminOrApproval-gated pair is not
@@ -5068,7 +5135,9 @@ void RestApiV1::register_routes(
                      return;
                  }
                  auto session = auth_fn(req, res);
-                 const std::string principal = session ? session->username : std::string{};
+                 if (!session)
+                     return; // auth_fn answered 401
+                 const std::string principal = session->username;
                  const bool is_admin =
                      session && auth::effective_role(*session) == auth::Role::admin; // JIT elevation
                  const auto id = req.matches[1].str();
@@ -9317,8 +9386,10 @@ void RestApiV1::register_routes(
                   "scope gate not configured");
             return;
         }
-        if (!scoped_perm_fn(req, res, "Security", "Execute", agent_id))
+        if (!scoped_perm_fn(req, res, "Security", "Execute", agent_id)) {
+            refuse_pinned_out_principal(res, audit, req, *first, "quarantine.enable", agent_id);
             return;
+        }
 
         // #3425 gate3-rest-whitelist-validation-gap: this write is the ONLY creation path that
         // skipped the check the reconciler and MCP's already_active retry both apply before ever
@@ -9350,8 +9421,10 @@ void RestApiV1::register_routes(
         // gate above ends the request at the 401 `auth_fn` just wrote; it never
         // falls back to a record attributed to "system".
         auto session = auth_fn(req, res);
-        if (!session)
+        if (!session) {
+            refuse_pinned_out_principal(res, audit, req, *first, "quarantine.enable", agent_id);
             return;
+        }
         if (!same_principal_or_refuse(res, audit, req, *first, *session, "quarantine.enable",
                                       agent_id))
             return;
@@ -9462,16 +9535,22 @@ void RestApiV1::register_routes(
                       "scope gate not configured");
                 return;
             }
-            if (!scoped_perm_fn(req, res, "Security", "Execute", agent_id))
+            if (!scoped_perm_fn(req, res, "Security", "Execute", agent_id)) {
+                refuse_pinned_out_principal(res, audit, req, *first, "quarantine.disable",
+                                            agent_id);
                 return;
+            }
 
             // #6065: release is the `firewall.release` pair of the same chokepoint, so
             // a caller who cannot create a record cannot end one either (it was the
             // scoped gate only before). Re-resolve the session as POST does: one
             // that expired since the gate above ends at the 401 `auth_fn` wrote.
             auto session = auth_fn(req, res);
-            if (!session)
+            if (!session) {
+                refuse_pinned_out_principal(res, audit, req, *first, "quarantine.disable",
+                                            agent_id);
                 return;
+            }
             if (!same_principal_or_refuse(res, audit, req, *first, *session, "quarantine.disable",
                                           agent_id))
                 return;
@@ -16653,8 +16732,10 @@ void RestApiV1::register_routes(
 
                       std::size_t excluded_by_poison = 0;
                       std::size_t excluded_by_parse_error = 0;
+                      std::vector<std::string> unjudged_by_version;
                       auto results = evaluate_inventory(eval_req, records, &excluded_by_poison,
-                                                         &excluded_by_parse_error);
+                                                         &excluded_by_parse_error,
+                                                         &unjudged_by_version);
                       JArr arr;
                       for (const auto& r : results) {
                           arr.add(JObj()
@@ -16712,6 +16793,14 @@ void RestApiV1::register_routes(
                       if (excluded_by_parse_error > 0)
                           envelope.add("results_excluded_by_parse_error",
                                        static_cast<int64_t>(excluded_by_parse_error));
+                      // A device whose version could not be compared is absent from `data`
+                      // without having been judged a non-match: say so, as the two exclusion
+                      // counts above do, present only when non-zero (#10161 review).
+                      if (const auto unjudged =
+                              unjudged_by_version_count(unjudged_by_version, results, nullptr);
+                          unjudged > 0)
+                          envelope.add("results_unjudged_by_version",
+                                       static_cast<int64_t>(unjudged));
                       envelope.raw("pagination", pag);
                       envelope.raw("meta", R"({"api_version":"v1"})");
                       res.set_content(envelope.str(), "application/json");
@@ -18101,8 +18190,10 @@ void RestApiV1::register_routes(
                       // /api/v1/inventory/evaluate) use instead.
                       std::size_t excluded_by_poison = 0;
                       std::size_t excluded_by_parse_error = 0;
+                      std::vector<std::string> unjudged_by_version;
                       auto results = evaluate_inventory(eval_req, records, &excluded_by_poison,
-                                                         &excluded_by_parse_error);
+                                                         &excluded_by_parse_error,
+                                                         &unjudged_by_version);
                       if (excluded_by_poison > 0) {
                           if (metrics_registry)
                               metrics_registry
@@ -18152,6 +18243,11 @@ void RestApiV1::register_routes(
                       // inherit_completeness, which assigns the parent's counts.
                       cr.agents_unanswered += inventory_read::unjudged_count(
                           read_info, parent_members ? &*parent_members : nullptr);
+                      // A device whose version could not be compared is not a definitive
+                      // non-member: count it so the set reads partial and a NOT over it is
+                      // refused (#10161 review).
+                      cr.agents_unanswered += unjudged_by_version_count(
+                          unjudged_by_version, results, parent_members ? &*parent_members : nullptr);
                       auto created = result_set_store->create_materialized(cr, members);
                       if (!created) {
                           if (metrics_registry &&
@@ -22392,7 +22488,8 @@ void RestApiV1::register_routes(
             // `gate_unreadable`, never a bool fallback.
             const auto fail = [&](const std::string& why) {
                 (void)detail::emit_behavioral_audit(live_audit, req, res, audit_action, "failure",
-                                                    "Agent", agent_id, why + " cid=" + cid);
+                                                    "Agent", agent_id,
+                                                    why + refused_now() + " cid=" + cid);
             };
             ScopedGateOutcome regate = ScopedGateOutcome::Admitted;
             if (scoped_gate_fn) {
@@ -23021,7 +23118,8 @@ void RestApiV1::register_routes(
                 const auto fail = [&](const std::string& why) {
                     failure_row_written = true;
                     (void)detail::emit_behavioral_audit(live_audit, req, res, spec.audit_verb,
-                                                        "failure", "Agent", agent_id, why + " cid=" + cid);
+                                                        "failure", "Agent", agent_id,
+                                                        why + refused_now() + " cid=" + cid);
                 };
                 const auto answer_threw = [&]() {
                     outcome = live::LiveOutcome::kInternal;
@@ -26228,9 +26326,9 @@ void RestApiV1::register_routes(
     // events; the dashboard sibling emits raw `ev.data` because the
     // browser already knows the channel from the URL path.
     sink.Get("/api/v1/events", [auth_fn, fleet_read_fn, audit_fn, execution_tracker,
-                                execution_event_bus, metrics_registry,
-                                stream_budget](const httplib::Request& req,
-                                               httplib::Response& res) {
+                                execution_event_bus, metrics_registry, stream_budget,
+                                stream_authority_api, audit_as_session = audit_as_session_fn_](
+                                   const httplib::Request& req, httplib::Response& res) {
         // A4 correlation id binds every error / audit row / spdlog
         // line on this request to a single grep token. Generated
         // once up-front so 4xx branches and the audit row share it.
@@ -26242,14 +26340,38 @@ void RestApiV1::register_routes(
                             "application/json");
             return;
         }
+        // #7815: the stream authority seam is the only thing that ends this stream when the
+        // caller's authority changes. An unwired seam must not mean "never rechecked": refuse
+        // before the gate, the lease and the bus subscription (a lexical test pins this check).
+        if (!stream_authority_api) {
+            spdlog::error("api.v1.events.subscribe: stream_authority_api unwired cid={}", cid);
+            res.status = 503;
+            res.set_content(detail::error_json_a4(503, "service unavailable", cid),
+                            "application/json");
+            return;
+        }
         auto gate = fleet_read_fn(req, res, "Execution", "Read");
         if (!gate.admitted)
             return; // gate already wrote the response.
-        // The fleet-read gate already authenticated the request. Re-read the
-        // resolved session only for ownership, audit, and stream budgeting.
-        auto session = auth_fn(req, res);
-        if (!session)
+        // One credential for the whole attach: ownership, audit, lease and recheck use the
+        // session the gate admitted. The second lookup only confirms it: a credential that
+        // died in between must not be replaced by another one on the request.
+        const std::optional<auth::Session>& session = gate.session;
+        const auto confirmed = auth_fn(req, res);
+        if (!confirmed)
             return;
+        if (!session || !stream_attach::same_credential(*session, *confirmed)) {
+            spdlog::warn("api.v1.events.subscribe: the credential changed during attach cid={}",
+                         cid);
+            res.status = 503;
+            res.set_header("Retry-After", "5");
+            res.set_content(detail::error_json_a4(503, "service unavailable", cid,
+                                                  /*retry_after_ms=*/5000, "retry the subscribe"),
+                            "application/json");
+            return;
+        }
+        const RestApiV1::AuditFn stream_audit =
+            audit_as_session ? audit_as(audit_as_session, *session) : audit_fn;
 
         // execution_id is mandatory for the W5.1 skeleton — see
         // sprint plan §2 R-4. Unfiltered subscription expands the
@@ -26361,8 +26483,8 @@ void RestApiV1::register_routes(
             // way the sibling MCP get_execution_status treats it — audit it
             // distinctly from a genuine 401/403, even though the caller-visible
             // response stays identical to a nonexistent execution_id.
-            (void)audit_fn(req, "api.v1.events.subscribe", "denied", "Execution", exec_id,
-                           "not found or outside caller's fleet-read scope cid=" + cid);
+            (void)stream_audit(req, "api.v1.events.subscribe", "denied", "Execution", exec_id,
+                               "not found or outside caller's fleet-read scope cid=" + cid);
             res.status = 404;
             res.set_content(detail::error_json_a4(404, "execution not found", cid),
                             "application/json");
@@ -26421,8 +26543,8 @@ void RestApiV1::register_routes(
         // header per PR #883 / PR W1.1 contract (CC6.6 evidence).
         bool audit_ok = true;
         try {
-            audit_ok = audit_fn(req, "api.v1.events.subscribe", "success", "Execution", exec_id,
-                                "correlation_id=" + cid);
+            audit_ok = stream_audit(req, "api.v1.events.subscribe", "success", "Execution", exec_id,
+                                    "correlation_id=" + cid);
         } catch (...) {
             audit_ok = false;
         }
@@ -26483,15 +26605,42 @@ void RestApiV1::register_routes(
             *lease = std::move(admitted.lease);
         }
 
-        // Endpoint-scoped metric: subscription count.
-        // Incremented BEFORE subscribe to avoid a race where a
-        // listener fires and modifies the gauge before this line
-        // runs.
+        // #7815: the authority watch this stream's provider ticks. Built once, here, after the
+        // gate admitted and the lease was taken (a refused attach builds nothing) and BEFORE the
+        // gauge bump and the bus subscription below, so a construction failure leaves no
+        // listener or gauge behind. `gate.scope` is the scope the stream is admitted with: the
+        // watch compares every recheck with it and closes on any difference; the listener's own
+        // by-value copy keeps classifying frames between rechecks and is never swapped. The
+        // provider must not read `req` (it dies when this handler returns), so it holds this
+        // shared copy, which is also what the close audit row is handed.
+        const auto attach_request = std::make_shared<const httplib::Request>(req);
+        const auto watch = std::make_shared<stream_revalidate::StreamAuthorityWatch>(
+            stream_revalidate::make_stream_watch(
+                stream_authority_api, attach_request, session->username,
+                std::vector<stream_revalidate::ScopeTarget>{{"Execution", "Read"}},
+                std::vector<stream_revalidate::ScopeSet>{gate.scope}, {},
+                stream_attach::credential_id(*session)));
+        // The actor a close row names, captured now while the credential is still good (the
+        // row is written at teardown, by when a revoked credential no longer resolves). Role
+        // and class are derived as the MCP stream's close row derives them. This route is per
+        // execution (`execution_id` is mandatory above), so the frame's `execution_id` and the
+        // audit row's target are both `exec_id`, the same raw id the subscribe row names.
+        stream_revalidate::StreamCloseInfo close_info;
+        close_info.surface = detail::SseSurface::kApiEvents;
+        close_info.request = attach_request;
+        close_info.principal = {session->username,
+                                auth::role_to_string(auth::effective_role(*session)),
+                                session->is_engine() ? std::string("engine") : std::string{}};
+        close_info.target_type = "Execution";
+        close_info.target_id = exec_id;
+        close_info.correlation_id = cid;
+        close_info.execution_id = exec_id;
+
+        // Endpoint-scoped metric: subscription count. The active gauge is bumped further down,
+        // once the guard that undoes it is in place.
         if (metrics_registry) {
             metrics_registry
                 ->counter("yuzu_server_sse_api_subscriptions_total", {{"route", "events"}})
-                .increment();
-            metrics_registry->gauge("yuzu_server_sse_api_active", {{"route", "events"}})
                 .increment();
         }
 
@@ -26574,6 +26723,32 @@ void RestApiV1::register_routes(
                 }
             });
 
+        // Until the releaser below is installed, a throw must not leave the listener on the bus
+        // or the active gauge one too high.
+        bool counted_active = false;
+        detail::UnwindGuard undo_subscribe{[&]() noexcept {
+            // Separate tries: a throwing unsubscribe must not skip the gauge.
+            try {
+                bus->unsubscribe(exec_id, sink_state->sub_id);
+            } catch (...) {}
+            try {
+                if (counted_active)
+                    metrics_registry->gauge("yuzu_server_sse_api_active", {{"route", "events"}})
+                        .decrement();
+            } catch (...) {}
+        }};
+        if (metrics_registry) {
+            metrics_registry->gauge("yuzu_server_sse_api_active", {{"route", "events"}})
+                .increment();
+            counted_active = true;
+        }
+
+        // #7815: a server-initiated close ends the body cleanly (sink.done() then true), and
+        // `Connection: close` makes httplib close the socket with it; without it the socket
+        // would sit in keep-alive holding a worker no lease counts (the close helper's header
+        // states the same contract).
+        res.set_header("Connection", "close");
+
         // UP-1: adopt any pending engine QuotaSlot into this stream's
         // resource-releaser so the concurrency reservation survives for the
         // stream's actual lifetime instead of releasing early at
@@ -26581,100 +26756,108 @@ void RestApiV1::register_routes(
         // in principal_quota_gate.hpp).
         res.set_chunked_content_provider(
             "text/event-stream",
-            [sink_state, exec_id_for_capture, metrics_registry, stream_budget](
-                size_t /*offset*/, httplib::DataSink& s) -> bool {
-                std::unique_lock<std::mutex> lk(sink_state->mu);
-                // Wait condition includes pre_emit so the provider wakes
-                // immediately if the handler stashed a synthetic (the
-                // handler-thread path may pre-attach a pre_emit before
-                // the first publish notify lands). #2703 Gate 7 item 2:
-                // also includes the shutdown close-signal — see
-                // StreamBudget::closing()'s doc comment.
-                sink_state->cv.wait_for(lk, std::chrono::seconds(3), [&] {
-                    return !sink_state->queue.empty() || sink_state->dropped_total.load() > 0 ||
-                           sink_state->closed.load() || sink_state->pre_emit.has_value() ||
-                           (stream_budget && stream_budget->closing());
-                });
-                if (sink_state->closed.load() || (stream_budget && stream_budget->closing()))
+            [sink_state, exec_id_for_capture, metrics_registry, stream_budget, watch,
+             api = stream_authority_api,
+             close_info](size_t /*offset*/, httplib::DataSink& s) -> bool {
+                // One pass: (a) wait and swap everything the pass will act on out of the shared
+                // state under the sink mutex, (b) release it, (c) run the authority watch with NO
+                // mutex held, (d) either close or (e) write. The sink mutex is never held across
+                // the recheck, the audit row, the close frame or a socket write: a publisher holds
+                // the bus channel mutex when it takes the sink mutex, so a provider that wrote to
+                // a stalled socket under it would stall every publish for the execution.
+                // Nothing follows a close: httplib does not call a provider again after it ended
+                // the body, and a second call must not write a second frame, audit row or count.
+                if (watch->closed())
                     return false;
-
-                // Everything below writes to the socket, so none of it may run with
-                // the connection mutex held: a bus listener takes that mutex to
-                // enqueue, and its publisher may be holding a per-run lock. Take the
-                // queued events and the dropped count together (so the gap is
-                // reported ahead of the events it precedes), then release.
-                // Dropped-events count: reset atomically with the report so a worker
-                // that disconnects mid-burst does not see the same drop reported on
-                // the next reconnect.
-                const auto dropped_now = sink_state->dropped_total.exchange(0);
-                auto batch = detail::take_queued_events(lk, *sink_state);
-
-                // Pre-emit synthetic — drained FIRST and out-of-band of
-                // the bounded queue so a publisher burst cannot evict
-                // it. Currently only used by the replay-gap signal at
-                // handler setup. If multiple synthetics ever need this
-                // slot, promote `pre_emit` to a small deque.
-                if (auto pre = sink_state->take_pre_emit(); pre.has_value()) {
-                    std::string id_part;
-                    std::string data_part;
-                    if (auto nl = pre->data.find('\n'); nl != std::string::npos) {
-                        id_part = pre->data.substr(0, nl);
-                        data_part = pre->data.substr(nl + 1);
-                    } else {
-                        data_part = std::move(pre->data);
-                    }
-                    std::string out = "id: " + id_part + "\n" + "event: " + pre->event_type + "\n" +
-                                      "data: " + data_part + "\n\n";
-                    if (!s.write(out.data(), out.size()))
+                std::optional<detail::SseEvent> pre_emit;
+                std::deque<detail::SseEvent> batch;
+                std::uint64_t dropped_now = 0;
+                {
+                    std::unique_lock<std::mutex> lk(sink_state->mu);
+                    // Wait the smaller of the existing 3 s and the time to the watch's next
+                    // recheck or its lifetime deadline, sampled inside the lock (a contended
+                    // acquisition would otherwise size the wait from a stale reading). The
+                    // predicate includes pre_emit so the provider wakes immediately if the
+                    // handler stashed a synthetic, and the shutdown close-signal (#2703 Gate 7
+                    // item 2, see StreamBudget::closing()'s doc comment).
+                    sink_state->cv.wait_for(lk, watch->wait_hint(std::chrono::seconds(3)), [&] {
+                        // A drop with nothing left to send (an event over the byte budget)
+                        // still wakes the provider, so the gap frame is not held back.
+                        return !sink_state->queue.empty() || sink_state->dropped_total.load() > 0 ||
+                               sink_state->closed.load() || sink_state->pre_emit.has_value() ||
+                               (stream_budget && stream_budget->closing());
+                    });
+                    if (sink_state->closed.load() || (stream_budget && stream_budget->closing()))
                         return false;
+                    // The pre-emit synthetic (the replay-gap signal set at handler setup) is
+                    // taken out-of-band of the bounded queue, so a publisher burst cannot evict
+                    // it, and is written FIRST.
+                    pre_emit = sink_state->take_pre_emit_locked();
+                    // Read-and-zero the dropped total atomically with the swap, so the report
+                    // is consistent with the queue the pass took and a worker that disconnects
+                    // mid-burst does not see the same drop reported on its next reconnect.
+                    dropped_now = sink_state->dropped_total.exchange(0);
+                    // take_queued_events swaps the queue out, clears the byte count that goes
+                    // with it and releases `lk`: everything after this writes unlocked.
+                    batch = detail::take_queued_events(lk, *sink_state);
+                }
+                // Counted even if this pass ends in a close: the overflow happened either way.
+                if (dropped_now > 0 && metrics_registry) {
+                    metrics_registry
+                        ->counter("yuzu_server_sse_api_queue_overflow_total", {{"route", "events"}})
+                        .increment(static_cast<double>(dropped_now));
+                }
+                stream_revalidate::note_frames_dropped(*api, detail::SseSurface::kApiEvents,
+                                                       dropped_now);
+
+                // #7815: the authority watch runs the recheck only when it is due (once per
+                // tick, not once per wake) and judges the grace and lifetime deadlines. A close
+                // for lost or unconfirmed authority DROPS what this pass swapped out (the
+                // pre-emit synthetic, the dropped-frames report and the queued frames)
+                // unwritten: they were admitted under authority the caller may no longer hold.
+                // The frames stay in the bus ring, so an authorised reconnect replays them under
+                // its own scope. A lifetime close found nothing wrong, and a reconnect to an
+                // execution that has finished meanwhile gets 410, so it writes them first, for
+                // as long as no recheck falls due. close_stream writes the audit row, the one
+                // final frame and ends the body; the lease and the bus subscription go back
+                // through the releaser below, as on every other end. close_stream already counts
+                // a close whose frame could not be written (the peer left), so no
+                // client-disconnect count is added on that path.
+                const auto write_pending =
+                    [&](const std::function<bool()>& stop) -> detail::SseBatchWrite {
+                    // The replay-gap synthetic first, then the dropped report (once per batch of
+                    // drops), then the queue.
+                    if (pre_emit.has_value() &&
+                        !detail::write_sse_slices(s, detail::format_id_prefixed_sse(*pre_emit)))
+                        return {false, 0};
+                    if (dropped_now > 0 &&
+                        !detail::write_sse_slices(
+                            s, detail::format_dropped_marker(dropped_now, exec_id_for_capture)))
+                        return {false, 0};
+                    return detail::write_sse_batch(s, batch, detail::format_id_prefixed_sse, stop);
+                };
+                auto& authority = *watch;
+                const auto decision = authority.on_pass();
+                if (decision.action == stream_revalidate::StreamAuthorityWatch::Action::kClose) {
+                    // By REASON: auth_unavailable is also a stream-renew and writes nothing.
+                    if (decision.reason == stream_revalidate::StreamCloseReason::kLifetimeExpired)
+                        (void)write_pending([&] { return authority.authority_due(); });
+                    return stream_revalidate::close_stream(s, *api, close_info, decision);
                 }
 
-                // Dropped-events synthetic envelope, emitted ONCE per batch of drops.
-                if (dropped_now > 0) {
-                    if (metrics_registry) {
-                        metrics_registry
-                            ->counter("yuzu_server_sse_api_queue_overflow_total",
-                                      {{"route", "events"}})
-                            .increment(static_cast<double>(dropped_now));
-                    }
-                    auto dropped_payload =
-                        JObj()
-                            .add("execution_id", exec_id_for_capture)
-                            .add("type", "events-dropped")
-                            .add("dropped_count", static_cast<int64_t>(dropped_now))
-                            .add("reason", "per-connection queue cap exceeded")
-                            .str();
-                    std::string out = "event: events-dropped\ndata: " + dropped_payload + "\n\n";
-                    if (!s.write(out.data(), out.size()))
-                        return false;
-                }
+                // A write that fails means the client left (the existing end of a stream).
+                const auto client_gone = [&api]() noexcept {
+                    stream_revalidate::note_client_disconnect(*api, detail::SseSurface::kApiEvents);
+                    return false;
+                };
 
-                for (auto& ev : batch) {
-                    // Split <id>\n<envelope_json>. The listener
-                    // queued in that shape; peel back here to
-                    // emit the SSE `id:` line the spec requires
-                    // (browsers and curl --no-buffer rely on it
-                    // to populate Last-Event-ID on reconnect).
-                    std::string id_part;
-                    std::string data_part;
-                    if (auto nl = ev.data.find('\n'); nl != std::string::npos) {
-                        id_part = ev.data.substr(0, nl);
-                        data_part = ev.data.substr(nl + 1);
-                    } else {
-                        data_part = std::move(ev.data);
-                    }
-                    std::string out = "id: " + id_part + "\n" + "event: " + ev.event_type + "\n" +
-                                      "data: " + data_part + "\n\n";
-                    const char* p = out.data();
-                    std::size_t rem = out.size();
-                    constexpr std::size_t kMaxSlice = 8192;
-                    while (rem > 0) {
-                        auto n = std::min(rem, kMaxSlice);
-                        if (!s.write(p, n))
-                            return false;
-                        p += n;
-                        rem -= n;
-                    }
+                const auto done = write_pending([&] { return authority.due(); });
+                if (!done.ok)
+                    return client_gone();
+                if (done.next < batch.size()) {
+                    // The watch is due: go straight back to it, ahead of the rest of the batch.
+                    detail::requeue_bounded(sink_state, batch, done.next);
+                    return true;
                 }
                 // Heartbeat keeps the connection above httplib's
                 // 5s Keep-Alive timeout and confirms liveness to
@@ -26686,17 +26869,17 @@ void RestApiV1::register_routes(
                 // tolerate sub-3s heartbeats.
                 static const char* keepalive = "event: heartbeat\ndata: \n\n";
                 if (!s.write(keepalive, std::strlen(keepalive)))
-                    return false;
+                    return client_gone();
                 return true;
             },
-            detail::adopt_quota_slot_into_stream(
-                [sink_state, bus, exec_id_for_capture, metrics_registry,
-                 lease](bool /*success*/) noexcept {
-                    // noexcept + catch-all: this runs from ~Response, a DESTRUCTOR, so an
-                    // escaping exception is std::terminate regardless of what httplib does
-                    // (#2037's class). The lock_guard added here is the throw site that made
-                    // the guard necessary. Matches the MCP sibling.
-                    try {
+            detail::adopt_quota_slot_into_stream([sink_state, bus, exec_id_for_capture,
+                                                  metrics_registry,
+                                                  lease](bool /*success*/) noexcept {
+                // noexcept + catch-all: this runs from ~Response, a DESTRUCTOR, so an
+                // escaping exception is std::terminate regardless of what httplib does
+                // (#2037's class). The lock_guard added here is the throw site that made
+                // the guard necessary. Matches the MCP sibling.
+                try {
                     {
                         // Under the sink mutex: `closed` is the provider's wait predicate,
                         // and a store between its predicate check and its atomic
@@ -26723,10 +26906,11 @@ void RestApiV1::register_routes(
                             .decrement();
                     }
                     // `lease` dies here, returning the worker to the one shared budget.
-                    } catch (...) {
-                        // Contained — see the note above.
-                    }
-                }));
+                } catch (...) {
+                    // Contained — see the note above.
+                }
+            }));
+        undo_subscribe.dismiss();
     });
 
     // GET /api/v1/events holds an httplib worker for the life of its subscription, so an

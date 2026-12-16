@@ -9,8 +9,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -42,6 +44,18 @@ struct LateReturnLog {
         }
     }
 };
+
+/// The setup of a bounded call, run on the calling thread before any worker starts (ADR-3008 D2: a call
+/// whose setup cannot be made is Rejected). Returns what `make()` returned, or nullopt when it threw
+/// (std::bad_alloc included), so the caller answers Rejected instead of letting the exception out.
+template <typename Make>
+[[nodiscard]] auto contained_setup(Make&& make) noexcept -> std::optional<std::invoke_result_t<Make&>> {
+    try {
+        return std::optional<std::invoke_result_t<Make&>>(make());
+    } catch (...) {
+        return std::nullopt;
+    }
+}
 
 /// One bounded read through `slot`, waiting inside `deadline` for a healthy read already in
 /// flight. Returns what `fn` returned, or a default Result if it did not complete; Result::status

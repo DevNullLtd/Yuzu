@@ -354,21 +354,22 @@ has the same effect:
   answer: a failure is counted and alerted (`YuzuCryptoLayoutEraseFailed`),
   and the remedy is in
   [Crypto: Deprovision erasure](crypto.md#deprovision-erasure).
-- **Open event streams are NOT closed.** A `GET /events`, `GET /api/v1/events` or
-  `GET /sse/executions/{id}` stream that was already open keeps the credential and scope it
-  attached with and has no maximum lifetime: deprovisioning does not end it. (The MCP stream
-  re-validates its credential on every heartbeat and does end.) Add these steps to your offboarding
-  runbook, in this order:
-  1. Deprovision first: deactivate or delete the user, and confirm the SCIM call answered `2xx`.
-     Ending streams before this lets the client reconnect with a still-valid credential.
-  2. Find where the stream is held. This build lists no open streams and their owners.
-     `yuzu_http_held_open_responses` (per replica; `yuzu_http_held_open_capacity` is its ceiling)
-     shows which replicas hold any, and your reverse proxy's connection log shows the client
-     address and the replica it reached.
-  3. End it: restart the replica holding it. **A restart drops every held-open stream on that
-     replica, for every operator and service**, so drain the replica first.
-  4. Verify: the user's reconnect attempt is refused (`401`), and `yuzu_http_held_open_responses` on
-     that replica no longer counts the stream.
+- **Open event streams close on their own, within a bound.** A `GET /events`,
+  `GET /api/v1/events` or `GET /sse/executions/{id}` stream that was already open is rechecked while
+  it is held. When its credential has been revoked it ends with a `stream-closed` event
+  (`reason=credential_revoked`). The bound is stated once, in "SSE stream revalidation and lifetime"
+  in [`docs/executions-history-ladder.md`](../executions-history-ladder.md); no restart is needed
+  unless the database was unreachable around the deprovision, when a recheck may be parked and the
+  stream can stay open for about 150 seconds or longer: then restart or drain the replica that holds it.
+  The MCP stream is rechecked on its own pump. A credential the deprovision does not revoke (the
+  carve-outs and residuals described in this guide) keeps its stream open and able to reconnect.
+  To check a deprovision:
+  1. Confirm the SCIM call answered `2xx`.
+  2. Verify that the user's reconnect is refused (`401`). If they had one of these three streams
+     open, the audit log should show an `api.v1.events.close`, `execution.live_close` or
+     `events.stream.close` row naming them. That row is best-effort, so its absence is not proof
+     either way. `yuzu_server_sse_stream_closes_total` and the held-open gauge carry no user
+     identity.
 
 > **API/MCP tokens ARE now revoked on deprovision — including federated
 > (SSO) tokens, if the user is linked.** SCIM deprovisioning (and the

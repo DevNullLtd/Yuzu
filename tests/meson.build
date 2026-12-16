@@ -623,6 +623,8 @@ agent_test_exe = executable(
     'unit/test_certificates_governor.cpp',    # cert actions: the one admission rule (the family slot first, the device-load check second), pure
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_tag_key_store.cpp',            # Imprint tag key custody: the key file format (agents/shared/tag_key_format.hpp) and the key store (agents/core) over injected and real file operations
+    'unit/test_file_tag_codec.cpp',           # Imprint file tag: the 50-byte tag layout and the keyed MAC binding (agents/shared/file_tag_codec.hpp), pure
+    'unit/test_ntfs_ea_parsers.cpp',          # NTFS extended attribute record encode and decode, the returned-count rule and the status table (agents/shared/ntfs_ea_parsers.hpp), pure
     'unit/test_mutation_gate.cpp',            # MutationGate bounded-wait serialization (#3286)
     'unit/test_reconnect_backoff.cpp',        # HA WS-13 (#291): jittered reconnect delay, pure, random source injected
     'unit/test_server_address_parsers.cpp',   # #3429 round 4: pure host:port / IP-literal helpers for
@@ -724,6 +726,7 @@ agent_test_exe = executable(
     'unit/test_win_etw_sessions.cpp',           # agent-core bounded ETW session read
     'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
     'unit/test_win_file_hash.cpp',              # agent-core bounded, cancellable SHA-256 of a held file handle
+    'unit/test_win_file_ea.cpp',                # agent-core bounded read and write of the one file tag extended attribute on a held file handle
     'unit/test_win_volumes.cpp',                # agent-core bounded volume read (mount points, filesystem, backing drives)
     'unit/test_msi_packages_actions.cpp',     # Wave 4 PR4.3a remediation: real msi_packages.dylib driven
                                                 # end to end via LocalDispatcher (macOS and Windows, self-gated)
@@ -2209,6 +2212,13 @@ if build_server
       'unit/server/test_execution_owner_rest_v1.cpp', # #5557: REST v1 execution reads and /api/v1/events exact-set cases under service-scoped credentials
       'unit/server/test_execution_owner_dashboard.cpp', # #5557: dashboard execution fragments and /sse/executions exact-set cases under service-scoped credentials
       'unit/server/test_service_scope_refusal.cpp', # #5557: service-scoped refusal counter seed + plugin-config list-read consumer (corrupted engine row)
+      'unit/server/test_stream_authority_watch.cpp', # #7815: StreamAuthorityWatch state machine (injected clock, no store, no sleeps)
+      'unit/server/test_stream_authority.cpp', # #7815: AuthRoutes::stream_authority (credential + fleet-read scope of a held-open stream), no idle slide, no audit row, injection cannot leak
+      'unit/server/test_stream_authority_api.cpp', # #7815: StreamAuthorityApi seam + the shared close helper (frame bytes, audit policy, counters), production adapters on the real-gate rig
+      'unit/server/test_stream_events_api.cpp', # #7815: GET /api/v1/events stream authority recheck (unwired seam is 503; recheck cases follow)
+      'unit/server/test_stream_executions_sse.cpp', # #7815: GET /sse/executions/{id} stream authority recheck (unwired seam is 503; recheck cases follow)
+      'unit/server/test_request_credential_pin.cpp',   # #7815: one credential per HTTP request
+      'unit/server/test_stream_legacy_events.cpp', # #7815: legacy GET /events stream authority recheck (unwired seam is 503; recheck cases follow)
       'unit/server/test_execution_mutation_owner_key.cpp', # #5557: cancel/rerun admission keys on ExecutionOwnerKey; username stays the audit principal
       'unit/server/test_workflow_executions_list_authz.cpp', # #3526: /fragments/executions real fleet-read confinement
       'unit/server/test_workflow_executions_real_gate_authz.cpp', # GET /api/v1/workflow-executions real fleet-read confinement
@@ -4493,6 +4503,24 @@ test('hardware action run behaviour',
 test('executions drawer script behaviour',
   _python3_test,
   args: [files('test_exec_drawer_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
+# #7815: the Executions console's live-stream retry and stream-closed handling, run under node
+# against the real server/core/static/yuzu-operate.js; skips (77) without node.
+test('operate console live retry behaviour',
+  _python3_test,
+  args: [files('test_operate_live_retry_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
+# #7815: the dashboard's re-read after `events-dropped`, run under node against the real
+# server/core/src/dashboard_ui.cpp; skips (77) without node.
+test('dashboard gap re-read behaviour',
+  _python3_test,
+  args: [files('test_dashboard_gap_reread_behaviour.py')],
   suite: ['server', 'docs'],
   timeout: 60,
 )
@@ -7175,6 +7203,56 @@ test('session account gate wiring (#7223)',
   args: [files('test_session_account_gate_wiring.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# #7815: the stream-recheck session injection in auth_routes.cpp stays one function wide: the marker
+# is set in one place, the injected session has one reader and one writer, the scope type stays
+# file-local. Best-effort lexical tripwire plus a selftest that mutates the sources in memory.
+test('stream authority injection lexical (#7815)',
+  _python3_test,
+  args: [files('test_stream_authority_injection_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('stream authority injection lexical selftest (#7815)',
+  _python3_test,
+  args: [files('test_stream_authority_injection_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# #7815: the three SSE execution streams stay wired to the stream authority seam: each route block
+# opens with the fail-closed seam check (before the gate, the lease and the subscription), server.cpp
+# builds the seam once and passes it at all three sites, the close frame has no id: line. The
+# per-surface "contains the watch call" check is enabled by WATCH_CHECKED_SURFACES in the script.
+# Best-effort lexical tripwire plus a selftest that mutates the sources in memory.
+test('stream wiring lexical (#7815)',
+  _python3_test,
+  args: [files('test_stream_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('stream wiring lexical selftest (#7815)',
+  _python3_test,
+  args: [files('test_stream_wiring_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
+)
+
+# #7815: every server-rendered legacy `/events` htmx SSE consumer carries sse-close="stream-closed",
+# so the htmx SSE extension stops at the server's final frame instead of retrying a closed stream
+# forever (backing off to once a minute). Best-effort lexical tripwire plus a selftest.
+test('legacy events sse-close lexical (#7815)',
+  _python3_test,
+  args: [files('test_legacy_events_sse_close_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('legacy events sse-close lexical selftest (#7815)',
+  _python3_test,
+  args: [files('test_legacy_events_sse_close_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # #4665 lockstep: the #4606-pinned format_arm_committed_line shape
