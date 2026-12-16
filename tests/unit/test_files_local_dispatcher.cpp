@@ -206,6 +206,15 @@ TEST_CASE("files plugin: file_hash reads through the bounded chunk reads",
     const auto outside = hash({{"base_dir", elsewhere.c_str()}});
     CHECK(outside.rc == 1);
     CHECK(outside.captured.find("error|base_dir_outside") != std::string::npos);
+    for (const char* action : {"read", "search_content"}) {
+        INFO(action);
+        const std::array<YuzuParam, 3> params{
+            {{"path", path.c_str()}, {"pattern", "abc"}, {"base_dir", elsewhere.c_str()}}};
+        yuzu::agent::LocalDispatcher d;
+        const auto r = d.run(handle->descriptor(), action, params);
+        CHECK(r.rc == 1);
+        CHECK(r.captured.find("error|base_dir_outside") != std::string::npos);
+    }
     CHECK(g_chunk_calls == 1);
 }
 
@@ -307,7 +316,7 @@ TEST_CASE("files plugin: regex content search and replace refuse an over-cap sub
 
     yuzu::test::TempDir dir{"yuzu_test_fs_rx_"};
     fs::create_directories(dir.path);
-    const auto file = dir.path / "big.txt";
+    const auto file = fs::canonical(dir.path) / "big.txt"; // the reads follow no link
     {
         std::ofstream f(file, std::ios::binary);
         f << "xay aax\n" << std::string(200 * 1024, 'a') << "\nlast aaa\n";

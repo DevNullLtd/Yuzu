@@ -21,5 +21,6 @@
   two as written (`bad_path`, `bad_base_dir`, `base_dir_outside`).
   `file_hash` reads the file in the agent with bounded chunk reads on every OS (SHA-256 only,
   10 GiB, 300 seconds) and follows no link in the path; on a packaged Linux agent it therefore
-  hashes root-only files. `read` reads through the same chunk reads: it follows no link in the
-  path, takes at most 100 MB and 120 seconds, and writes its rows only once the whole file was read.
+  hashes root-only files. `read` and `search_content` read through the same chunk reads: they
+  follow no link in the path, take at most 100 MB and 120 seconds, and write their rows only once
+  the read ended well.

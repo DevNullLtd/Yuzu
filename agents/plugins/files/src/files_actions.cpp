@@ -951,11 +951,11 @@ bool atomic_write_file(const fs::path& target, std::string_view content) {
 //
 // One row per file action, in the order of the plugin's actions() list. Legs reflect what
 // this TU does TODAY, read directly off the #ifdef structure below:
-//   - exists/list_dir/create_temp/create_temp_dir/search_content/replace/
-//     write_content/append/delete_lines are pure std::filesystem /
+//   - exists/list_dir/create_temp/create_temp_dir/replace/write_content/
+//     append/delete_lines are pure std::filesystem /
 //     std::ifstream / std::ofstream / yuzu_create_temp_{file,dir} calls —
 //     native, in-process, every OS (rung 1).
-//   - read, file_hash: agent-core's bounded chunk reads (read_file_content_chunk),
+//   - read, search_content, file_hash: agent-core's bounded chunk reads (read_file_content_chunk),
 //     split into lines or hashed with SHA-256 in-process, every OS (rung 1).
 //   - get_acl: Windows uses GetNamedSecurityInfo/DACL enumeration (native,
 //     rung 1). Linux reads the system.posix_acl_access/_default xattrs via
@@ -1029,9 +1029,9 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         "search_content",
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::ifstream+std::regex", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::ifstream+std::regex", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::ifstream+std::regex", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read+std::regex", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read+std::regex", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read+std::regex", nullptr},
     },
     {
         "replace",
@@ -2128,27 +2128,12 @@ struct FileActions {
             return 1;
         }
 
-        auto base_dir = params.get("base_dir");
-        if (!front_door(ctx, path, base_dir))
+        const auto target = front_door(ctx, path, params.get("base_dir"));
+        if (!target)
             return 1;
-        auto validated = validate_path(path, base_dir);
-        if (validated.empty()) {
-            ctx.write_output("error|path is not accessible or outside allowed base directory");
+        const auto chunks = content_reader(ctx, *target);
+        if (!chunks)
             return 1;
-        }
-
-        std::error_code ec;
-        if (!fs::is_regular_file(validated, ec)) {
-            ctx.write_output("error|path is not a regular file");
-            return 1;
-        }
-
-        auto file_size = fs::file_size(validated, ec);
-        constexpr std::uintmax_t kMaxSearchSize = 100ULL * 1024 * 1024;
-        if (file_size > kMaxSearchSize) {
-            ctx.write_output(std::format("error|file too large ({} bytes, max {})", file_size, kMaxSearchSize));
-            return 1;
-        }
 
         bool use_regex = (params.get("regex", "false") == "true");
         bool case_sensitive = (params.get("case_sensitive", "true") == "true");
@@ -2183,26 +2168,26 @@ struct FileActions {
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         }
 
-        std::ifstream f(validated);
-        if (!f) {
-            ctx.write_output("error|failed to open file");
-            return 1;
-        }
-
-        std::string line;
+        namespace fr = yuzu::shared::fs_read;
+        std::vector<std::string> rows; // written only once the read ended well
+        std::string carry;
         int line_num = 0;
         int match_count = 0;
-        while (std::getline(f, line) && match_count < max_matches) {
+        const auto take = [&](std::string_view text) {
+            if (match_count >= max_matches)
+                return;
             ++line_num;
-            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (text.ends_with('\r'))
+                text.remove_suffix(1);
+            const std::string line{text};
 
             bool matched = false;
             if (use_regex) {
                 if (line.size() > kMaxRegexSubjectBytes) {
                     // Typed skip, never a silent non-match: the caller must see lines went unsearched.
-                    ctx.write_output(std::format("skipped|{}|line exceeds regex limit ({} bytes)",
-                                                 line_num, kMaxRegexSubjectBytes));
-                    continue;
+                    rows.push_back(std::format("skipped|{}|line exceeds regex limit ({} bytes)",
+                                               line_num, kMaxRegexSubjectBytes));
+                    return;
                 }
                 matched = std::regex_search(line, re);
             } else {
@@ -2217,11 +2202,28 @@ struct FileActions {
             }
 
             if (matched) {
-                ctx.write_output(std::format("match|{}|{}", line_num, line));
+                rows.push_back(std::format("match|{}|{}", line_num, line));
                 ++match_count;
             }
+        };
+        const auto now = [] { return std::chrono::steady_clock::now(); };
+        const auto result = fr::stream_content(
+            *chunks, {.max_bytes = kContentMaxBytes, .deadline = now() + kContentReadLimit}, now,
+            [] { return yuzu::agent::subprocess_cancel_requested(); },
+            [&](std::string_view piece) {
+                fr::feed_lines(carry, piece, take);
+                return match_count < max_matches; // enough matches: the rest of the file is not read
+            });
+        const bool enough = result.end == fr::StreamEnd::stopped && match_count >= max_matches;
+        if (result.end != fr::StreamEnd::ok && !enough) {
+            ctx.write_output(std::format("error|{}", stream_failure(result)));
+            return 1;
         }
+        if (!carry.empty())
+            take(carry);
 
+        for (const auto& row : rows)
+            ctx.write_output(row);
         ctx.write_output(std::format("total_matches|{}", match_count));
         return 0;
     }

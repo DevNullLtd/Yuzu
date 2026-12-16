@@ -466,9 +466,9 @@ implementation is.
 | files | create_temp_dir | linux | supported | 1 | yuzu_create_temp_dir | - |
 | files | create_temp_dir | macos | supported | 1 | yuzu_create_temp_dir | - |
 | files | create_temp_dir | windows | supported | 1 | yuzu_create_temp_dir | - |
-| files | read | linux | supported | 1 | std::ifstream | - |
-| files | read | macos | supported | 1 | std::ifstream | - |
-| files | read | windows | supported | 1 | std::ifstream | - |
+| files | read | linux | supported | 1 | agent-core bounded chunk read | - |
+| files | read | macos | supported | 1 | agent-core bounded chunk read | - |
+| files | read | windows | supported | 1 | agent-core bounded chunk read | - |
 | files | get_acl | linux | supported | 1 | posix_stat+getxattr(system.posix_acl_*) | - |
 | files | get_acl | macos | supported | 1 | posix_stat+acl_get_file(ACL_TYPE_EXTENDED) | - |
 | files | get_acl | windows | supported | 1 | win32_acl | - |
@@ -478,9 +478,9 @@ implementation is.
 | files | get_version_info | linux | unsupported | - | - | - |
 | files | get_version_info | macos | supported | 2 | subprocess_runner:plutil | - |
 | files | get_version_info | windows | supported | 1 | win32_version_info | - |
-| files | search_content | linux | supported | 1 | std::ifstream+std::regex | - |
-| files | search_content | macos | supported | 1 | std::ifstream+std::regex | - |
-| files | search_content | windows | supported | 1 | std::ifstream+std::regex | - |
+| files | search_content | linux | supported | 1 | agent-core bounded chunk read+std::regex | - |
+| files | search_content | macos | supported | 1 | agent-core bounded chunk read+std::regex | - |
+| files | search_content | windows | supported | 1 | agent-core bounded chunk read+std::regex | - |
 | files | replace | linux | supported | 1 | atomic_write_file | - |
 | files | replace | macos | supported | 1 | atomic_write_file | - |
 | files | replace | windows | supported | 1 | atomic_write_file | - |

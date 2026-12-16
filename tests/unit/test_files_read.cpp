@@ -203,3 +203,26 @@ TEST_CASE("files plugin: read pages through a file by line and refuses a binary 
     CHECK(refused.rc == 1);
     CHECK(fsd::captured_rows(refused.captured) == Rows{"error|file appears to be binary"});
 }
+
+TEST_CASE("files plugin: search_content reports the matching lines and stops at max_matches",
+          "[filesystem][read][filesystem_plugin]") {
+    auto plugin = fsd::load_or_fail();
+    if (!plugin)
+        return;
+    const fsd::Tree t;
+    const std::string path = t.write("hay.txt", "needle\r\nA Needle\nhay\nneedle").string();
+
+    const auto search = [&](std::vector<YuzuParam> params) {
+        params.push_back({"path", path.c_str()});
+        yuzu::agent::LocalDispatcher d;
+        const auto r = d.run(plugin->descriptor, "search_content", params);
+        CHECK(r.rc == 0);
+        return fsd::captured_rows(r.captured);
+    };
+    using Rows = std::vector<std::string>;
+
+    CHECK(search({{"pattern", "needle"}}) == Rows{"match|1|needle", "match|4|needle", "total_matches|2"});
+    CHECK(search({{"pattern", "NEEDLE"}, {"case_sensitive", "false"}, {"max_matches", "2"}}) ==
+          Rows{"match|1|needle", "match|2|A Needle", "total_matches|2"});
+    CHECK(search({{"pattern", "^A N"}, {"regex", "true"}}) == Rows{"match|2|A Needle", "total_matches|1"});
+}

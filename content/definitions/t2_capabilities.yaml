@@ -168,12 +168,14 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.files.search_content
   displayName: Search File Contents
-  version: 0.4.0
+  version: 0.5.0
   description: >
     Search a text file's contents for lines matching a literal string or
     regex pattern. Returns matching line numbers and content. Supports
     case-insensitive search, regex mode with backtracking protection, and
-    configurable maximum match count. Files larger than 100 MB are rejected.
+    configurable maximum match count. Files larger than 100 MB are rejected,
+    and a read not finished within 120 seconds answers timed_out. A link
+    anywhere in the path is refused (on macOS name /private/tmp, not /tmp).
     In regex mode a line longer than 64 KiB is not searched: it is reported
     as a skipped row instead. The 64 KiB figure is a size limit, not a
     guarantee against stack exhaustion or slow patterns.
