@@ -964,6 +964,9 @@ Two consequences worth planning for:
 
 - **The firewall plugin's four containment actions are exempt**: `quarantine`, `release`,
   `quarantine_status` and `quarantine_allow` still reach a contained device, so release stays possible.
+  That exemption is from the quarantine gate only. While the four-eyes preview flag is enforcing, an
+  operator's quarantine, release and forced end are refused like any other device change, so a release then
+  needs a restart with `--four-eyes-acknowledge-disable` ([four-eyes.md](four-eyes.md#device-quarantine)).
   The exemption is keyed on the `(plugin, action)` pair, so `firewall.state`, `firewall.rules` and any
   later action are gated. These four actions, and the Guardian rule push `__guard__.push_rules`, are also
   exempt from the per-plugin/action kill switch, the per-OS kill switch (and its agent-presence read),

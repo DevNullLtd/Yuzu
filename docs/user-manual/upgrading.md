@@ -11,6 +11,36 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: the four-eyes preview flag, a new database table, and two new ways a server refuses (#6498)
+
+This release adds `--four-eyes-mandatory` (`YUZU_FOUR_EYES_MANDATORY`), a preview flag that is **off by
+default**. Do not enable it in production: this build has no way to approve a change, so with the flag on
+every action that changes a device is refused (`second_person_required`), except three internal actions the
+server sends itself (`__guard__.push_rules`, `asset_tags.sync`, `__sync__.settings`). See
+[four-eyes.md](four-eyes.md).
+
+Even with the flag off, three things change for every server:
+
+* **Two schema migrations on the approval store.** v5 adds the table `approval_manager.four_eyes_state`
+  (one row, absent until four-eyes is first turned on, and an absent row reads as off). v6 adds a trigger on
+  it that refuses a direct SQL `UPDATE` or `DELETE` that turns four-eyes off, and any `TRUNCATE`, unless the
+  transaction set `yuzu.four_eyes_transition`. Both are additive.
+* **An unreadable four-eyes row refuses the start.** At boot the server reads that row. If it cannot be
+  read (a missing permission on the `approval_manager` schema, a database that answers too slowly), the
+  server exits non-zero and the log line names the database error.
+* **180 seconds of failed reads refuse device changes.** The server re-reads the row every 60 seconds (every
+  10 seconds after a failed read). If its own flag is off and it has not read the row for more than 180
+  seconds, it refuses every action that changes a device with `four_eyes_state_unknown` (a retryable
+  `500`) until a read succeeds, even though four-eyes was never turned on. Read-only actions are not
+  affected. The `YuzuFourEyesStateUnknown` alert fires.
+
+A server started **without** the flag against a database whose row says four-eyes is on **refuses to
+start** unless `--four-eyes-acknowledge-disable` is given. Rolling back to a build from before this change
+is not supported while four-eyes is on: that build ignores the row and enforces nothing, and the migration
+runner of that build logs the "database ahead" warning (see [When a server build finds its database ahead of
+it](#when-a-server-build-finds-its-database-ahead-of-it-every-postgres-store)). The recovery steps are in
+[four-eyes.md](four-eyes.md#recovery).
+
 ## ⚠️ Breaking: `version_gte` / `version_lte` compare exact digit strings, and a version with a suffix matches neither (#10161)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version fleet.

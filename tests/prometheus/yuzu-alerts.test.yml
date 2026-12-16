@@ -15170,7 +15170,7 @@ tests:
             exp_annotations:
               summary: "Four-eyes was turned off on s1"
               description: "s1 started with --four-eyes-acknowledge-disable and turned the durable four-eyes state off, so actions that change a device no longer need a second person. The change is recorded as a four_eyes.disabled critical audit row. Check that the change was intended and approved. The alert stays on until that server restarts."
-              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md"
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
 
   # FOUR-EYES CASE B -- an enable is not a disable: nothing fires.
   - interval: 1m
@@ -15204,7 +15204,7 @@ tests:
             exp_annotations:
               summary: "Four-eyes flag and durable state disagree on s1"
               description: "On s1 the --four-eyes-mandatory flag and the durable four-eyes state have disagreed for 5 minutes. The server enforces four-eyes either way. If its flag is on, writing the state failed: check the database and the audit store. If its flag is off, another server turned four-eyes on: start this one with the flag too, or turn four-eyes off deliberately with --four-eyes-acknowledge-disable."
-              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md"
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
 
   # FOUR-EYES CASE D -- a mismatch that clears inside the hold (a boot that retried) is quiet.
   - interval: 1m
@@ -15235,8 +15235,8 @@ tests:
               instance: s1
             exp_annotations:
               summary: "Four-eyes state unreadable on s1; every change is refused"
-              description: "s1 has not read the durable four-eyes state for 240 seconds, so it refuses every action that changes a device with four_eyes_state_unknown. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The server returns to normal on the next successful read."
-              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md"
+              description: "s1 has not read the durable four-eyes state for 240 seconds. With its own --four-eyes-mandatory flag off it refuses every action that changes a device with four_eyes_state_unknown; with the flag on it already refuses them with second_person_required and this alert only says the state cannot be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The server returns to normal on the next successful read, which it retries every 10 seconds."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
 
   # FOUR-EYES CASE F -- a healthy server reads every 60 s: stale stays at or under 60, quiet.
   - interval: 1m

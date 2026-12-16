@@ -86,8 +86,38 @@ not touch the dormant half or its tripwire (`test_approval_dormant_code_tripwire
 
 ### Condition table
 
+Status is as of P1. `met` means true in the tree today. `open (Pn)` means the plan assigns the work to
+that PR and it is not done; nothing below is claimed beyond that. The plan is
+`two-person-integrity-PLAN-FINAL.md`, section 3.4.
+
 | ADR condition | Status | Where and how |
-|
+|---|---|---|
+| 1. Bound fields on every approval read, six representations | met | The tests named under condition 1 exist today. P6 keeps them green with the first real bound rows. |
+| 2. Approvals dialog claims no more than the store backs | met | The pin named under condition 2 exists today. P6 changes the copy and its pins in the same change as digest-pinned approve. |
+| 3. Review by security-guardian and cpp-safety; PG-executed, zero skips; no DDL on the redeeming connection | open (P6, P7, P9) | Binds the first change that mints or consumes a bound ticket. |
+| 3. Effect and spend in ONE transaction | amended for device sends (N1 A); as written for containment | P7: intent row in the consume transaction, one send after commit. P9: the quarantine record write is inside the transaction. |
+| 3. Lost commit acknowledgement reconciled from the redeemer's own record | open (P7) | A retry returns the recorded execution id and outcome and sends nothing. |
+| 4. Replica leg: no mint unless every replica is upgraded | amended (N2 A); partly shipped in P1 | P1 ships the durable flag state and the 180 s stale rule; P6 adds the writer fence. One server is the supported shape. |
+| 4. Rollback leg: structural option | amended proof (N5 A), open (P6) | P6 writer fence: an undeclared connection cannot approve, consume or alter a bound row. An older build ignores the four-eyes row and enforces nothing, so a rollback is unsupported while four-eyes is on. |
+| 5. Dormant half used or removed before the first tag | breached since v0.15.0; extended by owner (N3 B), removal deadline 2027-02-28 | P1 records the breach. P6 gives `submit_bound` and the excluded-roots refusal production callers; P7 gives the held `consume_ticket` one. `kGuardianDeploy` per N3. |
+| 5. Tripwire edits need a non-author maintainer review | recorded exception (N4 B) | P6 and P7 edit the allow-list. P5 does not. |
+| Held-path denial observer | open (P7) | |
+| Excluded roots through one resolver, one commit | open (P3); proof amended for SAML and engine (N5 A) | |
+| Mint bounds: dedupe, per-submitter cap, sweep does not hold the mutex across a lock wait | open (P5, P6) | Sweep in P5; dedupe and cap in P6. |
+| Audit evidence: spend row on the held connection with its own wall-clock time; decision row carries the digest | open (P6, P7) | |
+| Transaction contract (`PQTRANS_INTRANS`) | open (P7) | |
+| Canonical request: duplicate key and inexact number refused | open (P6) | |
+| Classification: no secret parameter frozen | open (P6) | This is why `content_dist.upload_file` cannot be requested. |
+| Decision pinned to the digest, page dialog and tab paths | open (P6) | |
+| Display fidelity, extended to the new surface | open (P6) | P6 keeps the four `summarize_bound_request` tests green and extends them to the target pages. |
+| Read tier decided before the first producer | met | Ruled 2026-12-12. |
+| Integrity refusals get their own kind, counter, cause list, client text | open (P7) | `kIntegrityFault`. The "bound origin without a frozen request" cause becomes reachable at P6, so P6 adds it to the operator-facing lists. |
+| Approve-side origin check | open (P6) | Unbound instruction tickets that exist at upgrade become unredeemable and are not offered for approval. |
+| Narrow list projection | open (P5) | |
+| Withdraw a pending bound ticket | open (P5, P6) | P5 builds withdraw for every pending ticket; P6 runs the ADR-named test on the first bound one. |
+| Rollback, operator-rule option | not used | The structural option is taken. |
+| Never schedule-fired | met | Existing tests; P6 keeps the `submit_bound` signature. |
+| Enforced review of the activation | recorded exception (N4 B) | A named non-author reviewer is recorded on P6 to P10 (P5 excluded by the owner ruling of 2026-12-16); required code-owner review before default-on. |
 
 ### What P1 ships
 
@@ -99,7 +129,8 @@ not touch the dormant half or its tripwire (`test_approval_dormant_code_tripwire
   (`four_eyes.enabled` / `four_eyes.disabled`). A start without the flag against a row that is on
   refuses to start unless `--four-eyes-acknowledge-disable` is given. A server enforces when its own
   flag is on, when the row it last read is on, or when it has not read the row for more than 180 s
-  (`four_eyes_state_unknown`). Full rules: `server/core/src/four_eyes_state.hpp`.
+  (`four_eyes_state_unknown`); a failed read is retried every 10 s. Migration v6 adds the database
+  guard described below. Full rules: `server/core/src/four_eyes_state.hpp`.
 * The gate (rulings R-1, R-2, D1): `requires_second_person` (`command_capability.hpp`) is every
   Mutating or Destructive row except the three system-reserved ones, 49 operator-reachable rows.
   While enforcing, `classify_and_authorize_dispatch` refuses them for every caller, system callers
@@ -108,6 +139,54 @@ not touch the dormant half or its tripwire (`test_approval_dormant_code_tripwire
   dispatch closure, on a firewall containment pair, so a stored quarantine keeps being re-applied
   and an owed release keeps being sent. Administrator, elevation, `Ticket` and `GovernedPipeline`
   do not admit. Not enforcing, the chokepoint answers exactly as before.
+
+### What P1 records as residual, and as gaps
+
+These are written here so a reader of this ADR is not told more than the build does.
+
+* **The 180 second window.** A server whose own flag is off keeps acting on the last row it read for
+  up to 180 seconds of failed reads. After that it refuses device changes with
+  `four_eyes_state_unknown`, including on a server that never had four-eyes turned on. A failed
+  read is retried every 10 seconds, a successful one every 60. This is the plan's fail-closed choice
+  (section 3.3) and it is a residual, not a guarantee in the other direction.
+* **The database writer, a restore, an older build.** The row can be turned off by a database role,
+  by restoring a backup from before it was on, or by starting an older build that ignores it. Each
+  leaves no `four_eyes.disabled` row and no alert. Migration v6 adds a trigger that refuses a
+  direct SQL `UPDATE` or `DELETE` that turns the row off, and any `TRUNCATE`, unless the
+  transaction has set `yuzu.four_eyes_transition` to `four_eyes_state` (which
+  `FourEyesState::transition` does). It stops an accidental or casual edit. It does not stop a role
+  that sets the same setting or drops the trigger, a restore, or an older build, and it is not
+  tamper-proof. Detection is P10.
+* **One server.** One server is the supported shape (ruling N2 A). A second server started without
+  the flag picks the row up within one refresh; a second server on an older build does not enforce.
+  A multi-host connection string where a lagging standby can answer the read is not supported.
+* **Boot refusals.** A start without the flag against a row that is on refuses to start. So does a
+  row that cannot be read (the error includes the database error), and so does a failed
+  acknowledge-disable. The runbook is `docs/user-manual/four-eyes.md`, "Recovery".
+* **The three system-reserved rows are named gaps.** Ruling D1 says "no exceptions: every Mutating
+  or Destructive row needs a second person". The gate refuses 49 operator-reachable rows and exempts
+  `__guard__.push_rules`, `asset_tags.sync` and `__sync__.settings`, which only the server sends.
+  The plan (section 2) names the three as exempt gaps: the Guardian rule push is protective
+  (refusing it would stop enforcement) and its content is closed by M2; the tag and collection-setting
+  syncs converge server state and the operator edit behind them is closed by M3. An operator who can
+  edit a Guardian rule, a tag or a collection setting can still change a device through them. This
+  ADR records no separate owner ruling for the carve-out: it is the plan's reading of D1, and the
+  owners confirm or change it when they review this Update.
+* **Store-time refusals.** The authoring checks share the dispatch authorization, so while four-eyes
+  is enforcing, creating or approving a policy fragment, or installing a product pack, that names a
+  Mutating or Destructive instruction is refused `second_person_required` at that moment, not only
+  at send time.
+* **No read of the state yet.** There is no REST route or MCP tool that reads the four-eyes state.
+  ADR-1005's headless rule asks for one; it is deferred to P2 and noted here as the recorded
+  exception until then.
+* **MCP approved-ticket spend.** In MCP, recalling a tool with an approved one-time ticket spends the
+  ticket and then the dispatch is refused while four-eyes is enforcing. That ticket could never have
+  succeeded while enforcing, but it is lost for use after four-eyes is turned off. Owner ruling
+  2026-12-16: document it now and fix it in P7.
+* **Refusal evidence.** Request-driven surfaces write a `denied` audit row; background callers
+  (schedules, policy remediation, deployments) count and log only. A running workflow stops at its
+  first refused step with the earlier steps applied, and a scheduled occurrence refused
+  `second_person_required` is recorded as missed. The critical rows age out with audit retention.
 
 ## Context
 

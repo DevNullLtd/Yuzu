@@ -611,7 +611,10 @@ sends `firewall.release` and ends the record only on the device's confirmation),
 (`?force=true`, the same authority) ends the record without it, and the device may still be contained,
 and REST has no approval-ticket path, so this is a
 refusal, not a four-eyes control; activation of the
-four-eyes feature is a separate, postponed decision (epic #6060).
+four-eyes feature is a separate, postponed decision (epic #6060). The four-eyes preview flag
+(`--four-eyes-mandatory`, [four-eyes.md](user-manual/four-eyes.md)) is **not a citable control**: it only
+refuses device changes and has no approval path, three system pushes are exempt, and a database writer
+can turn it off.
 
 **Addendum: delivery of a stored plugin secret to an agent (CC6.1/CC6.3/CC7.2, ADR-3011, #9310).**
 A secret an operator configures (`PUT /api/v1/plugin-config/<plugin>/<key>/secret`) can now reach the
