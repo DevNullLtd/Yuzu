@@ -40,7 +40,7 @@ constexpr const char* kReasonQueryError = "query_error";
 /// First byte of the sealed plaintext.
 constexpr std::uint8_t kSealVersion = 1;
 /// Fields of the sealed plaintext, each a u32 big-endian length and that many bytes: host, port,
-/// path prefix, scheme name, key header name, user, secret. The first five bind the destination.
+/// path prefix, scheme name, key header name (these five name the destination), user, secret.
 constexpr std::size_t kSealFields = 7;
 constexpr std::size_t kBoundFields = 5;
 
@@ -109,18 +109,6 @@ std::string to_hex(Bytes bytes) {
     return out;
 }
 
-/// `hex` as PostgreSQL's encode() writes it: lower case, even length.
-std::vector<std::uint8_t> from_hex(std::string_view hex) {
-    const auto nibble = [](char c) {
-        return static_cast<std::uint8_t>(c <= '9' ? c - '0' : c - 'a' + 10);
-    };
-    std::vector<std::uint8_t> out;
-    out.reserve(hex.size() / 2);
-    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
-        out.push_back(static_cast<std::uint8_t>((nibble(hex[i]) << 4) | nibble(hex[i + 1])));
-    return out;
-}
-
 std::optional<AuthScheme> auth_from_name(std::string_view text) {
     for (std::size_t i = 0; i < static_cast<std::size_t>(AuthScheme::kCount); ++i) {
         if (name(static_cast<AuthScheme>(i)) == text)
@@ -129,24 +117,18 @@ std::optional<AuthScheme> auth_from_name(std::string_view text) {
     return std::nullopt;
 }
 
-struct StoredConnection {
-    Connection connection;
-    std::optional<std::vector<std::uint8_t>> blob; ///< only when asked for
-};
-
 /// The connections, or the one `id`, with their allowed lists, in ONE statement, so a row and its
 /// list are read from the same snapshot. Ordered by id, then pack, then definition id.
-std::optional<std::vector<StoredConnection>>
-read_connections(PGconn* conn, std::optional<std::int64_t> id, bool with_blob) {
+std::optional<std::vector<Connection>> read_connections(PGconn* conn,
+                                                        std::optional<std::int64_t> id) {
     std::string sql =
         "SELECT c.id, c.slug, c.host, c.port, c.path_prefix, c.auth_scheme, c.api_key_header, "
-        "c.paused, c.created_at, c.updated_at, d.pack_name, d.definition_id, "
-        "CASE WHEN $1::boolean THEN encode(c.credential, 'hex') END "
+        "c.paused, c.created_at, c.updated_at, d.pack_name, d.definition_id "
         "FROM outbound_connection_store.connection c "
         "LEFT JOIN outbound_connection_store.connection_definition d ON d.connection_id = c.id ";
-    std::vector<std::string> params{with_blob ? "t" : "f"};
+    std::vector<std::string> params;
     if (id) {
-        sql += "WHERE c.id = $2::bigint ";
+        sql += "WHERE c.id = $1::bigint ";
         params.push_back(std::to_string(*id));
     }
     sql += "ORDER BY c.id, d.pack_name COLLATE \"C\", d.definition_id COLLATE \"C\"";
@@ -155,18 +137,17 @@ read_connections(PGconn* conn, std::optional<std::int64_t> id, bool with_blob) {
         spdlog::error("outbound_connection_store: {}", failure(res, "read failed"));
         return std::nullopt;
     }
-    std::vector<StoredConnection> out;
+    std::vector<Connection> out;
     for (int row = 0; row < PQntuples(res.get()); ++row) {
         const std::int64_t row_id = int_at(res, row, 0);
-        if (out.empty() || out.back().connection.id != row_id) {
+        if (out.empty() || out.back().id != row_id) {
             const auto auth = auth_from_name(text_at(res, row, 5));
             if (!auth) {
                 spdlog::error("outbound_connection_store: connection {} has an unknown scheme",
                               row_id);
                 return std::nullopt;
             }
-            StoredConnection stored;
-            Connection& c = stored.connection;
+            Connection c;
             c.id = row_id;
             c.spec.slug = text_at(res, row, 1);
             c.spec.host = text_at(res, row, 2);
@@ -177,12 +158,10 @@ read_connections(PGconn* conn, std::optional<std::int64_t> id, bool with_blob) {
             c.paused = flag_at(res, row, 7);
             c.created_at = int_at(res, row, 8);
             c.updated_at = int_at(res, row, 9);
-            if (with_blob && PQgetisnull(res.get(), row, 12) == 0)
-                stored.blob = from_hex(text_at(res, row, 12));
-            out.push_back(std::move(stored));
+            out.push_back(std::move(c));
         }
         if (PQgetisnull(res.get(), row, 10) == 0)
-            out.back().connection.spec.allowed.push_back(
+            out.back().spec.allowed.push_back(
                 {std::string{text_at(res, row, 10)}, std::string{text_at(res, row, 11)}});
     }
     return out;
@@ -269,50 +248,15 @@ std::optional<std::vector<std::uint8_t>> seal(pg::SecretCodec& codec, std::int64
     return std::move(*blob);
 }
 
-/// The user and secret of a decrypted blob, or nullopt when it is not a well-formed plaintext
-/// sealed for the destination of `spec`.
-std::optional<OpenedCredential> unseal(SecureBuffer plain, const ConnectionSpec& spec) {
-    const Bytes all = plain.span();
-    if (all.empty() || all[0] != kSealVersion)
-        return std::nullopt;
-    std::array<std::size_t, kSealFields> at{};
-    std::array<std::size_t, kSealFields> length{};
-    std::size_t pos = 1;
-    for (std::size_t i = 0; i < kSealFields; ++i) {
-        if (all.size() - pos < 4)
-            return std::nullopt;
-        std::size_t n = 0;
-        for (std::size_t j = 0; j < 4; ++j)
-            n = (n << 8) | all[pos + j];
-        pos += 4;
-        if (all.size() - pos < n)
-            return std::nullopt;
-        at[i] = pos;
-        length[i] = n;
-        pos += n;
-    }
-    if (pos != all.size())
-        return std::nullopt;
-    const Binding binding{spec};
-    for (std::size_t i = 0; i < kBoundFields; ++i) {
-        if (!std::ranges::equal(all.subspan(at[i], length[i]), binding.fields[i]))
-            return std::nullopt;
-    }
-    return std::optional<OpenedCredential>{std::in_place,        std::move(plain),
-                                           at[kBoundFields],     length[kBoundFields],
-                                           at[kBoundFields + 1], length[kBoundFields + 1]};
-}
-
 void count_degrade(yuzu::MetricsRegistry* metrics, const char* reason) {
     if (metrics)
         metrics->counter(kDegradeMetric, {{"reason", reason}}).increment();
 }
 
 /// A read: a bounded lease, the one statement, and every failure counted and returned.
-std::expected<std::vector<StoredConnection>, Error> read(pg::PgPool& pool, bool open,
-                                                         yuzu::MetricsRegistry* metrics,
-                                                         std::optional<std::int64_t> id,
-                                                         bool with_blob) {
+std::expected<std::vector<Connection>, Error> read(pg::PgPool& pool, bool open,
+                                                   yuzu::MetricsRegistry* metrics,
+                                                   std::optional<std::int64_t> id) {
     if (!open) {
         count_degrade(metrics, kReasonStoreNotOpen);
         return std::unexpected(Error::StoreUnavailable);
@@ -323,7 +267,7 @@ std::expected<std::vector<StoredConnection>, Error> read(pg::PgPool& pool, bool 
         spdlog::warn("outbound_connection_store: no database connection for a read");
         return std::unexpected(Error::StoreUnavailable);
     }
-    auto rows = read_connections(lease.get(), id, with_blob);
+    auto rows = read_connections(lease.get(), id);
     if (!rows) {
         count_degrade(metrics, kReasonQueryError);
         return std::unexpected(Error::DbError);
@@ -474,23 +418,16 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
 }
 
 OutboundConnectionStore::Result<Connection> OutboundConnectionStore::get(std::int64_t id) const {
-    auto rows = read(pool_, open_, metrics_, id, /*with_blob=*/false);
+    auto rows = read(pool_, open_, metrics_, id);
     if (!rows)
         return std::unexpected(rows.error());
     if (rows->empty())
         return std::unexpected(Error::NotFound);
-    return std::move(rows->front().connection);
+    return std::move(rows->front());
 }
 
 OutboundConnectionStore::Result<std::vector<Connection>> OutboundConnectionStore::list() const {
-    auto rows = read(pool_, open_, metrics_, std::nullopt, /*with_blob=*/false);
-    if (!rows)
-        return std::unexpected(rows.error());
-    std::vector<Connection> out;
-    out.reserve(rows->size());
-    for (auto& row : *rows)
-        out.push_back(std::move(row.connection));
-    return out;
+    return read(pool_, open_, metrics_, std::nullopt);
 }
 
 OutboundConnectionStore::Result<void>
@@ -592,45 +529,6 @@ OutboundConnectionStore::Result<void> OutboundConnectionStore::remove(std::int64
     if (done)
         spdlog::info("outbound_connection_store: connection {} removed", id);
     return done;
-}
-
-OutboundConnectionStore::Result<OpenedCredential>
-OutboundConnectionStore::open_credential(const Connection& snapshot) const {
-    // The lease is returned inside read(), before the codec works.
-    auto rows = read(pool_, open_, metrics_, snapshot.id, /*with_blob=*/true);
-    if (!rows)
-        return std::unexpected(rows.error());
-    if (rows->empty())
-        return std::unexpected(Error::NotFound);
-    const StoredConnection& stored = rows->front();
-    if (stored.connection.spec != snapshot.spec || stored.connection.paused != snapshot.paused)
-        return std::unexpected(Error::Changed);
-
-    const auto unavailable = [&](const char* what) {
-        spdlog::warn("outbound_connection_store: connection {}: credential unavailable ({})",
-                     snapshot.id, what);
-        return std::unexpected(Error::CredentialUnavailable);
-    };
-    if (!stored.blob)
-        return unavailable("no sealed value");
-    auto plain = codec_.decrypt(secret_id(snapshot.id), *stored.blob);
-    // The codec has audited and counted the failure; the caller gets one value for all of them.
-    if (!plain)
-        return unavailable("could not be opened");
-    auto opened = unseal(std::move(*plain), stored.connection.spec);
-    if (!opened) {
-        // The codec accepted the blob, so it audited nothing: this is the tamper signal.
-        if (on_binding_mismatch_) {
-            try {
-                on_binding_mismatch_(snapshot.id);
-            } catch (...) {
-                spdlog::error("outbound_connection_store: connection {}: the audit sink threw",
-                              snapshot.id);
-            }
-        }
-        return unavailable("not sealed for this destination");
-    }
-    return std::move(*opened);
 }
 
 } // namespace yuzu::server::outbound

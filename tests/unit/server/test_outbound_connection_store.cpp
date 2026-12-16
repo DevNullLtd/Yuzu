@@ -1,7 +1,7 @@
 /**
  * test_outbound_connection_store.cpp -- PR 1.3 (outbound REST engine): the Postgres connection
- * store (outbound_connection_store.hpp): schema, writes, the sealed credential and its binding to
- * the destination, failure posture and a scan for leaked credential bytes.
+ * store (outbound_connection_store.hpp): schema, writes, what is sealed (read back with the codec
+ * itself; the store opens no credential), failure posture and a scan for leaked credential bytes.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md §7). The cases without that tag need no database.
@@ -158,11 +158,47 @@ struct Fixture {
         REQUIRE(c.has_value());
         return *c;
     }
-    /// The error of opening the credential of the stored connection as it now reads.
-    Err open_error(std::int64_t id) {
-        const auto opened = store->open_credential(get(id));
-        REQUIRE_FALSE(opened.has_value());
-        return opened.error();
+
+    /// The stored blob of `id`, as bytes.
+    std::vector<std::uint8_t> blob(std::int64_t id) const {
+        const auto text = value("SELECT encode(credential, 'hex') FROM "
+                                "outbound_connection_store.connection WHERE id = " +
+                                std::to_string(id));
+        const auto nibble = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        std::vector<std::uint8_t> out;
+        for (std::size_t i = 0; i + 1 < text.size(); i += 2)
+            out.push_back(static_cast<std::uint8_t>(nibble(text[i]) * 16 + nibble(text[i + 1])));
+        return out;
+    }
+    /// Decrypt `bytes` as the credential of row `id`.
+    auto decrypt(std::int64_t id, const std::vector<std::uint8_t>& bytes) {
+        return codec->decrypt(SecretCodec::SecretId{"outbound_connection_store", "connection",
+                                                    "credential",
+                                                    SecretCodec::encode_bigint_pk(id)},
+                              bytes);
+    }
+    /// The sealed plaintext of `id`, decrypted with the codec and split: after the version byte 1,
+    /// host, port, path prefix, scheme, key header, user and secret, each with a u32-BE length.
+    std::vector<std::string> sealed(std::int64_t id) {
+        const auto plain = decrypt(id, blob(id));
+        REQUIRE(plain.has_value());
+        const auto all = plain->span();
+        REQUIRE(!all.empty());
+        REQUIRE(all[0] == 1);
+        std::vector<std::string> fields;
+        for (std::size_t pos = 1; pos < all.size();) {
+            REQUIRE(all.size() - pos >= 4);
+            std::size_t n = 0;
+            for (std::size_t j = 0; j < 4; ++j)
+                n = (n << 8) | all[pos + j];
+            pos += 4;
+            REQUIRE(all.size() - pos >= n);
+            fields.emplace_back(all.begin() + static_cast<std::ptrdiff_t>(pos),
+                                all.begin() + static_cast<std::ptrdiff_t>(pos + n));
+            pos += n;
+        }
+        REQUIRE(fields.size() == 7);
+        return fields;
     }
 };
 
@@ -170,10 +206,6 @@ struct Fixture {
 /// of aborting in `.error()`.
 template <class T> Err error_of(const std::expected<T, Err>& result) {
     return result ? Err::kCount : result.error();
-}
-
-std::string str(std::span<const std::uint8_t> bytes) {
-    return std::string{bytes.begin(), bytes.end()};
 }
 
 std::string hex(std::string_view s) {
@@ -261,8 +293,7 @@ TEST_CASE("connection store: a store that did not open refuses everything",
     CHECK(count("store_not_open") == 0); // writes are not reads
     CHECK(error_of(store.get(1)) == Err::StoreUnavailable);
     CHECK(error_of(store.list()) == Err::StoreUnavailable);
-    CHECK(error_of(store.open_credential(Connection{})) == Err::StoreUnavailable);
-    CHECK(count("store_not_open") == 3);
+    CHECK(count("store_not_open") == 2);
 }
 
 // ── schema ─────────────────────────────────────────────────────────────────
@@ -431,14 +462,12 @@ TEST_CASE("connection store[pg]: pause, resume, remove and a missing id",
     REQUIRE(f.store->set_paused(id, false).has_value());
     CHECK_FALSE(f.get(id).paused);
 
-    const auto snapshot = f.get(id);
     REQUIRE(f.store->remove(id).has_value());
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection_definition") == "0");
     CHECK(error_of(f.store->get(id)) == Err::NotFound);
     CHECK(error_of(f.store->set_paused(id, true)) == Err::NotFound);
     CHECK(error_of(f.store->remove(id)) == Err::NotFound);
     CHECK(error_of(f.store->update(id, spec_for(AuthScheme::None), std::nullopt)) == Err::NotFound);
-    CHECK(error_of(f.store->open_credential(snapshot)) == Err::NotFound);
     const auto listed = f.store->list();
     REQUIRE(listed.has_value());
     CHECK(listed->empty());
@@ -479,17 +508,14 @@ TEST_CASE("connection store[pg]: a change of destination needs the credential ag
     next = spec;
     next.allowed = {{"example_api", "ping"}};
     REQUIRE(f.store->update(id, next, std::nullopt).has_value());
-    auto opened = f.store->open_credential(f.get(id));
-    REQUIRE(opened.has_value());
-    CHECK(str(opened->secret()) == "first-key");
+    CHECK(f.sealed(id)[6] == "first-key");
 
     // A new destination with a credential.
     next.host = "other.example.com";
     REQUIRE(f.store->update(id, next, CredentialInput{as_bytes(""), as_bytes("second-key")})
                 .has_value());
-    opened = f.store->open_credential(f.get(id));
-    REQUIRE(opened.has_value());
-    CHECK(str(opened->secret()) == "second-key");
+    CHECK(f.sealed(id)[0] == "other.example.com");
+    CHECK(f.sealed(id)[6] == "second-key");
 
     // To no authentication: the blob goes. Back again: a credential is needed.
     auto none = next;
@@ -500,181 +526,51 @@ TEST_CASE("connection store[pg]: a change of destination needs the credential ag
     REQUIRE(f.store->update(id, none, std::nullopt).has_value());
     CHECK(f.value("SELECT (credential IS NULL)::int FROM outbound_connection_store.connection") ==
           "1");
-    CHECK(f.open_error(id) == Err::CredentialUnavailable);
     CHECK(error_of(f.store->update(id, next, std::nullopt)) == Err::CredentialRequired);
 }
 
-TEST_CASE("connection store[pg]: an opened credential holds the exact bytes",
-          "[pg][outbound_connection]") {
+TEST_CASE("connection store[pg]: the sealed plaintext is the destination and the exact credential",
+          "[pg][outbound_connection][security]") {
     Fixture f;
     const std::string user = "caf\xC3\xA9 user";
     const std::string secret = std::string("p\0:\xFF w", 6);
     const auto basic = f.create(spec_for(AuthScheme::Basic, "basic_one"), user, secret);
-    auto opened = f.store->open_credential(f.get(basic));
-    REQUIRE(opened.has_value());
-    CHECK(str(opened->user()) == user);
-    CHECK(str(opened->secret()) == secret);
-
-    const OpenedCredential moved = std::move(*opened);
-    CHECK(str(moved.secret()) == secret);
-    CHECK(opened->user().empty()); // NOLINT(bugprone-use-after-move): the moved-from views
-    CHECK(opened->secret().empty());
-
+    CHECK(f.sealed(basic) == std::vector<std::string>{"records.example.com", "443", "/a/b", "basic",
+                                                      "", user, secret});
     const auto bearer = f.create(spec_for(AuthScheme::BearerStatic, "bearer_one"), "", "tok+/=");
-    const auto second = f.store->open_credential(f.get(bearer));
-    REQUIRE(second.has_value());
-    CHECK(second->user().empty());
-    CHECK(str(second->secret()) == "tok+/=");
+    CHECK(f.sealed(bearer) == std::vector<std::string>{"records.example.com", "443", "/a/b",
+                                                       "bearer_static", "", "", "tok+/="});
+    auto keyed = spec_for(AuthScheme::ApiKeyHeader, "key_one");
+    keyed.host = "2606:4700::1111";
+    keyed.port = 8443;
+    keyed.path_prefix = "";
+    const auto key = f.create(keyed, "", "k");
+    CHECK(f.sealed(key) == std::vector<std::string>{"2606:4700::1111", "8443", "", "api_key_header",
+                                                    "X-Service-Key", "", "k"});
 
-    CHECK(f.open_error(f.create(spec_for(AuthScheme::None, "none_one"))) ==
-          Err::CredentialUnavailable);
+    // A change of scheme alone is a new destination: it needs the credential and is sealed anew.
+    auto changed = spec_for(AuthScheme::BearerStatic, "basic_one");
+    CHECK(error_of(f.store->update(basic, changed, std::nullopt)) == Err::CredentialRequired);
+    REQUIRE(f.store->update(basic, changed, CredentialInput{as_bytes(""), as_bytes("t2")})
+                .has_value());
+    CHECK(f.sealed(basic)[3] == "bearer_static");
 }
 
-TEST_CASE("connection store[pg]: a snapshot that no longer matches the row is Changed",
-          "[pg][outbound_connection]") {
-    Fixture f;
-    auto spec = spec_for(AuthScheme::BearerStatic);
-    const auto id = f.create(spec);
-    const auto before = f.get(id);
-    REQUIRE(f.store->set_paused(id, true).has_value());
-    CHECK(error_of(f.store->open_credential(before)) == Err::Changed);
-    REQUIRE(f.store->set_paused(id, false).has_value());
-    CHECK(f.store->open_credential(before).has_value());
-    spec.allowed = {{"example_api", "ping"}};
-    REQUIRE(f.store->update(id, spec, std::nullopt).has_value());
-    CHECK(error_of(f.store->open_credential(before)) == Err::Changed);
-    auto forged = f.get(id);
-    forged.spec.host = "other.example.com";
-    CHECK(error_of(f.store->open_credential(forged)) == Err::Changed);
-}
-
-TEST_CASE("connection store[pg]: a credential does not follow an edited row",
+TEST_CASE("connection store[pg]: a blob belongs to its row, and the CHECKs tie it to the scheme",
           "[pg][outbound_connection][security]") {
     Fixture f;
     const auto id = f.create(spec_for(AuthScheme::ApiKeyHeader), "", "bound-key");
-    const std::string where = " WHERE id = " + std::to_string(id);
+    const auto other = f.create(spec_for(AuthScheme::ApiKeyHeader, "other"), "", "other-key");
+    CHECK(f.decrypt(id, f.blob(id)).has_value());
+    CHECK_FALSE(f.decrypt(id, f.blob(other)).has_value()); // another row's blob
+    auto tampered = f.blob(id);
+    tampered.back() ^= 1;
+    CHECK_FALSE(f.decrypt(id, tampered).has_value());
+
     const std::string table = "UPDATE outbound_connection_store.connection SET ";
-    REQUIRE(f.store->open_credential(f.get(id)).has_value());
-
-    SECTION("host") {
-        f.sql(table + "host = 'other.example.com'" + where);
-        CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    }
-    SECTION("port") {
-        f.sql(table + "port = 444" + where);
-        CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    }
-    SECTION("path prefix") {
-        f.sql(table + "path_prefix = '/a'" + where);
-        CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    }
-    SECTION("scheme") {
-        f.sql(table + "auth_scheme = 'bearer_static', api_key_header = ''" + where);
-        CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    }
-    SECTION("key header") {
-        f.sql(table + "api_key_header = 'X-Other'" + where);
-        CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    }
-    SECTION("a tampered blob") {
-        f.sql(table +
-              "credential = set_byte(credential, length(credential) - 1, "
-              "get_byte(credential, length(credential) - 1) # 1)" +
-              where);
-        CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    }
-    SECTION("a truncated blob") {
-        f.sql(table + "credential = substring(credential from 1 for 20)" + where);
-        CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    }
-    SECTION("a blob moved from another row with the same destination") {
-        const auto other = f.create(spec_for(AuthScheme::ApiKeyHeader, "other"), "", "other-key");
-        f.sql(table +
-              "credential = (SELECT credential FROM outbound_connection_store.connection WHERE "
-              "id = " +
-              std::to_string(other) + ")" + where);
-        CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    }
-    SECTION("the CHECKs refuse a missing blob and a downgrade to no authentication") {
-        CHECK(sql_refused(f.dsn(), table + "credential = NULL" + where));
-        CHECK(sql_refused(f.dsn(), table + "auth_scheme = 'none', api_key_header = ''" + where));
-        CHECK(f.store->open_credential(f.get(id)).has_value());
-    }
-    SECTION("a missing blob with the CHECKs gone") {
-        f.sql("DO $$ DECLARE c text; BEGIN FOR c IN SELECT conname FROM pg_constraint WHERE "
-              "conrelid = 'outbound_connection_store.connection'::regclass AND contype = 'c' LOOP "
-              "EXECUTE 'ALTER TABLE outbound_connection_store.connection DROP CONSTRAINT ' || "
-              "quote_ident(c); END LOOP; END $$");
-        f.sql(table + "credential = NULL" + where);
-        CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    }
-}
-
-TEST_CASE("connection store[pg]: a credential sealed for another destination is reported once, "
-          "with the connection id",
-          "[pg][outbound_connection][security]") {
-    Fixture f;
-    std::vector<std::int64_t> reported;
-    f.store->set_binding_mismatch_sink([&](std::int64_t id) { reported.push_back(id); });
-    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "bound-token");
     const std::string where = " WHERE id = " + std::to_string(id);
-    const std::string table = "UPDATE outbound_connection_store.connection SET ";
-
-    // Not reported: success, a stale snapshot, a blob that does not decrypt, no connection.
-    const auto before = f.get(id);
-    REQUIRE(f.store->open_credential(before).has_value());
-    REQUIRE(f.store->set_paused(id, true).has_value());
-    CHECK(error_of(f.store->open_credential(before)) == Err::Changed);
-    const auto other = f.create(spec_for(AuthScheme::BearerStatic, "other"), "", "t");
-    f.sql(table +
-          "credential = set_byte(credential, length(credential) - 1, "
-          "get_byte(credential, length(credential) - 1) # 1) WHERE id = " +
-          std::to_string(other));
-    CHECK(f.open_error(other) == Err::CredentialUnavailable);
-    CHECK(reported.empty());
-
-    f.sql(table + "host = 'other.example.com'" + where);
-    CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    CHECK(reported == std::vector<std::int64_t>{id});
-
-    // A sink that throws does not change the answer.
-    f.store->set_binding_mismatch_sink([](std::int64_t) { throw std::runtime_error("sink"); });
-    CHECK(f.open_error(id) == Err::CredentialUnavailable);
-}
-
-TEST_CASE("connection store[pg]: a sealed plaintext of the wrong shape is unavailable",
-          "[pg][outbound_connection][security]") {
-    Fixture f;
-    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "tok");
-    const auto field = [](std::string_view s) {
-        std::string out{'\0', '\0', '\0', static_cast<char>(s.size())};
-        return out + std::string{s};
-    };
-    const std::string body = field("records.example.com") + field("443") + field("/a/b") +
-                             field("bearer_static") + field("") + field("") + field("tok");
-    const auto seal = [&](const std::string& plain) {
-        const auto blob =
-            f.codec->encrypt(SecretCodec::SecretId{"outbound_connection_store", "connection",
-                                                   "credential", SecretCodec::encode_bigint_pk(id)},
-                             as_bytes(plain));
-        REQUIRE(blob.has_value());
-        f.sql("UPDATE outbound_connection_store.connection SET credential = decode('" +
-              hex(std::string_view{reinterpret_cast<const char*>(blob->data()), blob->size()}) +
-              "', 'hex')");
-    };
-    seal('\x01' + body);
-    const auto opened = f.store->open_credential(f.get(id));
-    REQUIRE(opened.has_value());
-    CHECK(str(opened->secret()) == "tok");
-
-    for (const std::string& bad : std::vector<std::string>{
-             std::string{}, std::string{"\x01"}, '\x02' + body, '\x01' + body + "x",
-             '\x01' + body.substr(0, body.size() - 1), '\x01' + body.substr(0, 2),
-             '\x01' + std::string{"\xFF\xFF\xFF\xFF"} + body}) {
-        INFO("plaintext of " << bad.size() << " bytes");
-        seal(bad);
-        CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    }
+    CHECK(sql_refused(f.dsn(), table + "credential = NULL" + where));
+    CHECK(sql_refused(f.dsn(), table + "auth_scheme = 'none', api_key_header = ''" + where));
 }
 
 TEST_CASE("connection store[pg]: without an initialised codec no credential is written",
@@ -703,9 +599,7 @@ TEST_CASE("connection store[pg]: a KEK rotation rewraps the credential",
     REQUIRE(f.codec->rotate_kek(conn.get()).has_value());
     REQUIRE(f.codec->rewrap_all(conn.get()).has_value());
     CHECK(f.value(version) == "00000002");
-    const auto opened = f.store->open_credential(f.get(id));
-    REQUIRE(opened.has_value());
-    CHECK(str(opened->secret()) == "rotate-me");
+    CHECK(f.sealed(id)[6] == "rotate-me");
 }
 
 // ── failure posture ────────────────────────────────────────────────────────
@@ -719,15 +613,14 @@ TEST_CASE("connection store[pg]: a failing query is an error and is counted",
           "DROP TABLE outbound_connection_store.connection");
     CHECK(error_of(f.store->get(id)) == Err::DbError);
     CHECK(error_of(f.store->list()) == Err::DbError);
-    CHECK(error_of(f.store->open_credential(snapshot)) == Err::DbError);
-    CHECK(f.degrades("query_error") == 3);
+    CHECK(f.degrades("query_error") == 2);
     CHECK(error_of(f.store->set_paused(id, true)) == Err::DbError);
     CHECK(error_of(f.store->remove(id)) == Err::DbError);
     CHECK(error_of(f.store->update(id, snapshot.spec, std::nullopt)) == Err::DbError);
     const auto created = f.store->create(spec_for(AuthScheme::None, "after"), std::nullopt);
     REQUIRE_FALSE(created.has_value());
     CHECK(created.error() == Err::DbError);
-    CHECK(f.degrades("query_error") == 3); // writes are not reads
+    CHECK(f.degrades("query_error") == 2); // writes are not reads
 }
 
 TEST_CASE("connection store[pg]: no connection within the bound is StoreUnavailable and counted",
@@ -778,17 +671,10 @@ TEST_CASE("connection store[pg]: T-LEAK no credential byte in a row, a log line 
         f.create(spec_for(AuthScheme::BearerStatic, "leak_bearer"), "", bearer_secret);
     const auto key = f.create(spec_for(AuthScheme::ApiKeyHeader, "leak_key"), "", key_secret);
     for (const auto id : {basic, bearer, key}) {
-        REQUIRE(f.store->open_credential(f.get(id)).has_value());
         REQUIRE(f.store->set_paused(id, true).has_value());
     }
-    // Drive the failure paths too: a binding mismatch and a decrypt failure.
-    f.sql("UPDATE outbound_connection_store.connection SET port = 444 WHERE id = " +
-          std::to_string(basic));
-    CHECK(f.open_error(basic) == Err::CredentialUnavailable);
-    f.sql("UPDATE outbound_connection_store.connection SET credential = set_byte(credential, "
-          "length(credential) - 1, get_byte(credential, length(credential) - 1) # 1) WHERE id = " +
-          std::to_string(bearer));
-    CHECK(f.open_error(bearer) == Err::CredentialUnavailable);
+    // Drive the codec's failure path too, so that the audit hook has output to scan.
+    CHECK_FALSE(f.decrypt(basic, f.blob(bearer)).has_value());
     CHECK(error_of(f.store->create(spec_for(AuthScheme::Basic, "leak_basic"),
                                    CredentialInput{as_bytes(user), as_bytes(basic_secret)})) ==
           Err::SlugTaken);

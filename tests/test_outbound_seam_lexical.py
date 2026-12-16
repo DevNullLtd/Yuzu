@@ -387,15 +387,12 @@ _CODEC = "outbound_secret_codec_"
 def check14(server_text):
     """Problems with the connection store's wiring in server.cpp: its codec not enrolled in
     kek_enrolled_codecs(), `init` not called after the store is made, the codec not reset before
-    `auth_key_provider_.reset()`, or the destination-mismatch sink not set. A source scan: it says
-    nothing about what runs."""
+    `auth_key_provider_.reset()`. A source scan: it says nothing about what runs."""
     code = _strip_comments(server_text)
     problems = []
     enrolled = _ENROL_RE.search(code)
     if enrolled is None or f"out.push_back({_CODEC}.get())" not in enrolled.group(1):
         problems.append(_CODEC + " is not in kek_enrolled_codecs()")
-    if not re.search(r"\boutbound_connection_store_->set_binding_mismatch_sink\s*\(", code):
-        problems.append("the destination-mismatch sink is not wired")
     made = re.search(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>", code)
     init = re.search(r"\b" + _CODEC + r"->init\s*\(", code)
     if made is None or init is None or init.start() < made.start():
@@ -480,7 +477,6 @@ class Check14Mutants(unittest.TestCase):
     GOOD = """
     x = std::make_unique<outbound::OutboundConnectionStore>(*p, *outbound_secret_codec_, *c);
     auto r = outbound_secret_codec_->init(lease.get());
-    outbound_connection_store_->set_binding_mismatch_sink(f);
     outbound_secret_codec_.reset();
     auth_key_provider_.reset();
     [[nodiscard]] std::vector<pg::SecretCodec*> kek_enrolled_codecs() const {
@@ -493,7 +489,6 @@ class Check14Mutants(unittest.TestCase):
         for old, new in (
                 ("out.push_back(outbound_secret_codec_.get());", ""),
                 ("auto r = outbound_secret_codec_->init(lease.get());", ""),
-                ("outbound_connection_store_->set_binding_mismatch_sink(f);", ""),
                 ("outbound_secret_codec_.reset();\n", ""),
                 ("    outbound_secret_codec_.reset();\n    auth_key_provider_.reset();",
                  "    auth_key_provider_.reset();\n    outbound_secret_codec_.reset();")):

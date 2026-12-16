@@ -288,7 +288,7 @@ TEST_CASE("connection: no credential may make a header value longer than kMaxHea
     CHECK(cred(AuthScheme::Basic, a(100), a(2966)) == Err::BadCredential);
 }
 
-TEST_CASE("connection: host_port, destination policy and the allowed list",
+TEST_CASE("connection: host_port and destination policy",
           "[outbound_connection]") {
     Connection c;
     c.spec = base();
@@ -298,11 +298,6 @@ TEST_CASE("connection: host_port, destination policy and the allowed list",
     CHECK(c.host_port() == "[2606:4700::1111]:8443");
     CHECK(c.destination_policy().tier() ==
           yuzu::server::DestinationPolicy::AddressTier::PublicOnly);
-    CHECK(c.allows("example_api", "get_record"));
-    CHECK_FALSE(c.allows("example_api", "ping"));
-    CHECK_FALSE(c.allows("other_api", "get_record"));
-    c.spec.allowed = {};
-    CHECK_FALSE(c.allows("example_api", "get_record"));
 
     // The adapter takes what host_port() makes.
     for (const char* host : {"records.example.com", "2606:4700::1111"}) {

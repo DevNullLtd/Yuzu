@@ -31,18 +31,19 @@ administrator, so it must not let the server be pointed at internal addresses.
    failed seal writes nothing, and the codec is enrolled in KEK rotate, re-wrap, status and the
    decrypt-failure metric. `auth_scheme` is the flag independent of the column (a CHECK ties
    them).
-4. **The credential is bound to its destination.** The sealed plaintext is a version byte then
-   length-prefixed host, port, path prefix, scheme name, key header name, user and secret. Opening
-   compares the first five with the row. ADR-0010's authenticated data already stops a blob moving
-   between rows; this stops a write to the row from redirecting the credential. So a change of
-   destination needs the credential again. A mismatch is audited.
+4. **The credential is sealed with its destination.** The sealed plaintext is a version byte then
+   length-prefixed host, port, path prefix, scheme name, key header name, user and secret.
+   ADR-0010's authenticated data already stops a blob moving between rows; the destination lets a
+   sender refuse a row that was edited to redirect the credential, by comparing the first five with
+   the row. This change does not open credentials, so it makes no such comparison. A change of
+   destination needs the credential again.
 5. **Destinations are public `https` only.** A new address tier, `DestinationPolicy::public_only`,
    allows only the public class. There is no scheme column, no cleartext switch, no private-network
    approval and no proxy.
 6. **The API-key header may be `X-Api-Key`.** A definition still cannot set any reserved header,
    this one included.
-7. **A definition no longer shipped stays in the row** and is refused when a request would use it;
-   it does not fail the boot.
+7. **A definition no longer shipped stays in the row**, for a sender to refuse; it does not fail
+   the boot.
 8. **One destination per connection** and a pause flag; no roles, no separate enabled flag.
 
 ## Consequences
@@ -51,5 +52,7 @@ administrator, so it must not let the server be pointed at internal addresses.
 - A private or on-premises receiver cannot be a connection destination. A later decision would add
   an explicit approval, not loosen this tier.
 - A network-specific NAT64 prefix inside `2000::/3` is not seen by the guard (accepted for now).
-- The sender, when it arrives, must join before the store is destroyed, vet every resolved address
-  under the connection's tier and open the credential only after that.
+- Nothing is enforced at send time by this change. The sender, when it arrives, must check the
+  allowed list and the pause flag, compare the sealed destination with the row (auditing a
+  mismatch, and a missing blob as ADR-0010 asks), vet every resolved address under the connection's
+  tier, and join before the store is destroyed.

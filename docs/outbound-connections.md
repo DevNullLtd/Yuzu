@@ -19,10 +19,13 @@ connection yet. The store, its rules and its place in the server start are what 
 | authentication | `none`, `basic`, `bearer_static` or `api_key_header` |
 | key header | `api_key_header` only: a request header name (letters, digits and `-`) that is not reserved, or `X-Api-Key`; at most 256 bytes |
 | allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing |
-| paused | a pause flag |
+| paused | a pause flag (stored; nothing reads it yet) |
 
 A key header that equals, ignoring case, a header or the key carrier header of an allowed
 definition is refused. The store holds at most 1000 connections.
+
+The allowed list and the pause flag are stored data. Nothing in this release checks either when a
+request is sent, because nothing sends a request.
 
 ## Destination rules
 
@@ -35,9 +38,9 @@ The destination must be a public address:
   non-global addresses are refused, including the IPv4-mapped, NAT64 and 6to4 forms of them.
 - A numeric spelling that the operating system would read as an address (`2852039166`, `127.1`,
   `0xa9fea9fe`) is refused.
-- A DNS name is not looked up when the connection is written. The tier of a connection
-  (`DestinationPolicy::public_only`) is the one a sender must vet every resolved address under;
-  a name with any non-public answer is refused.
+- A DNS name is not looked up when the connection is written, and nothing vets one yet. The tier of
+  a connection (`DestinationPolicy::public_only`) is the one a sender must vet every resolved
+  address under, refusing a name with any non-public answer.
 
 There is no way to approve a private network. There is no proxy support.
 
@@ -62,13 +65,13 @@ a `bearer_static` secret to 4089 bytes, an `api_key_header` secret to 4096, and 
 and secret to 3066 bytes together.
 
 The sealed value also carries the destination it was stored for: host, port, path prefix,
-authentication and key header. The server refuses to open it when the row no longer matches, so a
-change made directly in the database does not send the credential somewhere else. It follows that
-**a change to any of those five needs the credential again** (a change to `none` drops the
-credential). A change to the allowed list alone keeps the stored one.
+authentication and key header, so that a sender can refuse a row that was changed directly in the
+database. This release opens no credential and makes no such check. So that the sealed destination
+is the row's own, **a change to any of those five needs the credential again** (a change to `none`
+drops the credential). A change to the allowed list alone keeps the stored one.
 
 A stored definition that a later server build no longer ships stays in the connection's list. The
-catalogue does not find it, so a sender must refuse it, and an update of the connection is refused
+catalogue does not find it (a sender must refuse it), and an update of the connection is refused
 until the entry is dropped from the list (pause and remove still work). It does not stop the server
 from starting.
 
@@ -77,9 +80,7 @@ from starting.
 The server refuses to start if it cannot open the schema, register the credential column or
 initialise the secret codec. `/healthz` and `/readyz` report the store as
 `outbound_connection_store`. A failed read is counted in
-`yuzu_server_outbound_connection_read_degrade_total{reason}`, and a credential that fails to
-decrypt is audited and counted like any other secret
-(`yuzu_server_secret_decrypt_failures_total{store="outbound_connection_store"}`). A credential that
-decrypts but was sealed for another destination is logged as a warning with the connection id and
-audited as `outbound_connection.credential.binding_mismatch`
-([audit log](user-manual/audit-log.md)).
+`yuzu_server_outbound_connection_read_degrade_total{reason}`. The store's secret codec is wired to
+the same audit event and counter as the other secret stores
+(`yuzu_server_secret_decrypt_failures_total{store="outbound_connection_store"}`); in this release
+only a KEK re-wrap processes these values.

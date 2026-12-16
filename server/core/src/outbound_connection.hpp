@@ -9,7 +9,9 @@
 ///
 /// Every connection is `https`, and its destination must be a public address
 /// (DestinationPolicy::public_only, outbound_destination_guard.hpp). A literal host is judged here,
-/// when the connection is written; a name is judged by whoever sends, on every resolved answer.
+/// when the connection is written; a name is not looked up, so a sender must judge every resolved
+/// answer. The pause flag and the allowed list are stored data: nothing here enforces them at send
+/// time.
 
 #include <compare>
 #include <cstddef>
@@ -73,10 +75,8 @@ struct Connection {
 
     /// `host:port`, with an IPv6 literal in brackets.
     [[nodiscard]] std::string host_port() const;
-    /// The address tier every send of this connection is vetted under.
+    /// The address tier a sender must vet this connection's addresses under.
     [[nodiscard]] DestinationPolicy destination_policy() const;
-    /// Is (pack, id) in the allowed list? An empty list allows nothing.
-    [[nodiscard]] bool allows(std::string_view pack, std::string_view id) const;
 };
 
 /// A credential as given to one call: the user name (Basic only) and the secret. Borrowed.
@@ -104,8 +104,7 @@ enum class ConnectionError : std::uint8_t {
     SlugImmutable,
     TooManyConnections,
     NotFound,
-    Changed,               ///< the stored row differs from the caller's snapshot
-    CredentialUnavailable, ///< one value for every reason a credential cannot be opened
+    Changed, ///< the stored row differs from what the caller read
     StoreUnavailable,
     DbError,
     kCount,
@@ -151,8 +150,6 @@ enum class ConnectionError : std::uint8_t {
         return "not_found";
     case E::Changed:
         return "changed";
-    case E::CredentialUnavailable:
-        return "credential_unavailable";
     case E::StoreUnavailable:
         return "store_unavailable";
     case E::DbError:
