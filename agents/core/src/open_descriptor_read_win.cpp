@@ -143,7 +143,7 @@ using NtStatusToDosFn = ULONG(NTAPI*)(NTSTATUS);
 
 /// ntdll's entry points, held by value: what a probe thread calls touches no static storage.
 struct NtApi {
-    NtQuerySystemFn system{};
+    NtQuerySystemFn query_system{};
     NtQueryFileFn volume{};
     NtQueryFileFn file{};
     NtQueryObjectFn object{};
@@ -159,7 +159,7 @@ const NtApi* nt_api() {
     static const NtApi resolved = [] {
         NtApi api;
         if (const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll")) {
-            api.system = nt_symbol<NtQuerySystemFn>(ntdll, "NtQuerySystemInformation");
+            api.query_system = nt_symbol<NtQuerySystemFn>(ntdll, "NtQuerySystemInformation");
             api.volume = nt_symbol<NtQueryFileFn>(ntdll, "NtQueryVolumeInformationFile");
             api.file = nt_symbol<NtQueryFileFn>(ntdll, "NtQueryInformationFile");
             api.object = nt_symbol<NtQueryObjectFn>(ntdll, "NtQueryObject");
@@ -168,7 +168,7 @@ const NtApi* nt_api() {
         return api;
     }();
     const bool complete =
-        resolved.system && resolved.volume && resolved.file && resolved.object && resolved.to_dos;
+        resolved.query_system && resolved.volume && resolved.file && resolved.object && resolved.to_dos;
     return complete ? &resolved : nullptr;
 }
 
@@ -253,7 +253,7 @@ std::vector<unsigned char> fetch_system_handle_snapshot(const NtApi& nt) {
     std::vector<unsigned char> buf(std::size_t{1} << 20);
     for (int attempt = 0; attempt < 6; ++attempt) {
         ULONG needed = 0;
-        const NTSTATUS status = nt.system(kSystemExtendedHandleInformation, buf.data(),
+        const NTSTATUS status = nt.query_system(kSystemExtendedHandleInformation, buf.data(),
                                           static_cast<ULONG>(buf.size()), &needed);
         if (status == kStatusMismatch) {
             const auto capacity = sh::snapshot_capacity_for(needed);

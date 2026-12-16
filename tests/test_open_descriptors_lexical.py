@@ -186,7 +186,7 @@ WIN_QUERY_ORDER = re.compile(
     r"nt\.volume\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;"
     r".*?nt\.file\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;.*?nt\.object\s*\(", re.S)
 WIN_SNAPSHOT = re.compile(r"\bkSystemExtendedHandleInformation\s*=\s*64\s*;")
-WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.system\s*\(\s*kSystemExtendedHandleInformation\s*,")
+WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.query_system\s*\(\s*kSystemExtendedHandleInformation\s*,")
 # The snapshot's ceiling (ADR-3012 D6): the buffer grows only to what snapshot_capacity_for allows.
 WIN_SNAPSHOT_CAPACITY = re.compile(
     r"\bconst\s+auto\s+capacity\s*=\s*sh::snapshot_capacity_for\s*\(\s*needed\s*\)\s*;\s*"
@@ -241,7 +241,7 @@ def win_findings(win: str) -> list[str]:
         out.append(f"{WIN_TU}: a stuck object is skipped before it is duplicated")
     once(WIN_STUCK_ANSWER, "a stuck handle reads stalled")
     once(WIN_LANE_ANSWER, "a handle the lane did not take or did not answer reads stalled")
-    for member in ("system", "volume", "file", "object"):
+    for member in ("query_system", "volume", "file", "object"):
         once(rf"(?:\.|->)\s*{member}\s*\(", f"one {member} query")
     if not WIN_QUERY_ORDER.search(ident):
         out.append(f"{WIN_TU}: the retired flag is read before the second and the third query")
@@ -330,7 +330,7 @@ def win_self_check(win: str) -> list[str]:
             ("a second name query", add("nt.object(h, 1, b, n, &x);"), "one object query"),
             ("another snapshot class", swap("HandleInformation = 64", "HandleInformation = 51"),
              "class is 64"),
-            ("a second system query", add("nt.system(5, b, n, &x);"), "one system query"),
+            ("a second system query", add("nt.query_system(5, b, n, &x);"), "one query_system query"),
             ("an uncapped snapshot buffer", swap("resize(*capacity)", "resize(needed)"), "capped capacity"),
             ("a budget without the stall", swap(" + kDescriptorProbeStall", ""), "adds the stall"),
             ("a second budget check", add("bool b = time_budget_spent(started, deadline, now);"),
@@ -340,7 +340,7 @@ def win_self_check(win: str) -> list[str]:
             ("another cap", swap("DescriptorProbes = 32", "DescriptorProbes = 4096"), "cap is 32"),
             ("another stall", swap("ProbeStall{250}", "ProbeStall{5000}"), "stall wait is 250"),
             ("the snapshot class as a number",
-             swap("nt.system(kSystemExtendedHandleInformation,", "nt.system(64,"), "names that class"),
+             swap("nt.query_system(kSystemExtendedHandleInformation,", "nt.query_system(64,"), "names that class"),
             ("a device control", add("DeviceIoControl(h, 1, 0, 0, 0, 0, 0, 0);"), "names DeviceIoControl"),
             ("a file write", add("WriteFile(h, b, n, &w, 0);"), "names WriteFile"),
             ("a thread suspended", add("SuspendThread(t);"), "names SuspendThread"),
