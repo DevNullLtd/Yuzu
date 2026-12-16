@@ -241,7 +241,7 @@ TEST_CASE("outbound tools: the permission gate decides", "[mcp][outbound_connect
 TEST_CASE("outbound tools: arguments are strict", "[mcp][outbound_connection]") {
     Harness h;
     CHECK(error_of(*h.call(kList, {{"limit", 1}}))["code"] == kInvalidParams);
-    for (const json args : {json::object(), json{{"id", "1"}}, json{{"id", 0}}, json{{"id", -1}},
+    for (const json& args : {json::object(), json{{"id", "1"}}, json{{"id", 0}}, json{{"id", -1}},
                             json{{"id", 1.5}}, json{{"id", 1}, {"extra", 1}}}) {
         INFO(args.dump());
         CHECK(error_of(*h.call(kGet, args))["code"] == kInvalidParams);

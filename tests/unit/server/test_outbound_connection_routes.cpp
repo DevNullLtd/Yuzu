@@ -544,8 +544,7 @@ TEST_CASE("outbound connection routes[pg]: unknown ids, taken slug and stale rev
     stale["revision"] = 7;
     const auto changed = h.call("PUT", path_of(id), stale.dump());
     CHECK(changed->status == 409);
-    CHECK_FALSE(json::parse(changed->body)["error"].contains("retry_after_ms") &&
-                !json::parse(changed->body)["error"]["retry_after_ms"].is_null());
+    CHECK(json::parse(changed->body)["error"].value("retry_after_ms", json{}).is_null());
     CHECK(h.stored(id).revision == 1);
 
     auto renamed = replace_body(h.stored(id));
@@ -693,7 +692,7 @@ TEST_CASE("outbound connection routes[pg]: T-LEAK no credential in a reply, audi
     std::string replies;
     const auto send = [&](const std::string& method, const std::string& path,
                           const std::string& body = {}) {
-        const auto res = h.call(method, path, body);
+        auto res = h.call(method, path, body);
         replies += res->body + "\n";
         for (const auto& [name, value] : res->headers)
             replies += name + ": " + value + "\n";
