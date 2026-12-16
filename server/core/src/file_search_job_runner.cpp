@@ -524,7 +524,7 @@ FileSearchJobRunner::results(const std::string& job_id, const std::string& actor
         break;
     }
     auto read = d_.store->read_results_page(job_id, request.after, request.limit,
-                                            request.page_bytes);
+                                            request.page_bytes, std::nullopt);
     if (!read) {
         static_cast<void>(d_.audit(refusal_row("failure", "store_unavailable")));
         return refuse("unavailable");

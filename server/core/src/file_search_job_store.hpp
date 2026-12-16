@@ -40,6 +40,8 @@
 /// toward `done`. The retention prune is the one exception: its cutoff is the database clock, read
 /// in SQL by the shared guard, against a 90-day window.
 
+#include "authz_model.hpp" // VisibleSet
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -266,12 +268,14 @@ public:
     /// snapshot. The stored row bytes of a page stop at `max_row_bytes`, so the server never loads
     /// more than that; a cap below `file_search_job::kMaxMatchRowBytes` is raised to it, which the
     /// row CHECK makes enough to keep the first entry. A cursor is a plain comparison: one naming a
-    /// device or row retention deleted still resumes. Not scoped to an owner and not gated: the
-    /// caller (`FileSearchJobRunner::results`) has decided who may read. `std::unexpected` is a
-    /// store failure counted on the read degrade metric, never an empty page.
+    /// device or row retention deleted still resumes. `devices` is the reader's device scope:
+    /// nullopt reads every device, an empty set reads nothing, and a cursor on a device outside the
+    /// set resumes at the next one inside it. Not scoped to an owner and not gated: the caller
+    /// (`FileSearchJobRunner::results`) has decided who may read. `std::unexpected` is a store
+    /// failure counted on the read degrade metric, never an empty page.
     [[nodiscard]] std::expected<ResultsPage, StoreReadError>
     read_results_page(const std::string& job_id, const std::optional<ResultsCursor>& after,
-                      int limit, std::size_t max_row_bytes);
+                      int limit, std::size_t max_row_bytes, const authz::VisibleSet& devices);
 
     /// Where a walk of the active jobs resumes: the last job it finished.
     struct ActiveCursor {
