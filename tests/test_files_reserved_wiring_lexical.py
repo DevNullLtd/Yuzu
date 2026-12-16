@@ -157,7 +157,7 @@ def check_walk_cache_wiring(code: str, flat: str, problems: list) -> None:
         problems.append(f"expected exactly 1 walk site that declares a WalkCache before env and wires it into is_refused, found {len(sites)}")
     if flat_code.count("env.is_refused =") != 1:
         problems.append("a walk wires env.is_refused somewhere other than the pinned site")
-    made = re.sub(r"\s+", " ", body(code, "yuzu::filesystem::make_reserved_check("))
+    made = re.sub(r"\s+", " ", body(code, "std::function<bool(const std::string&)> yuzu::filesystem::make_reserved_check("))
     if ("[walk = std::make_shared<yuzu::filesystem::reserved::WalkCache>()]" not in made
             or "path_is_reserved(candidate, walk.get())" not in made):
         problems.append("make_reserved_check (the search walk's check) does not share one WalkCache per slice")

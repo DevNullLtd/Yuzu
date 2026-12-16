@@ -36,6 +36,7 @@
  *   path|/tmp/yuzu-XXXXXX.tmp, persist|true/false
  */
 
+#include <yuzu/agent/file_content_read.hpp> // read_file_content_chunk (ADR-3008)
 #include <yuzu/agent/subprocess_runner.hpp> // run_bounded_subprocess, subprocess_cancel_requested
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
@@ -52,6 +53,7 @@
 #include "file_search_os.hpp"      // os_normalise_root, the front door's injected normaliser
 #include "file_search_request.hpp" // judge_action_path
 #include <atomic_file_write.hpp> // yuzu::shared::write_file_atomic
+#include <file_content_stream.hpp> // yuzu::shared::fs_read::digest_content
 #include <local_path_policy.hpp> // yuzu::shared::local_path: UNC / device / non-fixed-drive refusal
 #include <wire_utf8.hpp>         // yuzu::shared::scrub_wire_bytes
 #include <network_fstype.hpp>
@@ -91,16 +93,14 @@
 #define NOMINMAX
 #endif
 // clang-format off
-#include <windows.h>  // must precede bcrypt.h (defines NTSTATUS)
+#include <windows.h>  // must precede the Win32 headers below
 // clang-format on
 #include <aclapi.h>
-#include <bcrypt.h>
 #include <sddl.h>
 #include <softpub.h>
 #include <wintrust.h>
 #include <winver.h>
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
-#pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -133,7 +133,6 @@ namespace {
 namespace fs = std::filesystem;
 
 // Maximum file size for hashing (10 GB).
-using yuzu::filesystem::find_by_hash::kMaxHashFileSize;
 
 // ── Path validation ─────────────────────────────────────────────────────
 
@@ -748,140 +747,6 @@ std::string validate_path_or_parent(std::string_view raw_path, std::string_view 
     return validate_path_or_parent_ex(raw_path, base_dir, nullptr);
 }
 
-#ifdef _WIN32
-
-std::string compute_hash_win(const std::string& path, std::string_view algorithm) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    LPCWSTR alg_id = BCRYPT_SHA256_ALGORITHM;
-
-    if (algorithm == "sha1") {
-        alg_id = BCRYPT_SHA1_ALGORITHM;
-    }
-
-    if (BCryptOpenAlgorithmProvider(&alg, alg_id, nullptr, 0) != 0) {
-        return {};
-    }
-
-    DWORD hash_length = 0;
-    DWORD result_size = 0;
-    BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_length),
-                      sizeof(hash_length), &result_size, 0);
-
-    DWORD object_length = 0;
-    BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&object_length),
-                      sizeof(object_length), &result_size, 0);
-
-    std::vector<UCHAR> hash_object(object_length);
-    std::vector<UCHAR> hash_value(hash_length);
-
-    if (BCryptCreateHash(alg, &hash, hash_object.data(), object_length, nullptr, 0, 0) != 0) {
-        BCryptCloseAlgorithmProvider(alg, 0);
-        return {};
-    }
-
-    // Read file in chunks
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) {
-        BCryptDestroyHash(hash);
-        BCryptCloseAlgorithmProvider(alg, 0);
-        return {};
-    }
-
-    std::array<char, 8192> buf{};
-    while (ifs.read(buf.data(), static_cast<std::streamsize>(buf.size())) || ifs.gcount() > 0) {
-        BCryptHashData(hash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(ifs.gcount()),
-                       0);
-        if (ifs.eof())
-            break;
-    }
-
-    BCryptFinishHash(hash, hash_value.data(), hash_length, 0);
-    BCryptDestroyHash(hash);
-    BCryptCloseAlgorithmProvider(alg, 0);
-
-    // Convert to hex
-    std::string hex;
-    hex.reserve(hash_length * 2);
-    for (DWORD i = 0; i < hash_length; ++i) {
-        hex += std::format("{:02x}", hash_value[i]);
-    }
-    return hex;
-}
-
-#else
-
-std::string compute_hash_unix(const std::string& path, std::string_view algorithm) {
-    // Route the hash through the shared bounded runner rather than a raw
-    // fork/exec/pipe/waitpid here. The runner (yuzu_agent_core) owns the
-    // BR-001 fork/pipe serialization lock, exec's argv[0] as an ABSOLUTE
-    // path (no PATH search, no shell), enforces a hard wall-clock deadline
-    // that SIGKILLs+reaps a wedged child (FIFO, stalled network mount, huge
-    // adversarial file), and polls the process-wide shutdown-cancel latch --
-    // none of which the old blocking `while(read>0)` drain + `waitpid(.,0)`
-    // could do. This is called only by file_hash, so a single stalled hash must
-    // never wedge agent shutdown.
-
-    // Resolve the hash tool's ABSOLUTE path. macOS ships shasum at a fixed
-    // location; Linux coreutils live in /usr/bin on glibc distros but in
-    // /bin on Alpine/musl/busybox, so probe both and use whichever is
-    // executable instead of hard-coding one (which regressed such endpoints).
-    std::vector<std::string> argv;
-#ifdef __APPLE__
-    argv = {"/usr/bin/shasum", "-a", (algorithm == "sha1" ? std::string{"1"} : std::string{"256"}),
-            path};
-#else
-    const char* candidates[2];
-    if (algorithm == "sha1") {
-        candidates[0] = "/usr/bin/sha1sum";
-        candidates[1] = "/bin/sha1sum";
-    } else {
-        candidates[0] = "/usr/bin/sha256sum";
-        candidates[1] = "/bin/sha256sum";
-    }
-    std::string tool;
-    for (const char* candidate : candidates) {
-        if (access(candidate, X_OK) == 0) {
-            tool = candidate;
-            break;
-        }
-    }
-    if (tool.empty())
-        return {}; // no coreutils hash tool present -> honest failure (empty)
-    argv = {tool, path};
-#endif
-
-    // Deadline is generous enough for a legitimately large file
-    // (kMaxHashFileSize is 10 GB) while still bounding a truly wedged read;
-    // shutdown-cancel is honored regardless of its length via the runner's
-    // cancel latch, so this is only the hard backstop.
-    auto run = yuzu::agent::run_bounded_subprocess(
-        argv, yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(300)});
-
-    // Surface a hung/truncated hash tool to operators (sre S1) -- otherwise a
-    // wedged shasum/sha256sum is silent, visible only as an empty-hash error.
-    if (run.timed_out || run.output_truncated) {
-        spdlog::warn("files file_hash: {} on '{}' (timed_out={}, output_truncated={})",
-                     run.timed_out ? "timed out" : "output truncated", path, run.timed_out,
-                     run.output_truncated);
-        return {};
-    }
-    if (!run.tool_ran || run.exit_code != 0)
-        return {};
-
-    // Output format: "HASH  filename" or "HASH filename" -- take the leading
-    // hex digest (identical output contract to the previous raw-fork parse).
-    std::string_view out{run.output};
-    while (!out.empty() && (out.front() == '\n' || out.front() == '\r' || out.front() == ' '))
-        out.remove_prefix(1);
-    auto space = out.find_first_of(" \t\r\n");
-    if (space != std::string_view::npos)
-        return std::string{out.substr(0, space)};
-    return std::string{out};
-}
-
-#endif
-
 // ── network-mount list of the bounded walk: search_dir (#5624, #6478) ──
 
 // The mount points the bounded walk must not touch, acquired ONCE per dispatch BEFORE any call that
@@ -968,12 +833,43 @@ yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::strin
 #endif
 
 // The path front door (judge_action_path), ahead of any filesystem call of the seven direct content and write
-// actions. True when the path was refused; the refusal row is then written.
-[[nodiscard]] bool front_door_refuses(yuzu::CommandContext& ctx, std::string_view path, std::string_view base_dir) {
-    const auto judged = yuzu::file_search::judge_action_path(path, base_dir, &yuzu::file_search::os_normalise_root);
-    if (!judged)
+// actions. Answers the path in the spelling the bounded reads open (`X:/dir` on Windows, not the `/X:` label), or
+// nothing once the refusal row is written.
+[[nodiscard]] std::optional<std::string> front_door(yuzu::CommandContext& ctx, std::string_view path,
+                                                    std::string_view base_dir) {
+    auto judged = yuzu::file_search::judge_action_path(path, base_dir, &yuzu::file_search::os_normalise_root);
+    if (!judged) {
         ctx.write_output(std::format("error|{}", judged.error()));
-    return !judged.has_value();
+        return std::nullopt;
+    }
+#ifdef _WIN32
+    if (judged->size() > 2 && (*judged)[2] == ':')
+        judged->erase(0, 1);
+#endif
+    return std::move(*judged);
+}
+
+// The most file_hash reads, and how long it may take.
+inline constexpr std::uint64_t kFileHashMaxBytes = std::uint64_t{10} << 30;
+inline constexpr std::chrono::seconds kFileHashLimit{300};
+
+// The refusal text of a streamed read that did not deliver the whole file.
+[[nodiscard]] std::string_view stream_failure(const yuzu::shared::fs_read::StreamResult& r) {
+    using End = yuzu::shared::fs_read::StreamEnd;
+    switch (r.end) {
+    case End::changed:
+        return "changed";
+    case End::too_large:
+        return "file too large";
+    case End::timed_out:
+        return "timed_out";
+    case End::busy:
+        return "call_in_progress";
+    case End::stopped:
+        return "cancelled";
+    default:
+        return yuzu::shared::fs_read::to_token(r.cause);
+    }
 }
 
 #ifdef _WIN32
@@ -1107,10 +1003,8 @@ bool atomic_write_file(const fs::path& target, std::string_view content) {
 //     replace/write_content/append/delete_lines are pure std::filesystem /
 //     std::ifstream / std::ofstream / yuzu_create_temp_{file,dir} calls —
 //     native, in-process, every OS (rung 1).
-//   - file_hash: BCryptHashData in-process on Windows (rung 1,
-//     compute_hash_win); on POSIX routed through
-//     yuzu::agent::run_bounded_subprocess exec'ing an ABSOLUTE-path
-//     shasum/sha256sum/sha1sum — argv, no shell (rung 2, compute_hash_unix).
+//   - file_hash: SHA-256 in-process over agent-core's bounded chunk reads
+//     (read_file_content_chunk), every OS (rung 1).
 //   - get_acl: Windows uses GetNamedSecurityInfo/DACL enumeration (native,
 //     rung 1). Linux reads the system.posix_acl_access/_default xattrs via
 //     getxattr (no libacl); macOS reads ACL_TYPE_EXTENDED via acl_get_file —
@@ -1141,9 +1035,9 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         "file_hash",
-        {YUZU_SUPPORT_SUPPORTED, 2, "subprocess_runner:sha256sum/sha1sum", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 2, "subprocess_runner:shasum", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "bcrypt", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
     },
     {
         "create_temp",
@@ -1395,55 +1289,43 @@ struct FileActions {
             ctx.write_output("error|missing required parameter: path");
             return 1;
         }
-
-        auto base_dir = params.get("base_dir");
-        if (front_door_refuses(ctx, path, base_dir))
+        const auto target = front_door(ctx, path, params.get("base_dir"));
+        if (!target)
             return 1;
-        auto validated = validate_path(path, base_dir);
-        if (validated.empty()) {
-            ctx.write_output("error|path is not accessible or outside allowed base directory");
-            return 1;
-        }
-
-        auto algorithm = params.get("algorithm", "sha256");
-        std::string algo_str{algorithm};
-
-        // Validate algorithm
-        if (algo_str != "sha256" && algo_str != "sha1") {
-            ctx.write_output(std::format("error|unsupported algorithm: {}", algo_str));
+        const auto algorithm = params.get("algorithm", "sha256");
+        if (algorithm != "sha256") {
+            ctx.write_output(std::format("error|unsupported algorithm: {}", algorithm));
             return 1;
         }
-
-        std::error_code ec;
-        if (!fs::is_regular_file(validated, ec)) {
-            ctx.write_output("error|path is not a regular file or does not exist");
+        if (yuzu::filesystem::make_reserved_check()(*target)) {
+            ctx.write_output("error|path is not accessible");
             return 1;
         }
-
-        auto file_size = fs::file_size(validated, ec);
-        if (ec)
-            file_size = 0;
-
-        if (file_size > kMaxHashFileSize) {
-            ctx.write_output(std::format("error|file too large for hashing ({} bytes, max {})",
-                                         file_size, kMaxHashFileSize));
+        // Without the whole mount table a dead network mount could not be refused before the open.
+        const auto mounts = action_refused_mounts(*target);
+        if (!mounts.complete) {
+            ctx.write_output("error|mount_table_unreadable");
             return 1;
         }
-
-#ifdef _WIN32
-        auto hash = compute_hash_win(validated, algo_str);
-#else
-        auto hash = compute_hash_unix(validated, algo_str);
-#endif
-
-        if (hash.empty()) {
-            ctx.write_output("error|failed to compute hash");
+        namespace fr = yuzu::shared::fs_read;
+        const auto now = [] { return std::chrono::steady_clock::now(); };
+        const auto hashed = fr::digest_content(
+            [&](std::uint64_t offset, std::size_t max_bytes) {
+                return yuzu::agent::read_file_content_chunk(*target, mounts.mounts, offset, max_bytes,
+                                                            yuzu::agent::kFileContentDeadline);
+            },
+            {.max_bytes = kFileHashMaxBytes, .deadline = now() + kFileHashLimit}, now,
+            [] { return yuzu::agent::subprocess_cancel_requested(); });
+        if (hashed.read.end != fr::StreamEnd::ok) {
+            ctx.write_output(std::format("error|{}", stream_failure(hashed.read)));
             return 1;
         }
-
-        ctx.write_output(std::format("hash|{}", hash));
-        ctx.write_output(std::format("algorithm|{}", algo_str));
-        ctx.write_output(std::format("size|{}", file_size));
+        std::string hex;
+        for (const unsigned char byte : hashed.sha256)
+            std::format_to(std::back_inserter(hex), "{:02x}", byte);
+        ctx.write_output(std::format("hash|{}", hex));
+        ctx.write_output("algorithm|sha256");
+        ctx.write_output(std::format("size|{}", hashed.read.bytes));
         return 0;
     }
 
@@ -1519,7 +1401,7 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
-        if (front_door_refuses(ctx, path, base_dir))
+        if (!front_door(ctx, path, base_dir))
             return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {
@@ -2494,7 +2376,7 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
-        if (front_door_refuses(ctx, path, base_dir))
+        if (!front_door(ctx, path, base_dir))
             return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {
@@ -2603,7 +2485,7 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
-        if (front_door_refuses(ctx, path, base_dir))
+        if (!front_door(ctx, path, base_dir))
             return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {
@@ -2753,7 +2635,7 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
-        if (front_door_refuses(ctx, path, base_dir))
+        if (!front_door(ctx, path, base_dir))
             return 1;
         bool create = (params.get("create", "false") == "true");
         bool overwrite = (params.get("overwrite", "false") == "true");
@@ -2816,7 +2698,7 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
-        if (front_door_refuses(ctx, path, base_dir))
+        if (!front_door(ctx, path, base_dir))
             return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {
@@ -2882,7 +2764,7 @@ struct FileActions {
         }
 
         auto base_dir = params.get("base_dir");
-        if (front_door_refuses(ctx, path, base_dir))
+        if (!front_door(ctx, path, base_dir))
             return 1;
         auto validated = validate_path(path, base_dir);
         if (validated.empty()) {

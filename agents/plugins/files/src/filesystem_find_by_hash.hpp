@@ -77,8 +77,6 @@ namespace fs = std::filesystem;
 inline constexpr std::chrono::milliseconds kWalkDeadline{20'000};
 inline constexpr std::size_t kMaxFilesVisited = 50'000;
 inline constexpr int kMaxResults = 100;
-/// Largest single file the plugin hashes (10 GB); file_hash shares it.
-inline constexpr std::uintmax_t kMaxHashFileSize = 10ULL * 1024 * 1024 * 1024;
 struct WalkLimits {
     std::chrono::milliseconds deadline{kWalkDeadline};
     std::size_t max_files_visited{kMaxFilesVisited};

@@ -16,6 +16,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/agent/file_content_read.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -24,6 +25,8 @@
 #include "test_helpers.hpp"
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -92,7 +95,66 @@ std::string read_all(const fs::path& p) {
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
+// The chunk seam's function has no captures: it counts into this.
+std::atomic<int> g_chunk_calls{0};
+
+yuzu::shared::fs_read::Chunk busy_chunk(const std::string&, std::uint64_t, std::size_t) {
+    ++g_chunk_calls;
+    yuzu::shared::fs_read::Chunk c;
+    c.status = yuzu::shared::fs_read::ReadStatus::busy;
+    return c;
+}
+
 } // namespace
+
+TEST_CASE("files plugin: file_hash reads through the bounded chunk reads",
+          "[agent][filesystem_plugin][file_hash]") {
+    const auto plugin_path = find_filesystem_plugin();
+    if (plugin_path.empty()) {
+        require_plugin_or_skip();
+        return;
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    REQUIRE(handle.has_value());
+
+    yuzu::test::TempDir dir{"yuzu_test_fs_hash_"};
+    fs::create_directories(dir.path);
+    const auto root = fs::canonical(dir.path); // the reads follow no link
+    const auto file = root / "abc.txt";
+    { std::ofstream(file, std::ios::binary) << "abc"; }
+    const std::string path = file.generic_string();
+    const std::string elsewhere = (root / "elsewhere").generic_string();
+
+    const auto hash = [&](std::vector<YuzuParam> extra = {}) {
+        extra.push_back({"path", path.c_str()});
+        yuzu::agent::LocalDispatcher d;
+        return d.run(handle->descriptor(), "file_hash", extra);
+    };
+
+    const auto real = hash();
+    CHECK(real.rc == 0);
+    CHECK(real.captured.find("hash|ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") !=
+          std::string::npos);
+    CHECK(real.captured.find("algorithm|sha256") != std::string::npos);
+    CHECK(real.captured.find("size|3") != std::string::npos);
+
+    g_chunk_calls = 0;
+    yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_file_content_for_test(nullptr, false); }};
+    yuzu::agent::detail::set_file_content_for_test(&busy_chunk, true);
+    const auto busy = hash();
+    CHECK(busy.rc == 1);
+    CHECK(busy.captured.find("error|call_in_progress") != std::string::npos);
+    CHECK(g_chunk_calls == 1);
+
+    // Refused before any read: a second algorithm, and a path outside base_dir.
+    const auto sha1 = hash({{"algorithm", "sha1"}});
+    CHECK(sha1.rc == 1);
+    CHECK(sha1.captured.find("error|unsupported algorithm: sha1") != std::string::npos);
+    const auto outside = hash({{"base_dir", elsewhere.c_str()}});
+    CHECK(outside.rc == 1);
+    CHECK(outside.captured.find("error|base_dir_outside") != std::string::npos);
+    CHECK(g_chunk_calls == 1);
+}
 
 TEST_CASE("files plugin: replace persists through the shared atomic write",
           "[agent][filesystem_plugin]") {

@@ -16,3 +16,6 @@
   `file_hash`, `read`, `search_content`, `replace`, `delete_lines`, `write_content` and `append`
   take an absolute `path` and `base_dir` with no `.`, `..` or doubled separator, and compare the
   two as written (`bad_path`, `bad_base_dir`, `base_dir_outside`).
+  `file_hash` reads the file in the agent with bounded chunk reads on every OS (SHA-256 only,
+  10 GiB, 300 seconds) and follows no link in the path; on a packaged Linux agent it therefore
+  hashes root-only files.

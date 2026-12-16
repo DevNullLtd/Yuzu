@@ -115,7 +115,9 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("files/src/file_search_posix.cpp", "read_macos_firmlinks"),
            # the digest a search takes of a matched file, one bounded chunk per call, once in each OS shell
            ("files/src/file_search_posix.cpp", "read_file_content_chunk"),
-           ("files/src/file_search_win.cpp", "read_file_content_chunk")}
+           ("files/src/file_search_win.cpp", "read_file_content_chunk"),
+           # the digest file_hash takes of the caller's file
+           ("files/src/files_actions.cpp", "read_file_content_chunk")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats

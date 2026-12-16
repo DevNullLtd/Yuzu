@@ -426,7 +426,7 @@ TEST_CASE("hw actions model: bundled nested enums are published as choices",
           "[hardware][actions]") {
     const auto [id, name, values] =
         GENERATE(table<std::string, std::string, std::vector<std::string>>(
-            {{"crossplatform.files.file_hash", "algorithm", {"sha256", "sha1"}},
+            {{"crossplatform.files.file_hash", "algorithm", {"sha256"}},
              {"security.firewall.quarantine_allow", "op", {"add", "remove"}},
              {"windows.rdp.set_state", "state", {"enable", "disable"}}}));
     INFO(id);

@@ -454,9 +454,9 @@ implementation is.
 | files | list_dir | linux | supported | 1 | std::filesystem | - |
 | files | list_dir | macos | supported | 1 | std::filesystem | - |
 | files | list_dir | windows | supported | 1 | std::filesystem | - |
-| files | file_hash | linux | supported | 2 | subprocess_runner:sha256sum/sha1sum | - |
-| files | file_hash | macos | supported | 2 | subprocess_runner:shasum | - |
-| files | file_hash | windows | supported | 1 | bcrypt | - |
+| files | file_hash | linux | supported | 1 | agent-core bounded chunk read | - |
+| files | file_hash | macos | supported | 1 | agent-core bounded chunk read | - |
+| files | file_hash | windows | supported | 1 | agent-core bounded chunk read | - |
 | files | create_temp | linux | supported | 1 | yuzu_create_temp_file | - |
 | files | create_temp | macos | supported | 1 | yuzu_create_temp_file | - |
 | files | create_temp | windows | supported | 1 | yuzu_create_temp_file | - |

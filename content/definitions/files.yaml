@@ -588,12 +588,13 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.files.file_hash
   displayName: Compute File Hash
-  version: 0.3.0
+  version: 0.4.0
   description: >
-    Compute the SHA-256 (default) or SHA-1 hash of a file on the endpoint.
-    Uses BCrypt on Windows and sha256sum/shasum on POSIX. Files larger
-    than 10 GB are rejected. Returns the hex digest, algorithm used, and
-    file size in bytes.
+    Compute the SHA-256 of one file on the endpoint, read in bounded pieces by
+    the agent. Files larger than 10 GiB are rejected, and a hash not finished
+    within 300 seconds answers timed_out. A link anywhere in the path is
+    refused (on macOS name /private/tmp, not /tmp). Returns the hex digest,
+    algorithm used, and file size in bytes.
   tags: [filesystem, security, integrity, compliance, ioc]
 
 spec:
@@ -621,7 +622,7 @@ spec:
         description: The hash algorithm to use.
         default: "sha256"
         validation:
-          enum: ["sha256", "sha1"]
+          enum: ["sha256"]
       base_dir:
         type: string
         displayName: Base Directory
@@ -641,7 +642,7 @@ spec:
       - name: algorithm
         type: string
         description: The hash algorithm actually used.
-        values: [sha256, sha1]
+        values: [sha256]
         example: sha256
         platforms: [windows, linux, darwin]
       - name: size
