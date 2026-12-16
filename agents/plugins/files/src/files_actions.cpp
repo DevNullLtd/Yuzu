@@ -965,6 +965,7 @@ struct Original {
 
 inline constexpr std::string_view kOldOrNew = "the file holds the complete old or the complete new content";
 inline constexpr std::string_view kAbsentOrComplete = "once the blocked write ends the file is absent or complete";
+inline constexpr std::string_view kMayBeAppended = "some or all of the bytes may have been appended";
 
 // ── Regex subject SIZE limit (F9) ──────────────────────────────────────
 // Operator-pattern regex runs only on subjects up to this size. This is a SIZE limit and nothing
@@ -1107,9 +1108,9 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         "append",
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::ofstream", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::ofstream", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::ofstream", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
     },
     {
         "delete_lines",
@@ -2488,58 +2489,30 @@ struct FileActions {
             return 1;
         }
 
-        auto base_dir = params.get("base_dir");
-        if (!front_door(ctx, path, base_dir))
+        const auto target = front_door(ctx, path, params.get("base_dir"));
+        if (!target)
             return 1;
-        auto validated = validate_path(path, base_dir);
-        if (validated.empty()) {
-            ctx.write_output("error|path is not accessible or outside allowed base directory");
+        auto refused = admit_target(ctx, *target);
+        if (!refused)
             return 1;
-        }
 
-        std::error_code ec;
-        if (!fs::is_regular_file(validated, ec)) {
-            ctx.write_output("error|path is not a regular file");
-            return 1;
-        }
-
-        bool add_newline = (params.get("newline", "true") == "true");
-
-        std::ofstream ofs(validated, std::ios::binary | std::ios::app);
-        if (!ofs) {
-            ctx.write_output("error|failed to open file for append");
+        const auto done = write_file({.op = yuzu::agent::FileWriteOp::append,
+                                      .path = *target,
+                                      .bytes = std::string{content},
+                                      .refused_mounts = std::move(*refused),
+                                      .newline = (params.get("newline", "true") == "true")});
+        if (done.status == yuzu::agent::BoundedStatus::Completed &&
+            done.outcome == yuzu::shared::WriteOutcome::partial) {
+            ctx.write_output("error|partial");
+            ctx.write_output(std::format("bytes_appended|{}", done.bytes_written));
             return 1;
         }
-
-        size_t bytes = 0;
-
-        // Check if file ends with newline
-        if (add_newline) {
-            auto file_size = fs::file_size(validated, ec);
-            if (file_size > 0) {
-                std::ifstream check(validated, std::ios::binary | std::ios::ate);
-                check.seekg(-1, std::ios::end);
-                char last = 0;
-                check.get(last);
-                if (last != '\n') {
-                    ofs.put('\n');
-                    ++bytes;
-                }
-            }
-        }
-
-        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-        bytes += content.size();
-
-        if (!ofs) {
-            ctx.write_output("error|append failed");
+        if (!report_write(ctx, done, kMayBeAppended))
             return 1;
-        }
 
-        auto total_size = fs::file_size(validated, ec);
         ctx.write_output("status|ok");
-        ctx.write_output(std::format("bytes_appended|{}", bytes));
-        ctx.write_output(std::format("total_size|{}", ec ? 0 : total_size));
+        ctx.write_output(std::format("bytes_appended|{}", done.bytes_written));
+        ctx.write_output(std::format("total_size|{}", done.size));
         return 0;
     }
 
