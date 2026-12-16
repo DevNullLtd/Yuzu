@@ -490,3 +490,103 @@ TEST_CASE("native codes: only an access refusal counts, and the first code is ke
     CHECK(silent.first == kWinGenFailure);
     CHECK(silent.refused == 0);
 }
+
+// ── one process ─────────────────────────────────────────────────────────────
+
+namespace {
+
+constexpr std::uint64_t kCreated = 0x01DB'0000'0000'1234;
+
+/// A source that answers from fields and records what it was asked for.
+struct Fixture {
+    std::uint32_t open_err{0};
+    std::vector<WinLife> lives{{0, kCreated, 0}, {0, kCreated, 0}}; ///< consumed in order
+    std::size_t lives_read{0};
+    std::size_t opens{0};
+    std::vector<std::uint64_t> described; ///< handle values asked for
+
+    WinHandleSource source() {
+        return {[this](std::uint32_t) {
+                    ++opens;
+                    return open_err;
+                },
+                [this] { return lives.at(lives_read++); },
+                [this](const WinHandleEntry& entry, std::uint64_t) {
+                    described.push_back(entry.value);
+                    return WinDescribe{};
+                }};
+    }
+};
+
+/// An ended process: the outcome given, no row, nothing vanished or stalled, nothing duplicated.
+void check_ended(const ProcessDescriptors& p, const Fixture& fx, ProcessOutcome outcome,
+                 std::size_t refused = 0) {
+    CHECK(p.pid == kPid);
+    CHECK(p.outcome == outcome);
+    CHECK(p.rows.empty());
+    CHECK(p.pid_endpoints.empty());
+    CHECK(p.vanished == 0);
+    CHECK(p.refused == refused);
+    CHECK(p.stalled == 0);
+    CHECK(fx.described.empty());
+}
+
+} // namespace
+
+TEST_CASE("race W12 and W1: a pid that is not listed, or gone at the open, is exited",
+          "[open_descriptors][agent]") {
+    Fixture unlisted;
+    const auto a = assemble_windows_descriptors(kPid, std::nullopt, unlisted.source());
+    check_ended(a, unlisted, ProcessOutcome::exited);
+    CHECK(unlisted.opens == 0);
+    CHECK(a.error == 0);
+
+    Fixture gone;
+    gone.open_err = kWinInvalidParameter;
+    const auto b = assemble_windows_descriptors(kPid, kCreated, gone.source());
+    check_ended(b, gone, ProcessOutcome::exited);
+    CHECK(b.error == 87);
+    CHECK(gone.lives_read == 0);
+}
+
+TEST_CASE("race W2 and W3: another process under the pid, or an exited one, is not read",
+          "[open_descriptors][agent]") {
+    Fixture reused;
+    reused.lives = {{0, kCreated + 1, 0}};
+    const auto a = assemble_windows_descriptors(kPid, kCreated, reused.source());
+    check_ended(a, reused, ProcessOutcome::exited);
+    CHECK(a.start_token == kCreated);
+
+    Fixture ended;
+    ended.lives = {{0, kCreated, kCreated + 5}};
+    check_ended(assemble_windows_descriptors(kPid, kCreated, ended.source()), ended,
+                ProcessOutcome::exited);
+}
+
+TEST_CASE("race W4: a refused open is refused and reaches the list's count",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.open_err = 5;
+    const auto p = assemble_windows_descriptors(kPid, kCreated, fx.source());
+    check_ended(p, fx, ProcessOutcome::refused, 1);
+    CHECK(p.error == 5);
+
+    const auto list = assemble_descriptor_list(
+        PidEnumeration{{kPid}, 0, false}, EndpointJoin{}, DescriptorBudget{},
+        [&fx](std::uint32_t pid, DescriptorBudget&, EndpointJoin&) {
+            return assemble_windows_descriptors(pid, kCreated, fx.source());
+        });
+    CHECK(list.refused == 1);
+}
+
+TEST_CASE("a failed identity sample ends the process by its cause", "[open_descriptors][agent]") {
+    Fixture denied;
+    denied.lives = {{5, 0, 0}};
+    check_ended(assemble_windows_descriptors(kPid, kCreated, denied.source()), denied,
+                ProcessOutcome::refused, 1);
+    Fixture broken;
+    broken.lives = {{kWinGenFailure, 0, 0}};
+    const auto p = assemble_windows_descriptors(kPid, kCreated, broken.source());
+    check_ended(p, broken, ProcessOutcome::unreadable);
+    CHECK(p.error == 31);
+}

@@ -354,4 +354,80 @@ struct WinErrorLog {
     }
 };
 
+// ── one process ─────────────────────────────────────────────────────────────
+
+/// One identity sample of the bound process, its two FILETIMEs.
+struct WinLife {
+    std::uint32_t err{0};
+    std::uint64_t created{0};
+    std::uint64_t exited{0}; ///< 0 while it runs: the reader zeroes it before the call
+};
+
+/// What one handle answered. `stalled`: the describe gave no answer, so `facts` is not read.
+struct WinDescribe {
+    std::uint32_t duplicate_err{0};
+    bool stalled{false};
+    WinFileFacts facts{};
+};
+
+/// The boundary of one process. `open` binds the pid (0, or the Win32 code), `life` samples the
+/// bound process, `describe` duplicates one of its handles and queries the duplicate.
+struct WinHandleSource {
+    std::function<std::uint32_t(std::uint32_t pid)> open;
+    std::function<WinLife()> life;
+    std::function<WinDescribe(const WinHandleEntry&, std::uint64_t created)> describe;
+};
+
+// The races of a listing, and what each one answers:
+//   W1  the pid is gone before it is opened               exited
+//   W2  the creation stamp is not the listed one          exited, nothing duplicated
+//   W3  the first sample carries an exit stamp            exited, nothing duplicated
+//   W4  the open is refused                               refused, counted
+//   W5  a handle closes before it is duplicated           no row, vanished
+//   W6  its value is reused for a non-File object         no row, vanished
+//   W7  its value is reused for another File              a row for what the value names when it
+//                                                         is described, all from one duplicate
+//   W8  the duplicate is refused                          no row, refused, a partial outcome
+//   W9  the describe does not answer                      a row of kind other, stalled
+//   W10 the process exits or changes before the closing sample   changed_during_read, no rows
+//   W11 a handle opens after the handle snapshot          not listed
+//   W12 the pid is not in the process snapshot            exited
+// The endpoint tables are read after the process snapshot and before any closing sample, so an
+// entry of a pid whose identity holds is that process's.
+
+/// One process. `listed_created` is its creation stamp in the process snapshot, empty when the
+/// snapshot does not hold the pid. No handle is asked for before the identity holds.
+inline ProcessDescriptors assemble_windows_descriptors(std::uint32_t pid,
+                                                       std::optional<std::uint64_t> listed_created,
+                                                       const WinHandleSource& source) {
+    using enum ProcessOutcome;
+    ProcessDescriptors out;
+    out.pid = pid;
+    WinErrorLog errors;
+    const auto finish = [&](ProcessOutcome outcome) {
+        out.outcome = outcome;
+        out.error = static_cast<int>(errors.first);
+        out.refused = errors.refused;
+        return std::move(out);
+    };
+    const auto after_failure = [&](std::uint32_t err) {
+        errors.note(err);
+        // OpenProcess answers "invalid parameter" for a pid that no process has.
+        return finish(err == kWinInvalidParameter ? exited
+                                                  : detail::outcome_after_open(win_cause(err)));
+    };
+
+    if (!listed_created)
+        return finish(exited);
+    out.start_token = *listed_created;
+    if (const std::uint32_t err = source.open(pid); err != 0)
+        return after_failure(err);
+    const WinLife first = source.life();
+    if (first.err != 0)
+        return after_failure(first.err);
+    if (first.created != *listed_created || first.exited != 0)
+        return finish(exited);
+    return finish(complete);
+}
+
 } // namespace yuzu::shared
