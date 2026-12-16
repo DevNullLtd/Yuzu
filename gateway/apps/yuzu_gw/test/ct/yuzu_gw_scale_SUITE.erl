@@ -50,6 +50,19 @@
 %%%                  (90000: the gateway's 60 s longest resend backoff plus
 %%%                  30 s) after the switch, and the breaker must not open
 %%%
+%%%   guardian_burst
+%%%                  N registered; every agent sends YUZU_GW_SCALE_GUARDIAN_PER_AGENT
+%%%                  (20) unsolicited Guardian frames at once to a server that
+%%%                  answers each after 20-60 ms, and once some have been delivered
+%%%                  the server answers every ForwardGuardianMessage UNAVAILABLE for
+%%%                  YUZU_GW_SCALE_GUARDIAN_OUTAGE_MS (4000). The gateway holds the
+%%%                  frames and sends them when the server answers again. The case
+%%%                  samples the gateway's hold counters every 200 ms with its
+%%%                  upstream process suspended and checks accepted = delivered +
+%%%                  lost (ttl, attempts, rejected, crashed) + held at each sample
+%%%                  (within N: an agent's process can be between its table insert
+%%%                  and its count), exactly at the end, and that nothing was lost
+%%%
 %%% "Since the kill", "after the marker": decided on the node that recorded the
 %%% events, never by comparing timestamps taken on different nodes. Each node's
 %%% erlang:system_time is the OS clock through that node's own time correction,
@@ -134,7 +147,7 @@
 %%%===================================================================
 
 cases() -> [ramp, storm, server_crash, gateway_crash, planned_stop, fanout, upstream_conn_loss,
-            owner_kill, unacknowledged].
+            owner_kill, unacknowledged, guardian_burst].
 
 all() ->
     case os:getenv("YUZU_GW_SCALE_GATE") of
@@ -683,6 +696,81 @@ unacknowledged(Config) ->
             breaker_transitions => Opens,
             settle => Settle},
     finish(unacknowledged, Config, R).
+
+%% @doc A burst of Guardian drift frames from every agent through a server that is slow
+%% and then, for a while, fails every forward. The gateway holds what it cannot
+%% send; the invariant of the hold counters is read from the gateway at every sample.
+guardian_burst(Config) ->
+    N = ?config(n, Config),
+    PerAgent = env_int("YUZU_GW_SCALE_GUARDIAN_PER_AGENT", 20),
+    Bytes = env_int("YUZU_GW_SCALE_GUARDIAN_BYTES", 512),
+    Outage = env_int("YUZU_GW_SCALE_GUARDIAN_OUTAGE_MS", 4000),
+    Pre = setup_registered(Config),
+    Opens0 = breaker_transitions(Config),
+    Expected = N * PerAgent,
+    set_upstream(Config, #{guardian_latency_ms => {20, 60}}),
+    T0 = erlang:monotonic_time(millisecond),
+    Asked = load_call(Config, guardian_burst, [#{per_agent => PerAgent, bytes => Bytes}]),
+    %% The outage starts once the server has taken some frames, so the case shows a
+    %% hold that drains (before) and a hold that fills (during).
+    {_, _} = wait_until(fun() ->
+                                Got = maps:get(guardian_forwards, up_call(Config, stats, [])),
+                                {Got > 0, Got}
+                        end, 30000, 50),
+    Until = up_call(Config, fail_guardian_for, [Outage]),
+    UntilSet = erlang:monotonic_time(millisecond),
+    %% Sampled until every frame is accepted and the hold is empty after the outage.
+    Cap = Outage + budget(N),
+    {Drained, Samples} =
+        wait_until(fun() ->
+                           S = probe_call(Config, guardian_sample, []),
+                           Acc = case get(guardian_samples) of undefined -> []; L -> L end,
+                           put(guardian_samples, [S | Acc]),
+                           Over = erlang:monotonic_time(millisecond) - UntilSet >= Outage,
+                           Done = Over andalso maps:get(accepted, S) =:= Expected
+                                  andalso maps:get(held, S) =:= 0,
+                           {Done, lists:reverse([S | Acc])}
+                   end, Cap, 200),
+    erase(guardian_samples),
+    Final = probe_call(Config, guardian_sample, []),
+    Skew = fun(S) ->
+                   Lost = lists:sum([maps:get(K, maps:get(lost, S))
+                                     || K <- [ttl, attempts, rejected, crashed]]),
+                   maps:get(accepted, S)
+                       - (maps:get(delivered, S) + Lost + maps:get(held, S))
+           end,
+    MaxSkew = lists:max([abs(Skew(S)) || S <- Samples]),
+    Lost = maps:get(lost, Final),
+    Settle = settle(Config),
+    Up = up_call(Config, stats, []),
+    Fleet = load_call(Config, counters, []),
+    Opens = maps:map(fun(K, V) -> V - maps:get(K, Opens0) end, breaker_transitions(Config)),
+    R = #{setup => Pre,
+          guardian => #{per_agent => PerAgent, agents_asked => Asked,
+                        frames_expected => Expected,
+                        frames_sent => maps:get(guardian_sent, Fleet),
+                        outage_ms => Outage,
+                        outage_began_ms => UntilSet - T0,
+                        server_clock_outage_end => Until,
+                        samples => length(Samples),
+                        sample_slack => N,
+                        max_sample_skew => MaxSkew,
+                        final_skew => Skew(Final),
+                        accepted => maps:get(accepted, Final),
+                        delivered => maps:get(delivered, Final),
+                        retried => maps:get(retried, Final),
+                        held => maps:get(held, Final),
+                        lost => Lost,
+                        lost_total => lists:sum(maps:values(Lost)),
+                        peak_held => lists:max([maps:get(held, S) || S <- Samples]),
+                        peak_held_bytes => lists:max([maps:get(held_bytes, S) || S <- Samples]),
+                        min_window => lists:min([maps:get(window, S) || S <- Samples]),
+                        drained => Drained,
+                        server_received => maps:get(guardian_forwards, Up),
+                        server_refused => maps:get(guardian_failed, Up)},
+          breaker_transitions => Opens,
+          settle => Settle},
+    finish(guardian_burst, Config, R).
 
 %%%===================================================================
 %%% Idle memory per connection (on demand; not in all/0)
@@ -1464,6 +1552,32 @@ invariants(unacknowledged, R) ->
      inv(breaker_stayed_closed, maps:get(open, maps:get(breaker_transitions, R)) =:= 0,
          "refused notices did not open the circuit breaker")]
     ++ registration_invariants(R);
+invariants(guardian_burst, R) ->
+    #{guardian := G} = R,
+    %% The preconditions first: without them the checks below prove nothing.
+    [inv(frames_sent, maps:get(frames_sent, G) =:= maps:get(frames_expected, G)
+                      andalso maps:get(agents_asked, G) > 0,
+         "every agent wrote its Guardian frames to its stream"),
+     inv(outage_held_frames, maps:get(server_refused, G) > 0 andalso maps:get(peak_held, G) > 0,
+         "the server refused at least one forward and the gateway held frames meanwhile"),
+     inv(accounting_at_every_sample, maps:get(max_sample_skew, G) =< maps:get(sample_slack, G),
+         "at every sample, accepted = delivered + lost (ttl, attempts, rejected, crashed) + "
+         "held, within the number of agents that can be between a table insert and its count"),
+     inv(accounting_exact_at_rest, maps:get(final_skew, G) =:= 0,
+         "after the run, accepted = delivered + lost (ttl, attempts, rejected, crashed) + held "
+         "exactly"),
+     inv(nothing_lost, maps:get(lost_total, G) =:= 0,
+         "no Guardian frame was lost for any reason (the burst is inside every bound)"),
+     inv(hold_drained, maps:get(drained, G) andalso maps:get(held, G) =:= 0,
+         "every accepted frame was delivered and the hold was empty within the budget after "
+         "the outage"),
+     inv(every_frame_delivered, maps:get(delivered, G) =:= maps:get(frames_expected, G)
+                                andalso maps:get(server_received, G) >= maps:get(frames_expected, G),
+         "every frame was delivered, and the server received at least that many forwards"),
+     inv(breaker_stayed_closed, maps:get(open, maps:get(breaker_transitions, R)) =:= 0,
+         "failed Guardian forwards did not open the circuit breaker"),
+     inv(singleton_mailboxes_drain, maps:get(mailboxes_drained, maps:get(settle, R)),
+         "every named singleton's mailbox was back to 0 after the run")];
 invariants(fanout, R) ->
     #{fanout := F} = R,
     [inv(every_command_answered, maps:get(answered, F) =:= maps:get(targets, F),

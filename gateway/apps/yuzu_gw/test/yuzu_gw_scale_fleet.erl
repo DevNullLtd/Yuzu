@@ -58,7 +58,7 @@
 
 %% Control API (called in the load-generator node through peer:call).
 -export([start/1, stop_all/0, spawn_agents/1, set_config/1, status/0, mark/0, attempts/0,
-         attempts/1, truth/0, disconnect/1, fanout/1, counters/0, ended/1]).
+         attempts/1, truth/0, disconnect/1, fanout/1, counters/0, ended/1, guardian_burst/1]).
 %% Agent process entry
 -export([agent_init/2]).
 %% gen_server
@@ -200,6 +200,14 @@ ended(Ids) ->
 %% @doc Make these agents drop their connection (a flap). They come back by
 %% their own retry rule when `reconnect' is true.
 -spec disconnect([binary()]) -> ok.
+%% @doc Every live agent sends Count unsolicited Guardian frames of Bytes output bytes on
+%% its Subscribe stream. Returns the number of agents asked.
+-spec guardian_burst(#{per_agent := pos_integer(), bytes := non_neg_integer()}) -> non_neg_integer().
+guardian_burst(#{per_agent := Count, bytes := Bytes}) ->
+    Pids = [P || {_Id, P, live, _, _, _, _, _, _, _} <- ets:tab2list(?AGENTS), is_pid(P)],
+    [P ! {guardian, Count, Bytes} || P <- Pids],
+    length(Pids).
+
 disconnect(Ids) ->
     [P ! drop || Id <- Ids, {_, P, _, _, _, _, _, _, _, _} <- ets:lookup(?AGENTS, Id), is_pid(P)],
     ok.
@@ -219,7 +227,7 @@ init(Cfg) ->
     persistent_term:put({?MODULE, seq}, atomics:new(1, [{signed, false}])),
     ets:insert(?COUNTERS, [{K, 0} || K <- [commands_received, responses_sent, heartbeats_sent,
                                            heartbeats_not_found, heartbeats_failed,
-                                           connections_lost, subscribe_ended]]),
+                                           connections_lost, subscribe_ended, guardian_sent]]),
     set_config(maps:merge(#{hb_interval_ms => 0, reply_delay_ms => {0, 0}, output_bytes => 1024,
                             backoff_unit_ms => 1000, register_timeout_ms => 30000,
                             reconnect => true, prefix => <<"scale">>, tls => false,
@@ -378,6 +386,18 @@ live(#a{conn = Conn, mref = MRef, sub = Sub, hb = Hb, gen = Gen} = A) ->
             bump(responses_sent),
             live(A);
         {reply, _OldGen, _CmdId} ->
+            live(A);
+        {guardian, Count, Bytes} ->
+            %% Unsolicited __guard__ frames on the open Subscribe stream: no command id,
+            %% as the agent's Guardian engine sends them (yuzu_gw_guardian:intercept/2).
+            [begin
+                 Resp = #{command_id => <<>>, plugin => <<"__guard__">>, status => 'SUCCESS',
+                          exit_code => 0, output => binary:copy(<<"g">>, Bytes)},
+                 Frame = yuzu_grpc_frame:encode(
+                           agent_pb:encode_msg(Resp, 'yuzu.agent.v1.CommandResponse')),
+                 ok = gun:data(Conn, Sub, nofin, Frame),
+                 bump(guardian_sent)
+             end || _ <- lists:seq(1, Count)],
             live(A);
         {heartbeat, Gen} ->
             Beat = A#a.beats + 1,

@@ -15,6 +15,12 @@
 %%%   notify_latency_ms   {Min, Max}  the same for NotifyStreamStatus
 %%%   register_fail       none | {Status, Message}  answer every ProxyRegister
 %%%                                   with that gRPC status instead
+%%%   guardian_latency_ms {Min, Max}  ForwardGuardianMessage answers after a uniform
+%%%                                   delay in [Min, Max] (default {0, 0})
+%%%   guardian_fail_until 0 | ms      answer every ForwardGuardianMessage received
+%%%                                   before that time (THIS node's erlang:system_time;
+%%%                                   set it with fail_guardian_for/1) with gRPC
+%%%                                   status 14 (UNAVAILABLE), not counted as received
 %%%   notify_refuse_connected_until  0 | ms  answer every CONNECTED
 %%%                                   NotifyStreamStatus received before that time
 %%%                                   (THIS node's erlang:system_time; set it with
@@ -67,7 +73,7 @@
 -behaviour(gen_server).
 
 %% Control API (called in the upstream peer through peer:call).
--export([start/1, port/0, set_config/1, refuse_connected_for/1, stats/0, mark/0,
+-export([start/1, port/0, set_config/1, refuse_connected_for/1, fail_guardian_for/1, stats/0, mark/0,
          registers/0, registers/1, notices/0, notices/1, sessions/0,
          trace_stream_ends/0, stream_ends/0, close_connections/1]).
 %% GatewayUpstream handlers (yuzu_grpc_runner unary convention).
@@ -100,7 +106,9 @@
 -define(A_TIMEOUT_UNDER_1S, 15).
 -define(A_CONN_QLEN_MAX, 16).
 -define(A_REFUSED, 17).
--define(A_SLOTS, 17).
+-define(A_GUARDIAN, 18).
+-define(A_GUARDIAN_FAILED, 19).
+-define(A_SLOTS, 19).
 %% The most unknown session ids one verdict names (the gateway reads at most
 %% 4096, yuzu_gw_upstream ?MAX_REPLAY_SESSION_IDS).
 -define(MAX_UNKNOWN, 4096).
@@ -140,6 +148,15 @@ refuse_connected_for(Ms) ->
     set_config(#{notify_refuse_connected_until => Until}),
     Until.
 
+%% @doc Answer every ForwardGuardianMessage with UNAVAILABLE for the next Ms ms of THIS
+%% node's clock (a Guardian outage that leaves every other RPC working). Returns the
+%% time it ends, on this node's clock.
+-spec fail_guardian_for(non_neg_integer()) -> integer().
+fail_guardian_for(Ms) ->
+    Until = now_ms() + Ms,
+    set_config(#{guardian_fail_until => Until}),
+    Until.
+
 %% @doc Where this node's record is now: the sequence number of the last
 %% ProxyRegister or NotifyStreamStatus arrival, and this node's clock (for
 %% durations measured against times recorded here). Every record made after
@@ -169,6 +186,8 @@ stats() ->
       connected_notices => atomics:get(A, ?A_CONNECTED),
       disconnected_notices => atomics:get(A, ?A_DISCONNECTED),
       refused_connected_notices => atomics:get(A, ?A_REFUSED),
+      guardian_forwards => atomics:get(A, ?A_GUARDIAN),
+      guardian_failed => atomics:get(A, ?A_GUARDIAN_FAILED),
       heartbeat_batches => atomics:get(A, ?A_HB_BATCHES),
       heartbeats => atomics:get(A, ?A_HEARTBEATS),
       unknown_sessions_reported => atomics:get(A, ?A_UNKNOWN)}.
@@ -267,7 +286,9 @@ init(Opts) ->
     set_config(maps:merge(#{register_latency_ms => {0, 0},
                             notify_latency_ms => {0, 0},
                             register_fail => none,
-                            notify_refuse_connected_until => 0},
+                            notify_refuse_connected_until => 0,
+                            guardian_latency_ms => {0, 0},
+                            guardian_fail_until => 0},
                           maps:without([port, max_streams], Opts))),
     Entry = #{name => {yuzu_gw_scale_upstream, erlang:unique_integer([positive])},
               service_protos => [gateway_pb],
@@ -426,7 +447,17 @@ proxy_inventory(Ctx, _Req) ->
     {ok, #{}, Ctx}.
 
 forward_guardian_message(Ctx, _Req) ->
-    {ok, #{acknowledged => true}, Ctx}.
+    %% Counted on arrival (a resend of one frame counts again), after the injected latency.
+    sleep(cfg(guardian_latency_ms)),
+    A = persistent_term:get({?MODULE, atomics}),
+    case now_ms() < cfg(guardian_fail_until) of
+        true ->
+            atomics:add(A, ?A_GUARDIAN_FAILED, 1),
+            {grpc_error, {14, <<"guardian outage">>}};
+        false ->
+            atomics:add(A, ?A_GUARDIAN, 1),
+            {ok, #{acknowledged => true}, Ctx}
+    end.
 
 %%--------------------------------------------------------------------
 %% Internal

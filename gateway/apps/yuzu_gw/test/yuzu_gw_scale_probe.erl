@@ -25,6 +25,9 @@
 -export([count_crash_reports/0, crash_reports/0]).
 %% Kill agent owner processes (owner_kill, OWNER-RESTART #5695).
 -export([kill_owners/1, owner_events/1]).
+%% The Guardian hold's counters and table, read with the upstream suspended
+%% (guardian_burst of yuzu_gw_scale_SUITE).
+-export([guardian_sample/0]).
 -export([log/2]).  %% logger handler callback
 %% The upstream as the gateway's own telemetry sees it (upstream_trace/0).
 -export([upstream_trace/0, upstream_trace_reset/0, handle_event/4]).
@@ -69,6 +72,46 @@ log(#{msg := {report, #{label := {supervisor, _}}}}, #{config := #{counter := C}
     counters:add(C, 1, 1);
 log(_Event, _Config) ->
     ok.
+
+%% @doc The Guardian hold's counters and its table, read together while the upstream
+%% process is suspended: it is the only process that delivers, retires or gives up an
+%% entry, so those counters cannot move during the read. A forward being admitted by
+%% an agent's own process can (the table insert and the accepted count are two steps),
+%% which is why a reader allows a small slack for it while load runs. The window and
+%% the held gauge are the ones the gateway publishes (the gauge is sampled each second).
+-spec guardian_sample() -> map().
+guardian_sample() ->
+    Pid = whereis(yuzu_gw_upstream),
+    ok = sys:suspend(Pid),
+    try
+        C = fun(Name, Labels) ->
+                case prometheus_counter:value(Name, Labels) of
+                    undefined -> 0;
+                    V -> V
+                end
+            end,
+        Lost = maps:from_list([{R, C(yuzu_gw_guardian_forward_lost_total, [atom_to_binary(R)])}
+                               || R <- [queue_full, bytes_full, agent_full, unavailable,
+                                        ttl, attempts, rejected, crashed]]),
+        Retried = lists:sum([C(yuzu_gw_guardian_forward_retried_total, [atom_to_binary(R)])
+                             || R <- [transport, timeout, status, unacknowledged,
+                                      stream_limit, crashed]]),
+        #{counts := Counts, window := Window} =
+            #{counts => yuzu_gw_guardian_store:counts(),
+              window => case prometheus_gauge:value(yuzu_gw_guardian_forward_window, []) of
+                            undefined -> 0;
+                            W -> W
+                        end},
+        #{accepted => C(yuzu_gw_guardian_forward_accepted_total, []),
+          delivered => C(yuzu_gw_guardian_forward_delivered_total, []),
+          retried => Retried,
+          lost => Lost,
+          held => maps:get(count, Counts),
+          held_bytes => maps:get(bytes, Counts),
+          window => Window}
+    after
+        ok = sys:resume(Pid)
+    end.
 
 %% @doc Kill (exit kill: no terminate, no cleanup) the owner process of each
 %% agent id this node routes, as an untrappable crash would. Returns the
