@@ -78,10 +78,12 @@ covers the wait for the slot and the call together.
 - Update (2026-12-16, ADR-3012): `read_open_descriptors` on Windows also uses a probe lane, one thread
   per listing that runs the queries on each duplicated handle. A query that does not answer inside its
   stall wait parks that thread and the listing starts another; at most 32 threads are parked across
-  listings. A parked thread is never joined, holds only its own state and its duplicate, ends when the
-  OS answers, and nothing waits for it at process exit. The probe thread, not the slot's worker, owns
-  and closes the duplicate it queries (D3), and the listing's worker releases the slot as usual. This
-  is an exception to "at most one thread per function is ever abandoned" for this function only.
+  listings, each counted until its duplicate is closed. A parked thread is never joined, holds only its
+  own state and its duplicate, ends when the OS answers, and nothing waits for it at process exit. A
+  handle is duplicated only once a probe thread can take it, and that thread, not the slot's worker,
+  closes the duplicate (D3): closing one can block for as long as the query could. The listing's worker
+  releases the slot as usual. This is an exception to "at most one thread per function is ever
+  abandoned" for this function only.
 
 ### D3. The worker owns every resource
 
@@ -94,6 +96,10 @@ covers the wait for the slot and the call together.
   `Rejected`, a spent budget) closes its unused duplicate on the calling thread.
 - This covers COM (the VSS walk). It applies unchanged to a future `DeviceIoControl`, `ioctl` or
   IOKit call, each of which gets its own core function.
+- Update (2026-12-16, ADR-3012): the duplicates `read_open_descriptors` makes of another process's
+  handles on Windows are owned by the probe thread that queries each, never by the slot's worker or the
+  caller: every duplicate is closed on a probe thread, so a close that blocks holds that thread, counted
+  against the cap of D2, and not the slot.
 
 ### D4. Reporting
 

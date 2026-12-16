@@ -168,11 +168,27 @@ between.
 - **Windows: a query that does not answer.** A query on a file opened for synchronous I/O waits for as
   long as another thread's operation on it does. A query that misses the stall wait (D5) leaves its
   thread parked until the OS answers, holding its duplicate, which has no access rights but keeps the
-  object open, so the object's last close can then happen in the agent. While a probe is parked a
+  object open, so the object's last close can then happen in the agent. While a probe is stuck a
   handle of the same object is not queried: the same object address where the OS shows it, else the
   same pid, creation time and handle value (a token that reads object addresses as zero matches only
-  the same handle). At the parked cap, or when no thread starts, a handle is not queried either. Each
-  such handle reads `stalled`.
+  the same handle). The address is the handle snapshot's: a value reused before it is duplicated (W7)
+  lists the probe under the earlier object's address, so another object there can read `stalled` until
+  the probe ends, and the stuck one can cost one more thread inside the cap.
+- **Windows: closing a duplicate can block** for as long as the query on it could (measured: a pipe or
+  socket with a read pending after its owner closed, and a share-0 file with a lock waited for, until
+  the owner process ended). So a handle is duplicated only once a probe thread can take it, every
+  duplicate is closed on a probe thread, and a parked thread counts against the cap until its duplicate
+  is closed. At the cap, or when no thread starts, a handle is not duplicated. Each such handle reads
+  `stalled`.
+- **Windows: the parked cap is shared.** Once 32 probes are parked, every further handle of every
+  process reads `stalled`, in that listing and later ones, until one ends; any local process can keep
+  it there, and on a token that reads object addresses as zero the agent's own parked duplicates add to
+  it. The list still reads `listed`.
+- **Windows: what a held duplicate changes for its owner** (measured). On a synchronous pipe or socket
+  with a read pending, the owner's close call returns at once where it would otherwise wait; the peer
+  learns of the close no later. On an overlapped socket the owner's close does not abort a pending
+  operation, reset the peer or free a listening port until the duplicate is closed, which is after its
+  queries answer.
 - **Windows: endpoints are per process.** The four owner-pid tables are read once, after the process
   snapshot. They name a pid, not a handle. An AF_UNIX socket is a socket row and is in none of them.
 
