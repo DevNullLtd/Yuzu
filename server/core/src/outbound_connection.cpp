@@ -30,9 +30,9 @@ bool is_dns_name(std::string_view host) noexcept {
     return label != 0;
 }
 
-/// A literal is judged under the tier a send uses. A spelling the OS resolver reads as an address
-/// but the classifier does not is refused too: a connect would go where nothing has judged.
-/// No name is looked up.
+/// A literal is judged under the connection's address tier. A spelling the OS resolver reads as an
+/// address but the classifier does not is refused too: nothing here can judge what it names. No
+/// name is looked up.
 std::optional<Error> check_host(const std::string& host) {
     if (host.empty() || host.size() > kMaxHostBytes ||
         std::ranges::any_of(host, [](char c) { return c >= 'A' && c <= 'Z'; }))

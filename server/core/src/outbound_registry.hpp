@@ -309,7 +309,8 @@ namespace detail {
 } // namespace detail
 
 /// A non-empty secret whose every byte is 0x21 to 0x7E (visible ASCII, no space): what a bearer
-/// token or an API key may hold. The connection store and the credential injector both use it.
+/// token or an API key may hold. The connection's credential rule (outbound_connection.hpp) and the
+/// credential injector both use it.
 [[nodiscard]] constexpr bool visible_ascii_secret(std::span<const std::uint8_t> secret) noexcept {
     if (secret.empty())
         return false;

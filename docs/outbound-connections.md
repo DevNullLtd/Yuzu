@@ -15,7 +15,7 @@ connection yet. The store, its rules and its place in the server start are what 
 | slug | `[a-z][a-z0-9_]{0,63}`; unique; cannot be changed |
 | host | a lower-case DNS name (labels of `a-z 0-9 - _`, no trailing dot) or an IP literal without brackets; at most 253 bytes |
 | port | 1 to 65535 (default 443) |
-| path prefix | empty or a canonical path such as `/a/b` (the rules of the path encoder); at most 1024 bytes |
+| path prefix | empty, `/`, or a canonical path such as `/a/b`, a trailing `/` allowed (the rules of the path encoder); at most 1024 bytes |
 | authentication | `none`, `basic`, `bearer_static` or `api_key_header` |
 | key header | `api_key_header` only: a request header name (letters, digits and `-`) that is not reserved, or `X-Api-Key`; at most 256 bytes |
 | allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing |
@@ -46,7 +46,7 @@ to a private IPv4 destination classifies as public, because this guard is not to
 
 ## Credentials
 
-A credential is write-only. It is sealed with the server's envelope encryption (ADR-0010) before it
+A connection read returns neither the credential nor its sealed form. A credential is sealed with the server's envelope encryption (ADR-0010) before it
 is stored, under the server's key-encryption key, and key rotation and re-wrap cover it
 ([server administration](user-manual/server-admin.md#key-management-secrets-kek)). The user name of
 `basic` is sealed with the secret.
@@ -60,11 +60,12 @@ is stored, under the server's key-encryption key, and key rotation and re-wrap c
 The sealed value also carries the destination it was stored for: host, port, path prefix,
 authentication and key header. The server refuses to open it when the row no longer matches, so a
 change made directly in the database does not send the credential somewhere else. It follows that
-**a change to any of those five needs the credential again**. A change to the allowed list alone
-keeps the stored credential.
+**a change to any of those five needs the credential again** (a change to `none` drops the
+credential). A change to the allowed list alone keeps the stored one.
 
-A stored definition that a later server build no longer ships stays in the connection's list; a
-sender finds no such definition and refuses it. It does not stop the server from starting.
+A stored definition that a later server build no longer ships stays in the connection's list. The
+catalogue does not find it, so a sender must refuse it. It does not stop the server from
+starting.
 
 ## Start-up and observability
 

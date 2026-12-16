@@ -459,8 +459,8 @@ secret; this is the one place a credential is put into a request.
   (see "Known limits"). After success the request holds the secret in its header; the caller wipes
   it after the send returns, and the copies the HTTP library makes are not reachable from here.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
-  as to an `https` one. The connection store is what refuses cleartext: a connection has no scheme
-  field, so every send built from one is `https` (`docs/outbound-connections.md`).
+  as to an `https` one. Cleartext is ruled out by the connection, which has no scheme field and is
+  always `https` (`docs/outbound-connections.md`).
 
 ## Known limits
 
