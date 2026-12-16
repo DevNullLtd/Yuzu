@@ -157,6 +157,9 @@ void checkpoint(sqlite3* db, const std::atomic<bool>& abandoned, Checkpoint& sha
     // SQLite refuses a checkpoint inside a transaction; closing would roll it back anyway.
     if (!sqlite3_get_autocommit(db))
         sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); // cutover-ok: a SQL transaction
+    // A connection that has read nothing does not know the database is in WAL mode, and its
+    // checkpoint would do nothing.
+    sqlite3_exec(db, "PRAGMA schema_version", nullptr, nullptr, nullptr);
     if (const Interruptible running{shared, db, abandoned})
         shared.rc =
             sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);

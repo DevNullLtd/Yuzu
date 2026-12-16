@@ -767,3 +767,24 @@ TEST_CASE("bounded store: a stop ends a wait in open and refuses a later one",
         std::this_thread::yield();
     CHECK(Seam::live_workers_for_test() == 0);
 }
+
+TEST_CASE("bounded store: close checkpoints a store that ran no statement",
+          "[bounded_store][agent]") {
+    Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    const auto wal = scratch.root / "a.db-wal";
+    std::function<bool(std::chrono::milliseconds)> exited;
+    {
+        BoundedStore store = scratch.opened(path);
+        ok(store, "PRAGMA journal_mode=WAL");
+        ok(store, "CREATE TABLE t(v)");
+        exited = Seam::exit_waiter_for_test(store);
+    }
+    REQUIRE(exited(30s));
+    REQUIRE(std::filesystem::file_size(wal) > 0); // left by the destroyed store
+    BoundedStore store = scratch.opened(path);
+    const auto closed = store.close(30s);
+    CHECK(closed.status == BoundedStatus::Completed);
+    CHECK(closed.sqlite_rc == SQLITE_OK);
+    CHECK(std::filesystem::file_size(wal) == 0);
+}
