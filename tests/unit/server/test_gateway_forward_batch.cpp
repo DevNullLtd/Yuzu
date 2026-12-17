@@ -959,6 +959,41 @@ TEST_CASE("GatewayForwardExecutor: a protective batch is sent with the short tim
     CHECK(timeouts["push"] == 2);
 }
 
+TEST_CASE("GatewayForwardExecutor: a protective batch's deadline grows with its agents, one device "
+          "keeps the short one",
+          "[gateway_forward_batch][grpc][protective_lane]") {
+    Harness h;
+    std::mutex mu;
+    std::map<std::string, double> left; // seconds until the RPC deadline, by command id
+    h.gw.script = [&](grpc::ServerContext* ctx, const mgmt::SendCommandRequest& req,
+                      grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
+        {
+            std::lock_guard lock(mu);
+            left[req.command().command_id()] =
+                std::chrono::duration<double>(ctx->deadline() - std::chrono::system_clock::now())
+                    .count();
+        }
+        return answer_all(ctx, req, w);
+    };
+    GatewayForwardTiming t = fast_timing();
+    t.protective_timeout_seconds = 60;
+    t.protective_deadline_slack = 15s;
+    CHECK(GatewayForwardTiming{}.protective_read_per_agent == 150ms);
+    GatewayForwardExecutor ex(2, h.io(), t);
+    for (const auto& [id, n] : {std::pair{"one", 1}, std::pair{"many", 1000}}) {
+        auto b = h.batch(id, n, id);
+        b.cmd.set_plugin("firewall");
+        b.cmd.set_action("quarantine");
+        REQUIRE(ex.submit(std::move(b)));
+    }
+    REQUIRE(ex.wait_idle(20s));
+    std::lock_guard lock(mu);
+    CHECK(left["one"] > 60);
+    CHECK(left["one"] <= 76);
+    CHECK(left["many"] > 200); // 60 + 15 + 999 * 0.15 = 224.85
+    CHECK(left["many"] <= 226);
+}
+
 TEST_CASE("GatewayForwardExecutor: the protective overflow is bounded and never raises the "
           "ordinary bound",
           "[gateway_forward_batch][grpc][protective_lane][f1]") {

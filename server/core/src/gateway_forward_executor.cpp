@@ -571,8 +571,10 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch, Ticket 
     const bool protective = is_protective_forward(batch.cmd);
     const int timeout_seconds =
         protective ? timing_.protective_timeout_seconds : timing_.timeout_seconds;
-    const auto deadline_slack =
-        protective ? timing_.protective_deadline_slack : timing_.deadline_slack;
+    const std::chrono::milliseconds deadline_slack =
+        protective ? timing_.protective_deadline_slack +
+                         timing_.protective_read_per_agent * (batch.agent_ids.size() - 1)
+                   : std::chrono::milliseconds{timing_.deadline_slack};
     // Gate 3 F3: a protective batch goes on the cluster's protective channel, its own HTTP/2
     // connection, so slow, large ordinary streams cannot stall it at the gateway's send limit.
     const bool own_connection = protective && batch.route.protective_stub != nullptr;
