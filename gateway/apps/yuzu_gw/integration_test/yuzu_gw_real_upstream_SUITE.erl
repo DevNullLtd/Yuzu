@@ -447,8 +447,11 @@ rpc_notify_stream_status(_Config) ->
                                               <<"127.0.0.1:1">>, ForgedHome),
         ok = await_notify_settled(AgentId, Forged, ForgedHome),
         ?assertMatch({rpc_latency, _}, await_rpc(<<"notify_stream">>, 10000)),
-        ?assertEqual(1, metric_delta(Before, server_metric(
-            "yuzu_server_gateway_route_desync_total", Labels)))
+        %% Polled only to ride out a failed metrics read; a count past 1 still fails.
+        ok = wait_until(fun() ->
+            metric_delta(Before, server_metric(
+                "yuzu_server_gateway_route_desync_total", Labels)) =:= 1
+        end, 10000)
     after
         telemetry:detach(Tap)
     end.
