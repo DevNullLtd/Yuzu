@@ -1758,7 +1758,7 @@ no_session_no_owed_row() ->
         ?assertMatch(#{state := _}, owed(agent(1))),
         %% its process dies: the registry no longer has a live session for it
         [{_, Pid, _, _, _, _, _, _}] = ets:lookup(yuzu_gw_agents, agent(1)),
-        ok = yuzu_gw_guardian_store:clear_owed(agent(1)),
+        true = yuzu_gw_guardian_store:delete_owed(owed(agent(1))),
         exit(Pid, kill),
         await(fun() -> not is_process_alive(Pid) end),
         ok = yuzu_gw_guardian:give_up(agent(1), ttl),
@@ -1983,7 +1983,7 @@ owed_at_the_recovery_site() ->
 a_delivery_resets_the_owed_rounds() ->
     Now = erlang:monotonic_time(millisecond),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), Now),
-    ok = yuzu_gw_guardian_store:set_replayed(agent(1), Now),
+    {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(1), Now),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), Now + 1),
     ?assertMatch(#{rounds := 1}, owed(agent(1))),
     fwd(agent(1), 1),
@@ -2002,7 +2002,7 @@ the_tick_sweeps_owed_rows_and_reports_the_gauges_1() ->
     Now = erlang:monotonic_time(millisecond),
     Day = 24 * 3600 * 1000,
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), Now - Day),
-    ok = yuzu_gw_guardian_store:set_replayed(agent(1), Now - Day),
+    {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(1), Now - Day),
     ok = yuzu_gw_guardian_store:mark_owed(agent(2), Now - 5000),
     Test = self(),
     Id = {?MODULE, owed_gauges, erlang:unique_integer([positive])},
@@ -2016,10 +2016,10 @@ the_tick_sweeps_owed_rows_and_reports_the_gauges_1() ->
         ?assertEqual(none, owed(agent(1))),
         ?assertMatch(#{state := owed}, owed(agent(2))),
         ok = yuzu_gw_guardian_store:mark_owed(agent(3), Now - Day),
-        ok = yuzu_gw_guardian_store:set_replayed(agent(3), Now - Day),
+        {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(3), Now - Day),
         yuzu_gw_upstream ! guardian_tick,
         barrier(),
-        ?assertMatch(#{state := replayed}, owed(agent(3))),
+        ?assertMatch(#{state := asked}, owed(agent(3))),
         up_set(gowed_swept_ms, erlang:monotonic_time(millisecond) - 30000),
         yuzu_gw_upstream ! guardian_tick,
         barrier(),
@@ -2075,7 +2075,7 @@ now_ms() -> erlang:monotonic_time(millisecond).
 the_replay_gate() ->
     with_spy_sessions([agent(1)], fun() ->
         Fresh = fun() ->
-                    ok = yuzu_gw_guardian_store:clear_owed(agent(1)),
+                    _ = yuzu_gw_guardian_store:delete_owed(owed(agent(1))),
                     ok = yuzu_gw_guardian_store:mark_owed(agent(1), now_ms() - 5000)
                 end,
         Healthy = fun() -> up_set(glast_ok_ms, now_ms()) end,
@@ -2086,7 +2086,7 @@ the_replay_gate() ->
         %% a success in the last 30 s opens it
         Healthy(),
         ?assertEqual([{agent(1), replay, false}], tick_signals()),
-        ?assertEqual(replayed, owed_state(agent(1))),
+        ?assertEqual(asked, owed_state(agent(1))),
         %% each way of being shut: held, never replayed
         Shut = [{"a success 31 s ago", fun() -> up_set(glast_ok_ms, now_ms() - 31000) end},
                 {"an open breaker", fun() -> Healthy(), up_set(cb_state, open) end},
@@ -2114,7 +2114,7 @@ replays_survive_an_upstream_restart() ->
         ok = yuzu_gw_guardian_store:mark_owed(agent(1), now_ms() - 5000),
         %% agent 2 was sent a replay 40 s ago by the process that died, and has not answered
         ok = yuzu_gw_guardian_store:mark_owed(agent(2), now_ms() - 100000),
-        ok = yuzu_gw_guardian_store:set_replayed(agent(2), now_ms() - 40000),
+        {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(2), now_ms() - 40000),
         Old = whereis(yuzu_gw_upstream),
         exit(Old, kill),
         await(fun() -> not is_process_alive(Old) end),
@@ -2122,7 +2122,7 @@ replays_survive_an_upstream_restart() ->
         up_set(glast_ok_ms, now_ms()),
         ?assertEqual([{agent(1), replay, false}, {agent(2), replay, true}],
                      lists:sort(tick_signals())),
-        ?assertEqual({replayed, replayed}, {owed_state(agent(1)), owed_state(agent(2))})
+        ?assertEqual({asked, asked}, {owed_state(agent(1)), owed_state(agent(2))})
     end).
 
 %% The wake-up of a frame is how the process learns an agent answered a replay: only a frame

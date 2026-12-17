@@ -463,7 +463,7 @@ session_end_clears_the_owed_row() ->
         %% a replayed row too
         {Pid5, Id5} = start_agent(<<"own-5">>, self()),
         ok = yuzu_gw_guardian_store:mark_owed(Id5, 0),
-        ok = yuzu_gw_guardian_store:set_replayed(Id5, 1),
+        {ok, _} = yuzu_gw_guardian_store:set_replayed(Id5, 1),
         Pid5 ! stream_closed,
         ok = wait_for_death(Pid5, 2000),
         ?assertEqual(none, owed_state(Id5)),

@@ -384,7 +384,7 @@ registering(internal, {register, ConnKey, Ack},
             %% A new session is a reconnect: the agent resends its own copy of what it
             %% holds when its stream starts, so a row left by an earlier session of it
             %% (this node still owed it a replay) has no use (plan v2 3.2).
-            ok = yuzu_gw_guardian_store:clear_owed(AgentId),
+            drop_owed_row(AgentId),
             %% Recorded before the notice is cast: a successor of an owner
             %% killed in between sends a DISCONNECTED, never leaves a session
             %% the server thinks is connected.
@@ -1078,8 +1078,14 @@ clear_owed_row(AgentId) ->
     Self = self(),
     case yuzu_gw_registry:lookup_local_session(AgentId) of
         {ok, {Other, _SessionId}} when Other =/= Self -> ok;
-        _                                              -> yuzu_gw_guardian_store:clear_owed(AgentId)
+        _                                              -> drop_owed_row(AgentId)
     end.
+
+%% Delete the row as it stands now (read once, then deleted only if it is still that row: a
+%% mark in between made a new episode, which this session's end does not own).
+drop_owed_row(AgentId) ->
+    _ = yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(AgentId)),
+    ok.
 
 %% Notify pending command waiters that the agent disconnected, and notify the
 %% router so it can complete fanout tracking.
