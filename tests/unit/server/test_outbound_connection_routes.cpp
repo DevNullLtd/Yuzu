@@ -383,6 +383,7 @@ TEST_CASE("outbound connection routes[pg]: create, read, replace, pause, resume 
     CHECK_FALSE(body["data"].contains("audit_persisted"));
     CHECK(h.results("outbound.connection.create") ==
           std::vector<std::string>{"attempted", "success"});
+    REQUIRE(h.audit.size() >= 2);
     CHECK(h.audit[0].target_type == "OutboundConnection");
     CHECK(h.audit[0].target_id == "new");
     CHECK(h.audit[1].target_id == std::to_string(id));
