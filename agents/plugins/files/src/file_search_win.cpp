@@ -553,6 +553,19 @@ UnitLeg os_make_leg(const Unit& unit) {
                                               const ReservedCheck& reserved, const std::function<bool()>& stop) {
         return fs->digest(dir, entry, id, network, reserved, stop);
     };
+    leg.reserved_entry = [](const std::string& dir, const fsw::DirEntry& entry, const ReservedCheck& reserved) {
+        // Decided from the listing first: a placeholder is never resolved.
+        const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
+        const auto tag = static_cast<std::uint32_t>(entry.leg_hint & 0xFFFFFFFFu);
+        if (!wr::extents_decision(attributes, wr::classify(attributes, tag).family).open)
+            return false;
+        // The walk label `/C:/dir/name` without its leading slash is the check's path form. A label with no
+        // drive letter is no path the check can resolve.
+        const std::string path = fsw::walk_detail::join(dir, entry.name).substr(1);
+        if (path.size() < 2 || path[1] != ':')
+            return false;
+        return !reserved || reserved(path);
+    };
     leg.root_state = [fs](const std::string&) { return fs->root_state(); };
     return leg;
 }

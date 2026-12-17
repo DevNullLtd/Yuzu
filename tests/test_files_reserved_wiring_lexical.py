@@ -250,13 +250,16 @@ def check_digest_hook(problems: list) -> None:
     for file, statement in (
         ("file_search_os.hpp", "if (!reserved || reserved(path)) return {.reserved = true, .digest = {}};"),
         ("file_search_driver.hpp",
-         "!in.sha256.empty() && in.make_reserved_check ? in.make_reserved_check() : ReservedCheck{};"),
+         "(!in.sha256.empty() || in.hide_reserved) && in.make_reserved_check ? in.make_reserved_check() : ReservedCheck{};"),
+        ("file_search_driver.hpp", "if (in.hide_reserved && leg.reserved_entry(dir, e, reserved)) return Emitted::none;"),
+        ("file_search_driver.hpp", ".hide_reserved = req.hide_reserved,"),
+        ("file_search_execute.hpp", "req->hide_reserved = by_dir;"),
         ("file_search_shell.cpp", "b.make_reserved_check = make_reserved;"),
         ("file_search_plugin.cpp", "run_live_slice(req, &yuzu::filesystem::make_reserved_check)"),
     ):
         flat = re.sub(r"\s+", " ", strip_comments((SEARCH_SRC / file).read_text()))
         if statement not in flat:
-            problems.append(f"{file} lost the digest guard: {statement}")
+            problems.append(f"{file} lost a reserved guard of the search walk: {statement}")
         elif file == "file_search_os.hpp" and not in_order(flat, statement, "digest_content("):
             problems.append("search_digest must judge the path before it hashes")
 

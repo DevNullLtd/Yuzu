@@ -1311,4 +1311,38 @@ TEST_CASE("files plugin: find_by_hash does not report a hard link to a reserved 
     handle->descriptor()->shutdown(ctx.get());
 }
 
+TEST_CASE("files plugin: search_dir does not list the agent's own files, and search lists their names",
+          "[agent][filesystem_plugin][reserved]") {
+    auto handle = load_fs_plugin();
+    REQUIRE(handle);
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_dir_"};
+    const yuzu::file_search_test::QuietDeviceLoad quiet;
+    std::error_code ec;
+    const auto data_dir = root.root / "data";
+    fs::create_directories(data_dir, ec);
+    fs::create_directories(root.root / "open", ec);
+    { std::ofstream(data_dir / "yuzu-own.key") << "a"; }
+    { std::ofstream(root.root / "open" / "yuzu-own.key") << "a"; }
+
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
+    REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
+    auto run = make_runner(*handle);
+    const std::string base = root.root.string();
+    const std::string own = "match|" + (data_dir / "yuzu-own.key").string() + "|";
+    const std::string open = "match|" + (root.root / "open" / "yuzu-own.key").string() + "|";
+
+    auto dir = run("search_dir", {{"root", base}, {"pattern", "yuzu-own.key"}, {"kinds", "files"}});
+    INFO(dir.captured);
+    CHECK(dir.captured.find(open) != std::string::npos);
+    CHECK(dir.captured.find(own) == std::string::npos);
+    CHECK(dir.captured.find(data_dir.string()) == std::string::npos); // no gap row names it either
+    auto folders = run("search_dir", {{"root", base}, {"pattern", "data"}});
+    CHECK(folders.captured.find("match|" + data_dir.string() + "|") == std::string::npos);
+    auto plain = run("search", {{"root", base}, {"pattern", "yuzu-own.key"}});
+    INFO(plain.captured);
+    CHECK(plain.captured.find(open) != std::string::npos);
+    CHECK(plain.captured.find(own) != std::string::npos);
+    handle->descriptor()->shutdown(ctx.get());
+}
+
 #endif // !_WIN32 (#8731 cases)

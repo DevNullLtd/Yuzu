@@ -123,6 +123,7 @@ inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, st
             return 1;
         }
         req->approval_binding = std::string(approval_binding); // the server's value, never the cursor's
+        req->hide_reserved = by_dir; // search_dir reports none of the agent's own files
         const SliceResult r = run(*req);
         for (const auto& row : r.rows)
             ctx.write_output(row);

@@ -160,8 +160,8 @@ struct Boundaries {
     std::chrono::milliseconds header_read_limit{};
     /// The time one file's digest (UnitLeg::digest) can take, added likewise to a slice whose query carries one.
     std::chrono::milliseconds digest_limit{};
-    /// Makes the reserved check of one slice. Called on the slice's worker when the query carries a digest; unset
-    /// refuses every file.
+    /// Makes the reserved check of one slice. Called on the slice's worker when the query carries a digest or the
+    /// request hides reserved names; unset refuses every file.
     std::function<ReservedCheck()> make_reserved_check{};
     std::function<fsr::Clock::time_point()> now{};
     std::function<void(std::chrono::milliseconds)> sleep{};
@@ -211,6 +211,7 @@ struct WorkInput {
     std::string product;                       // lower-cased
     std::string sha256{};                      // 64 lower-case hex digits; non-empty: only files with this digest
     std::function<ReservedCheck()> make_reserved_check{}; // called on the worker; may be empty
+    bool hide_reserved{false};                            // a name the reserved check refuses is not reported
     std::string search_root;
     std::string walk_root;
     fsr::Position resume;
@@ -403,7 +404,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         const bool filtering = in.version.has_value() || !in.product.empty() || !in.sha256.empty();
         // Made once per slice, on the worker, so the check keeps one cache of its own for the whole walk.
         const ReservedCheck reserved =
-            !in.sha256.empty() && in.make_reserved_check ? in.make_reserved_check() : ReservedCheck{};
+            (!in.sha256.empty() || in.hide_reserved) && in.make_reserved_check ? in.make_reserved_check()
+                                                                               : ReservedCheck{};
         const std::function<bool()> digest_stop = [&in] { return (in.stop && in.stop()) || in.given_up->load(); };
         yuzu::shared::RowByteBudget budget{.max_bytes = kMatchRowBudget}; // the match, extents and version rows of this slice
         std::unordered_map<std::string, DirTally> per_dir;
@@ -494,6 +496,9 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                                     '/')) > fsr::kMaxPositionDepth)
                 return refuse_folder(boundary_folder(dir), fsr::GapCause::depth);
             const std::string full = fsw::walk_detail::join(dir, e.name);
+            // Before the cap and every read of the entry: a hidden name is no match and names no gap.
+            if (in.hide_reserved && leg.reserved_entry(dir, e, reserved))
+                return Emitted::none;
             if (per_dir[dir].matches + made_per_dir[dir] >= kMaxMatchesPerDirectory) {
                 effects.push_back([&, dir] {
                     DirTally& tally = per_dir[dir];
@@ -850,6 +855,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                    .product = req.query.product,
                    .sha256 = req.query.sha256,
                    .make_reserved_check = b.make_reserved_check,
+                   .hide_reserved = req.hide_reserved,
                    .search_root = req.query.root,
                    .walk_root = unit.walk_root,
                    .resume = inner.position,

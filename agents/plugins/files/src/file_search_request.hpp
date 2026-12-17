@@ -152,6 +152,8 @@ struct Request {
     /// (an administrator, a job, a bundle). Set by the execute seam, never parsed from the caller's own
     /// parameters; file_search_start.hpp reads it, the driver never does.
     std::string approval_binding{};
+    /// A name the reserved check refuses is not reported. Set by the execute seam for search_dir.
+    bool hide_reserved{false};
 };
 
 /// The root a request may carry, normalised, or the reason it may not (the POSIX rule).
