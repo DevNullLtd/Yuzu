@@ -856,7 +856,10 @@ a_replay_needs_room_for_the_peers_held_frames() ->
 %% real admissions to the real table; the drain is a deletion two ticks after admission.
 s2_many_agents_replay_under_the_mark() ->
     N = 600,
-    FramesPer = 20,
+    %% A FULL tail per agent (plan v3 row 10, qe-2): 384 frames of 2 KiB, what the reservation
+    %% (384 entries, 768 KiB) is sized for. With the 20 frames of 4 KiB this test used to send,
+    %% a reservation half the size still passed; with these it fails.
+    FramesPer = yuzu_gw_guardian_signal:reserve_entries(),
     application:set_env(yuzu_gw, guardian_hold_max_bytes, 8388608),
     yuzu_gw_guardian_store:delete_table(),
     ok = yuzu_gw_guardian_store:ensure_table(),
@@ -864,7 +867,7 @@ s2_many_agents_replay_under_the_mark() ->
     [session(A) || A <- Agents],
     [ok = yuzu_gw_guardian_store:mark_owed(A, I) || {I, A} <- lists:zip(lists:seq(1, N), Agents)],
     #{max := Max, max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
-    Frame = #{plugin => <<"__guard__">>, payload => binary:copy(<<7>>, 4096)},
+    Frame = #{plugin => <<"__guard__">>, payload => binary:copy(<<7>>, 2048)},
     World = #{max => Max, max_bytes => MaxBytes, frame => Frame, frames_per => FramesPer},
     #{ticks := Ticks, entries := EntriesLoad, bytes := BytesLoad, refused := Refused,
       most := Most} = s2_loop(World, 1000 * ?SEC, 0, yuzu_gw_guardian_signal:new(), [],

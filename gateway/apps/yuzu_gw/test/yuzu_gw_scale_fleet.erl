@@ -113,6 +113,11 @@
 %%   hb_tags         the heartbeat's status_tags (map, default none)
 %%   hb_snapshot     the fleet_snapshot_json bytes (default none)
 %%   hb_snapshot_every  attach the snapshot to every Nth heartbeat (default 1)
+%%   guard_tail      {Frames, Bytes}: what an agent that keeps a copy of its Guardian reports
+%%                   (the agent side of plan v3: the hold and replay signals) does on a
+%%                   `__guard__' command. `hold': it answers `held'. `replay': it sends
+%%                   Frames unsolicited `__guard__' frames of Bytes output bytes, then answers
+%%                   `done'. `none' (the default) answers every command as any other.
 -spec start(map()) -> ok.
 start(Cfg) ->
     {ok, _} = application:ensure_all_started(gun),
@@ -227,11 +232,13 @@ init(Cfg) ->
     persistent_term:put({?MODULE, seq}, atomics:new(1, [{signed, false}])),
     ets:insert(?COUNTERS, [{K, 0} || K <- [commands_received, responses_sent, heartbeats_sent,
                                            heartbeats_not_found, heartbeats_failed,
-                                           connections_lost, subscribe_ended, guardian_sent]]),
+                                           connections_lost, subscribe_ended, guardian_sent,
+                                           guard_holds, guard_replays]]),
     set_config(maps:merge(#{hb_interval_ms => 0, reply_delay_ms => {0, 0}, output_bytes => 1024,
                             backoff_unit_ms => 1000, register_timeout_ms => 30000,
                             reconnect => true, prefix => <<"scale">>, tls => false,
-                            hb_tags => #{}, hb_snapshot => <<>>, hb_snapshot_every => 1},
+                            hb_tags => #{}, hb_snapshot => <<>>, hb_snapshot_every => 1,
+                            guard_tail => none},
                           Cfg)),
     {ok, #{}}.
 
@@ -387,6 +394,33 @@ live(#a{conn = Conn, mref = MRef, sub = Sub, hb = Hb, gen = Gen} = A) ->
             live(A);
         {reply, _OldGen, _CmdId} ->
             live(A);
+        {guard_signal, Gen, CmdId, Action} ->
+            %% hold -> held; replay -> the tail, then done (plan v3 section 9)
+            {Frames, Bytes} = cfg(guard_tail),
+            Answer = case Action of
+                         <<"replay">> ->
+                             Payload = binary:copy(<<"g">>, Bytes),
+                             [begin
+                                  F = #{command_id => <<>>, plugin => <<"__guard__">>,
+                                        status => 'SUCCESS', exit_code => 0, output => Payload},
+                                  ok = gun:data(Conn, Sub, nofin,
+                                                yuzu_grpc_frame:encode(
+                                                  agent_pb:encode_msg(F, 'yuzu.agent.v1.CommandResponse'))),
+                                  bump(guardian_sent)
+                              end || _ <- lists:seq(1, Frames)],
+                             <<"done">>;
+                         _ ->
+                             <<"held">>
+                     end,
+            Done = #{command_id => CmdId, status => 'SUCCESS', exit_code => 0, output => Answer},
+            ok = gun:data(Conn, Sub, nofin,
+                          yuzu_grpc_frame:encode(
+                            agent_pb:encode_msg(Done, 'yuzu.agent.v1.CommandResponse'))),
+            bump(responses_sent),
+            bump(case Answer of <<"done">> -> guard_replays; _ -> guard_holds end),
+            live(A);
+        {guard_signal, _OldGen, _CmdId, _Action} ->
+            live(A);
         {guardian, Count, Bytes} ->
             %% Unsolicited __guard__ frames on the open Subscribe stream: no command id,
             %% as the agent's Guardian engine sends them (yuzu_gw_guardian:intercept/2).
@@ -487,7 +521,12 @@ commands(#a{buf = Buf, gen = Gen} = A) ->
             Cmd = agent_pb:decode_msg(Msg, 'yuzu.agent.v1.CommandRequest'),
             bump(commands_received),
             CmdId = maps:get(command_id, Cmd, <<>>),
-            erlang:send_after(delay(cfg(reply_delay_ms)), self(), {reply, Gen, CmdId}),
+            case {maps:get(plugin, Cmd, <<>>), cfg(guard_tail)} of
+                {<<"__guard__">>, {_, _}} ->
+                    self() ! {guard_signal, Gen, CmdId, maps:get(action, Cmd, <<>>)};
+                _ ->
+                    erlang:send_after(delay(cfg(reply_delay_ms)), self(), {reply, Gen, CmdId})
+            end,
             commands(A#a{buf = Rest});
         {more, Rest} ->
             A#a{buf = Rest};

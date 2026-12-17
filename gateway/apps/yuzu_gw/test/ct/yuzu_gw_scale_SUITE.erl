@@ -59,9 +59,28 @@
 %%%                  frames and sends them when the server answers again. The case
 %%%                  samples the gateway's hold counters every 200 ms with its
 %%%                  upstream process suspended and checks accepted = delivered +
-%%%                  lost (ttl, attempts, rejected, crashed) + held at each sample
-%%%                  (within N: an agent's process can be between its table insert
-%%%                  and its count), exactly at the end, and that nothing was lost
+%%%                  returned (ttl, attempts, poison, crashed) + lost (rejected,
+%%%                  no_custody) + held at each sample (within N: an agent's process
+%%%                  can be between its table insert and its count), exactly at the
+%%%                  end, and that nothing was given up, returned or lost
+%%%
+%%%   guardian_replay_wave
+%%%                  N registered; every one of them is marked owed at once (the state after an
+%%%                  outage that gave the held reports up) and each answers the gateway's hold
+%%%                  with `held' and its replay with a FULL tail, YUZU_GW_SCALE_WAVE_FRAMES (384)
+%%%                  frames of YUZU_GW_SCALE_WAVE_BYTES (16) output bytes, then `done'. The frames are small
+%%%                  on purpose: a Subscribe stream of the harness stops taking data after its
+%%%                  first 64 KiB HTTP/2 window (see the case's comment), so the case checks the
+%%%                  entry half of a full tail at full count; the byte half is in
+%%%                  yuzu_gw_guardian_signal_tests:s2_many_agents_replay_under_the_mark. The gateway
+%%%                  paces the replays by its reservation (plan v3 3.3). Checks: every agent
+%%%                  replayed and nothing is owed or held at the end; no report was refused or
+%%%                  given up; and at no sample did the hold pass half of its limits (one
+%%%                  address's share, when that is less): the reservation of a full tail is
+%%%                  what keeps the wave inside them, so an under-counted one shows here.
+%%%                  Estimates for the budget: a few agents per second under the 8 MiB floor,
+%%%                  about 33 per second at the default 256 MiB (plan v3 perf-3, measured
+%%%                  before the per-address share)
 %%%
 %%% "Since the kill", "after the marker": decided on the node that recorded the
 %%% events, never by comparing timestamps taken on different nodes. Each node's
@@ -147,7 +166,7 @@
 %%%===================================================================
 
 cases() -> [ramp, storm, server_crash, gateway_crash, planned_stop, fanout, upstream_conn_loss,
-            owner_kill, unacknowledged, guardian_burst].
+            owner_kill, unacknowledged, guardian_burst, guardian_replay_wave].
 
 all() ->
     case os:getenv("YUZU_GW_SCALE_GATE") of
@@ -772,6 +791,58 @@ guardian_burst(Config) ->
           breaker_transitions => Opens,
           settle => Settle},
     finish(guardian_burst, Config, R).
+
+%% @doc Every agent owed at once, then replayed in full tails, by the gateway's own pacing.
+%% Open (reported in plan v3 row 10): with frames big enough to pass 64 KiB on one stream
+%% (YUZU_GW_SCALE_WAVE_BYTES=1536 with 100 frames) a harness stream delivers its first window
+%% and nothing after it, the gateway holds nothing, and the replay is never answered. The
+%% gateway's wire tests pass at three windows with the margin off, so the cause is not yet
+%% located (the harness's gun client, or something Subscribe-specific).
+guardian_replay_wave(Config) ->
+    N = ?config(n, Config),
+    Frames = env_int("YUZU_GW_SCALE_WAVE_FRAMES", 384),
+    Bytes = env_int("YUZU_GW_SCALE_WAVE_BYTES", 16),
+    Pre = setup_registered(Config),
+    %% a fast server: the case measures the gateway's pacing, and 5,000 full tails are about 1.9
+    %% million forwards, which a server that takes 20 to 60 ms each (guardian_burst's) delivers
+    %% at about 1,200 a second, so the wave would take half an hour
+    set_upstream(Config, #{guardian_latency_ms => range_env("YUZU_GW_SCALE_WAVE_LATENCY_MS", {1, 2})}),
+    ok = load_call(Config, set_config, [#{guard_tail => {Frames, Bytes}}]),
+    Owed = probe_call(Config, owe_all, [<<"127.0.0.1">>]),
+    T0 = erlang:monotonic_time(millisecond),
+    %% a pace of 1 agent per second is possible at the smallest budget, so the cap is a bound on
+    %% a stuck run, not an estimate
+    Cap = env_int("YUZU_GW_SCALE_WAVE_CAP_MS", 20 * 60000),
+    {Drained, Samples} =
+        wait_until(fun() ->
+                           S = probe_call(Config, owed_sample, []),
+                           Acc = case get(wave_samples) of undefined -> []; L -> L end,
+                           put(wave_samples, [S | Acc]),
+                           {maps:get(owed, S) =:= 0 andalso maps:get(asked, S) =:= 0
+                            andalso maps:get(held, S) =:= 0,
+                            lists:reverse([S | Acc])}
+                   end, Cap, 500),
+    erase(wave_samples),
+    Elapsed = erlang:monotonic_time(millisecond) - T0,
+    Final = probe_call(Config, owed_sample, []),
+    Fleet = load_call(Config, counters, []),
+    Settle = settle(Config),
+    R = #{setup => Pre,
+          wave => #{agents => N, owed => Owed, frames_per_agent => Frames, bytes_per_frame => Bytes,
+                    elapsed_ms => Elapsed, agents_per_second => N * 1000 / max(1, Elapsed),
+                    samples => length(Samples), drained => Drained,
+                    peak_held => lists:max([maps:get(held, S) || S <- Samples]),
+                    peak_held_bytes => lists:max([maps:get(held_bytes, S) || S <- Samples]),
+                    peak_asked => lists:max([maps:get(asked, S) || S <- Samples]),
+                    bound_entries => maps:get(bound_entries, Final),
+                    bound_bytes => maps:get(bound_bytes, Final),
+                    max_bytes => maps:get(max_bytes, Final),
+                    holds_answered => maps:get(guard_holds, Fleet),
+                    replays_answered => maps:get(guard_replays, Fleet),
+                    frames_sent => maps:get(guardian_sent, Fleet),
+                    final => Final,
+                    refused_or_given_up => maps:get(returned, Final) + maps:get(lost, Final)}},
+    finish(guardian_replay_wave, Config, R#{settle => Settle}).
 
 %%%===================================================================
 %%% Idle memory per connection (on demand; not in all/0)
@@ -1553,6 +1624,31 @@ invariants(unacknowledged, R) ->
      inv(breaker_stayed_closed, maps:get(open, maps:get(breaker_transitions, R)) =:= 0,
          "refused notices did not open the circuit breaker")]
     ++ registration_invariants(R);
+invariants(guardian_replay_wave, R) ->
+    #{wave := W} = R,
+    [inv(every_agent_owed, maps:get(owed, W) =:= maps:get(agents, W),
+         "every registered agent was marked owed"),
+     inv(every_agent_replayed, maps:get(replays_answered, W) >= maps:get(agents, W),
+         "every agent was replayed and answered it"),
+     inv(wave_drained, maps:get(drained, W),
+         "nothing was owed, asked or held at the end, within the cap"),
+     inv(nothing_refused_or_given_up, maps:get(refused_or_given_up, W) =:= 0,
+         "no report was refused at admission or given up (no peer_full, agent_full, queue_full, "
+         "bytes_full and no lost reason)"),
+     %% The reservation arithmetic: a replay reserves a full tail, 384 entries and 768 KiB. Written
+     %% as literals, not read from yuzu_gw_guardian_constants, so a smaller reservation in the
+     %% gateway (the agent's tail is what it is) fails here. A mutant that halved the byte
+     %% reservation let 156 replays out at once with the small frames of this case and still passed
+     %% every other check.
+     inv(replays_within_the_reservation,
+         maps:get(peak_asked, W) =< min(maps:get(bound_bytes, W) div 786432,
+                                        maps:get(bound_entries, W) div 384),
+         "no more replays were out at once than the bounds hold full tails of 384 entries and 768 KiB"),
+     inv(hold_stayed_inside_its_bounds,
+         maps:get(peak_held, W) =< maps:get(bound_entries, W)
+         andalso maps:get(peak_held_bytes, W) =< maps:get(bound_bytes, W),
+         "at no sample did the hold pass half of its entry and byte limits, or one address's "
+         "share when that is less: a full tail's reservation is what keeps the wave inside")];
 invariants(guardian_burst, R) ->
     #{guardian := G} = R,
     %% The preconditions first: without them the checks below prove nothing.

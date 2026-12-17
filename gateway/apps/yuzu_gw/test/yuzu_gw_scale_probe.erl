@@ -27,7 +27,7 @@
 -export([kill_owners/1, owner_events/1]).
 %% The Guardian hold's counters and table, read with the upstream suspended
 %% (guardian_burst of yuzu_gw_scale_SUITE).
--export([guardian_sample/0]).
+-export([guardian_sample/0, owe_all/1, owed_sample/0]).
 -export([log/2]).  %% logger handler callback
 %% The upstream as the gateway's own telemetry sees it (upstream_trace/0).
 -export([upstream_trace/0, upstream_trace_reset/0, handle_event/4]).
@@ -114,6 +114,57 @@ guardian_sample() ->
     after
         ok = sys:resume(Pid)
     end.
+
+%% @doc Mark every agent this node holds a session for as owed (the state a gateway is in after
+%% an upstream outage that gave its held reports up: guardian_replay_wave of
+%% yuzu_gw_scale_SUITE), with the peer address the session reports. Returns how many.
+-spec owe_all(binary()) -> non_neg_integer().
+owe_all(Peer) ->
+    Now = erlang:monotonic_time(millisecond),
+    lists:foldl(fun(Id, N) ->
+                        case yuzu_gw_registry:lookup_local_session(Id) of
+                            {ok, {_Pid, Session}} ->
+                                ok = yuzu_gw_guardian_store:mark_owed(
+                                       Id, #{session => Session, peer => Peer, from => session}, Now),
+                                N + 1;
+                            _ ->
+                                N
+                        end
+                end, 0, yuzu_gw_registry:all_agents()).
+
+%% @doc The replay wave as the gateway sees it, read without stopping anything: the hold's
+%% counts, the owed rows by state, the reservations and the counters that say a report was
+%% refused or given up.
+-spec owed_sample() -> map().
+owed_sample() ->
+    C = fun(Name, Labels) ->
+            case prometheus_counter:value(Name, Labels) of
+                undefined -> 0;
+                V -> V
+            end
+        end,
+    #{count := Held, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
+    #{max := Max, max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
+    %% The most the hold may take: half of each limit, and one address's share when that is less
+    %% (every simulated agent connects from the one loopback address).
+    {BoundEntries, BoundBytes} =
+        case yuzu_gw_guardian_store:peer_limits() of
+            off                                  -> {Max div 2, MaxBytes div 2};
+            #{entries := PE, bytes := PB}        -> {min(Max div 2, PE), min(MaxBytes div 2, PB)}
+        end,
+    #{held => Held, held_bytes => Bytes, max => Max, max_bytes => MaxBytes,
+      bound_entries => BoundEntries, bound_bytes => BoundBytes,
+      owed => yuzu_gw_guardian_store:owed_count(),
+      asked => yuzu_gw_guardian_store:asked_count(),
+      unanswered => yuzu_gw_guardian_store:unanswered_count(),
+      accepted => C(yuzu_gw_guardian_forward_accepted_total, []),
+      delivered => C(yuzu_gw_guardian_forward_delivered_total, []),
+      dropped => lists:sum([C(yuzu_gw_guardian_forward_dropped_total, [R])
+                            || R <- [<<"circuit_open">>, <<"at_capacity">>]]),
+      lost => lists:sum([C(yuzu_gw_guardian_forward_lost_total, [atom_to_binary(R)])
+                         || R <- yuzu_gw_guardian:lost_reasons()]),
+      returned => lists:sum([C(yuzu_gw_guardian_forward_returned_total, [atom_to_binary(R)])
+                             || R <- yuzu_gw_guardian:returned_reasons()])}.
 
 %% @doc Kill (exit kill: no terminate, no cleanup) the owner process of each
 %% agent id this node routes, as an untrappable crash would. Returns the
