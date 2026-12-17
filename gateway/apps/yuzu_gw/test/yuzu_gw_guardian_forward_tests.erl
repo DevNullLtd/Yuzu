@@ -85,7 +85,7 @@ guardian_forward_test_() ->
        {timeout, 60, fun mass_invalid_argument_is_a_server_fault/0}},
       {"R4 hardening (a): a few agents with bad reports among many active ones never trip the brake: 3 hostile agents among 20 delivering ones are each lost{rejected}, the gate stays open",
        {timeout, 60, fun a_few_bad_agents_among_many_do_not_trip_the_brake/0}},
-      {"R4 hardening (b): one delivery releases the brake, and the agents that tripped it do not trip it again by answering INVALID_ARGUMENT once more",
+      {"R4 hardening (b): a delivery by an agent that was not rejecting does not release the brake; the rejecting agents recovering across the fraction does, and they do not trip it again by answering INVALID_ARGUMENT once more",
        {timeout, 60, fun a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it/0}},
       {"R4 hardening (c): an agent's reports are returned as server_rejecting at most three times while the brake holds, then lost{rejected}",
        {timeout, 60, fun a_report_is_returned_at_most_three_times/0}},
@@ -956,10 +956,14 @@ mass_invalid_argument_is_a_server_fault() ->
             ?assertEqual(server_rejecting, lists:last([none | drain_gate_reasons()])),
             ?assertEqual(1, length(Replays1)),
             ?assertEqual([], [A || {A, replay, _} <- tick_signals()]),
-            %% a Guardian forward is delivered: the server accepts again, the gate opens
+            %% an agent that was not rejecting delivers: the gate stays a probe
             behave(fun(_, _, _) -> acked() end),
             fwd(agent(5), 6),
             await(fun() -> c(forward_delivered) =:= 1 end),
+            ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+            %% the rejecting agents are delivered (three of the four): the server accepts again
+            [fwd(agent(I), 60 + I) || I <- [1, 2, 3]],
+            await(fun() -> c(forward_delivered) =:= 4 end),
             up_set(glast_ok_ms, now_ms()),
             _ = drain_gate_reasons(),
             Replays2 = [A || {A, replay, _} <- tick_signals()],
@@ -996,9 +1000,10 @@ a_few_bad_agents_among_many_do_not_trip_the_brake() ->
         assert_balanced()
     end).
 
-%% R4 hardening (b): the brake trips (no agent delivered: all three are the whole active set), one
-%% delivery releases it, and the same three agents answering INVALID_ARGUMENT again are not three
-%% new agents: lost{rejected}. Three agents that were not in the first burst trip it again.
+%% R4 hardening (b): the brake trips (no agent delivered: all three are the whole active set); a
+%% delivery by an agent that was not rejecting releases nothing; the three rejecting agents delivering
+%% (the minimum, and all of them) release it; they are then spent, so answering INVALID_ARGUMENT again
+%% is lost{rejected}, and three new agents trip it once more.
 a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it() ->
     Agents = [agent(I) || I <- lists:seq(1, 8)],
     with_spy_sessions(Agents, fun() ->
@@ -1007,11 +1012,16 @@ a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it() ->
         [fwd(agent(I), I) || I <- [1, 2, 3]],
         await(fun() -> c(forward_returned, server_rejecting) =:= 1 end),
         ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+        %% an unrelated agent delivers: nothing is released
         behave(fun(_, _, _) -> acked() end),
         fwd(agent(8), 8),
         await(fun() -> c(forward_delivered) =:= 1 end),
+        ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+        %% the rejecting agents recover
+        [fwd(agent(I), 30 + I) || I <- [1, 2, 3]],
+        await(fun() -> c(forward_delivered) =:= 4 end),
         ?assertEqual(false, yuzu_gw_guardian_brake:latched(up_get(ginval))),
-        %% the same three, again: not new agents
+        %% the same three, again: spent, not new agents
         behave(Invalid),
         Lost0 = c(forward_lost, rejected),
         [fwd(agent(I), 10 + I) || I <- [1, 2, 3]],
@@ -2620,7 +2630,8 @@ the_gate_reason_is_reported_from_the_same_reading() ->
                           up_set(gdeliv, [{now_ms() - 6000, agent(7)}]),
                           up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}) end},
                      {open, [replay], fun() -> Healthy(),
-                          up_set(ginval, yuzu_gw_guardian_brake:answer_delivered(agent(7), now_ms(), latched_mem())),
+                          up_set(ginval, lists:foldl(fun(A, M) -> yuzu_gw_guardian_brake:answer_delivered(A, now_ms(), M) end,
+                                                      latched_mem(), [agent(91), agent(92), agent(93)])),
                           up_set(gdeliv, [{now_ms() - 1000, agent(7)}]) end},
                      {breaker, [hold], fun() -> Healthy(), up_set(cb_state, open),
                           up_set(ginval, latched_mem()) end}],

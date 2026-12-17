@@ -16,8 +16,15 @@
 %%%   until released, but one agent's reports are returned at most `invalid_returns_per_agent'
 %%%   times; the next is `rejected' (lost), so a report the server keeps rejecting cannot be
 %%%   returned and replayed for ever.</li>
-%%% <li>RELEASE: any delivered Guardian forward. The agents that tripped it stay known: they are
-%%%   not new agents when they answer again, so it trips once more only for new ones.</li>
+%%% <li>RELEASE: only by the agents that were rejecting. An agent that delivers while it holds, and
+%%%   was one of the rejecting, has recovered (and is then `spent' for the window: its later
+%%%   INVALID_ARGUMENT answers neither count nor refresh the entry, so it can count again once the
+%%%   entry has aged out). A delivery by any other agent changes nothing. It releases when the
+%%%   recovered are at least `invalid_burst_agents' and at least `invalid_burst_fraction' of the
+%%%   agents that were rejecting, mirroring the trip; or when no rejecting agent is left in the
+%%%   window (all aged out), so a latch whose agents went quiet or were lost cannot stand for ever.
+%%%   Agents still rejecting stay counted, so a server that still rejects trips it again at the
+%%%   next answer.</li>
 %%% </ul>
 %%%
 %%% The window is two generations of `invalid_burst_ms' each: an answer counts for between one and
@@ -38,14 +45,15 @@
 -type mem() :: #{gen := undefined | integer(),   %% when the current generation began
                  act := gens(),                  %% agents whose forward got an answer
                  rej := gens(),                  %% agents answered INVALID_ARGUMENT
-                 spent := gens(),                %% agents that were in a burst already released
+                 spent := gens(),                %% rejecting agents that have recovered (delivered) from a burst
+                 rec := #{term() => true},       %% rejecting agents that have delivered since the trip
                  latched := boolean(),
                  ret := #{term() => pos_integer()}}.  %% server_rejecting returns, per agent
 
 -spec new() -> mem().
 new() ->
     #{gen => undefined, act => {#{}, #{}}, rej => {#{}, #{}}, spent => {#{}, #{}},
-      latched => false, ret => #{}}.
+      rec => #{}, latched => false, ret => #{}}.
 
 %% @doc Whether the brake holds: the replay gate is a probe while it does.
 -spec latched(mem()) -> boolean().
@@ -57,35 +65,46 @@ latched(#{latched := Latched}) -> Latched.
 answer_invalid(AgentId, Now, Mem0) ->
     #{act := Act, rej := Rej, spent := Spent, latched := WasLatched} = Mem = rotate(Now, Mem0),
     Act1 = put_gen(AgentId, Act),
-    %% an agent of a burst that was released is not a new one
-    {Rej1, Spent1} = case in_gens(AgentId, Spent) of
-                         true  -> {Rej, put_gen(AgentId, Spent)};
-                         false -> {put_gen(AgentId, Rej), Spent}
-                     end,
+    %% an agent that recovered from a burst is neither counted nor refreshed until it ages out
+    Rej1 = case in_gens(AgentId, Spent) of
+               true  -> Rej;
+               false -> put_gen(AgentId, Rej)
+           end,
     Latched = WasLatched orelse trips(size_gens(Rej1), size_gens(Act1)),
-    Mem1 = Mem#{act := Act1, rej := Rej1, spent := Spent1, latched := Latched},
-    case Latched of
-        false -> {rejected, Mem1};
-        true  -> returned(AgentId, Mem1)
+    Mem1 = Mem#{act := Act1, rej := Rej1, latched := Latched},
+    case {WasLatched, Latched} of
+        {false, false} -> {rejected, Mem1};
+        {false, true}  -> returned(AgentId, Mem1#{rec := #{}});
+        {true, true}   -> returned(AgentId, Mem1)
     end.
 
-%% @doc AgentId's forward was delivered at Now: any delivery releases the brake.
+%% @doc AgentId's forward was delivered at Now. It only matters while the brake holds, and then
+%% only when AgentId was one of the rejecting agents: it has recovered.
 -spec answer_delivered(term(), integer(), mem()) -> mem().
 answer_delivered(AgentId, Now, Mem0) ->
-    #{act := Act, latched := Latched} = Mem = rotate(Now, Mem0),
+    #{act := Act} = Mem = rotate(Now, Mem0),
     Mem1 = Mem#{act := put_gen(AgentId, Act)},
-    case Latched of
-        true  -> release(Mem1);
-        false -> Mem1
-    end.
+    maybe_release(recover(AgentId, Mem1)).
 
-%% The agents that tripped it become `spent' (a pass over them, once per release), and the counts
-%% start again.
-release(#{rej := {RC, RP}, spent := {SC, SP}} = Mem) ->
-    Moved = maps:merge(RC, RP),
-    Mem#{rej := {#{}, #{}},
-         spent := {maps:merge(SC, Moved), maps:without(maps:keys(Moved), SP)},
-         latched := false, ret := #{}}.
+recover(AgentId, #{latched := true, rej := Rej, spent := Spent, rec := Rec, ret := Ret} = Mem) ->
+    case in_gens(AgentId, Rej) of
+        true  -> Mem#{rej := drop_gen(AgentId, Rej), spent := put_gen(AgentId, Spent),
+                      rec := Rec#{AgentId => true}, ret := maps:remove(AgentId, Ret)};
+        false -> Mem
+    end;
+recover(_AgentId, Mem) ->
+    Mem.
+
+%% Released: the recovered are enough of the rejecting, or none is left in the window.
+maybe_release(#{latched := true, rej := Rej, rec := Rec} = Mem) ->
+    Recovered = map_size(Rec),
+    Rejecting = size_gens(Rej),
+    case Rejecting =:= 0 orelse trips(Recovered, Recovered + Rejecting) of
+        true  -> Mem#{latched := false, ret := #{}, rec := #{}};
+        false -> Mem
+    end;
+maybe_release(Mem) ->
+    Mem.
 
 returned(AgentId, #{ret := Ret} = Mem) ->
     Cap = yuzu_gw_guardian_constants:invalid_returns_per_agent(),
@@ -116,6 +135,8 @@ rotate(Now, #{gen := Gen} = Mem) ->
 
 shift(#{act := {AC, _}, rej := {RC, _}, spent := {SC, _}} = Mem) ->
     Mem#{act := {#{}, AC}, rej := {#{}, RC}, spent := {#{}, SC}}.
+
+drop_gen(AgentId, {Cur, Prev}) -> {maps:remove(AgentId, Cur), maps:remove(AgentId, Prev)}.
 
 put_gen(AgentId, {Cur, Prev}) -> {Cur#{AgentId => true}, maps:remove(AgentId, Prev)}.
 

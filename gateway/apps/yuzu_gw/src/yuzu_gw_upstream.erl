@@ -4649,7 +4649,7 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
 %% yuzu_gw_guardian_brake: a quarter of the agents answered in the window, three at least): then the
 %% report is returned and its agent owed (reason `server_rejecting', at most three times for one
 %% agent), so a server that rejects valid reports retires none of them, and the replay gate is a
-%% probe until a Guardian forward is delivered. The reports lost before the trip were each refused
+%% probe until the rejecting agents deliver again (a quarter of them, three at least). The reports lost before the trip were each refused
 %% on their own and are counted lost{rejected}: the verdict is not held back.
 guardian_rejected(AgentId, Seq, {error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _}}, Now,
                   #state{ginval = Mem} = State) ->
@@ -4660,8 +4660,8 @@ guardian_rejected(AgentId, Seq, {error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _}},
             yuzu_gw_safe_call:warn_limited(guardian_invalid_argument_burst,
                 "The server answered INVALID_ARGUMENT to Guardian forwards of ~b or more agents "
                 "and of a large share of those answered within ~b s: read as a server fault; the reports "
-                "are returned and their agents owed, and replays are probed one at a time until a "
-                "forward is delivered",
+                "are returned and their agents owed, and replays are probed one at a time until the "
+                "rejected agents deliver again",
                 [yuzu_gw_guardian_constants:invalid_burst_agents(),
                  yuzu_gw_guardian_constants:invalid_burst_ms() div 1000]),
             guardian_lost(AgentId, Seq, server_rejecting, State1);
@@ -5029,7 +5029,7 @@ guardian_signal_tick(#state{gsig = Sig} = State) ->
 %%      others deliver around (strong) or the only failing agent (weak) is that agent's own fault
 %%      and does not shut the gate for the node (perf-1, UP-28);
 %%   5. the server is not rejecting reports as invalid for several agents (the brake,
-%%      guardian_rejecting/1), until a Guardian forward is delivered after it.
+%%      guardian_rejecting/1), until the agents it rejected deliver again.
 %% When only condition 4 or 5 fails the gate is `probe': one replay in 30 s, so two failing agents on
 %% a quiet node cannot hold it shut by themselves (the probe's own delivery turns their heads
 %% strong) and a server that rejects every report is asked by one agent at a time. A rejecting

@@ -57,28 +57,74 @@ the_minimum_holds_at_a_full_fraction_test() ->
     ?assertEqual([rejected, rejected], V),
     ?assertNot(yuzu_gw_guardian_brake:latched(M)).
 
-%% (b) any delivery releases it; the agents that tripped it are not new agents when they answer
-%% again, and three new ones trip it once more.
-a_delivery_releases_and_the_same_agents_do_not_relatch_test() ->
-    {_, M0} = inval(ids(a, 1, 3), 0, yuzu_gw_guardian_brake:new()),
+%% (b) a delivery by an agent that was not rejecting releases nothing, however many of them deliver;
+%% only the rejecting agents recovering do, and only once they are the minimum and the fraction.
+an_unrelated_delivery_does_not_release_test() ->
+    {_, M0} = inval(ids(a, 1, 5), 0, yuzu_gw_guardian_brake:new()),
     ?assert(yuzu_gw_guardian_brake:latched(M0)),
-    M1 = yuzu_gw_guardian_brake:answer_delivered(z, 1000, M0),
+    M1 = deliver(ids(z, 1, 30), 100, M0),
+    ?assert(yuzu_gw_guardian_brake:latched(M1)),
+    %% two of the five rejecting recover: under the minimum
+    M2 = deliver(ids(a, 1, 2), 200, M1),
+    ?assert(yuzu_gw_guardian_brake:latched(M2)),
+    %% the third: 3 recovered of 5 rejecting, at least three and over a quarter
+    M3 = deliver(ids(a, 3, 3), 300, M2),
+    ?assertNot(yuzu_gw_guardian_brake:latched(M3)).
+
+%% The recovered share mirrors the trip: 40 rejecting agents need ten of them back, not nine.
+recovery_needs_the_fraction_test() ->
+    {_, M0} = inval(ids(a, 1, 40), 0, yuzu_gw_guardian_brake:new()),
+    ?assert(yuzu_gw_guardian_brake:latched(M0)),
+    M1 = deliver(ids(a, 1, 9), 100, M0),
+    ?assert(yuzu_gw_guardian_brake:latched(M1)),
+    M2 = deliver(ids(a, 10, 10), 200, M1),
+    ?assertNot(yuzu_gw_guardian_brake:latched(M2)).
+
+%% A delivery that is not tripped changes nothing about the count of rejecting agents, and an agent
+%% that delivered before it was rejecting is no recovery.
+a_delivery_when_idle_keeps_the_count_test() ->
+    {_, M0} = inval(ids(a, 1, 2), 0, yuzu_gw_guardian_brake:new()),
+    M1 = deliver([z, {a, 1}], 500, M0),
+    %% 3 rejecting of 4 answered (a1 stays counted)
+    {V, M2} = inval(ids(a, 3, 3), 1000, M1),
+    ?assertEqual([server_rejecting], V),
+    ?assert(yuzu_gw_guardian_brake:latched(M2)).
+
+%% An agent that recovered is spent: its INVALID_ARGUMENT answers do not count and do not refresh
+%% the entry, so after the entry has aged out the same agents trip it again.
+recovered_agents_count_again_once_they_age_out_test() ->
+    {_, M0} = inval(ids(a, 1, 3), 0, yuzu_gw_guardian_brake:new()),
+    M1 = deliver(ids(a, 1, 3), 10, M0),
     ?assertNot(yuzu_gw_guardian_brake:latched(M1)),
-    {V1, M2} = inval(ids(a, 1, 3), 2000, M1),
+    %% not counted, and not refreshed: the entries made at 10 are one generation old at 100000
+    {V1, M2} = inval(ids(a, 1, 3), ?W + 40000, M1),
     ?assertEqual([rejected, rejected, rejected], V1),
     ?assertNot(yuzu_gw_guardian_brake:latched(M2)),
-    %% three others: 3 of the 7 agents answered (a1 a2 a3 z b1 b2 b3), over the quarter
-    {V2, M3} = inval(ids(b, 1, 3), 3000, M2),
+    %% 65 s on, a rotation has dropped them: three counts, and a burst
+    {V2, M3} = inval(ids(a, 1, 3), 2 * ?W + 45000, M2),
     ?assertEqual([rejected, rejected, server_rejecting], V2),
     ?assert(yuzu_gw_guardian_brake:latched(M3)).
 
-%% A delivery while it is not tripped changes nothing about the count of rejecting agents.
-a_delivery_when_idle_keeps_the_count_test() ->
-    {_, M0} = inval(ids(a, 1, 2), 0, yuzu_gw_guardian_brake:new()),
-    M1 = yuzu_gw_guardian_brake:answer_delivered(z, 500, M0),
-    %% 3 rejecting of 4 answered
-    {V, _} = inval(ids(a, 3, 3), 1000, M1),
-    ?assertEqual([server_rejecting], V).
+%% Agents still rejecting stay counted across a release, so a server that still rejects trips it
+%% again at the next answer (and a recovered agent is exempt).
+a_release_keeps_the_agents_still_rejecting_test() ->
+    {_, M0} = inval(ids(a, 1, 4), 0, yuzu_gw_guardian_brake:new()),
+    M1 = deliver(ids(a, 1, 3), 10, M0),
+    ?assertNot(yuzu_gw_guardian_brake:latched(M1)),
+    {V, M2} = inval([{a, 4}], 20, M1),
+    ?assertEqual([rejected], V),
+    ?assertNot(yuzu_gw_guardian_brake:latched(M2)),
+    %% new agents with a4 are three
+    {V2, M3} = inval(ids(b, 1, 2), 30, M2),
+    ?assertEqual([rejected, server_rejecting], V2),
+    ?assert(yuzu_gw_guardian_brake:latched(M3)).
+
+%% A latch whose rejecting agents have all aged out (none left to recover) is released by the next
+%% delivery of anyone, so it cannot stand for ever.
+an_emptied_latch_is_released_test() ->
+    {_, M0} = inval(ids(a, 1, 3), 0, yuzu_gw_guardian_brake:new()),
+    M1 = deliver([z], 10 * ?W, M0),
+    ?assertNot(yuzu_gw_guardian_brake:latched(M1)).
 
 %% (c) while it holds, one agent is returned three times and then lost; another agent is not
 %% affected, and the cap holds for any number of further reports.
@@ -94,10 +140,12 @@ the_per_agent_cap_test() ->
 a_release_clears_the_counts_test() ->
     {_, M0} = inval(ids(a, 1, 3), 0, yuzu_gw_guardian_brake:new()),
     {_, M1} = inval(lists:duplicate(5, {a, 4}), 10, M0),
-    M2 = yuzu_gw_guardian_brake:answer_delivered(z, 20, M1),
+    M2 = deliver(ids(a, 1, 4), 20, M1),
+    ?assertNot(yuzu_gw_guardian_brake:latched(M2)),
     {_, M3} = inval(ids(c, 1, 3), 30, M2),
     ?assert(yuzu_gw_guardian_brake:latched(M3)),
-    {V, _} = inval([{a, 4}], 40, M3),
+    %% a4 recovered above: it is spent, so its answer counts for nothing but is still returned
+    {V, _} = inval([{c, 1}], 40, M3),
     ?assertEqual([server_rejecting], V).
 
 %% The window is kept in two generations of one window each, so evidence counts for between one
