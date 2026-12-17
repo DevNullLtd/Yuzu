@@ -55,7 +55,9 @@ inline Subject subject_of(const yuzu::shared::ProcessDetail& row, std::int64_t n
     out.pid = row.pid;
     if (!is_unidentified(row))
         out.name = row.name;
-    if (row.start_unix_ms)
+    // A start later than now is a clock that stepped: the row shows age 0, which is no age to
+    // filter on.
+    if (row.start_unix_ms && *row.start_unix_ms <= now_unix_ms)
         out.age_seconds = age_seconds_of(*row.start_unix_ms, now_unix_ms);
     return out;
 }

@@ -130,6 +130,25 @@ TEST_CASE("processes detail answer: ids are looked up once each, for the rows th
           std::vector<std::string>{"502", "501"});
 }
 
+TEST_CASE("processes detail answer: a start time later than now has no age to filter on",
+          "[processes]") {
+    const auto ahead = listing({process(10, "a", 501, kNow + 3'600'000)});
+    pd::Filters filters;
+    filters.min_age = 60;
+    const auto filtered = answer(ahead, {}, filters);
+    REQUIRE(filtered.rows.size() == 1);
+    CHECK(filtered.provenance == "processes:detail:filter_unevaluated");
+
+    const auto shown = answer(ahead, {named("alice")});
+    CHECK(has(shown.rows.at(0), "|" + std::to_string(kNow + 3'600'000) + "|0|"));
+    CHECK(shown.provenance.empty());
+
+    // A start at now is an age of 0, which the filter rules out.
+    const auto young = answer(listing({process(10, "a", 501, kNow)}), {}, filters);
+    CHECK(young.provenance.empty());
+    CHECK(young.rows.back().ends_with("|complete||1|0|0|0|0|0|0|0|0"));
+}
+
 TEST_CASE("processes detail answer: an account with no name leaves the answer complete",
           "[processes]") {
     const auto out = answer(listing({process(10, "a", 777)}), {unnamed(AccountNameCause::not_found)});
