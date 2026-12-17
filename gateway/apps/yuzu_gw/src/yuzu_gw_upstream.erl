@@ -551,7 +551,7 @@
          notify_stream_status/5,
          notify_settled/4,
          reregister_session/3,
-         forward_guardian_message/2,
+         forward_guardian_message/2, forward_guardian_message/3,
          replay_sessions/1,
          replay_sessions/2,
          circuit_state/0]).
@@ -1212,14 +1212,22 @@ reregister_session(RegisterReq, SessionId, Opts) when is_binary(SessionId), Sess
 %% bound stream identity) and is NEVER taken from the forwarded frame.
 -spec forward_guardian_message(binary(), map()) -> ok.
 forward_guardian_message(AgentId, ResponseFrame) ->
-    case yuzu_gw_guardian_store:admit(AgentId, ResponseFrame) of
+    forward_guardian_message(AgentId, ResponseFrame, #{}).
+
+%% @doc forward_guardian_message/2 for a session that stamps its own session id and peer
+%% address on the held entry (`#{session => Id, peer => Addr}'); a refusal at admission is
+%% the session's own give-up and marks the agent for that session.
+-spec forward_guardian_message(binary(), map(), yuzu_gw_guardian_store:origin()) -> ok.
+forward_guardian_message(AgentId, ResponseFrame, Origin) ->
+    case yuzu_gw_guardian_store:admit(AgentId, ResponseFrame, Origin,
+                                      erlang:monotonic_time(millisecond)) of
         {ok, Seq} ->
             %% Counted before the wake-up, so accepted is never behind delivered.
             telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
             gen_server:cast(?SERVER, {guardian_wake, Seq, AgentId});
         {error, Reason} ->
             log_guardian_refusal(AgentId, Reason),
-            yuzu_gw_guardian:give_up(AgentId, Reason)
+            yuzu_gw_guardian:give_up(AgentId, Reason, 1, Origin#{from => session})
     end.
 
 %% A frame over the size cap is a fault of that agent's build or a hostile peer, so
@@ -4750,8 +4758,17 @@ guardian_leave(AgentId, Seq, Outcome, #state{gq = Q, gfails = Fails, gfirst = Fi
 
 %% The same, counted lost with Reason.
 guardian_lost(AgentId, Seq, Reason, State) ->
-    ok = yuzu_gw_guardian:give_up(AgentId, Reason),
+    ok = yuzu_gw_guardian:give_up(AgentId, Reason, 1, entry_origin(Seq)),
     guardian_leave(AgentId, Seq, retired, State).
+
+%% Where the entry Seq came from (its session and peer, stamped at admission), read before
+%% the entry is deleted: the give-up that follows names them. An entry that is gone has no
+%% origin, which marks nobody's session in particular.
+entry_origin(Seq) ->
+    case yuzu_gw_guardian_store:origin(Seq) of
+        {ok, Origin} -> Origin#{from => upstream};
+        gone         -> #{from => upstream}
+    end.
 
 %%%-------------------------------------------------------------------
 %%% RETENTION REASONING (docs/clock-guarded-retention.md, parts 1 to 7)
@@ -4842,8 +4859,9 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = Firs
                         in_flight ->
                             {done, State};
                         {ok, Q2} ->
+                            Origin = entry_origin(Seq),
                             ok = yuzu_gw_guardian_store:delete(Seq),
-                            ok = yuzu_gw_guardian:give_up(AgentId, ttl),
+                            ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Origin),
                             State1 = State#state{gq = Q2, gfails = maps:remove(Seq, Fails),
                                                  gfirst = maps:remove(Seq, First),
                                                  gweak = maps:remove(Seq, Weak)},
@@ -4867,13 +4885,16 @@ recover_guardian(#state{gq = Q0} = State) ->
               end,
     {Q, Recovered, Lost} =
         lists:foldl(
-          fun(#{seq := Seq, agent := AgentId, attempts := Attempts0, in_flight := InFlight},
+          fun(#{seq := Seq, agent := AgentId, attempts := Attempts0, in_flight := InFlight} = Entry,
               {QAcc, R, L}) ->
                   Attempts = case InFlight of true -> Attempts0 + 1; false -> Attempts0 end,
                   case InFlight andalso Attempts >= ?GUARDIAN_CRASH_LIMIT of
                       true ->
                           ok = yuzu_gw_guardian_store:delete(Seq),
-                          ok = yuzu_gw_guardian:give_up(AgentId, crashed),
+                          ok = yuzu_gw_guardian:give_up(AgentId, crashed, 1,
+                                                        #{session => maps:get(session, Entry),
+                                                          peer => maps:get(peer, Entry),
+                                                          from => upstream}),
                           {QAcc, R, L + 1};
                       false ->
                           _ = yuzu_gw_guardian_store:release(Seq, Attempts),

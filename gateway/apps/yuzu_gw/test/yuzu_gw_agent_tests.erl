@@ -97,6 +97,14 @@ agent_test_() ->
        fun session_end_clears_the_owed_row/0},
       {"plan 3.2: a superseded session ending later does not clear the row of the live session",
        fun superseded_session_end_keeps_the_new_rows/0},
+      {"plan v3 15a: a signal for another session's row deletes that row and writes nothing",
+       fun a_signal_for_another_session_deletes_its_row_and_writes_nothing/0},
+      {"plan v3 15a: a row of the live session is never deleted by a stale signal",
+       fun a_stale_signal_does_not_delete_the_live_row/0},
+      {"plan v3 15a: a session entering streaming drops a row left by an older session",
+       fun entering_streaming_drops_a_row_of_an_older_session/0},
+      {"plan v3 12: the end of a session deletes a row of its own session, not another's",
+       fun session_end_deletes_only_its_own_sessions_row/0},
       {"stream handler death triggers disconnect", fun stream_handler_death/0},
       {"stream handler death in connecting state", fun stream_handler_death_connecting/0},
       {"HA WS-4 4.4: reannounce for the CURRENT session re-sends CONNECTED",
@@ -331,9 +339,9 @@ streaming_orphaned_response() ->
 signals_write_the_fixed_command() ->
     {Pid, AgentId} = start_agent(<<"sig-1">>, self()),
     meck:reset(telemetry),
-    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false, undefined),
     HoldCmd = receive {send_command, C1} -> C1 after 1000 -> ?assert(false, no_hold) end,
-    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, true),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, true, undefined),
     ReplayCmd = receive {send_command, C2} -> C2 after 1000 -> ?assert(false, no_replay) end,
     ?assertEqual([action, command_id, plugin], lists:sort(maps:keys(HoldCmd))),
     ?assertEqual([action, command_id, plugin], lists:sort(maps:keys(ReplayCmd))),
@@ -357,7 +365,7 @@ signals_write_the_fixed_command() ->
 signal_to_a_connecting_agent_is_dropped() ->
     {Pid, AgentId} = start_agent(<<"sig-2">>, undefined),
     meck:reset(telemetry),
-    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false, undefined),
     {ok, Info} = yuzu_gw_agent:get_info(Pid),
     ?assertEqual(connecting, maps:get(state, Info)),
     ?assertEqual([#{reason => not_streaming}],
@@ -372,14 +380,14 @@ signal_to_a_connecting_agent_is_dropped() ->
 
 signal_for_no_session_and_only_two_signals() ->
     meck:reset(telemetry),
-    ?assertEqual({error, no_session}, yuzu_gw_agent:guardian_signal(<<"sig-nobody">>, hold, false)),
+    ?assertEqual({error, no_session}, yuzu_gw_agent:guardian_signal(<<"sig-nobody">>, hold, false, undefined)),
     ?assertEqual([#{reason => no_session}],
                  [Meta || {_, {telemetry, execute, [[yuzu, gw, guardian, signal_not_sent], _, Meta]}, _}
                               <- meck:history(telemetry)]),
     {Pid, AgentId} = start_agent(<<"sig-3">>, self()),
-    [?assertError(function_clause, yuzu_gw_agent:guardian_signal(AgentId, Other, false))
+    [?assertError(function_clause, yuzu_gw_agent:guardian_signal(AgentId, Other, false, undefined))
      || Other <- [push_rules, <<"hold">>, "replay", get_status, undefined]],
-    ?assertError(function_clause, yuzu_gw_agent:guardian_signal(AgentId, hold, perhaps)),
+    ?assertError(function_clause, yuzu_gw_agent:guardian_signal(AgentId, hold, perhaps, undefined)),
     receive {send_command, _} -> ?assert(false, unexpected_command) after 50 -> ok end,
     stop_agent(Pid).
 
@@ -387,9 +395,9 @@ signal_for_no_session_and_only_two_signals() ->
 %% command id it was sent. A reply with a non-empty id is not a Guardian event, so it must
 %% not be forwarded upstream; and it is not an orphan the session logs as a fault.
 signal_reply_is_dropped_not_forwarded() ->
-    meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _) -> ok end),
+    meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
     {Pid, AgentId} = start_agent(<<"sig-4">>, self()),
-    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, false),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, false, undefined),
     #{command_id := Id} = receive {send_command, C} -> C after 1000 -> ?assert(false, no_cmd) end,
     meck:reset(telemetry),
     Pid ! {stream_data, #{command_id => Id, plugin => <<"__guard__">>, status => 'FAILED',
@@ -412,7 +420,7 @@ signal_reply_is_dropped_not_forwarded() ->
     ?assertEqual([], [x || {_, {telemetry, execute,
                                 [[yuzu, gw, guardian, signal_reply_dropped], _, _]}, _}
                                <- meck:history(telemetry)]),
-    meck:delete(yuzu_gw_upstream, forward_guardian_message, 2),
+    meck:delete(yuzu_gw_upstream, forward_guardian_message, 3),
     stop_agent(Pid).
 
 %% The hold table is owned by a helper process, as the supervisor owns it in production.
@@ -468,6 +476,84 @@ session_end_clears_the_owed_row() ->
         ok = wait_for_death(Pid5, 2000),
         ?assertEqual(none, owed_state(Id5)),
         ?assertEqual(0, yuzu_gw_guardian_store:owed_count())
+    end).
+
+%% Plan v3 row 15a. The cast carries the session id of the row; a session that is not it
+%% (the agent reconnected, the row belongs to the old session) deletes that row, only if it is
+%% still that session's, and writes nothing to the agent.
+a_signal_for_another_session_deletes_its_row_and_writes_nothing() ->
+    with_store(fun() ->
+        {Pid, AgentId} = start_agent(<<"own-7">>, self()),
+        Old = <<"an-older-session">>,
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => Old, peer => <<"p">>,
+                                                          from => upstream}, 0),
+        ?assertMatch(#{session := Old}, yuzu_gw_guardian_store:owed(AgentId)),
+        meck:reset(telemetry),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false, Old),
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        receive {send_command, _} -> ?assert(false, written_for_a_stale_session) after 50 -> ok end,
+        ?assertEqual(none, owed_state(AgentId)),
+        ?assertEqual([#{reason => stale_session}],
+                     [Meta || {_, {telemetry, execute, [[yuzu, gw, guardian, owed_dropped], _, Meta]}, _}
+                                  <- meck:history(telemetry)]),
+        stop_agent(Pid)
+    end).
+
+a_stale_signal_does_not_delete_the_live_row() ->
+    with_store(fun() ->
+        {Pid, AgentId} = start_agent(<<"own-8">>, self()),
+        Live = <<"sess-own-8">>,
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => Live, peer => <<"p">>,
+                                                          from => session}, 0),
+        meck:reset(telemetry),
+        %% a signal cast for the old session that arrives after the live one marked its own row
+        ok = yuzu_gw_agent:guardian_signal(AgentId, replay, false, <<"an-older-session">>),
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        receive {send_command, _} -> ?assert(false, written_for_a_stale_session) after 50 -> ok end,
+        ?assertMatch(#{session := Live, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        %% and its own session's signal is written
+        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false, Live),
+        receive {send_command, #{action := <<"hold">>}} -> ok
+        after 1000 -> ?assert(false, no_hold) end,
+        stop_agent(Pid)
+    end).
+
+entering_streaming_drops_a_row_of_an_older_session() ->
+    with_store(fun() ->
+        {Pid, AgentId} = start_agent(<<"own-9">>, undefined),
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"an-older-session">>,
+                                                          peer => <<"p">>, from => upstream}, 0),
+        %% still connecting: the row stays
+        {ok, #{state := connecting}} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(owed, owed_state(AgentId)),
+        gen_statem:cast(Pid, {stream_ready, self()}),
+        {ok, #{state := streaming}} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(none, owed_state(AgentId)),
+        %% a row of its own session is kept
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"sess-own-9">>, peer => <<"p">>,
+                                                          from => session}, 0),
+        ?assertEqual(owed, owed_state(AgentId)),
+        stop_agent(Pid)
+    end).
+
+session_end_deletes_only_its_own_sessions_row() ->
+    with_store(fun() ->
+        {Pid, AgentId} = start_agent(<<"own-10">>, self()),
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"an-older-session">>,
+                                                          peer => <<"p">>, from => upstream}, 0),
+        Pid ! stream_closed,
+        ok = wait_for_death(Pid, 2000),
+        %% not this session's row: its end leaves it (the next registration deletes it, or the
+        %% absence reaper does)
+        ?assertEqual(owed, owed_state(AgentId)),
+        {Pid2, AgentId} = start_agent(AgentId, self()),
+        %% the new registration is a reconnect: the row goes
+        ?assertEqual(none, owed_state(AgentId)),
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"sess-own-10">>, peer => <<"p">>,
+                                                          from => session}, 0),
+        Pid2 ! stream_closed,
+        ok = wait_for_death(Pid2, 2000),
+        ?assertEqual(none, owed_state(AgentId))
     end).
 
 %% The older session of an agent that reconnected keeps running after the registry stops

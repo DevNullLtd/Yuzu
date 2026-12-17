@@ -139,8 +139,12 @@ guardian_forward_test_() ->
        {timeout, 60, fun split_counters_balance_through_a_mixed_run/0}},
       {"every give-up reason counts on its table's counter and marks the agent owed exactly when the table says",
        {timeout, 30, fun give_up_follows_the_table/0}},
-      {"an agent with no live session is never marked owed",
+      {"FLIPPED (plan v3 row 1): an agent with no live session is marked owed all the same",
        {timeout, 30, fun no_session_no_owed_row/0}},
+      {"plan v3 rows 1 and 1a: a give-up names the session of its entry; another session's entry leaves the row",
+       fun give_up_names_the_session_of_the_entry/0},
+      {"plan v3 2.1: the held entry carries its session's id and peer, and the give-up of it uses them",
+       {timeout, 30, fun the_entry_carries_its_sessions_origin/0}},
       {"the refusal at admission marks the agent owed (agent_full, bytes_full, queue_full) but not too_large",
        {timeout, 30, fun owed_at_the_admission_site/0}},
       {"a forward ended at dequeue marks owed for ttl and crashed, not for rejected",
@@ -1747,23 +1751,78 @@ give_up_follows_the_table() ->
         ?assertEqual(6, yuzu_gw_guardian_store:owed_count())
     end).
 
-%% A reconnect always resends the agent's own copy, so an agent with no live session
-%% needs no row, and a session whose process is dead is no session.
+%% FLIPPED (plan v3 2.2 row 1, UP-15). The marker no longer asks the registry for a session:
+%% an agent with none at that instant may be inside an owner restart (the registry has dropped
+%% the session, the stream is alive, the agent will not resend), so it is marked all the same,
+%% with the origin's session and peer. A row of an agent that never gets a session is ended by
+%% the signal tick after 120 s (yuzu_gw_guardian_signal_tests). The name is the old one.
 no_session_no_owed_row() ->
     with_sessions([agent(1)], fun() ->
         ok = yuzu_gw_guardian:give_up(agent(2), ttl),
-        ?assertEqual(none, owed(agent(2))),
+        ?assertMatch(#{state := owed, gen := 1, session := undefined}, owed(agent(2))),
         ?assertEqual(1, c(forward_returned, ttl)),
-        ok = yuzu_gw_guardian:give_up(agent(1), ttl),
-        ?assertMatch(#{state := _}, owed(agent(1))),
-        %% its process dies: the registry no longer has a live session for it
+        ok = yuzu_gw_guardian:give_up(agent(1), ttl, 1, #{session => <<"s-1">>, peer => <<"10.0.0.1">>,
+                                                           from => upstream}),
+        ?assertMatch(#{state := owed, gen := 1, session := <<"s-1">>, peer := <<"10.0.0.1">>},
+                     owed(agent(1))),
+        %% its process dies: the registry no longer has a live session for it, and the next
+        %% give-up still raises the row (it is not deleted, and not skipped)
         [{_, Pid, _, _, _, _, _, _}] = ets:lookup(yuzu_gw_agents, agent(1)),
-        true = yuzu_gw_guardian_store:delete_owed(owed(agent(1))),
         exit(Pid, kill),
         await(fun() -> not is_process_alive(Pid) end),
-        ok = yuzu_gw_guardian:give_up(agent(1), ttl),
-        ?assertEqual(none, owed(agent(1)))
+        ok = yuzu_gw_guardian:give_up(agent(1), ttl, 1, #{session => <<"s-1">>, from => upstream}),
+        ?assertMatch(#{state := owed, gen := 2, session := <<"s-1">>}, owed(agent(1)))
     end).
+
+%% Rows 1 and 1a of the plan: a give-up of an entry of the row's own session raises the row; an
+%% entry of ANOTHER session, given up by the upstream process, leaves the row (it is counted
+%% returned all the same: the newer session's reconnect resent it); the session's own refusal
+%% replaces the row of an older session by one of its own.
+give_up_names_the_session_of_the_entry() ->
+    Up = fun(S) -> #{session => S, peer => <<"p">>, from => upstream} end,
+    ok = yuzu_gw_guardian:give_up(agent(1), ttl, 1, Up(<<"s-A">>)),
+    ?assertMatch(#{session := <<"s-A">>, gen := 1}, owed(agent(1))),
+    ok = yuzu_gw_guardian:give_up(agent(1), ttl, 1, Up(<<"s-A">>)),
+    ?assertMatch(#{session := <<"s-A">>, gen := 2}, owed(agent(1))),
+    Before = owed(agent(1)),
+    ok = yuzu_gw_guardian:give_up(agent(1), ttl, 1, Up(<<"s-B">>)),
+    ?assertEqual(Before, owed(agent(1))),
+    ?assertEqual(3, c(forward_returned, ttl)),
+    ok = yuzu_gw_guardian:give_up(agent(1), agent_full, 1, #{session => <<"s-B">>, peer => <<"q">>,
+                                                             from => session}),
+    ?assertMatch(#{session := <<"s-B">>, peer := <<"q">>, gen := 1, state := owed}, owed(agent(1))),
+    %% an entry that names no session (admitted without one) matches any row
+    ok = yuzu_gw_guardian:give_up(agent(1), ttl),
+    ?assertMatch(#{session := <<"s-B">>, gen := 2}, owed(agent(1))).
+
+%% The entry carries the session and peer its session stamped at admission, and the upstream
+%% process's give-up of it (here a TTL at dequeue) marks the row with them.
+the_entry_carries_its_sessions_origin() ->
+    block_workers(),
+    restart_upstream([]),
+    Origin = #{session => <<"s-entry">>, peer => <<"10.1.2.3">>},
+    ok = yuzu_gw_upstream:forward_guardian_message(agent(1), frame(1), Origin),
+    [#{session := <<"s-entry">>, peer := <<"10.1.2.3">>, seq := Seq}] = yuzu_gw_guardian_store:scan(),
+    ?assertEqual({ok, Origin}, yuzu_gw_guardian_store:origin(Seq)),
+    ok = yuzu_gw_upstream:forward_guardian_message(agent(2), frame(2)),
+    [_, #{session := undefined, peer := undefined, seq := Seq2}] = yuzu_gw_guardian_store:scan(),
+    ?assertEqual({ok, #{session => undefined, peer => undefined}}, yuzu_gw_guardian_store:origin(Seq2)),
+    %% an entry that expires is given up with its own session, whoever the registry names
+    Ttl = yuzu_gw_guardian_store:ttl_ms(),
+    Old = erlang:monotonic_time(millisecond) - Ttl - 1000,
+    {ok, S} = yuzu_gw_guardian_store:admit(agent(3), frame(3), Origin#{session := <<"s-old">>}, Old),
+    telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+    gen_server:cast(yuzu_gw_upstream, {guardian_wake, S, agent(3)}),
+    release_blocked(),
+    await(fun() -> c(forward_returned, ttl) >= 1 end),
+    ?assertMatch(#{state := owed, session := <<"s-old">>, peer := <<"10.1.2.3">>}, owed(agent(3))),
+    %% the expiry sweep (an entry no wake-up has reached) deletes the entry first and still
+    %% gives it up with the session it was stamped with
+    {ok, _} = yuzu_gw_guardian_store:admit(agent(4), frame(4), Origin#{session := <<"s-sweep">>}, Old),
+    yuzu_gw_upstream ! guardian_tick,
+    barrier(),
+    await(fun() -> owed(agent(4)) =/= none end),
+    ?assertMatch(#{state := owed, session := <<"s-sweep">>, peer := <<"10.1.2.3">>}, owed(agent(4))).
 
 %% The give-up at admission is made by the agent's own session process through the real
 %% forward_guardian_message/2: the refusals the agent can be asked to send again mark it,
@@ -2053,7 +2112,7 @@ with_spy_sessions(Agents, Fun) ->
 
 spy_loop(Test, Agent) ->
     receive
-        {'$gen_cast', {guardian_signal, Signal, Resent}} ->
+        {'$gen_cast', {guardian_signal, Signal, Resent, _RowSession}} ->
             Test ! {sig, Agent, Signal, Resent},
             spy_loop(Test, Agent);
         stop ->
@@ -2137,7 +2196,7 @@ a_wake_after_the_replay_answers_it() ->
         up_set(glast_ok_ms, now_ms()),
         ?assertEqual([{agent(1), replay, false}], tick_signals()),
         Answered = fun() ->
-                       {sig, _Adopted, Replays, _, _} = up_get(gsig),
+                       {sig, _Adopted, Replays, _, _, _} = up_get(gsig),
                        case maps:get(agent(1), Replays, none) of
                            {_, _, Frame, _} -> Frame =/= undefined;
                            none             -> false

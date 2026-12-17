@@ -27,8 +27,8 @@
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian).
 
--export([intercept/2, is_guardian_frame/1]).
--export([give_up/2, give_up/3]).
+-export([intercept/2, intercept/3, is_guardian_frame/1]).
+-export([give_up/2, give_up/3, give_up/4]).
 -export([disposition/1, reasons/0, returned_reasons/0, lost_reasons/0,
          after_acceptance_reasons/0, owed_reasons/0]).
 
@@ -81,9 +81,16 @@
 %% of the upstream process is a cast that carries no frame.
 -spec intercept(binary(), map()) -> forwarded | passthrough.
 intercept(AgentId, ResponseFrame) ->
+    intercept(AgentId, ResponseFrame, #{}).
+
+%% @doc intercept/2 for a session that knows its own session id and peer address (Origin,
+%% `#{session => Id, peer => Addr}'): they are stamped on the held entry, so a later
+%% give-up of it says which session it belonged to (plan v3 2.1).
+-spec intercept(binary(), map(), yuzu_gw_guardian_store:origin()) -> forwarded | passthrough.
+intercept(AgentId, ResponseFrame, Origin) ->
     case is_guardian_frame(ResponseFrame) of
         true ->
-            yuzu_gw_upstream:forward_guardian_message(AgentId, ResponseFrame),
+            yuzu_gw_upstream:forward_guardian_message(AgentId, ResponseFrame, Origin),
             forwarded;
         false ->
             passthrough
@@ -153,32 +160,31 @@ owed_reasons() -> [R || {R, _, true, _} <- ?GIVE_UPS].
 %% mark it (see below). Every end of a forward except delivery goes through here, so no
 %% site chooses a counter or decides an owed row.
 %%
-%% The agent is marked only if THIS node holds a live session for it: a reconnect
-%% always resends the agent's own copy (plan 3.2), so an agent with no session needs no
-%% row, and a row for one would only wait for a session that may never come. The check
-%% is the registry's own table read (an ETS lookup and a liveness probe), so it never
-%% blocks the caller, which is the upstream process or an agent's session process.
+%% The marking does not ask the registry whether the agent has a session (plan v3 2.2 row
+%% 1, UP-15): between an owner's death and its successor's registration the registry has
+%% none although the stream is alive and the agent will not resend, and a mark skipped then
+%% is a report nobody ever sends again. A row for an agent that has no session, and never
+%% will, costs one small row, which the signal tick deletes after 120 s of absence. The row
+%% takes the session and peer of Origin (the held entry's, or the session's own at an
+%% admission refusal), so that a signal and a later session end can tell whose row it is.
 -spec give_up(binary(), reason()) -> ok.
 give_up(AgentId, Reason) ->
     give_up(AgentId, Reason, 1).
 
 %% @doc give_up/2 for Count forwards of one agent that ended for the same reason.
 -spec give_up(binary(), reason(), pos_integer()) -> ok.
-give_up(AgentId, Reason, Count) when is_integer(Count), Count > 0 ->
+give_up(AgentId, Reason, Count) ->
+    give_up(AgentId, Reason, Count, #{}).
+
+%% @doc give_up/3 for forwards that came from Origin (see yuzu_gw_guardian_store:origin()).
+-spec give_up(binary(), reason(), pos_integer(), yuzu_gw_guardian_store:origin()) -> ok.
+give_up(AgentId, Reason, Count, Origin) when is_integer(Count), Count > 0, is_map(Origin) ->
     #{counter := Counter, owed := Owed} = disposition(Reason),
     telemetry:execute([yuzu, gw, guardian, event_name(Counter)], #{count => Count},
                       #{reason => Reason}),
     case Owed of
-        true  -> mark_owed(AgentId);
+        true  -> yuzu_gw_guardian_store:mark_owed(AgentId, Origin, erlang:monotonic_time(millisecond));
         false -> ok
-    end.
-
-mark_owed(AgentId) ->
-    case yuzu_gw_registry:lookup_local_session(AgentId) of
-        {ok, _Session} ->
-            yuzu_gw_guardian_store:mark_owed(AgentId, erlang:monotonic_time(millisecond));
-        _NoSession ->
-            ok
     end.
 
 event_name(returned) -> forward_returned;

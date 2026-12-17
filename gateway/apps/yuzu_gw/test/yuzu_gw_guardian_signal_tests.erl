@@ -49,8 +49,14 @@ guardian_signal_test_() ->
        fun silence_retries_then_ends_the_row/0},
       {"replay: an answer resets the silent count",
        fun an_answer_resets_the_silent_count/0},
-      {"replay: an agent with no session loses its row and reserves nothing",
-       fun no_session_no_row/0},
+      {"plan v3 row 15: an agent with no session keeps its row and reserves nothing; the row goes after 120 s of unbroken absence, counted",
+       fun an_absent_session_keeps_the_row_for_120_s/0},
+      {"plan v3 row 15: the absence clock restarts when the session comes back",
+       fun the_absence_clock_restarts_when_the_session_returns/0},
+      {"plan v3 row 15: the reaper deletes only the row it read",
+       fun the_reaper_deletes_only_the_row_it_read/0},
+      {"plan v3 2.1: every signal carries the session id of the row",
+       fun a_signal_carries_the_rows_session/0},
       {"replay: a process that restarted adopts the replayed rows and still asks the silent agent again",
        fun restart_adopts_replayed_rows/0},
       {"the owed gauge falls: replay, silence, session end and sweep each take a row out of it",
@@ -88,7 +94,8 @@ setup() ->
     new_counters(),
     Id = {?MODULE, erlang:unique_integer([positive])},
     ok = telemetry:attach_many(Id, [[yuzu, gw, guardian, signal_unanswered],
-                                    [yuzu, gw, guardian, replay_reserved]],
+                                    [yuzu, gw, guardian, replay_reserved],
+                                    [yuzu, gw, guardian, owed_dropped]],
                                fun ?MODULE:handle_telemetry/4, undefined),
     #{owner => Owner, handler => Id, sessions => ets:new(?MODULE, [public, set])}.
 
@@ -115,9 +122,13 @@ handle_telemetry([yuzu, gw, guardian, signal_unanswered], #{count := N}, _Meta, 
     ok;
 handle_telemetry([yuzu, gw, guardian, replay_reserved], #{agents := N}, _Meta, _) ->
     ets:insert(?CNT, {reserved, N}),
+    ok;
+handle_telemetry([yuzu, gw, guardian, owed_dropped], #{count := N}, #{reason := Why}, _) ->
+    ets:update_counter(?CNT, {dropped, Why}, N, {{dropped, Why}, 0}),
     ok.
 
 unanswered() -> ets_get(unanswered).
+dropped(Why) -> ets_get({dropped, Why}).
 reserved_gauge() -> ets_get(reserved).
 ets_get(K) -> case ets:lookup(?CNT, K) of [{K, V}] -> V; [] -> 0 end.
 
@@ -131,8 +142,9 @@ session(Agent) ->
 
 spy(Test, Agent) ->
     receive
-        {'$gen_cast', {guardian_signal, Signal, Resent}} ->
+        {'$gen_cast', {guardian_signal, Signal, Resent, RowSession}} ->
             Test ! {sig, Agent, Signal, Resent},
+            Test ! {row_session, Agent, RowSession},
             spy(Test, Agent);
         stop ->
             ok
@@ -147,7 +159,19 @@ signals() ->
     flush().
 
 flush() ->
-    receive {sig, A, S, R} -> [{A, S, R} | flush()] after 20 -> [] end.
+    receive {sig, A, S, R} -> [{A, S, R} | flush()];
+            {row_session, _, _} -> flush()
+    after 20 -> [] end.
+
+%% The session ids the signals carried, in order, as {Agent, RowSession}.
+row_sessions() ->
+    timer:sleep(1),
+    receive_row_sessions().
+
+receive_row_sessions() ->
+    receive {row_session, A, S} -> [{A, S} | receive_row_sessions()];
+            {sig, _, _, _} -> receive_row_sessions()
+    after 20 -> [] end.
 
 tick(Now, Gate, Sig) -> yuzu_gw_guardian_signal:tick(Now, Gate, Sig).
 
@@ -416,18 +440,77 @@ an_answer_resets_the_silent_count() ->
     ?assertEqual(1, unanswered()),
     _ = signals().
 
-no_session_no_row() ->
-    %% a row (as a session that ended after the mark would leave it) and no session
+%% Row 15 (UP-15): a signal that finds no session is not a verdict on the row. The row stays
+%% (the session may be inside an owner restart, 22 s at worst), nothing is reserved, nothing
+%% is sent, and after 120 s of unbroken absence the tick deletes the row it read and counts
+%% that. The clock starts at the first tick that finds the session missing.
+an_absent_session_keeps_the_row_for_120_s() ->
     ok = yuzu_gw_guardian_store:mark_owed(agent(9), 0),
-    S1 = tick(?SEC, ?OPEN, yuzu_gw_guardian_signal:new()),
-    ?assertEqual(none, owed(agent(9))),
+    S1 = lists:foldl(fun(T, S) -> tick(T * ?SEC, ?OPEN, S) end,
+                     yuzu_gw_guardian_signal:new(), lists:seq(1, 120)),
+    ?assertMatch(#{state := owed, gen := 1}, owed(agent(9))),
     ?assertEqual(0, yuzu_gw_guardian_signal:reserved(S1)),
     ?assertEqual([], signals()),
-    %% and the hold of a closed gate
-    ok = yuzu_gw_guardian_store:mark_owed(agent(8), 0),
-    _ = tick(2 * ?SEC, closed, S1),
+    ?assertEqual(0, dropped(absent)),
+    %% 120 s after the first tick that missed it (the one at 1 s): gone, once, counted
+    S2 = tick(121 * ?SEC, ?OPEN, S1),
+    ?assertEqual(none, owed(agent(9))),
+    ?assertEqual(1, dropped(absent)),
+    _ = tick(122 * ?SEC, ?OPEN, S2),
+    ?assertEqual(1, dropped(absent)),
+    %% the closed gate holds only: the same rule
+    ok = yuzu_gw_guardian_store:mark_owed(agent(8), 200 * ?SEC),
+    S3 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end,
+                     yuzu_gw_guardian_signal:new(), lists:seq(201, 320)),
+    ?assertMatch(#{state := owed}, owed(agent(8))),
+    _ = tick(321 * ?SEC, closed, S3),
     ?assertEqual(none, owed(agent(8))),
-    ?assertEqual(0, yuzu_gw_guardian_store:owed_count()).
+    ?assertEqual(2, dropped(absent)).
+
+the_absence_clock_restarts_when_the_session_returns() ->
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
+    S1 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end,
+                     yuzu_gw_guardian_signal:new(), lists:seq(1, 100)),
+    ?assertMatch(#{state := owed}, owed(agent(1))),
+    %% the session is back for one tick: a hold goes
+    Spy = session(agent(1)),
+    S2 = tick(101 * ?SEC, closed, S1),
+    ?assertEqual([{agent(1), hold, false}], signals()),
+    ok = yuzu_gw_registry:deregister_agent(agent(1)),
+    Spy ! stop,
+    %% gone again: 120 s from the first miss AFTER the return, not from the first one. The
+    %% tick looks for a session only when a signal is due (the hold of 60 s after the one
+    %% just sent, at 161 s), so that is where the new absence starts.
+    S3 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S2, lists:seq(102, 280)),
+    ?assertMatch(#{state := owed}, owed(agent(1))),
+    _ = tick(281 * ?SEC, closed, S3),
+    ?assertEqual(none, owed(agent(1))),
+    ?assertEqual(1, dropped(absent)).
+
+%% The reaper decides on the row it read; a give-up that marked the agent again since is a
+%% new episode, which an old absence does not own.
+the_reaper_deletes_only_the_row_it_read() ->
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
+    S1 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end,
+                     yuzu_gw_guardian_signal:new(), lists:seq(1, 120)),
+    Fired = with_remark_hook(lookup, agent(1), 121 * ?SEC,
+                             fun() -> tick(121 * ?SEC, closed, S1) end),
+    ?assertEqual(1, Fired),
+    ?assertMatch(#{state := owed, gen := 2}, owed(agent(1))),
+    ?assertEqual(0, dropped(absent)).
+
+%% Plan v3 2.1: the cast names the session the row belongs to, so a session that is not that
+%% one can refuse it. A row made without a session (a test, or an entry admitted without one)
+%% carries `undefined', which no session refuses.
+a_signal_carries_the_rows_session() ->
+    _ = session(agent(1)),
+    _ = session(agent(2)),
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), #{session => <<"s-sig-agent-1">>,
+                                                      peer => <<"10.0.0.1">>, from => upstream}, 0),
+    ok = yuzu_gw_guardian_store:mark_owed(agent(2), 0),
+    _ = tick(?SEC, closed, yuzu_gw_guardian_signal:new()),
+    ?assertEqual([{agent(1), <<"s-sig-agent-1">>}, {agent(2), undefined}],
+                 lists:sort(row_sessions())).
 
 restart_adopts_replayed_rows() ->
     _ = session(agent(1)),
@@ -563,7 +646,8 @@ await_replays(0) -> [];
 await_replays(N) ->
     receive
         {sig, A, replay, _} -> [A | await_replays(N - 1)];
-        {sig, _, hold, _}   -> await_replays(N)
+        {sig, _, hold, _}   -> await_replays(N);
+        {row_session, _, _} -> await_replays(N)
     after 5000 -> erlang:error({replays_missing, N})
     end.
 
@@ -675,8 +759,9 @@ ch15_replay_no_session_keeps_a_re_marked_row() ->
     Fired = with_remark_hook(lookup, agent(1), 500,
                              fun() -> tick(?SEC, ?OPEN, yuzu_gw_guardian_signal:new()) end),
     ?assertEqual(1, Fired),
-    ?assertMatch(#{rounds := 1}, owed(agent(1))),
-    %% the re-marked row is owed again: it is held, now that its session answers
+    %% the replay found no session before it moved the row, so the re-mark only raised the
+    %% generation; the hold that follows finds the session and goes
+    ?assertMatch(#{state := owed, rounds := 0, gen := 2}, owed(agent(1))),
     ?assertEqual([{agent(1), hold, false}], signals()).
 
 ch15_hold_no_session_keeps_a_re_marked_row() ->

@@ -2657,21 +2657,29 @@ read "What can still be lost" below before you rely on it.
   agent's delivery after it, so the fleet shows the report itself is the problem),
   `too_large` (over the 128 KiB cap) and `unavailable` (the hold table does not exist: a defect).
   The two counters share no reason, and `lost` is the one that always means a report is gone.
-- **Owed agents.** When the gateway gives up on a report with a `returned` reason and this node
-  holds a live session for the agent, it records that the agent is owed a replay: one small row per
-  agent, in the supervisor's table beside the held reports (so a restart of the upstream process
-  keeps it), counted by `yuzu_gw_guardian_owed_agents` and aged by
-  `yuzu_gw_guardian_owed_oldest_age_seconds`. An agent with no session here needs no row, because a
-  reconnect makes it send its own copy. A report that cannot be sent again (`lost`) marks nobody.
-  The row also holds the backoff for asking the agent to replay: an agent marked owed again within 20
-  minutes of its last replay waits `min(30 minutes, 30 s * 2^rounds)` more, and a report of that agent
-  that gets through resets the rounds. A row of an agent that has been asked to replay and has been
-  quiet for 30 minutes is deleted. A row also ends with the agent's session: when the session ends,
-  or the agent registers again on a new connection (it sends its own copy then, so there is nothing
-  left to ask), the row is deleted. So `yuzu_gw_guardian_owed_agents` rises when an agent becomes
-  owed and falls when the agent is asked to replay, ends its session, or never answers; a value that
-  stays high means agents are owed and the gateway cannot ask them (see "The hold and replay
-  signals" below).
+- **Owed agents.** When the gateway gives up on a report with a `returned` reason it records that
+  the agent is owed a replay: one small row per agent, in the supervisor's table beside the held
+  reports (so a restart of the upstream process keeps it), counted by `yuzu_gw_guardian_owed_agents`
+  and aged by `yuzu_gw_guardian_owed_oldest_age_seconds`. The row names the session and the peer
+  address the report was held for (the session stamps both on the held report when it is admitted).
+  The gateway does not ask whether the agent has a session at that moment: between an agent's
+  session process dying and its replacement registering the registry has none, although the stream
+  is alive and the agent will not send again by itself. A report of an older session of the agent
+  that is given up after the agent reconnected leaves the row alone, and a signal or a session that
+  finds a row naming another session deletes it, counted in
+  `yuzu_gw_guardian_owed_dropped_total{reason="stale_session"}`. A report that cannot be sent again
+  (`lost`) marks nobody. The row also holds the backoff for asking the agent to replay: an agent
+  marked owed again within 20 minutes of its last replay waits `min(30 minutes, 30 s * 2^rounds)`
+  more, and a report of that agent that gets through resets the rounds. A row of an agent that has
+  been asked to replay and has been quiet for 30 minutes is deleted. A row also ends with the
+  agent's session: when its own session ends, or the agent registers again on a new connection (it
+  sends its own copy then, so there is nothing left to ask), the row is deleted. A row whose agent
+  has had no session on this node for 120 seconds, unbroken, is deleted by the signal tick and
+  counted in `yuzu_gw_guardian_owed_dropped_total{reason="absent"}`. The clock is checked when a
+  signal is due for the row, so it can end a little later than 120 seconds. So
+  `yuzu_gw_guardian_owed_agents` rises when an agent becomes owed and falls when the agent is asked
+  to replay, ends its session, is absent for two minutes, or never answers; a value that stays high
+  means agents are owed and the gateway cannot ask them (see "The hold and replay signals" below).
 - **The hold and replay signals.** The hold is a short shock absorber: it keeps a report for at most
   10 minutes and refuses new ones when full. What brings back a report it had to give up on is the
   agent's own copy: an agent build that keeps its recent Guardian reports (no released build does
@@ -2707,7 +2715,9 @@ read "What can still be lost" below before you rely on it.
     left, as above.
   - **A signal not sent.** A signal goes through the agent's session process. If the agent has no
     session here, nothing is sent (`..._signal_not_sent_total`, reason `no_session`) and its row is
-    deleted. If the session exists but is not streaming yet, the session process drops the signal
+    kept: the session may be restarting, and the row is deleted only after 120 seconds without one
+    (above). A signal names the session its row belongs to; a session that is a different one
+    writes nothing and deletes that row. If the session exists but is not streaming yet, the session process drops the signal
     (reason `not_streaming`); a `hold` is then sent again after 60 s and a `replay` after 35 s, as for
     any signal that gets no answer.
 - **Held, not dropped.** A forward waits while the Guardian lane has no free slot, while the

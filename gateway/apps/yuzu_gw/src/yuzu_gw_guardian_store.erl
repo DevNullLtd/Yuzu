@@ -110,20 +110,22 @@
 %%%
 %%% Table layout (an `ordered_set', so the lowest sequence number, the oldest held
 %%% entry, is `ets:first/1' and `oldest/0' reads it without copying a frame):
-%%% `{Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts, InFlight}' per entry, `{{agent, AgentId}, Count, Bytes}' per agent
+%%% `{Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts, InFlight, Session, Peer}' per entry (Session and Peer
+%%% are the agent's session id and peer address, stamped at admission by the session that
+%%% held the frame: a later give-up of the entry names them, plan v3 2.1), `{{agent, AgentId}, Count, Bytes}' per agent
 %%% that holds entries (both counters move in one atomic update), and one `{meta, Atomics, Max, MaxBytes, MaxPerAgent, TtlMs}' row.
 %%% The atomics hold the node-wide entry count, the byte total and the sequence.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_store).
 
--export([ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, take/1, release/2, delete/1,
-         mark_owed/2, set_replayed/2, unreplay/2, delete_owed/1, note_delivered/2, owed/1,
+-export([ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
+         mark_owed/2, mark_owed/3, set_replayed/2, unreplay/2, delete_owed/1, note_delivered/2, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, replayed_rows/0,
          last_seq/0, sweep_owed/1, backoff_ms/1,
          scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
--export_type([entry/0, refusal/0, limits/0, owed_state/0, owed_row/0, owed_tuple/0]).
+-export_type([entry/0, refusal/0, limits/0, owed_state/0, owed_row/0, owed_tuple/0, origin/0]).
 
 -define(TABLE, yuzu_gw_guardian_hold).
 
@@ -170,7 +172,14 @@
 
 -type entry() :: #{seq := pos_integer(), agent := term(), frame := term(),
                    bytes := non_neg_integer(), admitted_ms := integer(),
-                   attempts := non_neg_integer(), in_flight := boolean()}.
+                   attempts := non_neg_integer(), in_flight := boolean(),
+                   session := term(), peer := term()}.
+%% Where a give-up comes from: the session id and peer address stamped on the entry (or
+%% held by the session that is giving up), and which side makes the give-up: `session' (the
+%% agent's own session process, at an admission refusal) or `upstream' (the upstream process
+%% later, for an entry it held). Missing keys read as `undefined' (an entry admitted without
+%% a session, as the tests do) and `upstream'.
+-type origin() :: #{session => term(), peer => term(), from => session | upstream}.
 -type owed_state() :: owed | asked | settled | no_custody.
 %% The owed row of an agent, as owed/1 reads it (stored as the tuple of the module doc).
 -type owed_row() :: #{agent := term(), state := owed_state(), session := term(), peer := term(),
@@ -297,11 +306,17 @@ admit(AgentId, Frame) ->
 %% @doc Store Frame for AgentId, admitted at NowMs. See the module doc.
 -spec admit(term(), term(), integer()) -> {ok, pos_integer()} | {error, refusal()}.
 admit(AgentId, Frame, NowMs) when is_integer(NowMs) ->
+    admit(AgentId, Frame, #{}, NowMs).
+
+%% @doc admit/3 for a frame held for the session and peer of Origin (see origin()): the
+%% entry carries them, so a later give-up of it can say which session it belonged to.
+-spec admit(term(), term(), origin(), integer()) -> {ok, pos_integer()} | {error, refusal()}.
+admit(AgentId, Frame, Origin, NowMs) when is_map(Origin), is_integer(NowMs) ->
     try ets:lookup(?TABLE, meta) of
         [{meta, A, Max, MaxBytes, PerAgent, _Ttl}] ->
             case too_large(Frame) of
                 true  -> {error, too_large};
-                false -> do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, NowMs)
+                false -> do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, Origin, NowMs)
             end;
         [] ->
             {error, unavailable}
@@ -309,7 +324,7 @@ admit(AgentId, Frame, NowMs) when is_integer(NowMs) ->
         error:badarg -> {error, unavailable}
     end.
 
-do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, NowMs) ->
+do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, Origin, NowMs) ->
     Bytes = frame_bytes(Frame),
     AgentKey = {agent, AgentId},
     %% The agent's entry count and byte total move in ONE atomic update, so a
@@ -335,7 +350,9 @@ do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, NowMs) ->
                             {error, bytes_full};
                         false ->
                             Seq = atomics:add_get(A, ?I_SEQ, 1),
-                            true = ets:insert(?TABLE, {Seq, AgentId, Frame, Bytes, NowMs, 0, false}),
+                            true = ets:insert(?TABLE, {Seq, AgentId, Frame, Bytes, NowMs, 0, false,
+                                                       maps:get(session, Origin, undefined),
+                                                       maps:get(peer, Origin, undefined)}),
                             {ok, Seq}
                     end
             end
@@ -346,7 +363,7 @@ do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, NowMs) ->
 -spec take(pos_integer()) -> {ok, entry()} | gone.
 take(Seq) ->
     case ets:lookup(?TABLE, Seq) of
-        [{Seq, _, _, _, _, _, _} = Row] ->
+        [{Seq, _, _, _, _, _, _, _, _} = Row] ->
             _ = ets:update_element(?TABLE, Seq, {7, true}),
             {ok, row_entry(setelement(7, Row, true))};
         [] ->
@@ -367,7 +384,7 @@ release(Seq, Attempts) when is_integer(Attempts), Attempts >= 0 ->
 -spec delete(pos_integer()) -> ok.
 delete(Seq) ->
     case ets:take(?TABLE, Seq) of
-        [{Seq, AgentId, _Frame, Bytes, _, _, _}] ->
+        [{Seq, AgentId, _Frame, Bytes, _, _, _, _, _}] ->
             [{meta, A, _, _, _, _}] = ets:lookup(?TABLE, meta),
             atomics:sub(A, ?I_BYTES, Bytes),
             atomics:sub(A, ?I_COUNT, 1),
@@ -375,6 +392,16 @@ delete(Seq) ->
             ok;
         [] ->
             ok
+    end.
+
+%% @doc The session and peer stamped on the entry Seq, without its frame: what a give-up
+%% of it says about where it came from. `gone' when the entry no longer exists.
+-spec origin(pos_integer()) -> {ok, origin()} | gone.
+origin(Seq) ->
+    try ets:lookup_element(?TABLE, Seq, 8) of
+        Session -> {ok, #{session => Session, peer => ets:lookup_element(?TABLE, Seq, 9)}}
+    catch
+        error:badarg -> gone
     end.
 
 %%--------------------------------------------------------------------
@@ -389,39 +416,74 @@ delete(Seq) ->
 %% row `no_custody' is left as it is. `ok' without a table: nothing can be owed then.
 -spec mark_owed(term(), integer()) -> ok.
 mark_owed(AgentId, NowMs) when is_integer(NowMs) ->
-    _ = mark(AgentId, undefined, undefined, NowMs),
+    mark_owed(AgentId, #{}, NowMs).
+
+%% @doc mark_owed/2 for a give-up that comes from Origin (see origin()). A row of ANOTHER
+%% session than Origin's (both known and different) is not the give-up's to raise: from the
+%% upstream process the row is left as it is (the entry belonged to an older session, and the
+%% newer one resent it by reconnecting); from the agent's own session, which is by
+%% definition the live one, the old row is replaced by a fresh row of this session. A row or
+%% an origin without a session id matches any.
+-spec mark_owed(term(), origin(), integer()) -> ok.
+mark_owed(AgentId, Origin, NowMs) when is_map(Origin), is_integer(NowMs) ->
+    _ = mark(AgentId, Origin, NowMs),
     ok.
 
 %% The mark itself: which of the changes above it made.
--spec mark(term(), term(), term(), integer()) -> {ok, created | raised | returned | ignored}.
-mark(AgentId, Session, Peer, NowMs) ->
+-spec mark(term(), origin(), integer()) ->
+    {ok, created | raised | returned | replaced | other_session | ignored}.
+mark(AgentId, Origin, NowMs) ->
     Key = {owed, AgentId},
     try ets:lookup(?TABLE, Key) of
         [] ->
-            Row = #{agent => AgentId, state => owed, session => Session, peer => Peer, gen => 1,
-                    since_ms => NowMs, rounds => 0, not_before_ms => NowMs, hold_id => undefined,
-                    hold_ms => undefined, hold_acked => false, ask_id => undefined,
-                    ask_ms => undefined, ask_gen => undefined, unanswered => 0,
-                    last_round_ms => undefined},
-            case ets:insert_new(?TABLE, map_row(Row)) of
+            case ets:insert_new(?TABLE, map_row(fresh(AgentId, Origin, NowMs))) of
                 true  -> {ok, created};
-                false -> mark(AgentId, Session, Peer, NowMs)
+                false -> mark(AgentId, Origin, NowMs)
             end;
         [Old] ->
-            case marked(row_map(Old), NowMs) of
+            case marked(row_map(Old), Origin, NowMs) of
                 ignored ->
                     {ok, ignored};
+                other_session ->
+                    {ok, other_session};
                 {New, Event} ->
                     case cas_owed(Old, map_row(New)) of
                         true  -> {ok, Event};
-                        false -> mark(AgentId, Session, Peer, NowMs)
+                        false -> mark(AgentId, Origin, NowMs)
                     end
             end
     catch
         error:badarg -> {ok, ignored}
     end.
 
-%% What a mark makes of the row as it was read.
+%% A new row, `owed' and ready now, for the session and peer of Origin.
+fresh(AgentId, Origin, NowMs) ->
+    #{agent => AgentId, state => owed, session => maps:get(session, Origin, undefined),
+      peer => maps:get(peer, Origin, undefined), gen => 1,
+      since_ms => NowMs, rounds => 0, not_before_ms => NowMs, hold_id => undefined,
+      hold_ms => undefined, hold_acked => false, ask_id => undefined,
+      ask_ms => undefined, ask_gen => undefined, unanswered => 0,
+      last_round_ms => undefined}.
+
+%% Two sessions are the same one unless both are known and differ.
+same_session(undefined, _) -> true;
+same_session(_, undefined) -> true;
+same_session(A, B)         -> A =:= B.
+
+%% What a mark from Origin makes of the row as it was read: the change, `ignored' (a row
+%% that keeps no custody), or `other_session' (see mark_owed/3).
+marked(#{agent := AgentId, session := RowSession} = Row, Origin, NowMs) ->
+    case same_session(RowSession, maps:get(session, Origin, undefined)) of
+        true ->
+            marked(Row, NowMs);
+        false ->
+            case maps:get(from, Origin, upstream) of
+                session  -> {fresh(AgentId, Origin, NowMs), replaced};
+                upstream -> other_session
+            end
+    end.
+
+%% What a mark makes of the row as it was read (the same session).
 marked(#{state := owed, gen := Gen} = Row, _NowMs) ->
     {Row#{gen := Gen + 1}, raised};
 marked(#{state := State, gen := Gen, since_ms := Since, rounds := Rounds,
@@ -565,11 +627,12 @@ owed_ready(NowMs, Limit) when is_integer(NowMs), is_integer(Limit), Limit >= 0 -
         error:badarg -> []
     end.
 
-%% @doc Every row in state `owed' with its agent, as the table holds it (for a reader that
-%% decides on a row and may have to delete exactly that row).
--spec owed_rows() -> [{term(), owed_tuple()}].
+%% @doc Every row in state `owed' with its agent, as owed/1 reads it (for a reader that
+%% decides on a row and may have to delete exactly that row: delete_owed/1 takes it back).
+-spec owed_rows() -> [{term(), owed_row()}].
 owed_rows() ->
-    try ets:select(?TABLE, [{pat_agent('$1', #{state => owed}), [], [{{'$1', '$_'}}]}])
+    try [{A, row_map(T)} || {A, T} <- ets:select(?TABLE, [{pat_agent('$1', #{state => owed}), [],
+                                                           [{{'$1', '$_'}}]}])]
     catch error:badarg -> []
     end.
 
@@ -641,7 +704,7 @@ meta_atomics() ->
 %% every held frame to the caller's heap: for a recovery, never a hot path.
 -spec scan() -> [entry()].
 scan() ->
-    Rows = ets:select(?TABLE, [{{'$1', '_', '_', '_', '_', '_', '_'},
+    Rows = ets:select(?TABLE, [{{'$1', '_', '_', '_', '_', '_', '_', '_', '_'},
                                 [{is_integer, '$1'}], ['$_']}]),
     [row_entry(R) || R <- lists:keysort(1, Rows)].
 
@@ -653,7 +716,7 @@ oldest() ->
     try ets:first(?TABLE) of
         Seq when is_integer(Seq) ->
             case ets:lookup(?TABLE, Seq) of
-                [{Seq, AgentId, _Frame, _Bytes, AdmittedMs, _Attempts, InFlight}] ->
+                [{Seq, AgentId, _Frame, _Bytes, AdmittedMs, _Attempts, InFlight, _, _}] ->
                     {Seq, AgentId, AdmittedMs, InFlight};
                 [] ->
                     none
@@ -670,7 +733,7 @@ oldest() ->
 %% of every entry behind it.
 -spec oldest_idle() -> none | {pos_integer(), term(), integer(), false}.
 oldest_idle() ->
-    try ets:select(?TABLE, [{{'$1', '$2', '_', '_', '$3', '_', false},
+    try ets:select(?TABLE, [{{'$1', '$2', '_', '_', '$3', '_', false, '_', '_'},
                              [{is_integer, '$1'}], [{{'$1', '$2', '$3', false}}]}], 1) of
         {[Entry], _Continuation} -> Entry;
         _                        -> none
@@ -768,9 +831,10 @@ default_limits() ->
     #{max => ?DEFAULT_MAX, max_bytes => ?DEFAULT_MAX_BYTES,
       max_per_agent => ?DEFAULT_MAX_PER_AGENT, ttl_ms => ?DEFAULT_TTL_MS}.
 
-row_entry({Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts, InFlight}) ->
+row_entry({Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts, InFlight, Session, Peer}) ->
     #{seq => Seq, agent => AgentId, frame => Frame, bytes => Bytes,
-      admitted_ms => AdmittedMs, attempts => Attempts, in_flight => InFlight}.
+      admitted_ms => AdmittedMs, attempts => Attempts, in_flight => InFlight,
+      session => Session, peer => Peer}.
 
 %% Give back one entry and Bytes of the agent's share; remove the row only if its
 %% count is 0 at that instant (select_delete is atomic per object, so a concurrent

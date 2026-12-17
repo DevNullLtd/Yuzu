@@ -141,7 +141,8 @@ admit_stores_the_frame_verbatim_test() ->
               payload => <<1, 2, 3>>, extra => {any, [term]}},
         {ok, Seq} = yuzu_gw_guardian_store:admit(<<"agent-1">>, F, 42),
         ?assertEqual([#{seq => Seq, agent => <<"agent-1">>, frame => F, bytes => fb(F),
-                        admitted_ms => 42, attempts => 0, in_flight => false}],
+                        admitted_ms => 42, attempts => 0, in_flight => false,
+                        session => undefined, peer => undefined}],
                      yuzu_gw_guardian_store:scan())
     end).
 
@@ -1154,4 +1155,70 @@ concurrent_marks_each_raise_the_generation_once_test() ->
         Gens = lists:usort([maps:get(gen, yuzu_gw_guardian_store:owed(A), missing) || A <- Agents]),
         ?assertEqual([500], Gens),
         ?assertEqual(20, yuzu_gw_guardian_store:owed_count())
+    end).
+
+%%--------------------------------------------------------------------
+%% Session and peer on the entry, and the mark of a session (plan v3 2.1, 2.2 rows 1 and 1a)
+%%--------------------------------------------------------------------
+
+%% An entry carries the session id and peer its session stamped at admission, through take,
+%% release and a scan; origin/1 reads them without the frame; every other read is as before.
+an_entry_carries_its_sessions_origin_test() ->
+    with_store([], fun() ->
+        {ok, S} = yuzu_gw_guardian_store:admit(a, frame(1), #{session => <<"s-1">>, peer => <<"10.0.0.1">>}, 5),
+        {ok, S2} = yuzu_gw_guardian_store:admit(b, frame(2), #{}, 6),
+        ?assertEqual({ok, #{session => <<"s-1">>, peer => <<"10.0.0.1">>}}, yuzu_gw_guardian_store:origin(S)),
+        ?assertEqual({ok, #{session => undefined, peer => undefined}}, yuzu_gw_guardian_store:origin(S2)),
+        ?assertMatch({ok, #{session := <<"s-1">>, peer := <<"10.0.0.1">>, in_flight := true}},
+                     yuzu_gw_guardian_store:take(S)),
+        ?assertEqual(ok, yuzu_gw_guardian_store:release(S, 1)),
+        ?assertMatch([#{seq := S, session := <<"s-1">>, attempts := 1, in_flight := false}, #{seq := S2}],
+                     yuzu_gw_guardian_store:scan()),
+        ?assertMatch({S, a, 5, false}, yuzu_gw_guardian_store:oldest_idle()),
+        ok = yuzu_gw_guardian_store:delete(S),
+        ?assertEqual(gone, yuzu_gw_guardian_store:origin(S)),
+        ?assertEqual(gone, yuzu_gw_guardian_store:origin(999999))
+    end).
+
+%% A row is made for the session of the give-up; a give-up of the same session raises it; of
+%% another session, from the upstream process, it leaves the row; of another session, from that
+%% session's own admission refusal, it replaces the row. A side without a session id matches any.
+a_mark_names_its_session_and_another_sessions_upstream_mark_is_refused_test() ->
+    with_store([], fun() ->
+        Up = fun(S) -> #{session => S, peer => <<"p">>, from => upstream} end,
+        ok = yuzu_gw_guardian_store:mark_owed(a, Up(<<"s-A">>), 100),
+        ?assertMatch(#{session := <<"s-A">>, peer := <<"p">>, gen := 1, since_ms := 100},
+                     yuzu_gw_guardian_store:owed(a)),
+        ok = yuzu_gw_guardian_store:mark_owed(a, Up(<<"s-A">>), 200),
+        ?assertMatch(#{session := <<"s-A">>, gen := 2, since_ms := 100}, yuzu_gw_guardian_store:owed(a)),
+        Row = yuzu_gw_guardian_store:owed(a),
+        %% an entry of an older session, given up later by the upstream process
+        ok = yuzu_gw_guardian_store:mark_owed(a, Up(<<"s-OLD">>), 300),
+        ?assertEqual(Row, yuzu_gw_guardian_store:owed(a)),
+        %% the session's own refusal: the live session, the row is its own now
+        ok = yuzu_gw_guardian_store:mark_owed(a, #{session => <<"s-B">>, peer => <<"q">>, from => session}, 400),
+        ?assertMatch(#{session := <<"s-B">>, peer := <<"q">>, gen := 1, since_ms := 400, rounds := 0,
+                       state := owed},
+                     yuzu_gw_guardian_store:owed(a)),
+        %% without a session on either side the rows match
+        ok = yuzu_gw_guardian_store:mark_owed(a, 500),
+        ?assertMatch(#{session := <<"s-B">>, gen := 2}, yuzu_gw_guardian_store:owed(a)),
+        ok = yuzu_gw_guardian_store:mark_owed(c, 600),
+        ok = yuzu_gw_guardian_store:mark_owed(c, Up(<<"s-C">>), 700),
+        ?assertMatch(#{session := undefined, gen := 2}, yuzu_gw_guardian_store:owed(c)),
+        ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count())
+    end).
+
+%% A row that keeps no custody is not touched by an upstream give-up of its own session, and is
+%% replaced by a live session's own refusal of another one (the new session may hold custody).
+a_no_custody_row_is_replaced_only_by_a_newer_session_test() ->
+    with_store([], fun() ->
+        ok = yuzu_gw_guardian_store:mark_owed(a, #{session => <<"s-A">>, from => upstream}, 1),
+        %% (no operation makes this state yet: the answer rule that does is a later commit)
+        true = ets:update_element(yuzu_gw_guardian_hold, {owed, a}, {2, no_custody}),
+        ?assertMatch(#{state := no_custody}, yuzu_gw_guardian_store:owed(a)),
+        ok = yuzu_gw_guardian_store:mark_owed(a, #{session => <<"s-A">>, from => upstream}, 5),
+        ?assertMatch(#{state := no_custody, gen := 1}, yuzu_gw_guardian_store:owed(a)),
+        ok = yuzu_gw_guardian_store:mark_owed(a, #{session => <<"s-B">>, from => session}, 9),
+        ?assertMatch(#{state := owed, session := <<"s-B">>}, yuzu_gw_guardian_store:owed(a))
     end).

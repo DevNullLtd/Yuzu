@@ -4,7 +4,7 @@
 %%%
 %%% `hold' says "the gateway could not pass your reports on and returned them: keep your
 %%% own copy". `replay' says "the server is reachable again: send your copy". They are
-%%% sent through the agent's session process (yuzu_gw_agent:guardian_signal/3), which
+%%% sent through the agent's session process (yuzu_gw_agent:guardian_signal/4), which
 %%% writes them to the agent's stream like any command.
 %%%
 %%% SECURITY (plan 3.11). These are the ONLY two commands the gateway originates. Both
@@ -63,7 +63,7 @@
 
 -export([command/1, is_signal_reply/1, signals/0]).
 -export([new/0, tick/3, note_frame/3, note_frame/4, reserved/1]).
--export([hold_interval_ms/0, hold_max_sends/0, silent_after_ms/0, silent_tries/0,
+-export([absent_ms/0, hold_interval_ms/0, hold_max_sends/0, silent_after_ms/0, silent_tries/0,
          replays_per_tick/0, reserve_entries/0, reserve_bytes/0, release_idle_ms/0,
          release_max_ms/0]).
 
@@ -84,6 +84,9 @@
     %% AgentId => {the monotonic ms of its last hold, the holds sent} (memory only: a
     %% restart forgets it and a hold goes out at once; the owed row carries no send count).
     holds = #{} :: #{term() => {integer(), pos_integer()}},
+    %% AgentId => the monotonic ms of the first tick, in the current unbroken run of ticks, that
+    %% found no session for it (memory only: a restart starts the 120 s again, never ends a row).
+    absent = #{} :: #{term() => integer()},
     %% AgentId => the replays it has not answered since it last answered one.
     silent = #{} :: #{term() => pos_integer()}
 }).
@@ -92,6 +95,8 @@
 %% Hold: at most five signals since the row last went to `owed', 60 s apart.
 -define(HOLD_INTERVAL_MS, 60000).
 -define(HOLD_MAX_SENDS, 5).
+%% A row whose agent has had no session for this long, unbroken, is deleted.
+-define(ABSENT_MS, 120000).
 %% At most this many holds go out in one tick (a burst of newly owed agents is spread).
 -define(HOLDS_PER_TICK, 500).
 %% A replay with no frame after this long is silent; the third silent replay ends the row.
@@ -141,6 +146,7 @@ new_id() ->
 new() -> #sig{}.
 
 %% @doc The settings, for the tests and the docs.
+absent_ms()        -> ?ABSENT_MS.
 hold_interval_ms() -> ?HOLD_INTERVAL_MS.
 hold_max_sends()   -> ?HOLD_MAX_SENDS.
 silent_after_ms()  -> ?SILENT_AFTER_MS.
@@ -278,39 +284,68 @@ replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes},
     end.
 
 replay_one(Now, Agent, #sig{replays = Replays, silent = Silent} = Sig) ->
-    case yuzu_gw_guardian_store:set_replayed(Agent, Now) of
-        {ok, Row} ->
-            Mark = yuzu_gw_guardian_store:last_seq(),
-            case yuzu_gw_agent:guardian_signal(Agent, replay, maps:is_key(Agent, Silent)) of
-                ok ->
-                    Sig#sig{replays = Replays#{Agent => {Now, Mark, undefined, true}},
-                            holds = maps:remove(Agent, Sig#sig.holds)};
-                {error, no_session} ->
-                    %% The session is gone: so is the use of the row, if it is still the
-                    %% row this tick asked.
-                    _ = yuzu_gw_guardian_store:delete_owed(Row),
-                    Sig#sig{silent = maps:remove(Agent, Silent)}
+    %% Whether the agent has a session is asked BEFORE the row moves: a miss changes nothing
+    %% here (the hold phase of the tick keeps the absence clock and decides the row's end).
+    case yuzu_gw_registry:lookup_local_session(Agent) of
+        {ok, _Session} ->
+            case yuzu_gw_guardian_store:set_replayed(Agent, Now) of
+                {ok, #{session := RowSession}} ->
+                    Mark = yuzu_gw_guardian_store:last_seq(),
+                    case yuzu_gw_agent:guardian_signal(Agent, replay, maps:is_key(Agent, Silent),
+                                                       RowSession) of
+                        ok ->
+                            Sig#sig{replays = Replays#{Agent => {Now, Mark, undefined, true}},
+                                    holds = maps:remove(Agent, Sig#sig.holds),
+                                    absent = maps:remove(Agent, Sig#sig.absent)};
+                        {error, no_session} ->
+                            %% The session went between the two reads: the replay did not go,
+                            %% so it is not a round (the row is as it was but for the stamp).
+                            _ = yuzu_gw_guardian_store:unreplay(Agent, Now),
+                            Sig
+                    end;
+                _GoneOrMoved ->
+                    Sig
             end;
-        _GoneOrMoved ->
+        _NoSession ->
             Sig
     end.
 
 %% Holds: each owed agent that has been sent fewer than five and none in the last 60 s,
-%% at most 500 in a tick. The map keeps only the agents still owed.
-hold(Now, #sig{holds = Holds} = Sig) ->
+%% at most 500 in a tick. The map keeps only the agents still owed. An agent whose session is
+%% missing is not sent a hold and its row is kept: the absence clock starts (or goes on), and
+%% a row whose agent has been without a session for 120 s, unbroken, is deleted if it is
+%% still the row this tick read (plan v3 2.2 row 15).
+hold(Now, #sig{holds = Holds, absent = Absent} = Sig) ->
     Rows = yuzu_gw_guardian_store:owed_rows(),
-    Kept = maps:with([A || {A, _} <- Rows], Holds),
+    Agents = [A || {A, _} <- Rows],
+    Kept = maps:with(Agents, Holds),
     Due = [{A, Row, Sent} || {A, Row} <- Rows,
                              {true, Sent} <- [hold_due(maps:find(A, Kept), Now)]],
-    lists:foldl(fun({Agent, Row, Sent}, #sig{holds = H} = Acc) ->
-                        case yuzu_gw_agent:guardian_signal(Agent, hold, Sent > 0) of
+    lists:foldl(fun({Agent, Row, Sent}, #sig{holds = H, absent = Ab} = Acc) ->
+                        case yuzu_gw_agent:guardian_signal(Agent, hold, Sent > 0,
+                                                           maps:get(session, Row)) of
                             ok ->
-                                Acc#sig{holds = H#{Agent => {Now, Sent + 1}}};
+                                Acc#sig{holds = H#{Agent => {Now, Sent + 1}},
+                                        absent = maps:remove(Agent, Ab)};
                             {error, no_session} ->
-                                _ = yuzu_gw_guardian_store:delete_owed(Row),
-                                Acc
+                                absent(Now, Agent, Row, Acc)
                         end
-                end, Sig#sig{holds = Kept}, lists:sublist(Due, ?HOLDS_PER_TICK)).
+                end, Sig#sig{holds = Kept, absent = maps:with(Agents, Absent)},
+                lists:sublist(Due, ?HOLDS_PER_TICK)).
+
+absent(Now, Agent, Row, #sig{absent = Absent} = Sig) ->
+    First = maps:get(Agent, Absent, Now),
+    case Now - First >= ?ABSENT_MS of
+        true ->
+            case yuzu_gw_guardian_store:delete_owed(Row) of
+                true  -> telemetry:execute([yuzu, gw, guardian, owed_dropped], #{count => 1},
+                                           #{reason => absent});
+                false -> ok
+            end,
+            Sig#sig{absent = maps:remove(Agent, Absent)};
+        false ->
+            Sig#sig{absent = Absent#{Agent => First}}
+    end.
 
 hold_due(error, _Now)                                       -> {true, 0};
 hold_due({ok, {At, Sent}}, Now) when Sent < ?HOLD_MAX_SENDS,

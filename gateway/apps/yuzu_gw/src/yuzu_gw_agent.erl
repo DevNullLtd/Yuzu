@@ -99,7 +99,7 @@
          get_info/1,
          disconnect/1,
          reannounce/2,
-         guardian_signal/3]).
+         guardian_signal/4]).
 
 %% gen_statem callbacks
 -export([callback_mode/0, init/1, terminate/3, code_change/4, format_status/1]).
@@ -269,14 +269,17 @@ reannounce(Pid, SessionId) ->
 %% agent heard it (the down channel has no acknowledgement and drops a command under
 %% backpressure, which is why the caller sends again). `Resent' is true for a signal
 %% the caller has sent before, for the counter only. The signal is one of the two atoms;
-%% any other value does not match.
--spec guardian_signal(binary(), yuzu_gw_guardian_signal:signal(), boolean()) ->
+%% any other value does not match. RowSession is the session id of the owed row the signal
+%% is for (`undefined' when the row names none): the session that receives it writes
+%% nothing and deletes that row when it is not that session (plan v3 2.2 row 15a), so a
+%% signal for an old session never reaches the agent of a newer one.
+-spec guardian_signal(binary(), yuzu_gw_guardian_signal:signal(), boolean(), term()) ->
     ok | {error, no_session}.
-guardian_signal(AgentId, Signal, Resent)
+guardian_signal(AgentId, Signal, Resent, RowSession)
   when Signal =:= hold orelse Signal =:= replay, is_boolean(Resent) ->
     case yuzu_gw_registry:lookup_local_session(AgentId) of
         {ok, {Pid, _SessionId}} ->
-            gen_statem:cast(Pid, {guardian_signal, Signal, Resent});
+            gen_statem:cast(Pid, {guardian_signal, Signal, Resent, RowSession});
         _NoSession ->
             telemetry:execute([yuzu, gw, guardian, signal_not_sent], #{count => 1},
                               #{reason => no_session}),
@@ -404,7 +407,7 @@ registering(internal, {register, ConnKey, Ack},
             {stop, normal}
     end;
 
-registering(cast, {guardian_signal, _Signal, _Resent}, _Data) ->
+registering(cast, {guardian_signal, _Signal, _Resent, _RowSession}, _Data) ->
     %% Not streaming yet: a signal is dropped, never postponed (the caller sends again).
     signal_not_sent(),
     keep_state_and_data;
@@ -456,7 +459,7 @@ recovering(internal, recover, {recover, Key, Predecessor}) ->
         none      -> {stop, normal}
     end;
 
-recovering(cast, {guardian_signal, _Signal, _Resent}, _Data) ->
+recovering(cast, {guardian_signal, _Signal, _Resent, _RowSession}, _Data) ->
     signal_not_sent(),
     keep_state_and_data;
 
@@ -528,7 +531,7 @@ give_up(#data{agent_id = AgentId, session_id = SessionId, stream_pid = StreamPid
         Outcome, Why) ->
     _ = yuzu_gw_registry:leave_agent_group(AgentId),
     yuzu_gw_registry:deregister_agent(AgentId, self(), SessionId),
-    clear_owed_row(AgentId),
+    clear_owed_row(AgentId, SessionId),
     case StreamPid of
         undefined -> ok;
         _         -> StreamPid ! close_stream
@@ -690,7 +693,7 @@ connecting(info, {'DOWN', MonRef, process, _Pid, _Reason},
 connecting(cast, disconnect, Data) ->
     {next_state, disconnected, Data};
 
-connecting(cast, {guardian_signal, _Signal, _Resent}, _Data) ->
+connecting(cast, {guardian_signal, _Signal, _Resent, _RowSession}, _Data) ->
     signal_not_sent(),
     keep_state_and_data;
 
@@ -725,7 +728,12 @@ connecting(cast, {upstream_reannounced, _OtherSessionId}, _Data) ->
 %% State: streaming — the hot path
 %%--------------------------------------------------------------------
 
-streaming(enter, _OldState, _Data) ->
+streaming(enter, _OldState, #data{agent_id = AgentId, session_id = SessionId}) ->
+    %% A row of this agent that names an older session is not this session's to keep (plan
+    %% v3 row 15a): an upstream give-up of an old session's entry can land after this
+    %% session registered. Compare-delete it. Rows 14 (owner restart: same session, nothing
+    %% to do) and the first hold of the session are the hold cadence's.
+    drop_row_of_other_session(AgentId, SessionId),
     keep_state_and_data;
 
 streaming(cast, {dispatch, CommandReq, {ReplyTo, FanoutRef}}, Data) ->
@@ -751,7 +759,24 @@ streaming(cast, {dispatch, CommandReq, {ReplyTo, FanoutRef}}, Data) ->
                                   Plugin}},
     {keep_state, Data#data{pending = Pending2}};
 
-streaming(cast, {guardian_signal, Signal, Resent}, #data{stream_pid = StreamPid})
+streaming(cast, {guardian_signal, Signal, _Resent, RowSession},
+          #data{stream_pid = StreamPid, agent_id = AgentId, session_id = SessionId})
+  when Signal =:= hold orelse Signal =:= replay, is_pid(StreamPid),
+       RowSession =/= undefined, RowSession =/= SessionId ->
+    %% The signal is for another session's row: write nothing, and delete that row if it is
+    %% still that session's (a newer session may have marked its own since).
+    case yuzu_gw_guardian_store:owed(AgentId) of
+        #{session := RowSession} = Row ->
+            case yuzu_gw_guardian_store:delete_owed(Row) of
+                true  -> owed_dropped(stale_session);
+                false -> ok
+            end;
+        _Other ->
+            ok
+    end,
+    keep_state_and_data;
+
+streaming(cast, {guardian_signal, Signal, Resent, _RowSession}, #data{stream_pid = StreamPid})
   when Signal =:= hold orelse Signal =:= replay, is_pid(StreamPid) ->
     %% The gateway's own command to its agent (plan v2 3.3): built from the closed atom
     %% (yuzu_gw_guardian_signal:command/1), written like any command but with NO pending
@@ -762,7 +787,7 @@ streaming(cast, {guardian_signal, Signal, Resent}, #data{stream_pid = StreamPid}
                       #{signal => Signal, resent => Resent}),
     keep_state_and_data;
 
-streaming(cast, {guardian_signal, _Signal, _Resent}, _Data) ->
+streaming(cast, {guardian_signal, _Signal, _Resent, _RowSession}, _Data) ->
     signal_not_sent(),
     keep_state_and_data;
 
@@ -773,7 +798,9 @@ streaming(info, {stream_data, ResponseFrame}, #data{agent_id = AgentId} = Data) 
     %% BEFORE the command-correlation path — otherwise they would hit the
     %% orphan-drop in handle_stream_response/2. AgentId is the gateway-asserted
     %% bound identity (never read from the frame).
-    case yuzu_gw_guardian:intercept(AgentId, ResponseFrame) of
+    case yuzu_gw_guardian:intercept(AgentId, ResponseFrame,
+                                    #{session => Data#data.session_id,
+                                      peer => Data#data.peer_addr}) of
         forwarded   -> keep_state_and_data;
         passthrough -> handle_stream_response(ResponseFrame, Data)
     end;
@@ -1063,7 +1090,7 @@ do_cleanup(#data{agent_id = AgentId, session_id = SessionId, owner_key = Key} = 
     %% under a newer session, only this session's index entry goes.
     _ = yuzu_gw_registry:leave_agent_group(AgentId),
     yuzu_gw_registry:deregister_agent(AgentId, self(), SessionId),
-    clear_owed_row(AgentId),
+    clear_owed_row(AgentId, SessionId),
     fail_pending(Data),
     announce_disconnected(Data, normal).
 
@@ -1074,12 +1101,41 @@ do_cleanup(#data{agent_id = AgentId, session_id = SessionId, owner_key = Key} = 
 %% one starts, and its row (the agent's, marked for the live session) is not its to
 %% delete. Called after the deregistration, so a session of this agent that the registry
 %% still routes is another process's.
-clear_owed_row(AgentId) ->
+clear_owed_row(AgentId, SessionId) ->
     Self = self(),
     case yuzu_gw_registry:lookup_local_session(AgentId) of
-        {ok, {Other, _SessionId}} when Other =/= Self -> ok;
-        _                                              -> drop_owed_row(AgentId)
+        {ok, {Other, _}} when Other =/= Self -> ok;
+        _                                    -> drop_row_of_session(AgentId, SessionId)
     end.
+
+%% Delete the agent's row only if it is this session's (or names none): the end of a
+%% session owns its own row, not the row an older or a newer session left. The row is read
+%% once and deleted only if it is still that row (plan v3 2.2 row 12).
+drop_row_of_session(AgentId, SessionId) ->
+    case yuzu_gw_guardian_store:owed(AgentId) of
+        #{session := RowSession} = Row when RowSession =:= undefined; RowSession =:= SessionId ->
+            _ = yuzu_gw_guardian_store:delete_owed(Row),
+            ok;
+        _OtherSessionsOrNone ->
+            ok
+    end.
+
+%% The agent's row names a session other than SessionId (both known): it is not this
+%% session's. Deleted as read (a newer mark makes a new row that this does not take).
+drop_row_of_other_session(AgentId, SessionId) ->
+    case yuzu_gw_guardian_store:owed(AgentId) of
+        #{session := RowSession} = Row
+          when RowSession =/= undefined, SessionId =/= undefined, RowSession =/= SessionId ->
+            case yuzu_gw_guardian_store:delete_owed(Row) of
+                true  -> owed_dropped(stale_session);
+                false -> ok
+            end;
+        _ ->
+            ok
+    end.
+
+owed_dropped(Reason) ->
+    telemetry:execute([yuzu, gw, guardian, owed_dropped], #{count => 1}, #{reason => Reason}).
 
 %% Delete the row as it stands now (read once, then deleted only if it is still that row: a
 %% mark in between made a new episode, which this session's end does not own).

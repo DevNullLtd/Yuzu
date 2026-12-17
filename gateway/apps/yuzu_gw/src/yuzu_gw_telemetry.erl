@@ -66,6 +66,7 @@
     [yuzu, gw, guardian, signal_not_sent],
     [yuzu, gw, guardian, signal_reply_dropped],
     [yuzu, gw, guardian, signal_unanswered],
+    [yuzu, gw, guardian, owed_dropped],
     [yuzu, gw, guardian, replay_reserved],
 
     %% Heartbeat admission (connection-bound sessions)
@@ -436,6 +437,15 @@ handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _
 %% and the agents holding a replay reservation, once a second.
 handle_event([yuzu, gw, guardian, signal_unanswered], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], N);
+
+%% An owed row the gateway deleted because it no longer belongs to a session: the agent had
+%% no session for 120 s (`absent'), or a signal or a session entering `streaming' found the
+%% row naming an older session (`stale_session'). The agent resends its own copy on a new
+%% session, so nothing is owed any more.
+handle_event([yuzu, gw, guardian, owed_dropped], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total,
+                           [closed(maps:get(reason, Meta, unknown), guardian_owed_dropped_reasons())],
+                           N);
 
 handle_event([yuzu, gw, guardian, replay_reserved], #{agents := Agents}, _Meta, _Config) ->
     prometheus_gauge:set(yuzu_gw_guardian_replay_reserved, [], Agents);
@@ -838,6 +848,7 @@ guardian_returned_reasons() -> yuzu_gw_guardian:returned_reasons().
 guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
 guardian_signals() -> yuzu_gw_guardian_signal:signals().
 guardian_signal_not_sent_reasons() -> [no_session, not_streaming].
+guardian_owed_dropped_reasons() -> [absent, stale_session].
 
 %% NOTIFY-ACK workstream (#5695): how a notice awaiting a resend ended.
 notify_unacked_outcomes() -> [acknowledged, superseded, session_gone, lost].
@@ -1150,6 +1161,14 @@ metric_specs() ->
                    "forwarded upstream. Only an agent that does not know the signals "
                    "answers (unknown __guard__ action): a build before the agent keeps "
                    "its own copy of the reports"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_owed_dropped_total},
+            {labels, [reason]},
+            {help, "Owed rows the gateway deleted because they no longer belong to a session, "
+                   "by reason: absent (no live session for the agent for 120 seconds, "
+                   "unbroken) and stale_session (a signal, or a session entering streaming, "
+                   "found the row naming an older session of the agent). The agent resends "
+                   "its own copy on a new session"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_unanswered_total},
             {labels, []},
@@ -1987,6 +2006,8 @@ seed_metrics() ->
         S <- guardian_signals()],
     [prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total, [atom_to_binary(R, utf8)], 0)
      || R <- guardian_signal_not_sent_reasons()],
+    [prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total, [atom_to_binary(R, utf8)], 0)
+     || R <- guardian_owed_dropped_reasons()],
     prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], 0),
     prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], 0),
     [prometheus_gauge:set(G, [], 0)
