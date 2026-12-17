@@ -97,6 +97,15 @@ class FileSearchDefinitionColumns(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertRegex(text, rf'"{kind}\|"', f"no `\"{kind}|\"` row prefix in the row headers")
 
+    def test_search_and_package_files_declare_row_kind_as_the_discriminator(self):
+        # Both sit on a plugin whose other rows are key|value: without the flag a result-set
+        # matcher splits their rows into key and remainder and no column ever matches.
+        for index in (0, 1):
+            columns = _definition(index)["spec"]["result"]["columns"]
+            with self.subTest(action=FILE_ACTIONS[index]):
+                self.assertEqual([c["name"] for c in columns if c.get("discriminator") is True], ["row_kind"])
+                self.assertEqual(columns[0]["name"], "row_kind")
+
     def test_every_column_describes_the_kinds_it_serves(self):
         # A column whose description names no row kind of the slice is a dead column.
         columns = _definition()["spec"]["result"]["columns"]

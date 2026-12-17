@@ -247,6 +247,7 @@ spec:
     columns:
       - name: row_kind
         type: string
+        discriminator: true
         values: [match, extents, version, volume, gap, gaps_dropped, volumes_dropped, coverage, cursor, search]
         description: 'Row shape discriminator (field 0). Values: match, extents, version (only with a version or product filter), volume, gap, gaps_dropped, volumes_dropped, coverage, cursor and search (the last row of every slice).'
         example: match
@@ -386,6 +387,7 @@ spec:
     columns:
       - name: row_kind
         type: string
+        discriminator: true
         values: [package, match, extents, volume, gap, gaps_dropped, files, coverage, search]
         description: 'Row shape discriminator (field 0). Values: package (one per instance of the name), match, extents, volume, gap, gaps_dropped, files, coverage and search (the last row of every answer).'
         example: match
