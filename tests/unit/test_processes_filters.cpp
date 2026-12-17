@@ -171,8 +171,8 @@ TEST_CASE("processes filters: a column that was not read is unevaluated", "[proc
           V::unevaluated);
     CHECK(pf::matches(filters({{"user", "1001"}}), unnamed, pf::NameRule::posix) == V::yes);
     CHECK(pf::matches(filters({{"user", "1002"}}), unnamed, pf::NameRule::posix) == V::no);
-    unnamed.owner_unnamed = true; // the OS answered that the id has no name
-    CHECK(pf::matches(filters({{"user", "alice"}}), unnamed, pf::NameRule::posix) == V::no);
+    CHECK(pf::matches(filters({{"user", "alice"}}), unnamed, pf::NameRule::windows) ==
+          V::unevaluated);
 }
 
 TEST_CASE("processes filters: min_age includes its boundary second", "[processes][agent]") {

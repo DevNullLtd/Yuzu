@@ -112,7 +112,6 @@ inline constexpr NameRule kHostNameRule = NameRule::posix;
 struct Subject {
     std::uint32_t pid{0};
     std::optional<std::string_view> name, owner_id, owner_name, path, sha256;
-    bool owner_unnamed{false}; ///< the OS answered that no account has owner_id
     std::optional<std::uint64_t> age_seconds;
 };
 
@@ -143,8 +142,8 @@ inline FilterVerdict owner_is(const std::string& user, const Subject& subject, N
     } else if (const auto wanted = yuzu::shared::parse_uid_text(user)) {
         return verdict_of(yuzu::shared::parse_uid_text(*subject.owner_id) == wanted);
     }
-    if (subject.owner_unnamed)
-        return FilterVerdict::no;
+    // An owner with no name cannot be ruled out: a lookup that could not reach its directory can
+    // answer that no account has the id.
     if (!subject.owner_name)
         return FilterVerdict::unevaluated;
     if (rule == NameRule::posix)

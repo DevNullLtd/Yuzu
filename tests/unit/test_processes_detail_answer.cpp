@@ -156,6 +156,25 @@ TEST_CASE("processes detail answer: an account with no name leaves the answer co
     CHECK(out.provenance.empty());
 }
 
+TEST_CASE("processes detail answer: under a name filter an owner no account has is unevaluated",
+          "[processes]") {
+    const auto list = listing({process(10, "a", 777), process(11, "b", 502)});
+    const std::vector<AccountName> names{unnamed(AccountNameCause::not_found), named("bob")};
+    pd::Filters by_name;
+    by_name.user = "alice";
+    const auto out = answer(list, names, by_name);
+    REQUIRE(out.rows.size() == 1);
+    CHECK(out.provenance == "processes:detail:filter_unevaluated");
+    CHECK(out.rows.back().ends_with("|partial|filter_unevaluated|2|0|0|0|0|0|0|0|1"));
+
+    pd::Filters by_id; // an id filter needs no name
+    by_id.user = "777";
+    const auto exact = answer(list, names, by_id);
+    REQUIRE(exact.rows.size() == 2);
+    CHECK(has(exact.rows[0], "process|10|1|a|777||not_found|"));
+    CHECK(exact.provenance.empty());
+}
+
 TEST_CASE("processes detail answer: a name that could not be read makes the answer partial",
           "[processes]") {
     for (const auto cause : {AccountNameCause::lookup_failed, AccountNameCause::oversized,

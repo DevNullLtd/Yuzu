@@ -150,7 +150,6 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
                                                      : AccountNameCause::not_attempted;
                     owner.status = yuzu::shared::account_name_cause_token(why);
                     name_failed = why != AccountNameCause::not_found;
-                    subject.owner_unnamed = !name_failed;
                 }
             }
         }
