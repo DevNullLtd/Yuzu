@@ -167,3 +167,31 @@ TEST_CASE("processes plugin: a filter an action does not take, or cannot parse, 
         CHECK(captured_rows(result.captured) == std::vector<std::string>{c.row});
     }
 }
+
+// Shape only: this test binary's own image can be over the hash cap or be replaced by a rebuild.
+TEST_CASE("processes plugin: list_hashed and list_tree with a pid filter answer that one process",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto hashed = run(*plugin, "list_hashed", {{"pid", own_pid()}});
+    CHECK(hashed.rc == 0);
+    const auto hashed_rows = captured_rows(hashed.captured);
+    REQUIRE(hashed_rows.size() == 1);
+    CHECK(hashed_rows[0].starts_with("proc|" + own_pid() + "|"));
+
+    const auto tree = run(*plugin, "list_tree", {{"pid", own_pid()}});
+    CHECK(tree.rc == 0);
+    const auto tree_rows = captured_rows(tree.captured);
+    REQUIRE(tree_rows.size() == 1);
+    CHECK(tree_rows[0].starts_with("proc|" + own_pid() + "|"));
+
+    for (const char* action : {"list_hashed", "list_tree"}) {
+        const auto refused = run(*plugin, action, {{"user", "root"}});
+        CHECK(refused.rc == 1);
+        CHECK(captured_rows(refused.captured) ==
+              std::vector<std::string>{"error|filter_not_supported|user"});
+    }
+}

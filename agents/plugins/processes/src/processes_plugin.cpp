@@ -5,8 +5,10 @@
  *   "list"        — List running processes: PID, name. Filters: pid, name.
  *   "list_hashed" — List running processes with the SHA-256 of the on-disk
  *                   executable image + its path: proc|pid|name|sha256|path.
+ *                   Filters: pid, name, path, sha256.
  *   "list_tree"   — List running processes with parent PID + image hash for
  *                   tree reconstruction: proc|pid|ppid|name|sha256|path.
+ *                   Filters: pid, name, path, sha256.
  *   "query"       — Filter process list by case-insensitive name match.
  *
  * Output is pipe-delimited via write_output():
@@ -416,6 +418,16 @@ void report_exe_gaps(yuzu::CommandContext& ctx, const yuzu::shared::ProcAccessTa
                               "processes:exe_unreadable");
 }
 
+// Called after report_exe_gaps: the one status carries both causes when both apply.
+void report_unevaluated(yuzu::CommandContext& ctx, const yuzu::shared::ProcAccessTally& tally,
+                        std::size_t unevaluated) {
+    if (unevaluated == 0)
+        return;
+    ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                          tally.constrained() ? "processes:exe_unreadable,filter_unevaluated"
+                                              : "processes:filter_unevaluated");
+}
+
 // ABI4 capability declarations (#2204). All four actions call the same
 // enumerate_processes() (and, for the hashed/tree variants, resolve_exe_path
 // + sha256_file) — Linux (/proc), Windows (CreateToolhelp32Snapshot +
@@ -495,10 +507,10 @@ public:
             return do_list(ctx, params);
         }
         if (action == "list_hashed") {
-            return do_list_hashed(ctx);
+            return do_list_hashed(ctx, params);
         }
         if (action == "list_tree") {
-            return do_list_tree(ctx);
+            return do_list_tree(ctx, params);
         }
         if (action == "query") {
             return do_query(ctx, params);
@@ -558,20 +570,38 @@ private:
 #endif
     }
 
-    int do_list_tree(yuzu::CommandContext& ctx) {
+    int do_list_tree(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto filters = yuzu::processes::parse_filters(
+            [&params](std::string_view key) { return params.get(key); },
+            yuzu::processes::kHashedFilters);
+        if (!filters) {
+            ctx.write_output(filters.error());
+            return 1;
+        }
         auto procs = enumerate_processes();
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
         yuzu::shared::ProcAccessTally tally; // WP13 UP14
         const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
+        std::size_t unevaluated = 0;
         for (const auto& p : procs) {
-            std::string path = resolve_exe_path(p.pid, tally);
-            std::string hash = hash_process_image(p.pid, path, hash_cache, guard, action_deadline, budget);
-            settle_row(p, path, hash);
-            ctx.write_output(yuzu::processes::format_tree_row(p.pid, p.ppid, p.name, hash, path));
+            const auto row = yuzu::processes::judge_hashed_row(
+                *filters, static_cast<std::uint32_t>(p.pid), p.name,
+                [&] { return resolve_exe_path(p.pid, tally); },
+                [&](const std::string& path) {
+                    return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
+                                              budget);
+                },
+                [&p](std::string& path, std::string& hash) { settle_row(p, path, hash); });
+            if (row.verdict == yuzu::processes::FilterVerdict::unevaluated)
+                ++unevaluated;
+            else if (row.verdict == yuzu::processes::FilterVerdict::yes)
+                ctx.write_output(
+                    yuzu::processes::format_tree_row(p.pid, p.ppid, p.name, row.hash, row.path));
         }
         report_exe_gaps(ctx, tally);
+        report_unevaluated(ctx, tally, unevaluated);
         return 0;
     }
 
@@ -581,20 +611,38 @@ private:
     // multi-GB read. sha256/path are empty when the path can't be resolved (kernel
     // threads, access-denied) or the file is gone; an image over the cap reads
     // `hash_unavailable:too_large` on Linux and is empty on Windows and macOS.
-    int do_list_hashed(yuzu::CommandContext& ctx) {
+    int do_list_hashed(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto filters = yuzu::processes::parse_filters(
+            [&params](std::string_view key) { return params.get(key); },
+            yuzu::processes::kHashedFilters);
+        if (!filters) {
+            ctx.write_output(filters.error());
+            return 1;
+        }
         auto procs = enumerate_processes();
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
         yuzu::shared::ProcAccessTally tally; // WP13 UP14
         const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
+        std::size_t unevaluated = 0;
         for (const auto& p : procs) {
-            std::string path = resolve_exe_path(p.pid, tally);
-            std::string hash = hash_process_image(p.pid, path, hash_cache, guard, action_deadline, budget);
-            settle_row(p, path, hash);
-            ctx.write_output(yuzu::processes::format_hashed_row(p.pid, p.name, hash, path));
+            const auto row = yuzu::processes::judge_hashed_row(
+                *filters, static_cast<std::uint32_t>(p.pid), p.name,
+                [&] { return resolve_exe_path(p.pid, tally); },
+                [&](const std::string& path) {
+                    return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
+                                              budget);
+                },
+                [&p](std::string& path, std::string& hash) { settle_row(p, path, hash); });
+            if (row.verdict == yuzu::processes::FilterVerdict::unevaluated)
+                ++unevaluated;
+            else if (row.verdict == yuzu::processes::FilterVerdict::yes)
+                ctx.write_output(
+                    yuzu::processes::format_hashed_row(p.pid, p.name, row.hash, row.path));
         }
         report_exe_gaps(ctx, tally);
+        report_unevaluated(ctx, tally, unevaluated);
         return 0;
     }
 
