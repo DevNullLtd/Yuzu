@@ -537,7 +537,7 @@ metadata:
     macOS name /private/tmp, not /tmp); optional base_dir restricts access.
     Maximum content size is 100 MB. Not atomic: an append that fails part
     way answers partial with bytes_appended, and one not answered within its deadline may have appended
-    some or all of the bytes.
+    some or all of the bytes, or may still append them: read the file before repeating it.
   tags: [filesystem, action, logging, configuration]
 
 spec:

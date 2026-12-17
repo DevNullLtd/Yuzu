@@ -1016,7 +1016,8 @@ struct Original {
 
 inline constexpr std::string_view kOldOrNew = "the file holds the complete old or the complete new content";
 inline constexpr std::string_view kAbsentOrComplete = "once the blocked write ends the file is absent or complete";
-inline constexpr std::string_view kMayBeAppended = "some or all of the bytes may have been appended";
+inline constexpr std::string_view kMayBeAppended =
+    "some or all of the bytes may still be appended; read the file before repeating";
 inline constexpr std::string_view kTempMayRemain = "a temporary entry may have been left behind";
 
 // create_temp and create_temp_dir: an entry in `directory` (the system's temporary directory when it is empty),
