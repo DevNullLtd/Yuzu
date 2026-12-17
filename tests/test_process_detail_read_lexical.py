@@ -74,8 +74,8 @@ TU_BANS = re.compile(r"\b((?:Nt|Zw)[A-Z]\w*|sysctl|sysctlbyname|KERN_PROC\w*)\b"
 MACH_INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"](mach/[^>\"]*)[>\"]")
 MACH_ALLOWED = {"mach/mach_time.h", "mach/machine.h"}
 PROC_PID = re.compile(r"\bPROC_PID\w*")
-PROC_PID_ALLOWED = {"PROC_PIDTASKALLINFO", "PROC_PIDARCHINFO", "PROC_PIDLISTFDS",
-                    "PROC_PIDLISTFD_SIZE"}
+PROC_PID_ALLOWED = {"PROC_PIDTASKALLINFO", "PROC_PIDTBSDINFO", "PROC_PIDARCHINFO",
+                    "PROC_PIDLISTFDS", "PROC_PIDLISTFD_SIZE"}
 RUSAGE = re.compile(r"\bRUSAGE_INFO_\w+")
 RUSAGE_ALLOWED = {"RUSAGE_INFO_V2"}
 # Every use of a libproc read is a call whose second argument is an allowed flavour, so a number, a
@@ -85,10 +85,13 @@ PID_ARGUMENT = r"(?:static_cast\s*<\s*int\s*>\s*\(\s*\w+\s*\)|\w+)"
 LIBPROC_CALL = {
     "proc_pidinfo": re.compile(
         rf"proc_pidinfo\s*\(\s*{PID_ARGUMENT}\s*,\s*"
-        r"(?:PROC_PIDTASKALLINFO|PROC_PIDARCHINFO|PROC_PIDLISTFDS)\s*,"),
+        r"(?:PROC_PIDTASKALLINFO|PROC_PIDTBSDINFO|PROC_PIDARCHINFO|PROC_PIDLISTFDS)\s*,"),
     "proc_pid_rusage": re.compile(
         rf"proc_pid_rusage\s*\(\s*{PID_ARGUMENT}\s*,\s*RUSAGE_INFO_V2\s*,"),
 }
+# The BSD info flavour answers for a zombie only with the argument 1.
+BSD_CALL = re.compile(
+    rf"proc_pidinfo\s*\(\s*{PID_ARGUMENT}\s*,\s*PROC_PIDTBSDINFO\s*,\s*1\s*,")
 LINUX_BANS = re.compile(r"\b(ifstream|fopen|readlink)\b")
 # A thread is reached from the held /proc/<pid> descriptor, task/ first, neither hop by path.
 TASK_LITERAL = re.compile(r'"task"')
@@ -173,6 +176,8 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         out.append(f"{TU}: walks a directory itself ({m.group(1)})")
     for m in TU_BANS.finditer(ident):
         out.append(f"{TU}: names {m.group(1)}")
+    if len(BSD_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: the BSD info record is not read once with the zombie argument")
     if not TOKEN_BINDING.search(ident):
         out.append(f"{TU}: `token` is not bound to the opened token handle")
     if not OWNER_SID.search(ident):
@@ -234,6 +239,10 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("an extra ptrace flavour", add("proc_pidinfo(1, PROC_PIDVNODEPATHINFO, 0, 0, 0);"),
          "PROC_PIDVNODEPATHINFO"),
         ("a descriptor flavour", add("int f = PROC_PIDFDVNODEINFO;"), "PROC_PIDFDVNODEINFO"),
+        ("another BSD info flavour", add("int f = PROC_PIDT_SHORTBSDINFO;"),
+         "PROC_PIDT_SHORTBSDINFO"),
+        ("a BSD read without the zombie argument",
+         swap("PROC_PIDTBSDINFO, 1,", "PROC_PIDTBSDINFO, 0,"), "zombie argument"),
         ("another rusage flavour", swap("RUSAGE_INFO_V2", "RUSAGE_INFO_V4"), "RUSAGE_INFO_V4"),
         ("a /mem literal", add('open("/proc/1/mem", 0);'), 'entry "mem"'),
         ("a /proc path to environ", add('open("/proc/1/environ", 0);'), 'entry "environ"'),

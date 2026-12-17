@@ -188,6 +188,20 @@ static_assert(sh::kMacCpuArm64 == CPU_TYPE_ARM64);
 /// errno of a libproc call that failed or answered short; EIO when it set none.
 int failed_errno() { return errno != 0 ? errno : EIO; }
 
+void copy_bsd_info(const proc_bsdinfo& info, sh::MacBsd& out) {
+    out.ppid = info.pbi_ppid;
+    out.uid = info.pbi_uid;
+    out.ruid = info.pbi_ruid;
+    out.status = info.pbi_status;
+    out.tdev = info.e_tdev;
+    out.start_sec = info.pbi_start_tvsec;
+    out.start_usec = info.pbi_start_tvusec;
+    // The registered name is longer than comm and empty when none is registered.
+    out.name.assign(info.pbi_name, ::strnlen(info.pbi_name, sizeof info.pbi_name));
+    if (out.name.empty())
+        out.name.assign(info.pbi_comm, ::strnlen(info.pbi_comm, sizeof info.pbi_comm));
+}
+
 /// The libproc reads. `descriptors` is one buffer reused across pids; its entries are counted and
 /// never read. Every call clears errno first and takes it straight after.
 sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
@@ -216,23 +230,24 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
             out.err = failed_errno();
             return out;
         }
-        out.ppid = info.pbsd.pbi_ppid;
-        out.uid = info.pbsd.pbi_uid;
-        out.ruid = info.pbsd.pbi_ruid;
-        out.status = info.pbsd.pbi_status;
-        out.tdev = info.pbsd.e_tdev;
-        out.start_sec = info.pbsd.pbi_start_tvsec;
-        out.start_usec = info.pbsd.pbi_start_tvusec;
+        copy_bsd_info(info.pbsd, out);
         out.resident = info.ptinfo.pti_resident_size;
         out.total_user = info.ptinfo.pti_total_user;
         out.total_system = info.ptinfo.pti_total_system;
         out.threadnum = info.ptinfo.pti_threadnum;
-        // The registered name is longer than comm and empty when none is registered.
-        out.name.assign(info.pbsd.pbi_name,
-                        ::strnlen(info.pbsd.pbi_name, sizeof info.pbsd.pbi_name));
-        if (out.name.empty())
-            out.name.assign(info.pbsd.pbi_comm,
-                            ::strnlen(info.pbsd.pbi_comm, sizeof info.pbsd.pbi_comm));
+        return out;
+    };
+    source.bsd = [](std::uint32_t pid) {
+        sh::MacBsd out;
+        proc_bsdinfo info{};
+        errno = 0;
+        // The argument 1 asks for a zombie too: with 0 this flavour answers "no such process" for one.
+        if (::proc_pidinfo(static_cast<int>(pid), PROC_PIDTBSDINFO, 1, &info, sizeof info) <
+            static_cast<int>(sizeof info)) {
+            out.err = failed_errno();
+            return out;
+        }
+        copy_bsd_info(info, out);
         return out;
     };
     source.fds = [&descriptors](std::uint32_t pid) {
