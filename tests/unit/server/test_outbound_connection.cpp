@@ -168,7 +168,7 @@ TEST_CASE("connection: port and path prefix", "[outbound_connection]") {
     }
     // Control bytes and anything outside ASCII are refused (CR, LF, NUL, DEL, a UTF-8 letter, a
     // lone high byte), each on its own and after valid segments.
-    for (const std::string bad :
+    for (const std::string& bad :
          {std::string{"/a\r"}, std::string{"/a\nb"}, std::string{"/a\0b", 4}, std::string{"/\0", 2},
           std::string{"/a\x7f"}, std::string{"/\xc3\xa9"}, std::string{"/a/\xc3\xa9/b"},
           std::string{"/a\xff"}}) {
