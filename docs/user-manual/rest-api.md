@@ -14528,7 +14528,7 @@ Errors: `401`, `403` (as above, and a cookie write that does not name this site)
 
 #### `GET /api/v1/file-search/jobs/{id}/results`
 
-MCP twin: `get_file_search_job_results`. Reads one page of a job's stored match rows, with the verdict of every device. This reader, on its two surfaces, is the one reader of the stored rows. Beyond the gate every route shares, it needs `Response:Read`, and it returns the rows of the devices that grant covers: the stored rows are ordinary results. The creator reads its own job and an administrator (the stored role) any job; for anyone else an unknown id and another creator's job are the same `404`, `reason: "not_found"`, and the refused read writes a `denied` audit row. A service-scoped token is refused.
+MCP twin: `get_file_search_job_results`. Reads one page of a job's stored match rows, with the verdict of every device. This reader, on its two surfaces, is the one reader of the stored rows. Beyond the gate every route shares, it needs `Response:Read`, and it returns the rows of the devices that grant covers: the stored rows are ordinary results. A device of the job that the grant does not cover is left out of the page, verdict and rows, with no marker. The creator reads its own job and an administrator (the stored role) any job; for anyone else an unknown id and another creator's job are the same `404`, `reason: "not_found"`, and the refused read writes a `denied` audit row. A service-scoped token is refused.
 
 **Query parameters.** Any other name, and any repeated name, is refused `400` (`reason: "invalid_request"`); an unknown name is echoed cut to 64 bytes and neutralised.
 
