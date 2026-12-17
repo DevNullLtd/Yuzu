@@ -44,8 +44,8 @@ ACTION_GUARDS = {
 # The steps those calls go through: (function, the whole statement that refuses).
 GUARD_STEPS = (
     ("admit_target(yuzu::CommandContext& ctx,",
-     "if (yuzu::filesystem::make_reserved_check()(target)) { "
-     'ctx.write_output("error|path is not accessible"); return std::nullopt; }'),
+     "[&target] { return yuzu::filesystem::make_reserved_check()(target); }); if (!refusal.empty()) { "
+     'ctx.write_output(std::format("error|{}", refusal)); return std::nullopt; }'),
     ("content_reader(yuzu::CommandContext& ctx,",
      "auto refused = admit_target(ctx, target); if (!refused) return std::nullopt;"),
     ("read_original(yuzu::CommandContext& ctx,",

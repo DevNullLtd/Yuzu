@@ -64,6 +64,22 @@ struct MountList {
     return {std::move(mounts), true};
 }
 
+/// The refusal of a target an action may not read or write, or empty. The mount table comes first
+/// and `under_mount` judges the target's spelling against it; `is_reserved` asks the filesystem
+/// about the target, so it is called only for a target under no listed mount. A link that leads to
+/// such a mount is still resolved by that call.
+template <class UnderMount, class IsReserved>
+[[nodiscard]] std::string_view target_refusal(const MountList& list, UnderMount&& under_mount,
+                                              IsReserved&& is_reserved) {
+    if (!list.complete)
+        return "mount_table_unreadable";
+    if (under_mount(list.mounts))
+        return "mount_refused";
+    if (is_reserved())
+        return "path is not accessible";
+    return {};
+}
+
 #ifdef _WIN32
 /// A drive root refused before it is touched: anything but a fixed disk. UNKNOWN fails closed;
 /// REMOVABLE, CDROM, REMOTE and RAMDISK are refused (win_hive_file_guard.hpp refuses

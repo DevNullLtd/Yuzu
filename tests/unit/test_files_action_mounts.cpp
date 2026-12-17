@@ -51,6 +51,22 @@ TEST_CASE("files mounts list: a failed table read is an empty, incomplete list",
     CHECK(none.complete);
 }
 
+TEST_CASE("files mounts: a target under a refused mount is refused before the filesystem is asked about it",
+          "[files_mounts]") {
+    int asked = 0;
+    const auto reserved = [&asked] {
+        ++asked;
+        return true;
+    };
+    const auto under = [](const std::vector<std::string>& list) { return !list.empty(); };
+    CHECK(mounts::target_refusal(mounts::mount_list_from(false, {}), under, reserved) == "mount_table_unreadable");
+    CHECK(mounts::target_refusal(mounts::mount_list_from(true, {"/mnt/nfs"}), under, reserved) == "mount_refused");
+    CHECK(asked == 0);
+    CHECK(mounts::target_refusal(mounts::mount_list_from(true, {}), under, reserved) == "path is not accessible");
+    CHECK(asked == 1);
+    CHECK(mounts::target_refusal(mounts::mount_list_from(true, {}), under, [] { return false; }).empty());
+}
+
 #if !defined(_WIN32)
 TEST_CASE("files mounts list: a table with a row that does not parse is an empty, incomplete list, the rest of it the same mounts",
           "[files_mounts][mount_table]") {

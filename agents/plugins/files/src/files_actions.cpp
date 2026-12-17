@@ -114,6 +114,7 @@
 #include <grp.h>
 #include <pwd.h>
 #include <unistd.h>
+#include <fs_walk_posix.hpp> // posix_detail::judged_spelling / judged_mounts
 #include <mount_table_read.hpp>
 #ifdef __APPLE__
 #include <sys/mount.h> // getmntinfo_r_np
@@ -844,20 +845,33 @@ yuzu::filesystem::action_mounts::MountList action_refused_mounts(const std::stri
 inline constexpr std::uint64_t kContentMaxBytes = std::uint64_t{100} << 20;
 inline constexpr std::chrono::seconds kContentReadLimit{120};
 
-// The mounts one named file's read or write refuses, or nothing once the refusal row is written: the agent's own
-// files are refused, and without the whole mount table a dead network mount could not be refused before the open.
+// Whether `target` is, or lies under, one of the listed mounts, on its spelling alone. On Windows the list holds
+// the target itself when its drive is not a fixed local disk.
+[[nodiscard]] bool target_on_refused_mount([[maybe_unused]] const std::string& target,
+                                           const std::vector<std::string>& mounts) {
+#if defined(_WIN32)
+    return !mounts.empty();
+#else
+    namespace lp = yuzu::shared::local_path;
+    namespace walk = yuzu::shared::fs_walk::posix_detail;
+    const std::string spelled = lp::posix_spelling(target, {}, /*resolve_dotdot=*/false);
+    return !spelled.empty() && lp::posix_under_mount(walk::judged_spelling(spelled), walk::judged_mounts(mounts));
+#endif
+}
+
+// The mounts one named file's read or write refuses, or nothing once the refusal row is written: an unreadable mount
+// table, a target on a listed mount and the agent's own files are refused, in that order (target_refusal).
 [[nodiscard]] std::optional<std::vector<std::string>> admit_target(yuzu::CommandContext& ctx,
                                                                   const std::string& target) {
-    if (yuzu::filesystem::make_reserved_check()(target)) {
-        ctx.write_output("error|path is not accessible");
+    auto list = action_refused_mounts(target);
+    const auto refusal = yuzu::filesystem::action_mounts::target_refusal(
+        list, [&target](const std::vector<std::string>& mounts) { return target_on_refused_mount(target, mounts); },
+        [&target] { return yuzu::filesystem::make_reserved_check()(target); });
+    if (!refusal.empty()) {
+        ctx.write_output(std::format("error|{}", refusal));
         return std::nullopt;
     }
-    auto mounts = action_refused_mounts(target);
-    if (!mounts.complete) {
-        ctx.write_output("error|mount_table_unreadable");
-        return std::nullopt;
-    }
-    return std::move(mounts.mounts);
+    return std::move(list.mounts);
 }
 
 [[nodiscard]] yuzu::shared::fs_read::ContentChunkFn chunk_reader(std::string target, std::vector<std::string> refused) {

@@ -4919,9 +4919,10 @@ test('imprint definition',
   timeout: 30,
 )
 
-# files.exists must refuse a network/device path up front and never fall back to the raw
-# caller path (WP10 review finding; the refusal is Windows-only code, so this pins the shape on
-# every host). Also runs in .github/workflows/docs-lint.yml.
+# The files plugin's path actions: the front door is the first call that sees the caller's path, the
+# reserved check is asked about a target only after the mount list, and files.exists refuses a
+# network/device path up front and never falls back to the raw caller path. Also runs in
+# .github/workflows/docs-lint.yml.
 test('files exists no raw fallback',
   _python3_test,
   args: [files('test_files_exists_no_raw_fallback_lexical.py')],
