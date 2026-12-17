@@ -537,4 +537,20 @@ TEST_CASE("WriteAt: append, exclusive create and temp creation in a held directo
     }
     CHECK(held.entries() == 4);
 }
+
+TEST_CASE("WriteAt: a delete by handle that fails clears its guard's flag", "[filesystem][write_at]") {
+    namespace nt = yuzu::win::no_reparse_detail;
+    const Held held;
+    const auto opened = yuzu::win::open_in_dir(
+        held.dir.get(), L"t", FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    REQUIRE(opened.status == yuzu::win::NoReparseOpen::ok);
+    bool deleted = true;
+    {
+        const yuzu::shared::detail::DeleteGuard no_right(opened.file.get(), &deleted);
+    }
+    CHECK_FALSE(deleted);
+    CHECK(held.get("t") == "ORIGINAL");
+}
 #endif

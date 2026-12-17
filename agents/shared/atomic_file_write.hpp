@@ -844,23 +844,28 @@ namespace detail {
     return WriteOutcome::written;
 }
 
-/// Deletes the file behind `file` (DELETE access) unless dismissed: by handle, no name resolved.
+/// Deletes the file behind `file` (DELETE access) unless dismissed: by handle, no name resolved. A
+/// delete that fails clears `*deleted` when it is given.
 class DeleteGuard {
 public:
-    explicit DeleteGuard(HANDLE file) noexcept : file_(file) {}
+    explicit DeleteGuard(HANDLE file, bool* deleted = nullptr) noexcept
+        : file_(file), deleted_(deleted) {}
     DeleteGuard(const DeleteGuard&) = delete;
     DeleteGuard& operator=(const DeleteGuard&) = delete;
     ~DeleteGuard() {
         if (file_ != nullptr) {
             FILE_DISPOSITION_INFO gone{};
             gone.DeleteFile = TRUE;
-            SetFileInformationByHandle(file_, FileDispositionInfo, &gone, sizeof(gone));
+            if (!SetFileInformationByHandle(file_, FileDispositionInfo, &gone, sizeof(gone)) &&
+                deleted_ != nullptr)
+                *deleted_ = false;
         }
     }
     void dismiss() noexcept { file_ = nullptr; }
 
 private:
     HANDLE file_;
+    bool* deleted_;
 };
 
 /// The Windows form of the mode carry-over: the DACL of `leaf` goes onto `to` (WRITE_DAC) as it
@@ -1047,9 +1052,14 @@ private:
         owner_only.get());
     if (created.status != yuzu::win::NoReparseOpen::ok)
         return {.outcome = detail::outcome_of_status(created.nt_status)};
-    detail::DeleteGuard made(created.file.get()); // keep == false: deleted by handle here
-    if (keep)
-        made.dismiss();
+    bool deleted = true;
+    {
+        detail::DeleteGuard made(created.file.get(), &deleted); // keep == false: deleted by handle here
+        if (keep)
+            made.dismiss();
+    }
+    if (!deleted)
+        return {.outcome = WriteOutcome::io};
     return {.outcome = WriteOutcome::written, .name = std::move(name)};
 }
 #endif
