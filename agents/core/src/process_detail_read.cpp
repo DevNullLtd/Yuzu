@@ -305,6 +305,7 @@ sh::ProcessDetailList read_all() {
     const sh::DirOpen proc = sh::open_dir_no_follow("/proc");
     if (!proc.opened()) {
         sh::ProcessDetailList failed;
+        failed.fault = sh::ListFault::os_error;
         failed.list_error = proc.err;
         return failed;
     }

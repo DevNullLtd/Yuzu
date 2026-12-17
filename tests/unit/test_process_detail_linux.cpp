@@ -29,6 +29,7 @@ using yuzu::shared::Field;
 using yuzu::shared::FieldCause;
 using yuzu::shared::LinuxHostFacts;
 using yuzu::shared::LinuxProcSource;
+using yuzu::shared::ListFault;
 using yuzu::shared::PidEnumeration;
 using yuzu::shared::ProcAccessTally;
 using yuzu::shared::ProcessDetail;
@@ -487,6 +488,7 @@ TEST_CASE("list: a failed enumeration is not listed and has no rows", "[process_
     const auto list = yuzu::shared::assemble_posix_list(
         pids, [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
     CHECK_FALSE(list.listed);
+    CHECK(list.fault == ListFault::os_error);
     CHECK(list.list_error == EIO);
     CHECK(list.rows.empty());
 }
@@ -496,6 +498,7 @@ TEST_CASE("list: an enumeration with no pid is not a listing", "[process_detail]
         PidEnumeration{},
         [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
     CHECK_FALSE(list.listed);
+    CHECK(list.fault == ListFault::empty);
     CHECK(list.list_error == EIO);
     CHECK(list.rows.empty());
 }
@@ -513,6 +516,7 @@ TEST_CASE("list: the row cap is listed and truncated; outcomes are kept or count
             return pid == 3 ? RowOutcome::torn : RowOutcome::row;
         });
     CHECK(list.listed);
+    CHECK(list.fault == ListFault::none);
     CHECK(list.truncated);
     REQUIRE(list.rows.size() == 1);
     CHECK(list.rows[0].pid == 1u);
@@ -577,6 +581,7 @@ TEST_CASE("enumerate_proc_pids: a readdir that fails part-way leaves no listing"
     const auto list = yuzu::shared::assemble_posix_list(
         pids, [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
     CHECK_FALSE(list.listed);
+    CHECK(list.fault == ListFault::os_error);
     CHECK(list.rows.empty());
 }
 

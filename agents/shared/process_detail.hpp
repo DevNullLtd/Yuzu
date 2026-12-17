@@ -117,9 +117,20 @@ struct ProcessDetail {
     Field<std::string> owner_sid; ///< Windows: the SID of the process token's user, S-1-... text
 };
 
+/// Why an answer is not a listing.
+enum class ListFault : std::uint8_t {
+    none,         ///< listed, or no read ran
+    os_error,     ///< an OS call failed: `list_error` is its code
+    empty,        ///< the enumeration ran and held no process
+    malformed,    ///< the OS answer did not parse
+    over_ceiling, ///< the OS answer was larger than the byte ceiling
+    exception,    ///< the read threw
+};
+
 /// Rows are meaningful only when `listed`.
 struct ProcessDetailList {
     bool listed{false};
+    ListFault fault{ListFault::none};
     int list_error{0};
     bool truncated{false};
     std::size_t exited{0};  ///< listed pids that were gone: no row
@@ -191,6 +202,7 @@ inline ProcessDetailList assemble_posix_list(
     ProcessDetailList out;
     // A real listing always holds the caller: an enumeration with no pid is not a listing.
     if (pids.error != 0 || pids.pids.empty()) {
+        out.fault = pids.error != 0 ? ListFault::os_error : ListFault::empty;
         out.list_error = pids.error != 0 ? pids.error : EIO;
         return out;
     }

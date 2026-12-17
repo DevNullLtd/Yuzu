@@ -18,6 +18,7 @@
 
 using yuzu::shared::Field;
 using yuzu::shared::FieldCause;
+using yuzu::shared::ListFault;
 using yuzu::shared::ProcAccessTally;
 using yuzu::shared::ProcArch;
 using yuzu::shared::ProcessDetail;
@@ -213,6 +214,7 @@ TEST_CASE("windows list: row cap is truncated, end of list is not, malformed has
 
     const auto capped = yuzu::shared::assemble_windows_list(walk(buf, 1), facts);
     CHECK(capped.listed);
+    CHECK(capped.fault == ListFault::none);
     CHECK(capped.truncated);
     CHECK(capped.rows.size() == 1);
 
@@ -225,6 +227,7 @@ TEST_CASE("windows list: row cap is truncated, end of list is not, malformed has
     cut.resize(cut.size() - 1);
     const auto bad = yuzu::shared::assemble_windows_list(walk(cut), facts);
     CHECK_FALSE(bad.listed);
+    CHECK(bad.fault == ListFault::malformed);
     CHECK(bad.list_error == 13);
     CHECK(bad.rows.empty());
 }
@@ -250,6 +253,7 @@ TEST_CASE("windows list: the empty buffer a refused snapshot leaves is not liste
         yuzu::shared::parse_system_process_buffer(none, 0, 8),
         [](std::uint32_t) { return good_facts(); });
     CHECK_FALSE(list.listed);
+    CHECK(list.fault == ListFault::malformed);
     CHECK(list.list_error == 13);
     CHECK(list.rows.empty());
 }

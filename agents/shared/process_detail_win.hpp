@@ -357,6 +357,7 @@ assemble_windows_list(const SysProcWalk& walk,
                       const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
     ProcessDetailList out;
     if (walk.end == WalkEnd::malformed) {
+        out.fault = ListFault::malformed;
         out.list_error = kWinInvalidData;
         return out;
     }
