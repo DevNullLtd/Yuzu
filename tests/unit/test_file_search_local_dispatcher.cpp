@@ -947,6 +947,16 @@ TEST_CASE("file_search plugin: one real search over a fixture finds the controls
     }
 }
 
+/// Every slice carries exactly one `search` row, and it is the slice's last row.
+void check_each_slice_ends_with_one_search_row(const Search& s) {
+    for (const auto& slice : s.slices) {
+        const auto rows = captured_rows(slice.captured);
+        REQUIRE_FALSE(rows.empty());
+        CHECK(std::ranges::count_if(rows, [](const std::string& r) { return starts(r, "search|"); }) == 1);
+        CHECK(starts(rows.back(), "search|"));
+    }
+}
+
 TEST_CASE("file_search plugin: find_by_hash reports the files with the digest and no other",
           "[file_search][file_search_dispatcher][file_search_real]") {
     auto plugin = load_plugin();
@@ -970,6 +980,7 @@ TEST_CASE("file_search plugin: find_by_hash reports the files with the digest an
     const Search s = search_all(plugin->descriptor, {fx.root.string(), "", "", "", "", "", "find_by_hash", digest});
     REQUIRE_FALSE(s.slices.empty());
     CHECK(s.last().rc == 0);
+    check_each_slice_ends_with_one_search_row(s);
     const bool searched = fixture_was_searched(s);
     require_searched_when_searchable(fx.root, s, searched);
     if (searched) {
@@ -1017,6 +1028,7 @@ TEST_CASE("file_search plugin: search_dir finds folders by default, takes regex,
     const Search all = call(stem + "*", "", "", fx.root.string());
     REQUIRE_FALSE(all.slices.empty());
     CHECK(all.last().rc == 0);
+    check_each_slice_ends_with_one_search_row(all);
     const bool searched = fixture_was_searched(all);
     require_searched_when_searchable(fx.root, all, searched);
     if (!searched)

@@ -18,6 +18,7 @@
  * replacement must land by rename
  * onto a new inode (an in-place truncating write would keep the inode).
  */
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/file_content_read.hpp>
@@ -212,6 +213,25 @@ constexpr const char* kContentAndWriteActions[] = {"file_hash", "read",         
                                                    "delete_lines", "write_content", "append"};
 
 } // namespace
+
+TEST_CASE("files plugin: the descriptor lists its eighteen actions", "[agent][filesystem_plugin]") {
+    const auto plugin_path = find_filesystem_plugin();
+    if (plugin_path.empty()) {
+        require_plugin_or_skip();
+        return;
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    REQUIRE(handle.has_value());
+    std::vector<std::string> listed;
+    for (const char* const* action = handle->descriptor()->actions; *action != nullptr; ++action)
+        listed.emplace_back(*action);
+    std::ranges::sort(listed);
+    CHECK(listed == std::vector<std::string>{"append",        "create_temp",      "create_temp_dir", "delete_lines",
+                                             "exists",        "file_hash",        "find_by_hash",    "get_acl",
+                                             "get_signature", "get_version_info", "list_dir",        "package_files",
+                                             "read",          "replace",          "search",          "search_content",
+                                             "search_dir",    "write_content"});
+}
 
 TEST_CASE("files plugin: the content and write actions refuse a path outside base_dir before any read or write",
           "[agent][filesystem_plugin][base_dir]") {
