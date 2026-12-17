@@ -183,9 +183,9 @@ struct AgentIdentityHooks {
     std::function<bool(const std::string& cert_pem, const std::string& agent_id)>
         attested_leaf_proves;
     /// The recorded (certificate, issuing chain) of the live leaf of `agent_id` whose private key
-    /// signed `csr_pem`; nullopt when there is none or the store could not answer.
-    std::function<std::optional<std::pair<std::string, std::string>>(const std::string& csr_pem,
-                                                                     const std::string& agent_id)>
+    /// signed `csr_pem`; nullopt when there is none, an error when the store could not answer.
+    std::function<std::expected<std::optional<std::pair<std::string, std::string>>, std::string>(
+        const std::string& csr_pem, const std::string& agent_id)>
         recorded_leaf_for_csr;
     /// After a token re-enrolment issued `new_cert_pem`: revoke the agent's OTHER live leaves
     /// (`kRevokeReasonReenrolled`). Best effort, logged and audited by the implementation.

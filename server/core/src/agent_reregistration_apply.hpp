@@ -59,7 +59,7 @@ void answer_with_recorded_leaf(Response& response, const ReregistrationVerdict& 
 }
 
 /// How a handler writes the audit row for a re-registration decision (it owns the AuditStore, the
-/// peer address and the principal shape). `action` is one of the two below, `result` the AuditEvent
+/// peer address and the principal shape). `action` is one of the three below, `result` the AuditEvent
 /// result, `outcome` the `to_string(ReregistrationOutcome)` token. A refused row must never change
 /// the outcome of the call: the sink's failure is the sink's to count.
 /// `extra` is appended to the row's detail (empty, or one aggregate chunk's text).
@@ -71,6 +71,10 @@ inline constexpr std::string_view kAuditActionReregistrationRefused = "agent.rer
 /// `audit` mode ADMITTED a re-registration enforce would have refused (result `success`): the row
 /// that makes a takeover in the default mode reconstructable.
 inline constexpr std::string_view kAuditActionReregistrationUnproven = "agent.reregistration_unproven";
+/// The caller presented a CSR made with the key of the id's recorded leaf and was sent that leaf, no
+/// session (result `success`, both modes). Bounded like the refused row.
+inline constexpr std::string_view kAuditActionReregistrationResent =
+    "agent.reregistration_certificate_resent";
 
 namespace detail {
 /// Rows an unauthenticated caller can provoke are bounded per (outcome, agent id) and per window
@@ -274,9 +278,12 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
          outcome == ReregistrationOutcome::RefuseNoProof) &&
         !csr_pem.empty() && hooks->recorded_leaf_for_csr) {
         try {
-            recorded = hooks->recorded_leaf_for_csr(csr_pem, agent_id);
+            if (auto found = hooks->recorded_leaf_for_csr(csr_pem, agent_id))
+                recorded = std::move(*found);
+            else
+                leaf = std::unexpected(found.error()); // cannot tell: LookupFailed, never "no proof"
         } catch (...) {
-            recorded.reset(); // a throw is no match
+            leaf = std::unexpected(std::string("recorded_leaf_for_csr threw"));
         }
         ev.csr_matches_live_leaf = recorded.has_value();
         outcome = decide_reregistration(leaf, ev);
@@ -288,15 +295,6 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
                        {"outcome", std::string(to_string(outcome))},
                        {"mode", std::string(to_string(mode))}})
             .increment();
-    }
-
-    if (outcome == ReregistrationOutcome::ResendCertificate) {
-        // The same in audit and enforce: admitting here would issue a second leaf, and would let a
-        // copied CSR replace the agent's session.
-        spdlog::info("Agent {} repeated an enrolment on the {} path whose answer it did not receive: "
-                     "sending its recorded certificate again",
-                     safe_agent_id, path);
-        return {ReregistrationVerdict::Route::Resend, outcome, std::nullopt, std::move(recorded)};
     }
 
     const bool problem = is_refusal(outcome) || outcome == ReregistrationOutcome::LookupFailed;
@@ -320,7 +318,7 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
     const auto write_audit = [&](std::string_view action, std::string_view result) {
         if (!audit)
             return;
-        if (result == "success") {
+        if (action == kAuditActionReregistrationUnproven) {
             // A window this call closes is queued inside the budget and written ONLY by the flush thread
             // / stop() (flush_reregistration_audit_summary): never on a Register thread.
             // admit() contains its own failures (a throw costs this row only); the catch is a
@@ -356,6 +354,17 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
         }
         emit(action, result, outcome_token, {});
     };
+    if (outcome == ReregistrationOutcome::ResendCertificate) {
+        // The same in audit and enforce: admitting here would issue a second leaf, and would let a
+        // copied CSR replace the agent's session. Usually the agent missed the first answer; a copied
+        // CSR looks the same, so the line and the row state only what was seen.
+        if (detail::reregistration_log_budget().try_admit(std::string(path) + "|" + outcome_token).admitted)
+            spdlog::info("Agent {} on the {} path presented a certificate request made with the key of "
+                         "its recorded certificate: sent that certificate again, no session opened",
+                         safe_agent_id, path);
+        write_audit(kAuditActionReregistrationResent, "success");
+        return {ReregistrationVerdict::Route::Resend, outcome, std::nullopt, std::move(recorded)};
+    }
     if (mode == ReregistrationProofMode::Audit) {
         // Decide and count exactly as enforce would, admit exactly as before. The id is
         // caller-supplied and arrives already neutralised (log_id_token).

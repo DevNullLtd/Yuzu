@@ -283,6 +283,38 @@ TEST_CASE("reregistration audit sink path: the aggregate row is a system row wit
     CHECK(refusal_rows <= static_cast<int>(kDefaultAuditMaxRows));
 }
 
+TEST_CASE("apply: sending a recorded certificate again leaves a bounded audit row in both modes",
+          "[wp01][reregistration]") {
+    for (const auto mode : {ReregistrationProofMode::Audit, ReregistrationProofMode::Enforce}) {
+        AgentIdentityHooks hooks;
+        hooks.leaf_state = [](const std::string&) {
+            return std::expected<AgentLeafState, std::string>(AgentLeafState{.has_live = true});
+        };
+        hooks.recorded_leaf_for_csr = [](const std::string&, const std::string&)
+            -> std::expected<std::optional<std::pair<std::string, std::string>>, std::string> {
+            return std::make_pair(std::string("LEAF"), std::string("CHAIN"));
+        };
+        int rows = 0;
+        const ReregistrationAuditSink sink = [&](std::string_view action, std::string_view result,
+                                                 std::string_view outcome, std::string_view,
+                                                 std::string_view) {
+            CHECK(action == "agent.reregistration_certificate_resent");
+            CHECK(result == "success");
+            CHECK(outcome == "certificate_resent");
+            ++rows;
+        };
+        yuzu::MetricsRegistry metrics;
+        const std::string id = "resent-" + std::string(to_string(mode));
+        for (int i = 0; i < 100; ++i) {
+            const auto v = apply_reregistration_gate(mode, &hooks, "direct", id, id, {}, "CSR", &metrics,
+                                                     sink, "9.9.9.9");
+            CHECK(v.route == ReregistrationVerdict::Route::Resend);
+        }
+        CHECK(rows > 0);
+        CHECK(rows <= static_cast<int>(kDefaultAuditMaxRows));
+    }
+}
+
 // ---- WP01 Gate 8 pass 4 (N3): every dropped id stays on record, in chunked rows --------------
 
 namespace {

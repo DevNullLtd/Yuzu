@@ -132,6 +132,17 @@ class MintTest(unittest.TestCase):
             proxy.server_close()
         self.assertEqual((rc, seen, len(Route.calls)), (0, [], 1))
 
+    def test_a_bad_admin_token_is_never_shown(self):
+        os.environ["YUZU_TOKEN"] = "admin-secret\r\n"  # from a CRLF file: usable once trimmed
+        self.assertEqual(self.run_it(["a"])[0], 0)
+        self.assertEqual(Route.calls[0][1], "Bearer admin-secret")
+        for bad in ("SENTINEL\rx", "SENTINEL x", "SENTINEL\u00e9", " "):
+            os.environ["YUZU_TOKEN"] = bad
+            with self.assertRaises(SystemExit) as c:
+                self.run_it(["a"])
+            self.assertNotIn("SENTINEL", str(c.exception))
+        self.assertEqual(len(Route.calls), 1)
+
     def test_a_redirect_is_not_followed(self):
         Route.redirect = self.url + "/elsewhere"
         rc, _ = self.run_it(["a"])

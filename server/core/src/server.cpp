@@ -4079,7 +4079,8 @@ public:
                                    "expired", "revoked", "already_consumed"})
             (void)metrics_.counter("yuzu_register_reenrol_token_refused_total",
                                    {{"reason", reason}});
-        for (const char* action : {"agent.reregistration_unproven", "agent.reregistration_refused"})
+        for (const char* action : {"agent.reregistration_unproven", "agent.reregistration_refused",
+                                   "agent.reregistration_certificate_resent"})
             (void)metrics_.counter("yuzu_register_reregistration_audit_dropped_total",
                                    {{"action", action}});
         for (const char* reason : {"store_unavailable", "write_failed"})
@@ -10786,8 +10787,12 @@ public:
                         return attested_leaf_proves_identity(pem, agent_id);
                     };
                     hooks->recorded_leaf_for_csr = [this](const std::string& csr_pem,
-                                                          const std::string& agent_id) {
-                        return recorded_leaf_for_csr(csr_pem, agent_id);
+                                                          const std::string& agent_id)
+                        -> std::expected<std::optional<std::pair<std::string, std::string>>,
+                                         std::string> {
+                        if (!ca_store_)
+                            return std::unexpected(std::string("ca_store unavailable"));
+                        return ca_store_->recorded_leaf_for_csr(csr_pem, agent_id);
                     };
                     hooks->supersede_older_leaves = [this](const std::string& agent_id,
                                                            const std::string& new_cert_pem) {
@@ -15044,20 +15049,6 @@ private:
             cert_pem, agent_id, agent_ca_cert_pem_, std::chrono::system_clock::now(),
             [this](const std::string& pem) { return is_peer_cert_revoked(pem); },
             [](std::string_view segment) { return uri_encode_segment(segment); });
-    }
-
-    /// CaStore::recorded_leaf_for_csr, with a failed read logged and answered as no match.
-    std::optional<std::pair<std::string, std::string>>
-    recorded_leaf_for_csr(const std::string& csr_pem, const std::string& agent_id) {
-        if (!ca_store_)
-            return std::nullopt;
-        auto leaf = ca_store_->recorded_leaf_for_csr(csr_pem, agent_id);
-        if (!leaf) {
-            spdlog::warn("PKI: the certificates of agent {} could not be read: {}",
-                         ::yuzu::log_id_token(agent_id), ::yuzu::log_key_token(leaf.error()));
-            return std::nullopt;
-        }
-        return std::move(*leaf);
     }
 
     /// WP01 / owner decision D4: an agent re-enrolled with a single-use enrollment token and was

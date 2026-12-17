@@ -6,7 +6,7 @@
 
 ids.txt: one agent id per line (docs/user-manual/upgrading.md, "Recovering locked-out agents", steps
 1 and 2: only ids that you checked are your own devices). tokens.tsv is created with mode 0600 and
-never overwritten; each line is `<agent id><TAB><token>`. Any of these tokens can enrol ANY id, so
+never overwritten (on Windows the mode does not protect it: use a private folder); each line is `<agent id><TAB><token>`. Any of these tokens can enrol ANY id, so
 keep the file as secret as a password, delete it afterwards and revoke the tokens you did not use.
 Nothing secret is printed.
 """
@@ -79,9 +79,10 @@ def main(argv=None):
     ap.add_argument("--label", default="reenrol", help="token label prefix, to find them again")
     ap.add_argument("--ca", help="PEM file of the CA that issued the server's web certificate")
     a = ap.parse_args(argv)
-    token = os.environ.get("YUZU_TOKEN", "")
-    if not token:
-        raise SystemExit("set YUZU_TOKEN to an administrator's API token")
+    token = os.environ.get("YUZU_TOKEN", "").strip()
+    # http.client would put a value that it refuses, such as one with a line break, in its error text.
+    if not re.fullmatch(r"[!-~]+", token):
+        raise SystemExit("set YUZU_TOKEN to an administrator's API token (printable ASCII, no spaces)")
     if not 1 <= a.ttl_hours <= 168:
         raise SystemExit("--ttl-hours must be 1 to 168")
     u = urllib.parse.urlsplit(a.url)

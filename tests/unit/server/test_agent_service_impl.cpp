@@ -4996,6 +4996,7 @@ struct HookProbe {
     bool supersede_fails = false;
     bool csr_matches = false; // does recorded_leaf_for_csr find the leaf
     bool csr_throws = false;
+    bool csr_lookup_fails = false;
     int csr_calls = 0;
     int lookups = 0;
     int witness_calls = 0;
@@ -5019,10 +5020,12 @@ std::shared_ptr<AgentIdentityHooks> make_hooks(HookProbe& p) {
         return p.witnessed_proves;
     };
     hooks->recorded_leaf_for_csr = [&p](const std::string&, const std::string& id)
-        -> std::optional<std::pair<std::string, std::string>> {
+        -> std::expected<std::optional<std::pair<std::string, std::string>>, std::string> {
         ++p.csr_calls;
         if (p.csr_throws)
             throw std::runtime_error("boom");
+        if (p.csr_lookup_fails)
+            return std::unexpected(std::string("ca store down"));
         if (!p.csr_matches)
             return std::nullopt;
         return std::make_pair("RECORDED-" + id, "CHAIN");
@@ -5169,19 +5172,27 @@ TEST_CASE("WP01: a Register repeated with the same CSR after a lost answer gets 
                 CHECK(resp.session_id().empty());
                 CHECK(signed_count == 0);
             }
-            SECTION("another key, a failed check and a missing CSR are all refused") {
+            SECTION("a failed lookup is a retryable store outage, not missing proof") {
+                probe.csr_matches = true;
+                for (const bool throws : {true, false}) {
+                    probe.csr_throws = throws;
+                    probe.csr_lookup_fails = !throws;
+                    apb::RegisterResponse resp;
+                    CHECK(call(gateway, true, std::string(64, 'a'), "CSR", resp).error_code() ==
+                          grpc::StatusCode::UNAVAILABLE);
+                    CHECK(resp.issued_certificate().empty());
+                }
+                CHECK(wp01::reregistration_count(h.metrics, path, "lookup_failed", "enforce") == 2.0);
+            }
+            SECTION("another key and a missing CSR are refused") {
                 apb::RegisterResponse resp;
                 CHECK(call(gateway, true, {}, "CSR", resp).error_code() ==
                       grpc::StatusCode::UNAUTHENTICATED);
+                CHECK(probe.csr_calls == 1);
                 probe.csr_matches = true;
-                probe.csr_throws = true;
-                CHECK(call(gateway, true, {}, "CSR", resp).error_code() ==
-                      grpc::StatusCode::UNAUTHENTICATED);
-                CHECK(probe.csr_calls == 2);
-                probe.csr_throws = false;
                 CHECK(call(gateway, true, {}, {}, resp).error_code() ==
                       grpc::StatusCode::UNAUTHENTICATED);
-                CHECK(probe.csr_calls == 2); // no CSR: never asked
+                CHECK(probe.csr_calls == 1); // no CSR: never asked
                 CHECK(signed_count == 0);
                 CHECK(h.registry.agent_count() == 0);
             }
