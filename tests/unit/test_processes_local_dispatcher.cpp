@@ -5,7 +5,8 @@
  * test_process_introspect_local_dispatcher.cpp.
  *
  * UNGUARDED TU on all three platforms; only per-OS assertions inside a test body are #if'd. The
- * cases filter to the test's OWN pid (nothing is spawned) and assert shape, never host values.
+ * cases filter to the test's OWN pid, except the one unfiltered `detail` case, which lists the
+ * host. Nothing is spawned, and the cases assert shape, never host values.
  *
  * Tagged [processes].
  */
