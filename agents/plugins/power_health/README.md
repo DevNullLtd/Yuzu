@@ -82,10 +82,10 @@ sequenceDiagram
   else read back fails
     PH-->>Op: error readback_failed with previous_guid
   end
-  Note over Op,PH: set_failed means the set call failed or timed out. The row carries previous_guid so the caller can check and roll back
+  Note over Op,PH: set_failed means the set call failed or timed out. The row carries previous_guid so the caller can check and switch back
 ```
 
-The first half is read-only, so every refusal before the set call leaves the host exactly as it was. After the set call the plugin never claims "unchanged": a timed-out or unconfirmed switch may have landed, and every such row carries `previous_guid`, the value to feed back into `set_power_plan` to roll back.
+The first half is read-only, so every refusal before the set call leaves the host exactly as it was. After the set call the plugin never claims "unchanged": a timed-out or unconfirmed switch may have landed, and every such row carries `previous_guid`, the value to feed back into `set_power_plan` to switch back.
 
 #### Battery states
 
