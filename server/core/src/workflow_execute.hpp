@@ -701,10 +701,11 @@ struct WorkflowExecuteOutcome {
     /// The token (`second_person_required` or `four_eyes_state_unknown`) of the four-eyes refusal
     /// the run stopped on, empty otherwise: set when a step's LAST attempt was refused at send time
     /// and reached nobody (`late_denied` is then true as well). Always paired with `run_outcome ==
-    /// kAborted`. The run's top-level `reason` and its `yuzu_server_workflow_run_outcome_total`
-    /// label are this token when something had been sent (and no deadline, shutdown or credential
-    /// stop took precedence), so a four-eyes stop is never labelled `late_denied`, which is a
-    /// definition that changed.
+    /// kAborted`. The run's top-level `reason`, the closing row's `reason=` and its
+    /// `yuzu_server_workflow_run_outcome_total` label are this token when something had been sent
+    /// (and no deadline, shutdown or credential stop took precedence), so a four-eyes stop is never
+    /// labelled `late_denied`, which is a definition that changed. It is the LAST refusal of the
+    /// step; the step's own `denied` row names the FIRST.
     std::string four_eyes_stop;
     /// False only when the closing outcome row failed to persist after the run had started.
     bool audit_persisted{true};
@@ -747,12 +748,15 @@ struct WorkflowRunOutcomeSeries {
 [[nodiscard]] const std::vector<WorkflowRunOutcomeSeries>& workflow_run_outcome_series();
 
 /// The `reason` label of a run `drive_run` classified (`o.run_outcome` is set): the cause that
-/// cut it short, in the order the closing audit row's `reason=` reads it (the deadline, then the
-/// server stopping, then the credential check), then the cause of a run that reached nobody (the
-/// first step that reached nobody; a four-eyes refusal there is its token, which the row's
-/// `reason=` reads too), then, for an `aborted` run that did send, and for the label alone (the
-/// closing row carries no `reason=` for it), the four-eyes token of a four-eyes stop, else the
-/// first step refused at send time (`late_denied`, or `definition_changed`), and `none` otherwise.
+/// cut it short, in the one order the answer's `reason` and the closing audit row's `reason=` read
+/// it (one function in `workflow_execute.cpp` serves all three): the deadline, then, for a run that
+/// sent something or that the server's stop or the credential check ended, the server stopping,
+/// then the credential check, then the token of a four-eyes stop. A run that reached nobody is
+/// instead labelled by the first step that reached nobody (a four-eyes refusal there is its token),
+/// whatever stopped it after that, the deadline excepted, as the answer and the row say it.
+/// Otherwise, for an `aborted` run, the first step refused at send time (`late_denied`, or
+/// `definition_changed`), and `none` otherwise; the closing row carries no `reason=` for those
+/// two.
 /// A value outside the closed vocabulary is folded to `none`, never emitted: the label stays
 /// bounded whatever a future classifier change puts in `o.reason`. The thrown run is not judged
 /// here (`kRunFailed` is `failed` / `dispatch_exception`).
