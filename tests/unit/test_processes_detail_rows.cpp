@@ -233,7 +233,8 @@ TEST_CASE("processes detail summary row fits its reserve with every cause and co
         causes += token;
     };
     for (const auto token :
-         {cause::kRowCap, cause::kTimeBudget, cause::kByteBudget, cause::kFilterUnevaluated,
+         {cause::kRowCap, cause::kTimeBudget, cause::kTorn, cause::kByteBudget,
+          cause::kFilterUnevaluated,
           cause::kRefused, cause::kUnidentified, cause::kNamesCapped, cause::kNamesTimeBudget,
           cause::kNamesUnread})
         add(token);

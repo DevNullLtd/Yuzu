@@ -93,14 +93,25 @@ TEST_CASE("processes detail answer: the name follows the owner id, not the pid",
     CHECK(has(recycled.rows.at(0), "|502|bob|ok|"));
 }
 
-TEST_CASE("processes detail answer: exited and torn pids are counted and have no row",
+TEST_CASE("processes detail answer: exited pids are counted and leave the answer complete",
+          "[processes]") {
+    auto list = listing({process(10, "a", 501)});
+    list.exited = 2;
+    const auto out = answer(list, {named("alice")});
+    REQUIRE(out.rows.size() == 2);
+    CHECK(out.rows.back().ends_with("|complete||1|1|1|2|0|0|0|0|0"));
+    CHECK(out.provenance.empty());
+}
+
+TEST_CASE("processes detail answer: a pid that changed hands has no row and makes the answer partial",
           "[processes]") {
     auto list = listing({process(10, "a", 501)});
     list.exited = 2;
     list.torn = 1;
     const auto out = answer(list, {named("alice")});
     REQUIRE(out.rows.size() == 2);
-    CHECK(out.rows.back().ends_with("|complete||1|1|1|2|1|0|0|0|0"));
+    CHECK(out.rows.back().ends_with("|partial|torn|1|1|1|2|1|0|0|0|0"));
+    CHECK(out.provenance == "processes:detail:torn");
 }
 
 TEST_CASE("processes detail answer: ids are looked up once each, for the rows the other filters "

@@ -226,6 +226,7 @@ owner_id_of(const yuzu::shared::ProcessDetail& row, NameRule rule = kHostNameRul
 namespace detail_cause {
 inline constexpr std::string_view kRowCap = "row_cap";
 inline constexpr std::string_view kTimeBudget = "cut_time_budget";
+inline constexpr std::string_view kTorn = "torn";
 inline constexpr std::string_view kByteBudget = "byte_budget";
 inline constexpr std::string_view kFilterUnevaluated = "filter_unevaluated";
 inline constexpr std::string_view kRefused = "permission_denied";

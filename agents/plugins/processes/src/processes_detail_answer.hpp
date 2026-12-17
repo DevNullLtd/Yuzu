@@ -181,6 +181,8 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
         causes.add_failure(cause::kRowCap);
     if (listing.cut_time_budget)
         causes.add_failure(cause::kTimeBudget);
+    if (listing.torn != 0) // a listed pid has no row
+        causes.add_failure(cause::kTorn);
     if (budget.refused)
         causes.add_failure(cause::kByteBudget);
     if (summary.filter_unevaluated != 0)
