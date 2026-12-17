@@ -635,15 +635,42 @@ const std::vector<WorkflowRunOutcomeSeries>& workflow_run_outcome_series() {
     return series;
 }
 
-std::string_view workflow_run_outcome_reason(const WorkflowExecuteOutcome& o) {
+namespace {
+
+// The cause that cut a run short, in the ONE order the answer's `reason`, the closing audit row's
+// `reason=` and the `yuzu_server_workflow_run_outcome_total` label all read it, so the three
+// cannot disagree: the deadline, then (for a run that sent something, or that the server's stop or
+// the credential check ended whatever it had sent) the server stopping, then the credential check,
+// then a four-eyes stop. Empty when none applies. A run that reached nobody is answered by the
+// first step that reached nobody (below), whatever stopped it after that, so for it only the
+// deadline is a cause here. Returns a series constant, never a view into `o`: a value outside the
+// closed vocabulary is not a cause.
+std::string_view run_cut_short_cause(const WorkflowExecuteOutcome& o) {
     if (o.deadline_exceeded)
         return kReasonDeadlineExceeded;
+    if (o.status == WorkflowExecuteStatus::kNoAgentsReached)
+        return {};
     if (o.interrupted)
         return kReasonServerShutdown;
     if (o.credential_stop == kReasonCredentialRevoked)
         return kReasonCredentialRevoked;
     if (o.credential_stop == kReasonCredentialIndeterminate)
         return kReasonCredentialIndeterminate;
+    if (!o.four_eyes_stop.empty()) {
+        // The refusal's own token (a series constant), not a definition change.
+        for (const auto& known : workflow_run_outcome_series()) {
+            if (known.outcome == "aborted" && known.reason == o.four_eyes_stop)
+                return known.reason;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+std::string_view workflow_run_outcome_reason(const WorkflowExecuteOutcome& o) {
+    if (const auto cause = run_cut_short_cause(o); !cause.empty())
+        return cause;
     if (o.status == WorkflowExecuteStatus::kNoAgentsReached) {
         for (const auto& known : workflow_run_outcome_series()) {
             if (known.reason == o.reason)
@@ -652,14 +679,6 @@ std::string_view workflow_run_outcome_reason(const WorkflowExecuteOutcome& o) {
         return kWorkflowRunReasonNone;
     }
     if (o.run_outcome == WorkflowRunOutcome::kAborted) {
-        if (!o.four_eyes_stop.empty()) {
-            // A four-eyes stop is labelled by the refusal's own token (a series constant, as
-            // above), not as a definition change.
-            for (const auto& known : workflow_run_outcome_series()) {
-                if (known.outcome == "aborted" && known.reason == o.four_eyes_stop)
-                    return known.reason;
-            }
-        }
         for (const auto& n : o.steps) {
             if (n.agents_reached == 0 && n.reason == kReasonDefinitionChanged)
                 return kReasonDefinitionChanged;
@@ -1645,14 +1664,11 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
                   "steps with get_workflow_execution before starting another"
                 : "the workflow started and some steps were sent, but it did not complete on "
                   "every step; read the run with get_workflow_execution before starting another";
-        if (o.deadline_exceeded)
-            o.reason = "deadline_exceeded";
-        else if (o.interrupted)
-            o.reason = "server_shutdown";
-        else if (!o.credential_stop.empty())
-            o.reason = o.credential_stop;
-        else if (!o.four_eyes_stop.empty())
-            o.reason = o.four_eyes_stop; // the refusal's own token, never `late_denied`
+        // The cause that cut the run short names it, in the one order the closing row's `reason=`
+        // and the metric label read too; a four-eyes stop is its refusal's own token, never
+        // `late_denied`.
+        if (const auto cause = run_cut_short_cause(o); !cause.empty())
+            o.reason = std::string(cause);
     } else {
         o.status = WorkflowExecuteStatus::kNoAgentsReached;
         const WorkflowStepDispatchNote* first_zero = nullptr;
@@ -1717,9 +1733,8 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
                  : " idempotency_key=" + clip_token(req.idempotency_key)) +
             (succeeded ? ""
                        : " run_outcome=" + std::string(workflow_run_outcome_token(o.run_outcome))) +
-            (o.status == WorkflowExecuteStatus::kNoAgentsReached || o.deadline_exceeded ||
-                     o.interrupted || !o.credential_stop.empty()
-                 ? " reason=" + o.reason
+            (o.status == WorkflowExecuteStatus::kNoAgentsReached || !run_cut_short_cause(o).empty()
+                 ? " reason=" + clip_token(o.reason)
                  : ""));
     // The first answer of a classified run, once: after the evidence row, and never able to
     // change the answer. A replay, a refusal and a lost claim race returned above.

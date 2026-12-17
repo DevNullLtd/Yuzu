@@ -166,6 +166,11 @@ struct Fx {
     /// >= 0: before dispatching the step at this 0-based position the stand-in engine behaves as
     /// the real one does on a server stop: it calls `on_interrupted` once and sends nothing more.
     int interrupt_before_step{-1};
+    /// True: when a step's attempt fails non-permanently and a retry is due, the stand-in engine
+    /// behaves as the real one does when the server stops during the retry wait: it calls
+    /// `on_interrupted`, makes no retry and skips the later steps (the refusal stays the step's
+    /// last announced attempt).
+    bool interrupt_during_retry_wait{false};
     /// Retry attempts the stand-in engine makes for a step whose dispatch failed non-permanently
     /// (each asks `before_attempt` again, as the real engine does after its retry sleep).
     int engine_retries{0};
@@ -443,6 +448,12 @@ struct Fx {
                     last = nlohmann::json::array({nlohmann::json{{"error", r.error().message}}}).dump();
                     if (r.error().permanent || attempt >= engine_retries)
                         break;
+                    if (interrupt_during_retry_wait) {
+                        if (control.on_interrupted)
+                            control.on_interrupted();
+                        stopped = true;
+                        break;
+                    }
                 }
                 row.status = ok ? "success" : "failed";
                 row.result_json = last;
@@ -1778,6 +1789,127 @@ TEST_CASE("workflow execute: a refusal a retry got past, then a refusal that sta
     CHECK(named("four_eyes_state_unknown", "i-change") == 1);
     CHECK(named("second_person_required", "i-ro2") == 1);
     CHECK(f.events.back() == "audit:failure");
+}
+
+// G8R6-UP-1: the closing row names the refusal the run stopped on (the LAST one), not only the
+// answer. The step's own `denied` row keeps naming the FIRST refusal of that step, by design.
+TEST_CASE("workflow execute: a four-eyes stop that sent something names the last refusal on the closing "
+          "row, and the step's denied row keeps the first",
+          "[workflow][twin][security][authorize][four_eyes]") {
+    Fx f;
+    f.step_ids = {"i-ro", "i-change", "i-ro2"};
+    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
+    f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
+    f.engine_retries = 1;
+    int change_calls = 0;
+    f.dispatch_override = [&](const WorkflowStepInstruction& d, const std::vector<std::string>&,
+                              const DispatchCaller&) -> ConfinedDispatchOutcome {
+        if (d.id == "i-change") {
+            const auto reason = ++change_calls == 1
+                                    ? detail::DispatchDenialReason::FourEyesStateUnknown
+                                    : detail::DispatchDenialReason::SecondPersonRequired;
+            return {.denied = detail::DispatchDenial{reason, "Infrastructure",
+                                                     authz::Operation::Write}};
+        }
+        return {.sent = 1, .command_id = "cmd-" + d.id};
+    };
+    auto request = f.request();
+    request.caller.principal_is_admin = true;
+    const auto out = f.run(request);
+    CAPTURE(f.events, f.audit_details);
+    REQUIRE(out.status == WorkflowExecuteStatus::kRunIncomplete);
+    CHECK(change_calls == 2);
+    CHECK(out.four_eyes_stop == "second_person_required");
+    CHECK(out.reason == "second_person_required");
+    REQUIRE_FALSE(f.audit_details.empty());
+    const auto& closing = f.audit_details.back();
+    CHECK(f.events.back() == "audit:failure");
+    CHECK(closing.find("run_outcome=aborted") != std::string::npos);
+    CHECK(closing.find(" reason=second_person_required") != std::string::npos);
+    CHECK(closing.find("four_eyes_state_unknown") == std::string::npos);
+    // Exactly one per-step row, and it names the step's FIRST refusal.
+    CHECK(std::count(f.events.begin(), f.events.end(), "audit:denied") == 1);
+    const auto denied = std::count_if(
+        f.audit_details.begin(), f.audit_details.end(), [](const auto& d) {
+            return d.find("reason=four_eyes_state_unknown") != std::string::npos &&
+                   d.find("step=i-change") != std::string::npos &&
+                   d.find("(late)") != std::string::npos;
+        });
+    CHECK(denied == 1);
+    CHECK(f.run_outcomes.size() == 1);
+    CHECK(f.run_outcomes.front() ==
+          std::pair<std::string, std::string>{"aborted", "second_person_required"});
+}
+
+// G8R6-UP-1, precedence: when the server's stop and a four-eyes stop both apply, the stop wins on
+// the answer, the closing row and the label alike (the order of `workflow_run_outcome_reason`).
+TEST_CASE("workflow execute: a server stop outranks a four-eyes stop on the answer, the closing row "
+          "and the label",
+          "[workflow][twin][security][authorize][four_eyes]") {
+    Fx f;
+    f.step_ids = {"i-ro", "i-change", "i-ro2"};
+    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
+    f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
+    f.engine_retries = 1;
+    f.interrupt_during_retry_wait = true;
+    f.dispatch_override = [&](const WorkflowStepInstruction& d, const std::vector<std::string>&,
+                              const DispatchCaller&) -> ConfinedDispatchOutcome {
+        if (d.id == "i-change")
+            return {.denied = detail::DispatchDenial{
+                        detail::DispatchDenialReason::FourEyesStateUnknown, "Infrastructure",
+                        authz::Operation::Write}};
+        return {.sent = 1, .command_id = "cmd-" + d.id};
+    };
+    auto request = f.request();
+    request.caller.principal_is_admin = true;
+    const auto out = f.run(request);
+    CAPTURE(f.events, f.audit_details);
+    REQUIRE(out.status == WorkflowExecuteStatus::kRunIncomplete);
+    CHECK(out.interrupted);
+    CHECK(out.four_eyes_stop == "four_eyes_state_unknown");
+    CHECK(out.run_outcome == WorkflowRunOutcome::kAborted);
+    CHECK(out.reason == "server_shutdown");
+    CHECK(f.audit_details.back().find(" reason=server_shutdown") != std::string::npos);
+    CHECK(f.run_outcomes.size() == 1);
+    CHECK(f.run_outcomes.front() ==
+          std::pair<std::string, std::string>{"aborted", "server_shutdown"});
+}
+
+// G8R8-CON-1: a server stop during a four-eyes retry wait with NOTHING sent. The run reached nobody,
+// so the answer and the closing row name the first step that reached nobody (the refusal's token);
+// the label reads the causes in that same order and carries the same token.
+TEST_CASE("workflow execute: a shutdown during a four-eyes retry wait with nothing sent is labelled "
+          "with the same token as the row and the answer",
+          "[workflow][twin][security][authorize][four_eyes][outcome][metrics]") {
+    Fx f;
+    f.step_ids = {"i-change"};
+    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.step_retries = {{1, 0}};
+    f.engine_retries = 1;
+    f.interrupt_during_retry_wait = true;
+    int change_calls = 0;
+    f.dispatch_override = [&](const WorkflowStepInstruction&, const std::vector<std::string>&,
+                              const DispatchCaller&) -> ConfinedDispatchOutcome {
+        ++change_calls;
+        return {.denied = detail::DispatchDenial{detail::DispatchDenialReason::FourEyesStateUnknown,
+                                                 "Infrastructure", authz::Operation::Write}};
+    };
+    auto request = f.request();
+    request.caller.principal_is_admin = true;
+    const auto out = f.run(request);
+    CAPTURE(f.events, f.audit_details);
+    CHECK(change_calls == 1);
+    CHECK(out.interrupted);
+    CHECK(out.late_denied);
+    CHECK(out.run_outcome == WorkflowRunOutcome::kAborted);
+    CHECK(out.status == WorkflowExecuteStatus::kNoAgentsReached);
+    CHECK(out.reason == "four_eyes_state_unknown");
+    CHECK(f.audit_details.back().find(" reason=four_eyes_state_unknown") != std::string::npos);
+    CHECK(f.run_outcomes.size() == 1);
+    CHECK(f.run_outcomes.front() ==
+          std::pair<std::string, std::string>{"aborted", "four_eyes_state_unknown"});
 }
 
 TEST_CASE("workflow execute: the chokepoint is asked once per DISTINCT step pair, with the caller's real "
@@ -4298,18 +4430,34 @@ TEST_CASE("run outcome counter: workflow_run_outcome_reason folds an unknown rea
     CHECK(workflow_run_outcome_reason(o) == kWorkflowRunReasonNone);
     o.reason = "quarantined";
     CHECK(workflow_run_outcome_reason(o) == "quarantined");
-    // The deadline, the stopping server and the credential check outrank a zero-reach cause, in
-    // the order the closing audit row reads them.
+    // The deadline outranks a zero-reach cause. The server stopping does not: a run that reached
+    // nobody is answered, and its closing row reads, by the first step that reached nobody (the
+    // credential check never ends such a run: it is always answered as an incomplete one).
     o.deadline_exceeded = true;
     CHECK(workflow_run_outcome_reason(o) == "deadline_exceeded");
     o.deadline_exceeded = false;
     o.interrupted = true;
-    CHECK(workflow_run_outcome_reason(o) == "server_shutdown");
+    CHECK(workflow_run_outcome_reason(o) == "quarantined");
     o.interrupted = false;
+    // A run that sent something (or that the server's stop or the credential check ended) reads
+    // the causes in the closing row's order: deadline, server stopping, credential check, then
+    // the four-eyes stop.
+    o.status = WorkflowExecuteStatus::kRunIncomplete;
+    o.run_outcome = WorkflowRunOutcome::kAborted;
+    o.four_eyes_stop = "second_person_required";
+    CHECK(workflow_run_outcome_reason(o) == "second_person_required");
     o.credential_stop = std::string(kReasonCredentialIndeterminate);
     CHECK(workflow_run_outcome_reason(o) == "credential_indeterminate");
+    o.interrupted = true;
+    CHECK(workflow_run_outcome_reason(o) == "server_shutdown");
+    o.deadline_exceeded = true;
+    CHECK(workflow_run_outcome_reason(o) == "deadline_exceeded");
+    o.deadline_exceeded = false;
+    o.interrupted = false;
     o.credential_stop = "something_else";
-    CHECK(workflow_run_outcome_reason(o) == "quarantined");
+    CHECK(workflow_run_outcome_reason(o) == "second_person_required");
+    o.four_eyes_stop = "not_a_four_eyes_token";
+    CHECK(workflow_run_outcome_reason(o) == "late_denied");
 }
 
 TEST_CASE("run outcome counter: each classifier class is counted once with its reason, a replay counts "

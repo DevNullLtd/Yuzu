@@ -5509,6 +5509,64 @@ TEST_CASE(
     CHECK((*exec)->status == "failed");
 }
 
+// G8R6-UP-3: the server stops while a retry is pending. The stop is raised through the engine's own
+// production seam (`WorkflowEngine::set_should_stop`, the level the server wires to its stop flag), by
+// the first dispatch, so the engine finds it when it decides about the retry and ends the run through
+// `on_interrupted`, as it does on a real shutdown. Nothing needs a real wait.
+TEST_CASE(
+    "workflow execute: a refusal a server shutdown stopped the retry of still stands, and the "
+    "denied row says the shutdown stopped the run",
+    "[pg][workflow][executions][execute][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                  /*with_workflow_engine=*/true);
+    h.make_def("def-SD", "Retried step");
+    const std::string yaml = "kind: Workflow\nmetadata:\n  displayName: wf-sd\nspec:\n  steps:\n"
+                             "    - instruction: def-SD\n"
+                             "      retryCount: 1\n"
+                             "      retryDelay: 0\n";
+    auto wf = h.workflows->create_workflow(yaml);
+    REQUIRE(wf.has_value());
+    h.dispatch_sent_override = 0;
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown, "Execution",
+        yuzu::server::authz::Operation::Execute};
+    std::atomic<bool> server_stopping{false};
+    h.workflows->set_should_stop([&server_stopping] {
+        return server_stopping.load() ? yuzu::server::WorkflowStopLevel::kStop
+                                      : yuzu::server::WorkflowStopLevel::kNone;
+    });
+    // The server begins stopping while attempt one is in flight; the engine then finds it when it
+    // decides whether to make the retry.
+    h.dispatch_side_effect = [&] { server_stopping = true; };
+
+    auto res = h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
+    REQUIRE(res);
+    CHECK(h.dispatch_calls == 1); // the retry was never made
+    CHECK(res->status == 500);    // nothing was sent: the refusal's class status, as for a deadline
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["reason"] == "four_eyes_state_unknown");
+    int denied_rows = 0;
+    for (const auto& call : h.audit_calls) {
+        if (call.action != "workflow.execute")
+            continue;
+        CHECK(call.result != "success");
+        if (call.result == "denied") {
+            ++denied_rows;
+            CHECK(call.detail.find("reason=four_eyes_state_unknown") != std::string::npos);
+            CHECK(call.detail.find("execution_id=") != std::string::npos);
+            CHECK(call.detail.ends_with(" (run stopped: server_shutdown)"));
+            CHECK(call.detail.find("deadline_exceeded") == std::string::npos);
+        }
+    }
+    CHECK(denied_rows == 1);
+    auto exec = h.workflows->get_execution(body["error"]["execution_id"].get<std::string>());
+    REQUIRE(exec.has_value());
+    REQUIRE(exec->has_value());
+    CHECK((*exec)->status == "failed");
+}
+
 // The per-(step, attempt) tracking behind the route's answer, driven in the order the engine calls
 // it. The engine announces an attempt (`on_attempt`) BEFORE it asks whether the run may go on, so a
 // refusal is forgotten by the first DISPATCH of a later attempt, never by the announcement alone.
