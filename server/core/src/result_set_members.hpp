@@ -48,8 +48,7 @@ struct ResultSetMembers : std::vector<std::string> {
     /// Distinct agents with NO row satisfying the matcher and at least one failed row (status not
     /// success, output starting `error|`, a success answer whose `__schema__` header lacks the
     /// column matcher's column, or an answer the plugin reported CONSTRAINED when the definition
-    /// sets `partialWhenConstrained`: `rs_matcher::constrained_answer_is_unresolved`, search_dir
-    /// only today; it reads the stored status of rows this read already returned and adds no
+    /// sets `partialWhenConstrained`: `rs_matcher::constrained_answer_is_unresolved`; it reads the stored status of rows this read already returned and adds no
     /// member). Matching decides first: an agent with any matching row is a
     /// member and is never counted here, so under the default matcher a success-status `error|`
     /// answer is a member, and the count only moves for an agent whose every row failed or failed
