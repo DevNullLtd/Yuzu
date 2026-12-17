@@ -13,9 +13,11 @@
  * (read_bytes and write_bytes: block I/O), and the number of names in fd/ (handles). Elevation is the
  * uid pair. arch, integrity_rid, elevated and owner_sid are `unsupported`. When either stat read
  * shows the first thread exiting or exited (state Z or the exiting flag) while others run, resident
- * and private bytes and handles are `unsupported`. A zero handle count is `unsupported` unless the
- * first stat read shows no resident memory. So are the io fields of a live process that has no
- * io file (a kernel without task I/O accounting).
+ * and private bytes and handles are `unsupported`; an exit of a single-threaded process gives
+ * `exited` for those three unless it was a zombie already at the first read, whose zeroes are
+ * values. A zero handle count is `unsupported` unless the first stat read shows no resident
+ * memory. So are the io fields of a live process that has no io file (a kernel without task I/O
+ * accounting).
  *
  * macOS sources: proc_pid_rusage (start stamp, private bytes = physical footprint, io = disk I/O)
  * and the task and BSD info (ppid, start time, CPU time, resident bytes, threads, state,
@@ -520,22 +522,28 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
         return settle_unidentified(pid, FieldCause::unreadable, row, tally);
     if (!same_process(before, after))
         return RowOutcome::torn;
-    // A leader that is exiting or has exited while other threads run, seen in either stat read: its
-    // own files answer 0 or nothing for these three, which says nothing about the process, so they
-    // have no source. The exiting flag is set before memory and descriptors are released, state Z
-    // only after.
-    const auto leader_exiting = [](const proc_perf::LinuxPidStat& s) {
-        return (s.state == 'Z' || (s.flags && (*s.flags & kPfExitingFlag) != 0)) &&
-               s.num_threads > 1u;
+    // Memory and descriptors are released by an exit: the exiting flag is set before that, state Z
+    // only after. With other threads running, the leader's own files say nothing about the process,
+    // so the three fields have no source. With one thread the reads raced the release, unless it
+    // was a zombie before they began: then its zeroes are values.
+    const auto exiting = [](const proc_perf::LinuxPidStat& s) {
+        return s.state == 'Z' || (s.flags && (*s.flags & kPfExitingFlag) != 0);
     };
-    if (leader_exiting(*parsed) || leader_exiting(*closing)) {
-        row.resident_bytes = std::unexpected(FieldCause::unsupported);
-        row.private_bytes = std::unexpected(FieldCause::unsupported);
-        row.handles = std::unexpected(FieldCause::unsupported);
+    std::optional<FieldCause> withheld;
+    if ((exiting(*parsed) && parsed->num_threads > 1u) ||
+        (exiting(*closing) && closing->num_threads > 1u))
+        withheld = FieldCause::unsupported;
+    else if ((exiting(*parsed) || exiting(*closing)) &&
+             !(parsed->state == 'Z' && parsed->num_threads == 1u))
+        withheld = FieldCause::exited;
+    if (withheld) {
+        row.resident_bytes = std::unexpected(*withheld);
+        row.private_bytes = std::unexpected(*withheld);
+        row.handles = std::unexpected(*withheld);
     }
-    // A leader that goes during the count (exit, or execve from another thread) answers 0 too, and
-    // the thread counts need not show it: only a process with no resident memory at the first read
-    // (a zombie, a kernel thread) gives a 0 that is a value.
+    // A thread other than the leader can execve during the count. It takes over the pid and the
+    // start time, the count answers 0 and neither stat read shows an exit, so a 0 is a value only
+    // when the first read shows no resident memory (a zombie, a kernel thread).
     if (row.handles && *row.handles == 0 && parsed->rss_pages != 0)
         row.handles = std::unexpected(FieldCause::unsupported);
     // The process was there before and after the io read, so a missing io file is not an exit: this

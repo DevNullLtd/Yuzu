@@ -442,11 +442,37 @@ TEST_CASE("assemble: a leader exiting in either stat read has no memory or handl
     }
 }
 
+TEST_CASE("assemble: a single-threaded exit seen in either stat read gives exited",
+          "[process_detail][agent]") {
+    const std::string one = replaced(kStat, " 3 0 987654 ", " 1 0 987654 ");
+    const std::string exiting = replaced(one, " 4194304 ", " 4194308 "); // the exiting flag
+    const std::string zombie = replaced(one, ") S ", ") Z ");
+    const std::vector<std::pair<std::string, std::string>> samples{
+        {exiting, exiting}, // exiting at both reads
+        {exiting, zombie},  // exiting at the first read, a zombie at the closing one
+        {one, exiting},     // the exit began during the reads
+        {one, zombie},      // the exit finished during the reads
+        {kStat, zombie},    // the other threads went too
+    };
+    for (const auto& [first, closing] : samples) {
+        INFO(first << closing);
+        FakeProc fake;
+        fake.reads["stat"] = {ok(first), ok(closing)};
+        const auto a = assemble(fake);
+        REQUIRE(a.outcome == RowOutcome::row);
+        CHECK(cause(a.row.resident_bytes) == FieldCause::exited);
+        CHECK(cause(a.row.private_bytes) == FieldCause::exited);
+        CHECK(cause(a.row.handles) == FieldCause::exited);
+        CHECK(got(a.row.cpu_time_100ns) == 300u * 100'000u);
+        CHECK(got(a.row.real_uid) == 1000u);
+        CHECK(got(a.row.io_read_bytes) == 4096u);
+    }
+}
+
 TEST_CASE("assemble: a zero count from a process with resident memory has no source",
           "[process_detail][agent]") {
     const std::string one = replaced(kStat, " 3 0 987654 ", " 1 0 987654 ");
     const std::vector<std::pair<std::string, std::string>> samples{
-        {kStat, replaced(one, ") S ", ") Z ")}, // exited, the other threads gone too
         {kStat, one},                           // execve from a thread other than the leader
         {one, one},                             // the same, the thread started after the first read
     };
