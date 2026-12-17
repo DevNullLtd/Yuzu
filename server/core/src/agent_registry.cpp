@@ -1333,7 +1333,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // files (the actions on one path)
         {"files.exists", "Check if a path exists, report type and size"},
         {"files.list_dir", "List directory contents (max 1000 entries)"},
-        {"files.file_hash", "Compute SHA-256 (or SHA-1) hash of a file"},
+        {"files.file_hash", "Compute the SHA-256 hash of a file"},
         {"files.create_temp", "Create a secure temporary file (owner-only permissions)"},
         {"files.create_temp_dir", "Create a secure temporary directory (owner-only permissions)"},
         // content_dist
