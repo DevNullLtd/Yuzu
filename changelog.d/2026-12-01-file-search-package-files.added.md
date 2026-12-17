@@ -8,5 +8,5 @@
   `/usr`). A large
   package is read in pages (`offset` plus the `list` digest); each page's coverage verdict is its
   own. The action is on by default with its own kill switch, is gated like `files.search`
-  (`FileRetrieval`, administrator or approval, one approval per call), and its stored rows need
-  `Forensics:Read`. macOS and Windows answer unsupported.
+  (`FileRetrieval`, administrator or approval, one approval per call), and its stored rows are ordinary rows, read with
+  `Response:Read`. macOS and Windows answer unsupported.
