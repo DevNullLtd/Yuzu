@@ -89,30 +89,25 @@ sh::AccountName look_up(const std::string& id) {
 
 bool id_is_valid(const std::string& id) { return sh::parse_uid_text(id).has_value(); }
 
-/// The most memory one passwd entry may ask for.
+/// The buffer of one lookup, and so the most memory a passwd entry may ask for. It is this size
+/// from the start: there is one lookup per id, and ERANGE is its answer.
 constexpr std::size_t kMaxPasswdBufferBytes = 64 * 1024;
 
 sh::AccountName look_up(const std::string& id) {
     const auto uid = static_cast<uid_t>(sh::parse_uid_text(id).value_or(0));
-    std::vector<char> buffer(1024);
-    for (;;) {
-        passwd entry{};
-        passwd* found = nullptr;
-        const int rc = ::getpwuid_r(uid, &entry, buffer.data(), buffer.size(), &found);
-        if (rc == ERANGE && buffer.size() < kMaxPasswdBufferBytes) {
-            buffer.resize(buffer.size() * 4);
-            continue;
-        }
-        if (rc == ERANGE)
-            return without_name(sh::AccountNameCause::oversized);
-        switch (classify_getpwnam_rc(rc, found != nullptr)) {
-        case PasswdLookupStatus::kOk:
-            return {std::string(found->pw_name), 0};
-        case PasswdLookupStatus::kNotFound:
-            return without_name(sh::AccountNameCause::not_found);
-        default:
-            return without_name(sh::AccountNameCause::lookup_failed, rc);
-        }
+    std::vector<char> buffer(kMaxPasswdBufferBytes);
+    passwd entry{};
+    passwd* found = nullptr;
+    const int rc = ::getpwuid_r(uid, &entry, buffer.data(), buffer.size(), &found);
+    if (rc == ERANGE)
+        return without_name(sh::AccountNameCause::oversized);
+    switch (classify_getpwnam_rc(rc, found != nullptr)) {
+    case PasswdLookupStatus::kOk:
+        return {std::string(found->pw_name), 0};
+    case PasswdLookupStatus::kNotFound:
+        return without_name(sh::AccountNameCause::not_found);
+    default:
+        return without_name(sh::AccountNameCause::lookup_failed, rc);
     }
 }
 

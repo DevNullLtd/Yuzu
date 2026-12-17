@@ -6,7 +6,8 @@ Pinned in source text:
     process_enum.cpp and linux_login_sessions.cpp;
   * the processes plugin names no account lookup and neither reader's test seam;
   * the lookup TU makes one bounded read, on its own slot, with the caller's deadline; each OS call
-    is given its own buffer and that buffer's size; no SID is parsed by the OS.
+    is given its own buffer and that buffer's size; a passwd lookup is made once per id, with a
+    buffer at its ceiling; no SID is parsed by the OS.
 
 Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
 planted mutant in self_check(), so a check that stops matching fails the gate.
@@ -46,8 +47,15 @@ PINS = {
         r"::getpwuid_r\s*\(\s*uid\s*,\s*&entry\s*,\s*buffer\.data\(\)\s*,\s*buffer\.size\(\)\s*,"
         r"\s*&found\s*\)",
     "the passwd buffer's ceiling": r"\bkMaxPasswdBufferBytes\s*=\s*64\s*\*\s*1024\s*;",
-    "the passwd buffer grows below the ceiling":
-        r"\brc\s*==\s*ERANGE\s*&&\s*buffer\.size\(\)\s*<\s*kMaxPasswdBufferBytes\b",
+    "one passwd lookup, in no loop, with a buffer at the ceiling":
+        r"\blook_up\s*\(\s*const\s+std::string&\s+id\s*\)\s*\{\s*const\s+auto\s+uid\s*=\s*"
+        r"static_cast<uid_t>\(sh::parse_uid_text\(id\)\.value_or\(0\)\)\s*;\s*"
+        r"std::vector<char>\s+buffer\s*\(\s*kMaxPasswdBufferBytes\s*\)\s*;\s*"
+        r"passwd\s+entry\s*\{\s*\}\s*;\s*passwd\s*\*\s*found\s*=\s*nullptr\s*;\s*"
+        r"const\s+int\s+rc\s*=\s*::getpwuid_r\s*\(",
+    "a passwd buffer too small is not retried":
+        r"&found\s*\)\s*;\s*if\s*\(\s*rc\s*==\s*ERANGE\s*\)\s*"
+        r"return\s+without_name\(\s*sh::AccountNameCause::oversized\s*\)\s*;",
     "LookupAccountSidW and its buffers":
         r"::LookupAccountSidW\s*\(\s*nullptr\s*,\s*sid->data\(\)\s*,\s*name\s*,\s*&name_length\s*,"
         r"\s*domain\s*,\s*&domain_length\s*,\s*&use\s*\)",
@@ -133,8 +141,16 @@ def self_check(files: dict[str, str]) -> list[str]:
          "getpwuid_r and its buffer"),
         ("a higher passwd ceiling", swapped(TU, "64 * 1024;", "64 * 1024 * 1024;"),
          "passwd buffer's ceiling"),
-        ("unbounded growth", swapped(TU, "rc == ERANGE && buffer.size() < kMaxPasswdBufferBytes",
-                                     "rc == ERANGE"), "grows below the ceiling"),
+        ("a retry loop round the passwd lookup",
+         swapped(TU, "    std::vector<char> buffer(kMaxPasswdBufferBytes);",
+                 "    for (;;) {\n    std::vector<char> buffer(kMaxPasswdBufferBytes);"),
+         "one passwd lookup, in no loop"),
+        ("a smaller first passwd buffer", swapped(TU, "buffer(kMaxPasswdBufferBytes)", "buffer(1024)"),
+         "one passwd lookup, in no loop"),
+        ("a second lookup after ERANGE",
+         swapped(TU, "return without_name(sh::AccountNameCause::oversized);\n    switch",
+                 "return look_up(id);\n    switch"),
+         "too small is not retried"),
         ("another SID", swapped(TU, "sid->data(), name", "other, name"),
          "LookupAccountSidW and its buffers"),
         ("a shorter name buffer", swapped(TU, "wchar_t name[sh::kMaxAccountNameBytes + 1]",
