@@ -38,7 +38,8 @@ constants_test() ->
     ?assertEqual(1152, yuzu_gw_guardian_constants:invalid_returns_per_agent()),
     ?assertEqual(3 * yuzu_gw_guardian_constants:tail_entries(),
                  yuzu_gw_guardian_constants:invalid_returns_per_agent()),
-    ?assertEqual(250000, yuzu_gw_guardian_constants:invalid_tracked_max()).
+    ?assertEqual(250000, yuzu_gw_guardian_constants:invalid_tracked_max()),
+    ?assertEqual(4, yuzu_gw_guardian_constants:invalid_returns_tracked_factor()).
 
 %% Nothing answered: OFF.
 a_new_brake_is_off_test() ->
@@ -253,20 +254,68 @@ a_count_ages_out_test() ->
     {V2, _} = inval_report({a, 4}, 7, 2 * 3600000 + 2, M2),
     ?assertEqual(server_rejecting, V2).
 
-%% A report that cannot be counted (no fingerprint, or the count map full) is lost, never returned
-%% without a count; the counts of known reports go on.
-an_uncountable_report_is_lost_test() ->
+%% A report with no fingerprint (its entry was gone) cannot be counted at all: lost.
+an_unfingerprinted_report_is_lost_test() ->
     {_, M0} = inval(ids(a, 1, 3), 0, new(3)),
     {V0, _} = yuzu_gw_guardian_brake:answer_invalid({a, 1}, undefined, 10, M0),
-    ?assertEqual(rejected, V0),
-    %% three reports' counts fit, and the trip itself counted one: two more
-    {Vs, M1} = lists:mapfoldl(fun(F, M) -> inval_report({a, 1}, F, 10 + F, M) end, M0, [1, 2]),
-    ?assertEqual([server_rejecting, server_rejecting], Vs),
-    {V3, M2} = inval_report({a, 1}, 4, 20, M1),
-    ?assertEqual(rejected, V3),
-    {V4, _} = inval_report({a, 1}, 1, 21, M2),
+    ?assertEqual(rejected, V0).
+
+%% The report map is sized for REPORTS, a multiple of the agent bound (factor 4: Max 3 holds the
+%% counts of 12 reports). When it is FULL a new report is still returned while its AGENT is below
+%% its own cap (the per-agent count bounds the loop and is bounded in agents), never lost for the
+%% map's sake; a report already counted keeps its own cap. (sec3-1 / G8-5)
+a_full_report_map_does_not_lose_a_report_whose_agent_is_below_its_cap_test() ->
+    {_, M0} = inval(ids(a, 1, 3), 0, new(3)),
+    %% the trip counted one report; fill the map to its 12 with fresh reports of agent {a,1}
+    {Vs, M1} = lists:mapfoldl(fun(F, M) -> inval_report({a, 1}, F, 10 + F, M) end, M0, lists:seq(1, 11)),
+    ?assertEqual(lists:duplicate(11, server_rejecting), Vs),
+    ?assertEqual(12, yuzu_gw_guardian_brake:returns_tracked(M1)),
+    %% the map is full: a NEW report of the same agent, and of another, is returned, uncounted
+    {V1, M2} = inval_report({a, 1}, 1000, 30, M1),
+    ?assertEqual(server_rejecting, V1),
+    {V2, M3} = inval_report({a, 2}, 1001, 31, M2),
+    ?assertEqual(server_rejecting, V2),
+    ?assertEqual(12, yuzu_gw_guardian_brake:returns_tracked(M3)),
+    ?assertEqual(3, yuzu_gw_guardian_brake:agent_returns_tracked(M3)),
+    %% a report that IS counted keeps its cap of three (it has been returned once in the fill)
+    {V4, M4} = inval_report({a, 1}, 1, 40, M3),
     ?assertEqual(server_rejecting, V4),
-    ?assertEqual(3, yuzu_gw_guardian_brake:returns_tracked(M2)).
+    {V5, M5} = inval_report({a, 1}, 1, 41, M4),
+    ?assertEqual(server_rejecting, V5),
+    {V6, _} = inval_report({a, 1}, 1, 42, M5),
+    ?assertEqual(rejected, V6).
+
+%% While the report map is full the per-AGENT cap still ends a loop: an agent that varies its frame
+%% on every replay is returned at most 1152 times in all and then lost, full map or not.
+the_agent_cap_still_bounds_a_loop_when_the_report_map_is_full_test() ->
+    {_, M0} = inval(ids(a, 1, 3), 0, new(3)),
+    %% fill the map with agent {a,1}'s reports, then go on with fresh ones: all are returned until
+    %% the agent's cap (its pre-burst answer was not counted) and the next is lost
+    Cap = yuzu_gw_guardian_constants:invalid_returns_per_agent(),
+    {Vs, M1} = lists:mapfoldl(fun(F, M) -> inval_report({a, 1}, F, 10, M) end, M0,
+                              lists:seq(1, Cap)),
+    ?assertEqual(lists:duplicate(Cap, server_rejecting), Vs),
+    ?assertEqual(12, yuzu_gw_guardian_brake:returns_tracked(M1)),
+    {V, _} = inval_report({a, 1}, Cap + 1, 11, M1),
+    ?assertEqual(rejected, V).
+
+%% THE PROBE (g8sec/probe2): a real fleet-wide fault at the default size. 20000 honest agents, 14
+%% reports each (280000 distinct reports, more than the agent bound of 250000), every one answered
+%% INVALID_ARGUMENT within a half hour. Nothing is lost until an agent reaches its own cap (1152, so
+%% never here) except the two answers that came before the burst was ON.
+a_fleet_wide_fault_loses_no_report_until_an_agent_reaches_its_cap_test_() ->
+    {timeout, 120, fun() ->
+        Answers = [{A, F} || F <- lists:seq(1, 14), A <- lists:seq(1, 20000)],
+        {Counts, M} = lists:foldl(
+            fun({A, F}, {Cnt, Acc}) ->
+                {R, Acc2} = yuzu_gw_guardian_brake:answer_invalid({a, A}, F, 1000 + (A rem 50), Acc),
+                {maps:update_with(R, fun(X) -> X + 1 end, 1, Cnt), Acc2}
+            end, {#{}, new()}, Answers),
+        ?assertEqual(#{rejected => 2, server_rejecting => 279998}, Counts),
+        ?assertEqual(279998, yuzu_gw_guardian_brake:returns_tracked(M)),
+        ?assertEqual(20000, yuzu_gw_guardian_brake:agent_returns_tracked(M)),
+        ?assert(on(2000, M))
+    end}.
 
 %% THE WINDOW IS FULL (Max 100) OF DELIVERED ANSWERS: a flood of new rejecting identities cannot be
 %% recorded (no rejected entry to evict, no delivered one is ever evicted), so it cannot turn the

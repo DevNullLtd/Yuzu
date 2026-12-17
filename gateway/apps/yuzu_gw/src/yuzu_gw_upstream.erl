@@ -4680,8 +4680,11 @@ note_brake_unrecorded(Before, After) ->
 %% brake. INVALID_ARGUMENT is lost{rejected} too, EXCEPT while the brake is ON (yuzu_gw_guardian_brake:
 %% among the agents that answered in the last minute, at least three and a quarter of them have
 %% INVALID_ARGUMENT as their latest answer): then the report is returned and its agent owed (reason
-%% `server_rejecting', one report at most three times, one agent at most 1152 an hour), so a server that rejects valid
-%% reports retires none of them, and the replay gate is a probe while it stays ON. The reports lost
+%% `server_rejecting', one report at most three times while the report counts have room, one agent
+%% at most 1152 an hour whatever its frames), so a server that rejects valid reports retires none of
+%% them until an agent has been returned 1152 times in an hour, and the replay gate is a probe while it
+%% stays ON. A full map of report counts (1000000, 4 times the agent bound) does not lose a report: only
+%% the agent's own count does. The reports lost
 %% before it was ON were each refused on their own and are counted lost{rejected}: the verdict is
 %% not held back.
 guardian_rejected(AgentId, Seq, {error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _}}, Now,

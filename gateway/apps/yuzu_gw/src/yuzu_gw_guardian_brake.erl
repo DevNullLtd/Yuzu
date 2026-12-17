@@ -18,8 +18,12 @@
 %%% replay sends again unchanged) is returned at most `invalid_returns_per_report' times; the next is
 %%% `rejected' (lost). The count lives apart from the window, so no answer of any agent resets it: only
 %%% that report being delivered (or `invalid_return_memory_ms' without it) does, so alternating
-%%% deliveries and rejections cannot loop one report. A returned report that cannot be counted
-%%% because the count map is full is lost, never returned without a count.
+%%% deliveries and rejections cannot loop one report. The report counts are held for at most
+%%% `invalid_returns_tracked_factor' times `Max' reports (the keys are reports, not agents). When that
+%%% map is FULL a report with no count of its own is still returned, as long as its AGENT is below its
+%%% own cap (below): the loop it could make is bounded by the agent's count, so a full map is never a
+%%% reason to lose a report, and it loses only the per-report cap of the reports it could not hold.
+%%% A report with no fingerprint (its entry was gone) cannot be counted at all and is lost.
 %%%
 %%% THE CAP, per AGENT: the frame is the agent's own bytes, so an agent that varies them on each replay
 %%% gets a fresh report key every time and the per-report cap alone is no bound. While ON one agent
@@ -28,8 +32,8 @@
 %%% is kept for `invalid_return_memory_ms' (two generations of half of it, like the report counts), so
 %%% a delivery of any report, the agent's or another's, resets nothing: only time ages it out, and an
 %%% agent that keeps being returned keeps its count (it is rewritten into the newer generation) until
-%%% it stops. It is bounded like the report counts: at `Max' agents, a NEW agent is lost rather than
-%%% returned uncounted, and one already counted goes on. A count is never evicted (that would hand the
+%%% it stops. It is bounded in agents: at `Max' agents, a NEW agent is lost rather than returned
+%%% with no count at all (that is the one loop nothing else bounds), and one already counted goes on. A count is never evicted (that would hand the
 %%% agent that flooded the map a fresh allowance).
 %%%
 %%% THE WINDOW'S MEMORY: answers are two generations of half a window on a fixed grid, an answer is
@@ -64,7 +68,8 @@
 -spec new() -> mem().
 new() -> new(yuzu_gw_guardian_constants:invalid_tracked_max()).
 
-%% @doc A brake that holds at most Max agents' answers (and as many reports' return counts).
+%% @doc A brake that holds at most Max agents' answers and return counts, and at most
+%% `invalid_returns_tracked_factor' times as many reports' return counts.
 -spec new(pos_integer()) -> mem().
 new(Max) ->
     #{max => Max, gen => undefined, rej => {#{}, #{}}, del => {#{}, #{}},
@@ -186,8 +191,10 @@ shift(#{rej := {RC, _}, del := {DC, _}} = Mem) ->
 %% The returns of one report
 %%--------------------------------------------------------------------
 
-%% While ON: the report's count and its agent's are below their caps and both can be recorded, it
-%% is returned; otherwise lost. Neither count is touched by a refusal.
+%% While ON: the agent's count is below its cap and can be recorded, and the report's count is below
+%% its cap, it is returned; otherwise lost. A report with no count of its own is counted when the
+%% report map has room, and returned uncounted when it does not (the agent's count bounds it
+%% then); neither count is touched by a refusal.
 return_report({_Agent, undefined}, _Now, Mem) ->
     {rejected, Mem};
 return_report({Agent, _Fp} = Key, _Now, #{rets := Rets, acnt := Acnt, max := Max} = Mem) ->
@@ -195,11 +202,15 @@ return_report({Agent, _Fp} = Key, _Now, #{rets := Rets, acnt := Acnt, max := Max
     A = count_gen(Agent, Acnt),
     case N < yuzu_gw_guardian_constants:invalid_returns_per_report()
          andalso A < yuzu_gw_guardian_constants:invalid_returns_per_agent()
-         andalso (N > 0 orelse size_gens(Rets) < Max)
          andalso (A > 0 orelse size_gens(Acnt) < Max) of
-        true  -> {server_rejecting, Mem#{rets := set_gen(Key, N + 1, Rets),
-                                         acnt := set_gen(Agent, A + 1, Acnt)}};
-        false -> {rejected, Mem}
+        true ->
+            Mem1 = Mem#{acnt := set_gen(Agent, A + 1, Acnt)},
+            case N > 0 orelse size_gens(Rets) < Max * yuzu_gw_guardian_constants:invalid_returns_tracked_factor() of
+                true  -> {server_rejecting, Mem1#{rets := set_gen(Key, N + 1, Rets)}};
+                false -> {server_rejecting, Mem1}
+            end;
+        false ->
+            {rejected, Mem}
     end.
 
 count_gen(Key, Gens) ->

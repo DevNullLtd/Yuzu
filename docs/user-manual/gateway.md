@@ -2852,23 +2852,30 @@ read "What can still be lost" below before you rely on it.
   it, and an agent's earlier answers with it.
   - *Size.* The window holds the answers of at most the larger of 250,000 agents (`invalid_tracked_max`)
     and the hold's entry cap (`guardian_hold_max`, up to 1,000,000); the same number bounds the
-    per-report return counts and the per-agent return counts. At about 120 bytes an entry that is about 30 MB at the default and up
-    to 120 MB (the design's own figure, measured with 48-byte agent ids; the per-report and per-agent return counts have
-    the same bound and are not in it). When it is full a new agent's answer evicts only an entry of its
+    per-agent return counts. At about 120 bytes an entry that is about 30 MB at the default and up
+    to 120 MB (the design's own figure, measured with 48-byte agent ids; the per-agent return counts have
+    the same bound and are not in it). The per-REPORT return counts are sized for reports, not agents:
+    4 times that bound (`invalid_returns_tracked_factor`), 1,000,000 reports at the default, at about
+    150 bytes an entry (a tuple of the agent id and a 32 bit fingerprint, the id shared; 200 bytes with an
+    id of its own), so about 150 to 200 MB when full, and 4 times that at the largest hold cap. They are empty while the
+    brake is OFF. When it is full a new agent's answer evicts only an entry of its
     own kind (the older half first): a `rejected` answer a `rejected` entry, a `delivered` answer a
     `delivered` one. Evicting the other kind would let a flood of new identities move the rule: delivered
     ones evicting `rejected` entries would turn the brake OFF during a real fault, rejected ones evicting
     `delivered` entries would lower the count of agents answered and turn it ON. With no entry of its own
     kind to evict the answer is not recorded and is counted in
     `yuzu_gw_guardian_brake_unrecorded_total{kind}` (`rejected` or `delivered`, both created at 0); an
-    eviction itself is not counted. An agent already held is updated in place. A full map of return counts (per report or per agent) means the report is lost, never
-    returned without a count, and no count is ever evicted.
+    eviction itself is not counted. An agent already held is updated in place. A full map of per-AGENT return
+    counts means a new agent's report is lost, never returned with no count at all, and no count is ever evicted. A full map
+    of per-REPORT counts costs nothing: a report with no count of its own is still returned while its
+    agent is below its own 1,152, and loses only its own cap of three (the agent's count still ends any loop).
   - *Residuals.* (1) **A hostile quarter can turn it on.** Three enrolled agents that are at least a
     quarter of the agents that answered in the minute can send reports the server rejects and keep the
     brake ON, which makes their own reports `server_rejecting` (returned, three times each, at most 1,152
     per agent per hour) and slows the
-    gate to a probe a half-minute for everyone. It bounds the loss to a single report's three returns,
-    and it is a change of when a report is retired, not a loss of one the server would have stored. (2) **A
+    gate to a probe a half-minute for everyone. It bounds the effect to each agent's 1,152 returns an hour
+    (a single report's three returns while the report-count map has room, as it has for a million
+    reports), and it is a change of when a report is retired, not a loss of one the server would have stored. (2) **A
     fleet bigger than the bound loses coverage**: above the window size, new answers replace older
     ones of their own kind or go unrecorded, so the brake sees only a part of the fleet; a rise of
     `brake_unrecorded_total` shows only the answers that found no entry of their own kind to replace. (3) Reports
