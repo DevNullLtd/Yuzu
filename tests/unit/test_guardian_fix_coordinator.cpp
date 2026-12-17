@@ -2437,3 +2437,172 @@ TEST_CASE("fix coordinator: a rule refused by a pass is named although another w
         return times(rig.port->stalled_ids(), "a") == 1 && times(rig.port->stalled_ids(), "b") == 1;
     }));
 }
+
+TEST_CASE("fix coordinator: a pass that meets a rule's own unfinished job names it",
+          "[guardian][fix]") {
+    Rig rig;
+    for (FixSignal s : {drift(rig, "a"), drift(rig, "z")}) {
+        s.verdict = ComplianceVerdict::Compliant;
+        rig.send(s);
+    }
+    rig.actions->set_read_hold("z");
+    // a writes and returns, z hangs in its read: the pass keeps a's job past its deadline.
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->reading.load() >= 1; }));
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() >= 1; }));
+    CHECK(rig.port->stall_count() == 0);
+    // The rule moves to another thread without a drift, so only a pass there can refuse it.
+    auto moved = drift(rig, "a");
+    moved.key = "key2";
+    moved.verdict = ComplianceVerdict::Compliant;
+    rig.feed({moved});
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.co->dispatcher()("key2", [](const FixPreRead&) {}); }));
+    REQUIRE(yuzu::test::spin_until([&] { return times(rig.port->stalled_ids(), "a") == 1; }));
+}
+
+TEST_CASE("fix coordinator: a deadline on one key says nothing of a refusal on another",
+          "[guardian][fix]") {
+    Rig rig;
+    auto other = [&](const std::string& id) {
+        auto s = drift(rig, id);
+        on_key(s, "key2");
+        return s;
+    };
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.advance(5s);
+    rig.send(other("d"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.send(other("e")); // refused behind d
+    rig.advance(5s);      // a's deadline, not d's
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    rig.actions->set_hold(false); // both return, d within its deadline
+    rig.rest();
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "f";
+    }
+    rig.actions->set_hold(true);
+    rig.send(other("f")); // a later write of e's key hangs
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 3; }));
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] { return times(rig.port->stalled_ids(), "f") == 1; }));
+    rig.settle();
+    CHECK(times(rig.port->stalled_ids(), "e") == 0);
+}
+
+TEST_CASE("fix coordinator: a refused offer overtaken by a new report is not offered again",
+          "[guardian][fix]") {
+    Rig rig;
+    auto c = drift(rig, "c");
+    c.key = "key2"; // a second thread, to decide a drift while the policy thread is busy
+    c.verdict = ComplianceVerdict::Compliant;
+    rig.send(c);
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.send(drift(rig, "b"));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->latch_stalled_id = "b";
+        rig.port->refuse_stalled_id = "b";
+    }
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->latched.load(); }));
+    std::atomic<bool> decided{false};
+    REQUIRE(rig.co->dispatcher()("key2", [&](const FixPreRead&) {
+        rig.feed({drift(rig, "b")}); // a new report is queued behind its drift record
+        decided = true;
+    }));
+    REQUIRE(yuzu::test::spin_until([&] { return decided.load(); }));
+    auto refusals = [&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return rig.port->refusals;
+    };
+    const int before = refusals();
+    rig.port->unlatch = true; // the old offer is refused
+    REQUIRE(yuzu::test::spin_until([&] { return refusals() > before; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse_stalled_id.clear();
+    }
+    REQUIRE(yuzu::test::spin_until([&] {
+        rig.ms->fetch_add(2'000);
+        rig.co->wake_for_test();
+        return times(rig.port->stalled_ids(), "b") >= 1;
+    }));
+    rig.advance(10s);
+    CHECK(times(rig.port->stalled_ids(), "b") == 1);
+}
+
+TEST_CASE("fix coordinator: a removed rule's waiting report is dropped", "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.send(drift(rig, "b"));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    rig.advance(10s);
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current.erase("b");
+    }
+    rig.advance(31s); // withdrawn rules are dropped
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    rig.settle();
+    CHECK(rig.port->attempts("b") == 0); // never offered: a's report was ahead of it
+}
+
+TEST_CASE("fix coordinator: the end of a hold asks for a held rule to be read again",
+          "[guardian][fix]") {
+    Rig rig;
+    auto b = drift(rig, "b");
+    b.key = "key2"; // its own thread, the same registry key
+    auto fine = b;
+    fine.verdict = ComplianceVerdict::Compliant;
+    rig.send(fine);
+    auto rechecks_of_b = [&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return times(rig.port->rechecks, "key2");
+    };
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.send(b);
+    auto other = drift(rig, "c"); // its completion uses up b's own wait
+    on_key(other, "key3");
+    rig.send(other);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() >= 2; }));
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] { return times(rig.port->stalled_ids(), "b") == 1; }));
+    rig.settle();
+    const auto before = rechecks_of_b();
+    rig.actions->set_hold(false);
+    rig.rest();
+    REQUIRE(yuzu::test::spin_until([&] { return rechecks_of_b() == before + 1; }));
+}
