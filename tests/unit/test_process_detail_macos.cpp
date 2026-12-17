@@ -83,6 +83,7 @@ struct FakeMac {
     MacArch arch{0, yuzu::shared::kMacCpuArm64};
     MacHostFacts host{125, 3};
     std::vector<MacBsd> bsd{MacBsd{.err = EPERM}}; ///< answered in order; the last repeats
+    yuzu::shared::MacSessionId session{0, 77};
     std::size_t rusage_calls{0};
     std::size_t bsd_calls{0};
     std::size_t other_calls{0};
@@ -95,7 +96,7 @@ struct Assembled {
     ProcAccessTally tally;
 };
 
-Assembled assemble(FakeMac& fake) {
+Assembled assemble(FakeMac& fake, std::uint32_t pid = 900) {
     MacProcSource source;
     source.rusage = [&fake](std::uint32_t) {
         fake.order.emplace_back("rusage");
@@ -116,12 +117,17 @@ Assembled assemble(FakeMac& fake) {
         fake.order.emplace_back("arch");
         return fake.arch;
     };
+    source.session = [&fake](std::uint32_t) {
+        ++fake.other_calls;
+        fake.order.emplace_back("session");
+        return fake.session;
+    };
     source.bsd = [&fake](std::uint32_t) {
         fake.order.emplace_back("bsd");
         return fake.bsd[std::min(fake.bsd_calls++, fake.bsd.size() - 1)];
     };
     Assembled a;
-    a.outcome = yuzu::shared::assemble_macos_row(900, source, fake.host, a.row, a.tally);
+    a.outcome = yuzu::shared::assemble_macos_row(pid, source, fake.host, a.row, a.tally);
     return a;
 }
 
@@ -163,7 +169,7 @@ TEST_CASE("macos: four good records give every macOS field", "[process_detail][a
     CHECK(got(a.row.real_uid) == 502u);
     CHECK(got(a.row.effective_uid) == 501u);
     CHECK(got(a.row.arch) == ProcArch::arm64);
-    CHECK(cause(a.row.session_id) == FieldCause::unsupported);
+    CHECK(got(a.row.session_id) == 77u);
     CHECK(cause(a.row.integrity_rid) == FieldCause::unsupported);
     CHECK(cause(a.row.elevated) == FieldCause::unsupported);
     CHECK(cause(a.row.owner_sid) == FieldCause::unsupported);
@@ -340,7 +346,7 @@ TEST_CASE("macos: a zombie is listed from its BSD record, inside the rusage brac
     fake.bsd = {bsd_info(5)};
     const auto a = assemble(fake);
     REQUIRE(a.outcome == RowOutcome::row);
-    CHECK(fake.order == Order{"rusage", "task", "bsd", "fds", "arch", "rusage"});
+    CHECK(fake.order == Order{"rusage", "task", "bsd", "fds", "arch", "session", "rusage"});
     CHECK(a.row.name == "other");
     CHECK(got(a.row.state) == ProcState::zombie);
     CHECK(got(a.row.ppid) == 1u);
@@ -355,6 +361,28 @@ TEST_CASE("macos: a zombie is listed from its BSD record, inside the rusage brac
     CHECK(assemble(unread).outcome == RowOutcome::exited); // no BSD record: no row
 }
 
+TEST_CASE("macos: the session id is read inside the bracket and pid 0 has none",
+          "[process_detail][agent]") {
+    FakeMac fake;
+    const auto a = assemble(fake);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(fake.order == Order{"rusage", "task", "fds", "arch", "session", "rusage"});
+    CHECK(got(a.row.session_id) == 77u);
+
+    fake.session = {ESRCH, 0};
+    CHECK(cause(assemble(fake).row.session_id) == FieldCause::exited);
+    fake.session = {EPERM, 0};
+    const auto refused = assemble(fake);
+    CHECK(cause(refused.row.session_id) == FieldCause::permission_denied);
+    CHECK(refused.tally.refused == 1);
+
+    FakeMac kernel;
+    const auto k = assemble(kernel, 0); // getsid(0) would answer for the caller
+    REQUIRE(k.outcome == RowOutcome::row);
+    CHECK(cause(k.row.session_id) == FieldCause::unsupported);
+    CHECK(kernel.order == Order{"rusage", "task", "fds", "arch", "rusage"});
+}
+
 TEST_CASE("macos: a refused task read is filled from the BSD record and stays counted",
           "[process_detail][agent]") {
     FakeMac fake;
@@ -362,7 +390,7 @@ TEST_CASE("macos: a refused task read is filled from the BSD record and stays co
     fake.bsd = {bsd_info(3)};
     const auto a = assemble(fake);
     REQUIRE(a.outcome == RowOutcome::row);
-    CHECK(fake.order == Order{"rusage", "task", "bsd", "fds", "arch", "rusage"});
+    CHECK(fake.order == Order{"rusage", "task", "bsd", "fds", "arch", "session", "rusage"});
     CHECK(a.row.name == "other");
     CHECK(got(a.row.ppid) == 1u);
     CHECK(got(a.row.real_uid) == 0u);
@@ -383,7 +411,7 @@ TEST_CASE("macos: with no rusage stamp the row lies between two BSD reads",
     fake.bsd = {bsd_info(2)};
     const auto a = assemble(fake);
     REQUIRE(a.outcome == RowOutcome::row);
-    CHECK(fake.order == Order{"rusage", "bsd", "fds", "arch", "bsd"});
+    CHECK(fake.order == Order{"rusage", "bsd", "fds", "arch", "session", "bsd"});
     CHECK(a.row.name == "other");
     CHECK(got(a.row.state) == ProcState::running);
     CHECK(got(a.row.handles) == 12u);

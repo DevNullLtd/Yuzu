@@ -24,7 +24,8 @@
  * and the task and BSD info (ppid, start time, CPU time, resident bytes, threads, state,
  * controlling terminal, real and effective uid, name). handles is the number of open descriptors,
  * counted from the descriptor list and never taken from the table's allocated size. arch comes from
- * the CPU type. session_id, integrity_rid, elevated and owner_sid are `unsupported`. When the first
+ * the CPU type and session_id from getsid (pid 0 has none: getsid(0) is the caller's own session).
+ * integrity_rid, elevated and owner_sid are `unsupported`. When the first
  * rusage read or the task read answers "no such process" or is refused, the BSD info record is
  * asked: it gives name, parent, uids, state, terminal and start time, so a zombie is listed (its
  * task fields `exited`) and another account's process is named where the OS answers. A row neither
@@ -776,6 +777,11 @@ struct MacArch {
     std::int32_t cputype{0};
 };
 
+struct MacSessionId {
+    int err{0};
+    std::uint32_t id{0};
+};
+
 struct MacProcSource {
     std::function<MacRusage(std::uint32_t pid)> rusage;
     std::function<MacTaskAll(std::uint32_t pid)> taskall;
@@ -784,6 +790,7 @@ struct MacProcSource {
     std::function<MacBsd(std::uint32_t pid)> bsd = [](std::uint32_t) {
         return MacBsd{.err = ENOTSUP};
     };
+    std::function<MacSessionId(std::uint32_t pid)> session; ///< empty: no source
 };
 
 /// mach_timebase_info: CPU times are in mach absolute time units.
@@ -888,6 +895,11 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
     tally.note(fds.err);
     const MacArch arch = source.arch(pid);
     tally.note(arch.err);
+    std::optional<MacSessionId> session;
+    if (source.session && pid != 0) {
+        session = source.session(pid);
+        tally.note(session->err);
+    }
     if (first.err == 0) {
         const MacRusage last = source.rusage(pid);
         if (last.err != 0)
@@ -916,7 +928,12 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
         row.io_read_bytes = cause;
         row.io_write_bytes = cause;
     }
-    row.session_id = std::unexpected(FieldCause::unsupported);
+    if (!session)
+        row.session_id = std::unexpected(FieldCause::unsupported);
+    else if (session->err != 0)
+        row.session_id = std::unexpected(classify_macos_errno(session->err));
+    else
+        row.session_id = session->id;
     row.integrity_rid = std::unexpected(FieldCause::unsupported);
     row.elevated = std::unexpected(FieldCause::unsupported);
     row.owner_sid = std::unexpected(FieldCause::unsupported);

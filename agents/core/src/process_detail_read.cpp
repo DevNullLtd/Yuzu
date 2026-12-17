@@ -34,6 +34,7 @@
 #include <mach/mach_time.h>
 #include <sys/proc_info.h>
 #include <sys/resource.h>
+#include <unistd.h> // getsid
 #else
 #include <cerrno>
 #include <ctime>
@@ -284,6 +285,16 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
             return out;
         }
         out.cputype = info.p_cputype;
+        return out;
+    };
+    source.session = [](std::uint32_t pid) {
+        sh::MacSessionId out;
+        errno = 0;
+        const pid_t id = ::getsid(static_cast<pid_t>(pid));
+        if (id < 0)
+            out.err = failed_errno();
+        else
+            out.id = static_cast<std::uint32_t>(id);
         return out;
     };
     return source;

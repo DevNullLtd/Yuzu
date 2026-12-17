@@ -89,6 +89,9 @@ LIBPROC_CALL = {
     "proc_pid_rusage": re.compile(
         rf"proc_pid_rusage\s*\(\s*{PID_ARGUMENT}\s*,\s*RUSAGE_INFO_V2\s*,"),
 }
+# One session read, on the row's own pid; the assembly calls it inside the identity bracket.
+GETSID = re.compile(r"\bgetsid\b")
+GETSID_CALL = re.compile(r"\bgetsid\s*\(\s*static_cast\s*<\s*pid_t\s*>\s*\(\s*pid\s*\)\s*\)")
 # The BSD info flavour answers for a zombie only with the argument 1.
 BSD_CALL = re.compile(
     rf"proc_pidinfo\s*\(\s*{PID_ARGUMENT}\s*,\s*PROC_PIDTBSDINFO\s*,\s*1\s*,")
@@ -176,6 +179,8 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         out.append(f"{TU}: walks a directory itself ({m.group(1)})")
     for m in TU_BANS.finditer(ident):
         out.append(f"{TU}: names {m.group(1)}")
+    if len(GETSID.findall(ident)) != 1 or not GETSID_CALL.search(ident):
+        out.append(f"{TU}: the session id is not read by one getsid call on the row's pid")
     if len(BSD_CALL.findall(ident)) != 1:
         out.append(f"{TU}: the BSD info record is not read once with the zombie argument")
     if not TOKEN_BINDING.search(ident):
@@ -239,6 +244,9 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("an extra ptrace flavour", add("proc_pidinfo(1, PROC_PIDVNODEPATHINFO, 0, 0, 0);"),
          "PROC_PIDVNODEPATHINFO"),
         ("a descriptor flavour", add("int f = PROC_PIDFDVNODEINFO;"), "PROC_PIDFDVNODEINFO"),
+        ("a second session read", add("auto s = getsid(0);"), "one getsid call"),
+        ("a session read of another pid",
+         swap("getsid(static_cast<pid_t>(pid))", "getsid(0)"), "one getsid call"),
         ("another BSD info flavour", add("int f = PROC_PIDT_SHORTBSDINFO;"),
          "PROC_PIDT_SHORTBSDINFO"),
         ("a BSD read without the zombie argument",
