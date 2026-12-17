@@ -34,6 +34,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
@@ -206,7 +209,20 @@ TEST_CASE("the real listing holds this process",
     CHECK(*self.start_unix_ms >= now_ms - std::chrono::milliseconds{24h}.count());
     CHECK(self.threads.value_or(0) >= 1);
     CHECK(self.resident_bytes.value_or(0) > 0);
+#ifdef __APPLE__
+    // A translated agent has no CPU time to report. A host without the sysctl translates nothing.
+    int translated = 0;
+    std::size_t translated_size = sizeof translated;
+    if (::sysctlbyname("sysctl.proc_translated", &translated, &translated_size, nullptr, 0) == 0 &&
+        translated == 1) {
+        REQUIRE_FALSE(self.cpu_time_100ns.has_value());
+        CHECK(self.cpu_time_100ns.error() == sh::FieldCause::unsupported);
+    } else {
+        CHECK(self.cpu_time_100ns.has_value());
+    }
+#else
     CHECK(self.cpu_time_100ns.has_value());
+#endif
     CHECK(self.handles.has_value());
 #ifdef _WIN32
     // The thread that asks for the snapshot is on a processor when it is taken.
