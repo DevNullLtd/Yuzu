@@ -1088,18 +1088,152 @@ Agent → Server:  CommandResponse { plugin: "__guard__", action: "status", outp
 ```
 
 The gateway also ORIGINATES two commands to its own connected agents; the server never sees them
-(gateway plan v3, `docs/user-manual/gateway.md` "The hold and replay signals"):
+(the operator view is `docs/user-manual/gateway.md` "The hold and replay signals"; the contract
+with the agent is section 7.3, and the server's side of the same hold is section 7.4):
 
 ```
-Gateway → Agent: CommandRequest  { plugin: "__guard__", action: "hold" }     command_id "gwg-<16 hex>", no params
-Gateway → Agent: CommandRequest  { plugin: "__guard__", action: "replay" }   command_id "gwg-<16 hex>", no params
-Agent → Gateway: CommandResponse { command_id: "gwg-...", status: SUCCESS, output: "held" | "done" | "busy" }
+Gateway -> Agent: CommandRequest  { plugin: "__guard__", action: "hold" }     command_id "gwg-<16 hex>", no params
+Gateway -> Agent: CommandRequest  { plugin: "__guard__", action: "replay" }   command_id "gwg-<16 hex>", no params
+Agent -> Gateway: CommandResponse { command_id: "gwg-...", status: SUCCESS, output: "held" | "done" | "busy" }
 ```
 
 `hold` asks the agent to keep its copy of its recent reports; `replay` asks it to send that copy
-again (a tail of at most 384 entries and 768 KiB). The answers are read by the gateway's session
-and dropped, never forwarded. An agent build that does not know the actions answers FAILURE
-("unknown __guard__ action"); the gateway then records the agent as keeping no copy.
+again (a tail of at most 384 entries and 768 KiB). The gateway's session reads each answer by its
+command id and applies it to the gateway's own row for the agent; an answer is never forwarded to
+the server. **No released agent build knows these actions or sends these answers** (the agent half
+is PR 4). An agent build that does not know the actions answers FAILURE with the text "unknown
+__guard__ action: <action>"; the gateway then records that agent as keeping no copy, for the rest of
+that session (section 7.3 states which failures mean that, and which do not).
+
+### 7.3 The gateway's custody signals: the contract the agent half (PR 4) must meet
+
+This is the one place the agent contract is stated. The gateway half is built and pinned by
+`yuzu_gw_guardian_constants_tests` (the numbers) and the signal and agent tests (the rules); the
+agent half is not built, so every "must" below binds PR 4 and describes no released agent. A number
+or a word that changes on one side fails that side's own test, and its twin must change with it.
+
+**The replies.** One `CommandResponse` per signal, on the agent's own stream, carrying the
+request's command id unchanged (the gateway matches the reply to the row by that id, and counts and
+drops a reply to an id the row has since replaced), `status` SUCCESS, exit code 0 (the gateway reads
+the id, the status and the output only) and no payload:
+
+| Signal | Reply | When |
+|---|---|---|
+| `hold` | `held` | the agent has frozen its copy. If it cannot answer it sends nothing: the gateway sends the hold again every 60 s until the answer, with no limit. |
+| `replay` | `done` | after the LAST replayed frame has been written to the stream, so the answer is an ordered end marker. |
+| `replay` | `busy` | the last replay the agent honoured was less than 30 s ago (the replay floor): nothing is resent, and the gateway asks again after 30 s. |
+
+**Never FAILURE for a passing fault.** An agent never answers a signal with FAILURE because of a
+transient condition (an allocation failure, an engine that will exist in a moment, a thrown
+exception). For a `hold` it sends no reply and the 60 s renewal covers it; for a `replay` it answers
+`busy` or sends no reply (the gateway times a replay out after 60 s with no reply and no admitted
+frame of the agent, 180 s at most, returns the row to owed and asks again later: nothing is deleted
+for silence). The gateway reads a FAILURE as "this agent keeps no copy, stop asking" only when ALL of
+these hold: the reply names the row's CURRENT hold id or ask id; the row is the replying session's;
+and the output starts with one of the two texts in
+`yuzu_gw_guardian_constants:no_copy_failure_prefixes/0`: `unknown __guard__ action` (an agent that
+does not know the action; `guardian_engine.cpp`, exit code 4) or `guardian engine not initialised`
+(an agent with no guardian engine; `agent.cpp`, exit code 1; the gateway does not read the exit
+code). Any other FAILURE, including the agent's backstop text `guardian dispatch threw (firewalled)`,
+changes nothing: it is counted in `yuzu_gw_guardian_signal_replies_dropped_total`, logged at a limited
+rate, and the gateway keeps sending that agent holds and replays. So a PR 4 agent that sends a signal
+through that backstop is not recorded as keeping no copy, but nobody tells it so either: once it keeps
+a copy it must send no FAILURE for these two signals at all, and it must never begin any other
+output with either of the two texts.
+
+**The numbers both sides pin** (`yuzu_gw_guardian_constants`, read through it by every gateway module):
+
+| What | Value | Rule |
+|---|---|---|
+| Replay tail | 384 entries and 768 KiB (786,432 B) | the most the agent sends for one replay; the gateway reserves a full tail for every replay out |
+| Report cap | 128 KiB payload, 4 KiB more for the frame | a larger report is refused at the gateway as `too_large` (lost) |
+| Hold TTL | 600 s | the gateway gives a held report up after this (`returned{ttl}`) |
+| Trim age | 900 s | the age the agent's copy is specified to be kept to; pinned at least 300 s over the hold TTL |
+| Replay floor | 30 s | `busy` inside it; the gateway's wait after a `busy` reads the same constant |
+| Command id | `gwg-` and 16 lower-case hex digits | reserved: the session looks its pending commands up FIRST, so a server command id that starts `gwg-` still completes |
+| Words | `held`, `done`, `busy`; actions `hold`, `replay` | |
+
+The agent design the plan describes (not built, not in this repository) keeps the freeze as two
+counters (holds received, and the count taken at the start of a resend), so a resend that completes
+releases only the holds it started with and a hold that arrives during a resend is kept; and it never
+drops the current verdict of a rule for being replayed, counting entries replayed eight or more times
+in a gauge instead.
+
+**What `held` covers: not settled, a PR 4 decision.** What the gateway does, exactly (read in the
+store and the signal tick; the second point was also probed at module level, with the replay gate
+shut):
+
+1. A hold is sent by the call that marks the row owed, and again every 60 s until the agent answers
+   `held` to the row's current hold id. After that no hold goes to that row until a replay is asked
+   of it (which clears the acknowledgement); a replay that times out, or a `done` that left a report
+   outstanding, then sends a new hold at once.
+2. A report given up after the `held` raises the row's generation and sends no signal. The row is
+   `owed`, so it is asked to replay when the replay gate is open and there is room. While the gate is
+   shut (the server unreachable, which is when reports are given up), nothing at all is sent to that
+   agent, however long that lasts: the probe saw no signal in 300 s, the length of the run, which is
+   not a limit.
+3. A `done` whose round began before a later give-up leaves the row `owed` again and a hold goes at
+   once.
+
+So for a report given up after `held`, the only thing that keeps it in the agent's copy until the
+replay is what the one acknowledged hold did. The gateway relies on that: every report given up since
+the `held` must still be in the agent's copy when the replay round runs. Whether a hold's freeze
+covers reports given up after it was acknowledged, and how long it lasts without another hold, is NOT
+settled by this contract or by the plan (the plan states the freeze counters, not their duration),
+and a copy the agent frees while the gateway still owes it is a silent loss. It must be decided and
+written here before PR 4 is built. The sentence the governance review proposed, not adopted: "a
+freeze lasts until the replay round is answered, whatever is given up meanwhile". Tracked for the PR 4
+gate as CH2-4 / UP2-12.
+
+**Old agents.** An agent that answers a signal with one of the two no-copy failures is recorded
+`no_custody` for the session; what the gateway gives up on for it afterwards is counted lost
+(`no_custody`, `no_custody_refused`), because there is no copy to ask for. Those two reasons are kept
+out of the paging alerts only while no released agent keeps a copy (every released agent answers this
+way today); the exemption ends when the agent build that keeps one is released, see
+`docs/user-manual/gateway.md` "Returned and lost".
+
+### 7.4 ForwardGuardianMessage: the server contract (PR 3)
+
+The gateway ends a held report on the server's answer, so its classifier leans on four rules the
+server must meet. They bind PR 3 (the server side); the gateway side pins its classifier for every
+status 0 to 16 (`classification_of_every_status` in the forward tests) and states the rules in the
+banner of `yuzu_gw_upstream.erl`.
+
+1. A failure that might pass later (a pool timeout, the database down, a lock) is answered
+   `acknowledged = false`. The gateway retries, then returns the report.
+2. A report the server can never store (a NUL in a text field, a malformed event) is answered
+   `INVALID_ARGUMENT`, and the server counts it. The gateway counts `lost{rejected}`: the one
+   terminal for a bad report, and the server's statement, not the gateway's guess. (While the
+   INVALID_ARGUMENT brake is on the report comes back instead: `docs/user-manual/gateway.md`, "The
+   INVALID_ARGUMENT brake".)
+3. A redelivered identical duplicate is acknowledged. Never `ALREADY_EXISTS`.
+4. `NOT_FOUND`, `FAILED_PRECONDITION`, `ALREADY_EXISTS` and `OUT_OF_RANGE` are never answered on this
+   call; one that arrives is counted as a retry, so the gateway returns the report and does not lose it.
+
+**The server answers `acknowledged = true` in every case below today** (read at this tip in
+`GatewayUpstreamServiceImpl::ForwardGuardianMessage`, `gateway_service_impl.cpp`, and in
+`ingest_guardian_response`, `guardian_ingest.cpp`, which returns nothing, so whatever it does the RPC
+is acknowledged). Nothing on this path answers `INVALID_ARGUMENT`, so `lost{rejected}` and the brake
+stay at 0 until PR 3. PR 3 must give each case an answer:
+
+| Case at the server today | Stored? | Plan rule | PR 3 answer |
+|---|---|---|---|
+| New event | yes | | `acknowledged = true` (correct) |
+| Same event id, identical fields (a redelivery) | already | 3 | `acknowledged = true` (correct) |
+| The payload cannot be parsed | no | 2 | `INVALID_ARGUMENT` |
+| Empty rule id (counted on `yuzu_server_guardian_events_rejected_total{reason="empty_rule_id"}`) | no | 2 | `INVALID_ARGUMENT` |
+| A `__guard__` frame whose action is not `event` | no | not named; rule 2 by its wording (it can never be stored) | PR 3 decides; reading: `INVALID_ARGUMENT` |
+| A mislabelled frame (plugin is not `__guard__`, or a command id is set) | no | not named; rule 2 by its wording | PR 3 decides; the gateway never sends one, so reaching this is a gateway bug |
+| A store error | no | 1 | `acknowledged = false` |
+| Same event id, DIFFERENT fields (a collision) | no | not named: rule 3 covers only an identical duplicate | PR 3 decides; the plan assigns it no answer |
+| No guaranteed-state store wired | no | not named | PR 3 decides (a deployment state, not a property of the report) |
+| The detail field is too large | yes, with the field cleared | | `acknowledged = true` (correct) |
+
+Until PR 3 the gateway counts every "no" row as `delivered`, so `delivered` is an upper bound on what
+the server holds (`docs/user-manual/gateway.md` "What can still be lost"). The comment on the
+Guardian forward in `proto/yuzu/gateway/v1/gateway.proto` still says a forward is dropped if the
+upstream circuit is open; that has been wrong since the gateway began to hold forwards. It is a proto
+comment, so it is to be corrected with the PR 3 answers, not by the gateway hold change.
 
 ---
 
@@ -3129,21 +3263,26 @@ Guardian ladder must check these.
   parallel "also emit compliant" event alongside a health report, which
   reopens the exact false-green window this PR closed.
 
-- **The gateway originates exactly two agent commands, and keeps a copy contract with the agent
-  (gateway plan v3).** `hold` and `replay` of the `__guard__` plugin, parameterless, built only by
+- **The gateway originates exactly two agent commands, and keeps a copy contract with the agent.**
+  `hold` and `replay` of the `__guard__` plugin, parameterless, built only by
   `yuzu_gw_guardian_signal:command/2` (two clauses; a third command or any parameter is a security
   decision, not an edit), sent only to an agent with a live session on that gateway node, addressed by
-  the gateway-asserted agent id, and never because of an upstream answer or a request value. The `gwg-`
-  command-id prefix is minted only there; a reply carrying it is dropped in the gateway's session
-  (`is_signal_reply/1`), never forwarded and never an orphan. The agent half, which no released agent
-  build has yet (it lands with the agent side of this work), is a copy of its recent reports: at most
-  384 entries and 768 KiB (`yuzu_gw_guardian_constants:tail_entries/0` and `tail_bytes/0`), trimmed no
-  sooner than the gateway's hold gives a report up (the gateway's hold has a default TTL of 10 minutes;
-  the agent's trim age is specified as 15, so a report is never trimmed before the hold gave it up).
-  The two sides are two code bases, so each writes the same numbers out as literals in its own test
-  (`yuzu_gw_guardian_constants_tests` here, the agent's twin when the agent half lands): a change to one
-  side fails its own test. The gateway's replay gate and per-agent reservation bound what comes back
-  (the hold plus the reservations stays under half of its limits), so signals cannot fill the hold.
+  the gateway-asserted agent id. Their content is never derived from an upstream answer or a request
+  value (WHEN a replay goes does depend on the upstream's health: the replay gate reads it). The `gwg-`
+  command-id prefix is minted only by `yuzu_gw_guardian_signal:new_id/0`; a reply carrying it that
+  matches no pending command is read in the gateway's session (`is_signal_reply/1`), applied to the
+  gateway's own row only as section 7.3 allows, and never forwarded and never an orphan. The agent
+  half, which no released agent build has yet, is a copy of its recent reports: at most 384 entries and
+  768 KiB (`yuzu_gw_guardian_constants:tail_entries/0` and `tail_bytes/0`), kept to a trim age specified
+  as 15 minutes against the gateway's 10 minute hold TTL, so a report is not trimmed before the hold
+  gave it up. Two rules of the gateway side are standing invariants: an owed row of a live session is
+  never deleted because of time or silence (only an answer, the session's end, or 120 s without any
+  session end a row), and a FAILURE reply proves "no copy" only as section 7.3 states (the current id,
+  the two exact texts). The two sides are two code bases, so each writes the same numbers out as
+  literals in its own test (`yuzu_gw_guardian_constants_tests` here, the agent's twin when the agent half
+  lands): a change to one side fails its own test. The gateway's replay gate and per-agent reservation
+  bound what comes back (the hold plus the reservations stays under half of its limits), so signals
+  cannot fill the hold.
 
 ---
 

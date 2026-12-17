@@ -258,9 +258,11 @@ event and leave an orphan `agent_exec_status` row that the executions drawer /
 
 **`gwg-` is reserved and is not on that list.** It is the command-id prefix of the two fixed
 commands the Erlang gateway sends its own agents (`__guard__` `hold` and `replay`), minted only by
-`yuzu_gw_guardian_signal:command/2`. It is gateway-minted, never server-minted: a reply carrying it
-is dropped in the gateway's session and never reaches the server, so no server code sees it and
-none may mint it. A server-side prefix must not start with `gwg-`.
+`yuzu_gw_guardian_signal:new_id/0`. It is gateway-minted, never server-minted: the gateway's session
+looks its own pending commands up first, and a reply that matches none and carries the prefix is
+read by the gateway as the answer to a signal and never reaches the server. So no server code sees
+a gateway-minted id and none may mint one. A server-side prefix must not start with `gwg-`: a server
+command id that did would still complete (the pending lookup comes first), but the prefix is reserved.
 
 All ids are **server-minted, never caller-supplied** into `notify_exec_tracker`,
 and their namespaces are disjoint from real tracker ids (32-hex, no prefix), so a
