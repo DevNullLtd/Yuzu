@@ -13,6 +13,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
+#include <yuzu/server/server.hpp> // Config
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
