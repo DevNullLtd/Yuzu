@@ -223,7 +223,7 @@ std::optional<std::string> FourEyesState::boot() {
         break;
     case FourEyesBootDecision::RefuseRowOn:
         refusal = "four-eyes: the database records four-eyes as ON (since_ms=" +
-                  std::to_string(r.since_ms) + ", changed_by=" + r.changed_by +
+                  std::to_string(r.since_ms) + ", changed_by=" + one_line_error(r.changed_by) +
                   ") but this server was started without " + std::string(kFourEyesMandatoryFlag) +
                   "; refusing to start. Start with " + std::string(kFourEyesMandatoryFlag) +
                   " to keep it on, or with " + std::string(kFourEyesAcknowledgeDisableFlag) +
