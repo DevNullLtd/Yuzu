@@ -366,15 +366,15 @@ TEST_CASE("WriteAt: a temp file and directory are owner-only, and keep=false lea
           "[filesystem][write_at]") {
     const Held held;
     for (const bool directory : {false, true}) {
-        const auto got = make_temp_at(held.dir.fd(), "pre-", ".suf", directory, true);
+        const auto got = make_temp_at(held.dir.fd(), "yuzu_test_pre-", ".suf", directory, true);
         REQUIRE(got.outcome == WriteOutcome::written);
-        CHECK(got.name.starts_with("pre-"));
+        CHECK(got.name.starts_with("yuzu_test_pre-"));
         CHECK(got.name.ends_with(".suf"));
         struct stat st{};
         REQUIRE(::stat((held.td.path / got.name).c_str(), &st) == 0);
         CHECK(S_ISDIR(st.st_mode) == directory);
         CHECK((st.st_mode & 0777) == (directory ? 0700 : 0600));
-        CHECK(make_temp_at(held.dir.fd(), "pre-", "", directory, false).outcome ==
+        CHECK(make_temp_at(held.dir.fd(), "yuzu_test_pre-", "", directory, false).outcome ==
               WriteOutcome::written);
     }
     CHECK(held.entries() == 3);
@@ -529,10 +529,10 @@ TEST_CASE("WriteAt: append, exclusive create and temp creation in a held directo
     CHECK(held.get("n") == "NEW");
 
     for (const bool directory : {false, true}) {
-        const auto got = yuzu::shared::make_temp_at(held.dir.get(), "pre-", ".suf", directory, true);
+        const auto got = yuzu::shared::make_temp_at(held.dir.get(), "yuzu_test_pre-", ".suf", directory, true);
         REQUIRE(got.outcome == WriteOutcome::written);
         CHECK(fs::is_directory(held.root / got.name) == directory);
-        CHECK(yuzu::shared::make_temp_at(held.dir.get(), "pre-", "", directory, false).outcome ==
+        CHECK(yuzu::shared::make_temp_at(held.dir.get(), "yuzu_test_pre-", "", directory, false).outcome ==
               WriteOutcome::written);
     }
     CHECK(held.entries() == 4);

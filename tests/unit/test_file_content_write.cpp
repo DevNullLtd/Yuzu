@@ -133,7 +133,13 @@ TEST_CASE("file content write: a writer that never returns is TimedOut, then Aba
             static_cast<void>(write(1ms));
         return g_calls.load() > 0;
     }));
-    CHECK(write(kPatient).status == BoundedStatus::Abandoned);
+    std::vector<BoundedStatus> others(12);
+    {
+        std::vector<std::jthread> callers;
+        for (BoundedStatus& status : others)
+            callers.emplace_back([&status] { status = write(kPatient).status; });
+    }
+    CHECK(std::ranges::count(others, BoundedStatus::Abandoned) == 12);
     CHECK(g_calls.load() == 1);
     writer.release();
     CHECK(yuzu::test::spin_until([] { return write(kPatient).status == BoundedStatus::Completed; }));
@@ -262,23 +268,28 @@ TEST_CASE("file content write: each op writes the stated bytes, mode and name", 
     FileWriteRequest temp;
     temp.op = FileWriteOp::make_temp_file;
     temp.path = tree.dir.string();
-    temp.prefix = "pre-";
+    temp.prefix = "yuzu_test_pre-";
     temp.suffix = ".suf";
     const FileWrite file = agent::write_file_content(temp, kPatient);
     CHECK(file.outcome == WriteOutcome::written);
     CHECK(fs::path(file.created_path).parent_path() == tree.dir);
-    CHECK(fs::path(file.created_path).filename().string().starts_with("pre-"));
+    CHECK(fs::path(file.created_path).filename().string().starts_with("yuzu_test_pre-"));
     CHECK(file.created_path.ends_with(".suf"));
     CHECK(mode_of(file.created_path) == 0600);
 
     temp.op = FileWriteOp::make_temp_dir;
     temp.path.clear(); // the system temporary directory
     const FileWrite made = agent::write_file_content(std::move(temp), kPatient);
+    // In the system temporary directory, outside the case's tree: removed however the case ends.
+    const yuzu::test::ScopeExit remove_made{[&made] {
+        std::error_code ec;
+        if (!made.created_path.empty())
+            fs::remove(made.created_path, ec);
+    }};
     CHECK(made.outcome == WriteOutcome::written);
     REQUIRE(fs::is_directory(made.created_path));
     CHECK(mode_of(made.created_path) == 0700);
     CHECK(fs::path(made.created_path).parent_path() == fs::canonical(fs::temp_directory_path()));
-    fs::remove(made.created_path);
 }
 
 TEST_CASE("file content write: a refused parent, a changed target and a passed stop point write nothing",
