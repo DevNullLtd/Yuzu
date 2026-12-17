@@ -541,6 +541,8 @@ pieces of code:
   certificate)`. The gateway does not require the client certificate: the server
   does, with the SPKI pin.
 
+**Kernel TLS invariants.** Binding for every change to the gateway's kernel TLS listener (`ktls => true`). OpenSSL runs the handshake in a NIF, the kernel does the records. CATASTROPHIC-IF-VIOLATED: (1) the witnessing posture is unchanged: the NIF requests a client certificate, never requires or judges its chain, still checks CertificateVerify, and the leaf reaches `yuzu_grpc:peer_cert/1` exactly as on the `ssl` path; (2) agent listener only, one-way or witnessing only: a mutual-TLS map, a management listener and an `auth_fun` are refused at boot, so the never-an-auth_fun-on-`:50051` rule (PKI row) is unaffected; (3) no session resumption, no tickets, no renegotiation, TLS 1.2 only today; (4) every unmet requirement refuses the listener, never an `ssl` fallback; (5) the last handshake flight is in the kernel (`yuzu_gw_ktls:flushed/1`) before TLS_TX is installed, and `delay_send` is refused; (6) the NIF parses unauthenticated peer bytes: it stays under the continuous fuzz job (`gateway-ktls-fuzz.yml`).
+
 A leftover `{grpcbox, [{servers, ...}]}` or `{grpcbox, [{client, ...}]}` block refuses boot
 (`yuzu_gw_app:check_legacy_grpcbox_servers/0`, `check_legacy_grpcbox_client/0`; the gateway
 contains no grpcbox, so nothing would read either, and a `client` block left under that name

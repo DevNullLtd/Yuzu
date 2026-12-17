@@ -1,0 +1,386 @@
+/**
+ * imprint_plugin.cpp -- Imprint, a retained file identity index (ADR-3019).
+ *
+ * The ABI shell. init opens the owner-only store in the agent's data directory and starts the
+ * maintenance worker; shutdown sets the cancel flag, destroys the worker (which joins its thread) and
+ * closes the store; execute() answers `configure`, the local switch, inside one containment that no
+ * exception crosses. A store that cannot be opened leaves the plugin loaded: every action then answers
+ * a failed status row naming the cause, and nothing is moved or recreated.
+ *
+ * With the switch on, the worker's tick enforces the byte budget and then runs one step of the
+ * baseline (imprint_baseline.hpp): it lists the device's local volumes, records every file's identity
+ * and, in the background, its SHA-256. The operating system's side is imprint_fs.hpp; the one worker
+ * thread is the only thread, and a step yields to device load through the governor, so there is no
+ * pace setting. The cancel flag ends a hash in flight at its next read.
+ *
+ * Actions:
+ *   "configure" -- reads or sets the local switch and the budget. Parameters (all optional):
+ *       enabled, tags_enabled  "true" | "false"
+ *       budget_bytes, free_disk_floor_bytes  whole bytes
+ *       excluded_dirs  a JSON array of absolute directory paths (at most 256), "[]" clears it
+ *     Every parameter is validated before any is stored. With no parameter it changes nothing.
+ *     It answers one row per setting, then the indexing state and the store's size and entry count
+ *     (the excluded_dirs row spells a `|` in a path as the JSON escape \u007c, so a row keeps
+ *     its three columns):
+ *       setting|<key>|<value>   indexing|state|<state>   store|<figure>|<n>
+ *     (figure: data_bytes, physical_bytes, or entries; `unknown` when it could not be read)
+ */
+
+#include "imprint_baseline.hpp"
+#include "imprint_db.hpp"
+#include "imprint_exclusions.hpp"
+#include "imprint_fs.hpp"
+#include "imprint_maintenance.hpp"
+
+#include <yuzu/agent/win_file_hash.hpp> // make_hash_cancel_flag: the cancel flag is agent-core's to make
+#include <yuzu/plugin.hpp>
+#include <yuzu/string_utils.hpp>
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace imprint = yuzu::imprint;
+
+const YuzuActionDescriptor kActionDescriptors[] = {
+    {
+        /* .action      = */ "configure",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "the baseline reads the directories and files of the local filesystems on the allow-list from "
+         "/proc/self/mountinfo through no-follow opens and hashes regular files under a held descriptor"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "the baseline reads the directories and files of the local filesystems from the mount table through "
+         "no-follow opens and hashes regular files under a held descriptor, never a dataless file"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "the baseline reads the directories and files of the fixed NTFS drives through handle-relative opens "
+         "and hashes regular files under a held handle, never a cloud placeholder"},
+    },
+};
+
+#if defined(_WIN32)
+constexpr const char* kLegExceptionToken = "windows:leg:exception";
+#elif defined(__linux__)
+constexpr const char* kLegExceptionToken = "linux:leg:exception";
+#else
+constexpr const char* kLegExceptionToken = "macos:leg:exception";
+#endif
+
+std::optional<bool> parse_bool(std::string_view text) {
+    if (text == "true")
+        return true;
+    if (text == "false")
+        return false;
+    return std::nullopt;
+}
+
+/// A whole number of bytes: digits only, no sign, and it fits an int64.
+std::optional<int64_t> parse_bytes(std::string_view text) {
+    int64_t value = 0;
+    const auto* end = text.data() + text.size();
+    const auto [p, ec] = std::from_chars(text.data(), end, value);
+    if (text.empty() || ec != std::errc{} || p != end || text.front() == '+' || text.front() == '-')
+        return std::nullopt;
+    return value;
+}
+
+int64_t epoch_seconds_now() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+/// Free bytes on the volume holding the store, nullopt when the probe failed or did not complete (agent
+/// core's bounded probe: a stalled data volume holds no tick and no shutdown).
+std::optional<int64_t> free_disk_bytes(const std::filesystem::path& store,
+                                       const std::shared_ptr<std::atomic<bool>>& cancel) {
+    return yuzu::agent::read_free_space(store.parent_path(), cancel, yuzu::agent::kWalkSpaceDeadline).bytes;
+}
+
+/// What the worker keeps between ticks, in memory only. The boundary is built on the first tick that
+/// needs it, so a throw while building it is contained by the worker like any other tick failure.
+struct BaselineRun {
+    std::optional<imprint::Boundary> boundary;
+    imprint::StepState step;
+};
+
+/// One tick: the byte budget's own maintenance, then one step of the baseline. A budget that still has
+/// batches to run, or a store error, ends the tick before the baseline starts.
+imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
+                                       const std::shared_ptr<std::atomic<bool>>& cancel,
+                                       const imprint::TickEnv& env) {
+    const int64_t now = epoch_seconds_now();
+    const auto outcome = imprint::run_tick(db, env.stop_requested, now);
+    if (outcome != imprint::TickOutcome::idle || env.stop_requested())
+        return outcome;
+    if (!run.boundary) {
+        // The store's own directory is never indexed, in the spelling the store was opened through and in
+        // the spelling it was configured under, so a store that cannot be named in the walk's spelling
+        // leaves the baseline off rather than running without that rule.
+        std::vector<std::string> store_dirs;
+        for (const auto& dir : {db.resolved_dir(), db.path().parent_path()}) {
+            const std::u8string utf8 = dir.u8string(); // the walk's paths are UTF-8
+            auto named = imprint::normalise_dir(std::string(utf8.begin(), utf8.end()));
+            if (!named) {
+                spdlog::warn("Imprint: the baseline is off: the store's directory cannot be named: {}",
+                             named.error());
+                return imprint::TickOutcome::store_error;
+            }
+            if (std::ranges::find(store_dirs, *named) == store_dirs.end())
+                store_dirs.push_back(std::move(*named));
+        }
+        run.boundary = imprint::make_boundary(
+            std::move(store_dirs), [env](std::chrono::milliseconds time) { (void)env.nap(time); },
+            [path = db.path(), cancel] { return free_disk_bytes(path, cancel); }, cancel);
+    }
+    return imprint::baseline_step(db, *run.boundary, run.step, env.stop_requested, now);
+}
+
+} // namespace
+
+class ImprintPlugin final : public yuzu::Plugin {
+public:
+    std::string_view name() const noexcept override { return "imprint"; }
+    std::string_view version() const noexcept override { return "1.0.0"; }
+    std::string_view description() const noexcept override {
+        return "Retained file identity index kept on each device: owner-only store, byte budget "
+               "with eviction, a local switch, and the baseline that walks the device's local "
+               "volumes and hashes their files under the governor";
+    }
+
+    const char* const* actions() const noexcept override {
+        static const char* acts[] = {"configure", nullptr};
+        return acts;
+    }
+
+    const YuzuActionDescriptor* action_descriptors() const noexcept override {
+        return kActionDescriptors;
+    }
+    size_t action_descriptor_count() const noexcept override {
+        return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
+        // The whole body is one containment: a failed thread start, an allocation failure or a throwing
+        // filesystem call must not unwind through the C ABI, which carries only a return code. A throw
+        // releases whatever was built and fails the load (the agent records init_failed).
+        const int rc = imprint::contained(
+            [&] {
+                start(ctx);
+                return 0;
+            },
+            [&] {
+                release();
+                spdlog::error("Imprint: init failed; the plugin is not loaded");
+            });
+        if (rc != 0)
+            return std::unexpected(yuzu::PluginError{rc, {}});
+        return {};
+    }
+
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
+        std::unique_ptr<imprint::MaintenanceWorker> worker;
+        std::shared_ptr<imprint::ImprintDb> db;
+        {
+            std::lock_guard lock(mu_);
+            worker = std::move(worker_);
+            db = std::move(db_);
+            if (cancel_)
+                cancel_->store(true); // a hash in flight ends at its next read, before the stop request
+        }
+        if (db)
+            db->request_stop(); // the store's statements and lock waits end before the join
+        // The worker's destructor signals its thread and joins it. A nap ends on the stop request and a step
+        // between its batches. A listing, stamp, hash or mount table read is a bounded agent-core call that the
+        // cancel flag ends within the give-up grace, stalled in the kernel or not; the Windows volume list and
+        // the load reading return at their own deadlines, and the free-space probe is a bounded call too. A
+        // store statement or lock wait ends on request_stop; a system call that itself blocks inside SQLite or
+        // the file system holds the worker and this join until it returns, or until the agent's shutdown deadline
+        // ends the process (ADR-3019 D6). The store closes after.
+        worker.reset();
+        db.reset();
+    }
+
+    int execute(yuzu::CommandContext& ctx, std::string_view action,
+                yuzu::Params params) override {
+        return imprint::execute_contained(ctx, kLegExceptionToken, [&]() -> int {
+            if (action == "configure")
+                return do_configure(ctx, params);
+            ctx.write_output(std::string{"unknown action: "} +
+                             yuzu::util::safe_output_field(
+                                 yuzu::util::sanitize_utf8(std::string{action})));
+            return 1;
+        });
+    }
+
+private:
+    /// Opens the store and starts the worker. May throw: init contains it.
+    void start(yuzu::PluginContext& ctx) {
+        std::filesystem::path dir{std::string{ctx.get_config("agent.data_dir")}};
+        if (dir.empty()) {
+#ifdef _WIN32
+            dir = "C:\\ProgramData\\yuzu\\agent";
+#else
+            dir = "/var/lib/yuzu/agent";
+#endif
+        }
+        auto opened = imprint::ImprintDb::open(dir / "imprint.db");
+        std::lock_guard lock(mu_);
+        if (cancel_)
+            cancel_->store(true);
+        if (db_)
+            db_->request_stop();
+        worker_.reset();
+        db_.reset();
+        open_error_.clear();
+        if (!opened) {
+            // The plugin stays loaded so `configure` can say why: the ABI carries only the code.
+            open_error_ = opened.error();
+            spdlog::error("Imprint: failed to open the store: {}", open_error_);
+            return;
+        }
+        db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
+        cancel_ = yuzu::agent::win::make_hash_cancel_flag(); // agent-core makes it: a hash worker can outlive this plugin
+        worker_ = std::make_unique<imprint::MaintenanceWorker>(
+            [db = db_, cancel = cancel_, run = std::make_shared<BaselineRun>()](const imprint::TickEnv& env) {
+                return run_baseline_tick(*db, *run, cancel, env);
+            },
+            imprint::kTickInterval);
+    }
+
+    /// Drops the worker (its destructor joins the thread) and the store.
+    void release() {
+        std::lock_guard lock(mu_);
+        if (cancel_)
+            cancel_->store(true);
+        if (db_)
+            db_->request_stop();
+        worker_.reset();
+        db_.reset();
+    }
+
+    int do_configure(yuzu::CommandContext& ctx, yuzu::Params params) {
+        std::shared_ptr<imprint::ImprintDb> db;
+        std::string open_error;
+        {
+            std::lock_guard lock(mu_);
+            db = db_;
+            open_error = open_error_;
+        }
+        if (!db) {
+            ctx.write_output("error|store_unavailable: " +
+                             yuzu::util::safe_output_field(open_error.empty() ? "not initialised"
+                                                                              : open_error));
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  "imprint:store_unavailable");
+            return 1;
+        }
+        // Phase 1: validate every parameter given; nothing is stored until all of them pass.
+        imprint::SettingsChange change;
+        for (const auto& [key, slot] : {std::pair<std::string_view, std::optional<bool>*>{
+                                            "enabled", &change.enabled},
+                                        std::pair<std::string_view, std::optional<bool>*>{
+                                            "tags_enabled", &change.tags_enabled}}) {
+            if (!params.has(key))
+                continue;
+            const auto value = parse_bool(params.get(key));
+            if (!value) {
+                ctx.write_output(std::format("error|{} must be true or false", key));
+                return 1;
+            }
+            *slot = *value;
+        }
+        for (const auto& [key, slot] : {std::pair<std::string_view, std::optional<int64_t>*>{
+                                            "budget_bytes", &change.budget_bytes},
+                                        std::pair<std::string_view, std::optional<int64_t>*>{
+                                            "free_disk_floor_bytes", &change.free_disk_floor_bytes}}) {
+            if (!params.has(key))
+                continue;
+            const auto value = parse_bytes(params.get(key));
+            if (!value) {
+                ctx.write_output(std::format("error|{} must be a whole number of bytes", key));
+                return 1;
+            }
+            *slot = *value;
+        }
+        if (params.has("excluded_dirs")) {
+            auto dirs = imprint::parse_excluded_dirs(params.get("excluded_dirs"));
+            if (!dirs) {
+                ctx.write_output("error|" + yuzu::util::safe_output_field(dirs.error()));
+                return 1;
+            }
+            change.excluded_dirs = std::move(*dirs);
+        }
+
+        // Phase 2: one store call writes only the keys the request named and answers the settings
+        // read in that same transaction, so a concurrent call cannot be overwritten with a stale
+        // value and the reply is what was stored. Then tell the worker.
+        const bool changed = change.any();
+        auto settings = changed ? db->update_settings(change) : db->settings();
+        if (!settings) {
+            const char* token = changed ? "settings_not_saved" : "settings_unreadable";
+            ctx.write_output(std::format("error|{}: {}", token,
+                                         yuzu::util::safe_output_field(settings.error())));
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  std::format("imprint:{}", token));
+            return 1;
+        }
+        if (changed) {
+            std::lock_guard lock(mu_);
+            if (worker_)
+                worker_->wake();
+        }
+        report(ctx, *db, *settings);
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
+        return 0;
+    }
+
+    static void report(yuzu::CommandContext& ctx, imprint::ImprintDb& db,
+                       const imprint::Settings& s) {
+        ctx.write_output(std::format("setting|enabled|{}", s.enabled ? "true" : "false"));
+        ctx.write_output(std::format("setting|tags_enabled|{}", s.tags_enabled ? "true" : "false"));
+        ctx.write_output(std::format("setting|budget_bytes|{}", s.budget_bytes));
+        ctx.write_output(std::format("setting|free_disk_floor_bytes|{}", s.free_disk_floor_bytes));
+        ctx.write_output(
+            std::format("setting|excluded_dirs|{}", imprint::wire_text(s.excluded_dirs)));
+        ctx.write_output(std::format(
+            "indexing|state|{}",
+            imprint::to_string(db.indexing_state_now(s, free_disk_bytes(db.path(), nullptr)))));
+        const auto bytes = db.storage_bytes();
+        if (bytes.ok) {
+            ctx.write_output(std::format("store|data_bytes|{}", bytes.data_bytes()));
+            ctx.write_output(std::format("store|physical_bytes|{}", bytes.physical_bytes()));
+        } else {
+            ctx.write_output("store|data_bytes|unknown");
+            ctx.write_output("store|physical_bytes|unknown");
+        }
+        // The entry count (ADR-3019 D8 item 2): names, the unit coverage rows count. A count that
+        // could not be read is `unknown`, never 0.
+        const auto entries = db.entry_count();
+        ctx.write_output(entries ? std::format("store|entries|{}", *entries)
+                                 : std::string{"store|entries|unknown"});
+    }
+
+    std::mutex mu_; // guards db_, worker_, cancel_ and open_error_ against shutdown racing an action
+    std::shared_ptr<imprint::ImprintDb> db_;
+    std::shared_ptr<std::atomic<bool>> cancel_; // set by shutdown: ends a hash in flight at its next read
+    std::unique_ptr<imprint::MaintenanceWorker> worker_;
+    std::string open_error_;
+};
+
+YUZU_PLUGIN_EXPORT(ImprintPlugin)

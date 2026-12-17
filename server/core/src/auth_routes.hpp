@@ -16,6 +16,7 @@
 #include "rbac_store.hpp"
 #include "scoped_gate_outcome.hpp"
 #include "service_scope_policy.hpp" // authz::PermPair — the test-override seam's element type
+#include "stream_revalidate.hpp"    // stream_revalidate::ScopeTarget (#7815)
 #include "tag_store.hpp"
 
 #include <httplib.h>
@@ -33,6 +34,7 @@
 #include <optional>
 #include <random>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -288,6 +290,34 @@ struct BreakGlassArmRead {
     return s.auth_source == "local" || s.auth_source == "oidc" || s.auth_source == "saml";
 }
 
+/// What `AuthRoutes::stream_authority` answers for a held-open stream's recheck: whether the
+/// stream's credential still authenticates as the stream's principal, and, only when it does,
+/// what the fleet-read gate admits for that caller right now.
+///
+/// `scope` is meaningful only when `credential` is `kValid` or `kValidStale`. In every other
+/// case it carries a failure (`Unauthenticated` for a revoked credential, `Degraded` for an
+/// unreadable store or an answer nobody interpreted), so a consumer that forgets to look at
+/// `credential` first still fails closed. `scope` holds the same `VisibleSet` a request would
+/// have received from `require_fleet_read` (`nullopt` unfiltered, a present set a filter, a
+/// present empty set deny-all), never a `ListAuthority`.
+struct StreamAuthority {
+    auth::CredentialCheck credential = auth::CredentialCheck::kIndeterminate;
+    std::expected<authz::VisibleSet, authz::GateFailure> scope =
+        std::unexpected(authz::GateFailure::Degraded);
+    /// How long ago the database confirmed a session-cookie verdict (`validate_session`); zero
+    /// for a token. A cookie verdict older than `kSessionConfirmationFreshness` is `kValidStale`.
+    std::chrono::milliseconds confirmation_age{0};
+    /// `scope` holds a narrowed admit composed while the RBAC enforcement view was stale, so it may
+    /// be narrower than a fresh answer only because of that. The watch takes it as confirmation
+    /// only when it equals the attach-time scope, and otherwise does not act on it.
+    bool narrowed_on_stale_view = false;
+    /// Which credential answered (`stream_attach::credential_id`); empty when no session was read.
+    std::string credential_id{};
+    /// Engaged when a session cookie on the request could not be read, with the age of the
+    /// database confirmation behind that: another credential may then be answering for it.
+    std::optional<std::chrono::milliseconds> unread_cookie_age{};
+};
+
 /// Extracted auth helpers and route handlers (Phase 2 of god-object decomposition).
 ///
 /// AuthRoutes owns the core authentication/authorization/audit primitives that
@@ -383,9 +413,10 @@ public:
     /// that has already cleared its authorization gate via require_auth or
     /// require_permission and just needs to know who's calling.
     ///
-    /// One principal per request: once the step-up chokepoint has passed a gated request, a
-    /// resolution that lands on any other principal returns nullopt (the caller's ordinary
-    /// "no session" answer), on every credential path (`detail::step_up_binding_admits`).
+    /// One credential per request: the first resolution that succeeds in a request scope pins its
+    /// credential, and a later one that lands on any other credential (of the same user or
+    /// another) returns nullopt, the caller's ordinary "no session" answer
+    /// (`request_credential_pin.hpp`).
     std::optional<auth::Session> resolve_session(const httplib::Request& req);
 
     /// Re-validate the credential on a HELD-OPEN stream (MCP `GET /mcp/v1/`),
@@ -402,14 +433,18 @@ public:
     ///
     /// Credential precedence mirrors `resolve_session` (cookie → Bearer →
     /// X-Yuzu-Token) but deliberately skips its lazy elevation-reap side effect —
-    /// re-validation is a read, not a request.
+    /// re-validation is a read, not a request. Inside a request scope pinned to one
+    /// credential (a live request, or an MCP stream recheck through
+    /// `mcp::revalidate_attached`), only that credential is accepted.
     ///
     /// NOTE (accepted, documented for security review): a cookie-authenticated
     /// stream slides the session's INACTIVITY window on every tick, so a live
     /// stream keeps its cookie session alive. The absolute session lifetime still
     /// terminates it. MCP clients authenticate with API tokens in practice; if the
     /// inactivity semantics matter for a future browser-side MCP client, the fix is
-    /// a non-touching `peek_session` on AuthManager.
+    /// a non-touching `peek_session` on AuthManager. (That mode now exists as
+    /// `SessionTouch::kNone` on `AuthManager::validate_session`; `stream_authority` uses it for the
+    /// SSE execution streams, and this entry point does not yet.)
     ///
     /// `mode` has no default. `kCached` is the stream pump's question (the token and engine
     /// liveness caches may answer). `kAuthoritative` is the workflow run's per-step question:
@@ -422,6 +457,41 @@ public:
     auth::CredentialCheck revalidate_stream(const httplib::Request& req,
                                             const std::string& expected_principal,
                                             auth::CredentialReadMode mode);
+
+    /// A held-open SSE execution stream's per-tick authority recheck (#7815): the credential
+    /// verdict AND the fleet-read scope a fresh request carrying `req`'s headers would receive on
+    /// `securable_type:operation`. Unlike a request it slides no idle window and writes no audit
+    /// row; the gate's own log lines and counters still run. With RBAC enforcement off and a view
+    /// this replica cannot refresh, a `Forbidden` reads as a Degraded scope and a narrowed admit is
+    /// marked `narrowed_on_stale_view`.
+    ///
+    /// Always `kAuthoritative` (the token row and an engine token's backing principal are read
+    /// from Postgres, never a cache). The credential walk is the one `revalidate_stream` runs
+    /// (cookie, then Bearer, then X-Yuzu-Token), with two differences: a cookie session is read
+    /// with `SessionTouch::kNone`, so the recheck never slides the session's idle window, and the
+    /// session the walk resolved is handed to the UNCHANGED `require_fleet_read` through the
+    /// file-local probe scope, so the scope is decided by the gate's own code (service scope,
+    /// management groups, tag store, topology floor, JIT elevation, RBAC toggle) and cannot drift
+    /// from it. The gate's response goes to a scratch object; the gate writes NO audit row, for
+    /// any caller class (the stream's close row names the attach-time principal instead).
+    ///
+    /// `expected_principal` is the principal the stream was admitted for; a credential that now
+    /// resolves to anyone else is `kRevoked`. `req` must be the stream's own copy of the original
+    /// request. Never throws: an exception is reported as an unreadable store.
+    [[nodiscard]] StreamAuthority stream_authority(const httplib::Request& req,
+                                                   const std::string& expected_principal,
+                                                   const std::string& securable_type,
+                                                   const std::string& operation);
+
+    /// `stream_authority` for several pairs on ONE credential read: one answer per target, in
+    /// order, all carrying the same credential verdict and confirmation age. `stop` (empty =
+    /// never) is asked before every pair but the first; a pair not read keeps a Degraded scope.
+    /// A gate read that throws leaves that pair's scope Degraded and the verdict as read. Never
+    /// throws except on allocating the result vector.
+    [[nodiscard]] std::vector<StreamAuthority>
+    stream_authorities(const httplib::Request& req, const std::string& expected_principal,
+                       std::span<const stream_revalidate::ScopeTarget> targets,
+                       const std::function<bool()>& stop);
 
     /// Calls require_auth, then checks session.role == admin.
     /// Returns true if admin; sets 403 and returns false otherwise.
@@ -481,6 +551,41 @@ public:
                                                           httplib::Response& res,
                                                           const std::string& securable_type,
                                                           const std::string& operation);
+
+    /// The answer of `probe_permission_for_read_tier`: the credential holds the pair, is refused
+    /// it, or the decision could not be made (an RBAC read that failed, or the probe's own session
+    /// lookup found no session; the caller answers 503).
+    enum class TierProbe : std::uint8_t { kAllowed, kDenied, kUnavailable };
+
+    /// Whether the CALLER'S CURRENT CREDENTIAL passes `securable_type:operation`, for choosing the
+    /// approval read tier (`approval_read_tier.hpp`, #4654) and for deciding whether the approval
+    /// reads fall to OWNER ADMISSION (`approval_read_admission.hpp`, R8) and for nothing else. It is
+    /// `probe_permission_unavailable_aware`'s decision path (`require_permission_impl` with
+    /// `RbacDegradeMapping::UnavailableAs503`) with the response discarded: a 503 is `kUnavailable`,
+    /// and so is a 401 (the probe's own session lookup, a second one after the route's, found no
+    /// session: a SessionStore degrade, or a session or token that expired mid-request; every
+    /// caller has already authenticated, so this is "could not confirm", never "lacks the
+    /// permission", #4654 adb-1). A 403 (the MCP tier belt, service-scope default-deny, a
+    /// definitive RBAC refusal) is `kDenied`.
+    /// Because it runs the evaluator, a readonly or operator MCP token is `kDenied` for
+    /// `Approval:Approve` even when its owner holds the grant.
+    ///
+    /// NOT a gate: never use it to admit a request or an action. The route must still pass its own
+    /// gate; this only decides how much of a row a permitted reader sees. The one place it leads to
+    /// an admission is `admit_approval_read`, where a definitive `kDenied` for `Approval:Read` lets
+    /// a non-empty-username, non-service-scoped, non-engine session read only its OWN tickets;
+    /// `kUnavailable` never admits anyone.
+    ///
+    /// It writes NO audit row of any kind, for EVERY credential class (cookie, API token, MCP
+    /// token, engine). This is a deliberate exception to the PR #5859 stance that a token or engine
+    /// caller keeps its probe denial row (`denial_row_may_be_withheld`, and `probe_permission`
+    /// above, which still keeps it): #4654 owner ruling R6, 2026-12-12. A tier answer is a
+    /// projection choice, not an access attempt, so a refusal here is not a refused attempt and a
+    /// row per list view would bury the real denials. The read itself is audited by the route, with
+    /// the tier recorded.
+    [[nodiscard]] TierProbe probe_permission_for_read_tier(const httplib::Request& req,
+                                                           const std::string& securable_type,
+                                                           const std::string& operation);
 
     /// `require_list_read` for a resource that is NOT agent-scoped (plugin configuration): the same
     /// decision (ADR-0017 admit-then-filter, elevation, engine principals, MCP tier, service
@@ -824,7 +929,8 @@ public:
     /// (documented Breaking change).
     [[nodiscard]] std::expected<authz::ListAuthority, authz::GateFailure>
     require_fleet_read(const httplib::Request& req, httplib::Response& res,
-                       const std::string& securable_type, const std::string& operation);
+                       const std::string& securable_type, const std::string& operation,
+                       std::optional<auth::Session>* admitted_session = nullptr);
 
     /// The single-agent confinement gate: does `agent_id` carry the
     /// `service` tag matching this session's `token_scope_service`?
@@ -876,7 +982,8 @@ public:
     ///    `get_user_role`. Consults `engine_principal_store_` — a missing/
     ///    revoked or unreachable-store outcome returns `nullopt` (fail-closed;
     ///    no session), as does a null `engine_principal_store_` (not yet wired).
-    std::optional<auth::Session> synthesize_token_session(const ApiToken& api_token);
+    std::optional<auth::Session> synthesize_token_session(const ApiToken& api_token,
+                                                          bool count_role_cap = true);
 
     /// Inject the engine-principal auth-lookup store (nullable — a null
     /// pointer makes every engine-kind token fail closed with no session,
@@ -1172,8 +1279,41 @@ public:
     static std::string extract_form_value(const std::string& body, const std::string& key);
 
 private:
-    /// The credential walk behind `resolve_session`, before the per-request binding is applied.
-    /// Only `resolve_session` calls it, so no return path can skip the binding.
+    /// What a session cookie counts for when its store read could not be completed.
+    enum class UnreadableCookie { kRevokes, kIndeterminate };
+
+    /// The ONE copy of the stream credential walk (cookie, Bearer, X-Yuzu-Token, in
+    /// `resolve_session`'s precedence). `revalidate_stream` calls it with `kSlide` and no out
+    /// parameter, which is its behaviour from before #7815; `stream_authority` calls it with
+    /// `kNone`, `UnreadableCookie::kIndeterminate` (so a store outage rides the stream's grace
+    /// instead of reading as a revocation) and `resolved`. When `resolved` is non-null and the
+    /// verdict is `kValid` or `kValidStale`, `*resolved` is the session the credential
+    /// authenticates as. If a valid API token cannot be turned into a session (an engine principal
+    /// that went away between the two reads), the verdict is `kIndeterminate`: a fresh request
+    /// would be refused, but the refusal is not evidence from a definitive read, so it rides the
+    /// stream's bounded grace.
+    ///
+    /// `confirmation_age`, when non-null, receives the age of the database confirmation behind a
+    /// cookie verdict, and a cookie older than `kSessionConfirmationFreshness` is reported as
+    /// `kValidStale`. When null (`revalidate_stream`) such a cookie stays `kValid`.
+    [[nodiscard]] auth::CredentialCheck stream_credential_core(
+        const httplib::Request& req, const std::string& expected_principal,
+        auth::CredentialReadMode mode, auth::SessionTouch touch, UnreadableCookie unreadable_cookie,
+        std::optional<auth::Session>* resolved, std::chrono::milliseconds* confirmation_age,
+        std::optional<std::chrono::milliseconds>* unread_cookie_age = nullptr);
+
+    /// `require_fleet_read` for a stream recheck: the gate runs unchanged against `session`,
+    /// which it receives through the probe scope instead of resolving `req` itself, and every
+    /// audit row it would write is withheld. The ONLY function that sets the scope's
+    /// stream-recheck marker; `stream_authority` is its only caller. NEVER reachable from a
+    /// request path, and not a gate: no route may answer a caller from it.
+    [[nodiscard]] std::expected<authz::ListAuthority, authz::GateFailure>
+    fleet_read_for_stream_recheck(const httplib::Request& req, httplib::Response& res,
+                                  const auth::Session& session, const std::string& securable_type,
+                                  const std::string& operation);
+
+    /// The credential walk behind `resolve_session`, before the request credential pin is applied.
+    /// Only `resolve_session` calls it, so no return path can skip the pin.
     std::optional<auth::Session> resolve_session_unbound(const httplib::Request& req);
 
     /// SHA-256 hex of the `yuzu_session` cookie when the request carries one; empty
@@ -1339,6 +1479,22 @@ public:
         after_first_provider_check_for_test_ = std::move(fn);
     }
 
+    /// Run `before` / `after` on either side of the fleet-read gate inside `stream_authority`,
+    /// between its two stale-view samples, so a test can change the view in that span.
+    /// Test-only seam, same shape as `set_after_first_provider_check_for_test`; never set in
+    /// production.
+    void set_recheck_gate_hooks_for_test(std::function<void()> before,
+                                         std::function<void()> after) {
+        before_recheck_gate_for_test_ = std::move(before);
+        after_recheck_gate_for_test_ = std::move(after);
+    }
+
+    /// Run `fn` each time a stream recheck has read its credential. Test-only seam; never set in
+    /// production.
+    void set_after_stream_credential_read_for_test(std::function<void()> fn) {
+        after_stream_credential_read_for_test_ = std::move(fn);
+    }
+
     /// Run `fn(route, proof)` on each MFA route between the verifier's return and the session
     /// mint or stamp it feeds (`/login/mfa` for a TOTP and for a recovery code,
     /// `/login/mfa/enroll`, `/login/mfa/stepup`; #6079). `proof` is exactly what the verifier
@@ -1382,6 +1538,13 @@ private:
                                   const char* who);
 
     std::function<void()> after_first_provider_check_for_test_;
+    std::function<void()> before_recheck_gate_for_test_;
+    std::function<void()> after_recheck_gate_for_test_;
+    std::function<void()> after_stream_credential_read_for_test_;
+    /// The scope half of `stream_authorities`: the fleet-read gate on one pair, with the
+    /// stale-view samples around it. Writes `out.scope` and `out.narrowed_on_stale_view`.
+    void read_stream_scope(const httplib::Request& req, const auth::Session& session,
+                           const stream_revalidate::ScopeTarget& target, StreamAuthority& out);
     std::function<void(std::string_view, const yuzu::server::LocalMfaProof&)>
         mfa_verify_barrier_for_test_;
 

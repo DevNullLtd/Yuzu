@@ -11,6 +11,7 @@
 #include "engine_store_error_class.hpp" // shared REST/MCP store-error classifier
 #include "mcp_agentic_catalog.hpp" // agentic demo catalog: incident playbooks
 #include "mcp_approval_error.hpp" // shared approval-store failure body (#2786)
+#include "mcp_execution_targets.hpp" // get_execution_targets argument parser
 #include "mcp_input_schema.hpp" // input-schema subset compiler (#2405 C8 pre-approval gate)
 #include "mcp_instruction_execute.hpp" // execute_instruction_definition: bounds + rendering over instruction_execute (#2146)
 #include "mcp_instruction_authoring.hpp" // the nine instruction-definition / instruction-set authoring twins (#2146 batch C)
@@ -20,6 +21,7 @@
 #include "me_response.hpp" // shared get_me body builder (REST /api/v1/me + legacy /api/me twin)
 #include "rbac_enforcement_read.hpp" // shared builder behind get_rbac_enforcement (REST twin: GET /api/v1/rbac/enforcement, #6033)
 #include "mcp_policy.hpp"
+#include "request_credential_pin.hpp" // request_pin::refused_principal
 #include "hardware_routes.hpp"   // HardwareRoutes::*Fn: the static_asserts pinning ToolDeps
 #include "mcp_tool_registry.hpp" // ToolRecord/ToolCallContext: the registry seam (merged by catalogue())
 #include "mcp_stream_bridge.hpp" // progress bridge core (2f PR 3a)
@@ -63,6 +65,7 @@
 #include "software_catalog_rules.hpp"   // M.10b: kEcosystemFamilies + expand_ecosystem_tokens (ecosystem enums/pipe list)
 #include "crypto_library_model.hpp" // crypto_library::dump_safe (list_issued_certs)
 #include "crypto_widget_catalogue.hpp" // the /crypto widget, layout and Yuzu-issued twins (shared model)
+#include "inventory_model.hpp"  // the generic inventory tools: shared parse, projection, paging
 #include "software_inventory_store.hpp"  // query_installed_software (typed daily-sync store)
 #include "software_licensing_store.hpp"  // query_software_licenses (ADR-3018 discovery store)
 #include "software_curation_api.hpp"    // SAM-29: the five curation twins' shared body
@@ -692,6 +695,32 @@ std::string tool_result_split(std::string_view content_text, std::string_view st
     return result.str();
 }
 
+// The result of the two paged generic inventory tools (query_inventory, get_agent_inventory):
+// ONE object, identical in content[0].text and structuredContent, built from the shared model's
+// page (inventory_model.hpp) so every surface reports the same facts. `next_cursor` is the opaque
+// cursor of the next page, server-computed, or null when the page ended the permitted rows (or,
+// with `result_truncated_by_cap` true, the page ended on a row that
+// no cursor can name: a plugin name too long for a token, or an agent id over 256 bytes).
+// `confined` marks a read narrowed to the caller's authority: a status, never a count of hidden
+// rows.
+std::string inventory_page_result(const inventory_read::Page& page, bool store_truncated,
+                                  bool confined) {
+    JObj o;
+    o.raw("results", page.records_json);
+    if (confined)
+        o.add("scope_basis", "authority_scoped");
+    o.add("result_truncated_by_cap", store_truncated);
+    if (page.next_cursor)
+        o.add("next_cursor", *page.next_cursor);
+    else
+        o.raw("next_cursor", "null");
+    o.add("results_excluded_by_poison", static_cast<int64_t>(page.excluded_by_poison));
+    if (page.excluded_by_size > 0)
+        o.add("results_excluded_by_size", static_cast<int64_t>(page.excluded_by_size));
+    const auto body = o.str();
+    return tool_result_split(body, body, kObjectOutputSchema);
+}
+
 // #2530 H1: arbitrary-instant twin of utc_now_iso() below, for formatting a
 // PAST captured instant (e.g. KekOpResult::lock_holder_captured_at) rather
 // than "now".
@@ -751,7 +780,7 @@ static_assert(kMaxFacetValueBytes == 2048,
 // nine result-set outputSchemas inside kTools[], so the nine copies cannot drift. They sit above the
 // array because scripts/ci/check-api-parity.py refuses a preprocessor line inside it; both are
 // #undef'd right after it.
-#define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, partly completed answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored. 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
+#define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, partly completed answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored; a set made from an inventory query also counts the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out), and each device whose version_gte or version_lte value could not be compared and that no condition matched. 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
 #define YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j("id","name","owner_principal","created_at","ttl_at","last_used_at","pinned","parent_id","source_kind","status","source_execution_id","device_count","agents_failed","agents_unanswered","partial")j"
 static const ToolDef kTools[] = {
     {"list_agents",
@@ -974,26 +1003,79 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"group_value":{"type":"string"},"count":{"type":"integer"},"aggregate_value":{"type":"number"}},"required":["group_value","count","aggregate_value"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["results"]})j"},
 
     {"query_inventory",
-     "Query GENERIC per-source inventory blobs across agents (filter by agent or plugin). For the "
-     "typed installed-software inventory (name/version/publisher per device, fleet-queryable), use "
-     "query_installed_software instead. `limit` is 1..1000 (default 100): a value above 1000 is "
-     "clamped to 1000 and a value below 1 falls back to the default. The typed daily-sync sources "
+     "Query GENERIC per-source inventory blobs across agents, ordered by `agent_id` then `plugin` "
+     "in byte order, not newest first (filter by `agent_id` from list_agents, "
+     "`plugin` from list_inventory_tables, and an inclusive `since`/`until` window of epoch seconds on the collection time). "
+     "For the typed installed-software inventory (name/version/publisher per device, "
+     "fleet-queryable), use query_installed_software instead. The typed daily-sync sources "
      "(installed_software, app_perf, device_ci, software_licensing, app_usage, "
-     "certificate_inventory) are never returned here; use their typed tools.",
-     R"({"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Page size, 1..1000. Out of range does not error: above 1000 is clamped to 1000, below 1 uses the default"}}})",
-     R"j({"type":"object","properties":{"records":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"type":"string"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"result_truncated_by_cap":{"type":"boolean"}},"required":["records","result_truncated_by_cap"]})j"},
+     "certificate_inventory) are never returned here; use their typed tools. Paging is by cursor: "
+     "`limit` is 1..1000 (default 100), above 1000 is clamped to 1000, below 1 or not an integer "
+     "is an error; pass the previous page's `next_cursor` back unchanged as `cursor` until it is "
+     "null (a cursor is valid only with the same `agent_id`, `plugin`, `since` and `until`, "
+     "otherwise it is an invalid-params error). The result is ONE object: `results` "
+     "(each row's `data` is the stored JSON value, or the stored text as a string when it is not "
+     "JSON), `next_cursor` (null means this page ended the permitted rows; otherwise call again "
+     "with it, and do not stop on an empty page, which can still carry one; a page of exactly "
+     "`limit` rows can be followed by an empty last page; null while `result_truncated_by_cap` is "
+     "true means the listing is cut short and no cursor can resume it, so narrow the "
+     "query with `since`/`until`, "
+     "`plugin` or `agent_id`), `result_truncated_by_cap` (this page reached the row limit or the "
+     "8 MiB response budget: more rows may exist), `results_excluded_by_poison` (rows left out "
+     "because the stored blob nests too deeply) and, when one row alone exceeds the response "
+     "budget, `results_excluded_by_size`. A walk is not a snapshot: no key is returned twice, a row "
+     "that exists and matches the filters for the whole walk is met once however it is "
+     "re-reported, a row added behind the cursor is not seen (one added ahead is), and with "
+     "`until` a row re-reported past it mid-walk may not be seen; walk again to pick up changes. A "
+     "wrong-typed argument is an error, never ignored; an unknown argument such as `offset` is "
+     "ignored. Requires Inventory:Read; a "
+     "management-group-confined caller reads only its own devices' rows (the scope is applied "
+     "before the cursor position and `limit` on every page, so a page is full of them and "
+     "`scope_basis` is `authority_scoped`; a change in the caller's groups mid-walk applies to "
+     "the remaining pages, and the cursor itself never widens a page beyond that scope). A "
+     "service-scoped token is "
+     "refused. A degraded read is a retryable error (`retry_after_ms`); a store that is not "
+     "available answers a plain internal error; neither is ever an empty result, while an empty "
+     "result from a healthy store is normal (the generic store is empty on a stock deployment).",
+     R"({"type":"object","properties":{"agent_id":{"type":"string","maxLength":256,"description":"Only this agent's rows"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's rows"},"since":{"type":"integer","minimum":0,"description":"Inclusive lower bound on the collection time, epoch seconds"},"until":{"type":"integer","minimum":1,"description":"Inclusive upper bound on the collection time, epoch seconds"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"cursor":{"type":"string","minLength":1,"maxLength":2048,"description":"The previous page's next_cursor, unchanged. Valid only with the same agent_id, plugin, since and until; omit for the first page"}}})",
+     R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_cursor":{"type":["string","null"],"description":"Pass back as cursor for the next page, or null when this page ended the permitted rows. An empty page can still carry one. With result_truncated_by_cap true, null means the last row cannot be named by a cursor: narrow the query"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_cursor","results_excluded_by_poison"]})j"},
 
     {"list_inventory_tables",
-     "List available generic inventory data types with agent counts. The typed daily-sync sources "
-     "are not listed; use their typed tools.",
+     "List the available generic inventory data types (one per reporting plugin) with the number of "
+     "agents that reported each and the latest collection time. Each `plugin` value is a filter "
+     "for query_inventory and get_agent_inventory. The typed daily-sync sources are "
+     "not listed; use their typed tools. Requires Inventory:Read; a management-group-confined caller "
+     "sees the counts and times over its own devices only (`scope_basis` is `authority_scoped`). A "
+     "service-scoped token is refused. A degraded read is a retryable error (`retry_after_ms`); a "
+     "store that is not available answers a plain internal error; neither is ever an empty list, while an "
+     "empty list from a healthy store is normal (the generic store is empty on a stock deployment).",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"tables":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"agent_count":{"type":"integer"},"last_collected":{"type":"integer"}},"required":["plugin","agent_count","last_collected"]}}},"required":["tables"]})j"},
+     R"j({"type":"object","properties":{"tables":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"agent_count":{"type":"integer"},"last_collected":{"type":"integer"}},"required":["plugin","agent_count","last_collected"]}},"scope_basis":{"type":"string","description":"authority_scoped when the list was narrowed to the caller's authority"}},"required":["tables"]})j"},
 
     {"get_agent_inventory",
-     "Get all generic inventory data for a specific agent. The typed daily-sync sources are not "
-     "returned; use their typed tools.",
-     R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"description":"Agent ID"}},"required":["agent_id"]})",
-     R"j({"type":"object","properties":{"records":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"data":{"type":"string"},"collected_at":{"type":"integer"}},"required":["plugin","data","collected_at"]}},"result_truncated_by_cap":{"type":"boolean"}},"required":["records","result_truncated_by_cap"]})j"},
+     "Get the generic inventory data of one agent, ordered by plugin name in byte order (all its "
+     "plugins, or one with `plugin`, a name from list_inventory_tables; `agent_id` comes from "
+     "list_agents). The typed daily-sync sources are not returned; use their typed tools. `limit` is "
+     "1..1000 (default 1000: a device holds few plugins), above 1000 is clamped, below 1 or not "
+     "an integer is an error; pass the previous page's `next_cursor` back unchanged as `cursor` "
+     "until it is null (valid only with the same `agent_id` and `plugin`). The result has the "
+     "same shape as query_inventory: `results` (each row's `data` is the stored JSON value, or "
+     "the stored text as a string when it is not JSON), `next_cursor`, `result_truncated_by_cap`, "
+     "`results_excluded_by_poison` and, when set, `results_excluded_by_size`; an empty page can "
+     "still carry a `next_cursor`, so do not stop on one. A null `next_cursor` with "
+     "`result_truncated_by_cap` true means the listing is cut short and no cursor can resume it "
+     "(narrow the read with `plugin`). A walk is not "
+     "a snapshot: no key is returned twice, a row that stays for the whole walk is met once however "
+     "it is re-reported, and a row added behind the cursor is not seen; call again from the first "
+     "page to pick up changes. A "
+     "wrong-typed argument is an error, never ignored; an unknown argument such as `offset` is "
+     "ignored. Requires Inventory:Read; an agent outside a "
+     "management-group-confined caller's scope reads as one with no data (an empty `results`). A "
+     "service-scoped token is refused. A degraded read is a retryable error (`retry_after_ms`); a "
+     "store that is not available answers a plain internal error; neither is ever an empty result, while an empty result from a "
+     "healthy store is normal (the generic store is empty on a stock deployment).",
+     R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Agent ID"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's row"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":1000,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"cursor":{"type":"string","minLength":1,"maxLength":2048,"description":"The previous page's next_cursor, unchanged. Valid only with the same agent_id and plugin; omit for the first page"}},"required":["agent_id"]})",
+     R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_cursor":{"type":["string","null"],"description":"Pass back as cursor for the next page, or null when this page ended the permitted rows. An empty page can still carry one. With result_truncated_by_cap true, null means the last row cannot be named by a cursor: narrow the query"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_cursor","results_excluded_by_poison"]})j"},
 
     {"query_installed_software",
      "Query the typed installed-software inventory collected by the agent daily-sync framework "
@@ -1012,8 +1094,7 @@ static const ToolDef kTools[] = {
      "machine-context Windows Installer products are kind pkg (ecosystem msi). "
      "Filter by software `name` and/or `agent_id`. "
      "This is DISTINCT from "
-     "query_inventory/get_agent_inventory, which read the generic per-source blob store on "
-     "Infrastructure:Read. Requires Inventory:Read (#3290 Phase 2: the sole gate is the ADR-0017 "
+     "query_inventory/get_agent_inventory, which read the generic per-source blob store. Requires Inventory:Read (#3290 Phase 2: the sole gate is the ADR-0017 "
      "admit-then-filter fleet-read gate). Results are scoped to the caller's management groups "
      "AND, for a service-scoped API token, to that token's service-tagged agents (the intersection "
      "of both when both apply): the scope is applied in SQL (up to 10000 visible devices), so a "
@@ -1103,11 +1184,12 @@ static const ToolDef kTools[] = {
      "Get one policy's per-agent compliance statuses (fan-out list) plus a summary tallied "
      "from exactly the agents returned. Confined by management group / service scope: a "
      "confined caller's summary counts only its own visible agents, never the fleet-wide "
-     "total. Policy evaluation does not dispatch a check that runs a Forensics-tier plugin (an "
-     "action on the Forensics securable carries an execute gate): once the policy has been "
-     "evaluated every agent shows blocked, its check_result records the refusal (phase, "
-     "reason, plugin, action) and holds no check output, and the evaluator never reads "
-     "Forensics-tier output. "
+     "total. Policy evaluation refuses a check that runs a gated action (an action on the "
+     "Forensics securable carries an execute gate): every agent shows blocked and its "
+     "check_result records the refusal (phase, reason, plugin, action). A check that runs an "
+     "ungated action of the Forensics tier is scored: the agent shows the compliant or "
+     "non_compliant verdict the compliance expression gives, and its check_result is the fixed "
+     "token {\"reason\":\"restricted_answer\"} with no check output. "
      "REST v1 twin: GET /api/v1/compliance/{id} (same shape).",
      R"({"type":"object","properties":{"policy_id":{"type":"string","minLength":1,"description":"Policy ID"}},"required":["policy_id"]})",
      R"j({"type":"object","properties":{"policy_id":{"type":"string"},"summary":{"type":"object","properties":{"compliant":{"type":"integer"},"non_compliant":{"type":"integer"},"unknown":{"type":"integer"},"fixing":{"type":"integer"},"error":{"type":"integer"},"blocked":{"type":"integer"},"total":{"type":"integer"}}},"agents":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"status":{"type":"string"},"last_check_at":{"type":"integer"},"last_fix_at":{"type":"integer"},"check_result":{"type":"string"}},"required":["agent_id","status"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["policy_id","summary","agents"]})j"},
@@ -1304,8 +1386,8 @@ static const ToolDef kTools[] = {
      "counts are not known (never zero); population connected_only means only connected agents "
      "were considered; a silent device is timed_out after the response window (at least 660 s) "
      "and a later answer counts as late without changing the result. The agents array and kpi "
-     "include devices the server gave up on, as timed_out or unknown; no tool lists devices "
-     "that were never reached.",
+     "include devices the server gave up on, as timed_out or unknown; get_execution_targets "
+     "lists the targets, devices that were never reached included.",
      R"({"type":"object","properties":{"execution_id":{"type":"string","description":"Execution ID"},"include":{"type":"array","items":{"type":"string","enum":["agents"]},"description":"Optional; \"agents\" adds a confined per-agent array + kpi summary"}},"required":["execution_id"]})",
      R"j({"type":"object","properties":{"id":{"type":"string"},"definition_id":{"type":"string"},"status":{"type":"string"},"scope_expression":{"type":"string"},"parameter_values":{"type":"string","description":"Redacted to \"(redacted - confined view)\" for a confined caller"},"dispatched_by":{"type":"string"},"dispatched_at":{"type":"integer"},"agents_targeted":{"type":"integer"},"agents_responded":{"type":"integer"},"agents_success":{"type":"integer"},"agents_failure":{"type":"integer"},"progress_pct":{"type":"integer"},"completed_at":{"type":"integer"},"parent_id":{"type":"string"},"rerun_of":{"type":"string"},"retry_after_ms":{"type":"integer","description":"Present only while status is non-terminal — minimum ms before polling again"},"agents":{"type":"array","description":"Present only when include contains \"agents\"","items":{"type":"object","properties":{"agent_id":{"type":"string"},"status":{"type":"string"},"dispatched_at":{"type":"integer"},"first_response_at":{"type":"integer"},"completed_at":{"type":"integer"},"exit_code":{"type":"integer"},"error_detail":{"type":"string"}}}},"kpi":{"type":"object","description":"Present only when include contains \"agents\"","properties":{"total":{"type":"integer"},"succeeded":{"type":"integer"},"failed":{"type":"integer"},"p50_ms":{"type":["number","null"]},"p95_ms":{"type":["number","null"]}}},"coverage":{"type":"object","description":"Per-target counts over the visible agents; every count is null while state is unrecorded","properties":{"state":{"type":"string","enum":["recorded","unrecorded"]},"population":{"type":["string","null"],"description":"listed, or connected_only when a scope or broadcast chose the targets (only connected agents are considered); null for a confined caller"},"intended":{"type":["integer","null"],"description":"Targets the run was meant to reach."},"contacted":{"type":["integer","null"],"description":"Targets whose send was accepted (queued, for a gateway-routed agent)."},"responded":{"type":["integer","null"],"description":"Targets that answered successfully."},"failed":{"type":["integer","null"],"description":"Targets that answered with a failure, timeout or rejection."},"timed_out":{"type":["integer","null"],"description":"Targets for which the server recorded no result before the response deadline."},"offline":{"type":["integer","null"],"description":"Targets with no session or route."},"not_sent":{"type":["integer","null"],"description":"Targets whose send was not accepted."},"withheld":{"type":["integer","null"],"description":"Targets withheld by quarantine, plugin absence, a per-OS switch, a concurrency claim, a containment gate, or (software sync) an agent too old to run it."},"pending":{"type":["integer","null"],"description":"Contacted targets still being waited for."},"late":{"type":["integer","null"],"description":"Targets the server gave up on that answered afterwards; a subset of timed_out plus unknown."},"not_delivered":{"type":["integer","null"],"description":"Targets the server or gateway reported it could not deliver to."},"unknown":{"type":["integer","null"],"description":"Targets whose delivery or answer is not known: the server could not have recorded it, or the gateway could not say whether the command arrived."},"deadline_at":{"type":["integer","null"],"description":"Epoch seconds of the response deadline; null for a confined caller."}},"required":["state","population","intended","contacted","responded","failed","timed_out","offline","not_sent","withheld","pending","late","not_delivered","unknown","deadline_at"]},"audit_persisted":{"type":"boolean","description":"Present and false only when the per-agent expansion's audit row failed to persist"}},"required":["id","definition_id","status","scope_expression","parameter_values","dispatched_by","dispatched_at","agents_targeted","agents_responded","agents_success","agents_failure","progress_pct","completed_at","parent_id","rerun_of","coverage"]})j"},
 
@@ -1330,6 +1412,37 @@ static const ToolDef kTools[] = {
      "this caller can see was returned.",
      R"({"type":"object","properties":{"execution_id":{"type":"string","minLength":1,"description":"Parent execution ID"}},"required":["execution_id"]})",
      R"j({"type":"object","properties":{"children":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"dispatched_at":{"type":"integer"}},"required":["id","status","dispatched_at"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."}},"required":["children"]})j"},
+
+    {"get_execution_targets",
+     "List the per-device target list of ONE execution, including devices the dispatch never "
+     "reached (disposition offline, not_sent, withheld, quarantined and the other non-contacted "
+     "values). For run status, counts and the exit codes and errors of devices that answered, "
+     "use get_execution_status (include:[\"agents\"] for the per-device rows) instead. "
+     "execution_id comes from execute_instruction (its execution_id) or a list_executions row "
+     "(its id); for the response text, call query_responses with the same execution_id. "
+     "Each row has agent_id, disposition (what dispatch did; only contacted means the "
+     "command was accepted for sending), outcome (what is known of the answer; empty means "
+     "undecided), resolved_at and last_signal_at. Filter with the disposition and outcome arrays; "
+     "none in outcome selects devices with no outcome decided, which a row shows as an empty "
+     "outcome. Rows are ordered by agent_id: while has_more is true, pass next_cursor back as "
+     "cursor (follow has_more, not the cursor: a stored id can be empty). Each page is read when "
+     "it is called, so a later page can differ while the run is still being recorded. The list "
+     "can be partial: targets_incomplete true means devices may be missing or a send's list is "
+     "not saved yet; targets_state is empty when no list was recorded, expected while it is being "
+     "saved and recorded once saved; population connected_only means only connected agents were "
+     "considered, and population is null for a confined caller. A confined caller treats the "
+     "list as possibly connected_only and never reads a device's absence from it as not "
+     "targeted. An empty targets with targets_state recorded means no row the caller can see "
+     "matched the filters; an empty targets with an empty targets_state means no list was "
+     "recorded. A confined caller sees only its "
+     "visible devices; a run it cannot see and a run that does not exist give the same not-found "
+     "error. Input is strict: an unknown argument, a token outside the vocabulary or a limit "
+     "outside 1-1000 is an error, never ignored. Each served page is audited and is refused if "
+     "the audit row cannot be saved; the denied row for a confined caller's not-found is best "
+     "effort. A read that cannot be served is a retryable error with retry_after_ms, never an "
+     "empty page. Twin of GET /api/v1/executions/{id}/targets.",
+     R"j({"type":"object","properties":{"execution_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$","maxLength":128,"description":"Execution ID"},"disposition":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"description":"Keep only rows with one of these dispositions"},"outcome":{"type":"array","minItems":1,"maxItems":9,"items":{"type":"string","enum":["success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined","none"]},"description":"Keep only rows with one of these outcomes; none selects rows with no outcome decided"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Rows per page"},"cursor":{"type":"string","maxLength":512,"description":"next_cursor of the previous page (at most 512 bytes); omit for the first page"}},"required":["execution_id"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"execution_id":{"type":"string"},"population":{"type":["string","null"],"enum":["listed","connected_only",null],"description":"listed, or connected_only when a scope or broadcast chose the targets; null for a confined caller and for a run with no saved list"},"targets_state":{"type":"string","enum":["","expected","recorded"],"description":"Empty when the list was not recorded, expected while it is being saved, recorded once saved"},"targets_incomplete":{"type":"boolean","description":"True when the list may be partial or a send's list is not saved yet"},"targets":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"disposition":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"outcome":{"type":"string","enum":["","success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined"],"description":"Empty while undecided"},"resolved_at":{"type":"integer","description":"Epoch seconds the outcome was decided; 0 while undecided"},"last_signal_at":{"type":"integer","description":"Epoch seconds of the last signal from the device for this run; 0 if none"}},"required":["agent_id","disposition","outcome","resolved_at","last_signal_at"]}},"page_size":{"type":"integer","description":"The limit used"},"has_more":{"type":"boolean"},"next_cursor":{"type":"string"}},"required":["execution_id","population","targets_state","targets_incomplete","targets","page_size","has_more","next_cursor"]})j"},
 
     // Cancel/rerun twins (#2146 batch B). Both run execution_mutation.hpp's
     // apply_execution_mutation, the same sequence POST /api/v1/executions/{id}/cancel and
@@ -1651,7 +1764,10 @@ static const ToolDef kTools[] = {
      "matching nothing or everything. An owned set that is still pending aborts with "
      "kInternalError result_set_unusable and retry_after_ms 5000; one that has failed, or is "
      "incomplete (partial) and referenced under NOT, LEN or STARTSWITH, aborts as "
-     "result_set_unusable with retry_after_ms null (re-run the producer that created the set). "
+     "result_set_unusable with retry_after_ms null (re-run the producer that created the set; a set that is partial "
+     "because an inventory query left a device out over the per-device limit is partial again on "
+     "a re-run until that device is within the limit, and a partial parent set has to be rebuilt "
+     "first because a set narrowed by a parent inherits its stored counts). "
      "REST v1 twin: POST /api/v1/scope/preview.",
      R"({"type":"object","properties":{"expression":{"type":"string","minLength":1,"description":"Scope expression"}},"required":["expression"]})",
      R"j({"type":"object","properties":{"expression":{"type":"string"},"matched_count":{"type":"integer"},"matched_agents":{"type":"array","items":{"type":"string"}},"warning":{"type":"string","description":"Present only when the match count exceeds the display threshold"}},"required":["expression","matched_count","matched_agents"]})j"},
@@ -1705,13 +1821,30 @@ static const ToolDef kTools[] = {
      "or for failing to parse as JSON at all, this call refuses (kInternalError) rather than "
      "materialise a result set narrower than the true match set (#4496, extended by the #4496 "
      "follow-up for the parse-error cause; each cause is its own distinctly-named refusal "
-     "reason - query_truncated/poison_excluded/parse_error_excluded). A parent_id that is "
+     "reason - query_truncated/poison_excluded/parse_error_excluded). The read covers every "
+     "generic inventory record the caller may see, before `conditions` and `parent_id` apply, so "
+     "changing them does not shorten it: past 5000 records or the 8 MiB payload cap the call is "
+     "refused with a message starting `INVENTORY_QUERY_TRUNCATED: row_cap` or "
+     "`INVENTORY_QUERY_TRUNCATED: byte_cap`, with no `retry_after_ms` (a retry will not change "
+     "it; create_result_set takes explicit device ids instead); exactly 5000 records is whole. A "
+     "device whose generic records visible to the read are more than 32, or more than 1 MiB "
+     "(data, both ids and 8 bytes per record), is left out whole, before those caps, and is not "
+     "judged: the result always carries `excluded_agents` (at most 100, only devices the caller "
+     "may read) and `excluded_agent_count` (exact). The new set counts them in "
+     "agents_unanswered and is partial: with no `parent_id` every one, with a `parent_id` only "
+     "members of the parent (every one when more than 100 were left out). `excluded_agents` and "
+     "`excluded_agent_count` in the result are those of the read, made before `conditions` and "
+     "`parent_id` apply, so they can include a device outside the parent set. A parent_id that is "
      "pending or failed is refused -32602 RESULT_SET_NOT_READY; the new set inherits the "
-     "parent's agents_failed and agents_unanswered. REST v1 twin: "
+     "parent's agents_failed and agents_unanswered. A device whose version_gte or version_lte "
+     "value cannot be compared, and that no condition matched, is not judged a non-match: it "
+     "also counts in agents_unanswered (with a `parent_id`, only members of the parent), so the "
+     "set is partial and a NOT scope over it is refused. REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query.",
-     R"j({"type":"object","properties":{"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32},"value":{"type":"string","maxLength":512,"description":"Declared as a string because the in-house schema compiler (mcp_input_schema.cpp) supports a single type per node. The handler also accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
+     R"j({"type":"object","properties":{"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32,"description":"version_gte and version_lte compare dotted all-digit versions; a value with any other segment matches under neither operator."},"value":{"type":"string","maxLength":512,"description":"Declared as a string because the in-house schema compiler (mcp_input_schema.cpp) supports a single type per node. The handler also accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
-     R"j(},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j(]})j"},
+     R"j(,"excluded_agents":{"type":"array","maxItems":100,"items":{"type":"string"},"description":"Devices left out of the inventory read for being over the per-device record or byte limit, in byte order, only devices the caller may read"},"excluded_agent_count":{"type":"integer","minimum":0,"description":"Exact number of devices left out for that reason"}},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED
+     R"j(,"excluded_agents","excluded_agent_count"]})j"},
 
     {"create_result_set_from_echo_query",
      "Create a result set by DISPATCHING a read-only Echo SQL query to the fleet. ASYNC: "
@@ -1890,13 +2023,27 @@ static const ToolDef kTools[] = {
     {"list_pending_approvals", "List approval requests (REST v1 twin: GET /api/v1/approvals; "
      "also matches the legacy GET /api/approvals field set — #2146 A2-R4). Rows now also carry "
      "reviewed_by/reviewed_at/review_comment, reconciled onto the REST twins' fuller field set "
-     "(shared builder approval_row_json). A BOUND ticket (a request that freezes the exact "
+     "(shared builder approval_row_json). A row is REDUCED for a caller who is neither the "
+     "submitter nor able to approve (Approval:Approve for this credential: a readonly or operator "
+     "token is reduced even when its owner could approve): review_comment, scope_expression, "
+     "request and excluded_roots are absent, redacted is true, and a bound ticket carries "
+     "target_count (the size of the frozen request's targets array, null when it has none). "
+     "A BOUND ticket (a request that freezes the exact "
      "effect for a reviewer, e.g. a Guardian rule deploy) additionally carries request (the "
      "frozen request as a JSON object, null when there is no readable one), request_digest (SHA-256 of the "
      "exact stored bytes) and excluded_roots (principals barred from approving it); an unbound "
-     "ticket carries none of the three, so their ABSENCE means 'binds no request', never 'an empty "
-     "request was reviewed'. Same gate (Approval:Read) and same rows as before; this widens what "
-     "a reader sees of a bound row, not who may read it. "
+     "ticket carries none of the three, so on a full row their ABSENCE means 'binds no request', never "
+     "'an empty request was reviewed'. Approval:Read admits the list, and the tier changes what a "
+     "row shows, never which rows are listed. A caller without Approval:Read is listed only the "
+     "tickets they submitted, in full (owner admission: a signed-in session or an ordinary user API "
+     "or MCP token; a service-scoped or engine token is refused; a submitted_by naming anyone else "
+     "is refused). An owner-admitted answer carries admission:\"owner\" in structuredContent, "
+     "and an EMPTY approvals list for such a caller means they have submitted no ticket matching "
+     "the filter, NOT that the queue is empty: it is never the whole queue. A caller holding "
+     "Approval:Read gets no admission field. content[].text stays the bare approvals array, so "
+     "read admission from structuredContent. If the "
+     "tier or the owner admission cannot be decided (the permission store cannot be read) the "
+     "call fails with a retryable internal error (retry_after_ms 5000) and lists no rows. "
      "Gated on query_checked: a store/pool failure never "
      "presents as a false empty list -- retry_after_ms is a concrete hint on a transient "
      "failure, null on a permanent one that will NOT clear on retry. The underlying query is hard-capped at "
@@ -1904,16 +2051,22 @@ static const ToolDef kTools[] = {
      "sets result_truncated_by_cap:true rather than presenting a partial list as complete -- "
      "exactly 100 matching rows is a complete, non-truncated result.",
      R"({"type":"object","properties":{"status":{"type":"string","enum":["pending","approved","rejected","expired"],"default":"pending","description":"Omitting this defaults to \"pending\" here -- unlike the REST v1/legacy twins, which default to ALL statuses when omitted"},"submitted_by":{"type":"string","maxLength":256,"description":"Exact-match filter on the submitting principal"}}})",
-     R"j({"type":"object","properties":{"approvals":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"definition_id":{"type":"string"},"status":{"type":"string"},"submitted_by":{"type":"string"},"submitted_at":{"type":"integer"},"reviewed_by":{"type":"string"},"reviewed_at":{"type":"integer"},"review_comment":{"type":"string"},"scope_expression":{"type":"string"},"request":{"type":["object","null"],"description":"Bound tickets only: the frozen request the reviewer approves, parsed. null when there is no readable request (request_unreadable is true when one is stored but cannot be read; absent when none is stored at all)."},"request_digest":{"type":"string","description":"Bound tickets only: lowercase hex SHA-256 of the exact stored request bytes."},"excluded_roots":{"type":"array","items":{"type":"string"},"description":"Bound tickets only: principals barred from approving this request."},"request_unreadable":{"type":"boolean","description":"Present (true) only when request is null because the stored request could not be read."},"excluded_roots_unreadable":{"type":"boolean","description":"Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved."}},"required":["id","definition_id","status","submitted_by","submitted_at","reviewed_by","reviewed_at","review_comment","scope_expression"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."}},"required":["approvals"]})j"},
+     R"j({"type":"object","properties":{"approvals":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"definition_id":{"type":"string"},"status":{"type":"string"},"submitted_by":{"type":"string"},"submitted_at":{"type":"integer"},"reviewed_by":{"type":"string"},"reviewed_at":{"type":"integer"},"review_comment":{"type":"string","description":"Absent on a reduced row."},"scope_expression":{"type":"string","description":"Absent on a reduced row."},"redacted":{"type":"boolean","description":"Present (true) only on a reduced row."},"target_count":{"type":["integer","null"],"description":"Reduced bound tickets only: size of the frozen request's targets array, null when it has no readable one."},"request":{"type":["object","null"],"description":"Bound tickets only (absent on a reduced row): the frozen request the reviewer approves, parsed. null when there is no readable request (request_unreadable is true when one is stored but cannot be read; absent when none is stored at all)."},"request_digest":{"type":"string","description":"Bound tickets only: lowercase hex SHA-256 of the exact stored request bytes."},"excluded_roots":{"type":"array","items":{"type":"string"},"description":"Bound tickets only (absent on a reduced row): principals barred from approving this request."},"request_unreadable":{"type":"boolean","description":"Present (true) only when the stored request could not be read: request is null, or absent on a reduced row, which keeps this flag because it names no content."},"excluded_roots_unreadable":{"type":"boolean","description":"Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved. Kept on a reduced row, which names no content."}},"required":["id","definition_id","status","submitted_by","submitted_at","reviewed_by","reviewed_at"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."},"admission":{"type":"string","enum":["owner"],"description":"Present (owner) only when the caller lacks Approval:Read and was listed only their own tickets; absent for an Approval:Read holder."}},"required":["approvals"]})j"},
 
     {"get_pending_approval_count", "Count pending approval requests (REST v1 twin: GET "
      "/api/v1/approvals/pending/count; also matches the legacy GET "
-     "/api/approvals/pending/count — #2146 A2-R4). Gated on pending_count_checked: a "
-     "store/pool failure never presents as a false zero count -- retry_after_ms is a "
-     "concrete hint on a transient failure, null on a permanent one that will NOT clear "
-     "on retry.",
+     "/api/approvals/pending/count, #2146 A2-R4). Approval:Read admits the fleet count "
+     "(pending_count_checked); a caller without it is answered their "
+     "own pending count, counted the same way (owner admission: a signed-in session or an ordinary "
+     "user API or MCP token; a service-scoped or engine token is refused). An owner-admitted "
+     "count carries admission:\"owner\", and a count of 0 for such a caller means THEY have no "
+     "pending ticket, not that the queue is empty; a caller holding Approval:Read gets no "
+     "admission field. A store/pool failure, or a tier or "
+     "owner-admission check that cannot be decided, never presents as a false zero count -- "
+     "retry_after_ms is a concrete hint on a transient failure, null on a permanent one that "
+     "will NOT clear on retry.",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]})j"},
+     R"j({"type":"object","properties":{"count":{"type":"integer"},"admission":{"type":"string","enum":["owner"],"description":"Present (owner) only when the caller lacks Approval:Read and count is their own pending count; absent for an Approval:Read holder."}},"required":["count"]})j"},
 
     // ── #4031: AD/Entra directory-sync read twins — parity with GET
     // /api/v1/directory/users and /directory/status. NOT the OIDC SSO config
@@ -1946,7 +2099,17 @@ static const ToolDef kTools[] = {
     {"get_guardian_status",
      "Fleet Guaranteed State status rollup: total_rules (global rule-catalogue size, never "
      "confined), compliant_rules/drifted_rules (still 0 — full status ingest lands in a later "
-     "rung), errored_rules (real, management-group-confined for a non-global caller). Mirrors "
+     "rung), errored_rules (real, management-group-confined for a non-global caller; counts a "
+     "rule only when an online agent reports it errored), offline_errored_rules (rules reported "
+     "errored only by agents that are not online, same confinement; read separately, so not one "
+     "snapshot with errored_rules). Online means a live session on any replica; a disconnect "
+     "that no server recorded can leave an agent counted online until the session "
+     "timeout lapses (90 s by default; a raised heartbeat_timeout applies to this server's "
+     "own sessions), and a gateway-connected agent whose session this server holds until it "
+     "reconnects or this server restarts. A zero from a confined caller covers "
+     "only its visible agents. get_guardian_rule_status lists the agents reporting one rule "
+     "(without liveness). A degraded store or agent-presence read is a retryable error "
+     "(retry_after_ms 5000), never a zero count; a permission refusal is terminal. Mirrors "
      "GET /api/v1/guaranteed-state/status exactly — same shared builder, same "
      "require_list_read (ADR-0017) confinement. uncertain_rules counts live rules with at least "
      "one reported (agent, rule) pair whose census ordering cannot be proven (order_uncertain) or "
@@ -1973,7 +2136,7 @@ static const ToolDef kTools[] = {
      "API token is refused outright (this is a fleet rollup with no per-service slice to narrow "
      "to).",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"uncertain_rules":{"type":"integer"},"unordered_agents":{"type":"integer","minimum":0},"unordered_agent_ids":{"type":"array","maxItems":50,"uniqueItems":true,"items":{"type":"string"}},"note":{"type":"string"}},"required":["total_rules","compliant_rules","drifted_rules","errored_rules","uncertain_rules","unordered_agents","unordered_agent_ids"]})j"},
+     R"j({"type":"object","properties":{"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"offline_errored_rules":{"type":"integer","minimum":0},"uncertain_rules":{"type":"integer"},"unordered_agents":{"type":"integer","minimum":0},"unordered_agent_ids":{"type":"array","maxItems":50,"uniqueItems":true,"items":{"type":"string"}},"note":{"type":"string"}},"required":["total_rules","compliant_rules","drifted_rules","errored_rules","offline_errored_rules","uncertain_rules","unordered_agents","unordered_agent_ids"]})j"},
 
     {"list_guardian_rules",
      "List every Guaranteed State rule (Guard) in the catalogue — full rule bodies "
@@ -2129,7 +2292,9 @@ static const ToolDef kTools[] = {
      "attribute, from_result_set, an ostype other than windows, linux or darwin, or a MATCHES "
      "pattern that does not compile; the valid attributes are those discover_scope_kinds lists), "
      "a yaml_source over 65536 bytes, a structured spec over 65536 bytes, a spark or assertion "
-     "type the schemas route does not publish or a pair that cannot be armed together, or a "
+     "type the schemas route does not publish or a pair that cannot be armed together, a "
+     "registry-value-equals assertion of value_type REG_DWORD or REG_QWORD whose expected is "
+     "not a plain unsigned decimal in the type's range (no 0x prefix, sign or leading zero), or a "
      "`scope` argument (not accepted: use scope_expr) is refused with -32602 and nothing is "
      "stored; each writes one denied audit row, except a rule_id that is not a JSON string on "
      "update and an update of a rule that does not exist (no row). Defaults when omitted: "
@@ -2188,7 +2353,10 @@ static const ToolDef kTools[] = {
      "attribute, from_result_set, an ostype other than windows, linux or darwin, or a MATCHES "
      "pattern that does not compile; the valid attributes are those discover_scope_kinds lists), "
      "a yaml_source over 65536 bytes, a structured spec over 65536 bytes, a spark or assertion "
-     "type the schemas route does not publish or a pair that cannot be armed together, or a "
+     "type the schemas route does not publish or a pair that cannot be armed together, a "
+     "registry-value-equals assertion of value_type REG_DWORD or REG_QWORD whose expected is "
+     "not a plain unsigned decimal in the type's range (no 0x prefix, sign or leading zero; "
+     "checked whenever the structured blocks are sent, even unchanged), or a "
      "`scope` argument (not accepted: use scope_expr) is refused with -32602 and nothing is "
      "stored; each writes one denied audit row, except a rule_id that is not a JSON string on "
      "update and an update of a rule that does not exist (no row). A write bumps the policy "
@@ -2280,7 +2448,7 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{)j"
      R"j("scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
      R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"},)j"
-     R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602. With an empty or absent scope it is refused with -32602 unless acknowledge_fleet_wide is true"},)j"
+     R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. There it also restarts the retry policy of enforced Registry and Service rules, so one that had given up may write again. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602. With an empty or absent scope it is refused with -32602 unless acknowledge_fleet_wide is true"},)j"
      R"j("acknowledge_fleet_wide":{"type":"boolean","default":false,"description":"Must be true to send emit_verdicts true with an empty or absent scope, which asks every agent in the fleet for a verdict burst. Ignored otherwise. A non-boolean value is refused with -32602"},)j"
      R"j("acknowledge_empty_rule_set":{"type":"boolean","default":false,"description":"Must be true to send a full_sync push when no enabled rule with a structured spec is a member of a deployed Baseline, which converges every agent in scope to zero guards. The causes are: no rule row, no deployed Baseline, an empty or malformed snapshot, no member rule, every member disabled, every enabled member one the push drops (a rule_id outside the allowed characters or length, or a definition nested too deeply), or every enabled member without a structured spec, with an unrecognised spark or assertion type, or with a spark and assertion that do not fit (sent, but an agent arms nothing). The denied audit row counts rules, effective_rules and members; members above 0 with effective_rules 0 means the deployed rules arm nothing. Ignored otherwise. A non-boolean value is refused with -32602"})j"
      R"j(}})j",
@@ -2384,14 +2552,22 @@ static const ToolDef kTools[] = {
      "(guardian_agent_status_rollup). Per-device behavioral read — every call is "
      "audit-logged (guardian.device.view). Per-device scoped (management-group aware) via "
      "the SAME gate get_guardian_device_guards uses; a service-scoped API token is confined "
-     "to its own service's agents rather than denied outright. uncertain_rules counts this "
+     "to its own service's agents rather than denied outright. agent_online says whether the "
+     "device has a live session on any replica; a disconnect that no server recorded can read "
+     "true until the session timeout lapses (90 s by default; a raised heartbeat_timeout applies "
+     "to this server's own sessions), and for a gateway-connected agent whose session this "
+     "server holds until it reconnects or this server restarts. When false the counts are its last reported states. Take "
+     "agent_id from list_agents (connected devices) or list_hardware_ci (offline ones too); for "
+     "a caller allowed to ask, an unknown id reads all zero with agent_online false. A degraded store or agent-presence read is a retryable error "
+     "(retry_after_ms 5000), never an all-zero result; a permission refusal is terminal. "
+     "uncertain_rules counts this "
      "device's rules whose row is order_uncertain or projection_pending; 0 does not prove "
      "freshness. This rollup counts only pairs that have a census row; a device whose only "
      "evidence is pending events with no census row reads all-zero here. Read "
      "get_guardian_device_guards (GET /guaranteed-state/agents/{agent_id}/rules) or "
      "get_guardian_device_compliance for unrepresented_pending_guards.",
      R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256}},"required":["agent_id"]})",
-     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"uncertain_rules":{"type":"integer"},"note":{"type":"string"},"audit_persisted":{"type":"boolean"}},"required":["agent_id","total_rules","compliant_rules","drifted_rules","errored_rules","uncertain_rules"]})j"},
+     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"uncertain_rules":{"type":"integer"},"agent_online":{"type":"boolean"},"note":{"type":"string"},"audit_persisted":{"type":"boolean"}},"required":["agent_id","total_rules","compliant_rules","drifted_rules","errored_rules","uncertain_rules","agent_online"]})j"},
 
     {"get_guardian_device_compliance",
      "Is this device compliant with ONE named Baseline: the Guards actually applicable to "
@@ -3829,9 +4005,11 @@ static const ToolDef kTools[] = {
      "a successor token alongside the still-valid predecessor for the overlap window (default "
      "7 days, minimum 1 day = 24h). BOUNDED-IDEMPOTENT, not generally idempotent: a re-call "
      "within a short grace window after the original mint re-serves the SAME successor secret (each "
-     "reveal — original or replay — is independently audited as api_token.reveal); once the "
-     "grace window lapses, a re-call errors and the caller must fall back to an explicit new "
-     "token or the compromise runbook — never an indefinite retry. Self-service ONLY: the "
+     "reveal — original or replay — is independently audited as api_token.reveal); the secret "
+     "is held only on the server replica that served the mint, so a re-call after a restart or "
+     "on another replica errors like one after the window. Once the grace window lapses, a "
+     "re-call errors and the caller must fall back to an explicit new token or the compromise "
+     "runbook — never an indefinite retry. Self-service ONLY: the "
      "caller must own the token being rotated (token_id) — no admin override, matching POST "
      "/api/v1/tokens/{id}/rotate's owner-vs-nonexistent posture (an unknown token_id and a "
      "not-owned token_id are indistinguishable — not an enumeration oracle). The successor "
@@ -5993,7 +6171,7 @@ static const ToolDef kTools[] = {
      "zone and collectors resolved from the device's management groups (the nearest group wins, "
      "then priority, then age), the group the settings came from (source_group_id), the 64-hex "
      "version, and kill_switched, the collectors an operator has switched off fleet-wide (it and "
-     "the effective plugins may also carry component_inventory keys, present only while switched "
+     "the effective plugins may also carry components keys, present only while switched "
      "off). agent_id "
      "is required and needs Inventory:Read on that device: a management-group-confined caller may "
      "read an in-scope device only. A store or kill-switch read that fails is a retryable error, "
@@ -6222,7 +6400,7 @@ static const ToolDef kTools[] = {
      "administrator is asked for an approval too; otherwise an administrator's job starts at once. "
      "Read it with get_file_search_job and get_file_search_job_results. Mirrors POST "
      "/api/v1/file-search/jobs. Audited as file_search_job.create.",
-     R"j({"type":"object","properties":{"root":{"type":"string","minLength":1,"maxLength":4096,"description":"The directory the search starts in on each device; plain text with no control character"},"pattern":{"type":"string","minLength":1,"maxLength":128,"description":"The name pattern; plain text with no control character"},"kinds":{"type":"string","enum":["files","directories","both"],"description":"What to match; files when omitted"},"agent_ids":{"type":"array","maxItems":10000,"items":{"type":"string","minLength":1,"maxLength":256},"description":"The device ids to search, used as given"},"confirm":{"type":"boolean","description":"Must be true for more than 100 distinct devices"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"The approval_id an earlier call of this account was answered with; spent by this call"}},"required":["root","pattern","agent_ids"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"root":{"type":"string","minLength":1,"maxLength":4096,"description":"The directory the search starts in on each device, or * for every local volume of each device (at most 64 per device); plain text with no control character"},"pattern":{"type":"string","minLength":1,"maxLength":128,"description":"The name pattern; plain text with no control character"},"kinds":{"type":"string","enum":["files","directories","both"],"description":"What to match; files when omitted"},"agent_ids":{"type":"array","maxItems":10000,"items":{"type":"string","minLength":1,"maxLength":256},"description":"The device ids to search, used as given"},"confirm":{"type":"boolean","description":"Must be true for more than 100 distinct devices"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"The approval_id an earlier call of this account was answered with; spent by this call"}},"required":["root","pattern","agent_ids"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"status":{"type":"string","enum":["started","joined","pending_approval"]},"job_id":{"type":"string"},"approval_id":{"type":"string"},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row of this call failed to persist"}},"required":["status"]})j"},
     {"get_file_search_job",
      "Read a file search job's state and device counts; it returns no match row. You read your own "
@@ -6256,6 +6434,29 @@ static const ToolDef kTools[] = {
      "/api/v1/file-search/jobs/{id}/results.",
      R"j({"type":"object","properties":{"job_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_-]{1,128}$","description":"The job_id create_file_search_job answered with"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":200,"description":"Entries at most in this page"},"cursor":{"type":"string","maxLength":2048,"description":"The next_cursor of the previous page, unchanged"}},"required":["job_id"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"job_id":{"type":"string"},"devices":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"state":{"type":"string","enum":["pending","in_flight","done","capped","unknown","failed"]},"reason":{"type":"string"},"coverage":{"type":"string"},"matches":{"type":"integer"},"row_capped":{"type":"boolean"},"rows":{"type":"array","items":{"type":"string"}}},"required":["agent_id","state","reason","coverage","matches","row_capped","rows"]}},"next_cursor":{"type":["string","null"]},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row of this call failed to persist"}},"required":["job_id","devices","next_cursor"]})j"},
+    // The MCP twin of GET /api/v1/hardware/{id}/actions (#2146). Appended at the VERY END of
+    // kTools[] per the standing governance note above.
+    {"list_device_actions",
+     "List the actions one connected device can be asked to run: every plugin action its agent "
+     "reports, with the classification in the capability catalogue and parameter hints. Read-only: "
+     "nothing is dispatched and no approval ticket is used. Get agent_id from list_hardware_ci "
+     "(or list_agents). "
+     "Requires Inventory:Read AND Execution:Execute on that device, with an operator-tier token "
+     "(readonly and supervised tokens are refused). state is offline, "
+     "with an empty actions array, when this server holds no live agent session for the id (an "
+     "unknown id reads the same): offline does not mean the device has no actions. The full list "
+     "is large; pass plugin to narrow it. definition_parameters_included false means parameters "
+     "derived from instruction definitions were left out: the caller lacks a global "
+     "InstructionDefinition:Read grant or uses a service-scoped token, the definitions could not "
+     "be read (or one plugin has more than 500 enabled), or the answer is offline. An action "
+     "whose definitions "
+     "disagree on parameters shows the plugin's own documented inputs instead. Listing an "
+     "action does not mean you may run it: execute_instruction needs a global Execution:Execute "
+     "grant, the run path also checks the classification's securable:operation, and its "
+     "execute_gate can require an administrator or an approval. Mirrors GET "
+     "/api/v1/hardware/{id}/actions. A served list is audited as hardware.actions.view.",
+     R"j({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"The device's agent_id, from list_hardware_ci or list_agents"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's actions (exact name); omitted or empty lists every plugin"}},"required":["agent_id"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"state":{"type":"string","enum":["ready","offline"]},"definition_parameters_included":{"type":"boolean"},"actions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"plugin_version":{"type":"string"},"action":{"type":"string"},"description":{"type":"string"},"dispatchable":{"type":"boolean","description":"False when the pair would be refused as unclassified, ambiguous or a bad name"},"classification":{"type":["object","null"],"description":"null when the pair is not in the capability catalogue, is ambiguous or has a bad name","properties":{"dispatch_class":{"type":"string","enum":["ReadOnly","Mutating","Destructive"]},"mutability":{"type":"string","enum":["None","Reversible","Irreversible"]},"securable":{"type":"string"},"operation":{"type":"string"},"risk_tier":{"type":"string","enum":["Low","Medium","High","Critical"]},"execute_gate":{"type":"string","enum":["None","AdminOrApproval","AlwaysApproval","Unspecified"]}},"required":["dispatch_class","mutability","securable","operation","risk_tier","execute_gate"]},"parameters":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string","enum":["string","integer","number","boolean"]},"description":{"type":"string"},"required":{"type":"boolean"},"sensitive":{"type":"boolean"},"default":{"type":["string","null"]},"enum":{"type":"array","items":{"type":"string"}}},"required":["name","type","description","required","sensitive","default","enum"]}},"example":{"type":["string","null"],"description":"A captured key=value invocation"}},"required":["plugin","plugin_version","action","description","dispatchable","classification","parameters","example"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row of this call could not be stored"}},"required":["agent_id","state","definition_parameters_included","actions"]})j"},
 };
 #undef YUZU_MCP_RESULT_SET_ROW_PROPS
 #undef YUZU_MCP_RESULT_SET_ROW_REQUIRED
@@ -6460,9 +6661,13 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // a real, filtered answer instead of a blanket 403.
     {"query_responses", {"Response", "Read", ServiceScopeClass::confined}},
     {"aggregate_responses", {"Response", "Read", ServiceScopeClass::confined}},
-    {"query_inventory", {"Infrastructure", "Read"}},
-    {"list_inventory_tables", {"Infrastructure", "Read"}},
-    {"get_agent_inventory", {"Infrastructure", "Read"}},
+    // The generic inventory reads gate on the fleet-read chokepoint (their handlers call
+    // fleet_read_fn_ with exactly this pair), which confines a scoped caller to its devices in the
+    // store query. The class stays the default `denied`: a service-scoped token is refused before
+    // the handler, deny-first, exactly as on the REST twins.
+    {"query_inventory", {"Inventory", "Read"}},
+    {"list_inventory_tables", {"Inventory", "Read"}},
+    {"get_agent_inventory", {"Inventory", "Read"}},
     {"query_installed_software", {"Inventory", "Read", ServiceScopeClass::confined}},
     // M.9: the catalogue twins read a FLEET-WIDE rollup that cannot be scoped to a service tag,
     // so they keep the default-deny class (C8 refuses a service-scoped token before the handler).
@@ -6542,6 +6747,9 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // #2146 A2-R1 - same fleet_read_fn_-gated confinement mechanism as
     // get_execution_status/list_executions above.
     {"get_execution_children", {"Execution", "Read", ServiceScopeClass::confined}},
+    // fleet_read_fn_ is the sole gate; a service-scoped token is admitted on a target row of
+    // an in-scope agent (execution_targets_visible).
+    {"get_execution_targets", {"Execution", "Read", ServiceScopeClass::confined}},
     // Cancel/rerun twins (#2146 batch B). ServiceScopeClass is the `denied` default for BOTH:
     // the REST twins' perm_fn(Execution:Execute) refuses a service-scoped token (the pair is not
     // on kServiceScopeGlobalSafe, which is empty), and the only confinement these handlers have
@@ -6727,6 +6935,10 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // a service-scoped token ..." (in-service, out-of-service and untagged devices) and by the
     // ceiling cases beside it.
     {"get_device_live", {"GuaranteedState", "Read", ServiceScopeClass::confined}},
+    // list_device_actions: the REST route's FIRST gate (scoped Inventory:Read); the handler also
+    // decides the scoped Execution:Execute. `confined`: both are per-device
+    // require_scoped_permission calls, which hold a service-scoped token to its own service.
+    {"list_device_actions", {"Inventory", "Read", ServiceScopeClass::confined}},
     // The two per-device DEX echo reads: the Read pair of the route's first gate; the handler also
     // decides Execution:Execute scoped to the device (and the dispatch chokepoint Infrastructure:Read).
     {"get_dex_device_perf_live", {"GuaranteedState", "Read", ServiceScopeClass::confined}},
@@ -7524,6 +7736,7 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
      {ToolEffect::ReadOnly, true, "Get RBAC enforcement state and my administrator hint"}},
     {"get_execution_status", {ToolEffect::ReadOnly, true, "Get execution status"}},
     {"get_execution_children", {ToolEffect::ReadOnly, true, "List execution children"}},
+    {"get_execution_targets", {ToolEffect::ReadOnly, true, "List execution targets"}},
     {"list_executions", {ToolEffect::ReadOnly, true, "List executions"}},
     {"list_schedules", {ToolEffect::ReadOnly, true, "List schedules"}},
     {"list_workflows", {ToolEffect::ReadOnly, true, "List workflows"}},
@@ -7612,6 +7825,7 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     // openWorldHint stays false like execute_instruction: the target is a managed device, not an
     // administrator-registered outside host.
     {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live state (uptime, processes and process tree, services, disk, hardware, network, users)"}},
+    {"list_device_actions", {ToolEffect::ReadOnly, true, "List a device's actions"}},
     // get_dex_device_perf_live and get_dex_device_procperf_live: members of kDispatchProbeTools above,
     // for the same reason as get_device_live: a Read-pair tool whose call dispatches a canned echo/sql
     // query to the device and stores the result, so each call is another device command and another
@@ -15628,157 +15842,169 @@ McpServer::HandlerFn McpServer::build_handler(
 
             // ── query_inventory ───────────────────────────────────────────
             if (tool_name == "query_inventory") {
-                if (!tier_allows(tier, "Infrastructure", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // The fleet-read chokepoint (admit-then-filter) is the SOLE gate in this handler:
+                // no separate tier_allows/perm_fn (the C8 gate above has already tier-checked this
+                // tool's pair for every principal class, and a stacked perm_fn would refuse the
+                // group-scoped caller this gate admits). A service-scoped token never reaches this
+                // point (the tool class is `denied`). Unwired fails closed.
+                if (!fleet_read_fn_) {
+                    spdlog::error("query_inventory: fleet_read_fn_ unwired - misconfigured call site; "
+                                  "failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Infrastructure", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!inventory_store || !inventory_store->is_open()) {
                     res.set_content(
                         error_response(id, kInternalError, "Inventory store unavailable"),
                         "application/json");
                     return;
                 }
-                InventoryQuery iq;
-                iq.agent_id = param_str(args, "agent_id");
-                iq.plugin = param_str(args, "plugin");
-                iq.limit = std::min(param_int32(args, "limit", 100), 1000);
-                bool inventory_truncated = false;
-                auto records = inventory_store->query(iq, &inventory_truncated);
-                if (!records) {
-                    mcp_audit("failure", "inventory store degraded; query");
-                    res.set_content(
-                        error_response(id, kInternalError, "Inventory store degraded"),
-                        "application/json");
+                // Strict, shared parsing (inventory_model.hpp): a wrong-typed argument and a
+                // `limit` below 1 or non-integer are -32602, never silently dropped (a dropped
+                // `agent_id` would widen the read to every device). A null `arguments` never
+                // reaches here: the dispatcher refuses it for every tool.
+                const auto parsed = inventory_read::parse_query_args(args);
+                if (!parsed) {
+                    res.set_content(error_response(id, kInvalidParams, parsed.error().message),
+                                    "application/json");
                     return;
                 }
-                JArr arr;
-                for (const auto& r : *records) {
-                    arr.add(JObj()
-                                .add("agent_id", r.agent_id)
-                                .add("plugin", r.plugin)
-                                .add("data", r.data_json)
-                                .add("collected_at", r.collected_at));
+                InventoryQuery iq;
+                iq.agent_id = parsed->agent_id;
+                iq.plugin = parsed->plugin;
+                iq.since = parsed->since;
+                iq.until = parsed->until;
+                iq.limit = parsed->limit;
+                iq.walk = InventoryKeyWalk{parsed->after};
+                bool inventory_truncated = false;
+                InventoryPageInfo page_info;
+                auto records = inventory_store->query(
+                    iq, inventory_read::effective_agent_set(gate.scope, parsed->agent_id),
+                    &inventory_truncated, &page_info);
+                if (!records) {
+                    mcp_audit("failure", "inventory store degraded; query");
+                    res.set_content(a4_error(kInternalError, "Inventory store degraded",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                    return;
                 }
-                auto result =
-                    JObj()
-                        .raw("content",
-                             JArr().add(JObj().add("type", "text").add("text", arr.str())).str())
-                        .add("result_truncated_by_cap", inventory_truncated)
-                        // #2712: structuredContent wraps the same rows under "records"
-                        // plus the same flag (content[].text above stays the legacy
-                        // bare array + sibling-field shape, unchanged).
-                        .raw("structuredContent", JObj()
-                                                      .raw("records", arr.str())
-                                                      .add("result_truncated_by_cap",
-                                                           inventory_truncated)
-                                                      .str())
-                        .str();
+                const auto page = inventory_read::project_page(*records, page_info, parsed->cursor_fp);
                 mcp_audit("success");
-                res.set_content(success_response(id, result), "application/json");
+                res.set_content(success_response(id, inventory_page_result(page, inventory_truncated,
+                                                                           gate.scope.has_value())),
+                                "application/json");
                 return;
             }
 
             // ── list_inventory_tables ─────────────────────────────────────
             if (tool_name == "list_inventory_tables") {
-                if (!tier_allows(tier, "Infrastructure", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // The fleet-read chokepoint (admit-then-filter) is the SOLE gate in this handler:
+                // no separate tier_allows/perm_fn (the C8 gate above has already tier-checked this
+                // tool's pair for every principal class, and a stacked perm_fn would refuse the
+                // group-scoped caller this gate admits). A service-scoped token never reaches this
+                // point (the tool class is `denied`). Unwired fails closed.
+                if (!fleet_read_fn_) {
+                    spdlog::error("list_inventory_tables: fleet_read_fn_ unwired - misconfigured call site; "
+                                  "failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Infrastructure", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!inventory_store || !inventory_store->is_open()) {
                     res.set_content(
                         error_response(id, kInternalError, "Inventory store unavailable"),
                         "application/json");
                     return;
                 }
-                auto tables = inventory_store->list_tables();
+                auto tables = inventory_store->list_tables(
+                    inventory_read::effective_agent_set(gate.scope, std::string()));
                 if (!tables) {
                     mcp_audit("failure", "inventory store degraded; list tables");
-                    res.set_content(
-                        error_response(id, kInternalError, "Inventory store degraded"),
-                        "application/json");
+                    res.set_content(a4_error(kInternalError, "Inventory store degraded",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
                     return;
                 }
-                JArr arr;
-                for (const auto& t : *tables) {
-                    arr.add(JObj()
-                                .add("plugin", t.plugin)
-                                .add("agent_count", t.agent_count)
-                                .add("last_collected", t.last_collected));
-                }
+                JObj body;
+                body.raw("tables", inventory_read::json_text(inventory_read::project_tables(*tables)));
+                if (gate.scope)
+                    body.add("scope_basis", "authority_scoped");
+                const auto text = body.str();
                 mcp_audit("success");
                 res.set_content(
-                    success_response(id,
-                                      tool_result_split(arr.str(),
-                                                         JObj().raw("tables", arr.str()).str(),
-                                                         kObjectOutputSchema)),
+                    success_response(id, tool_result_split(text, text, kObjectOutputSchema)),
                     "application/json");
                 return;
             }
 
             // ── get_agent_inventory ───────────────────────────────────────
             if (tool_name == "get_agent_inventory") {
-                if (!tier_allows(tier, "Infrastructure", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // The fleet-read chokepoint (admit-then-filter) is the SOLE gate in this handler:
+                // no separate tier_allows/perm_fn (the C8 gate above has already tier-checked this
+                // tool's pair for every principal class, and a stacked perm_fn would refuse the
+                // group-scoped caller this gate admits). A service-scoped token never reaches this
+                // point (the tool class is `denied`). Unwired fails closed.
+                if (!fleet_read_fn_) {
+                    spdlog::error("get_agent_inventory: fleet_read_fn_ unwired - misconfigured call site; "
+                                  "failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Infrastructure", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!inventory_store || !inventory_store->is_open()) {
                     res.set_content(
                         error_response(id, kInternalError, "Inventory store unavailable"),
                         "application/json");
                     return;
                 }
-                auto agent_id = param_str(args, "agent_id");
-                if (agent_id.empty()) {
-                    res.set_content(error_response(id, kInvalidParams, "agent_id is required"),
+                auto parsed = inventory_read::parse_get_args(args);
+                if (!parsed) {
+                    res.set_content(error_response(id, kInvalidParams, parsed.error().message),
                                     "application/json");
                     return;
                 }
-                if (refuse_unsafe_agent_id(agent_id)) // the success row below carries the id
+                // A device holds few plugins: when the caller names no `limit`, the page is the
+                // 1000 this tool has always returned, not the query default of 100.
+                if (!args.contains("limit"))
+                    parsed->limit = inventory_read::kMaxGetAgentLimit;
+                const std::string agent_id = parsed->agent_id;
+                if (refuse_unsafe_agent_id(agent_id)) // defence in depth: parse_get_args has refused unsafe ids already
                     return;
+                InventoryQuery iq;
+                iq.agent_id = agent_id;
+                iq.plugin = parsed->plugin;
+                iq.limit = parsed->limit;
+                iq.walk = InventoryKeyWalk{parsed->after};
                 bool inventory_truncated = false;
-                auto records = inventory_store->get_agent_inventory(agent_id, &inventory_truncated);
+                InventoryPageInfo page_info;
+                auto records = inventory_store->query(
+                    iq, inventory_read::effective_agent_set(gate.scope, agent_id),
+                    &inventory_truncated, &page_info);
                 if (!records) {
                     mcp_audit("failure", "inventory store degraded; get agent");
-                    res.set_content(
-                        error_response(id, kInternalError, "Inventory store degraded"),
-                        "application/json");
+                    res.set_content(a4_error(kInternalError, "Inventory store degraded",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
                     return;
                 }
-                JArr arr;
-                for (const auto& r : *records) {
-                    arr.add(JObj()
-                                .add("plugin", r.plugin)
-                                .add("data", r.data_json)
-                                .add("collected_at", r.collected_at));
-                }
-                auto result =
-                    JObj()
-                        .raw("content",
-                             JArr().add(JObj().add("type", "text").add("text", arr.str())).str())
-                        .add("result_truncated_by_cap", inventory_truncated)
-                        // #2712: structuredContent wraps the same rows under "records"
-                        // plus the same flag (content[].text above stays the legacy
-                        // bare array + sibling-field shape, unchanged).
-                        .raw("structuredContent", JObj()
-                                                      .raw("records", arr.str())
-                                                      .add("result_truncated_by_cap",
-                                                           inventory_truncated)
-                                                      .str())
-                        .str();
+                const auto page = inventory_read::project_page(*records, page_info, parsed->cursor_fp);
                 mcp_audit("success", agent_id);
-                res.set_content(success_response(id, result), "application/json");
+                res.set_content(success_response(id, inventory_page_result(page, inventory_truncated,
+                                                                           gate.scope.has_value())),
+                                "application/json");
                 return;
             }
 
@@ -18036,6 +18262,131 @@ McpServer::HandlerFn McpServer::build_handler(
                 return;
             }
 
+            // ── get_execution_targets ─────────────────────────────────────
+            // MCP twin of GET /api/v1/executions/{id}/targets (rest_api_v1.cpp): the same order
+            // of operations, the same admission predicate (execution_targets_visible), audit
+            // verb and body builder (docs/api-twin-recipe.md Rule 1).
+            if (tool_name == "get_execution_targets") {
+                if (!fleet_read_fn_) {
+                    spdlog::error("get_execution_targets: fleet_read_fn_ unwired; failing closed");
+                    // No retry hint: the gate is wired once at construction.
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
+                                    "application/json");
+                    return;
+                }
+                auto gate = fleet_read_fn_(req, res, "Execution", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the response.
+                if (!execution_tracker) {
+                    res.set_content(
+                        a4_error(kInternalError, "Execution tracker unavailable", {},
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+                const ExecutionOwnerKey owner = execution_owner_key(*session);
+                // An empty username under an engaged scope is a failed session resolution:
+                // fail closed rather than fall through to agent-only visibility.
+                if (gate.scope && session->username.empty()) {
+                    spdlog::error("get_execution_targets: confined session has empty username; "
+                                  "failing closed");
+                    res.set_content(
+                        a4_error(kInternalError,
+                                 "unable to resolve caller identity for a confined read", {},
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+                const auto scope_arg = confined_list_scope(owner, gate.scope);
+
+                // Parsed before any tracker read, so a hidden and an unknown run get the same
+                // validation answer.
+                const auto parsed = mcp::parse_execution_targets_args(args);
+                if (!parsed) {
+                    res.set_content(a4_error(kInvalidParams, parsed.error()), // retry-hint-exempt: caller-input rejection
+                                    "application/json");
+                    return;
+                }
+                const std::string& exec_id = parsed->execution_id;
+                const auto degraded = [&] {
+                    res.set_content(a4_error(kInternalError, "execution tracker degraded", {},
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                };
+
+                auto exec_r = execution_tracker->get_execution_checked(exec_id);
+                if (!exec_r) {
+                    degraded();
+                    return;
+                }
+                const auto& exec_opt = *exec_r;
+
+                std::vector<AgentExecStatus> statuses;
+                if (gate.scope) {
+                    auto statuses_opt = execution_tracker->get_agent_statuses_checked(
+                        exec_id, std::optional(scope_arg->visible_agents));
+                    if (!statuses_opt) {
+                        degraded();
+                        return;
+                    }
+                    statuses = std::move(*statuses_opt);
+                }
+
+                // Read for an unknown id too: an unreadable target table must answer the same
+                // for a run that does not exist and one the caller cannot see.
+                auto page =
+                    execution_tracker->get_targets_checked(exec_id, parsed->query, scope_arg);
+                if (!page) {
+                    degraded();
+                    return;
+                }
+
+                if (!exec_opt || !execution_targets_visible(*exec_opt, statuses, page->visible_any,
+                                                            gate.scope, owner)) {
+                    // Audited only under an engaged scope, best effort: nothing is served, so
+                    // the not-found answer stands and a lost row reads audit_persisted:false.
+                    const std::string cid = yuzu::server::detail::make_correlation_id();
+                    bool audit_ok = true;
+                    if (gate.scope) {
+                        audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "execution.targets.fetch", "denied", "Execution",
+                            exec_id,
+                            "surface=mcp not found or outside caller's fleet-read scope "
+                            "correlation_id=" + cid);
+                    }
+                    res.set_content(a4_error(kInvalidParams, "Execution not found: " + exec_id, {}, -1, cid, audit_ok), // retry-hint-exempt: not found
+                                    "application/json");
+                    return;
+                }
+
+                // The page names devices, so both rows are durable before it is built; either
+                // one lost withholds the data (the error carries no audit_persisted field).
+                const bool domain_audit_ok = yuzu::server::detail::try_persist_audit(
+                    audit_fn, req, "execution.targets.fetch", "success", "Execution", exec_id,
+                    "surface=mcp rows=" + std::to_string(page->rows.size()));
+                const bool tool_audit_ok = mcp_audit("success", exec_id);
+                if (!domain_audit_ok || !tool_audit_ok) {
+                    res.set_content(
+                        a4_error(kInternalError,
+                                 "audit subsystem unavailable; refusing to serve target data "
+                                 "without durable evidence",
+                                 "retry the request",
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+
+                const auto data = execution_targets_page_json(exec_id, *page, parsed->query.limit,
+                                                              gate.scope.has_value());
+                res.set_content(
+                    success_response(
+                        id, tool_result(data.dump(-1, ' ', false,
+                                                  nlohmann::json::error_handler_t::replace),
+                                        kObjectOutputSchema)),
+                    "application/json");
+                return;
+            }
+
             // ── list_executions ───────────────────────────────────────────
             // #1634 (adversarial-review K3/D3 follow-up) — migrated onto
             // fleet_read_fn_. Execution rows carry no single agent_id (they
@@ -19913,9 +20264,15 @@ McpServer::HandlerFn McpServer::build_handler(
                 // `args` is not read anywhere below this point in this handler.
                 cr.source_payload = args.dump();
                 InventoryQuery iq;
-                iq.limit = 5000;
-                bool inv_truncated = false;
-                auto records_raw = inventory_store->query(iq, &inv_truncated);
+                // One row MORE than the cap, so a read of exactly kEvalRowCap rows is
+                // materialised and only a read that really lost a row is refused.
+                iq.limit = inventory_read::kEvalRowCap + 1;
+                iq.exclude_oversize_agents = true;
+                InventoryPageInfo read_info;
+                // The gate's scope is pushed into the store: the cap applies after confinement.
+                auto records_raw = inventory_store->query(
+                    iq, inventory_read::effective_agent_set(gate.scope, std::string()), nullptr,
+                    &read_info);
                 if (!records_raw) {
                     (void)audit_fn(req, "result_set.create", "failure", "ResultSet", "",
                                    "reason=store_degraded source_kind=inventory_query");
@@ -19926,11 +20283,14 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                if (inv_truncated) {
+                if (const auto cap_reason =
+                        inventory_read::classify_cap(read_info, inventory_read::kEvalRowCap);
+                    cap_reason != inventory_read::CapReason::kNone) {
                     // Governance M1: a capped read must NEVER be materialised
                     // as a targeting set — the missing tail silently changes
                     // who gets acted on (#2500/#2492 dispatch-targeting
-                    // invariant class).
+                    // invariant class). The refusal names which cap cut the
+                    // read (UP-9): a row cut or a byte cut.
                     if (metrics) {
                         metrics
                             ->counter("yuzu_server_dispatch_target_rejected_total",
@@ -19939,24 +20299,21 @@ McpServer::HandlerFn McpServer::build_handler(
                             .increment();
                     }
                     (void)audit_fn(req, "result_set.create", "failure", "ResultSet", "",
-                                   "reason=query_truncated source_kind=inventory_query");
+                                   "reason=query_truncated source_kind=inventory_query cap=" +
+                                       std::string(inventory_read::cap_reason_text(cap_reason)));
                     res.set_content(
-                        a4_error(kInternalError,
-                                 "inventory query truncated at the row or byte cap — refusing to "
-                                 "materialise a partial result set",
-                                 "narrow the query, or wait for the row/byte cap to be raised"),
+                        a4_error(kInternalError, inventory_read::cap_refusal_message(cap_reason),
+                                 "no change to this request (conditions, parent_id or a retry) "
+                                 "shortens the read; create the set from explicit device ids "
+                                 "instead with create_result_set (device_ids)"),
                         "application/json");
                     return;
                 }
-                // Narrow to the caller's admitted scope BEFORE evaluation - gate.scope
-                // is the sole filter, mirroring preview_scope_targets' own fix above.
+                // gate.scope is the sole filter and was applied by the store read above.
                 std::vector<std::pair<std::string, std::string>> records;
                 records.reserve(records_raw->size());
-                for (const auto& r : *records_raw) {
-                    if (!authz::in_scope(gate.scope, r.agent_id))
-                        continue;
+                for (const auto& r : *records_raw)
                     records.emplace_back(r.agent_id + "|" + r.plugin, r.data_json);
-                }
                 // #4496: fold poison-exclusion into the SAME M1
                 // dispatch-targeting-invariant refusal as inv_truncated just
                 // above, rather than a silent flag - this tool MATERIALISES
@@ -19967,8 +20324,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // which makes the identical choice).
                 std::size_t excluded_by_poison = 0;
                 std::size_t excluded_by_parse_error = 0;
+                std::vector<std::string> unjudged_by_version;
                 auto results = yuzu::server::evaluate_inventory(
-                    eval_req, records, &excluded_by_poison, &excluded_by_parse_error);
+                    eval_req, records, &excluded_by_poison, &excluded_by_parse_error,
+                    &unjudged_by_version);
                 if (excluded_by_poison > 0) {
                     if (metrics) {
                         metrics
@@ -20024,6 +20383,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     if (seen.insert(r.agent_id).second)
                         members.push_back(r.agent_id);
                 }
+                // A device left out of the read was not judged: the set may be missing it
+                // (with a parent, only if it is a member of it). Added after
+                // inherit_completeness, which assigns the parent's counts.
+                cr.agents_unanswered += inventory_read::unjudged_count(
+                    read_info, parent_members ? &*parent_members : nullptr);
+                // A device whose version could not be compared is not a definitive non-member:
+                // count it so the set reads partial and a NOT over it is refused (#10161 review).
+                cr.agents_unanswered += yuzu::server::unjudged_by_version_count(
+                    unjudged_by_version, results, parent_members ? &*parent_members : nullptr);
                 auto created = result_set_store_->create_materialized(cr, members);
                 if (!created) {
                     if (created.error() == ResultSetError::DbError) {
@@ -20049,9 +20417,13 @@ McpServer::HandlerFn McpServer::build_handler(
                         ->counter("yuzu_result_sets_total",
                                   {{"source_kind", cr.source_kind}, {"result", "created"}})
                         .increment();
-                const bool audit_ok =
-                    audit_fn(req, "result_set.create", "success", "ResultSet", created->id, cr.source_kind);
+                const bool audit_ok = audit_fn(
+                    req, "result_set.create", "success", "ResultSet", created->id,
+                    cr.source_kind + " excluded_agent_count=" +
+                        std::to_string(read_info.excluded_agent_count));
                 nlohmann::json payload = result_set_json(*created);
+                payload["excluded_agents"] = read_info.excluded_agents;
+                payload["excluded_agent_count"] = read_info.excluded_agent_count;
                 if (!audit_ok)
                     payload["audit_persisted"] = false;
                 mcp_audit("success", created->id);
@@ -21024,8 +21396,21 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Approval", "Read"))
+                // Admission (#4654 R8): the caller holds Approval:Read, or reads only their OWN
+                // tickets (approval_read_admission.hpp).
+                const auto admission = admit_approval_read(
+                    req, res, &*session, perm_fn, approval_read_probe_fn_,
+                    [&](httplib::Response& r) {
+                        mcp_audit("failure", "read tier unavailable; list_pending_approvals");
+                        r.set_content(
+                            a4_error(kInternalError, "approval read tier unavailable",
+                                     "retry shortly; if this persists, escalate to an operator",
+                                     5000),
+                            "application/json");
+                    });
+                if (admission == ApprovalReadAdmission::kRefused)
                     return;
+                const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
                 if (!approval_manager) {
                     res.set_content(
                         error_response(id, kInternalError, "Approval manager unavailable"),
@@ -21066,7 +21451,22 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 aq.status = *status_opt;
-                aq.submitted_by = *submitted_by_opt;
+                if (owner_mode) {
+                    // Owner mode (R8a): the caller's own tickets only, forced in the QUERY. An
+                    // argument naming anyone else is the gate's standard refusal.
+                    if (!submitted_by_opt->empty() && *submitted_by_opt != session->username) {
+                        refuse_owner_request(req, res, perm_fn, [&](httplib::Response& r) {
+                            r.set_content(
+                                a4_error(kPermissionDenied, "permission denied: Approval:Read",
+                                         "you may read only tickets you submitted"),
+                                "application/json");
+                        });
+                        return;
+                    }
+                    aq.submitted_by = session->username;
+                } else {
+                    aq.submitted_by = *submitted_by_opt;
+                }
                 // #2146 A2-R4 review finding: was the unchecked query(), which
                 // silently returned an empty list on pool exhaustion / a
                 // failed query, indistinguishable from a genuinely empty
@@ -21093,13 +21493,39 @@ McpServer::HandlerFn McpServer::build_handler(
                 // same JSON shape as GET /api/v1/approvals and the single-
                 // fetch GET /api/v1/approvals/{id}, so the three cannot
                 // drift from each other.
+                //
+                // Read tier (#4654), resolved ONCE per request before any row is built: the
+                // credential's own Approval:Approve answer (a readonly or operator token is
+                // denied the pair even when its owner holds it) plus the submitter match. An
+                // outage or an unwired probe is an error with no rows, never a silent tier.
+                // An owner-mode caller reads only their own tickets, full by the submitter rule
+                // whatever the Approve answer is, so the tier probe is not consulted for them.
+                const auto authority =
+                    owner_mode ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
+                               : resolve_tier_authority(approval_tier_fn_, req);
+                if (!authority) {
+                    mcp_audit("failure", "read tier unavailable; list_pending_approvals");
+                    res.set_content(
+                        a4_error(kInternalError, "approval read tier unavailable",
+                                 "retry shortly; if this persists, escalate to an operator", 5000),
+                        "application/json");
+                    return;
+                }
                 JArr arr;
-                for (const auto& a : list_result->approvals)
-                    arr.add_raw(approval_row_json(a).dump());
+                TierTally tally;
+                for (const auto& a : list_result->approvals) {
+                    const auto row_tier =
+                        approval_read_tier(a.submitted_by, session->username, *authority);
+                    tally.add(row_tier);
+                    arr.add_raw(approval_row_json(a, row_tier).dump());
+                }
                 // compliance-officer governance finding (#2146 A2-R4):
                 // detail content, matching the REST twin's audit posture
-                // (surface=list count=N) rather than an empty detail string.
-                mcp_audit("success", "surface=list count=" + std::to_string(arr.size()));
+                // (surface=list count=N full=F reduced=R) rather than an empty detail string.
+                mcp_audit("success", "surface=list count=" + std::to_string(arr.size()) +
+                                         tally.detail() +
+                                         (owner_mode ? std::string(kOwnerAdmissionDetail)
+                                                     : std::string{}));
                 // result_truncated_by_cap (declared in the output schema
                 // above, precedent: list_schedules): the underlying query is
                 // hard-capped at 100 rows with no limit/cursor parameter on
@@ -21112,6 +21538,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 structured.raw("approvals", arr.str());
                 if (list_result->truncated)
                     structured.add("result_truncated_by_cap", true);
+                // Owner admission marker (#4654 arch-1): in structuredContent only, because the
+                // content[].text channel is the bare `approvals` array and keeps that shape.
+                if (owner_mode)
+                    structured.add(kAdmissionField, kAdmissionOwner);
                 res.set_content(
                     success_response(
                         id, tool_result_split(arr.str(), structured.str(), kObjectOutputSchema)),
@@ -21127,8 +21557,20 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Approval", "Read"))
+                // Admission (#4654 R8): see list_pending_approvals above.
+                const auto admission = admit_approval_read(
+                    req, res, &*session, perm_fn, approval_read_probe_fn_,
+                    [&](httplib::Response& r) {
+                        mcp_audit("failure", "read tier unavailable; get_pending_approval_count");
+                        r.set_content(
+                            a4_error(kInternalError, "approval read tier unavailable",
+                                     "retry shortly; if this persists, escalate to an operator",
+                                     5000),
+                            "application/json");
+                    });
+                if (admission == ApprovalReadAdmission::kRefused)
                     return;
+                const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
                 if (!approval_manager) {
                     res.set_content(
                         error_response(id, kInternalError, "Approval manager unavailable"),
@@ -21141,7 +21583,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // false-negative a maker-checker backlog monitor cannot
                 // tolerate. Same checked/a4_error shape as list_pending_approvals
                 // above.
-                auto count_result = approval_manager->pending_count_checked();
+                // Owner mode (R8a): the caller's OWN pending count, never the fleet's.
+                auto count_result = owner_mode
+                                        ? own_pending_count(*approval_manager, session->username)
+                                        : approval_manager->pending_count_checked();
                 if (!count_result) {
                     mcp_audit("failure", "store degraded; get_pending_approval_count");
                     // review finding (PR #4656): same permanent-vs-transient
@@ -21154,11 +21599,15 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 // compliance-officer governance finding (#2146 A2-R4): detail
                 // content, matching the REST twin's audit posture.
-                mcp_audit("success", "surface=count count=" + std::to_string(*count_result));
+                mcp_audit("success", "surface=count count=" + std::to_string(*count_result) +
+                                         (owner_mode ? std::string(kOwnerAdmissionDetail)
+                                                     : std::string{}));
+                JObj count_body;
+                count_body.add("count", *count_result);
+                if (owner_mode) // #4654 arch-1: in both the text and the structuredContent
+                    count_body.add(kAdmissionField, kAdmissionOwner);
                 res.set_content(
-                    success_response(
-                        id, tool_result(JObj().add("count", *count_result).str(),
-                                        kObjectOutputSchema)),
+                    success_response(id, tool_result(count_body.str(), kObjectOutputSchema)),
                     "application/json");
                 return;
             }
@@ -21293,7 +21742,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 auto rollup = guardian_api_->status(gate.scope);
                 if (!rollup) {
                     res.set_content(
-                        a4_error(kInternalError, "guaranteed-state store degraded", {},
+                        a4_error(kInternalError, "guaranteed-state or agent presence read degraded", {},
                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
                         "application/json");
                     return;
@@ -21310,6 +21759,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                              .add("compliant_rules", rollup->compliant_rules)
                                              .add("drifted_rules", rollup->drifted_rules)
                                              .add("errored_rules", rollup->errored_rules)
+                                             .add("offline_errored_rules",
+                                                  rollup->offline_errored_rules)
                                              .add("uncertain_rules", rollup->uncertain_rules)
                                              .add("unordered_agents", rollup->unordered_agents)
                                              .raw("unordered_agent_ids", unordered_ids.str())
@@ -23549,7 +24000,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     "Agent", agent_id, "per-agent Guaranteed State status via MCP");
                 if (!rollup) {
                     res.set_content(
-                        a4_error(kInternalError, "guaranteed-state store degraded", {},
+                        a4_error(kInternalError, "guaranteed-state or agent presence read degraded", {},
                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
                         "application/json");
                     return;
@@ -23561,12 +24012,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     .add("drifted_rules", rollup->drifted_rules)
                     .add("errored_rules", rollup->errored_rules)
                     .add("uncertain_rules", rollup->uncertain_rules)
+                    .add("agent_online", rollup->agent_online)
                     .add("note", "total_rules and errored_rules are both real (M1 "
                                 "census-derived, #2298 item 6d) and both intersected "
                                 "against the live rule catalogue; compliant_rules/"
                                 "drifted_rules land with full status ingest in a later rung; "
                                 "uncertain_rules counts this device's rules whose row is "
-                                "order-uncertain or pending, and 0 does not prove freshness");
+                                "order-uncertain or pending, and 0 does not prove freshness; "
+                                "agent_online says whether the device is counted online (an unrecorded disconnect can lag), and when "
+                                "it is false the counts are its last reported states");
                 if (!audit_ok)
                     payload.add("audit_persisted", false);
                 res.set_content(
@@ -24525,11 +24979,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // A credential that now resolves to a DIFFERENT principal names that second
                     // principal in the row detail (through `audit_token`: caller-influenced text);
                     // the row itself stays attributed to the session the call began as.
-                    const bool principal_changed = fresh && fresh->username != session->username;
+                    const std::string second = fresh && fresh->username != session->username
+                                                   ? fresh->username
+                                                   : request_pin::refused_principal();
                     const bool row_ok = domain_row(
-                        "failure", principal_changed
-                                       ? withdrawn + " now=" + audit_token(fresh->username)
-                                       : withdrawn);
+                        "failure",
+                        second.empty() ? withdrawn : withdrawn + " now=" + audit_token(second));
                     res.status = 200;
                     if (*outcome == live::LiveOutcome::kGateUnreadable) {
                         res.set_content(
@@ -24952,6 +25407,163 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
             }
 
+            // ── list_device_actions (#2146): the MCP twin of GET /api/v1/hardware/{id}/actions ──
+            //
+            // Registry row: the Read pair Inventory:Read (the route's first gate). THIS branch
+            // makes the route's two checks, both scoped to the device, as literal calls the
+            // api-parity gate comparison reads. Order: tier (both pairs) -> strict arguments ->
+            // scoped gates -> the supervised-tier refusal -> read. The scoped gate skips the
+            // approval check on /mcp/v1/, so the refusal the route gets from it is made here: the
+            // two surfaces refuse the same tiers for a person's token. An engine credential (its
+            // tier is always `readonly`) differs: the route's scoped gate admits it by its RBAC
+            // grants before any tier check, and this handler's tier check refuses it.
+            // /mcp/v1/ admission also refuses a tierless
+            // credential, which the route accepts. Nothing is dispatched, so there is no ticket
+            // and --mcp-read-only does not apply.
+            if (tool_name == "list_device_actions") {
+                const std::string cid = yuzu::server::detail::ensure_correlation_id(res);
+                // Not the shared tier remediation: it offers a supervised token, which this tool
+                // refuses below.
+                constexpr std::string_view kOperatorOnly =
+                    "use an operator-tier token for this tool; an engine credential uses the REST route";
+                if (!tier_allows(tier, "Inventory", "Read") ||
+                    !tier_allows(tier, "Execution", "Execute")) {
+                    mcp_audit("denied", "tier=" + std::string(tier) + " cid=" + cid);
+                    res.set_content(a4_error(kTierDenied, "MCP tier does not allow this operation",
+                                             kOperatorOnly, -1, cid),
+                                    "application/json");
+                    return;
+                }
+                // Strict arguments: the generic schema check runs only for approval-gated calls.
+                // A refusal here writes no audit row.
+                const auto refuse_input = [&](const std::string& why) {
+                    res.set_content(a4_error(kInvalidParams, why, {}, -1, cid), // retry-hint-exempt: a permanent refusal of this input, not a store fault
+                                    "application/json");
+                };
+                if (!args.is_object()) {
+                    refuse_input("arguments must be an object with agent_id");
+                    return;
+                }
+                for (auto it = args.begin(); it != args.end(); ++it) {
+                    if (it.key() != "agent_id" && it.key() != "plugin") {
+                        refuse_input("unknown argument '" + yuzu::server::utf8_clean_clamp(it.key(), 64) +
+                                     "'; list_device_actions takes agent_id and plugin only");
+                        return;
+                    }
+                }
+                const auto agent_it = args.find("agent_id");
+                if (agent_it == args.end() || !agent_it->is_string()) {
+                    refuse_input("agent_id is required and must be a string");
+                    return;
+                }
+                const std::string agent_id = agent_it->get<std::string>();
+                // The device-id floor get_device_live applies (a strict superset of
+                // `auth::agent_id_is_audit_safe`), before any row that carries the id.
+                if (agent_id.empty() || agent_id.size() > 256 || agent_id == "__all__" ||
+                    std::any_of(agent_id.begin(), agent_id.end(), [](unsigned char c) {
+                        return c < 0x20 || c == 0x7f;
+                    })) {
+                    refuse_input("agent_id must name one device: 1 to 256 bytes, no control "
+                                 "characters, not __all__");
+                    return;
+                }
+                HwActionQuery query;
+                if (const auto it = args.find("plugin"); it != args.end()) {
+                    if (!it->is_string() || it->get_ref<const std::string&>().size() > 128) {
+                        refuse_input("plugin must be a string of at most 128 bytes");
+                        return;
+                    }
+                    query.plugin = it->get<std::string>();
+                }
+                // Per-device scope is mandatory: an unwired gate fails CLOSED.
+                if (!scoped_perm_fn) {
+                    res.set_content(a4_error(kInternalError, "scope gate not configured", {}, -1, cid),
+                                    "application/json");
+                    return;
+                }
+                // The gate writes a REST body: answer this call with a JSON-RPC error that carries
+                // its message and hints. The gate has audited already. As on get_device_live's
+                // re-decision, a handler-rendered envelope rides HTTP 200.
+                const auto refuse_as_rpc = [&] {
+                    const int status = res.status;
+                    const auto body = nlohmann::json::parse(res.body, nullptr, false);
+                    const nlohmann::json err = body.is_object() && body.contains("error") &&
+                                                       body.at("error").is_object()
+                                                   ? body.at("error")
+                                                   : nlohmann::json::object();
+                    const auto text = [&err](const char* key) {
+                        const auto it = err.find(key);
+                        return it != err.end() && it->is_string() ? it->get<std::string>()
+                                                                  : std::string{};
+                    };
+                    long retry_ms = -1;
+                    if (const auto it = err.find("retry_after_ms");
+                        it != err.end() && it->is_number_integer())
+                        retry_ms = it->get<long>();
+                    std::string message = text("message");
+                    std::string remediation = text("remediation");
+                    int code = kPermissionDenied;
+                    if (status >= 500) { // the gate could not read its authority
+                        code = kInternalError;
+                        if (retry_ms < 0)
+                            retry_ms = mcp::kMcpStoreFaultRetryMs;
+                        if (remediation.empty())
+                            remediation = "retry the request";
+                    }
+                    if (message.empty())
+                        message = status >= 500 ? "authorization could not be checked"
+                                                : "permission denied";
+                    res.status = 200;
+                    res.set_content(a4_error(code, message, remediation, retry_ms, cid),
+                                    "application/json");
+                };
+                if (!scoped_perm_fn(req, res, "Inventory", "Read", agent_id)) {
+                    refuse_as_rpc();
+                    return;
+                }
+                if (!scoped_perm_fn(req, res, "Execution", "Execute", agent_id)) {
+                    refuse_as_rpc();
+                    return;
+                }
+                if (requires_approval_for_tool(tier, tool_name, "Execution", "Execute")) {
+                    mcp_audit("denied", "approval-gated tier; no ticket for an action list cid=" + cid);
+                    res.set_content(
+                        a4_error(kTierDenied,
+                                 "a device's actions cannot be listed with an approval-gated token",
+                                 kOperatorOnly, -1, cid),
+                        "application/json");
+                    return;
+                }
+                query.include_definition_parameters =
+                    hw_definition_read_fn_ && hw_definition_read_fn_(*session);
+                const auto listing = read_hw_action_catalogue(agent_id, hw_action_sources_, query);
+                if (!listing) {
+                    const bool audit_ok = mcp_audit("failure", "action providers unwired cid=" + cid);
+                    res.set_content(a4_error(kInternalError, // retry-hint-exempt: an unwired provider is a permanent misconfiguration
+                                             "hardware actions are unavailable on this server", {},
+                                             -1, cid, audit_ok),
+                                    "application/json");
+                    return;
+                }
+                // Set-and-proceed (machine metadata, not behavioural data). An offline answer
+                // serves no list and, like the route, writes no row of the verb.
+                bool audit_ok = true;
+                if (listing->rows)
+                    audit_ok = yuzu::server::detail::try_persist_audit(
+                        audit_fn, req, "hardware.actions.view", "success", "Agent", agent_id,
+                        hw_action_audit_detail(listing->rows->size()) + " (MCP)");
+                const bool generic_ok = mcp_audit("success");
+                nlohmann::json out = hw_action_catalogue_json(agent_id, *listing);
+                if (!audit_ok || !generic_ok)
+                    out["audit_persisted"] = false;
+                // Plugin names and versions are agent-supplied bytes (see the route).
+                const std::string payload =
+                    out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                res.set_content(success_response(id, tool_result(payload, kObjectOutputSchema)),
+                                "application/json");
+                return;
+            }
+
             // ── get_dex_device_perf_live / get_dex_device_procperf_live (#2146, api-parity PR D): the MCP
             // twins of POST /api/v1/dex/devices/{id}/perf-live and /procperf-live, the two per-device
             // DEX reads the dashboard cards make by dispatching one canned echo/sql query. ─────────────
@@ -25259,11 +25871,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // A credential that now resolves to a DIFFERENT principal names that second
                     // principal in the row detail (through `audit_token`: caller-influenced text);
                     // the row itself stays attributed to the session the call began as.
-                    const bool principal_changed = fresh && fresh->username != session->username;
+                    const std::string second = fresh && fresh->username != session->username
+                                                   ? fresh->username
+                                                   : request_pin::refused_principal();
                     const bool row_ok = domain_row(
-                        "failure", principal_changed
-                                       ? withdrawn + " now=" + audit_token(fresh->username)
-                                       : withdrawn);
+                        "failure",
+                        second.empty() ? withdrawn : withdrawn + " now=" + audit_token(second));
                     res.status = 200;
                     if (*outcome == live::LiveOutcome::kGateUnreadable) {
                         res.set_content(
@@ -28544,11 +29157,13 @@ McpServer::HandlerFn McpServer::build_handler(
                                 req_copy->body.shrink_to_fit();
 
                                 auto revalidate = [req_copy, principal = session->username,
+                                                   admitted = *session,
                                                    revalidate_fn]() -> mcp::StreamRevalidate {
                                     if (!revalidate_fn) {
                                         return mcp::StreamRevalidate::kValid; // test seam
                                     }
-                                    return revalidate_fn(*req_copy, principal);
+                                    return mcp::revalidate_attached(revalidate_fn, admitted,
+                                                                    *req_copy, principal);
                                 };
                                 // Also the TTL slide: a live streamed POST keeps its
                                 // session alive exactly as a GET tick does.
@@ -38342,8 +38957,8 @@ McpServer::HandlerFn McpServer::build_get_handler(AuthFn auth_fn, AuditFn audit_
             .id = session->username,
             .role = auth::role_to_string(auth::effective_role(*session)),
             .cls = session->is_engine() ? std::string("engine") : std::string{}};
-        handle_get_tail(req, res, binding_for(*session), *sessions, stream_budget, revalidate_fn,
-                        metrics, audit_fn, per_principal_cap, std::move(actor),
+        handle_get_tail(req, res, binding_for(*session), *session, *sessions, stream_budget,
+                        revalidate_fn, metrics, audit_fn, per_principal_cap, std::move(actor),
                         principal_audit_fn);
     };
 }

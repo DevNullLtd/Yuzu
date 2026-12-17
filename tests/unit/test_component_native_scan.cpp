@@ -1,6 +1,6 @@
 /**
- * test_component_native_scan.cpp -- tests for the component_inventory `native` scan
- * (agents/plugins/component_inventory/src/component_native_scan.hpp). The scan is driven over an
+ * test_component_native_scan.cpp -- tests for the components `native` scan
+ * (agents/plugins/components/src/component_native_scan.hpp). The scan is driven over an
  * in-memory tree and a fake clock (component_fixture_tree.hpp); nothing here touches the host except
  * the one POSIX-only case at the end, which materialises a small tree under a yuzu_test_ temporary
  * directory and runs the real filesystem leg and the real parsers over it.
@@ -42,8 +42,8 @@
 #include <fstream>
 #endif
 
-using namespace yuzu::component_inventory;
-using namespace yuzu::component_inventory::fixture;
+using namespace yuzu::components;
+using namespace yuzu::components::fixture;
 using namespace std::chrono_literals;
 using yuzu::shared::StatusLevel;
 
@@ -99,7 +99,7 @@ struct FakeKv {
 } // namespace
 
 TEST_CASE("native scan: rows carry kind native and the documented fields over an in-memory tree",
-          "[runtime][component_native_scan][component_inventory]") {
+          "[runtime][component_native_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/acme/lib/libwidget.so.1.2", "x");
     tree.mtimes["/opt/acme/lib/libwidget.so.1.2"] = 1700000123;
@@ -125,7 +125,7 @@ TEST_CASE("native scan: rows carry kind native and the documented fields over an
 }
 
 TEST_CASE("native scan: the section cap, the anchor cap and the deadline end the scan with their own cause",
-          "[runtime][component_native_scan][component_inventory]") {
+          "[runtime][component_native_scan][components]") {
     int calls = 0;
     SECTION("section_rows") {
         MemTree tree;
@@ -167,10 +167,32 @@ TEST_CASE("native scan: the section cap, the anchor cap and the deadline end the
         CHECK(r.rows.size() == 1);
         CHECK(tree.total_opens == 1); // the one deadline is checked between files
     }
+    SECTION("a read that passes the deadline ends the walk: no later directory is listed") {
+        MemTree tree;
+        tree.add_file("/opt/a/libx.so.1", "x");
+        tree.add_file("/opt/z/liby.so.1", "x");
+        tree.open_step = 46s;
+        const auto r = run(tree, linux_policy(), CountingParse{&calls});
+        CHECK(r.stop == Stop::budget_time);
+        CHECK(std::ranges::find(tree.listed, "/opt/z") == tree.listed.end());
+    }
+}
+
+TEST_CASE("native scan: the budget counts from clock_start", "[runtime][component_native_scan][budget][components]") {
+    MemTree tree;
+    tree.add_file("/opt/acme/lib/libwidget.so.1.2", "x");
+    tree.list_step = 2s;
+    WalkLimits limits = native_limits();
+    limits.max_wall = 10s;
+    limits.clock_start = tree.clock - 9s;
+    int calls = 0;
+    const auto r = run(tree, linux_policy(), CountingParse{&calls}, limits);
+    CHECK(r.stop == Stop::budget_time);
+    CHECK(r.elapsed_ms >= 11000);
 }
 
 TEST_CASE("native scan: an excluded directory is not listed, is counted, and is reported on a complete scan",
-          "[runtime][component_native_scan][component_inventory]") {
+          "[runtime][component_native_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/app/libkeep.so.1", "x");
     tree.add_file("/opt/Cellar/pkg/libhidden.so.1", "x");
@@ -189,7 +211,7 @@ TEST_CASE("native scan: an excluded directory is not listed, is counted, and is 
     const auto v = scan_verdict("macos", r.stop, false, 0, 0, 0, 0, r.stats.dirs_excluded);
     CHECK(v.level == StatusLevel::supported);
     CHECK(v.complete);
-    CHECK(v.tokens == "macos:component_inventory:package_tree_skipped");
+    CHECK(v.tokens == "macos:components:package_tree_skipped");
 
     // The same tree with no policy exclusion: nothing is counted and the library is found.
     MemTree open_tree;
@@ -201,7 +223,7 @@ TEST_CASE("native scan: an excluded directory is not listed, is counted, and is 
 }
 
 TEST_CASE("native scan: not a library gives no row; an unreadable library an item-level gap; a changed file a cause",
-          "[runtime][component_native_scan][component_inventory]") {
+          "[runtime][component_native_scan][components]") {
     const auto linux_parse = [](std::string_view leaf, const ReadAt& rd, std::uint64_t size) {
         return describe_linux_file(leaf, rd, size);
     };
@@ -236,7 +258,7 @@ TEST_CASE("native scan: not a library gives no row; an unreadable library an ite
         CHECK(r.version_unreadable == 1);
         const auto v = scan_verdict("linux", r.stop, false, 0, 0, 0, r.version_unreadable);
         CHECK(v.level == StatusLevel::supported);
-        CHECK(v.tokens == "linux:component_inventory:version_unreadable");
+        CHECK(v.tokens == "linux:components:version_unreadable");
     }
     SECTION("a file changed while read records the changed cause and keeps its row") {
         MemTree tree;
@@ -260,7 +282,7 @@ TEST_CASE("native scan: not a library gives no row; an unreadable library an ite
 }
 
 TEST_CASE("native answer: the status row names `native`, an unreadable mount table walks nothing, the catch-all answers one row",
-          "[runtime][component_native_scan][answer][component_inventory]") {
+          "[runtime][component_native_scan][answer][components]") {
     int calls = 0;
     SECTION("a populated answer: the status row first, then the comp rows") {
         MemTree tree;
@@ -282,7 +304,7 @@ TEST_CASE("native answer: the status row names `native`, an unreadable mount tab
         }, native_limits(), linux_policy(), CountingParse{&calls});
         CHECK(made == 0);
         REQUIRE(a.lines.size() == 1);
-        CHECK(a.lines[0] == "status|native|constrained|linux:component_inventory:mount_table_unreadable");
+        CHECK(a.lines[0] == "status|native|constrained|linux:components:mount_table_unreadable");
         CHECK_FALSE(a.verdict.complete);
     }
     SECTION("an excluded tree rides the status row of a complete answer") {
@@ -293,14 +315,14 @@ TEST_CASE("native answer: the status row names `native`, an unreadable mount tab
         const auto a = answer_native("macos", FakeTargets{}, [&](const FakeTargets&) { return tree.ops(); },
                                      native_limits(), p, CountingParse{&calls});
         REQUIRE(a.lines.size() == 1);
-        CHECK(a.lines[0] == "status|native|supported|macos:component_inventory:package_tree_skipped");
+        CHECK(a.lines[0] == "status|native|supported|macos:components:package_tree_skipped");
     }
     SECTION("the catch-all answers one constrained row for the action that ran, and writes no heartbeat") {
         FakeCtx ctx;
-        constexpr std::string_view token = "linux:component_inventory:internal_error";
+        constexpr std::string_view token = "linux:components:internal_error";
         answer_internal_error(ctx, token, false, kNativeAction);
         REQUIRE(ctx.out.size() == 1);
-        CHECK(ctx.out[0] == "status|native|constrained|linux:component_inventory:internal_error");
+        CHECK(ctx.out[0] == "status|native|constrained|linux:components:internal_error");
         CHECK(ctx.status == YUZU_RESULT_STATUS_CONSTRAINED);
         CHECK(ctx.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
         CHECK(ctx.provenance == token);
@@ -309,7 +331,7 @@ TEST_CASE("native answer: the status row names `native`, an unreadable mount tab
         FakeCtx scan_ctx;
         answer_internal_error(scan_ctx, token, false);
         REQUIRE(scan_ctx.out.size() == 1);
-        CHECK(scan_ctx.out[0] == "status|scan|constrained|linux:component_inventory:internal_error");
+        CHECK(scan_ctx.out[0] == "status|java|constrained|linux:components:internal_error");
     }
     SECTION("emit_answer with no heartbeat context writes the rows and the typed result only") {
         MemTree tree;
@@ -406,7 +428,7 @@ bool either_candidate(std::string_view leaf) {
 } // namespace
 
 TEST_CASE("native scan: through the real POSIX leg and the real parsers over a materialised tree",
-          "[runtime][component_native_scan][posix][component_inventory]") {
+          "[runtime][component_native_scan][posix][components]") {
     TempTree tmp;
     tmp.write("app/lib/libssl.so.3.0.13", minimal_elf64("libssl.so.3"));
     tmp.write("app/lib/libplain.so", minimal_elf64("libplain.so.7"));
@@ -455,7 +477,7 @@ TEST_CASE("native scan: through the real POSIX leg and the real parsers over a m
 }
 
 TEST_CASE("native scan: the deadline holds inside a parse, and a hostile SONAME reaches a row sanitised",
-          "[runtime][component_native_scan][posix][component_inventory]") {
+          "[runtime][component_native_scan][posix][components]") {
     SECTION("a read after the deadline answers nullopt: the library is a name-only row, unreadable") {
         MemTree tree;
         tree.add_file("/opt/app/libx.so", minimal_elf64("libx.so.7"));
@@ -514,7 +536,7 @@ TEST_CASE("native scan: the deadline holds inside a parse, and a hostile SONAME 
     }
 }
 
-TEST_CASE("native legs: the roots and the excluded trees per OS", "[runtime][component_native_scan][posix][component_inventory]") {
+TEST_CASE("native legs: the roots and the excluded trees per OS", "[runtime][component_native_scan][posix][components]") {
 #if defined(__APPLE__)
     CHECK(native_candidate_roots() == std::vector<std::string>{"/Applications", "/usr/local", "/opt/homebrew"});
     CHECK(native_excluded_dirs() == std::vector<std::string>{"/usr/local/Cellar", "/opt/homebrew/Cellar"});
@@ -530,3 +552,21 @@ TEST_CASE("native legs: the roots and the excluded trees per OS", "[runtime][com
     }
 }
 #endif
+
+TEST_CASE("native scan: the text of the rows is bounded, and the bound is its own cause",
+          "[runtime][component_native_scan][components]") {
+    MemTree tree;
+    int calls = 0;
+    for (int i = 0; i < 8; ++i)
+        tree.add_file("/opt/app" + std::to_string(i) + "/libx.so.1", "x");
+    const auto all = run(tree, linux_policy(), CountingParse{&calls});
+    REQUIRE(all.rows.size() == 8);
+    const std::size_t line = format_component_row(all.rows[0]).size() + 1;
+
+    WalkLimits limits = native_limits();
+    limits.max_row_bytes = 3 * line + line / 2;
+    const auto r = run(tree, linux_policy(), CountingParse{&calls}, limits);
+
+    CHECK(r.stop == Stop::budget_row_bytes);
+    CHECK(r.rows.size() == 3);
+}

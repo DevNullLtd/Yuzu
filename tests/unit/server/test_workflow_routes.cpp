@@ -23,6 +23,7 @@
 #include "execution_event_bus.hpp"
 #include "stream_budget.hpp"
 #include "execution_tracker.hpp"
+#include "instruction_authority.hpp" // restricted_binding_refusal
 #include "instruction_param_schema.hpp" // ParamValidatorCache (Deps injection)
 #include "instruction_schema_test_util.hpp"
 #include "instruction_referrers.hpp"
@@ -43,6 +44,7 @@
 #include "test_principal_lock_gate.hpp" // SqlFault: a REAL table moved aside in the throwaway DB
 #include "test_instruction_store_faults.hpp" // WriteFault: every write to one table fails
 #include "test_route_sink.hpp"
+#include "test_stream_authority_api_helpers.hpp" // #7815: inert stream authority seam
 #include "test_response_execution_authz_pg_helper.hpp"
 #include "workflow_api_local.hpp" // ADR-0031 WS-A4 (eighth family): make_local_workflow_api
 #include "workflow_engine.hpp"
@@ -187,6 +189,9 @@ struct ExecHarness {
     /// `wire_authorize_instruction`; left unwired (the default) the route refuses a pack whose
     /// fragment names an instruction, as production does without the closure.
     yuzu::server::AuthorizeInstructionFn authorize_instruction_fn;
+    /// #9402: the binding decision a pack's Policy document asks, set by a test after
+    /// construction. Wired with the authoriser; the default admits.
+    yuzu::server::PolicyBindingRefusalFn policy_binding_refusal_fn;
 
     fs::path instr_db, wf_db;
     std::unique_ptr<ExecutionTracker> tracker;
@@ -513,7 +518,11 @@ struct ExecHarness {
                 res.status = 403;
                 return {false, yuzu::server::authz::deny_all()};
             }
-            return {true, fleet_read_scope};
+            auth::Session s; // the session `auth_fn` above resolves
+            s.username = "tester";
+            s.role = auth::Role::admin;
+            s.token_scope_service = mock_token_scope_service;
+            return {true, fleet_read_scope, s};
         };
         if (fleet_read_override)
             fleet_read_fn = std::move(fleet_read_override);
@@ -643,6 +652,9 @@ struct ExecHarness {
         // nullptr but is still registered, which is the qe-S1 path.
         wf_deps.execution_event_bus = event_bus.get();
         wf_deps.stream_budget = stream_budget; // ADR-0034 admission (nullptr = unmetered)
+        // #7815: a null seam answers 503 at attach; an inert one never rechecks inside a test.
+        // The unwired case is pinned in test_stream_executions_sse.cpp.
+        wf_deps.stream_authority_api = yuzu::test::inert_stream_authority_api();
         wf_deps.draining = [this] { return draining && draining(); };
         wf_deps.workflow_run_budget = workflow_run_budget_arg;
         wf_deps.metrics = &metrics;            // #2500 targeting-refusal counter
@@ -658,6 +670,13 @@ struct ExecHarness {
                 unset.status = 503;
                 unset.message = "test authoriser not set";
                 return unset;
+            };
+            wf_deps.policy_binding_refusal_fn =
+                [this](const httplib::Request& req,
+                       const std::string& pairs) -> std::optional<yuzu::server::InstructionAuthority> {
+                if (policy_binding_refusal_fn)
+                    return policy_binding_refusal_fn(req, pairs);
+                return std::nullopt;
             };
         }
         routes.register_routes(sink, std::move(wf_deps));
@@ -9190,6 +9209,144 @@ const ExecHarness::AuditCall* find_audit(const std::vector<ExecHarness::AuditCal
 }
 
 } // namespace
+
+// ── #9402: a pack's Policy document is asked the Forensics:Read decision before it is stored ─────
+namespace {
+
+// A pack of one Policy document that uses a stored fragment whose snapshot names `plugin.action`.
+struct PackPolicyOnFragment {
+    std::string fragment_id;
+    std::string yaml;
+};
+
+PackPolicyOnFragment pack_policy_on_fragment(PolicyStore& policies, const std::string& plugin,
+                                             const std::string& action) {
+    const nlohmann::json pairs = {{"pre.existing", {{"plugin", plugin}, {"action", action}}}};
+    auto fid = policies.create_fragment(fragment_naming("pre.existing", "pack-pol-frag"), pairs.dump(),
+                                        "test-approver");
+    REQUIRE(fid.has_value());
+    return {*fid,
+            "apiVersion: yuzu.io/v1alpha1\nkind: ProductPack\nname: pack-policy-only\nversion: 1.0.0\n"
+            "description: pack containing one policy\n---\n" +
+                policy_using(*fid)};
+}
+
+size_t stored_policies(PolicyStore& policies) {
+    auto all = policies.query_policies();
+    REQUIRE(all.has_value());
+    return all->size();
+}
+
+const yuzu::server::ForensicsVisibility kBindDenied{yuzu::server::authz::deny_all()};
+const yuzu::server::ForensicsVisibility kBindUnavailable{
+    std::unexpected(yuzu::server::ForensicsUnknown::RbacUnavailable)};
+
+} // namespace
+
+TEST_CASE("POST /api/product-packs (#9402): a Policy document on a restricted fragment is refused 403 for a "
+          "principal without Forensics:Read, audited, and nothing is stored",
+          "[pg][workflow][product_pack][authoring]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    const auto pack = pack_policy_on_fragment(policies, "certificates", "discover");
+    std::string seen;
+    h.policy_binding_refusal_fn =
+        [&](const httplib::Request&, const std::string& pairs) -> std::optional<yuzu::server::InstructionAuthority> {
+        seen = pairs;
+        return yuzu::server::restricted_binding_refusal(&yuzu::server::test::forensics_plugin_set(),
+                                                        pairs, [] { return kBindDenied; });
+    };
+    auto res = h.sink.Post("/api/product-packs", pack.yaml, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("Forensics:Read") != std::string::npos);
+    CHECK(res->body.find("authz_denied") == std::string::npos); // the marker is never shown
+    CHECK(seen.find("certificates") != std::string::npos);     // the stored snapshot
+    CHECK(stored_policies(policies) == 0);
+    const auto* row = find_audit(h.audit_calls, "policy.create");
+    REQUIRE(row != nullptr);
+    CHECK(row->result == "denied");
+    CHECK(row->detail ==
+          "reason=instruction_not_authorized dispatch_reason=forensics_read_required source=product_pack");
+}
+
+TEST_CASE("POST /api/product-packs (#9402): a Forensics:Read answer that could not be had is a retryable 503, "
+          "audited as an error",
+          "[pg][workflow][product_pack][authoring][outage]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    const auto pack = pack_policy_on_fragment(policies, "certificates", "discover");
+    h.policy_binding_refusal_fn = [](const httplib::Request&, const std::string& pairs) {
+        return yuzu::server::restricted_binding_refusal(&yuzu::server::test::forensics_plugin_set(),
+                                                        pairs, [] { return kBindUnavailable; });
+    };
+    auto res = h.sink.Post("/api/product-packs", pack.yaml, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(nlohmann::json::parse(res->body).at("error").at("retry_after_ms") == 5000);
+    CHECK(stored_policies(policies) == 0);
+    const auto* row = find_audit(h.audit_calls, "policy.create");
+    REQUIRE(row != nullptr);
+    CHECK(row->result == "error");
+    CHECK(row->detail.find("reason=authorization_unavailable") != std::string::npos);
+}
+
+TEST_CASE("POST /api/product-packs (#9402): with no binding decision wired, a Policy document on a fragment "
+          "that has a snapshot is refused 503 and nothing is stored",
+          "[pg][workflow][product_pack][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore policies{pool};
+    REQUIRE(policies.is_open());
+    ExecHarness h(pool, true, nullptr, true, false, true, /*with_product_pack_store=*/true, {}, {},
+                  false, {}, {}, {}, {}, {}, &policies, false,
+                  /*wire_authorize_instruction=*/false);
+    define_pre_existing(h);
+    const auto pack = pack_policy_on_fragment(policies, "shellexec", "run");
+    auto res = h.sink.Post("/api/product-packs", pack.yaml, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(stored_policies(policies) == 0);
+    const auto* row = find_audit(h.audit_calls, "policy.create");
+    REQUIRE(row != nullptr);
+    CHECK(row->detail.find("reason=authorize_unwired") != std::string::npos);
+}
+
+TEST_CASE("POST /api/product-packs (#9402): a Policy document on an unknown fragment is a 400 as the store "
+          "words it, nothing is stored and the binding decision is not asked",
+          "[pg][workflow][product_pack][authoring]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    bool asked = false;
+    h.policy_binding_refusal_fn =
+        [&](const httplib::Request&, const std::string&) -> std::optional<yuzu::server::InstructionAuthority> {
+        asked = true;
+        return std::nullopt;
+    };
+    const std::string yaml =
+        "apiVersion: yuzu.io/v1alpha1\nkind: ProductPack\nname: pack-policy-only\nversion: 1.0.0\n"
+        "description: pack containing one policy\n---\n" +
+        policy_using("no-such-fragment");
+    auto res = h.sink.Post("/api/product-packs", yaml, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(res->body.find("fragment 'no-such-fragment' not found") != std::string::npos);
+    CHECK_FALSE(asked);
+    CHECK(stored_policies(policies) == 0);
+    CHECK(find_audit(h.audit_calls, "policy.create") == nullptr); // a validation failure leaves no row
+}
+
+TEST_CASE("POST /api/product-packs (#9402): an admitted principal installs the Policy document",
+          "[pg][workflow][product_pack][authoring]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    const auto pack = pack_policy_on_fragment(policies, "certificates", "discover");
+    h.policy_binding_refusal_fn = [](const httplib::Request&, const std::string& pairs) {
+        return yuzu::server::restricted_binding_refusal(
+            &yuzu::server::test::forensics_plugin_set(), pairs,
+            [] { return yuzu::server::ForensicsVisibility{std::nullopt}; });
+    };
+    auto res = h.sink.Post("/api/product-packs", pack.yaml, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    CHECK(stored_policies(policies) == 1);
+}
 
 TEST_CASE("POST /api/product-packs (WP06 F4, C-1): an authoriser that cannot answer is an error in "
           "the audit, never a denial, and the 503 carries a retry hint",

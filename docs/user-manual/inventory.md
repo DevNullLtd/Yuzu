@@ -526,9 +526,9 @@ cadences.
   installed-software inventory. Deploy-time opt-out; not a server-side runtime
   toggle. It does not gate the operator `list`/`query`/`list_per_user` actions.
 
-### Java components (`component_inventory`)
+### Java components (`components`)
 
-The `component_inventory` plugin's `scan` action (instruction `crossplatform.components.scan`) lists
+The `components` plugin's `java` action (instruction `crossplatform.components.java`) lists
 software that no package manager owns: Java archives (`.jar`, `.war`, `.ear`) found in application
 trees, and the libraries nested one level inside them (`BOOT-INF/lib/`, `WEB-INF/lib/` or `lib/`).
 It reads the archive files themselves in-process; no process is started and no nested archive is
@@ -563,25 +563,47 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   version, when its file name has no version (`app.jar`, `ROOT.war`); a name that carries a version
   keeps it (`myapp-2.0.jar` is not affected) unless the archive's value sits in the name.
   A nested row, and an archive with no pom or manifest, take the file name's word.
-- **Bounds.** One scan stops at 400,000 directory entries or 45 seconds, reads at most 32
-  directory levels, 50,000 entries per directory, 3,000 rows per application folder under each root and 20,000 rows
-  in all, and reads at most a 16 MiB archive directory and 64 KiB per version entry.
+- **Bounds.** One call is one slice. It walks depth first with the shared ordered walker, so the
+  same tree always gives the same order, and it stops at 2,000,000 directory entries or 43 seconds
+  of walking in a 45 second slice. It reads at most 32 directory levels, 50,000 names a page of a
+  directory listing, 3,000 rows per application folder under each root, 20,000 rows and 8 MiB of
+  row text in all, and at most a 16 MiB archive directory and 64 KiB per version entry.
+- **Carrying on and narrowing.** A slice that stops at its time or entry bound ends at its position:
+  the status row reads `constrained` with `slice_end` and a `cursor|<token>` row follows. Send that
+  token back as the `cursor` parameter and the next call continues from the same place (a token
+  is bound to the call that issued it and to this agent process, and a refused one answers
+  `bad_cursor` before any directory is listed or file opened). The optional `root` parameter names one directory to walk
+  in place of the standard roots; a refused root answers one cause (`root_invalid`, `root_refused`,
+  `root_link`, `root_not_found`, `root_not_directory` or `root_unreadable`) with no rows. A `root` reaches
+  any directory the agent can read, per-user install locations included, and the answer discloses what
+  it names: a `gap` row names a directory that could not be read, and the refusal causes show whether
+  a path exists, is a directory and is readable. One walk
+  runs on a device at a time (`walk_in_progress`), and a busy device answers `device_busy`. A slice
+  the device's load ends after it began keeps its rows and answers `device_busy` beside them, with a
+  `cursor|<token>` row to send back. The
+  places the walk could not read are listed as `gap|<path>|<cause>` rows, followed by a
+  `coverage|<complete|partial>|...` row. The plugin README ("The walk", "The operator root",
+  "Slices and the cursor") gives the rows and tokens in full.
 - **When the list may be incomplete.** The status row reads `constrained` when any bound was
-  reached (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`), a directory
-  could not be listed (`dir_unreadable`) or was cut at its cap (`dir_truncated`), an archive could
+  reached (`slice_end`, `device_busy`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
+  `budget_row_bytes`), a directory could not be listed (`dir_unreadable`), was cut at its cap
+  (`dir_truncated`), was too large for the walk's memory bound (`memory_cap`), was replaced while it
+  was read (`dir_changed`) or lies on another device than an operator root (`other_device`), an archive could
   not be enumerated or changed while it was read (`archive_unenumerated`, `archive_changed`), or the
   mount table could not be read so nothing was walked (`mount_table_unreadable`; on Windows, where
   there is no mount table, a Program Files location could not be named or is not a walkable
   directory, or a drive's type could not be told). Each token is
-  prefixed `<os>:component_inventory:`. The rows already read are still returned, but when time
+  prefixed `<os>:components:`. The rows already read are still returned, but when time
   runs out archives not yet read give no rows, and a walk that used the whole budget returns none.
   Only `supported` means the scan finished: no bound was reached and every directory and archive
   it opened was read in full.
-- **Reading `budget_entries`.** The 400,000-entry budget is shared by every root, which is why the
-  roots are walked cheapest first. A host whose early roots use it all (a Mac with many large
-  applications under `/Applications`, which is walked last on macOS) answers `constrained` with
-  `budget_entries` and the later roots are not walked, so read the list as the part of the host
-  reached, not as everything. Re-running gives the same answer.
+- **Reading `slice_end`.** The 2,000,000-entry budget and the 43 seconds are shared by every root
+  in one slice, which is why the roots are walked cheapest first. A host whose early roots use the
+  slice (a Mac with many large applications under `/Applications`, which is walked last on macOS)
+  answers `constrained` with `slice_end` and a `cursor` row, and the later roots wait for the next
+  call. Read a list without its last slice as the part of the host reached, not as everything.
+  `budget_time` is a pass that was given up (a slice that moved nothing, a directory replaced on
+  every slice, or a position too long for a token); start it again later.
 - **Reported without blocking the answer.** On a `supported` answer, a root dropped because it is a
   link (`root_link_skipped`), a link met inside a tree (`link_skipped`: the scan follows no link, so
   the link is neither entered nor listed), a root or directory on a network mount that was passed
@@ -592,20 +614,23 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   Windows Overlay Filter) is counted in `link_skipped` and not read. A `constrained` answer names its one cause only. A missing root is
   skipped silently on Linux and macOS. On Windows the answer is `constrained`: `mount_table_unreadable`
   when the Program Files directories cannot be named, `dir_unreadable` when a named root cannot be listed.
-- **What to do about a token.** Terminal (a repeat gives the same answer): `budget_entries`,
+- **What to do about a token.** Terminal (a repeat gives the same answer):
   `section_rows`, `anchor_rows`, `depth`, `dir_truncated`, and `archive_unenumerated` for that
-  archive. Retryable: `budget_time` (run again off-peak), `archive_changed`,
-  `mount_table_unreadable`, `dir_unreadable` (after checking what the agent account may read) and
-  `internal_error` (retry once, then report). The informational tokens need no action.
+  archive. Continue: `slice_end`, or `device_busy` when a `cursor` row comes with it (send the `cursor` row back). Retryable: `budget_time` (run again
+  off-peak), `archive_changed`, `dir_changed`, `mount_table_unreadable`, `dir_unreadable` (after
+  checking what the agent account may read), `walk_in_progress`, `device_busy` and `internal_error`
+  (retry once, then report). Fix the call: `bad_cursor` (start without a cursor) and the `root_*`
+  causes. Narrow the call: `memory_cap`, `budget_row_bytes` (name a smaller `root`), `other_device`.
+  The informational tokens need no action.
 - **Who can run it, and what it costs.** The roles that may run instructions on a device
   (`endpoint-admin`, `endpoint-operator`) with the `Inventory` read grant; the result is an
   ordinary instruction result, read over the responses API like any other. A scan is a live read
-  made when the instruction runs, and it can take up to 45 seconds and 400,000 directory entries
-  on one device. It cannot be cancelled once started: the budget is checked between directories and
+  made when the instruction runs, and one slice can take up to 45 seconds and 2,000,000 directory
+  entries on one device. It cannot be cancelled once started: the budget is checked between directories and
   between archives, so one blocked read is not interrupted. On the packaged Linux unit the agent
   holds `CAP_DAC_READ_SEARCH`, so permission-restricted directories are readable there and
   `dir_unreadable` is rare.
-- **Switching it off.** The kill switch (`PUT /api/v1/plugin-config/component_inventory/kill-switch?action=scan`)
+- **Switching it off.** The kill switch (`PUT /api/v1/plugin-config/components/kill-switch?action=java`)
   turns the action off, and with it Java archives in the daily
   collection. The plugin-wide switch, or a switch on the `sweep` action, stops the whole daily
   component collection on every device; see "How to opt out" in
@@ -617,30 +642,30 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   the daily software sync, one walk for all kinds, and appear in the software inventory views
   (`GET /api/v1/inventory/software/components`). See [The Daily Sync](daily-sync.md#components-in-the-daily-sync).
 - **When the walk stops at a limit.** The daily collection holds its bounds per collection, for all
-  kinds together, with the 45 seconds and 400,000 directory entries of one cycle. When a walk stops
-  at a limit, the rows it did not reach this time are **removed** from that device's list (all of a
+  kinds together: the sync collects over at most 8 slices and 6 minutes, each slice of at most 45
+  seconds and 2,000,000 directory entries. When a pass stops before it reached everything, the rows it did not reach this time are **removed** from that device's list (all of a
   kind's rows when it reached none), and they return when a later walk reaches them. One shared
   budget for all kinds makes this more frequent on large hosts. The device reads `unconfirmed`,
   never `current`, and is listed by the coverage filter of the hosts route; absence from a
   component search is not proof for it.
 
-### Native libraries (`component_inventory`, `native`)
+### Native libraries (`components`, `native`)
 
-The `component_inventory` plugin's `native` action (instruction `crossplatform.components.native`)
+The `components` plugin's `native` action (instruction `crossplatform.components.native`)
 lists the versioned shared libraries shipped inside applications: ELF `.so` files on Linux,
 Mach-O `.dylib` files on macOS and PE `.dll` files on Windows. It reads each library's header in-process;
 no process is started.
 **It is on by default**, on demand and in the daily collection, and an operator can switch it off
 (below).
 
-- **Switching it off.** `PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native`
+- **Switching it off.** `PUT /api/v1/plugin-config/components/kill-switch?action=native`
   with `enabled` false in the body refuses the action and stops native libraries in the daily
   collection: the kind is not walked and its rows leave each device's list at its next report. The
-  row is separate from `scan`, which stays on. No `component_inventory.native` row exists unless an
+  row is separate from `java`, which stays on. No `components.native` row exists unless an
   operator sets one, and a switch an operator set is kept (see [Upgrading](upgrading.md)).
 - **Where.** Linux: `/opt` and `/usr/local/lib`. macOS: `/Applications`, `/usr/local` and
   `/opt/homebrew`. Windows: `Program Files` and `Program Files (x86)` on fixed local drives, the same
-  roots as `scan` (declared `supported` on the measured scope, one host, Windows 11 build 26200, an elevated administrator session; it answers `constrained` at the 5,000-row cap or when a directory is refused). The
+  roots as `java` (declared `supported` on the measured scope, one host, Windows 11 build 26200, an elevated administrator session; it answers `constrained` at the 5,000-row cap or when a directory is refused). The
   package manager's own trees are not read: on Linux `/usr/lib` and the other system library
   directories are not roots, on macOS the Homebrew Cellar trees (`/usr/local/Cellar`,
   `/opt/homebrew/Cellar`) are not entered, and on Windows `WindowsApps` under each root is not
@@ -662,8 +687,9 @@ no process is started.
   `unreadable`; that is a gap in one row and does not make the scan incomplete. A file whose name
   looks like a library but whose header says it is not one is not listed, even when the rest of it
   is damaged.
-- **Bounds.** The scan's (400,000 directory entries, 45 seconds, 32 levels, 50,000 entries per
-  directory, 3,000 rows per application folder) with 5,000 rows in all. A file that matches by name
+- **Bounds.** The slice bounds of `java` (2,000,000 directory entries, 43 seconds of walking in a
+  45 second slice, 8 MiB of row text, 32 levels, 50,000 names a page, 3,000 rows per application
+  folder) with 5,000 rows in all. `native` takes the same `root` and `cursor` parameters. A file that matches by name
   counts toward those row caps even when it gives no row. Per library, at most 128
   ELF program headers, 4,096 dynamic entries, a 255-byte name, 16 fat slices and 1,024 load
   commands in 512 KiB, and for a PE 96 sections, 4,096 resource directory entries, 256 KiB of
@@ -671,32 +697,32 @@ no process is started.
   never a partial answer. A universal Mach-O file is read through its first slice that has no error and is a
   dynamic library.
 - **When the list may be incomplete.** The status row reads `constrained` for the same causes as
-  `scan` (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`, `dir_unreadable`,
-  `dir_truncated`, `mount_table_unreadable`), and `archive_changed` when a library changed or
+  `java` (`slice_end`, `device_busy`, `budget_time`, `section_rows`, `anchor_rows`, `depth`, `dir_unreadable`,
+  `dir_truncated`, `memory_cap`, `dir_changed`, `other_device`, `mount_table_unreadable`), and `archive_changed` when a library changed or
   vanished while it was read. On a `supported` answer, the package-owned trees the scan did not
   enter (the Homebrew Cellar trees on macOS, `WindowsApps` on Windows) are named by the informational
-  token `package_tree_skipped`, beside the `scan` tokens.
-  A Mac with very large application bundles can use the whole entry budget in `/Applications`, so
-  read a `budget_entries` answer as the part of the host reached.
-- **What it costs, and who can run it.** The same roles and `Inventory` read grant as `scan`; a live
-  read of up to 45 seconds on one device that cannot be cancelled once started. `native` publishes
+  token `package_tree_skipped`, beside the `java` tokens.
+  A Mac with very large application bundles can use a whole slice in `/Applications`, so
+  read a `slice_end` or `device_busy` answer as the part of the host reached and send its `cursor` row back.
+- **What it costs, and who can run it.** The same roles and `Inventory` read grant as `java`; a live
+  read of up to 45 seconds a slice on one device that cannot be cancelled once started. `native` publishes
   no heartbeat cost counters.
 - **When it runs.** On demand, as an instruction, and with the daily sync (one walk for all
   kinds, see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)). A native walk that
   stops at a limit removes the rows it did not reach, as described for Java above.
 
-### Python distributions and Node packages (`component_inventory`, `python` and `node`)
+### Python distributions and Node packages (`components`, `python` and `node`)
 
-The `component_inventory` plugin's `python` action (instruction `crossplatform.components.python`)
+The `components` plugin's `python` action (instruction `crossplatform.components.python`)
 lists installed Python distributions, and its `node` action (instruction
 `crossplatform.components.node`) lists installed Node packages. Both read each package's metadata
 file in-process; no process is started, no `python` or `node` is run and no script is run. Unlike
 `native`, **both are switched on from the start**: there is no kill-switch row to lift.
 
 - **Switching it off.** Either action can be turned off with the kill switch:
-  `PUT /api/v1/plugin-config/component_inventory/kill-switch?action=python` (or `?action=node`)
+  `PUT /api/v1/plugin-config/components/kill-switch?action=python` (or `?action=node`)
   with the JSON body `{"enabled": false}` and an optional `reason`. The row is separate for each
-  action and from `scan` and `native`.
+  action and from `java` and `native`.
 - **Where.** Linux and macOS only, in machine-wide locations only, walked in this order. `python`
   on Linux: each `python3` or `python3.<digits>` directory in `/usr/local/lib`, then `/opt`; on
   macOS: `/Library/Frameworks/Python.framework/Versions`, then each `python3.<digits>` directory in
@@ -720,21 +746,22 @@ file in-process; no process is started, no `python` or `node` is run and no scri
   one that is not a JSON object or nests too deeply, is still listed from its directory name with
   `version_source` `unreadable`. An unreadable metadata file is a gap in one row and does not make
   the scan incomplete.
-- **Bounds.** The scan's (400,000 directory entries, 45 seconds, 3,000 rows per application folder)
-  with 20,000 rows in all. `python` walks to a depth of 8; `node` nests at most 8 levels of
+- **Bounds.** The slice bounds of `java` (2,000,000 directory entries, 43 seconds of walking in a
+  45 second slice, 8 MiB of row text, 3,000 rows per application folder) with 20,000 rows in all;
+  both take the same `root` and `cursor` parameters. `python` walks to a depth of 8; `node` nests at most 8 levels of
   `node_modules`. Inside `site-packages` and `dist-packages` only the `.dist-info` and `.egg-info`
   directories are listed, and for `node` nothing below a package other than its own `node_modules`
   is listed, so an installed package's source tree is never walked; that is by design, not a gap,
   and the count of directories passed over is logged by the plugin at info level, not put on the
   status row.
 - **When the list may be incomplete.** The status row reads `constrained` and names one cause: a
-  bound that was reached (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
-  `dir_truncated`), a directory or the mount table that could not be read (`dir_unreadable`,
-  `mount_table_unreadable`), `archive_changed` when a metadata file's size or modification time
+  bound that was reached (`slice_end`, `device_busy`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
+  `budget_row_bytes`, `dir_truncated`, `memory_cap`), a directory or the mount table that could not
+  be read (`dir_unreadable`, `dir_changed`, `other_device`, `mount_table_unreadable`), `archive_changed` when a metadata file's size or modification time
   changed while it was read, or `internal_error`. `supported` with no rows means none was found at
   those roots, not that none is installed.
-- **What it costs, and who can run it.** The same roles and `Inventory` read grant as `scan`; a live
-  read of up to 45 seconds on one device that cannot be cancelled once started. `python` and `node`
+- **What it costs, and who can run it.** The same roles and `Inventory` read grant as `java`; a live
+  read of up to 45 seconds a slice on one device that cannot be cancelled once started. `python` and `node`
   publish no heartbeat cost counters.
 - **When it runs.** On demand, as an instruction, and with the daily sync (one walk for all kinds,
   see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)); the rows appear in the
@@ -810,7 +837,7 @@ server does not hold, an added row has the key of a held row, the result
 does not match, or the facet would hold more than the per-call record cap (20,000), the section is
 undone on its own (the other sections of the report apply) and asked for again in full, which
 repairs a delta that went out of step. The
-`component_inventory` section is stored the same way, per device, as the current list of
+`components` section is stored the same way, per device, as the current list of
 components found (`full` replaces the list, `delta` changes it, an empty `full` clears it). A
 component section that names one kind and path twice (two components of one kind with an empty
 path, for example) is answered the same way, but the full section the agent sends in answer
@@ -1050,9 +1077,10 @@ workers, gated SOLELY by `AuthRoutes::require_fleet_read` (#3290 Phase 2):
   out-of-scope devices within the scanned window(s), a bounded and audited signal that
   out-of-scope matches exist. A page there can be empty with a non-null `next_cursor`: keep
   paging until it is `null`. This is distinct from the generic
-  `query_inventory` / `get_agent_inventory` tools, which read a *separate*
-  generic blob store on `Infrastructure:Read` and do **not** surface this typed
-  software data.
+  `query_inventory` / `list_inventory_tables` / `get_agent_inventory` tools, which
+  read a *separate* generic blob store on `Inventory:Read` (also through the
+  fleet-read check, so a management-group-confined caller reads only its own
+  devices) and do **not** surface this typed software data.
 - **On store degradation (authoritative reads, ADR-0016 §7):** if the Postgres
   store cannot be read (pool-acquire timeout or query error), the tool returns a
   JSON-RPC error (`kInternalError`) rather than an empty result. Treat any error
@@ -1191,6 +1219,20 @@ same class as the `install_id` churn noted for a concurrent resync). A continuat
 a position count, so a long run of out-of-scope rows costs proportionally more to resume, and
 a statement timeout there degrades the page to a 503 (tracked in #5698). A continuation that would pass over more than 100 000 out-of-scope rows since the last row served is refused (the dashboard shows the same text as a notice) (`cursor refused: more than 100000 rows outside the caller's scope were passed since the last row served; narrow the filter (name, version or agent_id) and restart from the first page, or page with a scope of at most 10000 devices`): in page mode that is 25 consecutive empty pages of the maximum size, and an export, which reads up to 10 000 rows per request, reaches it after a few continuations. The limit is checked when a cursor is presented, so a `next_cursor` the server handed out can itself be refused on use; narrow the filter and restart from the first page, or page with a scope of at most 10 000 devices. Keep paging until
 `next_cursor` is `null`.
+
+### Generic inventory blobs, and why the store is usually empty
+
+The generic blob store (`InventoryStore`) holds one stored JSON text per device and source for sources that have no typed store of their own. It is read by `GET /api/v1/inventory/tables`, `GET /api/v1/inventory/{agent_id}/{plugin}`, `POST /api/v1/inventory/query` and `/evaluate`, the legacy `/api/inventory/*` routes, the MCP tools `query_inventory`, `list_inventory_tables` and `get_agent_inventory`, and the `from-inventory-query` result-set producer.
+
+Confinement of these reads to a caller's own devices applies only while RBAC enforcement is on (it is off by default); with it off, every authenticated non-engine caller reads unconfined. A service-scoped token is refused in both states.
+
+**On a stock deployment this store is empty, and an empty answer from those reads is normal, not a fault.** The agent's daily sync registers five sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing` and `app_usage`), and every one of them is a typed source that is skipped by this store. The only writer of the generic store is the gateway-proxied inventory report (`ProxyInventory`), and it stores only a report key that is not a typed source (the direct `ReportInventory` path has no generic write). So rows appear only when a source outside the typed set reports through a gateway. Typed software data is read through the software routes and `query_installed_software`, not these.
+
+Reads of this store are confined to the caller's own devices (the scope is applied inside the query, on every page and before `limit`), the MCP tools are gated on `Inventory:Read`, and a row whose stored text nests deeper than the shared depth bound is left out of a read and counted (see Troubleshooting below).
+
+**Per-device limit on the fleet-wide reads.** In `POST /api/v1/inventory/evaluate` and in a result set created from an inventory query, a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole and named in the response (`excluded_agents`, at most 100, and `excluded_agent_count`). The limits are fixed; there is no server flag. Left-out devices also count in the new result set's `agents_unanswered`, so it reads `partial`: all of them with no `parent_id`, only the members of the parent with one (all of them when more than 100 were left out). A device whose `version_gte` or `version_lte` value could not be compared, and that no condition matched, counts in `agents_unanswered` the same way; `POST /api/v1/inventory/evaluate` reports their number as `results_unjudged_by_version`. Running the query again clears this only once the device reports a comparable version; to use such a set under `NOT`, match the other cohort positively, set `combine` to `any` and add an `==` or `contains` condition for the suffix forms (those devices then join the set whatever their version; with the default `all` the extra condition does not help), or have the endpoint report a plain dotted version. `excluded_agents` and `excluded_agent_count` in the response are those of the read, which is made before `conditions` and `parent_id` apply. This read limit refuses and deletes nothing, and the paged reads return the device's rows. The limit stops one device from filling the read budget, not several together. See "Generic inventory per-device read limit" in the server administration guide.
+
+**Sources per device.** Ingest refuses a new generic source name from a device that already holds 1,000 (entries written at the same moment can pass that by the number in flight). The refused entry is dropped and counted (`reason="source_limit"`); a name already held is still written.
 
 ### Exporting the installed-software inventory
 
@@ -1437,7 +1479,12 @@ place, **Hardware** and **Software**, each its own page:
     classification, authorization, the destructive gate, and audit all apply exactly as
     they do for every other caller of that route. Viewing the catalogue needs
     `Inventory:Read`; without `Execution:Execute` for the device you see an honest note
-    instead of a form that would only fail on submit. Audited as `hardware.actions.view`
+    instead of a form that would only fail on submit. Parameters taken from instruction
+    definitions are shown only to a caller with a global `InstructionDefinition:Read` grant
+    (a management-group role does not count; with RBAC off, a user with no role assignment
+    does not have it either). Anyone else gets forms built from the plugin's own documented
+    inputs, and the tab says that the definition details are not shown.
+    Audited as `hardware.actions.view`
     (the catalogue was viewed) and `hardware.action.result` (a dispatched action's
     result reached a terminal state — rendered, empty, failed, or timed out; the verb
     records that the *result view* was shown to the operator, not whether the
@@ -1473,6 +1520,39 @@ place, **Hardware** and **Software**, each its own page:
     The `hardware.action.result` audit row for a timed-out poll (`phase=4`) looks the same
     for a slow action and for an unbound poll. After an upgrade, if results never appear,
     confirm that every server replica runs this build.
+
+    **Parameter fields.** A dropdown starts blank unless its default is one of its choices. A
+    blank choice is not sent, and Run refuses a required field left blank, typed or dropdown
+    (unless blank is one of the dropdown's choices), a number field holding text that is not
+    a number, and an integer field holding anything but a whole number (such as `1e1` or `1.5`).
+
+    **Actions with several instruction definitions.** When the enabled definitions for one action
+    disagree on parameters (names, types, required, default or enum), the form on the Actions tab,
+    and the REST and MCP lists, show the plugin's own documented inputs instead of any one
+    definition's. A definition that stores no parameter schema is not compared. In those
+    documented inputs, each of default, description and choices is kept only where the plugin's
+    definitions agree on it (a dropped description is empty); an input is marked required only if
+    all of them require it, and one that only some declare has no default. Among the built-in
+    definitions this applies to `echo.sql`, `filesystem.get_version_info`, `filesystem.replace`
+    and `windows_updates.patch_connectivity`. On the Actions tab, a plugin with more than 500
+    enabled definitions uses the built-in documentation, as do the plugins after it.
+
+    **The action list over REST and MCP.** `GET /api/v1/hardware/{id}/actions`
+    ([REST API](rest-api.md)) and the MCP tool `list_device_actions` ([MCP](mcp.md)) return the
+    action list without the dashboard. Unlike the tab, both also list the firewall containment
+    actions while the containment controls are hidden. Both need `Inventory:Read` and
+    `Execution:Execute` for the device and refuse `supervised` MCP tokens. A person's `readonly`
+    token is refused on both; an engine credential (always `readonly`) is refused by MCP and
+    admitted by REST on its RBAC grants. Parameters taken from
+    instruction definitions are included only for a caller with a global
+    `InstructionDefinition:Read` grant: otherwise, and for service-scoped tokens, they are
+    omitted and `definition_parameters_included` is `false` (with RBAC off, a user with no role
+    assignment also gets `false`; it is also `false` when the definitions cannot be read and for
+    an offline device). Running an action is checked separately: `POST /api/command`
+    requires `Execution:Execute` as a global grant, so an operator whose grant is only a
+    management-group role can see a device's actions but is refused when running one there.
+    Dispatch also checks the permission named in the action's `classification`, and its
+    `execute_gate` can require an administrator or an approval.
 
 - **`/software`** — installed software by application, version and device, rebuilt on the
   catalogue model that the REST and MCP twins (`GET /api/v1/inventory/software/catalogue`,
@@ -1747,7 +1827,7 @@ and its stored record is deleted 37 days after its last contact.
 
 Inventory reads are governed by the **`Inventory`** RBAC securable
 (`Inventory:Read`), granted by default to the Administrator, ITServiceOwner,
-PlatformEngineer, Viewer, and Operator roles. (The gate applies to the
+PlatformEngineer, Viewer, Operator and ForensicsAnalyst roles. (The gate applies to the
 inventory REST/MCP surfaces; direct database access is governed by your Postgres
 credentials.)
 
@@ -1909,6 +1989,8 @@ parse, so a syntactically malformed but shallow blob passes it untouched, is
 stored, and is caught only at read time as `parse_error_excluded` - there is
 no write-time signal for that shape.
 
+**A generic inventory read is missing a row, `results_excluded_by_poison` or `results_excluded_by_size` is non-zero, or `GET /api/v1/inventory/{agent_id}/{plugin}` answers `404` for a device that reported.** The row was left out on read, and the counts say so: `results_excluded_by_poison` is the number of rows whose stored text nests deeper than the shared depth bound (the single-record read answers `404` for such a row, the same as for an absent one), and `results_excluded_by_size` is the number of rows too large for the response budget on their own. Ingest rejects an over-depth blob (the `rejected_depth` outcome above, with the `YuzuInventoryGenericBlobRejectedDepth` alert), so a row that is excluded on read was written to the database directly. There is no metric for the read-side exclusion. On the versioned REST routes and the MCP tools the count in the response is the only signal; the legacy `/api/inventory/*` routes and the evaluator (`POST /api/v1/inventory/evaluate`, `from-inventory-query`) also write a WARN log line naming the agent and plugin (`excluding agent=<id> plugin=<name> - data_json nests too deeply`). To clear it, find the row in the database (`inventory_store` schema) and delete it; a replacement with a valid depth is served on the next read. A row outside the caller's management-group scope also reads as `404` or as no row, with no count: check the caller's scope before suspecting the data.
+
 **A `need_full` spike right after deploying the blob-v2 release is expected.**
 The v2 contract reformats the canonical content hash (12 fields instead of 4),
 so every agent's first post-upgrade report mismatches its stored v1 hash and the
@@ -1980,16 +2062,27 @@ ingest is failing. Four further series sharpen the picture:
   rollout, or in a mixed-version fleet) contributes zero even when its collector is
   skipping, so a zero gauge does not establish that all collectors are healthy.
 - `yuzu_inventory_ingest_dropped_total{reason}` (counter, reason ∈ `store_not_open` /
-  `pool_acquire_timeout` / `query_error` / `invalid_key` / `stale`) — generic-store
-  (ADR-0037) upsert calls that did not persist. Ingest is fail-soft (the next
+  `pool_acquire_timeout` / `query_error` / `invalid_key` / `source_limit` / `stale`) — generic-store
+  (ADR-0037) upsert calls that did not persist. `invalid_key` is a blank key, or a
+  plugin name over 128 bytes (or an agent id over 256 bytes), which is dropped with a
+  sampled `WARN` while the report's other entries are stored. That refusal is permanent: an
+  over-bound key is refused on every report. An `invalid_key` refusal is not fail-soft: nothing
+  repairs it until the entry changes, and `YuzuInventoryReportEntriesRefused` fires on one.
+  `source_limit` is a new source name from a device that already holds 1,000 generic records;
+  it is refused on every report the same way, and the same alert fires on one.
+  For the other reasons ingest is fail-soft (the next
   changed/full report re-sends the blob, bounded by the weekly full floor), so alert on a
   **sustained rate**, never on presence;
   `reason="stale"` in particular spikes benignly for the duration of a server clock
   step-back and self-heals (the stale-overwrite guard compares receipt-clamped
   timestamps).
-  `YuzuGenericInventoryPersistenceDropped` warns only after a non-`stale` reason's rate
-  remains non-zero for 15 minutes, avoiding alerts for a single self-healing report or
-  expected clock-step stale suppression.
+  `YuzuGenericInventoryPersistenceDropped` warns only after the rate of a reason other
+  than `stale`, `invalid_key` or `source_limit` remains non-zero for 15 minutes, avoiding alerts
+  for a single self-healing report or expected clock-step stale suppression;
+  `invalid_key` and `source_limit` refusals are left to `YuzuInventoryReportEntriesRefused`.
+- `yuzu_inventory_bulk_read_excluded_devices_total` (counter): devices the fleet-wide reads
+  (evaluate and from-inventory-query) left out for the per-device limit, summed over reads, so
+  one device counts once per read. Present at 0 on every boot.
 - `yuzu_inventory_typed_purge_rows_total` (counter) — stray typed-source rows removed from the
   generic store by the background boot purge. Present at 0 on every boot; it rises only after
   an upgrade or rollback that left such rows. The pass runs once per boot and then stops, so a
@@ -2001,10 +2094,12 @@ ingest is failing. Four further series sharpen the picture:
   stray rows stay unreadable meanwhile. Any non-zero value after a boot is worth a look at the
   Postgres pool, not a page. Readiness does not depend on the pass.
 - `yuzu_inventory_query_truncated_total` (counter) — generic-store reads that hit their
-  row cap or 8 MiB aggregate payload cap. A non-zero rate on the result-set
-  producer path pairs with 503s from
+  row limit (which includes an ordinary full page of the paged query) or the 8 MiB
+  aggregate payload cap. On the result-set producer path a cut read pairs with 503s
+  (`INVENTORY_QUERY_TRUNCATED: row_cap` or `byte_cap`) from
   `POST /api/v1/result-sets/from-inventory-query` (see #2633); on
-  `/inventory/evaluate` it pairs with `result_truncated_by_cap: true` responses.
+  `/inventory/evaluate` it pairs with `truncated: true` and `truncated_reason`
+  (and `result_truncated_by_cap: true`) responses.
 
 
 The **catalogue rollup** (the `/software` page's precomputed counts, refreshed

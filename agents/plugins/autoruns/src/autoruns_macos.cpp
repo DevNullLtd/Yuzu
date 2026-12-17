@@ -42,6 +42,7 @@
 #include "autoruns_parsers.hpp"
 
 #include <constraint_accumulator.hpp>
+#include <macos_user_home_entry.hpp>
 #include <posix_dir_walk.hpp>
 #include <yuzu/agent/scoped_cfref.hpp>
 #include <yuzu/plugin.hpp>
@@ -574,7 +575,8 @@ DirCollectOutcome collect_user_launchagents(yuzu::CommandContext& ctx,
                 if (const auto token = stat_constraint_token(stat_err)) note_dir_constraint(outcome, *token);
                 return true;
             }
-            if (st.st_uid < 500) return true; // system/shared account, not a real user home
+            // the shared rule: an eligible name, a directory, owned by uid 500 or above (not a system or shared account)
+            if (!yuzu::shared::is_user_home_entry(name, S_ISDIR(st.st_mode), st.st_uid)) return true;
             // Walk "Library" then "LaunchAgents" as two openat() hops chained
             // from home_fd, each independently O_NOFOLLOW-checked — a single
             // open() on the joined "home/Library/LaunchAgents" string would let

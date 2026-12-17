@@ -2580,9 +2580,9 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
           "[pg][agent_service][gateway][inventory][device_ci]") {
     // Regression for the round-2 H1: the gateway generic-blob loop must skip every
     // TYPED source (is_typed_inventory_source) — else device_ci's serial/UUID/MAC
-    // lands in the generic InventoryStore, which is read on Infrastructure:Read,
-    // bypassing the new Inventory:Read securable (and breaking direct/gateway parity,
-    // since the direct path has no generic loop).
+    // lands in the generic InventoryStore, whose reads are gated as generic blobs
+    // (Inventory:Read) rather than through the typed source's own reader (and breaking
+    // direct/gateway parity, since the direct path has no generic loop).
     using yuzu::server::detail::GatewayUpstreamServiceImpl;
     using yuzu::server::InventoryStore;
     YUZU_REQUIRE_PG_DB_TPL(db, inventory_h1_tpl);
@@ -2596,7 +2596,7 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
 
@@ -2621,9 +2621,10 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
     // ADR-0070 D12 (slice-2 PR 2a-1): certificate_inventory is reserved as typed
     // before its seam exists, so the gateway drops it rather than storing it here.
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-inv", "certificate_inventory"));
-    auto custom_row = inv.get("agent-gw-inv", "custom_source");
+    auto custom_row = inv.get("agent-gw-inv", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
+
 }
 
 TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the generic "
@@ -2633,7 +2634,7 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
     // (ADR-3018 Decision 5 / roadmap C-9 pattern): the gateway generic-blob loop
     // must skip every TYPED source (is_typed_inventory_source) — else detected-
     // licence rows (incl. `user_ref`, the ADR-3018 D11 pseudonym) land in the
-    // generic InventoryStore, which is read on Infrastructure:Read, bypassing
+    // generic InventoryStore, which is read on Inventory:Read, bypassing
     // the SoftwareLicensing securable (and breaking direct/gateway parity,
     // since the direct path has no generic loop).
     using yuzu::server::detail::GatewayUpstreamServiceImpl;
@@ -2647,7 +2648,7 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
     // No SoftwareLicensingStore wired — the skip must hold regardless of the
@@ -2670,7 +2671,7 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
 
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-lic", "software_licensing")); // not stored
-    auto custom_row = inv.get("agent-gw-lic", "custom_source");
+    auto custom_row = inv.get("agent-gw-lic", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
 }
@@ -2792,7 +2793,7 @@ TEST_CASE("ProxyInventory: app_usage is NOT double-stored into the generic Inven
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
     AppUsageStore usage{pool};
@@ -2818,9 +2819,46 @@ TEST_CASE("ProxyInventory: app_usage is NOT double-stored into the generic Inven
     CHECK(rows->size() == 1);
     // ...but the generic store never sees it.
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-usage-mixed", "app_usage")); // not stored
-    auto custom_row = inv.get("agent-gw-usage-mixed", "custom_source");
+    auto custom_row = inv.get("agent-gw-usage-mixed", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
+}
+
+TEST_CASE("ProxyInventory: a generic entry whose plugin name is over the cursor bound is dropped, "
+          "the report's other entries are stored",
+          "[pg][agent_service][gateway][inventory]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    using yuzu::server::InventoryStore;
+    YUZU_REQUIRE_PG_DB_TPL(db, app_usage_composition_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+    InventoryStore inv{pool};
+    REQUIRE(inv.is_open());
+    gateway_svc.set_inventory_store(&inv);
+
+    auto reg = make_gw_register(h.auth_mgr, "agent-gw-longkey", /*csr_pem=*/"");
+    apb::RegisterResponse rresp;
+    REQUIRE(gateway_svc.ProxyRegister(/*context=*/nullptr, &reg, &rresp).ok());
+    REQUIRE(rresp.accepted());
+
+    const std::string long_plugin(yuzu::server::kMaxPluginBytes + 1, 'z');
+    apb::InventoryReport rpt;
+    rpt.set_session_id(rresp.session_id());
+    rpt.mutable_collected_at()->set_millis_epoch(-5'000'000); // nonsense clock
+    (*rpt.mutable_plugin_data())[long_plugin] = "{\"k\":1}";
+    (*rpt.mutable_plugin_data())["custom_source"] = "{\"k\":2}";
+    apb::InventoryAck ack;
+    REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
+    CHECK(ack.received());
+
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-longkey", long_plugin));
+    auto row = inv.get("agent-gw-longkey", "custom_source", std::nullopt);
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->collected_at > 0); // the receipt time, not the negative value on the wire
 }
 
 namespace {
@@ -2932,7 +2970,7 @@ TEST_CASE("ProxyInventory (gateway): certificate_inventory reaches the typed sto
     REQUIRE(certs.row_counts("agent-gw-cert").has_value());
     CHECK(certs.row_counts("agent-gw-cert")->cert_fact == 1);
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-cert", "certificate_inventory"));
-    auto custom_row = inv.get("agent-gw-cert", "custom_source");
+    auto custom_row = inv.get("agent-gw-cert", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic sources still work
 
@@ -2974,7 +3012,7 @@ TEST_CASE("ProxyInventory: over-cap source maps are rejected before generic writ
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
     CHECK(ack.received());
 
-    auto rows = inv.get_agent_inventory("agent-gw-source-cap");
+    auto rows = inv.get_agent_inventory("agent-gw-source-cap", std::nullopt);
     REQUIRE(rows.has_value());
     CHECK(rows->empty());
     CHECK(h.metrics
@@ -3023,11 +3061,11 @@ TEST_CASE("ProxyInventory: a per-source blob nesting past kMcpMaxJsonDepth is re
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
     CHECK(ack.received()); // overall report still acked
 
-    auto poisoned_row = inv.get("agent-gw-depth", "poisoned_source");
+    auto poisoned_row = inv.get("agent-gw-depth", "poisoned_source", std::nullopt);
     REQUIRE(poisoned_row.has_value()); // not degraded
     CHECK_FALSE(poisoned_row->has_value()); // rejected, never stored
 
-    auto healthy_row = inv.get("agent-gw-depth", "healthy_source");
+    auto healthy_row = inv.get("agent-gw-depth", "healthy_source", std::nullopt);
     REQUIRE(healthy_row.has_value());
     REQUIRE(healthy_row->has_value());
     CHECK((*healthy_row)->data_json == R"({"k":1})"); // healthy sibling stored correctly

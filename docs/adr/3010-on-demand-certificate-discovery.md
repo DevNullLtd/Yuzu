@@ -30,6 +30,8 @@ drops most of a certificate; the daily-sync inventory of ADR-0070 (#9309) stores
 a schedule. An operator who asks "which devices hold a certificate signed with SHA-1, or issued by
 this CA, or expiring in 30 days" has no answer that does not wait for a sync.
 
+Every statement in this ADR that a directory, a file or a file's content is not read is about the `certificates` plugin. The Imprint plugin (ADR-3019) is a separate decision: it reads and hashes files in user-profile directories as the service account, as the ADR-3003 Update of 2026-12-13 records.
+
 ## Decision
 
 ### D1. `discover` is an on-demand action beside the ADR-0070 daily sync
@@ -52,9 +54,10 @@ answer carries is the sealed token, stored like every other row of the plugin, i
 Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`, `scan`, `walk`) carries
 `StoredRowTier::ForensicsRead`. The tier is per plugin because the response store records the
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
-new read path, permission or audit verb is added: a stored certificates result is read through
-the paths every restricted plugin uses, which need the global `Forensics:Read` permission and
-write `response.forensics.read`. The tier of a stored row is decided when the row is read, by the
+permission or audit verb is added. An operator reads a stored certificates result through the paths
+every restricted plugin uses, which need the global `Forensics:Read` permission and write
+`response.forensics.read`; the one server-internal read beside them is the policy evaluator's verdict
+read (`ResponseTierFilter::policy_verdict_read`, one call site). The tier of a stored row is decided when the row is read, by the
 plugin that wrote it. With RBAC off, which is how it ships, the reader is an Administrator. RBAC controls
 are out of scope here.
 
@@ -62,9 +65,14 @@ What the tier means for a certificates action, stated once:
 
 - Nothing is published to the live output stream for any caller, and the text of a failure is reduced
   before it reaches a sink.
-- A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched, but its answer
-  is withheld from the evaluator, so the target reads `unknown`; a check on `certificates.scan` or `certificates.walk` is gated
-  (D10, D12) and shows `blocked`, because it is refused before anything is sent.
+- A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched and the
+  policy evaluator reads its stored answer for one purpose, the verdict. `policy_status` stores `compliant`,
+  `non_compliant` or `error` and the fixed token `{"reason":"restricted_answer"}`; no row, value or excerpt of the
+  answer is copied to a policy result, a log line, an audit row or a metric label, so a reader without
+  `Forensics:Read` sees the verdict and nothing else. Storing a fragment that checks one of these actions, or a
+  policy that uses such a fragment, needs the global `Forensics:Read` permission. A check on `certificates.scan`,
+  `certificates.walk` or `certificates.delete` is gated (D10, D12) and shows `blocked`, because it is refused
+  before anything is sent. (Owner ruling 2026-12-14.)
 - A certificates result cannot seed a result set.
 - The demo pack's certificates chart is empty for a reader without `Forensics:Read`.
 
@@ -169,7 +177,7 @@ through `/etc/apt`). macOS and Windows have no system OpenPGP keyring location, 
 directories are not `discover`'s: they are `scan`'s, on Linux (D10a), and the per-user directories of macOS and Windows
 stay the one `scan:user_profiles` row. Source ids are `linux:ssh:/etc/ssh`, `mac:ssh:/private/etc/ssh` and
 `win:ssh:<path>` with kind `machine`, and `linux:openpgp:<root>` with kind `trust`. A mount table that cannot be read
-refuses the Linux and macOS sources as it refuses the trust roots (`inaccessible`, `read_failed`); a ProgramData lookup
+in full, or on Linux has a row the parser cannot take, refuses the Linux and macOS sources as it refuses the trust roots (`inaccessible`, `read_failed`); a ProgramData lookup
 that fails is one failing source, `win:ssh`, with the same state and reason.
 
 **Firmware sources.** `discover` and `walk` (through the `discover` stage of its plan) also read the certificates held in
@@ -320,9 +328,15 @@ when the list shifted, and at the first entry when it is gone (a duplicate, neve
 that moves, ahead of the resume point between two slices is not delivered, and nothing reports a gap. A `discover` or `scan` file source lists a directory whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the
 file search uses): a directory over it is skipped whole, none of its entries is read, and its source is `partial` with
 `walk_budget`. Only the disk root of `walk` (D12) sets `paged_dirs`; no other certificates source does. There a directory over
-the cap is read in pages. The page listing is interruptible: it asks the slice's stop hook as it reads names and answers an
-interrupted page, and a read already in flight is not interrupted. It builds no entry for a name the page cannot take; the
-Windows leg converts each name before that test (#9607). A file source resumes by name between two slices, so an entry created below the
+the cap is read in pages. A page is served from the names of one pass over the directory: the leg keeps the smallest names of
+that pass (a byte-bounded set, 8 MiB by default) and gives the pages after the first from it for as long as the directory
+reports the identity the pass read, and a directory whose names do not fit the set takes a further pass for each refill.
+One pass is the unit the slice budget must fit: a pass that outlasts the slice makes no progress in that slice, the next
+slice makes the same pass, and the walker's stall governor counts it. The pass is interruptible: it asks the slice's stop hook
+as it reads names (the POSIX leg on the first name and every 1,024; the Windows leg before each 64 KiB batch of records)
+and answers an interrupted page, and a call already in flight is not interrupted. It builds no entry for a name the page
+cannot take, and the Windows leg compares a UTF-16 name with the page's floor without converting it (#9607). The names and
+types of a page are those of the pass that read them: an entry created after the pass is not in the pages it serves. A file source resumes by name between two slices, so an entry created below the
 resume point between two slices is not visited, and nothing reports a gap. A replayed cursor repeats
 its slice and never skips. The
 `(id, occ_id)` pair is the dedupe key of an `occ` row and the join key of its `prop` rows.
@@ -496,7 +510,7 @@ by every other root, on a component boundary and in both nestings (a key directo
 below a key directory), so each file is read by one source. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
 Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
 directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
-system drive. **The per-user profile directories of Windows and macOS are not read.** Nothing
+system drive. **The per-user profile directories of Windows and macOS are not read by the `certificates` plugin.** Nothing
 measured them under antivirus, cloud placeholders or consent prompts, so each is one coverage row,
 `not_attempted` with `user_dir_unmeasured`; Linux local-user NSS profiles are read (no placeholder or prompt
 exists there, and a network or autofs home is refused by the mount check). The tables are a starting point: the
@@ -527,7 +541,7 @@ store `partial` with `reparse_point_not_read`. Each object found in a layer carr
 (the first tag that reaches the layer), `image.refs`, `image.layer`, `image.container` and `image.path`. An absent store is
 `complete` with `absent`; a store that the account may not read is `inaccessible` with `permission_denied`, which is what a
 packaged agent on its unprivileged account reports, since the store root belongs to root; a mount table that cannot be read
-gives each store `inaccessible` with `read_failed`. No other container store is read and no row names one. macOS and Windows
+in full, or on Linux has a row the parser cannot take, gives each store `inaccessible` with `read_failed`. No other container store is read and no row names one. macOS and Windows
 give one row, `scan:container_layers`, `unsupported` with `not_supported_here`.
 
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
@@ -679,16 +693,28 @@ can be reported twice and its later rows can carry another `ks.opened_with` or a
 certificate is left out.
 ADR-3011's residuals apply, among them that a gateway-routed agent is sent no secret. **No private key is parsed or
 returned:** key bags and key entries are skipped by their length without being parsed, and
-`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. The buffer a read returns (the
-sniff, the read and the second read), each decrypted safe, each derived key, the decoded body of each PEM relative block
-and its stripped base64 text are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
-(`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled when a read failed or a chunk call threw,
-OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it), the base64 decode temporary of one de-armored OpenPGP line,
-what the base64 decoder had produced when it refused the body of a PEM relative block,
-the document tree of each container-store metadata file read through `with_json` (`repositories.json`, `layers.json`,
-`images.json` and `containers.json`: tags, ids and container metadata) and the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and the base64 text of an
-accepted data element until the document guard frees them: **freed, not wiped**, and the profile reader has unit cases and no fuzz target). The shared reader has other callers, so
-wiping it is a change of its own and not part of this one. A tier 2 file is read whole only on a certificate or PKCS#7
+`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. These buffers hold a file's bytes in a wiping
+type (`SecretBuffer`, `agents/shared/secret_bytes.hpp`) from the read to the owner's destruction: each chunk the shared file
+reader (`agents/shared/fs_read.hpp`) assembles, the buffer a read returns (the sniff, the read and the second read), each
+decrypted safe, each derived key, the decoded body of each PEM relative block and its stripped base64 text, the
+de-armored bytes of an OpenPGP block and the DER of each found item. The type's destructor is the only wipe site of the
+buffers it owns: it zeroes the whole capacity, and a block a growing read gave up is zeroed when it is replaced, a throw
+included. **Not held in a wiping type**, each with its reason: OpenSSL's own working copies of a decoded PKCS#12 (its
+structure does not expose them); the JSON tree built for a JWK, the document tree of each container-store metadata file
+read through `with_json` (`repositories.json`, `layers.json`, `images.json` and `containers.json`: tags, ids and
+container metadata) and the parser's transient copy of each token of an image configuration (library-owned
+allocations); the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and
+the base64 text of an accepted data element until the document guard frees them, and the profile reader has unit cases
+and no fuzz target); the protocols parsers' string copies (#9493); the header bytes of a signed PE or Mach-O image (the
+plain copy `RangeReader::read` hands the header locators: public file structure); the vectors an OS certificate-store
+call returns and the vector a firmware-variable read returns (the OS call hands back a plain vector); the bytes of an
+accepted OpenPGP certificate (`PgpCertBytes::bytes`, the splitter's working string and the fingerprint buffer: a stream
+with a secret packet delivers no certificate), of an accepted keybox certificate (`KeyboxCert::bytes`), the public blob
+of an accepted SSH key (`SshObject::blob`, `ReadKey::blob`) and the canonical bytes of an accepted JWK (`JwkKey::canonical`:
+public key members only); the working state of the hash while a found object's bytes are digested (its block buffer
+holds the last bytes of the input) and a digest that travels through a return slot the compiler does not elide;
+the decoded body of a sealed cursor token (a signed state value handed to the caller in clear) and the DER of an NSS
+certificate row (a plain row copy). A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
 bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
 
@@ -703,7 +729,7 @@ header first, whole, versioned and alone; an OpenPGP or X.509 blob under 16 octe
 cap that keeps the walk going to the end; GnuPG's own 5 MiB blob limit, tested before the length check; a keyblock that
 frames as an OpenPGP stream and ends exactly at its stated length); a blob flagged secret, or a keyblock holding a tag
 5 or 7 packet, means no object from that keybox. Of a keybox only the keyblocks are read, never GnuPG's index, ownertrust,
-validity, timestamps or checksum. The de-armored bytes of a public key block are held in a buffer, reserved up front so that it never reallocates, that the wipe guard of the file path zeroes when the parse ends; the per-line base64 decode temporary is freed, not wiped (a block labelled public can still hold a secret packet, which makes the whole file yield no object, and a line is not capped, so the decode temporary of one line is bounded only by the 16 MiB file window).
+validity, timestamps or checksum. The de-armored bytes of a public key block and the per-line base64 decode temporary are wiping types, zeroed when their owner is destroyed (a block labelled public can still hold a secret packet, which makes the whole file yield no object, and a line is not capped, so the decode temporary of one line is bounded only by the 16 MiB file window).
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
@@ -757,8 +783,7 @@ read is a gap, never `absent` (a file that is gone, or has become a link or a no
 first read is not reported, as a link at listing is not, with one exception: a link in a layer of a container store is not
 read and ends its store `partial` with `reparse_point_not_read`, D10a); a certificate that does not decode is a `cert` row with decode `failed`; a text that
 names a keystore alias or friendly name is escaped by the row layer; the buffer a read returns and each decrypted
-safe are zero when the parse ends, a throw included (what the shared reader held before it returned is freed,
-not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
+safe are zero when their owner is destroyed, a throw included (D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
 drop the `secret_param` declaration from the scan row and the `keystore_secret_ref` parameter.
 
 ### D11. The `protocols` action
@@ -800,7 +825,7 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   `valid_cert_store_name` (valid UTF-8 of 1 to 255 UTF-16 units with no backslash, control byte, DEL or NUL, and not only dots: any
   name a system store's registry key can hold). A `presented` binding that names a file with several certificates takes the first, in
   block order, so a chain file names its leaf. A certificate file can hold a private key block: it is read into a
-  buffer zeroed on every exit (its capacity, though not the heap blocks a growing read freed: #9493) and no block
+  buffer zeroed on every exit (its whole capacity, and each block a growing read gave up) and no block
   labelled as a key is decoded.
 - **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap. An unsupported
   source, a host with no system crypto-policies, and a binding unresolved by a host fact or a fixed rule are not
@@ -885,7 +910,7 @@ unit that holds a store and can read it reaches them again as it reaches any fil
 reported by each);
 only the store source's rows carry the `image.*` properties and only its read reports a link in a layer.
 
-**D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
+**D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read by `certificates` and are named in one note, `not_attempted` with
 `user_dir_unmeasured` (#9317, #9311); Linux homes are read. On macOS the rule is a path rule: `/Users/<name>` (not
 `/Users/Shared`), `/private/var/root`, and the same paths below a volume mounted at `/Volumes/<name>`; a macOS home kept anywhere
 else is read. The rule is applied to every entry of a
@@ -899,7 +924,7 @@ walk it) walks no drive and says so in the note `walk:profiles`.
 reads busy, answers `busy` with the cursor it was given, builds no plan and reads nothing. The file search's slice governor paces
 every listing and read at a half duty cycle and ends the slice when the device stays busy; a slice ends after 60 seconds.
 
-**Deadline sizing (#9610).** A POSIX page is one full pass of its directory. The walker's list deadline (20 seconds) plus a file's
+**Deadline sizing (#9610).** A page is served from one full pass over its directory (kept for the pages after it, D8), and that pass is what the deadline sizes. The walker's list deadline (20 seconds) plus a file's
 read deadline (30) fit the 60 second action budget (`static_assert`): a floor, not a proof, because a sniffed file read in more than
 one chunk makes three reads, each under its own deadline. What bounds a file is the three-tries rule of D10f. The list deadline is
 more than six times the slowest healthy enumeration measured: the largest real directory on a local Windows host (below), 2.97 s at most. A
@@ -907,9 +932,10 @@ seeded directory of 1,000,000 entries listed with a warm cache took 0.85 s at mo
 a local Windows host; the README's Privileges table has each figure and its scope). The largest real directory found by a read-only scan of one volume of each host (the Windows system volume, the macOS data volume and the Linux lane's root filesystem), listed warm: 37,379 entries under the Windows directory on a local Windows host took 2.83 to 2.87 s in three runs (14.3 percent of the deadline; 2.81 to 2.97 s on a confirming pass), 21,604 entries under a user home on a local Mac host 0.012 to 0.018 s, and 3,372 entries on a local Linux lane 0.002 s or less (the README's Privileges table and deadline-sizing bullet give each figure's scope). A cold cache is not yet measured. The Windows 11 proofs ran on an ARM64 virtual machine with the x64 agent under emulation: the junction at `ProfileList`, the synthetic sync root (skipped whole, no fetch callback) and the antivirus cost (0.159 of one core on the first walk, 0.012 on the repeat) are in the README.
 
 **Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401), and so does
-the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through a size-capped no-follow read (up to
-16 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over 16,384 entries is no plan: it
-reads `inaccessible` with `read_failed` and no disk is walked, the bound the file search and the macOS shell hold. On Windows the
+the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through the shared reader (`read_mount_table`), streamed and never held
+whole (up to 256 MiB, a line up to 1 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over
+16,384 distinct mount points, a row that does not parse, or one the reader cannot take in full is no plan: it reads `inaccessible` with
+`read_failed` and no disk is walked, the bound the file search and the component inventory hold. On Windows the
 plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives`, `GetDriveTypeW` once
 per letter (and again inside each root-state open), the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
 the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is

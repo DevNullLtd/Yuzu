@@ -1,6 +1,8 @@
 #include "approvals_fragment_routes.hpp"
 
 #include "approval_manager.hpp"
+#include "approval_model.hpp" // reduced_bound_facts (the one reduced-row projection)
+#include "approval_read_tier.hpp"
 #include "approver_assurance.hpp"
 #include "approvals_page_render.hpp"
 #include "http_route_sink.hpp"
@@ -140,6 +142,22 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                 return;
             }
 
+            // Read tier (#4654): resolved ONCE per request, whatever the rows are (a list of
+            // history alone needs it too), through the same non-auditing probe as the JSON
+            // surfaces. An unwired probe or an RBAC outage is its own degraded note
+            // (`data-degraded="tier"`, not the store's) with no rows: never a reduced list on an
+            // unknown answer.
+            const auto authority = resolve_tier_authority(deps.tier_fn, req);
+            if (!authority) {
+                res.set_content(note("data-degraded=\"tier\"",
+                                     operate_pages::kApprovalsTierUnavailableNote),
+                                "text/html; charset=utf-8");
+                return;
+            }
+            const auto tier_of = [&](const Approval& a) {
+                return approval_read_tier(a.submitted_by, session->username, *authority);
+            };
+
             // One probe per render, and only when some pending row is not the caller's own
             // (self-review is refused server-side whatever the grant). Never per row. Shared
             // by both views (#6061): the tab used to offer Approve/Reject on the class check
@@ -167,22 +185,35 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                 view.rows.reserve(listed->approvals.size());
                 for (const auto& a : listed->approvals) {
                     operate_pages::ApprovalRowView row;
+                    const bool reduced = is_reduced(tier_of(a));
                     row.id = a.id;
                     row.definition_id = a.definition_id;
                     row.name = operate_pages::approval_display_name(a.definition_id, names);
                     row.status = a.status;
                     row.submitted_by = a.submitted_by;
-                    row.scope_expression = a.scope_expression;
                     row.reviewed_by = a.reviewed_by;
-                    row.review_comment = a.review_comment;
                     row.submitted_at = a.submitted_at;
                     row.reviewed_at = a.reviewed_at;
                     row.mine = !session->username.empty() && a.submitted_by == session->username;
                     row.mcp = is_mcp_definition_id(a.definition_id);
-                    row.request_json = a.request_json;
                     row.request_digest = a.request_digest;
-                    row.excluded = viewer_is_excluded(a, session->username);
                     row.unapprovable = state_unapprovable(a);
+                    // A reduced row is built WITHOUT the four withheld fields (the renderer
+                    // also ignores them on a redacted row), and `excluded` is one of them in
+                    // effect: it would tell the reader whether they are named in the roots.
+                    row.redacted = reduced;
+                    if (reduced) {
+                        // What the JSON reduced row keeps of a bound ticket, from the same
+                        // projection (digest and target count; nothing of the request).
+                        const auto facts = reduced_bound_facts(a);
+                        row.request_digest = facts.request_digest;
+                        row.target_count = facts.target_count;
+                    } else {
+                        row.scope_expression = a.scope_expression;
+                        row.review_comment = a.review_comment;
+                        row.request_json = a.request_json;
+                        row.excluded = viewer_is_excluded(a, session->username);
+                    }
                     view.rows.push_back(std::move(row));
                 }
                 res.set_content(operate_pages::render_approvals_page(view),
@@ -199,8 +230,10 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                        "<div class=\"tw\"><table><thead><tr><th>ID</th><th>Status</th>"
                        "<th>Submitted By</th><th>Scope</th><th></th></tr></thead><tbody>";
                 for (const auto& a : approvals) {
+                    const bool reduced = is_reduced(tier_of(a));
                     auto status_cls = "status-" + a.status;
-                    html += "<tr><td><code>" + html_escape(a.id.substr(0, 12)) +
+                    html += std::string("<tr") + (reduced ? " data-redacted=\"1\"" : "") +
+                            "><td><code>" + html_escape(a.id.substr(0, 12)) +
                             "</code></td>"
                             "<td><span class=\"status-badge " +
                             status_cls + "\">" + html_escape(a.status) +
@@ -209,16 +242,33 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                             html_escape(a.submitted_by) +
                             "</td>"
                             "<td><code>" +
-                            html_escape(truncate_utf8(a.scope_expression,
-                                                      operate_pages::kScopeAttrBytes)) +
+                            html_escape(reduced ? std::string(operate_pages::kApprovalRedactedPlaceholder)
+                                                : truncate_utf8(a.scope_expression,
+                                                                operate_pages::kScopeAttrBytes)) +
                             "</code>";
-                    if (!a.request_json.empty()) {
+                    if (!reduced && !a.request_json.empty()) {
                         // Bound ticket (#6062): the reviewer reads what is being approved.
                         // Text only, escaped; the raw JSON is never emitted.
                         html += "<details><summary>Request</summary><pre>" +
                                 html_escape(operate_pages::summarize_bound_request(
                                     a.request_json, a.request_digest)) +
                                 "</pre></details>";
+                    }
+                    if (reduced) {
+                        // What the JSON reduced row keeps of a bound ticket: the definition id,
+                        // the request digest and the target count, from the same projection
+                        // (`reduced_bound_facts`). Nothing of the request itself, no <details>.
+                        const auto facts = reduced_bound_facts(a);
+                        if (facts.bound) {
+                            html += "<div class=\"hint\">Bound request. Definition <code>" +
+                                    html_escape(a.definition_id) + "</code>. " +
+                                    (facts.target_count
+                                         ? std::to_string(*facts.target_count) +
+                                               (*facts.target_count == 1 ? " target" : " targets")
+                                         : std::string("Target count unknown")) +
+                                    ". Digest <code>" + html_escape(facts.request_digest) +
+                                    "</code>.</div>";
+                        }
                     }
                     html += "</td><td class=\"act\">";
                     if (a.status == "pending") {
@@ -230,7 +280,7 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                             html += "<span class=\"hint\">"
                                     "You submitted this — another reviewer must "
                                     "approve</span>";
-                        } else if (can_decide) {
+                        } else if (can_decide && !reduced) {
                             // Approve is withheld when the store would refuse it: the
                             // viewer is an excluded root, or the stored state cannot be
                             // approved (state_unapprovable). Reject stays in both cases.

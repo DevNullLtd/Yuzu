@@ -88,6 +88,7 @@
 #include "software_normalization_pack.hpp"   // SAM-29: kSoftwareNormalizationSeed
 #include "software_read_routes.hpp"                  // SAM-35: REST parity for the read tools
 #include "test_forensics_tier_fixture.hpp" // #4990: the Forensics tier fixture
+#include "request_credential_pin.hpp"
 #include "test_route_sink.hpp"  // M.9 PR-2b: in-process sink for that REST half
 #include "test_instruction_execute_rig.hpp" // #2146: Ports rig (no Postgres) for execute_instruction_definition
 #include "test_partial_send_dispatch.hpp" // dispatch_throwing_on_nth_send
@@ -123,6 +124,7 @@
 #include <yuzu/server/auto_approve.hpp>
 #include "deployment_routes.hpp"    // deployment_row_json (shared REST/MCP builder)
 #include "deployment_run_store.hpp" // list_deployments / get_deployment
+#include "policy_restricted_verdict.hpp"
 #include "preflight_run_store.hpp" // #4036: PreflightRunStore for list_preflight_runs / get_deployment_preview
 #include "result_set_store.hpp" // #2146 Batch B2: ResultSetStore for the 12 result-set MCP tools
 #include "custom_properties_store.hpp" // #4981 PR-2: props.<key> preview_scope_targets [pg] coverage
@@ -1339,6 +1341,9 @@ struct McpTestServer {
     /// nullptr keeps existing tests on the "Guaranteed State store
     /// unavailable" path (mirrors production's own null-check).
     yuzu::server::BaselineStore* baseline_store_for_test{nullptr};
+    // #7553: what the GuardianApi's online-agent provider answers; nullopt = presence unreadable.
+    std::optional<std::vector<std::string>> guardian_online_agents_for_test{
+        std::vector<std::string>{}};
 
     /// ADR-0031 WS-A4 (ninth family), seam-bypass tripwire (mirrors
     /// workflow_api_for_test's own doc comment above): optionally inject a
@@ -1520,6 +1525,20 @@ struct McpTestServer {
     /// nullptr keeps existing tests on the store-unavailable path.
     yuzu::server::TagStore* tag_store_for_test{nullptr};
     yuzu::server::ApprovalManager* approval_manager_for_test{nullptr};
+    /// #4654: the approval read tier's Approval:Approve answer, re-read per call. The default is
+    /// a caller who may approve, so every pre-tier approval case still sees full rows; nullopt is
+    /// an RBAC outage and `approval_tier_unwired_for_test` leaves the closure unwired.
+    std::optional<yuzu::server::TierAuthority> approval_tier_answer_for_test{
+        yuzu::server::TierAuthority::kApproveAllowed};
+    bool approval_tier_unwired_for_test{false};
+    int approval_tier_calls_for_test{0};
+    /// #4654 R8: the owner-admission Approval:Read probe answer, re-read per call. nullopt leaves
+    /// the closure unwired (owner admission OFF). `approval_read_gate_calls_for_test` counts the
+    /// route's own Approval:Read gate (the mock perm_fn), so a test can tell the gate's standard
+    /// refusal from an owner admission.
+    std::optional<yuzu::server::ApprovalReadProbe> approval_read_probe_for_test;
+    int approval_read_probe_calls_for_test{0};
+    int approval_read_gate_calls_for_test{0};
     yuzu::server::QuarantineStore* quarantine_store_for_test{nullptr};
     /// #4031: list_directory_users / get_directory_status. Default nullptr
     /// keeps every pre-existing test on the store-unavailable path.
@@ -1622,6 +1641,8 @@ struct McpTestServer {
     /// the bundle collate IDOR path (dispatch as owner, collate as a stranger).
     /// Defaults preserve the historical "admin test-user" behavior.
     std::string mock_username{"test-user"};
+    /// The mock auth_fn holds the request to one credential, as `resolve_session` does.
+    bool mock_pinned{false};
     yuzu::server::auth::Role mock_role{yuzu::server::auth::Role::admin};
 
     /// Engine-principal deny-belt (PR 4.3 §9): defaults MATCH
@@ -1721,6 +1742,11 @@ private:
             s.auth_source = mock_auth_source;
             s.api_token_id = mock_api_token_id;
             s.token_scope_service = mock_token_scope_service;
+            if (mock_pinned && !yuzu::server::request_pin::admits(s)) {
+                res.status = 401;
+                res.set_content(R"({"error":"unauthorized"})", "application/json");
+                return std::nullopt;
+            }
             return s;
         };
 
@@ -1729,6 +1755,8 @@ private:
         yuzu::server::mcp::McpServer::PermFn perm_fn =
             [this](const httplib::Request&, httplib::Response& res,
                    const std::string& securable_type, const std::string& operation) -> bool {
+            if (securable_type == "Approval" && operation == "Read")
+                ++approval_read_gate_calls_for_test;
             if (perm_override_for_test && !perm_override_for_test(securable_type, operation)) {
                 res.status = 403;
                 res.set_content(R"({"error":"forbidden"})", "application/json");
@@ -1835,6 +1863,22 @@ private:
         if (!forensics_unwired_for_test) {
             mcp.set_forensics_plugin_set(&yuzu::server::test::forensics_plugin_set());
             mcp.set_forensics_visibility_fn(forensics_for_test.fn());
+        }
+
+        // #4654: the approval read tier's Approval:Approve answer, wired like the gates above.
+        if (!approval_tier_unwired_for_test) {
+            mcp.set_approval_tier_fn([this](const httplib::Request&) {
+                ++approval_tier_calls_for_test;
+                return approval_tier_answer_for_test;
+            });
+        }
+
+        // #4654 R8: owner admission's Approval:Read probe (unset = unwired = owner admission OFF).
+        if (approval_read_probe_for_test) {
+            mcp.set_approval_read_probe_fn([this](const httplib::Request&) {
+                ++approval_read_probe_calls_for_test;
+                return *approval_read_probe_for_test;
+            });
         }
 
         // The registry tools' ToolDeps rides a setter beside it. The fleet gate is the
@@ -2136,7 +2180,8 @@ private:
             mcp.set_guardian_api(guardian_api_for_test);
         } else {
             mcp.set_guardian_api(yuzu::server::make_local_guardian_api(
-                guaranteed_state_store_for_test, baseline_store_for_test));
+                guaranteed_state_store_for_test, baseline_store_for_test,
+                [this] { return guardian_online_agents_for_test; }));
         }
 
         if (crypto_api_for_test)
@@ -2308,6 +2353,54 @@ TEST_CASE("MCP 2g: orientation says approvals are decided in the dashboard/REST,
     // The tools stay listed under their family (staleness tether B needs them there).
     CHECK(blob.find("approve_request") != std::string::npos);
     CHECK(blob.find("reject_request") != std::string::npos);
+}
+
+// #4654 C3: the read tools' descriptions state the read tier and owner admission; the old text
+// said the gate and the rows were the same for every Approval:Read holder.
+TEST_CASE("MCP 2g: list_pending_approvals and get_pending_approval_count descriptions state the "
+          "read tier and owner admission (#4654 C3)",
+          "[mcp][2g][approval]") {
+    McpTestServer ts;
+    ts.start();
+
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    const auto tools = nlohmann::json::parse(res->body)["result"]["tools"];
+    int seen = 0;
+    for (const auto& t : tools) {
+        const auto name = t["name"].get<std::string>();
+        if (name != "list_pending_approvals" && name != "get_pending_approval_count")
+            continue;
+        ++seen;
+        const auto desc = t["description"].get<std::string>();
+        INFO(name);
+        CHECK(desc.find("Approval:Read admits") != std::string::npos);
+        CHECK(desc.find("owner admission") != std::string::npos);
+        // #4654 sec-8: the admitted credentials are named exactly, and the old "ordinary
+        // signed-in session" wording (which left out the user API and MCP tokens) is gone.
+        CHECK(desc.find("a signed-in session or an ordinary user API or MCP token; a "
+                        "service-scoped or engine token is refused") != std::string::npos);
+        CHECK(desc.find("ordinary signed-in session") == std::string::npos);
+        // The owner marker and what an empty owner answer means (A5).
+        CHECK(desc.find("admission:\"owner\"") != std::string::npos);
+        CHECK(desc.find(name == "list_pending_approvals" ? "NOT that the queue is empty"
+                                                         : "not that the queue is empty") !=
+              std::string::npos);
+        // The typed output declares the optional marker (A5).
+        REQUIRE(t.contains("outputSchema"));
+        REQUIRE(t["outputSchema"].contains("properties"));
+        REQUIRE(t["outputSchema"]["properties"].contains("admission"));
+        const auto& adm = t["outputSchema"]["properties"]["admission"];
+        CHECK(adm["type"] == "string");
+        CHECK(adm["enum"] == nlohmann::json::array({"owner"}));
+        const auto& req = t["outputSchema"]["required"];
+        CHECK(std::find(req.begin(), req.end(), "admission") == req.end()); // optional
+        CHECK(desc.find("Same gate (Approval:Read)") == std::string::npos);
+        if (name == "list_pending_approvals") {
+            CHECK(desc.find("target_count") != std::string::npos);
+            CHECK(desc.find("retry_after_ms 5000") != std::string::npos);
+        }
+    }
+    CHECK(seen == 2);
 }
 
 // R3-CA-2 / #6079: the approve_request/reject_request descriptions state that the REST route
@@ -7445,6 +7538,7 @@ TEST_CASE("MCP Guardian: get_guardian_status matches the REST fleet rollup shape
     mcp_seed_status(store, "e1", "WS-1", "r1", "guard.unhealthy", "2026-06-20T10:00:00Z");
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
+    ts.guardian_online_agents_for_test = {"WS-1"};
     ts.start("readonly"); // GuaranteedState:Read is allowed on every MCP tier
 
     auto res = ts.call(
@@ -7693,6 +7787,7 @@ TEST_CASE("MCP Guardian: get_guardian_status scopes errored_rules to gate.scope'
                                   const std::string&) -> yuzu::server::ListReadGate {
         return {true, std::vector<std::string>{"WS-1"}, std::nullopt};
     };
+    ts.guardian_online_agents_for_test = {"WS-1", "WS-2"};
     ts.start("readonly");
 
     auto res = ts.call(
@@ -8185,6 +8280,35 @@ TEST_CASE("MCP Guardian: update_guardian_rule bumps version and rejects an "
     auto mode_body = nlohmann::json::parse(mode_res->body);
     REQUIRE(mode_body.contains("error"));
     CHECK(ts.audit_log.back() == "guaranteed_state.rule.update|denied");
+}
+
+TEST_CASE("MCP Guardian: create_guardian_rule and update_guardian_rule refuse an unwritable "
+          "DWORD expected (#10159)",
+          "[pg][mcp][integration][guardian]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+
+    const std::string blocks =
+        R"("spark":{"type":"registry-change","params":{}},"assertion":{"type":"registry-value-equals",)"
+        R"("params":{"hive":"HKLM","key":"SOFTWARE\\YuzuTest","value_name":"Flag",)"
+        R"("value_type":"REG_DWORD","expected":"0x10"}},"remediation":{"type":"alert-only","params":{}})";
+    for (const std::string tool : {"create_guardian_rule", "update_guardian_rule"}) {
+        const std::string id = tool == "create_guardian_rule" ? "r2" : "r1";
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":207,"params":{"name":")" +
+                           tool + R"(","arguments":{"rule_id":")" + id +
+                           R"(","name":"rule-)" + id + R"(",)" + blocks + "}}}");
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"].get<int>() == -32602);
+        CHECK(body["error"]["message"].get<std::string>().find("assertion.params.expected") !=
+              std::string::npos);
+    }
 }
 
 // Same exhausted-counter guard as REST: a row stored at the bound (or written out of band)
@@ -10321,6 +10445,7 @@ TEST_CASE("MCP Guardian: get_guardian_agent_status matches the REST per-agent "
     CHECK(data["agent_id"] == "WS-1");
     CHECK(data["total_rules"].get<int>() == 2);
     CHECK(data["errored_rules"].get<int>() == 1); // only e1's guard.unhealthy
+    CHECK_FALSE(data["agent_online"].get<bool>()); // #7553: counts kept while offline
     CHECK(data["compliant_rules"].get<int>() == 0);
     CHECK(data["drifted_rules"].get<int>() == 0);
     CHECK(ts.audit_log.back() == "guardian.device.view|success");
@@ -12044,6 +12169,40 @@ TEST_CASE("MCP Integration: resources/read yuzu://compliance/fleet returns the "
     CHECK(fc["non_compliant"] == 10);
     CHECK(fc["unknown"] == 5);
     CHECK(fc["compliance_pct"].get<double>() == 62.5);
+}
+
+// #9402: a restricted check row is served as its status and the fixed token only.
+TEST_CASE("MCP Integration: tools/call get_policy_agent_statuses serves a restricted check row as "
+          "the fixed token",
+          "[mcp][compliance]") {
+    McpTestServer ts;
+    auto capi = std::make_shared<yuzu::server::test::FnComplianceApi>();
+    capi->policy_agent_statuses_fn =
+        [](const std::string& policy_id)
+        -> std::expected<std::vector<yuzu::server::PolicyAgentStatus>,
+                        yuzu::server::PolicyReadError> {
+        yuzu::server::PolicyAgentStatus st;
+        st.policy_id = policy_id;
+        st.agent_id = "agent-001";
+        st.status = "non_compliant";
+        st.last_check_at = 10;
+        st.check_result = std::string(yuzu::server::kRestrictedCheckResult);
+        return std::vector<yuzu::server::PolicyAgentStatus>{st};
+    };
+    ts.compliance_api_for_test = capi;
+    ts.start();
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":307,)"
+        R"("params":{"name":"get_policy_agent_statuses","arguments":{"policy_id":"pol-1"}}})");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    auto text = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    REQUIRE(text["agents"].size() == 1);
+    CHECK(text["agents"][0]["status"] == "non_compliant");
+    CHECK(text["agents"][0]["check_result"] == R"({"reason":"restricted_answer"})");
+    CHECK(text["agents"][0].size() == 5); // agent_id, status, last_check_at, last_fix_at, check_result
 }
 
 // get_policy_agent_statuses's SOLE authorization gate is fleet_read_fn_
@@ -16292,9 +16451,14 @@ TEST_CASE("MCP get_device_live: a credential that resolves to a different princi
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     const std::vector<std::pair<std::string, std::string>> seconds = {
         {"mallory", "mallory"}, {"evil\nx=y z", "evil_x_y_z"}};
+    // Pinned: the second account is refused by the request pin instead of resolving.
+    const bool pinned = GENERATE(false, true);
+    INFO("request pin: " << pinned);
     for (const auto& [second, token] : seconds) {
         INFO("second principal: " << token);
+        const yuzu::server::request_pin::RequestScope pin_scope;
         LiveMcpFixture f{db.dsn()};
+        f.ts.mock_pinned = pinned;
         f.put_row("live-cmd-1", "WS-1", 1, "uptime_display|1d");
         wire_mg_session_writer(f.ts);
         f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
@@ -18213,7 +18377,7 @@ TEST_CASE("MCP list_pending_approvals: happy path returns the widened field set"
     for (const auto& d : ts.audit_details) {
         if (d.find("surface=list") != std::string::npos) {
             found_audit = true;
-            CHECK(d.find("count=1") != std::string::npos);
+            CHECK(d == "surface=list count=1 full=1 reduced=0");
         }
     }
     CHECK(found_audit);
@@ -18248,7 +18412,7 @@ TEST_CASE("MCP list_pending_approvals: row is byte-identical to approval_row_jso
     // not-actually-shared builder.
     auto direct = appr.get(*id);
     REQUIRE(direct.has_value());
-    CHECK(structured["approvals"][0] == yuzu::server::approval_row_json(*direct));
+    CHECK(structured["approvals"][0] == yuzu::server::approval_row_json(*direct, yuzu::server::ApprovalReadTier::kFull));
 }
 
 TEST_CASE("MCP list_pending_approvals: a bound ticket carries request/digest/roots; an unbound "
@@ -18280,14 +18444,15 @@ TEST_CASE("MCP list_pending_approvals: a bound ticket carries request/digest/roo
             CHECK(row["request_digest"].get<std::string>().size() == 64);
             CHECK(row["excluded_roots"] == nlohmann::json::array({"designer1"}));
             // Same shared builder as REST: byte-identical to it.
-            CHECK(row == yuzu::server::approval_row_json(*appr.get(*bound)));
+            CHECK(row == yuzu::server::approval_row_json(*appr.get(*bound), yuzu::server::ApprovalReadTier::kFull));
         } else {
             CHECK(row.size() == 9);
             CHECK_FALSE(row.contains("request"));
         }
     }
 
-    // The declared output schema names the new fields as OPTIONAL (not in `required`).
+    // The declared output schema names the new fields as OPTIONAL (not in `required`), the
+    // four fields a reduced row withholds included (#4654), and describes both reduced additions.
     auto list = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":308})");
     REQUIRE(list);
     auto range_src_18292 = nlohmann::json::parse(list->body);
@@ -18296,7 +18461,8 @@ TEST_CASE("MCP list_pending_approvals: a bound ticket carries request/digest/roo
             continue;
         const auto item = tool["outputSchema"]["properties"]["approvals"]["items"];
         for (const char* key : {"request", "request_digest", "excluded_roots", "request_unreadable",
-                                "excluded_roots_unreadable"}) {
+                                "excluded_roots_unreadable", "review_comment", "scope_expression",
+                                "redacted", "target_count"}) {
             CHECK(item["properties"].contains(key));
             for (const auto& req : item["required"])
                 CHECK(req != key);
@@ -18304,6 +18470,144 @@ TEST_CASE("MCP list_pending_approvals: a bound ticket carries request/digest/roo
         CHECK(tool["annotations"]["readOnlyHint"] == true);
         CHECK(tool["description"].get<std::string>().find("request_digest") != std::string::npos);
     }
+}
+
+namespace {
+
+/// A bound ticket with every withheld field populated, rejected so it carries a review comment.
+std::string mcp_mint_populated_bound(yuzu::server::ApprovalManager& appr,
+                                     const std::string& submitter) {
+    auto id = appr.submit_bound(
+        "guardian.deploy.r1", submitter, "ostype = 'windows'", ApprovalOrigin::kGuardianDeploy,
+        yuzu::server::BoundRequest{R"({"definition":{"name":"Block RDP"},)"
+                                   R"("targets":["host-1","host-2","host-3"]})",
+                                   {"designer1"}});
+    REQUIRE(id.has_value());
+    REQUIRE(appr.reject(*id, "reviewer9", "private reviewer note").has_value());
+    return *id;
+}
+
+constexpr const char* kMcpListApprovals =
+    R"({"jsonrpc":"2.0","method":"tools/call","id":320,"params":{"name":"list_pending_approvals","arguments":{"status":"rejected"}}})";
+
+} // namespace
+
+TEST_CASE("read tier: MCP list_pending_approvals withholds a populated request from a principal "
+          "outside the tier",
+          "[pg][mcp][approval][read_tier]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    const auto id = mcp_mint_populated_bound(appr, "submitter1");
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    ts.approval_tier_answer_for_test = yuzu::server::TierAuthority::kApproveDenied;
+    ts.start("operator"); // the session is "test-user", not the submitter
+
+    auto res = ts.call(kMcpListApprovals);
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    // Both channels carry the rows: structuredContent AND content[].text.
+    const auto structured = body["result"]["structuredContent"]["approvals"];
+    const auto text = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    for (const auto& rows : {structured, text}) {
+        REQUIRE(rows.size() == 1);
+        const auto& row = rows[0];
+        for (const char* field : {"request", "scope_expression", "excluded_roots", "review_comment"})
+            CHECK_FALSE(row.contains(field));
+        CHECK(row["redacted"] == true);
+        CHECK(row["id"] == id);
+        CHECK(row["request_digest"].get<std::string>().size() == 64);
+        CHECK(row["target_count"] == 3);
+    }
+    for (const char* secret : {"Block RDP", "host-1", "designer1", "private reviewer note", "ostype"})
+        CHECK(res->body.find(secret) == std::string::npos);
+    CHECK(ts.approval_tier_calls_for_test == 1); // once per request, not per row
+    bool found = false;
+    for (const auto& d : ts.audit_details)
+        if (d.find("surface=list") != std::string::npos) {
+            found = true;
+            CHECK(d == "surface=list count=1 full=0 reduced=1");
+        }
+    CHECK(found);
+}
+
+TEST_CASE("read tier: MCP list_pending_approvals gives a caller who may approve the full rows and "
+          "a submitter their own ticket in full",
+          "[pg][mcp][approval][read_tier]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    const auto mine = mcp_mint_populated_bound(appr, "test-user"); // the mock session's own name
+    const auto theirs = mcp_mint_populated_bound(appr, "submitter1");
+
+    SECTION("a caller who may approve sees both in full, identical to the builder") {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        ts.start("supervised");
+        auto res = ts.call(kMcpListApprovals);
+        REQUIRE(res);
+        const auto rows = nlohmann::json::parse(res->body)["result"]["structuredContent"]["approvals"];
+        REQUIRE(rows.size() == 2);
+        for (const auto& row : rows)
+            CHECK(row == yuzu::server::approval_row_json(*appr.get(row["id"].get<std::string>()),
+                                                          yuzu::server::ApprovalReadTier::kFull));
+    }
+    SECTION("a submitter without approve authority: own full, another's reduced") {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        ts.approval_tier_answer_for_test = yuzu::server::TierAuthority::kApproveDenied;
+        ts.start("operator");
+        auto res = ts.call(kMcpListApprovals);
+        REQUIRE(res);
+        const auto rows = nlohmann::json::parse(res->body)["result"]["structuredContent"]["approvals"];
+        REQUIRE(rows.size() == 2);
+        for (const auto& row : rows) {
+            if (row["id"] == mine) {
+                CHECK(row.contains("request"));
+                CHECK_FALSE(row.contains("redacted"));
+            } else {
+                REQUIRE(row["id"] == theirs);
+                CHECK_FALSE(row.contains("request"));
+                CHECK(row["redacted"] == true);
+            }
+        }
+        bool found = false;
+        for (const auto& d : ts.audit_details)
+            if (d.find("surface=list") != std::string::npos) {
+                found = true;
+                CHECK(d == "surface=list count=2 full=1 reduced=1");
+            }
+        CHECK(found);
+    }
+}
+
+TEST_CASE("read tier: MCP list_pending_approvals is an internal error with no rows when the tier "
+          "cannot be decided or is unwired",
+          "[pg][mcp][approval][read_tier]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    mcp_mint_populated_bound(appr, "submitter1");
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    SECTION("the RBAC read failed") {
+        ts.approval_tier_answer_for_test = std::nullopt;
+    }
+    SECTION("the tier closure is unwired") {
+        ts.approval_tier_unwired_for_test = true;
+    }
+    ts.start("operator");
+    auto res = ts.call(kMcpListApprovals);
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["message"] == "approval read tier unavailable");
+    CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
+    for (const char* secret : {"Block RDP", "host-1", "designer1", "ostype"})
+        CHECK(res->body.find(secret) == std::string::npos);
 }
 
 TEST_CASE("MCP list_pending_approvals: an out-of-enum status is rejected with kInvalidParams "
@@ -22389,6 +22693,604 @@ TEST_CASE("MCP get_execution_children: invisible parent collapses to the same no
     CHECK(missing_json["error"]["message"].get<std::string>().starts_with("Execution not found:"));
 }
 
+// get_execution_targets -- the MCP twin of GET /api/v1/executions/{id}/targets.
+
+namespace {
+
+/// get_execution_targets over a real tracker, behind a fake fleet-read gate that records what it
+/// was asked. Set `scope` / `ts` before `start()`.
+struct McpTargetsRig {
+    yuzu::test::ExecutionTrackerPg bundle;
+    yuzu::server::ExecutionTracker& tracker{*bundle};
+    McpTestServer ts;
+    yuzu::server::authz::VisibleSet scope{std::nullopt}; // nullopt = unrestricted
+    std::vector<std::pair<std::string, std::string>> gate_calls;
+
+    McpTargetsRig() {
+        ts.execution_tracker_for_test = &tracker;
+        ts.fleet_read_fn_for_test = [this](const httplib::Request&, httplib::Response&,
+                                           const std::string& securable,
+                                           const std::string& operation)
+            -> yuzu::server::authz::FleetReadGate {
+            gate_calls.emplace_back(securable, operation);
+            return {true, scope};
+        };
+    }
+
+    std::string make_run(const std::string& dispatched_by,
+                         const std::vector<yuzu::server::DispatchTarget>& targets) {
+        yuzu::server::Execution e;
+        e.definition_id = "def-mcp-targets";
+        e.scope_expression = "SECRET-SCOPE-EXPRESSION";
+        e.parameter_values = R"({"k":"SECRET-PARAMETER-VALUE"})";
+        e.dispatched_by = dispatched_by;
+        e.status = "running";
+        auto id = tracker.create_execution(e);
+        REQUIRE(id.has_value());
+        REQUIRE(tracker.record_dispatch_targets(*id, targets, /*connected_only=*/false));
+        return *id;
+    }
+
+    /// The whole JSON-RPC envelope of one tools/call.
+    nlohmann::json call(const nlohmann::json& arguments) {
+        const nlohmann::json request{
+            {"jsonrpc", "2.0"},
+            {"method", "tools/call"},
+            {"id", 770},
+            {"params", {{"name", "get_execution_targets"}, {"arguments", arguments}}}};
+        auto res = ts.call(request.dump());
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    }
+
+    /// The structured body of a call that must succeed.
+    nlohmann::json page(const nlohmann::json& arguments) {
+        const auto envelope = call(arguments);
+        INFO(envelope.dump());
+        REQUIRE(envelope.contains("result"));
+        return envelope.at("result").at("structuredContent");
+    }
+};
+
+yuzu::server::authz::VisibleSet mcp_visible(std::initializer_list<const char*> ids) {
+    return yuzu::server::authz::VisibleSet{
+        std::unordered_set<std::string>(ids.begin(), ids.end())};
+}
+
+/// An error answer with what differs between two calls taken out: the correlation id, and the
+/// execution id the caller itself sent.
+std::string stable_error(const nlohmann::json& envelope, const std::string& execution_id) {
+    REQUIRE(envelope.contains("error"));
+    auto error = envelope.at("error");
+    if (error.contains("data"))
+        error["data"].erase("correlation_id");
+    auto message = error.at("message").get<std::string>();
+    if (const auto at = message.find(execution_id); at != std::string::npos)
+        message.replace(at, execution_id.size(), "<id>");
+    error["message"] = message;
+    return error.dump();
+}
+
+std::vector<std::string> mcp_target_ids(const nlohmann::json& page) {
+    std::vector<std::string> ids;
+    for (const auto& t : page.at("targets"))
+        ids.push_back(t.at("agent_id").get<std::string>());
+    return ids;
+}
+
+} // namespace
+
+TEST_CASE("MCP get_execution_targets: an unrestricted caller sees never-reached devices, behind "
+          "one Execution:Read gate and both audit rows",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto id = rig.make_run("carol", {{"a-offline", TargetDisposition::Offline},
+                                           {"b-contacted", TargetDisposition::Contacted},
+                                           {"c-withheld", TargetDisposition::Withheld}});
+
+    const auto page = rig.page({{"execution_id", id}});
+    CHECK(rig.gate_calls ==
+          std::vector<std::pair<std::string, std::string>>{{"Execution", "Read"}});
+    REQUIRE(mcp_target_ids(page) ==
+            std::vector<std::string>{"a-offline", "b-contacted", "c-withheld"});
+    CHECK(page.at("targets")[0].at("disposition") == "offline");
+    CHECK(page.at("targets")[2].at("disposition") == "withheld");
+    CHECK(page.at("population") == "listed");
+    CHECK(page.at("targets_state") == "recorded");
+    REQUIRE(rig.ts.audit_log ==
+            std::vector<std::string>{"execution.targets.fetch|success",
+                                     "mcp.get_execution_targets|success"});
+    CHECK(rig.ts.audit_target_ids.front() == id);
+    CHECK(rig.ts.audit_details.front() == "surface=mcp rows=3");
+}
+
+TEST_CASE("MCP get_execution_targets: a lost audit row serves no rows",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    const std::string lost =
+        GENERATE(std::string("execution.targets.fetch"), std::string("mcp.get_execution_targets"));
+    rig.ts.audit_succeeds_for_action_ = [lost](const std::string& action) {
+        return action != lost;
+    };
+    rig.ts.start("operator");
+    const auto id = rig.make_run(
+        "carol", {{"agent-secret", yuzu::server::TargetDisposition::Offline}});
+
+    const auto envelope = rig.call({{"execution_id", id}});
+    INFO(lost);
+    REQUIRE(envelope.contains("error"));
+    CHECK(envelope.at("error").at("code") == kInternalError);
+    CHECK(envelope.at("error").at("data").at("retry_after_ms") == 5000);
+    CHECK_FALSE(envelope.at("error").at("data").contains("audit_persisted"));
+    CHECK(envelope.dump().find("agent-secret") == std::string::npos);
+}
+
+TEST_CASE("MCP get_execution_targets: a confined caller sees exactly its visible agents, never-"
+          "reached ones included",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"a1", "a2"});
+    // a1 was contacted and answered; a2 was recorded offline (no status row, ever); z1 is
+    // outside the caller's scope. Someone else dispatched the run.
+    const auto id = rig.make_run("carol", {{"a1", TargetDisposition::Contacted},
+                                           {"a2", TargetDisposition::Offline},
+                                           {"z1", TargetDisposition::Offline}});
+    yuzu::server::AgentExecStatus status;
+    status.agent_id = "a1";
+    status.status = "success";
+    status.completed_at = 1;
+    REQUIRE(rig.tracker.update_agent_status(id, status));
+
+    const auto page = rig.page({{"execution_id", id}});
+    CHECK(mcp_target_ids(page) == std::vector<std::string>{"a1", "a2"});
+    CHECK(page.at("population").is_null()); // describes the whole run, not the caller's part
+    CHECK(page.dump().find("z1") == std::string::npos);
+
+    // The only visible device was never reached: its target row is what admits the caller.
+    rig.scope = mcp_visible({"a2"});
+    const auto offline_only = rig.make_run("carol", {{"a2", TargetDisposition::Offline},
+                                                     {"z1", TargetDisposition::Contacted}});
+    CHECK(mcp_target_ids(rig.page({{"execution_id", offline_only}})) ==
+          std::vector<std::string>{"a2"});
+
+    // An in-scope status row alone admits too: no target row is visible, so the page is empty.
+    const auto status_only = rig.make_run("carol", {{"z1", TargetDisposition::Contacted}});
+    status.agent_id = "a2";
+    REQUIRE(rig.tracker.update_agent_status(status_only, status));
+    CHECK(mcp_target_ids(rig.page({{"execution_id", status_only}})).empty());
+}
+
+TEST_CASE("MCP get_execution_targets: scope and filters apply before the page limit",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"m1", "m2"});
+    const auto id = rig.make_run("carol", {{"a0", TargetDisposition::Offline},
+                                           {"m1", TargetDisposition::Contacted},
+                                           {"m2", TargetDisposition::Offline},
+                                           {"z1", TargetDisposition::Offline},
+                                           {"z2", TargetDisposition::Offline}});
+
+    // Out-of-scope rows before the first and after the last visible row occupy no slot and do
+    // not make the page "more".
+    const auto page = rig.page({{"execution_id", id}, {"limit", 2}});
+    CHECK(mcp_target_ids(page) == std::vector<std::string>{"m1", "m2"});
+    CHECK(page.at("has_more") == false);
+    CHECK(page.at("next_cursor") == "");
+
+    const auto offline =
+        rig.page({{"execution_id", id}, {"disposition", {"offline"}}, {"limit", 1}});
+    CHECK(mcp_target_ids(offline) == std::vector<std::string>{"m2"});
+    CHECK(offline.at("has_more") == false);
+}
+
+TEST_CASE("MCP get_execution_targets: a confined dispatcher who can see none of the targets gets "
+          "an empty page",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"a1"});
+    const auto id = rig.make_run("bob", {{"z1", TargetDisposition::Offline},
+                                         {"z2", TargetDisposition::Withheld}});
+
+    const auto page = rig.page({{"execution_id", id}});
+    CHECK(page.at("targets").empty());
+    CHECK(page.at("has_more") == false);
+    CHECK(page.at("population").is_null());
+    CHECK(page.at("targets_state") == "recorded");
+    CHECK(page.dump().find("z1") == std::string::npos);
+    CHECK(page.dump().find("z2") == std::string::npos);
+}
+
+TEST_CASE("MCP get_execution_targets: a service-scoped token is admitted by an in-scope target "
+          "row and never by its minting account",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "mina"; // the MINTING account
+    rig.ts.mock_token_scope_service = "A";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"a1"});
+    const auto minters_run = rig.make_run("mina", {{"z1", TargetDisposition::Offline}});
+    const auto refused = rig.call({{"execution_id", minters_run}});
+    REQUIRE(refused.contains("error"));
+    CHECK(refused.at("error").at("message") == "Execution not found: " + minters_run);
+
+    const auto mixed = rig.make_run("carol", {{"a1", TargetDisposition::Offline},
+                                              {"z1", TargetDisposition::Offline}});
+    CHECK(mcp_target_ids(rig.page({{"execution_id", mixed}})) ==
+          std::vector<std::string>{"a1"});
+
+    // A service scope with no tagged agent is admitted with an empty scope: it sees nothing.
+    rig.scope = yuzu::server::authz::deny_all();
+    CHECK(rig.call({{"execution_id", mixed}}).contains("error"));
+}
+
+TEST_CASE("MCP get_execution_targets: a hidden run and an unknown id answer alike, and only a "
+          "confined caller leaves a denied row",
+          "[pg][mcp][integration][execution][targets][scope][notfound]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    const auto hidden =
+        rig.make_run("carol", {{"z1", yuzu::server::TargetDisposition::Offline}});
+    const std::string unknown = "no-such-run";
+    rig.scope = mcp_visible({"a1"});
+
+    const auto hidden_answer = rig.call({{"execution_id", hidden}});
+    REQUIRE(rig.ts.audit_log ==
+            std::vector<std::string>{"execution.targets.fetch|denied"});
+    CHECK(rig.ts.audit_target_ids.back() == hidden);
+    // The row carries the correlation id of the answer it records.
+    CHECK(rig.ts.audit_details.back().ends_with(
+        "correlation_id=" +
+        hidden_answer.at("error").at("data").at("correlation_id").get<std::string>()));
+    const auto unknown_answer = rig.call({{"execution_id", unknown}});
+    CHECK(stable_error(hidden_answer, hidden) == stable_error(unknown_answer, unknown));
+    CHECK(hidden_answer.at("error").at("code") == kInvalidParams);
+    CHECK(hidden_answer.at("error").at("message") == "Execution not found: " + hidden);
+    CHECK_FALSE(hidden_answer.at("error").at("data").contains("audit_persisted"));
+    CHECK(hidden_answer.dump().find("z1") == std::string::npos);
+
+    // An unrestricted caller's unknown id is an ordinary not-found with no audit row.
+    rig.ts.audit_log.clear();
+    rig.scope = std::nullopt;
+    CHECK(rig.call({{"execution_id", unknown}}).contains("error"));
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a lost denied row is reported and the answer stays not found",
+          "[pg][mcp][integration][execution][targets][scope][notfound]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.audit_succeeds_ = false;
+    rig.ts.start("operator");
+    rig.scope = mcp_visible({"a1"});
+
+    const auto answer = rig.call({{"execution_id", "no-such-run"}});
+    REQUIRE(answer.contains("error"));
+    CHECK(answer.at("error").at("message") == "Execution not found: no-such-run");
+    CHECK(answer.at("error").at("data").at("audit_persisted") == false);
+}
+
+TEST_CASE("MCP get_execution_targets: a bad argument answers alike for a hidden and an unknown "
+          "run",
+          "[pg][mcp][integration][execution][targets][scope][notfound]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    const auto hidden =
+        rig.make_run("carol", {{"z1", yuzu::server::TargetDisposition::Offline}});
+    rig.scope = mcp_visible({"a1"});
+
+    for (const auto& bad : {nlohmann::json{{"limit", 0}}, nlohmann::json{{"outcomes", {"none"}}}}) {
+        INFO(bad.dump());
+        auto for_hidden = bad;
+        for_hidden["execution_id"] = hidden;
+        auto for_unknown = bad;
+        for_unknown["execution_id"] = "no-such-run";
+        const auto a = rig.call(for_hidden);
+        CHECK(a.at("error").at("code") == kInvalidParams);
+        CHECK(stable_error(a, hidden) == stable_error(rig.call(for_unknown), "no-such-run"));
+    }
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alike for every id, "
+          "never an empty page",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto hidden = rig.make_run("carol", {{"z1", TargetDisposition::Offline}});
+    const auto visible = rig.make_run("carol", {{"a1", TargetDisposition::Offline}});
+
+    const auto expect_degraded = [&](bool confined) {
+        INFO("confined=" << confined);
+        rig.scope = confined ? mcp_visible({"a1"}) : yuzu::server::authz::VisibleSet{std::nullopt};
+        const auto broken = rig.call({{"execution_id", visible}});
+        REQUIRE(broken.contains("error"));
+        CHECK_FALSE(broken.contains("result"));
+        CHECK(broken.at("error").at("code") == kInternalError);
+        CHECK(broken.at("error").at("data").at("retry_after_ms") == 5000);
+        CHECK(stable_error(broken, visible) ==
+              stable_error(rig.call({{"execution_id", hidden}}), hidden));
+        CHECK(stable_error(broken, visible) ==
+              stable_error(rig.call({{"execution_id", "no-such-run"}}), "no-such-run"));
+    };
+
+    // Each of the handler's three reads broken on its own, the gate healthy throughout.
+    {
+        yuzu::test::SqlFault targets(
+            rig.bundle.pool(),
+            "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden",
+            "ALTER TABLE execution_tracker.target_hidden RENAME TO execution_target");
+        targets.arm();
+        expect_degraded(false);
+        expect_degraded(true);
+    }
+    {
+        yuzu::test::SqlFault runs(
+            rig.bundle.pool(),
+            "ALTER TABLE execution_tracker.executions RENAME TO executions_hidden",
+            "ALTER TABLE execution_tracker.executions_hidden RENAME TO executions");
+        runs.arm();
+        expect_degraded(false);
+        expect_degraded(true);
+    }
+    {
+        // Only a confined call reads the agent status table.
+        yuzu::test::SqlFault statuses(
+            rig.bundle.pool(),
+            "ALTER TABLE execution_tracker.agent_exec_status RENAME TO status_hidden",
+            "ALTER TABLE execution_tracker.status_hidden RENAME TO agent_exec_status");
+        statuses.arm();
+        expect_degraded(true);
+    }
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined scope fails closed",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "";
+    rig.ts.start("operator");
+    const auto id = rig.make_run("bob", {{"a1", yuzu::server::TargetDisposition::Offline}});
+    rig.scope = mcp_visible({"a1"});
+
+    const auto answer = rig.call({{"execution_id", id}});
+    REQUIRE(answer.contains("error"));
+    CHECK(answer.at("error").at("code") == kInternalError);
+    CHECK(answer.at("error").at("data").at("retry_after_ms") == 5000);
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: outcome none selects the undecided rows",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto id = rig.make_run("carol", {{"a", TargetDisposition::Contacted},
+                                           {"b", TargetDisposition::Contacted},
+                                           {"c", TargetDisposition::Offline},
+                                           {"d", TargetDisposition::NotSent}});
+    for (const auto& [agent, result] :
+         {std::pair{"a", "success"}, std::pair{"b", "failure"}}) {
+        yuzu::server::AgentExecStatus status;
+        status.agent_id = agent;
+        status.status = result;
+        status.completed_at = 1;
+        REQUIRE(rig.tracker.update_agent_status(id, status));
+    }
+
+    const auto undecided = rig.page({{"execution_id", id}, {"outcome", {"none"}}});
+    CHECK(mcp_target_ids(undecided) == std::vector<std::string>{"c", "d"});
+    for (const auto& row : undecided.at("targets"))
+        CHECK(row.at("outcome") == "");
+    // The filter applies before the limit: the first undecided row, not an empty first page.
+    const auto first = rig.page({{"execution_id", id}, {"outcome", {"none"}}, {"limit", 1}});
+    CHECK(mcp_target_ids(first) == std::vector<std::string>{"c"});
+    CHECK(first.at("has_more") == true);
+    CHECK(mcp_target_ids(rig.page({{"execution_id", id}, {"outcome", {"none", "failure"}}})) ==
+          std::vector<std::string>{"b", "c", "d"});
+    CHECK(rig.call({{"execution_id", id}, {"disposition", {"none"}}}).contains("error"));
+}
+
+TEST_CASE("MCP get_execution_targets: a malformed argument is refused with no page, no audit row "
+          "and no retry hint",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    const auto id = rig.make_run("carol", {{"a", yuzu::server::TargetDisposition::Offline}});
+
+    const std::vector<nlohmann::json> bad{
+        {{"execution_id", "a b"}},
+        {{"limit", 0}},
+        {{"limit", 1001}},
+        {{"limit", "5"}},
+        {{"limit", 1.5}},
+        {{"cursor", std::string(yuzu::server::kMaxTargetIdBytes + 1, 'x')}},
+        {{"cursor", std::string("a\0b", 3)}},
+        {{"disposition", {"gone"}}},
+        {{"outcome", nlohmann::json::array()}},
+        {{"outcomes", {"none"}}}, // a misspelled filter must never serve an unfiltered page
+        {{"offset", 1}}};
+    for (const auto& extra : bad) {
+        nlohmann::json arguments{{"execution_id", id}};
+        arguments.update(extra);
+        INFO(arguments.dump());
+        const auto answer = rig.call(arguments);
+        CHECK_FALSE(answer.contains("result"));
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("code") == kInvalidParams);
+        CHECK(answer.at("error").at("data").at("retry_after_ms").is_null());
+    }
+
+    // Bytes that are not UTF-8 never reach the tool: the transport refuses the request.
+    auto res = rig.ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":771,)"
+                                       R"("params":{"name":"get_execution_targets",)"
+                                       R"("arguments":{"execution_id":"e","cursor":")") +
+                           "\xff" + R"("}}})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a non-object arguments is the dispatcher's refusal, and the "
+          "tool never runs",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    for (const auto& bad : {nlohmann::json::array(), nlohmann::json(5)}) {
+        INFO(bad.dump());
+        rig.ts.audit_log.clear();
+        const auto answer = rig.call(bad);
+        CHECK(answer.at("error").at("code") == kInvalidParams);
+        CHECK(answer.at("error").at("message") == "arguments must be a JSON object");
+        CHECK(rig.ts.audit_log ==
+              std::vector<std::string>{"mcp.get_execution_targets|denied"});
+    }
+    CHECK(rig.gate_calls.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a walk at limit 1 reaches every stored id once, an empty "
+          "one included",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto id = rig.make_run("carol", {{"", TargetDisposition::Offline},
+                                           {"a\x01z", TargetDisposition::Offline},
+                                           {"b", TargetDisposition::Offline}});
+
+    std::vector<std::string> walked;
+    nlohmann::json arguments{{"execution_id", id}, {"limit", 1}};
+    for (int pages = 0;; ++pages) {
+        REQUIRE(pages < 10);
+        const auto page = rig.page(arguments);
+        CHECK(page.at("page_size") == 1);
+        for (const auto& agent : mcp_target_ids(page))
+            walked.push_back(agent);
+        if (!page.at("has_more").get<bool>())
+            break;
+        arguments["cursor"] = page.at("next_cursor");
+    }
+    CHECK(walked == std::vector<std::string>{"", "a\x01z", "b"});
+}
+
+TEST_CASE("MCP get_execution_targets: an unwired gate or tracker fails closed",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    const bool no_gate = GENERATE(true, false);
+    INFO("no_gate=" << no_gate);
+    if (no_gate)
+        rig.ts.fleet_read_fn_for_test = {};
+    else
+        rig.ts.execution_tracker_for_test = nullptr;
+    rig.ts.start("operator");
+    const auto id = rig.make_run(
+        "carol", {{"agent-secret", yuzu::server::TargetDisposition::Offline}});
+
+    const auto answer = rig.call({{"execution_id", id}});
+    REQUIRE(answer.contains("error"));
+    CHECK(answer.at("error").at("code") == kInternalError);
+    const auto& data = answer.at("error").at("data");
+    CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+    // An unwired gate cannot succeed on a retry; a missing tracker answers as a store fault does.
+    CHECK(data.at("retry_after_ms") == (no_gate ? nlohmann::json() : nlohmann::json(5000)));
+    CHECK(answer.dump().find("agent-secret") == std::string::npos);
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: the read tier and read-only mode serve it, and tools/list "
+          "marks it a read",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.read_only_mode_ = GENERATE(false, true);
+    rig.ts.start("readonly");
+    const auto id = rig.make_run("carol", {{"a", yuzu::server::TargetDisposition::Offline}});
+    CHECK(mcp_target_ids(rig.page({{"execution_id", id}})) == std::vector<std::string>{"a"});
+
+    auto res = rig.ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":772})");
+    REQUIRE(res);
+    const auto tools = nlohmann::json::parse(res->body).at("result").at("tools");
+    const auto tool = std::find_if(tools.begin(), tools.end(), [](const nlohmann::json& t) {
+        return t.at("name") == "get_execution_targets";
+    });
+    REQUIRE(tool != tools.end());
+    CHECK(tool->at("annotations").at("readOnlyHint") == true);
+    CHECK(tool->at("annotations").at("idempotentHint") == true);
+
+    // The description names the sibling, the source of the id, the freshness, what an empty or
+    // partial list means and the retryable errors.
+    const auto text = tool->at("description").get<std::string>();
+    CHECK(text.size() < 4096);
+    for (const char* clause :
+         {"get_execution_status", "execute_instruction", "list_executions", "query_responses",
+          "read when it is called", "targets_incomplete", "never reads a device's absence",
+          "retry_after_ms"}) {
+        INFO(clause);
+        CHECK(text.find(clause) != std::string::npos);
+    }
+
+    // The schema bounds the id and serves the tracker's own token lists.
+    const auto& in = tool->at("inputSchema").at("properties");
+    CHECK(in.at("execution_id").at("maxLength") == 128);
+    std::vector<std::string> dispositions(yuzu::server::kTargetDispositionTokens.begin(),
+                                          yuzu::server::kTargetDispositionTokens.end());
+    std::vector<std::string> outcomes(yuzu::server::kTargetOutcomeTokens.begin(),
+                                      yuzu::server::kTargetOutcomeTokens.end());
+    outcomes.push_back("none");
+    CHECK(in.at("disposition").at("items").at("enum") == nlohmann::json(dispositions));
+    CHECK(in.at("outcome").at("items").at("enum") == nlohmann::json(outcomes));
+    const auto& row =
+        tool->at("outputSchema").at("properties").at("targets").at("items").at("properties");
+    outcomes.pop_back();
+    outcomes.insert(outcomes.begin(), ""); // undecided
+    CHECK(row.at("disposition").at("enum") == nlohmann::json(dispositions));
+    CHECK(row.at("outcome").at("enum") == nlohmann::json(outcomes));
+}
+
+TEST_CASE("MCP get_execution_targets: the body conforms to the advertised output schema and never "
+          "carries the scope expression or parameter values",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    const auto id = rig.make_run("carol", {{"a", yuzu::server::TargetDisposition::Offline}});
+
+    auto listed = rig.ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":773})");
+    REQUIRE(listed);
+    const auto tools = nlohmann::json::parse(listed->body).at("result").at("tools");
+    const auto tool = std::find_if(tools.begin(), tools.end(), [](const nlohmann::json& t) {
+        return t.at("name") == "get_execution_targets";
+    });
+    REQUIRE(tool != tools.end());
+
+    for (const bool confined : {false, true}) {
+        INFO("confined=" << confined);
+        rig.scope = confined ? mcp_visible({"a"}) : yuzu::server::authz::VisibleSet{std::nullopt};
+        const auto envelope = rig.call({{"execution_id", id}});
+        const auto& body = envelope.at("result").at("structuredContent");
+        CHECK(body.at("targets").at(0).at("outcome") == "");
+        CHECK(yuzu::test::schema_violation(tool->at("outputSchema"), body) == "");
+        CHECK(envelope.dump().find("scope_expression") == std::string::npos);
+        CHECK(envelope.dump().find("parameter_values") == std::string::npos);
+        CHECK(envelope.dump().find("SECRET-") == std::string::npos);
+    }
+}
+
 // #4030 Gate 8 fix: get_workflow_execution had ZERO prior MCP-level test
 // coverage (quality-engineer + cpp-safety, Gate 3) -- the confinement fix
 // (security-guardian, Gate 2 HIGH: workflow_execution_detail_json had no
@@ -23995,7 +24897,11 @@ TEST_CASE("MCP preview_scope_targets: result_set_unusable carries an honest retr
                                                                 set->id) != std::string::npos);
         CHECK(body["error"]["data"]["retry_after_ms"].is_null());
         CHECK(body["error"]["data"].value("remediation", "") ==
-              "re-run the producer that created the set, then use the new set");
+              "re-run the producer that created the set, then use the new set; a set that is "
+              "partial because an inventory query left a device out over the per-device limit is "
+              "partial again on a re-run until that device is within the limit; rebuild a "
+              "partial parent set first, because a set narrowed by a parent inherits the "
+              "parent's stored counts");
     }
 }
 
@@ -50086,6 +50992,9 @@ TEST_CASE("MCP reevaluate_result_set: an unsupported source_kind is refused as "
 // every prior test above either left the gate unconfined or never wired a
 // real InventoryStore far enough to exercise the narrowing loop at all.
 // Mirrors the equivalent REST-side test (test_rest_result_sets_async.cpp).
+// Kills: the store call's scope argument replaced by nullopt (applied alone to production: the
+// store then returns both seeded devices and device_count reads 2, not 1). The scope reaching the
+// store is asserted through the produced membership, not a count of rows read.
 TEST_CASE("MCP create_result_set_from_inventory_query: matched membership is confined to "
           "the caller's fleet_read_fn scope, never the whole fleet",
           "[pg][mcp][integration][result-sets][security]") {
@@ -54054,6 +54963,906 @@ TEST_CASE("MCP #4644: create_offload_target neutralises the caller-supplied name
     CHECK(ts.audit_target_ids.back() == "evil_result_success_x_y");
 }
 
+namespace {
+// Three generic inventory rows through a real InventoryStore: the fixture the inventory-tool
+// characterization and model cases share.
+void mcp_seed_inventory(yuzu::server::InventoryStore& inv) {
+    inv.upsert("agent-a", "hardware", R"({"cpu":"x","cores":8})", 100);
+    inv.upsert("agent-a", "network", R"({"n":1})", 90);
+    inv.upsert("agent-b", "hardware", "plain text, not json", 80);
+}
+
+nlohmann::json mcp_inventory_call(McpTestServer& ts, const std::string& tool,
+                                  const nlohmann::json& args) {
+    const nlohmann::json req = {{"jsonrpc", "2.0"},
+                                {"method", "tools/call"},
+                                {"id", 1},
+                                {"params", {{"name", tool}, {"arguments", args}}}};
+    auto res = ts.call(req.dump());
+    REQUIRE(res);
+    return nlohmann::json::parse(res->body);
+}
+} // namespace
+
+namespace {
+// The text payload of a successful inventory tool call, parsed.
+nlohmann::json mcp_inventory_text(const nlohmann::json& body) {
+    REQUIRE(body.contains("result"));
+    return nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+}
+
+// The (agent, plugin) pairs of a result's `results`, in order.
+std::vector<std::string> mcp_inventory_keys(const nlohmann::json& payload) {
+    std::vector<std::string> keys;
+    for (const auto& r : payload["results"])
+        keys.push_back(r["agent_id"].get<std::string>() + "/" + r["plugin"].get<std::string>());
+    return keys;
+}
+} // namespace
+
+// The three generic inventory tools on the shared model (inventory_model.hpp). Before this change
+// they returned a bare array in content[0].text with `data` as a STRING, silently dropped a
+// wrong-typed filter (so `agent_id: 123` read every device) and defaulted a `limit` below 1 to
+// 100; each of those is a deliberate, asserted difference below.
+TEST_CASE("MCP inventory tools: query_inventory on the shared model",
+          "[pg][mcp][integration][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    mcp_seed_inventory(inventory);
+
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+    const std::vector<std::string> all{"agent-a/hardware", "agent-a/network", "agent-b/hardware"};
+
+    SECTION("the payload is one object, identical in text and structuredContent") {
+        const auto body = mcp_inventory_call(ts, "query_inventory", nlohmann::json::object());
+        const auto payload = mcp_inventory_text(body);
+        REQUIRE(payload.is_object());
+        CHECK(mcp_inventory_keys(payload) == all);
+        CHECK(payload["results"][0]["data"] == nlohmann::json({{"cpu", "x"}, {"cores", 8}}));
+        CHECK(payload["results"][0]["collected_at"] == 100);
+        CHECK(payload["results"][2]["data"] == "plain text, not json"); // not JSON: a string
+        CHECK(payload["result_truncated_by_cap"] == false);
+        CHECK(payload["next_cursor"].is_null());
+        CHECK_FALSE(payload.contains("next_offset")); // paging is by cursor only
+        CHECK(payload["results_excluded_by_poison"] == 0);
+        CHECK_FALSE(payload.contains("results_excluded_by_size"));
+        CHECK_FALSE(payload.contains("scope_basis")); // an unrestricted read
+        CHECK(body["result"]["structuredContent"] == payload);
+        CHECK_FALSE(body["result"].contains("result_truncated_by_cap")); // no sibling field
+    }
+
+    SECTION("cursor, next_cursor and limit page the rows") {
+        const auto first = mcp_inventory_text(
+            mcp_inventory_call(ts, "query_inventory", {{"limit", 2}}));
+        CHECK(mcp_inventory_keys(first) == std::vector<std::string>{all[0], all[1]});
+        CHECK(first["result_truncated_by_cap"] == true);
+        REQUIRE(first["next_cursor"].is_string());
+        const auto second = mcp_inventory_text(mcp_inventory_call(
+            ts, "query_inventory", {{"limit", 2}, {"cursor", first["next_cursor"]}}));
+        CHECK(mcp_inventory_keys(second) == std::vector<std::string>{all[2]});
+        CHECK(second["result_truncated_by_cap"] == false);
+        CHECK(second["next_cursor"].is_null());
+        // limit above the maximum is clamped, not an error.
+        const auto big = mcp_inventory_text(
+            mcp_inventory_call(ts, "query_inventory", {{"limit", 5000}}));
+        CHECK(mcp_inventory_keys(big) == all);
+    }
+
+    SECTION("a cursor is bound to the filters of the request that issued it") {
+        const auto first = mcp_inventory_text(mcp_inventory_call(
+            ts, "query_inventory", {{"plugin", "hardware"}, {"limit", 1}}));
+        REQUIRE(first["next_cursor"].is_string());
+        // Same filters: the next page.
+        const auto next = mcp_inventory_text(mcp_inventory_call(
+            ts, "query_inventory",
+            {{"plugin", "hardware"}, {"limit", 1}, {"cursor", first["next_cursor"]}}));
+        CHECK(mcp_inventory_keys(next) == std::vector<std::string>{all[2]});
+        // Any changed or dropped filter is -32602 with the shared message.
+        for (const nlohmann::json& args :
+             {nlohmann::json{{"plugin", "network"}, {"cursor", first["next_cursor"]}},
+              nlohmann::json{{"cursor", first["next_cursor"]}},
+              nlohmann::json{{"plugin", "hardware"}, {"since", 1}, {"cursor", first["next_cursor"]}},
+              nlohmann::json{{"plugin", "hardware"}, {"agent_id", "agent-a"},
+                             {"cursor", first["next_cursor"]}}}) {
+            INFO(args.dump());
+            const auto body = mcp_inventory_call(ts, "query_inventory", args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            CHECK(body["error"]["message"].get<std::string>().find("does not match this query") !=
+                  std::string::npos);
+        }
+    }
+
+    SECTION("an empty page can carry a cursor, so a walk must go on until it is null") {
+        // The first row in key order is too deep to serve: with limit 1 the first page is empty, yet the
+        // cursor names the row the store passed, and the walk reaches every servable row.
+        std::string deep;
+        for (int i = 0; i < 33; ++i)
+            deep += R"({"a":)";
+        deep += "1";
+        for (int i = 0; i < 33; ++i)
+            deep += "}";
+        inventory.upsert("agent-0p", "deep", deep, 300);
+        nlohmann::json cursor;
+        std::vector<std::string> walked;
+        bool saw_empty_with_cursor = false;
+        for (int guard = 0; guard < 10; ++guard) {
+            nlohmann::json args{{"limit", 1}};
+            if (!cursor.is_null())
+                args["cursor"] = cursor;
+            const auto page = mcp_inventory_text(mcp_inventory_call(ts, "query_inventory", args));
+            for (const auto& k : mcp_inventory_keys(page))
+                walked.push_back(k);
+            if (page["results"].empty() && !page["next_cursor"].is_null())
+                saw_empty_with_cursor = true;
+            cursor = page["next_cursor"];
+            if (cursor.is_null())
+                break;
+        }
+        CHECK(saw_empty_with_cursor);
+        CHECK(walked == all);
+    }
+
+    SECTION("agent_id, plugin, since and until filter") {
+        CHECK(mcp_inventory_keys(mcp_inventory_text(mcp_inventory_call(
+                  ts, "query_inventory", {{"agent_id", "agent-a"}}))) ==
+              std::vector<std::string>{all[0], all[1]});
+        CHECK(mcp_inventory_keys(mcp_inventory_text(mcp_inventory_call(
+                  ts, "query_inventory", {{"plugin", "hardware"}}))) ==
+              std::vector<std::string>{all[0], all[2]});
+        CHECK(mcp_inventory_keys(mcp_inventory_text(
+                  mcp_inventory_call(ts, "query_inventory", {{"since", 95}}))) ==
+              std::vector<std::string>{all[0]});
+        CHECK(mcp_inventory_keys(mcp_inventory_text(
+                  mcp_inventory_call(ts, "query_inventory", {{"until", 90}}))) ==
+              std::vector<std::string>{all[1], all[2]});
+    }
+
+    SECTION("a wrong-typed or out-of-range argument is -32602 with the shared message") {
+        const std::vector<std::pair<nlohmann::json, std::string>> bad{
+            {{{"agent_id", 123}}, "agent_id must be a string"},
+            {{{"plugin", 5}}, "plugin must be a string"},
+            {{{"limit", 0}}, "limit must be at least 1"},
+            {{{"limit", -5}}, "limit must be at least 1"},
+            {{{"limit", "2"}}, "limit must be a JSON integer"},
+            {{{"limit", 1.5}}, "limit must be a JSON integer"},
+            {{{"cursor", 5}}, "cursor must be a string"},
+            {{{"cursor", nullptr}}, "cursor must be a string"},
+            {{{"cursor", ""}}, "cursor is not valid; restart from the first page"},
+            {{{"cursor", "not-a-cursor"}}, "cursor is not valid; restart from the first page"},
+            {{{"cursor", std::string(2049, 'A')}}, "cursor is not valid; restart from the first page"},
+            {{{"since", "x"}}, "since must be a JSON integer that fits in a signed 64-bit value"},
+            {{{"until", 0}}, "until must be a positive epoch second or omitted"},
+        };
+        for (const auto& [args, message] : bad) {
+            INFO(args.dump());
+            const auto body = mcp_inventory_call(ts, "query_inventory", args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            CHECK(body["error"]["message"] == message);
+        }
+        // Rejected at the handler, for an untiered and a `readonly` session alike: the dispatcher
+        // does not validate a legacy tool's arguments against its inputSchema.
+        McpTestServer readonly;
+        readonly.inventory_store_for_test = &inventory;
+        readonly.start("readonly");
+        const auto body = mcp_inventory_call(readonly, "query_inventory", {{"limit", "x"}});
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"] == "limit must be a JSON integer");
+        CHECK(ts.audit_log.empty()); // a refused call writes no row
+    }
+
+    SECTION("a null arguments value is refused by the dispatcher for every tool") {
+        const nlohmann::json req = {{"jsonrpc", "2.0"},
+                                    {"method", "tools/call"},
+                                    {"id", 1},
+                                    {"params", {{"name", "query_inventory"}, {"arguments", nullptr}}}};
+        auto res = ts.call(req.dump());
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == -32602);
+        CHECK(body["error"]["message"] == "arguments must be a JSON object");
+    }
+
+    SECTION("a too-deep row is excluded and counted, a many-key row is served, and next_cursor "
+            "advances past the excluded one") {
+        // 33 levels of nesting is over the shared depth bound. A 5,000-key object has no bound
+        // of its own: it is validated and spliced like any other blob. Both ids sort before the
+        // seeded ones, so these two rows come first.
+        std::string deep;
+        for (int i = 0; i < 33; ++i)
+            deep += R"({"a":)";
+        deep += "1";
+        for (int i = 0; i < 33; ++i)
+            deep += "}";
+        inventory.upsert("agent-0p", "deep", deep, 300);
+        std::string wide = "{";
+        for (int i = 0; i < 5000; ++i)
+            wide += (i ? ",\"k" : "\"k") + std::to_string(i) + "\":1";
+        wide += "}";
+        inventory.upsert("agent-0w", "wide", wide, 200);
+
+        const auto payload = mcp_inventory_text(
+            mcp_inventory_call(ts, "query_inventory", {{"limit", 3}}));
+        CHECK(mcp_inventory_keys(payload) == std::vector<std::string>{"agent-0w/wide", all[0]});
+        CHECK(payload["results_excluded_by_poison"] == 1);
+        CHECK(payload["result_truncated_by_cap"] == true);
+        // The store consumed three rows, one of them excluded: the cursor names the third.
+        REQUIRE(payload["next_cursor"].is_string());
+        CHECK(payload["results"][0]["data"].size() == 5000);
+        const auto rest = mcp_inventory_text(mcp_inventory_call(
+            ts, "query_inventory", {{"limit", 3}, {"cursor", payload["next_cursor"]}}));
+        CHECK(mcp_inventory_keys(rest) == std::vector<std::string>{all[1], all[2]});
+    }
+}
+
+TEST_CASE("MCP inventory tools: get_agent_inventory and list_inventory_tables on the shared model",
+          "[pg][mcp][integration][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    mcp_seed_inventory(inventory);
+
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+
+    SECTION("get_agent_inventory carries agent_id and raw data in the shared payload") {
+        const auto body = mcp_inventory_call(ts, "get_agent_inventory", {{"agent_id", "agent-a"}});
+        const auto payload = mcp_inventory_text(body);
+        CHECK(mcp_inventory_keys(payload) ==
+              std::vector<std::string>{"agent-a/hardware", "agent-a/network"});
+        CHECK(payload["results"][0]["data"] == nlohmann::json({{"cpu", "x"}, {"cores", 8}}));
+        CHECK(payload["result_truncated_by_cap"] == false);
+        CHECK(payload["next_cursor"].is_null());
+        CHECK(payload["results_excluded_by_poison"] == 0);
+        CHECK(body["result"]["structuredContent"] == payload);
+        // An agent that reported nothing is an empty, complete page, not an error.
+        const auto none = mcp_inventory_text(
+            mcp_inventory_call(ts, "get_agent_inventory", {{"agent_id", "agent-none"}}));
+        CHECK(none["results"].empty());
+    }
+
+    SECTION("plugin, limit and cursor narrow and page the device's rows") {
+        CHECK(mcp_inventory_keys(mcp_inventory_text(mcp_inventory_call(
+                  ts, "get_agent_inventory", {{"agent_id", "agent-a"}, {"plugin", "network"}}))) ==
+              std::vector<std::string>{"agent-a/network"});
+        const auto first = mcp_inventory_text(
+            mcp_inventory_call(ts, "get_agent_inventory", {{"agent_id", "agent-a"}, {"limit", 1}}));
+        CHECK(mcp_inventory_keys(first) == std::vector<std::string>{"agent-a/hardware"});
+        REQUIRE(first["next_cursor"].is_string());
+        const auto second = mcp_inventory_text(mcp_inventory_call(
+            ts, "get_agent_inventory",
+            {{"agent_id", "agent-a"}, {"limit", 1}, {"cursor", first["next_cursor"]}}));
+        CHECK(mcp_inventory_keys(second) == std::vector<std::string>{"agent-a/network"});
+        // A cursor issued for one device does not fit another, or the same one with a plugin.
+        for (const nlohmann::json& args :
+             {nlohmann::json{{"agent_id", "agent-b"}, {"cursor", first["next_cursor"]}},
+              nlohmann::json{{"agent_id", "agent-a"}, {"plugin", "network"},
+                             {"cursor", first["next_cursor"]}}}) {
+            const auto body = mcp_inventory_call(ts, "get_agent_inventory", args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            CHECK(body["error"]["message"].get<std::string>().find("does not match this query") !=
+                  std::string::npos);
+        }
+    }
+
+    SECTION("a missing, wrong-typed or out-of-range argument is -32602") {
+        const std::vector<std::pair<nlohmann::json, std::string>> bad{
+            {nlohmann::json::object(), "agent_id is required"},
+            {{{"agent_id", ""}}, "agent_id is required"},
+            {{{"agent_id", 123}}, "agent_id must be a string"},
+            {{{"agent_id", "agent-a"}, {"plugin", 5}}, "plugin must be a string"},
+            {{{"agent_id", "agent-a"}, {"limit", 0}}, "limit must be at least 1"},
+            {{{"agent_id", "agent-a"}, {"cursor", 7}}, "cursor must be a string"},
+            {{{"agent_id", "agent-a"}, {"cursor", "zzz"}}, "cursor is not valid; restart from the first page"},
+        };
+        for (const auto& [args, message] : bad) {
+            INFO(args.dump());
+            const auto body = mcp_inventory_call(ts, "get_agent_inventory", args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            CHECK(body["error"]["message"] == message);
+        }
+        CHECK(ts.audit_log.empty());
+    }
+
+    SECTION("list_inventory_tables returns one object with the tables") {
+        const auto body = mcp_inventory_call(ts, "list_inventory_tables", nlohmann::json::object());
+        const auto payload = mcp_inventory_text(body);
+        REQUIRE(payload.is_object());
+        REQUIRE(payload["tables"].size() == 2);
+        CHECK(payload["tables"][0] ==
+              nlohmann::json({{"plugin", "hardware"}, {"agent_count", 2}, {"last_collected", 100}}));
+        CHECK(payload["tables"][1] ==
+              nlohmann::json({{"plugin", "network"}, {"agent_count", 1}, {"last_collected", 90}}));
+        CHECK_FALSE(payload.contains("scope_basis"));
+        CHECK(body["result"]["structuredContent"] == payload);
+    }
+}
+
+namespace {
+// The raw HTTP response of an inventory tool call (the byte-level tests read its body directly).
+std::unique_ptr<httplib::Response> mcp_inventory_raw(McpTestServer& ts, const std::string& tool,
+                                                     const nlohmann::json& args) {
+    const nlohmann::json req = {{"jsonrpc", "2.0"},
+                                {"method", "tools/call"},
+                                {"id", 1},
+                                {"params", {{"name", tool}, {"arguments", args}}}};
+    auto res = ts.call(req.dump());
+    REQUIRE(res);
+    return res;
+}
+
+// A stored blob a DOM round-trip would change (a repeated key, an integer beyond 64 bits, an
+// exponent spelling, a trailing zero, an escaped NUL spelled backslash-u) that also carries every
+// character a JSON string must escape when the tool's text is embedded in the response: a quote, a
+// backslash, a non-ASCII character, and raw newlines and tabs between tokens (legal JSON
+// whitespace, which a stored pretty-printed blob has).
+const std::string kMcpFidelityBlob =
+    "{\n\t\"x\":1, \"x\":2,\n\t\"n\":123456789012345678901234567890, \"e\":1E2, \"f\":1.50,\n"
+    "\t\"q\":\"say \\\"hi\\\" \\\\ back\\nslash\", \"u\":\"é\\u0000\"\n}";
+
+std::string mcp_record_text(const std::string& agent, const std::string& plugin,
+                            const std::string& stored, std::int64_t at) {
+    return R"({"agent_id":")" + agent + R"(","plugin":")" + plugin + R"(","data":)" + stored +
+           R"(,"collected_at":)" + std::to_string(at) + "}";
+}
+} // namespace
+
+// Kills: serving `data` through a DOM (the repeated key collapses, the big integer becomes a
+// double, 1E2 becomes 100.0) on either tool, and an embedding that does not escape the stored
+// text inside content[0].text. The assertions compare raw substrings, never a parsed value:
+//   - structuredContent is spliced into the response body, so the record text is a substring of
+//     the response body itself;
+//   - content[0].text carries the same body as a JSON STRING, so after the response is parsed
+//     once and the text field read, the record text is a substring of that decoded string.
+TEST_CASE("MCP inventory tools: the stored blob reaches the client byte for byte on query_inventory "
+          "and get_agent_inventory",
+          "[pg][mcp][integration][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    inventory.upsert("agent-f", "src_f", kMcpFidelityBlob, 300);
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+    const auto expected = mcp_record_text("agent-f", "src_f", kMcpFidelityBlob, 300);
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", {{"plugin", "src_f"}}},
+             {"get_agent_inventory", {{"agent_id", "agent-f"}}}}) {
+        INFO(tool);
+        const auto res = mcp_inventory_raw(ts, tool, args);
+        CHECK(res->body.find(expected) != std::string::npos);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded()); // the response as a whole is still valid JSON
+        const auto text = body["result"]["content"][0]["text"].get<std::string>();
+        CHECK(text.find(expected) != std::string::npos);
+        // content[0].text and structuredContent are the same body.
+        CHECK(nlohmann::json::parse(text) == body["result"]["structuredContent"]);
+    }
+}
+
+// Kills: a NUL or another control byte in an agent_id or plugin reaching the store (an
+// unrestricted caller would get the degraded -32603 instead of -32602), on either tool.
+TEST_CASE("MCP inventory tools: an agent_id or plugin with a NUL or control byte is -32602 with "
+          "the shared message, before any store read",
+          "[pg][mcp][integration][inventory][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    mcp_seed_inventory(inventory);
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+
+    const std::string agent_msg = "agent_id must be at most 256 bytes with no byte below 0x20";
+    const std::string plugin_msg = "plugin must not contain a byte below 0x20";
+    for (const std::string bad : {std::string("ab\0cd", 5), std::string("ab\x1f"),
+                                  std::string("ab\ncd")}) {
+        INFO(bad.size());
+        for (const auto& [tool, args, message] :
+             std::vector<std::tuple<std::string, nlohmann::json, std::string>>{
+                 {"query_inventory", {{"agent_id", bad}}, agent_msg},
+                 {"query_inventory", {{"plugin", bad}}, plugin_msg},
+                 {"get_agent_inventory", {{"agent_id", bad}}, agent_msg},
+                 {"get_agent_inventory", {{"agent_id", "agent-a"}, {"plugin", bad}}, plugin_msg}}) {
+            INFO(tool << " " << args.dump());
+            const auto body = mcp_inventory_call(ts, tool, args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            CHECK(body["error"]["message"] == message);
+        }
+    }
+    CHECK(ts.audit_log.empty()); // a refused id writes no row
+
+    // A normal id still reads.
+    CHECK(mcp_inventory_keys(mcp_inventory_text(mcp_inventory_call(
+              ts, "query_inventory", {{"agent_id", "agent-a"}, {"plugin", "hardware"}}))) ==
+          std::vector<std::string>{"agent-a/hardware"});
+}
+
+// Kills: get_agent_inventory taking the query default of 100 instead of its own 1000 when no
+// `limit` is named (150 rows come back as 100), and the query default changing to 1000.
+TEST_CASE("MCP inventory tools: get_agent_inventory defaults to a page of 1000, query_inventory "
+          "to 100",
+          "[pg][mcp][integration][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    for (int i = 0; i < 150; ++i)
+        inventory.upsert("agent-many", "src_" + std::to_string(1000 + i), R"({"n":1})", 1000 + i);
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+
+    const auto get = mcp_inventory_text(
+        mcp_inventory_call(ts, "get_agent_inventory", {{"agent_id", "agent-many"}}));
+    CHECK(get["results"].size() == 150);
+    CHECK(get["next_cursor"].is_null());
+    const auto query = mcp_inventory_text(
+        mcp_inventory_call(ts, "query_inventory", {{"agent_id", "agent-many"}}));
+    CHECK(query["results"].size() == 100);
+    CHECK(query["next_cursor"].is_string()); // a full page of 100: the cursor leads on
+    // An explicit limit still wins on get_agent_inventory.
+    CHECK(mcp_inventory_text(mcp_inventory_call(
+                              ts, "get_agent_inventory", {{"agent_id", "agent-many"}, {"limit", 7}}))["results"]
+              .size() == 7);
+}
+
+// Kills: the MCP twin materialising a version_gte set without counting a device whose version
+// could not be compared, so the set reads complete (the REST twin has the same test).
+TEST_CASE("MCP create_result_set_from_inventory_query: a device with a non-comparable version "
+          "makes the set partial",
+          "[pg][mcp][integration][inventory][result-sets][version][unjudged]") {
+    yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::server::InventoryStore inventory{rs_bundle.pool()};
+    REQUIRE(inventory.is_open());
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.start();
+    inventory.upsert("agent-ok", "software", R"({"version":"1.0.0"})", 100);
+    inventory.upsert("agent-build", "software", R"({"version":"1.0.0+build5"})", 100);
+    inventory.upsert("agent-old", "software", R"({"version":"0.5.0"})", 100);
+    const nlohmann::json args{
+        {"name", "gte"},
+        {"conditions", nlohmann::json::array({{{"plugin", "software"},
+                                               {"field", "version"},
+                                               {"op", "version_gte"},
+                                               {"value", "1.0.0"}}})}};
+    auto call = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(call.contains("result"));
+    const auto payload = mcp_inventory_text(call);
+    CHECK(payload["device_count"] == 1);
+    CHECK(payload["agents_unanswered"] == 1);
+    CHECK(payload["agents_failed"] == 0);
+    CHECK(payload["partial"] == true);
+    std::string next_member;
+    CHECK(rs_bundle.get()->members(payload["id"].get<std::string>(), "", 100, next_member) ==
+          std::vector<std::string>{"agent-ok"});
+
+    // A scope that needs the set to be complete is refused; a plain reference still resolves.
+    {
+        yuzu::server::detail::EventBus bus;
+        yuzu::MetricsRegistry registry_metrics;
+        yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+        for (const char* id : {"agent-ok", "agent-build", "agent-old"}) {
+            yuzu::agent::v1::AgentInfo info;
+            info.set_agent_id(id);
+            (void)registry.register_agent(info);
+        }
+        const auto owner = payload["owner_principal"].get<std::string>();
+        const auto evaluate = [&](const std::string& expression) {
+            auto parsed = yuzu::scope::parse(expression);
+            REQUIRE(parsed.has_value());
+            return registry.evaluate_scope(*parsed, nullptr, nullptr, rs_bundle.get(), owner);
+        };
+        const auto set_id = payload["id"].get<std::string>();
+        const auto negated = evaluate("NOT from_result_set:" + set_id);
+        REQUIRE_FALSE(negated.has_value());
+        CHECK(negated.error().kind ==
+              yuzu::server::ScopeEvalError::Kind::ResultSetUnusablePermanent);
+        const auto plain = evaluate("from_result_set:" + set_id);
+        REQUIRE(plain.has_value());
+        CHECK(*plain == std::vector<std::string>{"agent-ok"});
+
+        // With a parent, the device counts only when the parent holds it.
+        const auto parent_of = [&](const std::vector<std::string>& ids) {
+            yuzu::server::CreateRequest cr;
+            cr.owner_principal = owner;
+            cr.source_kind = std::string(yuzu::server::source_kind::kManualCurate);
+            auto set = rs_bundle.get()->create_materialized(cr, ids);
+            REQUIRE(set.has_value());
+            return set->id;
+        };
+        const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+            auto child_args = args;
+            child_args["name"] = name;
+            child_args["parent_id"] = parent_id;
+            auto child =
+                mcp_inventory_call(ts, "create_result_set_from_inventory_query", child_args);
+            REQUIRE(child.contains("result"));
+            return mcp_inventory_text(child);
+        };
+        const auto without = child_of(parent_of({"agent-ok", "agent-old"}), "without");
+        CHECK(without["agents_unanswered"] == 0);
+        CHECK(without["partial"] == false);
+        const auto with = child_of(parent_of({"agent-ok", "agent-build"}), "with");
+        CHECK(with["agents_unanswered"] == 1);
+        CHECK(with["partial"] == true);
+    }
+}
+
+// Kills: the MCP twin not asking the store for the per-device limit, not naming the left-out
+// devices, or not recording their number on the audit row.
+TEST_CASE("MCP create_result_set_from_inventory_query: a device over the per-device limit is left "
+          "out of the set and named",
+          "[pg][mcp][integration][inventory][result-sets][inventory_bulk_limit]") {
+    yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::server::InventoryStore inventory{rs_bundle.pool()};
+    REQUIRE(inventory.is_open());
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.start();
+    const nlohmann::json args{
+        {"name", "limit-probe"},
+        {"conditions", nlohmann::json::array({{{"plugin", "custom"},
+                                               {"field", "field1"},
+                                               {"op", "=="},
+                                               {"value", "hit"}}})}};
+    inventory.upsert("agent-ok", "custom", R"({"field1":"hit"})", 100);
+    inventory.upsert("agent-heavy", "custom", R"({"field1":"hit"})", 100);
+
+    auto whole = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(whole.contains("result"));
+    auto payload = mcp_inventory_text(whole);
+    CHECK(payload["device_count"] == 2);
+    CHECK(payload["excluded_agents"] == nlohmann::json::array());
+    CHECK(payload["excluded_agent_count"] == 0);
+    CHECK(payload["agents_unanswered"] == 0);
+    CHECK(payload["partial"] == false);
+    // The result_set.create row; the mcp.<tool> row with the set id follows it.
+    CHECK(std::count(ts.audit_details.begin(), ts.audit_details.end(),
+                     "inventory_query excluded_agent_count=0") == 1);
+
+    for (int i = 0; i < 32; ++i)
+        inventory.upsert("agent-heavy", "extra_" + std::to_string(i), "{}", 100);
+    auto limited = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(limited.contains("result"));
+    payload = mcp_inventory_text(limited);
+    CHECK(payload["device_count"] == 1);
+    CHECK(payload["excluded_agents"] == nlohmann::json::array({"agent-heavy"}));
+    CHECK(payload["excluded_agent_count"] == 1);
+    CHECK(limited["result"]["structuredContent"] == payload);
+    // The result_set.create row; the mcp.<tool> row with the set id follows it.
+    CHECK(std::count(ts.audit_details.begin(), ts.audit_details.end(),
+                     "inventory_query excluded_agent_count=1") == 1);
+    std::string next_member;
+    const auto members =
+        rs_bundle.get()->members(payload["id"].get<std::string>(), "", 100, next_member);
+    CHECK(members == std::vector<std::string>{"agent-ok"});
+    // The stored set counts the device it could not judge, so it is partial.
+    CHECK(payload["agents_unanswered"] == 1);
+    CHECK(payload["agents_failed"] == 0);
+    CHECK(payload["partial"] == true);
+    const auto limited_id = payload["id"].get<std::string>();
+    const auto owner = payload["owner_principal"].get<std::string>();
+
+    // With a parent, a device the read left out counts only when the parent holds it; the
+    // result still reports every device the read left out, and the parent's counts still add.
+    const auto parent_of = [&](const std::vector<std::string>& ids, std::int64_t unanswered) {
+        yuzu::server::CreateRequest cr;
+        cr.owner_principal = owner;
+        cr.source_kind = std::string(yuzu::server::source_kind::kManualCurate);
+        cr.agents_unanswered = unanswered;
+        auto set = rs_bundle.get()->create_materialized(cr, ids);
+        REQUIRE(set.has_value());
+        return set->id;
+    };
+    const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+        auto child_args = args;
+        child_args["name"] = name;
+        child_args["parent_id"] = parent_id;
+        auto child = mcp_inventory_call(ts, "create_result_set_from_inventory_query", child_args);
+        REQUIRE(child.contains("result"));
+        return mcp_inventory_text(child);
+    };
+    const auto outside = child_of(parent_of({"agent-ok"}, 0), "outside");
+    CHECK(outside["excluded_agents"] == nlohmann::json::array({"agent-heavy"}));
+    CHECK(outside["excluded_agent_count"] == 1);
+    CHECK(outside["agents_unanswered"] == 0);
+    CHECK(outside["partial"] == false);
+    const auto inside = child_of(parent_of({"agent-ok", "agent-heavy"}, 0), "inside");
+    CHECK(inside["agents_unanswered"] == 1);
+    CHECK(inside["partial"] == true);
+    CHECK(child_of(parent_of({"agent-ok", "agent-heavy"}, 3), "sum")["agents_unanswered"] == 4);
+    CHECK(child_of(parent_of({"agent-ok"}, 3), "inherited")["agents_unanswered"] == 3);
+
+    // A scope that needs the set to be complete aborts; a plain reference still resolves.
+    {
+        yuzu::server::detail::EventBus bus;
+        yuzu::MetricsRegistry registry_metrics;
+        yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+        for (const char* id : {"agent-ok", "agent-heavy"}) {
+            yuzu::agent::v1::AgentInfo info;
+            info.set_agent_id(id);
+            (void)registry.register_agent(info);
+        }
+        const auto evaluate = [&](const std::string& expression) {
+            auto parsed = yuzu::scope::parse(expression);
+            REQUIRE(parsed.has_value());
+            return registry.evaluate_scope(*parsed, nullptr, nullptr, rs_bundle.get(), owner);
+        };
+        const auto negated = evaluate("NOT from_result_set:" + limited_id);
+        REQUIRE_FALSE(negated.has_value());
+        CHECK(negated.error().kind ==
+              yuzu::server::ScopeEvalError::Kind::ResultSetUnusablePermanent);
+        const auto plain = evaluate("from_result_set:" + limited_id);
+        REQUIRE(plain.has_value());
+        CHECK(*plain == std::vector<std::string>{"agent-ok"});
+    }
+
+    // The paged tool still reads the device.
+    const auto page = mcp_inventory_text(mcp_inventory_call(
+        ts, "get_agent_inventory", {{"agent_id", "agent-heavy"}}));
+    CHECK(page["results"].size() == 33);
+
+    // More than 100 left out: the id list is cut and cannot be intersected, so the full count
+    // stands even though the parent holds none of them.
+    {
+        auto lease = rs_bundle.pool().acquire();
+        REQUIRE(lease);
+        auto seeded = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) SELECT 'many-' || a, 'p-' || g, '{}', 100 "
+            "FROM generate_series(1, 100) AS a, generate_series(1, 33) AS g",
+            std::vector<std::string>{});
+        REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+    }
+    const auto cut = child_of(parent_of({"agent-ok"}, 0), "cut");
+    CHECK(cut["excluded_agent_count"] == 101);
+    CHECK(cut["agents_unanswered"] == 101);
+    CHECK(cut["partial"] == true);
+}
+
+// UP-9 on the MCP twin of from-inventory-query: the tool materialises a TARGETING set, so a read cut
+// by a cap is refused and the refusal names which cap; a read of exactly the 5000-row cap is whole
+// (the read asks for one row more than the cap) and is materialised.
+// Kills: the +1 probe being dropped (the 5001-row read is then materialised as if whole) and the
+// refusal losing its token or cause.
+TEST_CASE("MCP create_result_set_from_inventory_query: a read cut at the row or byte cap is "
+          "refused naming the cap, a read of exactly the cap is materialised",
+          "[pg][mcp][integration][inventory][result-sets]") {
+    yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::server::InventoryStore inventory{rs_bundle.pool()};
+    REQUIRE(inventory.is_open());
+    const auto exec = [&](const std::string& sql, const std::vector<std::string>& params) {
+        auto lease = rs_bundle.pool().acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(lease.get(), sql.c_str(), params);
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    };
+    const auto seed = [&](int first, int last, const char* value) {
+        exec("INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+             "SELECT 'agent-' || g, 'custom', '{\"field1\":\"' || $3 || '\"}', g "
+             "FROM generate_series($1::int, $2::int) AS g",
+             {std::to_string(first), std::to_string(last), value});
+    };
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.start();
+    const nlohmann::json args{
+        {"name", "cap-probe"},
+        {"conditions", nlohmann::json::array({{{"plugin", "custom"},
+                                               {"field", "field1"},
+                                               {"op", "=="},
+                                               {"value", "hit"}}})}};
+
+    seed(1, 4990, "miss");
+    seed(4991, 5000, "hit"); // exactly 5000 rows
+    auto ok = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(ok.contains("result"));
+    CHECK(mcp_inventory_text(ok)["device_count"] == 10);
+
+    seed(5001, 5001, "hit"); // 5001 rows: the cap cut the read
+    auto refused = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(refused.contains("error"));
+    const auto row_msg = refused["error"]["message"].get<std::string>();
+    CHECK(row_msg.starts_with("INVENTORY_QUERY_TRUNCATED: row_cap."));
+    CHECK(row_msg.find("byte cap") == std::string::npos);
+    CHECK(refused["error"]["data"]["remediation"] ==
+          "no change to this request (conditions, parent_id or a retry) shortens the read; "
+          "create the set from explicit device ids instead with create_result_set (device_ids)");
+    REQUIRE_FALSE(ts.audit_details.empty());
+    CHECK(ts.audit_details.back() ==
+          "reason=query_truncated source_kind=inventory_query cap=row_cap");
+    REQUIRE(refused["error"]["data"].contains("retry_after_ms"));
+    CHECK(refused["error"]["data"]["retry_after_ms"].is_null());
+
+    // A byte cut: nine devices, each under the per-device limit, together over the 8 MiB budget.
+    exec("TRUNCATE inventory_store.inventory_data", {});
+    exec("INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+         "SELECT 'byte-' || g, 'custom_large', repeat('x', 1000000), 9000000000 "
+         "FROM generate_series(1, 9) AS g",
+         {});
+    auto bytes = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(bytes.contains("error"));
+    const auto byte_msg = bytes["error"]["message"].get<std::string>();
+    CHECK(byte_msg.starts_with("INVENTORY_QUERY_TRUNCATED: byte_cap."));
+    CHECK(byte_msg.find("row cap") == std::string::npos);
+    CHECK(ts.audit_details.back() ==
+          "reason=query_truncated source_kind=inventory_query cap=byte_cap");
+    REQUIRE(bytes["error"]["data"].contains("retry_after_ms"));
+    CHECK(bytes["error"]["data"]["retry_after_ms"].is_null());
+}
+
+// Kills: the empty page over a first row larger than the byte budget losing its cursor (the walk
+// would stop before the older rows), and a truncated page whose last row no cursor can name being
+// served as complete or with a made-up cursor.
+TEST_CASE("MCP inventory tools: a row over the byte budget is stepped past, and a row stored before "
+          "the ingest bound that no cursor can name ends the walk as truncated",
+          "[pg][mcp][integration][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    // Direct inserts: both shapes are rows upsert() does not write.
+    const auto insert = [&](const std::string& agent, const std::string& plugin, int bytes,
+                            int at) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "VALUES ($1, $2, repeat('x', $3::int), $4::bigint)",
+            std::vector<std::string>{agent, plugin, std::to_string(bytes), std::to_string(at)});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    };
+    insert("agent-big", "huge", 8'388'609, 300);
+    insert("agent-big", "small", 4, 200);
+    insert("agent-old", std::string(1600, 'p'), 4, 500);
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+
+    for (const char* tool : {"query_inventory", "get_agent_inventory"}) {
+        INFO(tool);
+        nlohmann::json args{{"agent_id", "agent-big"}, {"limit", 10}};
+        const auto first = mcp_inventory_text(mcp_inventory_call(ts, tool, args));
+        CHECK(first.at("results").empty());
+        CHECK(first.at("result_truncated_by_cap") == true);
+        CHECK(first.at("results_excluded_by_size") == 1);
+        REQUIRE(first.at("next_cursor").is_string());
+        args["cursor"] = first.at("next_cursor");
+        const auto second = mcp_inventory_text(mcp_inventory_call(ts, tool, args));
+        CHECK(mcp_inventory_keys(second) == std::vector<std::string>{"agent-big/small"});
+        CHECK(second.at("next_cursor").is_null());
+
+        const auto legacy = mcp_inventory_text(
+            mcp_inventory_call(ts, tool, {{"agent_id", "agent-old"}, {"limit", 1}}));
+        CHECK(legacy.at("results").size() == 1);
+        CHECK(legacy.at("result_truncated_by_cap") == true);
+        CHECK(legacy.at("next_cursor").is_null());
+    }
+}
+
+TEST_CASE("MCP inventory tools: an unwired store is -32603 and a degraded one is a retryable "
+          "-32603, never an empty result",
+          "[pg][mcp][integration][inventory]") {
+    const std::vector<std::pair<std::string, nlohmann::json>> calls{
+        {"query_inventory", nlohmann::json::object()},
+        {"list_inventory_tables", nlohmann::json::object()},
+        {"get_agent_inventory", {{"agent_id", "agent-a"}}}};
+
+    SECTION("no store wired: a wiring fault, no retry hint") {
+        McpTestServer ts;
+        ts.start();
+        for (const auto& [tool, args] : calls) {
+            INFO(tool);
+            const auto body = mcp_inventory_call(ts, tool, args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(body["error"]["message"] == "Inventory store unavailable");
+            CHECK_FALSE(body["error"].contains("data"));
+        }
+    }
+
+    SECTION("store degraded (every connection leased): retry_after_ms and a failure row") {
+        YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+        yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+        REQUIRE(pool.valid());
+        yuzu::server::InventoryStore inventory{pool};
+        REQUIRE(inventory.is_open());
+        McpTestServer ts;
+        ts.inventory_store_for_test = &inventory;
+        ts.start();
+        auto held = pool.acquire(); // the store's read now times out and reports a degrade
+        REQUIRE(held);
+        for (const auto& [tool, args] : calls) {
+            INFO(tool);
+            const auto body = mcp_inventory_call(ts, tool, args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(body["error"]["message"] == "Inventory store degraded");
+            CHECK(body["error"]["data"]["retry_after_ms"] ==
+                  yuzu::server::mcp::kMcpStoreFaultRetryMs);
+            CHECK(body["error"]["data"]["remediation"] == "retry the request");
+        }
+        CHECK(ts.audit_log == std::vector<std::string>{"mcp.query_inventory|failure",
+                                                       "mcp.list_inventory_tables|failure",
+                                                       "mcp.get_agent_inventory|failure"});
+    }
+}
+
+TEST_CASE("MCP inventory tools: the advertised schemas are bounded and describe the new shape",
+          "[mcp][integration][inventory]") {
+    McpTestServer ts;
+    ts.start("readonly");
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    std::map<std::string, nlohmann::json> tools;
+    for (const auto& t : body["result"]["tools"])
+        tools[t["name"].get<std::string>()] = t;
+    REQUIRE(tools.contains("query_inventory"));
+    REQUIRE(tools.contains("get_agent_inventory"));
+    REQUIRE(tools.contains("list_inventory_tables"));
+
+    const auto& q = tools["query_inventory"]["inputSchema"]["properties"];
+    CHECK(q["agent_id"]["maxLength"] == 256);
+    CHECK(q["plugin"]["maxLength"] == 128);
+    CHECK(q["since"]["minimum"] == 0);
+    CHECK(q["until"]["minimum"] == 1);
+    CHECK_FALSE(q.contains("offset")); // paging is by cursor only
+    CHECK(q["cursor"]["type"] == "string");
+    CHECK(q["cursor"]["minLength"] == 1);
+    CHECK(q["cursor"]["maxLength"] == 2048); // the model's kMaxCursorChars
+    CHECK(q["limit"]["default"] == 100);
+
+    const auto& g = tools["get_agent_inventory"]["inputSchema"]["properties"];
+    CHECK(g["agent_id"]["maxLength"] == 256);
+    CHECK(g["limit"]["maximum"] == 1000);
+    CHECK(g["limit"]["default"] == 1000);
+    CHECK_FALSE(g.contains("offset"));
+    CHECK(g["cursor"]["type"] == "string");
+    CHECK(g["cursor"]["maxLength"] == 2048);
+
+    for (const char* name : {"query_inventory", "get_agent_inventory"}) {
+        INFO(name);
+        const auto& out = tools[name]["outputSchema"];
+        CHECK(out["required"] == nlohmann::json({"results", "result_truncated_by_cap",
+                                                 "next_cursor", "results_excluded_by_poison"}));
+        const auto& row = out["properties"]["results"]["items"];
+        CHECK_FALSE(row["properties"]["data"].contains("type")); // a raw JSON value
+        CHECK(row["required"] == nlohmann::json({"agent_id", "plugin", "data", "collected_at"}));
+        CHECK(out["properties"]["next_cursor"]["type"] == nlohmann::json({"string", "null"}));
+        CHECK_FALSE(out["properties"].contains("next_offset"));
+    }
+    CHECK(tools["list_inventory_tables"]["outputSchema"]["required"] ==
+          nlohmann::json({"tables"}));
+}
+
 TEST_CASE("MCP #4644: query_inventory advertises its documented limit bounds (1..1000)",
           "[mcp][integration][inventory]") {
     McpTestServer ts;
@@ -54072,8 +55881,11 @@ TEST_CASE("MCP #4644: query_inventory advertises its documented limit bounds (1.
     CHECK(limit["minimum"] == 1);
     CHECK(limit["maximum"] == 1000);
     CHECK(limit["default"] == 100);
-    // The behaviour is saturating, not rejecting, and the description must say so.
+    // Above the maximum the value is clamped; below 1 or not an integer is an error. The tool
+    // description and the schema text must both say so.
     CHECK(limit["description"].get<std::string>().find("clamped to 1000") != std::string::npos);
+    CHECK(limit["description"].get<std::string>().find("is an error") != std::string::npos);
+    CHECK((*tool)["description"].get<std::string>().find("clamped to 1000") != std::string::npos);
 }
 
 TEST_CASE("MCP #4644: a wrong-typed boolean on the Guardian rule tools is -32602, not a bare 500",
@@ -56005,7 +57817,8 @@ struct GuardianRestTwin {
                             /*response_visible_set_fn=*/{}, /*verify_api=*/nullptr,
                             /*device_api=*/nullptr, /*dex_api=*/nullptr,
                             /*dex_perf_api=*/nullptr,
-                            yuzu::server::make_local_guardian_api(gs, bl));
+                            yuzu::server::make_local_guardian_api(
+                                gs, bl, [] { return std::optional{std::vector<std::string>{}}; }));
     }
 };
 
@@ -70849,7 +72662,11 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live (#7110): a permission or
         }
         SECTION(std::string(t.read) + ": a credential that resolves to a different principal is "
                                       "caller_unresolved and is named as one token") {
+            const bool pinned = GENERATE(false, true);
+            INFO("request pin: " << pinned);
+            const yuzu::server::request_pin::RequestScope pin_scope;
             LiveMcpFixture f{db.dsn()};
+            f.ts.mock_pinned = pinned;
             f.put_row("live-cmd-1", "WS-1", 1, t.good);
             wire_mg_session_writer(f.ts);
             f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
@@ -71139,6 +72956,428 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the served registration
             CHECK(desc.find("device_error") != std::string::npos);
             CHECK(desc.find(t.verb) != std::string::npos);
         }
+    }
+}
+
+// ── Owner admission on the MCP approval reads (#4654 R8/R8a) ────────────────────────────────
+
+namespace {
+
+/// A caller with no Approval:Read: the probe says denied and the route's own gate refuses.
+void as_mcp_owner_mode_caller(McpTestServer& ts, const std::string& username) {
+    ts.mock_username = username;
+    ts.approval_read_probe_for_test = yuzu::server::ApprovalReadProbe::kDenied;
+    ts.approval_tier_answer_for_test = yuzu::server::TierAuthority::kApproveDenied;
+    ts.perm_override_for_test = [](const std::string& type, const std::string& op) {
+        return !(type == "Approval" && op == "Read");
+    };
+}
+
+std::string mcp_call_json(const char* tool, const std::string& arguments = "{}") {
+    return std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":901,"params":{"name":")") +
+           tool + R"(","arguments":)" + arguments + "}}";
+}
+
+bool has_audit_detail(const McpTestServer& ts, const std::string& detail) {
+    return std::find(ts.audit_details.begin(), ts.audit_details.end(), detail) !=
+           ts.audit_details.end();
+}
+
+} // namespace
+
+// ── The three generic inventory tools over the REAL fleet-read gate ─────────────────────────────
+// The tests above stand a fake gate that admits every caller unrestricted, so they cannot show
+// confinement. This rig (the ListAgentsRealGate pattern) uses the real require_fleet_read, real
+// RbacStore, ManagementGroupStore and ApiTokenStore, and a real InventoryStore.
+// perm_override_for_test denies every perm_fn call, so a perm_fn stacked in front of the gate (the
+// defect the sole-gate rule exists to prevent) fails the confined cases.
+//
+// Rows (newest first by collected_at): the foreign rows are NEWER than bob's, so a post-filter
+// over a paged or capped read would hand bob a short page.
+//   carl-agent  hw 502          (in no group)
+//   alice-agent net 501, hw 500 (alice's group)
+//   bob-agent   net 101, hw 100 (bob's group)
+namespace {
+struct InventoryMcpRealGate {
+    yuzu::test::ResponseExecutionAuthzPgRig authz;
+    yuzu::server::InventoryStore inventory;
+    McpTestServer ts;
+    // Atomic: the gate closure runs on an httplib worker thread when the server is reached over a
+    // socket, and the test thread reads the count.
+    std::atomic<int> gate_calls{0};
+
+    explicit InventoryMcpRealGate(const std::string& dsn) : authz{dsn}, inventory{authz.pool} {
+        REQUIRE(inventory.is_open());
+        REQUIRE(authz.rbac.create_role({"InventoryReaderMcp", "", false, 0}).has_value());
+        REQUIRE(authz.rbac.set_permission({"InventoryReaderMcp", "Inventory", "Read", "allow"})
+                    .has_value());
+        const auto put = [&](const char* agent, const char* plugin, std::int64_t at) {
+            inventory.upsert(agent, plugin,
+                             std::string(R"({"m":"MARK-)") + agent + "-" + plugin + R"("})", at);
+        };
+        put("bob-agent", "hw", 100);
+        put("bob-agent", "net", 101);
+        put("alice-agent", "hw", 500);
+        put("alice-agent", "net", 501);
+        put("carl-agent", "hw", 502);
+        ts.inventory_store_for_test = &inventory;
+        auto real_gate = authz.fleet_read_fn();
+        ts.fleet_read_fn_for_test = [this, real_gate](const httplib::Request& req,
+                                                      httplib::Response& res,
+                                                      const std::string& type,
+                                                      const std::string& op) {
+            ++gate_calls;
+            return real_gate(req, res, type, op);
+        };
+        ts.perm_override_for_test = [](const std::string&, const std::string&) { return false; };
+        ts.mock_username = "bob";
+    }
+
+    void grant_through_group() {
+        REQUIRE(authz.mgmt.assign_role({authz.bob_group, "user", "bob", "InventoryReaderMcp"})
+                    .has_value());
+    }
+    void grant_globally() {
+        REQUIRE(authz.rbac.assign_role({"user", "bob", "InventoryReaderMcp"}).has_value());
+    }
+
+    std::unique_ptr<httplib::Response> call(const std::string& tool, const nlohmann::json& args) {
+        if (!started) {
+            ts.start("operator");
+            started = true;
+        }
+        const nlohmann::json req = {{"jsonrpc", "2.0"},
+                                    {"method", "tools/call"},
+                                    {"id", 7},
+                                    {"params", {{"name", tool}, {"arguments", args}}}};
+        return ts.call_raw("POST", req.dump(), {{"Authorization", "Bearer " + authz.mint_bob()}});
+    }
+    bool started{false};
+};
+
+std::vector<std::string> inv_keys(const nlohmann::json& payload) {
+    std::vector<std::string> keys;
+    for (const auto& r : payload.at("results"))
+        keys.push_back(r.at("agent_id").get<std::string>() + "/" + r.at("plugin").get<std::string>());
+    return keys;
+}
+
+bool inv_body_has_foreign(const std::string& body) {
+    for (const char* f : {"MARK-alice-agent", "MARK-carl-agent", "alice-agent", "carl-agent"})
+        if (body.find(f) != std::string::npos)
+            return true;
+    return false;
+}
+} // namespace
+
+// Kills (each mutation was applied alone to production, this case went red, then it was reverted):
+//   - list_inventory_tables with the scope replaced by nullopt: the per-plugin agent_count check
+//     (one agent each) fails.
+//   - get_agent_inventory with the scope replaced by nullopt: the out-of-scope named device
+//     returns its rows instead of an empty page identical to an absent device.
+// Also kills: nullopt on query_inventory; stacking perm_fn in front of the gate; dropping
+// `scope_basis`.
+TEST_CASE("MCP inventory tools (real gate): a group-only caller reads exactly its own devices",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_through_group();
+    using Keys = std::vector<std::string>;
+
+    auto q = rig.call("query_inventory", nlohmann::json::object());
+    REQUIRE(q);
+    REQUIRE(q->status == 200);
+    const auto qb = nlohmann::json::parse(q->body);
+    const auto qp = mcp_inventory_text(qb);
+    CHECK(inv_keys(qp) == Keys{"bob-agent/hw", "bob-agent/net"});
+    CHECK(qp.value("scope_basis", "") == "authority_scoped");
+    CHECK(qb["result"]["structuredContent"] == qp);
+    CHECK_FALSE(inv_body_has_foreign(q->body));
+
+    auto t = rig.call("list_inventory_tables", nlohmann::json::object());
+    REQUIRE(t);
+    const auto tp = mcp_inventory_text(nlohmann::json::parse(t->body));
+    // Counts are over bob's single device: one agent per plugin (the fleet has 3 hw, 2 net).
+    std::vector<std::pair<std::string, int>> counts;
+    for (const auto& row : tp.at("tables"))
+        counts.emplace_back(row.at("plugin").get<std::string>(), row.at("agent_count").get<int>());
+    std::sort(counts.begin(), counts.end());
+    CHECK(counts == std::vector<std::pair<std::string, int>>{{"hw", 1}, {"net", 1}});
+    CHECK(tp.value("scope_basis", "") == "authority_scoped");
+    CHECK_FALSE(inv_body_has_foreign(t->body));
+
+    auto own = rig.call("get_agent_inventory", {{"agent_id", "bob-agent"}});
+    REQUIRE(own);
+    CHECK(inv_keys(mcp_inventory_text(nlohmann::json::parse(own->body))) ==
+          Keys{"bob-agent/hw", "bob-agent/net"});
+
+    // A device outside the scope reads exactly like one that does not exist: an empty page.
+    auto foreign = rig.call("get_agent_inventory", {{"agent_id", "alice-agent"}});
+    auto absent = rig.call("get_agent_inventory", {{"agent_id", "ghost-agent"}});
+    REQUIRE(foreign);
+    REQUIRE(absent);
+    const auto fp = mcp_inventory_text(nlohmann::json::parse(foreign->body));
+    const auto ap = mcp_inventory_text(nlohmann::json::parse(absent->body));
+    CHECK(fp.at("results").empty());
+    CHECK(fp == ap);
+
+    // A query that NAMES a foreign agent is empty, never the foreign rows.
+    auto named = rig.call("query_inventory", {{"agent_id", "carl-agent"}});
+    REQUIRE(named);
+    CHECK(mcp_inventory_text(nlohmann::json::parse(named->body)).at("results").empty());
+}
+
+// Kills: moving the confinement from the store query to a post-filter (the page would be short:
+// two foreign rows sort ahead of bob's), and query_inventory with the scope replaced by
+// nullopt.
+TEST_CASE("MCP inventory tools (real gate): a confined page is FULL and the pages concatenate to "
+          "exactly the caller's rows",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_through_group();
+
+    std::vector<std::string> all;
+    nlohmann::json cursor;
+    for (int page_no = 0; page_no < 2; ++page_no) {
+        nlohmann::json args{{"limit", 1}};
+        if (!cursor.is_null())
+            args["cursor"] = cursor;
+        auto page = rig.call("query_inventory", args);
+        REQUIRE(page);
+        const auto p = mcp_inventory_text(nlohmann::json::parse(page->body));
+        const auto got = inv_keys(p);
+        REQUIRE(got.size() == 1);
+        all.push_back(got.front());
+        REQUIRE(p.at("next_cursor").is_string());
+        cursor = p.at("next_cursor");
+    }
+    CHECK(all == std::vector<std::string>{"bob-agent/hw", "bob-agent/net"});
+    // The cursor from bob's last page names his last row: nothing of his lies past it, and no
+    // foreign row is read in its place.
+    auto replay = rig.call("query_inventory", {{"limit", 5}, {"cursor", cursor}});
+    REQUIRE(replay);
+    const auto rp = mcp_inventory_text(nlohmann::json::parse(replay->body));
+    CHECK(inv_keys(rp).empty()); // nothing of bob's lies past his last row
+    CHECK(rp.at("next_cursor").is_null());
+}
+
+TEST_CASE("MCP inventory tools (real gate): a global grant reads every device, unscoped",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_globally();
+
+    auto q = rig.call("query_inventory", nlohmann::json::object());
+    REQUIRE(q);
+    const auto qp = mcp_inventory_text(nlohmann::json::parse(q->body));
+    CHECK(inv_keys(qp) == std::vector<std::string>{"alice-agent/hw", "alice-agent/net",
+                                                   "bob-agent/hw", "bob-agent/net",
+                                                   "carl-agent/hw"});
+    CHECK_FALSE(qp.contains("scope_basis"));
+}
+
+// Kills: the store read on a cursor page taking no scope (effective_agent_set replaced by nullopt
+// when `after` is set), on either paging tool; an empty scope treated as unrestricted.
+TEST_CASE("MCP inventory tools (real gate): a cursor issued under a global grant never widens a "
+          "later, narrower caller's page",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_globally();
+    const auto payload = [&](const std::string& tool, const nlohmann::json& args) {
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return mcp_inventory_text(nlohmann::json::parse(res->body));
+    };
+    // Page 1 of each, at the head of the order: the positions name rows bob's group does not hold.
+    const auto q1 = payload("query_inventory", {{"limit", 1}});
+    CHECK(inv_keys(q1) == std::vector<std::string>{"alice-agent/hw"});
+    REQUIRE(q1.at("next_cursor").is_string());
+    const auto g1 = payload("get_agent_inventory", {{"agent_id", "alice-agent"}, {"limit", 1}});
+    CHECK(inv_keys(g1) == std::vector<std::string>{"alice-agent/hw"});
+    REQUIRE(g1.at("next_cursor").is_string());
+    const nlohmann::json q_args{{"limit", 10}, {"cursor", q1.at("next_cursor")}};
+    const nlohmann::json g_args{
+        {"agent_id", "alice-agent"}, {"limit", 10}, {"cursor", g1.at("next_cursor")}};
+    CHECK(inv_keys(payload("get_agent_inventory", g_args)) ==
+          std::vector<std::string>{"alice-agent/net"}); // the cursor is good while the grant stands
+
+    // The same principal with the global grant removed and the group grant only.
+    REQUIRE(rig.authz.rbac.unassign_role("user", "bob", "InventoryReaderMcp").has_value());
+    rig.grant_through_group();
+    CHECK(inv_keys(payload("query_inventory", q_args)) ==
+          std::vector<std::string>{"bob-agent/hw", "bob-agent/net"});
+    const auto g2 = payload("get_agent_inventory", g_args);
+    CHECK(g2.at("results").empty());
+    CHECK(g2.at("next_cursor").is_null());
+    // His own device pages with a cursor.
+    const auto own1 = payload("get_agent_inventory", {{"agent_id", "bob-agent"}, {"limit", 1}});
+    CHECK(inv_keys(own1) == std::vector<std::string>{"bob-agent/hw"});
+    REQUIRE(own1.at("next_cursor").is_string());
+    CHECK(inv_keys(payload("get_agent_inventory", {{"agent_id", "bob-agent"},
+                                                   {"limit", 1},
+                                                   {"cursor", own1.at("next_cursor")}})) ==
+          std::vector<std::string>{"bob-agent/net"});
+
+    // An engaged, empty scope (the group has no members): deny-all stays deny-all.
+    REQUIRE(rig.authz.mgmt.remove_member(rig.authz.bob_group, "bob-agent").has_value());
+    const auto e = payload("query_inventory", q_args);
+    CHECK(e.at("results").empty());
+    CHECK(e.at("next_cursor").is_null());
+    CHECK(payload("get_agent_inventory", g_args).at("results").empty());
+}
+
+TEST_CASE("MCP inventory tools (real gate): RBAC off leaves every device visible, unscoped",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.authz.rbac.set_rbac_enabled(false);
+
+    auto q = rig.call("query_inventory", nlohmann::json::object());
+    REQUIRE(q);
+    const auto qp = mcp_inventory_text(nlohmann::json::parse(q->body));
+    CHECK(inv_keys(qp) == std::vector<std::string>{"alice-agent/hw", "alice-agent/net",
+                                                   "bob-agent/hw", "bob-agent/net",
+                                                   "carl-agent/hw"});
+    CHECK_FALSE(qp.contains("scope_basis"));
+}
+
+TEST_CASE("MCP inventory tools (real gate): no grant at all is refused by the gate with no rows",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()}; // bob holds no Inventory:Read at all
+
+    // The paging tools carry a cursor no server minted: the refusal still wins over its -32602.
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", {{"cursor", "not-a-cursor"}}},
+             {"list_inventory_tables", nlohmann::json::object()},
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}, {"cursor", "not-a-cursor"}}}}) {
+        INFO(tool);
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK_FALSE(inv_body_has_foreign(res->body));
+        CHECK(res->body.find("MARK-") == std::string::npos);
+    }
+}
+
+// A request whose credential does not resolve is the normal 401 for every tool and writes no
+// inventory row. Kills: a handler that reads before the session is resolved.
+TEST_CASE("MCP inventory tools (real gate): an unauthenticated request is a 401 with no rows and "
+          "no gate call",
+          "[pg][mcp][integration][security][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_globally(); // a grant must not matter: there is no session to hold it
+    rig.ts.start("operator");
+    rig.started = true;
+    rig.ts.mock_auth_enabled = false;
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", nlohmann::json::object()},
+             {"list_inventory_tables", nlohmann::json::object()},
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}}}}) {
+        INFO(tool);
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        CHECK(res->status == 401);
+        CHECK(res->body.find("MARK-") == std::string::npos);
+    }
+    CHECK(rig.gate_calls == 0);
+    CHECK(rig.ts.audit_log.empty());
+}
+
+// Kills: swapping a handler back to a stacked perm_fn; dropping the C8 default-deny class (the
+// tool would reach the gate, which ADMITS a narrowed service token).
+TEST_CASE("MCP inventory tools (real gate): a service-scoped token is refused before the handler "
+          "and never reaches the gate",
+          "[pg][mcp][integration][security][service_scope][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_globally(); // a global grant must not matter: the token is scoped
+    rig.ts.mock_token_scope_service = "printers";
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", {{"cursor", "not-a-cursor"}}},
+             {"list_inventory_tables", nlohmann::json::object()},
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}, {"cursor", "not-a-cursor"}}}}) {
+        INFO(tool);
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(res->body.find("MARK-") == std::string::npos);
+        const auto& log = rig.ts.audit_log;
+        CHECK(std::find(log.begin(), log.end(), "mcp." + tool + "|denied") != log.end());
+        CHECK(std::find(log.begin(), log.end(), "mcp." + tool + "|success") == log.end());
+    }
+    CHECK(rig.gate_calls == 0);
+}
+
+TEST_CASE("MCP inventory tools (real gate): a degraded RBAC read is a 503 with retry_after_ms, "
+          "never a 403 or an empty result",
+          "[pg][mcp][integration][security][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_through_group();
+    // The same stores minus the management-group store: the gate cannot decide the caller's scope.
+    yuzu::server::AuthRoutes degraded(rig.authz.cfg, rig.authz.auth_mgr, &rig.authz.rbac,
+                                      rig.authz.api_tokens.get(), /*audit_store=*/nullptr,
+                                      /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
+                                      /*analytics_store=*/nullptr, rig.authz.oidc_mu,
+                                      rig.authz.oidc_provider);
+    // `degraded` is destroyed before `rig`: the gate closure below holds a reference to it, so it
+    // is cleared on every exit, a failed REQUIRE included.
+    struct ClearGate {
+        InventoryMcpRealGate& rig;
+        ~ClearGate() { rig.ts.fleet_read_fn_for_test = {}; }
+    } clear_gate{rig};
+    rig.ts.fleet_read_fn_for_test = [&degraded](const httplib::Request& req, httplib::Response& res,
+                                                const std::string& type, const std::string& op)
+        -> yuzu::server::authz::FleetReadGate {
+        auto result = degraded.require_fleet_read(req, res, type, op);
+        if (!result)
+            return {};
+        return {true, result->visible_for_query()};
+    };
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", nlohmann::json::object()},
+             {"list_inventory_tables", nlohmann::json::object()},
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}}}}) {
+        INFO(tool);
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE(body.is_object());
+        CHECK(body.at("error").at("retry_after_ms") == 5000);
+        CHECK(res->body.find("MARK-") == std::string::npos);
+    }
+}
+
+TEST_CASE("MCP inventory tools (real gate): an unwired fleet-read gate is -32603 and reads nothing",
+          "[pg][mcp][integration][security][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_globally();
+    rig.ts.fleet_read_fn_for_test = {}; // genuinely empty, not the fixture default
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", nlohmann::json::object()},
+             {"list_inventory_tables", nlohmann::json::object()},
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}}}}) {
+        INFO(tool);
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == "service unavailable");
+        CHECK(res->body.find("MARK-") == std::string::npos);
     }
 }
 
@@ -71654,6 +73893,192 @@ std::set<std::string> property_names(const nlohmann::json& schema) {
 
 } // namespace
 
+TEST_CASE("MCP owner admission: list_pending_approvals answers exactly the caller's own tickets, "
+          "filtered in the query",
+          "[pg][mcp][approval][owner_admission]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    // carol's tickets are the OLDEST: a post-filter over the newest 100 rows would lose them.
+    REQUIRE(appr.submit("def-1", "carol", "tag:a", "", ApprovalOrigin::kInstruction).has_value());
+    REQUIRE(appr.submit("def-2", "carol", "tag:b", "", ApprovalOrigin::kInstruction).has_value());
+    for (int i = 0; i < 101; ++i)
+        REQUIRE(appr.submit("def-d", "dave", "tag:c", "", ApprovalOrigin::kInstruction).has_value());
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    as_mcp_owner_mode_caller(ts, "carol");
+    ts.start("operator");
+
+    auto res = ts.call(mcp_call_json("list_pending_approvals"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    const auto structured = body["result"]["structuredContent"];
+    REQUIRE(structured["approvals"].size() == 2);
+    for (const auto& row : structured["approvals"]) {
+        CHECK(row["submitted_by"] == "carol");
+        CHECK(row.contains("scope_expression")); // full: all of them are the caller's own
+        CHECK_FALSE(row.contains("redacted"));
+    }
+    CHECK_FALSE(structured.contains("result_truncated_by_cap"));
+    CHECK(res->body.find("dave") == std::string::npos);
+    CHECK(has_audit_detail(ts, "surface=list count=2 full=2 reduced=0 admission=owner"));
+    CHECK(ts.approval_tier_calls_for_test == 0); // the tier probe is not consulted in owner mode
+    CHECK(ts.approval_read_gate_calls_for_test == 0);
+
+    // Naming oneself is served; naming anyone else is the gate's standard 403.
+    auto self = ts.call(mcp_call_json("list_pending_approvals", R"({"submitted_by":"carol"})"));
+    REQUIRE(self);
+    CHECK(nlohmann::json::parse(self->body)["result"]["structuredContent"]["approvals"].size() == 2);
+    auto other = ts.call(mcp_call_json("list_pending_approvals", R"({"submitted_by":"dave"})"));
+    REQUIRE(other);
+    CHECK(other->status == 403);
+    CHECK(other->body.find("dave") == std::string::npos);
+    CHECK(ts.approval_read_gate_calls_for_test == 1);
+}
+
+TEST_CASE("MCP owner admission: get_pending_approval_count is the caller's OWN pending count",
+          "[pg][mcp][approval][owner_admission]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    REQUIRE(appr.submit("def-1", "carol", "tag:a", "", ApprovalOrigin::kInstruction).has_value());
+    REQUIRE(appr.submit("def-2", "carol", "tag:b", "", ApprovalOrigin::kInstruction).has_value());
+    auto decided = appr.submit("def-3", "carol", "tag:c", "", ApprovalOrigin::kInstruction);
+    REQUIRE(decided.has_value());
+    REQUIRE(appr.approve(*decided, "reviewer1", "ok").has_value());
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(appr.submit("def-d", "dave", "tag:d", "", ApprovalOrigin::kInstruction).has_value());
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    as_mcp_owner_mode_caller(ts, "carol");
+    ts.start("operator");
+
+    auto res = ts.call(mcp_call_json("get_pending_approval_count"));
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    CHECK(body["result"]["structuredContent"]["count"] == 2);
+    CHECK(has_audit_detail(ts, "surface=count count=2 admission=owner"));
+}
+
+TEST_CASE("MCP owner admission: the own pending count is not capped at 100 rows and counts "
+          "expired-but-pending rows like the fleet count (#4654 C1)",
+          "[pg][mcp][approval][owner_admission]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    yuzu::test::seed_pending_for(appr_bundle.pool(), "mine-", "carol", 101, 60);
+    yuzu::test::seed_pending_for(appr_bundle.pool(), "stale-", "carol", 4,
+                                 yuzu::server::kApprovalTicketTtlSeconds + 60);
+    yuzu::test::seed_pending_for(appr_bundle.pool(), "theirs-", "dave", 7, 60);
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    as_mcp_owner_mode_caller(ts, "carol");
+    ts.start("operator");
+
+    auto res = ts.call(mcp_call_json("get_pending_approval_count"));
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    CHECK(body["result"]["structuredContent"]["count"] == 105);
+    CHECK(has_audit_detail(ts, "surface=count count=105 admission=owner"));
+}
+
+TEST_CASE("MCP owner admission: a service-scoped or engine session is refused and the probe is "
+          "never asked",
+          "[pg][mcp][approval][owner_admission]") {
+    for (const bool engine : {false, true}) {
+        yuzu::test::ApprovalManagerPg appr_bundle;
+        yuzu::server::ApprovalManager& appr = *appr_bundle;
+        auto mine = appr.submit("def-1", "carol", "tag:a", "", ApprovalOrigin::kInstruction);
+        REQUIRE(mine.has_value());
+
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        if (engine)
+            ts.mock_principal_kind = "engine";
+        else
+            ts.mock_token_scope_service = "billing";
+        as_mcp_owner_mode_caller(ts, "carol"); // the minting account owns the ticket
+        ts.start("operator");
+        INFO((engine ? "engine session" : "service-scoped session"));
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            INFO(tool);
+            ts.approval_read_gate_calls_for_test = 0;
+            auto res = ts.call(mcp_call_json(tool));
+            REQUIRE(res);
+            CHECK(res->body.find(*mine) == std::string::npos);
+            if (engine) {
+                // The engine reaches the route's own gate, which refuses it.
+                CHECK(res->status == 403);
+                CHECK(ts.approval_read_gate_calls_for_test == 1);
+            } else {
+                // A service-scoped token is default-denied by the tool's own class before any
+                // gate or probe runs: a JSON-RPC error, no result.
+                const auto body = nlohmann::json::parse(res->body);
+                CHECK(body.contains("error"));
+                CHECK_FALSE(body.contains("result"));
+                CHECK(ts.approval_read_gate_calls_for_test == 0);
+            }
+        }
+        CHECK(ts.approval_read_probe_calls_for_test == 0);
+    }
+}
+
+TEST_CASE("MCP owner admission: an unreadable RBAC store is an error with no rows, an unwired probe "
+          "leaves the tools as they were, a caller with Approval:Read is unchanged",
+          "[pg][mcp][approval][owner_admission]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    auto mine = appr.submit("def-1", "carol", "tag:a", "", ApprovalOrigin::kInstruction);
+    REQUIRE(mine.has_value());
+    REQUIRE(appr.submit("def-2", "dave", "tag:b", "", ApprovalOrigin::kInstruction).has_value());
+
+    SECTION("probe unavailable") {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        as_mcp_owner_mode_caller(ts, "carol");
+        ts.approval_read_probe_for_test = yuzu::server::ApprovalReadProbe::kUnavailable;
+        ts.start("operator");
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            auto res = ts.call(mcp_call_json(tool));
+            REQUIRE(res);
+            const auto body = nlohmann::json::parse(res->body);
+            CHECK(body.contains("error"));
+            CHECK(res->body.find(*mine) == std::string::npos);
+        }
+        CHECK(ts.approval_read_gate_calls_for_test == 0);
+        CHECK_FALSE(has_audit_detail(ts, "surface=list count=1 full=1 reduced=0 admission=owner"));
+    }
+    SECTION("probe unwired") {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        as_mcp_owner_mode_caller(ts, "carol");
+        ts.approval_read_probe_for_test.reset();
+        ts.start("operator");
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            auto res = ts.call(mcp_call_json(tool));
+            REQUIRE(res);
+            CHECK(res->status == 403);
+        }
+        CHECK(ts.approval_read_probe_calls_for_test == 0);
+    }
+    SECTION("a caller with Approval:Read") {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        ts.mock_username = "carol";
+        ts.approval_read_probe_for_test = yuzu::server::ApprovalReadProbe::kAllowed;
+        ts.start("operator");
+        auto res = ts.call(mcp_call_json("list_pending_approvals"));
+        REQUIRE(res);
+        CHECK(nlohmann::json::parse(res->body)["result"]["structuredContent"]["approvals"].size() == 2);
+        CHECK(ts.approval_read_gate_calls_for_test == 1); // the route's own gate still decided
+        for (const auto& d : ts.audit_details)
+            CHECK(d.find("admission=owner") == std::string::npos);
+    }
+}
+
 TEST_CASE("MCP file search job: the tier decides, and no read or cancel needs a ticket",
           "[mcp][file_search_job]") {
     // No approval manager is wired, so a call that needed a ticket could not succeed.
@@ -71904,4 +74329,143 @@ TEST_CASE("MCP file search job: a service-scoped token is refused on all four to
         CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
         CHECK(fakes.calls.empty());
     }
+}
+
+// ── #7553: errored_rules counts online agents only ──
+
+TEST_CASE("MCP Guardian: status tools split online from offline errored rules and fail on "
+          "unreadable presence",
+          "[pg][mcp][integration][guardian]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    mcp_seed_status(store, "e1", "WS-1", "r1", "guard.unhealthy", "2026-06-20T10:00:00Z");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    // The per-device tool refuses without a scope gate, which would read as a degraded presence.
+    ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                    const std::string&, const std::string&,
+                                    const std::string&) { return true; };
+    ts.start("readonly");
+
+    const auto call = [&](const char* request) {
+        auto res = ts.call(request);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return nlohmann::json::parse(res->body);
+    };
+    const auto payload = [](const nlohmann::json& body) {
+        return nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    };
+    const char* kFleet =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_guardian_status"}})";
+    const char* kDevice =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"get_guardian_agent_status","arguments":{"agent_id":"WS-1"}}})";
+
+    auto fleet = payload(call(kFleet));
+    CHECK(fleet["errored_rules"].get<int>() == 0);
+    CHECK(fleet["offline_errored_rules"].get<int>() == 1);
+
+    ts.guardian_online_agents_for_test = {"WS-1"};
+    fleet = payload(call(kFleet));
+    CHECK(fleet["errored_rules"].get<int>() == 1);
+    CHECK(fleet["offline_errored_rules"].get<int>() == 0);
+    CHECK(payload(call(kDevice))["agent_online"].get<bool>());
+
+    ts.guardian_online_agents_for_test = std::nullopt;
+    for (const char* request : {kFleet, kDevice}) {
+        const auto body = call(request);
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["message"] == "guaranteed-state or agent presence read degraded");
+        INFO(body.dump());
+        CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
+    }
+}
+
+// Both stream pumps recheck with the attach credential pinned (mcp::revalidate_attached). The
+// recheck runs on the pump's first tick, so one provider call per case takes about one tick.
+TEST_CASE("MCP streams: a GET tail recheck runs pinned to the attach credential",
+          "[mcp][transport][2f][stream]") {
+    namespace smcp = yuzu::server::mcp;
+    namespace pin = yuzu::server::request_pin;
+
+    yuzu::MetricsRegistry metrics;
+    smcp::McpSessionRegistry sessions{smcp::McpSessionRegistry::Config{}, {}, &metrics};
+    yuzu::server::detail::StreamBudget budget{{.global_cap = 8}};
+
+    std::vector<std::string> pinned;
+    McpTestServer ts;
+    ts.session_registry_for_test = &sessions;
+    ts.metrics_for_test = &metrics;
+    ts.stream_budget_for_test = &budget;
+    ts.mock_api_token_id = "tok-attach";
+    ts.revalidate_fn_for_test = [&pinned](const httplib::Request&, const std::string&) {
+        const auto* first = pin::first_actor();
+        pinned.push_back(first ? first->api_token_id : std::string{"<unpinned>"});
+        return yuzu::server::auth::CredentialCheck::kRevoked;
+    };
+
+    ts.start();
+    const auto sid = mint_session(ts);
+    REQUIRE_FALSE(sid.empty());
+    auto res = ts.call_raw("GET", "", {{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}});
+    REQUIRE(res->content_provider_);
+    pin::end_request();
+    const auto run = yuzu::server::test::drive_chunked_provider_once(*res);
+    CHECK(run.body.find("credential_revoked") != std::string::npos);
+    CHECK(pinned == std::vector<std::string>{"tok-attach"});
+}
+
+TEST_CASE("MCP streams: a streamed POST recheck runs pinned to the attach credential",
+          "[pg][mcp][transport][2f][stream]") {
+    namespace smcp = yuzu::server::mcp;
+    namespace pin = yuzu::server::request_pin;
+
+    yuzu::MetricsRegistry metrics;
+    smcp::McpSessionRegistry sessions{smcp::McpSessionRegistry::Config{}, {}, &metrics};
+    yuzu::server::detail::StreamBudget budget{{.global_cap = 8}};
+
+    std::vector<std::string> pinned;
+    McpTestServer ts;
+    ts.session_registry_for_test = &sessions;
+    ts.metrics_for_test = &metrics;
+    ts.stream_budget_for_test = &budget;
+    ts.mock_api_token_id = "tok-attach";
+    ts.revalidate_fn_for_test = [&pinned](const httplib::Request&, const std::string&) {
+        const auto* first = pin::first_actor();
+        pinned.push_back(first ? first->api_token_id : std::string{"<unpinned>"});
+        return yuzu::server::auth::CredentialCheck::kRevoked;
+    };
+
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::server::ExecutionTracker& tracker = *tracker_bundle;
+    yuzu::server::ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+    smcp::McpStreamBridge bridge{&bus, &sessions, &metrics};
+    ts.execution_tracker_for_test = &tracker;
+    auto dispatch =
+        [](const std::string&, const std::string&, const std::vector<std::string>&,
+           const std::string&, const std::unordered_map<std::string, std::string>&,
+           const std::string&,
+           const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+        return {.sent = 1, .command_id = "cmd-pinned"};
+    };
+    ts.start_with_dispatch(dispatch, "operator");
+    ts.mcp.set_stream_bridge(&bridge);
+    const auto sid = mint_session(ts);
+    REQUIRE_FALSE(sid.empty());
+    const std::string body =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":"execute_instruction",)"
+        R"("arguments":{"plugin":"os_info","action":"version"},)"
+        R"("_meta":{"progressToken":"tok-pin"}}})";
+    auto res =
+        ts.call_raw("POST", body, {{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}});
+    INFO(res->body);
+    REQUIRE(res->content_provider_);
+    pin::end_request();
+    const auto run = yuzu::server::test::drive_chunked_provider_once(*res);
+    CHECK(run.body.find("credential_revoked") != std::string::npos);
+    CHECK(pinned == std::vector<std::string>{"tok-attach"});
 }

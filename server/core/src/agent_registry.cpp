@@ -17,6 +17,7 @@
 #include "dex_perf_rules.hpp"
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet rollup + device accessors (#2240)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet telemetry table (#2298 gate 3, item 6d)
+#include "guardian_fix_fleet_tags.hpp" // Spark fix path count set (#10159)
 #include "spark_file_verify_fleet_tags.hpp" // File verification count set (#7658)
 #include "spark_registry_verify_fleet_tags.hpp" // Registry verification set with a MAX row (#7658)
 #include "guardian_arm_fleet_tags.hpp" // Guardian arm-ledger fleet telemetry table (rung 9c PR-3)
@@ -1258,7 +1259,19 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "filter is present; no file content is returned or hashed. One call is one slice: "
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
          "(an empty result is never confusable with a partial or failed one); a busy answer has "
-         "neither and does not end the search. Linux, macOS and "
+         "neither and does not end the search. The root is an absolute path, or on Windows a volume label "
+         "such as /C:, or * alone for every local volume of the device, at most 64 (on Linux and macOS it plans as /, and a "
+         "container's overlay root is searched when every layer it names is a local directory; "
+         "a mount that is not searched has its own row, and snapshot (an APFS snapshot mounted away "
+         "from the root, a past state of a volume the search already covers: to search it, name its mount "
+         "point as the root) and volume_unreadable (a Windows volume that could not be queried: retry "
+         "once it answers; a volume still blocked from an earlier attempt is skipped until it returns) are "
+         "such rows; on Windows the listing "
+         "and query of the volumes share one 10 second budget, and an overrun ends the slice with "
+         "mount_table_unreadable: search a volume by naming it as the root). The product filter is a name pattern "
+         "(* at most four times, and ?, ASCII case ignored) matched against the product name the file "
+         "declares; a declared name over 256 bytes is a version_unreadable gap. "
+         "Linux, macOS and "
          "Windows (fixed volumes only; the product filter is Windows only; folders are walked, except that a whole-volume search by an elevated agent of an "
          "NTFS volume, on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC, reads "
          "the volume's NTFS file records: matches then come in record order, not path order, names are listed "
@@ -1501,6 +1514,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // san_inventory
         {"san_inventory.fc_hba", "Fibre Channel adapters with port and node WWN (planned on every OS; one unsupported status row)"},
         {"san_inventory.iscsi", "iSCSI sessions with initiator name, target and portal (planned on every OS; one unsupported status row)"},
+        // imprint
+        {"imprint.configure", "Read or set Imprint's local switch and byte budget (the retained file identity index on this device)"},
         // pkg_inventory
         {"pkg_inventory.managers",
          "List package managers present on the host with manager-level config facts "
@@ -1518,34 +1533,34 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"sccm.site", "Get SCCM site assignment info"},
         // firmware_posture
         {"firmware_posture.firmware", "Report BIOS/firmware vendor, version, release date and update-pending posture"},
-        // component_inventory
-        {"component_inventory.scan",
+        // components
+        {"components.java",
          "List Java archives (.jar/.war/.ear) and the libraries nested one level inside them "
-         "under the machine-wide application roots, with name, version, version source, path, "
-         "size and anchor application (Linux, macOS and Windows; read-only, no "
-         "subprocess, machine roots only)"},
-        {"component_inventory.native",
+         "under the machine-wide application roots, or under the one directory the optional root "
+         "parameter names, with name, version, version source, path, size and anchor application "
+         "(Linux, macOS and Windows; read-only, no subprocess)"},
+        {"components.native",
          "List versioned shared libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll "
-         "on Windows) shipped inside applications under the machine-wide application roots, "
-         "with name, version, version source, path, size and anchor application, at most "
+         "on Windows) shipped inside applications under the machine-wide application roots or the "
+         "optional root parameter's directory, with name, version, version source, path, size and anchor application, at most "
          "5,000 rows (Linux, macOS and Windows; read-only, no subprocess; package-owned trees "
          "are not read; on by default; the kill switch with action=native switches it off)"},
-        {"component_inventory.python",
+        {"components.python",
          "List installed Python distributions (the METADATA, PKG-INFO or .egg-info file of each) "
-         "under the machine-wide Python roots, with name, version, version source, path, size "
+         "under the machine-wide Python roots or the optional root parameter's directory, with name, version, version source, path, size "
          "and anchor application, at most 20,000 rows (Linux and macOS; Windows planned; "
-         "read-only, no subprocess, nothing is run; per-user installs are not read; enabled "
-         "by default)"},
-        {"component_inventory.node",
+         "read-only, no subprocess, nothing is run; per-user installs are read only through the "
+         "root parameter; enabled by default)"},
+        {"components.node",
          "List installed Node packages (the package.json of each package under a node_modules "
-         "directory) under the machine-wide Node roots, with name, version, version source, "
+         "directory) under the machine-wide Node roots or the optional root parameter's directory, with name, version, version source, "
          "path, size and anchor application, at most 20,000 rows (Linux and macOS; Windows "
-         "planned; read-only, no subprocess, nothing is run; per-user installs are not read; "
-         "enabled by default)"},
-        {"component_inventory.sweep",
+         "planned; read-only, no subprocess, nothing is run; per-user installs are read only "
+         "through the root parameter; enabled by default)"},
+        {"components.sweep",
          "One bounded walk for all component kinds (Java archives, Python distributions, Node "
          "packages, native libraries), for the agent's daily software sync; the server refuses "
-         "an operator dispatch (read-only, no subprocess, machine roots only)"},
+         "an operator dispatch (read-only, no subprocess, machine roots only, no root parameter)"},
         // runtimes
         {"runtimes.dotnet",
          "List installed .NET (Core/5+) shared frameworks and SDKs by flavour, version and "
@@ -2575,9 +2590,10 @@ static void collect_result_set_ids(const yuzu::scope::Expression& expr,
 
 // The from_result_set:<id> references whose result depends on the set being COMPLETE: every
 // use other than a plain membership test (the bare atom, which the parser lowers to EXISTS)
-// outside any NOT. An incomplete set (an agent failed or never answered) is missing members, so a
-// plain positive reference can only under-match, but under a NOT (or LEN, STARTSWITH ...) a
-// missing member evaluates as "matches". Such references must abort on an incomplete set.
+// outside any NOT. An incomplete set (an agent failed, never answered, or was left out of an
+// inventory read) may be missing members, so a plain positive reference can only under-match, but
+// under a NOT (or LEN, STARTSWITH ...) a missing member evaluates as "matches". Such references
+// must abort on an incomplete set.
 static void collect_completeness_dependent_result_set_ids(const yuzu::scope::Expression& expr,
                                                           bool negated,
                                                           std::vector<std::string>& out) {
@@ -3682,6 +3698,14 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             keys[i] = kSparkFileVerifyRows[i].tag;
         return keys;
     }();
+    // #10159: the Spark fix path set (kGuardianSparkFixRows), a count of agents per os.
+    std::unordered_map<std::string, SparkCountOsBucket<kNGuardianSparkFixRows>> gfix_os;
+    static const std::array<std::string, kNGuardianSparkFixRows> gfix_keys = [] {
+        std::array<std::string, kNGuardianSparkFixRows> keys;
+        for (std::size_t i = 0; i < kNGuardianSparkFixRows; ++i)
+            keys[i] = kGuardianSparkFixRows[i].tag;
+        return keys;
+    }();
     // #7658 PR 3: the Registry mechanism's path-verification set (kSparkRegistryVerifyRows plus its
     // one MAX row): a count of agents per normalized `os` for the seven count rows and the fleet
     // MAXIMUM of the lane gauge, one combined bucket per os built from THIS sweep only.
@@ -4207,6 +4231,23 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             }
         }
 
+        // #10159: the fix path set, read the same way as the File verification set above.
+        {
+            auto& bucket = gfix_os[net_os];
+            SparkCountSetTally tally;
+            std::array<bool, kNGuardianSparkFixRows> counted{};
+            tally_spark_count_rows(snap.status_tags, gfix_keys, kGuardianSparkFixPresenceIndex,
+                                   tally, counted);
+            if (tally.rejected(kNGuardianSparkFixRows))
+                ++bucket.rejected;
+            if (tally.measured(kNGuardianSparkFixRows)) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNGuardianSparkFixRows; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
         // #7658 PR 3: the Registry verification set, a count of agents per os plus a fleet MAX.
         // The bucket is touched for EVERY agent so `_reporting`/`_tag_rejected` publish (0
         // included) for each os the sweep saw. Measured only if the presence row (a 0/1 witness
@@ -4653,6 +4694,9 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     // ages out every series for that os disappears at the next sweep.
     publish_spark_count_set(metrics, kSparkFileVerifyRows, kSparkFileVerifyReportingGauge,
                             kSparkFileVerifyTagRejectedGauge, sfv_os);
+    // #10159: the Spark fix path set, the same publisher.
+    publish_spark_count_set(metrics, kGuardianSparkFixRows, kGuardianSparkFixReportingGauge,
+                            kGuardianSparkFixTagRejectedGauge, gfix_os);
 
     // #7658 PR 3: the Registry verification set, published from the SAME tables the HELP is
     // registered from, by ONE ordered call (`_reporting` cleared first and set last, the seven

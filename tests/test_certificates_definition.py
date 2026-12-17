@@ -661,7 +661,8 @@ class CertificatesScanDefinition(unittest.TestCase):
     def test_description_states_the_wording_that_must_not_drift(self):
         text = _words(_scan_definition()["metadata"]["description"])
         for phrase in (
-            "no private key is parsed or returned", "are wiped when the parse ends", "are freed, not wiped",
+            "no private key is parsed or returned", "are held in a wiping type and zeroed when their owner is destroyed",
+            "are freed, not wiped",
             "keystore_secret_ref", "a reference and never a value", "operator_password", "pluginsecret:read",
             "does not say whether another candidate would also have opened it",
             "read-only", "one call is one slice",
@@ -817,7 +818,8 @@ class CertificatesWalkDefinition(unittest.TestCase):
     def test_description_states_the_wording_that_must_not_drift(self):
         text = _words(_walk_definition()["metadata"]["description"])
         for phrase in (
-            "no private key is parsed or returned", "are wiped when the parse ends", "are freed, not wiped",
+            "no private key is parsed or returned", "are held in a wiping type and zeroed when their owner is destroyed",
+            "are freed, not wiped",
             "no secret is fetched", "read-only", "one call is one slice", "a slice is not a snapshot", "coverage row",
             "join on id and occ_id", "on by default", "forensics:read", "personal data", "never opened",
             "then the disks", "is not followed and is not reported", "is not named", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",
@@ -840,10 +842,15 @@ class CertificatesWalkDefinition(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertIn(token, reasons)
         for token in ("network_mount", "fstype_not_allowed", "private_namespace", "duplicate_mount", "behind_network_mount",
-                      "firmlinks_only", "user_dir_unmeasured", "reparse_point_not_read", "walk_budget", "no_progress",
+                      "snapshot", "firmlinks_only", "user_dir_unmeasured", "reparse_point_not_read", "walk_budget", "no_progress",
                       "deadline_exceeded"):
             with self.subTest(named=token):
                 self.assertIn(token, text)
+        # the container and data-volume scope the walk shares with the file search's plan
+        for phrase in ("the overlay mounted at / when every layer it names is a local directory",
+                       "the part of it that no firmlink names is not walked", "one apfs container as one unit"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
 
     def test_the_bounds_it_states_are_the_constants_the_agent_holds(self):
         text = _words(_walk_definition()["metadata"]["description"])
@@ -898,7 +905,7 @@ class CertificatesWalkReadme(unittest.TestCase):
         self.assertLessEqual(listing + read, budget)
         self.assertIn(f"{_product(DISCOVER, 'kSniffBytes') // 1024} KiB", section)
         for reason in ("network_mount", "fstype_not_allowed", "private_namespace", "duplicate_mount", "behind_network_mount",
-                       "firmlinks_only", "user_dir_unmeasured", "reparse_point_not_read", "root_is_link", "walk_budget",
+                       "snapshot", "firmlinks_only", "user_dir_unmeasured", "reparse_point_not_read", "root_is_link", "walk_budget",
                        "no_progress", "deadline_exceeded", "unreadable_file", "read_failed"):
             with self.subTest(reason=reason):
                 self.assertIn(reason, section)

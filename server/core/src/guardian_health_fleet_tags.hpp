@@ -38,7 +38,8 @@
 /// leave this one behind.
 ///
 /// SHAPE: three tables. `kGuardianHealthMetrics` is plain sparse rows (cumulative counters, the
-/// #5404 retained-tombstone current count, and the two #7658 volume rows), unlabelled, rolled up
+/// #5404 retained-tombstone and stalled-fix-write current counts, and the two #7658 volume rows),
+/// unlabelled, rolled up
 /// as a fleet SUM; the table, not this comment, is authoritative for how many.
 /// `kGuardianHealthAgeMetrics` (#5403, #4472) is re-statable AGEs rolled up as the fleet MAX, in
 /// their own table for the reasons the journal sibling's age table gives (a sum of ages is
@@ -230,8 +231,8 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "holds an executor quota slot of its class only while its backend call runs, and the "
      "direct fallback holds no quota; if the call is blocked inside a mechanism, that mechanism "
      "type's engine lock stays held) and its "
-     "generation is held, not acknowledged: the server re-pushes at a minimum interval of "
-     "about 25 s (typically once per ~30 s heartbeat), each push writes a "
+     "generation is held, not acknowledged: the server re-pushes, at first about once per "
+     "~30 s heartbeat and backing off to once per 300 s, each push writes a "
      "guaranteed_state.reconcile audit row, and the former bound on that hold (roughly 75 to "
      "90 s, an estimate) no longer applies. Covers the asynchronous compensating disarm and "
      "the direct disarm fallback inside a compensation. A claim compensated a second time "
@@ -338,6 +339,13 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "the rest of that tick's ack drain, "
      "and one that recurs every tick repeats the skip. Cumulative per agent process "
      "(resets on restart). MONITOR-ONLY, same posture as the rest of this family"},
+    {"yuzu.guardian_fix_writes_stalled", "yuzu_fleet_guardian_fix_writes_stalled",
+     "Fleet sum of Spark fix writes (a registry write or a service control call) not finished "
+     "past the write deadline (10 s). A CURRENT count (not cumulative); an agent reports it only "
+     "while it is nonzero and it falls when the call returns. While it is stuck that registry key "
+     "or service is not written again; agent restart clears it. Counts a call that is slow, hung, "
+     "or waiting behind a hung one. Absent while prefer_spark is off. MONITOR-ONLY, same posture "
+     "as the rest of this family"},
     // ---- #7658: the two routine Spark-path volume counters (SUM, graph-only) ----
     // Sparse (0 omits the tag) and structurally ABSENT while prefer_spark_ is false: the skip and
     // rebuild decisions exist only on the Spark path. They carry the VOLUME bound
@@ -455,8 +463,8 @@ inline constexpr GuardianHealthMetric kGuardianHealthAgeMetrics[] = {
      "call runs, and the direct fallback holds no quota; if the call is blocked inside a "
      "mechanism, that mechanism type's engine lock stays held), and its generation is held, "
      "not acknowledged, so the server keeps re-pushing "
-     "until the teardown finishes (a minimum interval of about 25 s, typically once per ~30 s "
-     "heartbeat; each push writes a guaranteed_state.reconcile audit row; the former bound on "
+     "until the teardown finishes (at first about once per ~30 s heartbeat, backing off to "
+     "once per 300 s; each push writes a guaranteed_state.reconcile audit row; the former bound on "
      "that hold, roughly 75 to 90 s (an estimate), no longer applies). A claim compensated a second time reports its "
      "age from its FIRST owed instant (accepted). "
      "Covers the asynchronous compensating disarm and the direct "
@@ -501,7 +509,8 @@ inline constexpr const char* kGuardianHealthReportingHelp =
     "(#4783), yuzu.guardian_disarm_deadline_elapsed (#5403), "
     "yuzu.guardian_compensation_deadline_elapsed (#4472), or any #5404 Spark "
     "claim-lifecycle tag in this table (yuzu.guardian_orphan_disarms_started through "
-    "yuzu.guardian_ack_maint_exceptions); the routine #7658 yuzu.guardian_rules_skipped / "
+    "yuzu.guardian_ack_maint_exceptions), or yuzu.guardian_fix_writes_stalled; the "
+    "routine #7658 yuzu.guardian_rules_skipped / "
     "yuzu.guardian_rules_rebuilt_unhealthy volume tags and the "
     "yuzu.guardian_disarm_pending_age_seconds "
     "and yuzu.guardian_compensation_pending_age_seconds age tags do not count here - the "

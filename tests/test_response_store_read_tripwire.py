@@ -35,6 +35,13 @@ CHECK 2b (the other unrestricted spellings). The factory is not the only way to 
   global grant gets `nullopt` from the resolver at run time and passes a variable (see
   `tier_filter_for`), never a literal. Tests live outside server/ and may spell either.
 
+CHECK 2c (the policy verdict read). `ResponseTierFilter::policy_verdict_read(<set>)` admits every row
+  of a stored answer, Forensics-tier ones included, for ONE caller: the policy evaluator's
+  Check-phase read, which reduces the answer to a verdict and stores only a fixed token (#9402). The
+  number of call sites per file under server/ (outside response_tier_filter.hpp) must equal
+  POLICY_VERDICT_READ_SITES. A second site, or a site in another file, is a security decision and
+  fails until it is reviewed and listed.
+
 CHECK 3 (markers). `operator_surface_pending_wiring` (the removed transitional factory) and
   `TODO(#4990)` must not reappear anywhere under server/ or tests/unit/.
 
@@ -115,6 +122,9 @@ INTERNAL_CONSUMER_SITES = {
         "server.cpp: deployment collect (fixed plugin `content_dist`; scored, cohort "
         "re-authorized every tick)",
 }
+
+# The policy verdict read: file -> number of `policy_verdict_read(` calls (CHECK 2c).
+POLICY_VERDICT_READ_SITES: dict[str, int] = {"server/core/src/policy_evaluator.cpp": 1}
 
 FORBIDDEN_MARKERS = ("operator_surface_pending_wiring", "TODO(#4990)")
 
@@ -548,6 +558,32 @@ def check_unrestricted_idioms(files: dict[str, str]) -> list[str]:
             for f in find_unrestricted_idioms(files)]
 
 
+def check_policy_verdict_sites(files: dict[str, str]) -> list[str]:
+    """CHECK 2c: the `policy_verdict_read(` call count per file equals POLICY_VERDICT_READ_SITES."""
+    errors = []
+    found: dict[str, int] = {}
+    for rel, text in files.items():
+        rel = rel.replace(os.sep, "/")
+        if rel == FILTER_HEADER.replace(os.sep, "/"):
+            continue
+        n = len(re.findall(r"\bpolicy_verdict_read\s*\(", _strip_comments(text)))
+        if n:
+            found[rel] = n
+    for rel, n in sorted(found.items()):
+        want = POLICY_VERDICT_READ_SITES.get(rel)
+        if want is None:
+            errors.append(f"unreviewed policy_verdict_read() call site: {rel} (the evaluator's "
+                          f"Check-phase read is the one site; another is a security decision to "
+                          f"review and add to POLICY_VERDICT_READ_SITES)")
+        elif want != n:
+            errors.append(f"{rel}: {n} policy_verdict_read() call(s), expected {want}")
+    for rel, want in sorted(POLICY_VERDICT_READ_SITES.items()):
+        if rel not in found:
+            errors.append(f"frozen policy_verdict_read() site not found: {rel} "
+                          f"(expected {want}): update the list")
+    return errors
+
+
 def check_forbidden_markers(files: dict[str, str]) -> list[str]:
     errors = []
     for rel, text in files.items():
@@ -581,13 +617,15 @@ def main() -> int:
     errors = check_store_reads(header)
     errors += check_internal_sites(server)
     errors += check_unrestricted_idioms(server)
+    errors += check_policy_verdict_sites(server)
     errors += check_forbidden_markers({**server, **tests})
     for e in errors:
         print(f"FAIL: {e}", file=sys.stderr)
     if errors:
         return 1
     print(f"OK: {len(READS)} reads classified, {len(INTERNAL_CONSUMER_SITES)} internal-consumer "
-          f"sites, no forbidden markers")
+          f"sites, {sum(POLICY_VERDICT_READ_SITES.values())} policy verdict read site(s), "
+          f"no forbidden markers")
     return 0
 
 

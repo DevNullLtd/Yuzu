@@ -107,9 +107,9 @@ to read it.
 
 - **Identity.** A file's identity is the digest of its content, keyed by file, not by path: one identity
   per file on a volume (including its incarnation, so a reused file id is not mistaken for the old file),
-  with every path that names it. Where a filesystem keeps more than one content stream, each is its own
-  identity, and only the default data stream carries a tag; other streams are indexed without one.
-  Imprint's own tag is never part of content identity.
+  with every path that names it, so a hard-linked file is one identity under each of its names. Imprint
+  indexes the default data stream of a file. Where a filesystem keeps other content streams, they are not
+  indexed, and an answer's remainder names them (D13). Imprint's own tag is never part of content identity.
 - **Digest.** SHA-256 is the only digest Imprint computes, stores, tags or accepts in a query. No weaker
   digest is computed alongside it.
 - **The contract** is SHA-256 equality. Imprint does not infer product, version, vulnerability or
@@ -145,7 +145,10 @@ to read it.
   reads, store waits) is bounded under ADR-3008, queues are bounded, and hashing runs at low priority
   within a budget that yields to the device's load and power state. A crash resumes from the last
   committed position. A policy change (exclusions, the cap) takes effect by invalidating what it
-  affects.
+  affects. Amended 2026-12-16: file and database calls on a disk that never answers are not
+  time-limited per call. Agent shutdown is bounded by the agent's shutdown deadline; a command still
+  running is waited for outside that deadline, and a thread inside an uninterruptible operating system
+  disk wait can still delay process exit.
 - **State.** Each volume reports one of `building`, `current`, `reconciling`, `capped`, `unsupported` or
   `detached` to the server.
 
@@ -170,15 +173,22 @@ Like Echo, Imprint's storage is operator-configurable. The lever is **directorie
 
 1. **Excluded directories.** An operator names directories Imprint must not index, to reduce its size or
    keep it out of places it should not be. They are reported in coverage (D7), so a search can walk them.
-2. **A hard byte budget** on the store, 1 GiB by default, which an operator can raise or lower, reported
-   with the entry count. The default is provisional until measured on representative devices and does not
-   scale with disk size. It covers the database, its log and its temporary space, and keeps reserved
+2. **A hard byte budget** on the store, 4 GiB by default, which an operator can set to any size, reported
+   with the entry count. The default is sized from the one measured Windows host (about 3.8 million file
+   records, 0.8 to 1.3 GiB) and does not scale with disk size. It covers the database, its log and its temporary space, and keeps reserved
    headroom for correctness maintenance (invalidation, deletion, coverage records) that is never spent on
    admission. A free-disk floor pauses admission when the volume is nearly full.
-3. **While the budget binds**, a new or changed file is admitted by evicting the entry whose file has been
-   unchanged longest, ties broken in a stable order, so the index is never blinded to newly dropped files.
-   If eviction cannot keep pace with churn, admission stops and the volume reports `capped`. Evicted and
-   unadmitted scope is always reported, so every answer is partial while the cap binds. Because the remainder widens to the enclosing subtree or volume where a precise gap cannot be represented (D13), a binding cap can leave most of a disk in the remainder; that is reported, not hidden. This eviction
+3. **While the budget binds**, a new or changed file is admitted by evicting the coldest directory: the
+   one whose newest change is oldest, ties broken in a stable order, so the index is never blinded to newly
+   dropped files. The unit of eviction is a directory, so what is dropped is named as a directory and not
+   as a scatter of files. Each eviction writes one coverage row naming the directory. Where a volume's
+   coverage rows reach their ceiling, a group of sibling rows is replaced by one row naming their parent,
+   which also evicts the parent's remaining entries; a volume root is never named by a coverage row, so a
+   binding cap degrades by named subtrees and never collapses to the whole volume. If eviction cannot keep
+   pace with churn, or nothing more can be coalesced, admission stops and the volume reports `capped`.
+   Evicted and unadmitted scope is always reported, so every answer is partial while the cap binds. Because
+   the remainder widens to the enclosing subtree or volume where a precise gap cannot be represented (D13),
+   a binding cap can leave most of a disk in the remainder; that is reported, not hidden. This eviction
    order is an operator-visible default, not a judgement of which files matter.
 4. **Lowering the budget** trims in the same order in bounded background batches until physical usage
    complies, and reports the reduction as pending until it does. A budget below the smallest workable
@@ -255,7 +265,8 @@ decided with the walk.
 
 - **The remainder is everything without verified coverage**, stated as concrete scopes: excluded
   directories; cloud placeholder files (D3); evicted or unadmitted subtrees; unsupported volumes; volumes or subtrees being reconciled,
-  or whose records reconciliation invalidated; scopes whose work timed out or failed; and files Imprint
+  or whose records reconciliation invalidated; content streams other than the default data stream, which are
+  not indexed; scopes whose work timed out or failed; and files Imprint
   knew but had not finished hashing when its query budget ran out. Imprint first hashes the pending files
   it can within its budget (D7), so the remainder is only what is left. Where a precise gap cannot be
   represented, the remainder names the enclosing subtree or volume, erring wide, never narrow.
@@ -270,11 +281,10 @@ decided with the walk.
 
 ### D14. On by default; what switching off does
 
-- Imprint ships on only as ADR-3006 D2 allows: no release ships it on ahead of endpoint enforcement, the
-  deployment-time choice and carry-over (ADR-3006 D6 to D9), and until all three are delivered today's
-  defaults govern Imprint as they do every unit added in the interim. Once shipped on, it is behind its plugin
-  kill switch (ADR-3005), which stops the server sending Imprint commands; stopping Imprint's own indexing
-  is the Imprint switch below. Tagging has its own switch (D10).
+- Imprint is on by default, from the release that ships its plugin, with its own switch on each device
+  (ADR-3006 D2: no other release condition gates a default). It is behind its plugin kill switch
+  (ADR-3005), which stops the server sending Imprint commands; stopping Imprint's own indexing is the
+  Imprint switch below. Tagging has its own switch (D10).
 - Switching tagging off stops Imprint writing tags and relying on them. Tags already written are inert;
   a separate operator action removes them.
 - Switching Imprint off stops indexing and keeps the index, which is inert while off. Deleting the stored
@@ -320,7 +330,7 @@ capability is built.
 | Field | Size | Purpose |
 |---|---|---|
 | Format version | 1 byte | Lets the format change |
-| Flags | 1 byte | Reserved |
+| Flags | 1 byte | Bits 0 and 1 carry the device key's generation; the other six bits are zero |
 | SHA-256 of the content | 32 bytes | The identity |
 | Authentication code | 16 bytes | A keyed MAC, under the device's key, over the fields above and the file's own volume, file id, incarnation, size and modification time, which are read from the file when the tag is checked and never stored in it |
 
@@ -380,7 +390,8 @@ Breaking any of these makes Imprint's answers untrustworthy.
 4. Imprint writes file metadata only: never content, never permissions.
 5. Imprint's index and tags have one writer.
 6. A cloud placeholder is never recalled, and a network mount never read.
-7. Every blocking call is bounded (ADR-3008); no thread outlives the plugin.
+7. Blocking calls are bounded (ADR-3008) except as D6 states; no thread running plugin code
+   outlives the plugin.
 
 ## Alternatives considered
 
@@ -415,6 +426,8 @@ Breaking any of these makes Imprint's answers untrustworthy.
 
 - An estate-wide exact-file question becomes an index lookup on each device instead of a disk walk, with
   an explicit verdict on its coverage.
+- The guide and architecture overview, with the configuration of the budget and the switch, is
+  `docs/imprint.md`.
 - Each device holds the index on disk: measured at about 230 bytes per file on a synthetic million-file
   index, so roughly 100 to 300 MB for a typical end-user device, within the default budget.
 - The first build reads every byte on the device once, within a budget; afterwards only changed files are
@@ -464,3 +477,9 @@ work. The owner accepted the recommended default budget, eviction order and remo
 
 A final pass against this repository's other decision records added the decision drivers, D14 to D16,
 the initial shape, the standing invariants and the confirmation criteria.
+
+2026-12-13: D14 states that Imprint is on by default from the release that ships its plugin, with its own
+switch and no other release condition. D8 sets the default byte budget at 4 GiB, which an operator can set
+to any size. D4 limits what is indexed to a file's default data stream under every name the file has.
+2026-12-13 (D8 item 3): the unit of eviction is the coldest directory, with a bounded coalescing rule and a
+ceiling on coverage rows, so a binding cap degrades by named subtrees.

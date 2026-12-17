@@ -903,7 +903,7 @@ kind:
 | `-` | `row_hash` | a deletion by row hash (64 lowercase hex); applied by the SAM-14 delta apply below |
 | `comp` | `kind`, `name`, `version`, `version_source`, `path`, `size`, `mtime`, `anchor_app` | a component row; `version_source` is one of `filename`, `pom`, `manifest`, `metadata`, `package_json`, `pe`, `elf`, `macho`, `unreadable`; stored by the SAM-14 component store below |
 
-`facet` is a `kSoftwareSources` value (the collector source) or `component_inventory`, 1 to 64
+`facet` is a `kSoftwareSources` value (the collector source) or `components`, 1 to 64
 characters of `[a-z0-9_.]`. `status` is `full`, `delta`, `constrained`, `timeout`, `oversize`,
 `not_collected` or `disabled`; only `full` and `delta` sections carry records. `duration_ms` and
 `bytes_read` are agent-reported diagnostics: anything that is not plain digits reads as 0. Every
@@ -930,7 +930,7 @@ v2 parser is unchanged.
 
 **Containment.** A grammar violation inside a section refuses that section only: a `+`, `-` or
 `comp` record in a status-only section; a `-` record in a `full` section; a `+` source other
-than the facet; `+` in `component_inventory` or `comp` anywhere else; an unknown status, facet or
+than the facet; `+` in `components` or `comp` anywhere else; an unknown status, facet or
 record kind; a malformed row hash; an unknown `version_source`; a `+` whose slot 14 is not a
 canonical attribute field (`bad_attributes`); a repeated facet; a row over the
 per-call cap; a record holding a NUL byte; a final record with no terminator. The rest of a refused section is skipped to the next `S`, and the other sections
@@ -984,7 +984,7 @@ advisory lock as the v2 replace):
   `disabled`). Rows, the stored section hash and `last_confirmed_at` are left alone.
 - *`delta`.* Applied by the SAM-14 rules in the entry below (row-hash `-` / `+` against the held
   rows, verified against the agent's `expect`).
-- *`component_inventory`.* Applied by the SAM-14 rules in the entry below: the rows live in
+- *`components`.* Applied by the SAM-14 rules in the entry below: the rows live in
   `software_components`, the section hash is real and joins the report hash.
 - *Refused sections.* A refused section is skipped before any write, so its previously held
   rows, facet state and section hash stay as they were, and the report hash still includes that
@@ -992,7 +992,7 @@ advisory lock as the v2 replace):
   nacked `need_full` on every cycle until the agent is fixed (`YuzuInventorySectionIngestRefused`
   alerts on it); this is by design, not a stuck state to repair on the server.
 - *Report state.* `inventory_state` (the report hash and `last_seen`) is written only by a call
-  that applied at least one section: a `full`, a status-only, a `component_inventory` or a `delta`
+  that applied at least one section: a `full`, a status-only, a `components` or a `delta`
   that verified. A call made up only of refused, need-full and mismatched sections is a nack, not
   a received report: it leaves the hash and `last_seen` alone, and the section the agent sends on
   the resend is what advances them.
@@ -1113,7 +1113,7 @@ decision is reversible and is revisited when a measurement exists.
 
 **Observability.** Each section bumps `yuzu_inventory_section_ingest_total{facet,outcome}`
 (`outcome`: `stored`, `status_only`, `need_full`, `mismatch`, `rejected`, `error`; `facet`
-is a collector source, `component_inventory`, or `unknown`, never the agent's raw string). The
+is a collector source, `components`, or `unknown`, never the agent's raw string). The
 apply is timed under `yuzu_inventory_ingest_duration_seconds{source="installed_software",phase="v3"}`,
 and the source-level
 `yuzu_inventory_ingest_total` outcome is `stored`, `need_full`, `error` or `dropped`. The
@@ -1532,7 +1532,7 @@ the lookup question for an application or a component: how many installs, on whi
 polled when, in what state.
 
 - **Row status.** `status` is derived from the row's own collection facet (`software_facet_state`
-  for the row's `source`; `component_inventory` for a component) by ONE rule: `disabled` when the
+  for the row's `source`; `components` for a component) by ONE rule: `disabled` when the
   facet is switched off, `current` when it last reported a `full` or `delta` section, `unconfirmed`
   otherwise, including a device with no facet record. The rule is one SQL fragment
   (`kRowStatusCaseSql`) used by the reads, the status filter, the rollup and the live totals, and
@@ -2156,12 +2156,12 @@ change; it needs a server change and is tracked as SAM-45b (#8361).
 
 ### 2026-11-29 — the component producer: one facet from one sweep dispatch
 
-**Decision.** The component facet (`component_inventory`) now has a producer. The installed-software
-source builds it as one more section of the v3 report, from ONE dispatch of the `component_inventory`
-plugin's `sweep` action per collection (a hard stop of 60 seconds for a walk whose own budget is 45
-seconds), never from the four on-demand actions: the time and entry bounds hold per collection cycle,
-not per kind. It is not a table row (its answer is a set of component rows, not software rows), so it
-has its own state beside the table's (`component_inventory.acked`, `.need_full` and `.token`). The
+**Decision.** The component facet (`components`) now has a producer. The installed-software
+source builds it as one more section of the v3 report, from the `sweep` action of the `components`
+plugin, called once for each slice of the collection's pass (a hard stop of 60 seconds for a slice whose
+own bound is 45 seconds, see the 2026-12-15 entry), never from the four on-demand actions: the time and
+entry bounds hold per slice of a collection, not per kind. It is not a table row (its answer is a set of component rows, not software rows), so it
+has its own state beside the table's (`components.acked`, `.need_full` and `.token`). The
 `kinds` parameter of the dispatch lists the kinds whose switch is on.
 
 - **The allowlist is applied once, and the planner is the one normalisation point.**
@@ -2188,8 +2188,8 @@ has its own state beside the table's (`component_inventory.acked`, `.need_full` 
   partial. The component facet never answers `oversize`: a section that cannot ship whole is cut, not
   refused.
 - **The kill-carried lines.** The collection-settings document keeps its six required collector
-  lines. `plugin.component_inventory` (the plugin-wide switch, or the switch of the `sweep` action) and
-  `plugin.component_inventory_<scan|python|node|native>` (one kind each) are optional lines, carried
+  lines. `plugin.components` (the plugin-wide switch, or the switch of the `sweep` action) and
+  `plugin.components_<java|python|node|native>` (one kind each) are optional lines, carried
   only while the switch is set, so with no switch set the effective settings and their version are
   unchanged. Only all-OS switches are read; a per-OS or a per-group switch is not carried. A set switch
   makes the effective settings differ from the fleet default, so they are pushed even to a device that
@@ -2310,8 +2310,34 @@ then `fc_hba` after `volume` and before `dimm`.
 each referencing `device_ci` with `ON DELETE CASCADE`. Its statements are
 `CREATE TABLE IF NOT EXISTS`, so a re-run over a database that has the tables changes nothing.
 
+### 2026-12-15 — the component producer carries a pass over slices
+
+**Decision.** One collection of the component facet is the slices of one pass of the `components` plugin's
+`sweep`, not one call. A slice is at most 45 seconds of the plugin's own bound inside the sync thread's hard
+stop of 60 seconds. The first slice carries no cursor; each later slice carries the `cursor` row the one
+before it handed back, and the pass ends when a slice hands back none. The cursor is held in memory between
+two calls only: it is never logged, cached or stored, and a sweep with the `kinds` of the first slice is the
+only call it can resume.
+
+- **The bounds of a collection.** At most 8 slices and 6 minutes. A pass still going at either bound ends
+  unfinished.
+- **An unfinished pass is partial.** A pass that ends at its bound, or whose next slice is answered
+  `walk_in_progress`, `device_busy` or `bad_cursor`, or is ended by the device's load, sends the rows it gathered with every kind that has a leg marked
+  `<kind>=part` and `lim=1` (the kinds switched off or not read on this OS keep `=off` and `=na`). The device
+  reads `unconfirmed`, and the rows the pass did not reach are deleted as for any partial kind. A refusal of
+  the FIRST slice searched nothing and is a status-only section: the rows the server holds are kept.
+- **The coverage rows are part of the completeness statement.** The sync reads the slice's `gap`, `gaps_dropped`
+  and `coverage` rows. When every kind's own row is complete and a `gap` row, or a `coverage|partial` row, says
+  a place was not read, the answer does not say which kind lost it, so every requested kind that has a leg is
+  marked `=part`. A pass the plugin gave up (a slice end with no cursor) is a budget: `lim=1`. No
+  `coverage` row, more than one `coverage` or `cursor` row, a cursor beside a pass that is over or a
+  `coverage|complete` row beside a cursor is a malformed answer, which is status-only.
+- **No operator root.** The sync passes no `root`; the roots are the plugin's machine roots.
+
 ## Routed-concern invariants
 
 Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.
 
-Agent daily-sync framework + installed-software inventory (ADR-0016) — agent pushes per-source state daily over `ReportInventory` (hash-skip); sources: #1 `installed_software` (blob v3, a section per source: `installed_apps.list_inventory` — `list` rows are never hashed; `pkg_inventory.*`, `windows_optional_features.list`, `msi_packages.list_inventory`, `runtimes.*`, `middleware.ibm_mq`, `hardware.drivers_inventory`), #2 `app_perf`, #3 `device_ci` (serial/UUID/MAC = GDPR personal data → behavioural-PII tier). CRITICAL: (1) `inventory_state.last_seen`/`first_seen` = SERVER receipt time, never agent `collected_at` (#1685); (2) a new sync source is a new `plugin_data` map KEY, NOT a proto field (no `agent_pb`/`gateway_pb` regen); (3) Windows registry STRING reads use `Reg*W` via `win_str.hpp`, never `Reg*A` (#1662/#1682); (4) the v3 section hash is hashed byte-for-byte on agent (`agents/core/src/installed_software_v3.cpp`, the only writer) + server (`software_inventory_store.cpp`): 16 slots, slot 14 the attribute field (the ONE key table and canonical form of `common/include/yuzu/install_row_attributes.hpp`, included by both ends; the `uninstall_string` reservation of #5186 is withdrawn), slot 13 (install_location) an agent-side allowlist (§8: kept under a machine root, else blanked), source = facet, publisher never empty — a one-sided change breaks hash agreement for good; the writer follows the `v3:` held-facet rule and commits on ack (a status-only ack ERASES the facet's acked set); a degraded answer is a status-only section, never rows, except in a sweep answer that passed every check: a `component_inventory` kind whose walk did not finish (a bound reached, an unreadable directory or a changed file) or that had a row dropped (by the parser, or one of two rows sharing a path) sends the rows it kept marked `<kind>=part`, and rows the walk no longer reaches are deleted; a section cut at its row or byte cap is marked `cut=`; either way the device's components read `unconfirmed`; a path the component path rule refuses (outside a machine root, or a member name that is not plain) is a policy refusal and marks nothing; every other degraded component answer (non-zero return, truncated capture, malformed or contradictory answer, unknown completeness, unreadable mount table, the first-collection hold) stays status-only; collector workers drain before plugin shutdown.
+Agent daily-sync framework + installed-software inventory (ADR-0016) — agent pushes per-source state daily over `ReportInventory` (hash-skip); sources: #1 `installed_software` (blob v3, a section per source: `installed_apps.list_inventory` — `list` rows are never hashed; `pkg_inventory.*`, `windows_optional_features.list`, `msi_packages.list_inventory`, `runtimes.*`, `middleware.ibm_mq`, `hardware.drivers_inventory`), #2 `app_perf`, #3 `device_ci` (serial/UUID/MAC = GDPR personal data → behavioural-PII tier). CRITICAL: (1) `inventory_state.last_seen`/`first_seen` = SERVER receipt time, never agent `collected_at` (#1685); (2) a new sync source is a new `plugin_data` map KEY, NOT a proto field (no `agent_pb`/`gateway_pb` regen); (3) Windows registry STRING reads use `Reg*W` via `win_str.hpp`, never `Reg*A` (#1662/#1682); (4) the v3 section hash is hashed byte-for-byte on agent (`agents/core/src/installed_software_v3.cpp`, the only writer) + server (`software_inventory_store.cpp`): 16 slots, slot 14 the attribute field (the ONE key table and canonical form of `common/include/yuzu/install_row_attributes.hpp`, included by both ends; the `uninstall_string` reservation of #5186 is withdrawn), slot 13 (install_location) an agent-side allowlist (§8: kept under a machine root, else blanked), source = facet, publisher never empty — a one-sided change breaks hash agreement for good; the writer follows the `v3:` held-facet rule and commits on ack (a status-only ack ERASES the facet's acked set); a degraded answer is a status-only section, never rows, except in a sweep answer that passed every check: a `components` kind whose walk did not finish (a pass the sync ended at its slice or time bound or whose next slice was refused, an unreadable directory or a changed file) or that had a row dropped (by the parser, or one of two rows sharing a path) sends the rows it kept marked `<kind>=part`, and rows the walk did not reach are deleted; a section cut at its row or byte cap is marked `cut=`; either way the device's components read `unconfirmed`; a path the component path rule refuses (outside a machine root, or a member name that is not plain) is a policy refusal and marks nothing; every other degraded component answer (non-zero return, truncated capture, malformed or contradictory answer, unknown completeness, unreadable mount table, the first-collection hold) stays status-only; collector workers drain before plugin shutdown.
+
+Generic-store reads (the blob store behind `inventory/tables`, `inventory/{agent_id}/{plugin}`, `inventory/query` and `inventory/evaluate`, the legacy `/api/inventory/*` routes and the MCP tools `query_inventory`, `list_inventory_tables` and `get_agent_inventory`): every read takes the caller's `InventoryAgentScope` as a required argument from the fleet-read gate (`nullopt` is unrestricted, a present empty list is deny-all), a service-scoped token is refused before the gate on every surface, and a new typed source registers in `kTypedInventorySources` so it never reaches this store. The wiring is pinned best-effort by `tests/test_inventory_scope_wiring_lexical.py` (a lexical check, not a control-flow proof).

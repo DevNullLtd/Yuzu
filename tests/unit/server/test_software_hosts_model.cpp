@@ -300,7 +300,7 @@ TEST_CASE("host_row_json: only the component facet's row_status follows its toke
                                                    {"lim=1", true}}) {
         CAPTURE(token);
         auto r = host_row("a");
-        r.facets.push_back({.facet = "component_inventory", .status = "full", .token = token});
+        r.facets.push_back({.facet = "components", .status = "full", .token = token});
         // Any other facet with the same token keeps derive_status.
         r.facets.push_back({.facet = "installed_software.dpkg", .status = "full", .token = token});
         const auto j = host_row_json(r, {});

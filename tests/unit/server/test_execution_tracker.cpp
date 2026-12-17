@@ -32,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <deque>
 #include <expected>
 #include <functional>
@@ -6016,8 +6017,8 @@ TEST_CASE("ExecutionTracker: reap_stuck_running_executions does NOT recover "
 // ── #3834: read-degrade counter ─────────────────────────────────────────────
 //
 // yuzu_server_execution_tracker_read_degrade_total{method,reason} is bumped at every degrade
-// branch of the six `_checked` readers and overlay_server_outcomes. These tests pin: the closed
-// label sets (7 x 3 = 21 series, all pre-seeded to 0, label VALUES included), that each reason is
+// branch of the seven `_checked` readers and overlay_server_outcomes. These tests pin: the closed
+// label sets (8 x 3 = 24 series, all pre-seeded to 0, label VALUES included), that each reason is
 // attributed to the right (method, reason) pair and to NOTHING else, that the unchecked wrappers
 // that delegate are counted, that a healthy read - including an empty or not-found one - is not a
 // degrade, and that server.cpp still seeds the family once.
@@ -6026,9 +6027,9 @@ TEST_CASE("ExecutionTracker: reap_stuck_running_executions does NOT recover "
 // production constant must fail a test, not be mirrored by it.
 
 static constexpr const char* kDegradeMetric = "yuzu_server_execution_tracker_read_degrade_total";
-static constexpr std::array<const char*, 7> kDegradeMethods{
+static constexpr std::array<const char*, 8> kDegradeMethods{
     "query_executions", "get_execution", "get_agent_statuses", "get_agent_statuses_for_executions",
-    "get_children",     "get_coverage",  "overlay_server_outcomes"};
+    "get_children",     "get_coverage",  "overlay_server_outcomes", "get_targets"};
 static constexpr std::array<const char*, 3> kDegradeReasons{"store_not_open", "pool_acquire_timeout",
                                                             "query_error"};
 
@@ -6038,7 +6039,7 @@ static double degrade_count(yuzu::MetricsRegistry& m, const std::string& method,
 }
 
 // Every series of the family must be 0 except (method, reason), which must be exactly `expected`.
-// Checking all 21 (not just the one) is what catches a branch attributed to the wrong label.
+// Checking all 24 (not just the one) is what catches a branch attributed to the wrong label.
 // Pass method == "" to assert that NOTHING moved.
 static void check_only_degrade_series(yuzu::MetricsRegistry& m, const std::string& method,
                                       const std::string& reason, double expected = 1.0) {
@@ -6095,12 +6096,19 @@ std::vector<DegradeReader> degrade_readers() {
              std::vector<AgentExecStatus> rows;
              (void)t.overlay_server_outcomes("exec-1", rows);
          }},
+        {"get_targets",
+         [](ExecutionTracker& t) {
+             // A degraded read is nullopt, never an empty page: every case that drives this
+             // table degrades the read.
+             CHECK_FALSE(t.get_targets_checked("exec-1", ExecutionTargetQuery{}, std::nullopt)
+                             .has_value());
+         }},
     };
 }
 
 } // namespace
 
-TEST_CASE("ExecutionTracker: seed_read_degrade_metrics pre-seeds exactly the 21 closed series at 0",
+TEST_CASE("ExecutionTracker: seed_read_degrade_metrics pre-seeds exactly the 24 closed series at 0",
           "[execution_tracker]") {
     yuzu::MetricsRegistry m;
     ExecutionTracker::seed_read_degrade_metrics(m);
@@ -6123,7 +6131,7 @@ TEST_CASE("ExecutionTracker: seed_read_degrade_metrics pre-seeds exactly the 21 
     CHECK(out.find(std::string("# TYPE ") + kDegradeMetric + " counter") != std::string::npos);
 
     // The label VALUES, from this test's own literals: a typo in a production constant would still
-    // give 21 samples, so counting alone is not evidence of what was seeded.
+    // give 24 samples, so counting alone is not evidence of what was seeded.
     for (const char* method : kDegradeMethods)
         for (const char* reason : kDegradeReasons) {
             const std::string expected = std::string(kDegradeMetric) + "{method=\"" + method +
@@ -6378,6 +6386,9 @@ TEST_CASE("ExecutionTracker: healthy reads, including empty and not-found ones, 
         auto no_children = tracker.get_children_checked(*parent, std::nullopt);
         REQUIRE(no_children.has_value());
         CHECK(no_children->children.empty());
+        auto no_targets = tracker.get_targets_checked(*parent, ExecutionTargetQuery{}, std::nullopt);
+        REQUIRE(no_targets.has_value());
+        CHECK(no_targets->rows.empty());
 
         // The unchecked wrappers on the healthy path.
         (void)tracker.query_executions(ExecutionQuery{});
@@ -7882,4 +7893,332 @@ TEST_CASE("gateway delivery outcome: certain non-delivery is kept apart from und
     auto answered = frame("", "not_connected");
     answered.set_exit_code(1); // a device's own failure keeps its exit code
     CHECK(gateway_delivery_outcome(answered).empty());
+}
+
+// ── #2673 follow-on: get_targets_checked (the per-target list of one run) ─────────────────────
+//
+// A device dispatch never reached has a target row and no agent_exec_status row, so the list reads
+// execution_target directly. These cases pin the order, the filters, the keyset, the +1-row
+// "more rows" sentinel and the visible-agent test applied BEFORE the LIMIT.
+
+namespace {
+
+// One run whose target list is `targets`, recorded in one call.
+std::string run_with_targets(ExecutionTracker& t, const std::vector<DispatchTarget>& targets) {
+    auto id = t.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(t.record_dispatch_targets(*id, targets, /*connected_only=*/false));
+    return *id;
+}
+
+std::vector<std::string> ids_of(const ExecutionTargetPage& page) {
+    std::vector<std::string> ids;
+    for (const auto& r : page.rows)
+        ids.push_back(r.agent_id);
+    return ids;
+}
+
+} // namespace
+
+TEST_CASE("ExecutionTracker targets: rows come in agent_id order with their stored dispositions",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    const auto id = run_with_targets(t, {{"c-contacted", TargetDisposition::Contacted},
+                                         {"a-offline", TargetDisposition::Offline},
+                                         {"d-quarantined", TargetDisposition::Quarantined},
+                                         {"b-not-sent", TargetDisposition::NotSent},
+                                         {"e-withheld", TargetDisposition::Withheld}});
+    auto page = t.get_targets_checked(id, {}, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK_FALSE(page->has_more);
+    CHECK(ids_of(*page) == std::vector<std::string>{"a-offline", "b-not-sent", "c-contacted",
+                                                    "d-quarantined", "e-withheld"});
+    CHECK(page->rows[0].disposition == "offline");
+    CHECK(page->rows[1].disposition == "not_sent");
+    CHECK(page->rows[3].disposition == "quarantined");
+    CHECK(page->rows[4].disposition == "withheld");
+    CHECK(page->rows[2].outcome.empty());
+}
+
+TEST_CASE("ExecutionTracker targets: disposition and outcome filters narrow the list, and an "
+          "empty outcome selects undecided rows",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    const auto id = run_with_targets(t, {{"a", TargetDisposition::Contacted},
+                                         {"b", TargetDisposition::Contacted},
+                                         {"c", TargetDisposition::Offline}});
+    report(t, id, "a", "success");
+
+    ExecutionTargetQuery by_disposition;
+    by_disposition.dispositions = {"offline", "not_sent"};
+    auto page = t.get_targets_checked(id, by_disposition, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(ids_of(*page) == std::vector<std::string>{"c"});
+
+    ExecutionTargetQuery undecided;
+    undecided.outcomes = {""};
+    page = t.get_targets_checked(id, undecided, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(ids_of(*page) == std::vector<std::string>{"b", "c"});
+
+    ExecutionTargetQuery answered;
+    answered.outcomes = {"success"};
+    answered.dispositions = {"contacted"};
+    page = t.get_targets_checked(id, answered, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(ids_of(*page) == std::vector<std::string>{"a"});
+}
+
+TEST_CASE("ExecutionTracker targets: limit+1 sets has_more and the keyset resumes with no gap or "
+          "repeat",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    const auto id = run_with_targets(t, {{"a", TargetDisposition::Offline},
+                                         {"b", TargetDisposition::Offline},
+                                         {"c", TargetDisposition::Offline},
+                                         {"d", TargetDisposition::Offline},
+                                         {"e", TargetDisposition::Offline}});
+    ExecutionTargetQuery q;
+    q.limit = 2;
+    auto p1 = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(p1.has_value());
+    CHECK(ids_of(*p1) == std::vector<std::string>{"a", "b"});
+    CHECK(p1->has_more);
+
+    q.after_agent_id = p1->rows.back().agent_id;
+    auto p2 = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(p2.has_value());
+    CHECK(ids_of(*p2) == std::vector<std::string>{"c", "d"});
+    CHECK(p2->has_more);
+
+    q.after_agent_id = p2->rows.back().agent_id;
+    auto p3 = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(p3.has_value());
+    CHECK(ids_of(*p3) == std::vector<std::string>{"e"});
+    CHECK_FALSE(p3->has_more);
+
+    // A page that ends exactly at the last row is not "more".
+    q.after_agent_id = "c";
+    q.limit = 2;
+    auto exact = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(exact.has_value());
+    CHECK(ids_of(*exact) == std::vector<std::string>{"d", "e"});
+    CHECK_FALSE(exact->has_more);
+
+    // A limit outside the reader's bounds is clamped, never passed to SQL as LIMIT -1.
+    q.after_agent_id.reset();
+    q.limit = 0;
+    auto clamped = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(clamped.has_value());
+    CHECK(ids_of(*clamped) == std::vector<std::string>{"a"});
+    CHECK(clamped->has_more);
+}
+
+TEST_CASE("ExecutionTracker targets: an empty keyset bound is a bound, not the first page",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    // A stored id can be empty, or hold a control byte: both are rows a cursor must step over.
+    const auto id = run_with_targets(t, {{"", TargetDisposition::Offline},
+                                         {"a\x01z", TargetDisposition::Offline},
+                                         {"b", TargetDisposition::Offline}});
+    ExecutionTargetQuery q;
+    q.limit = 1;
+    auto first = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(first.has_value());
+    CHECK(ids_of(*first) == std::vector<std::string>{""});
+    CHECK(first->has_more);
+
+    // Resuming after the empty id reads the NEXT row; with no bound the empty id comes again.
+    q.after_agent_id = first->rows.back().agent_id;
+    auto second = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(second.has_value());
+    CHECK(ids_of(*second) == std::vector<std::string>{"a\x01z"});
+    CHECK(second->has_more);
+    q.after_agent_id = second->rows.back().agent_id;
+    auto third = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(third.has_value());
+    CHECK(ids_of(*third) == std::vector<std::string>{"b"});
+    CHECK_FALSE(third->has_more);
+
+    q.after_agent_id.reset();
+    auto again = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(again.has_value());
+    CHECK(ids_of(*again) == std::vector<std::string>{""});
+}
+
+TEST_CASE("ExecutionTracker targets: the visible-agent test is applied before the LIMIT, and an "
+          "engaged empty set matches nothing",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    std::vector<DispatchTarget> targets;
+    for (int i = 0; i < 500; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "agent-%03d", i);
+        targets.push_back({name, TargetDisposition::Offline});
+    }
+    const auto id = run_with_targets(t, targets);
+
+    ExecutionListScope visible;
+    visible.visible_agents = {"agent-100", "agent-250", "agent-499"};
+    ExecutionTargetQuery q;
+    q.limit = 2;
+    auto p1 = t.get_targets_checked(id, q, ExecutionScope{visible});
+    REQUIRE(p1.has_value());
+    CHECK(ids_of(*p1) == std::vector<std::string>{"agent-100", "agent-250"});
+    CHECK(p1->has_more);
+    q.after_agent_id = "agent-250";
+    auto p2 = t.get_targets_checked(id, q, ExecutionScope{visible});
+    REQUIRE(p2.has_value());
+    CHECK(ids_of(*p2) == std::vector<std::string>{"agent-499"});
+    CHECK_FALSE(p2->has_more);
+
+    auto none = t.get_targets_checked(id, {}, ExecutionScope{ExecutionListScope{}});
+    REQUIRE(none.has_value());
+    CHECK(none->rows.empty());
+    CHECK_FALSE(none->has_more);
+}
+
+TEST_CASE("ExecutionTracker targets: an id, cursor or filter token with SQL metacharacters is "
+          "bound, never spliced",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    const auto id = run_with_targets(t, {{"a", TargetDisposition::Offline}});
+    const std::string evil = "x'); DROP TABLE execution_tracker.execution_target; --";
+
+    ExecutionTargetQuery q;
+    q.after_agent_id = evil;
+    q.dispositions = {evil};
+    q.outcomes = {evil};
+    auto page = t.get_targets_checked(evil, q, ExecutionScope{ExecutionListScope{"", {evil}}});
+    REQUIRE(page.has_value());
+    CHECK(page->rows.empty());
+
+    // The table is intact and the row is still served.
+    auto after = t.get_targets_checked(id, {}, std::nullopt);
+    REQUIRE(after.has_value());
+    CHECK(ids_of(*after) == std::vector<std::string>{"a"});
+}
+
+TEST_CASE("ExecutionTracker targets: the page statement is served by the primary key",
+          "[pg][execution_tracker][targets]") {
+    // The route adds no index and no migration: (execution_id, agent_id) already serves the
+    // equality, the keyset bound and the order. Seq scans are switched off for this connection so
+    // the plan shows whether the primary key CAN serve the page, whatever the table's size.
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    const auto id = run_with_targets(t, {{"a", TargetDisposition::Offline}});
+    auto lease = bundle.pool().acquire();
+    REQUIRE(lease);
+    REQUIRE(pg::exec_params(lease.get(), "SET enable_seqscan = off", std::vector<std::string>{})
+                .status() == PGRES_COMMAND_OK);
+    pg::PgResult plan = pg::exec_params(
+        lease.get(),
+        "EXPLAIN SELECT agent_id, disposition, outcome, resolved_at, last_signal_at FROM "
+        "execution_tracker.execution_target WHERE execution_id = $1 AND agent_id > $2 AND "
+        "agent_id = ANY($3::text[]) ORDER BY agent_id LIMIT 11",
+        std::vector<std::string>{id, "", "{a}"});
+    REQUIRE(plan.status() == PGRES_TUPLES_OK);
+    std::string text;
+    for (int i = 0; i < PQntuples(plan.get()); ++i)
+        text += std::string(PQgetvalue(plan.get(), i, 0)) + "\n";
+    INFO(text);
+    CHECK(text.find("execution_target_pkey") != std::string::npos);
+    CHECK(text.find("Seq Scan") == std::string::npos);
+}
+
+TEST_CASE("ExecutionTracker targets: visible_any ignores the filters and the keyset bound",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    const auto id = run_with_targets(t, {{"a", TargetDisposition::Offline},
+                                         {"b", TargetDisposition::Contacted}});
+
+    ExecutionListScope sees_a;
+    sees_a.visible_agents = {"a", "not-in-this-run"};
+    ExecutionTargetQuery nothing_matches;
+    nothing_matches.dispositions = {"withheld"};
+    nothing_matches.after_agent_id = "zzz";
+    auto page = t.get_targets_checked(id, nothing_matches, ExecutionScope{sees_a});
+    REQUIRE(page.has_value());
+    CHECK(page->rows.empty());
+    CHECK(page->visible_any); // a filter that matched nothing is not "nothing visible"
+
+    ExecutionListScope sees_nothing_here;
+    sees_nothing_here.visible_agents = {"not-in-this-run"};
+    page = t.get_targets_checked(id, {}, ExecutionScope{sees_nothing_here});
+    REQUIRE(page.has_value());
+    CHECK(page->rows.empty());
+    CHECK_FALSE(page->visible_any);
+
+    page = t.get_targets_checked(id, {}, ExecutionScope{ExecutionListScope{}});
+    REQUIRE(page.has_value());
+    CHECK_FALSE(page->visible_any); // engaged empty set: visible to nobody
+
+    page = t.get_targets_checked(id, nothing_matches, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(page->visible_any); // not engaged: always true
+}
+
+TEST_CASE("ExecutionTracker targets: the page carries the run's own record of its list",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+
+    auto untracked = t.create_execution(make_execution());
+    REQUIRE(untracked.has_value());
+    auto page = t.get_targets_checked(*untracked, {}, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(page->rows.empty());
+    CHECK(page->targets_state.empty()); // no list was saved: not the same as "nobody targeted"
+    CHECK(page->population.empty());
+
+    const auto listed = run_with_targets(t, {{"a", TargetDisposition::Offline}});
+    page = t.get_targets_checked(listed, {}, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(page->targets_state == "recorded");
+    CHECK(page->population == "listed");
+    CHECK_FALSE(page->targets_incomplete);
+
+    // A later send that has announced itself and not saved its list reads as incomplete over the
+    // saved list, as the coverage block reads it as unrecorded.
+    REQUIRE(t.mark_targets_expected(listed));
+    page = t.get_targets_checked(listed, {}, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(page->targets_state == "recorded");
+    CHECK(page->targets_incomplete);
+
+    auto broadcast = t.create_execution(make_execution());
+    REQUIRE(broadcast.has_value());
+    REQUIRE(t.record_dispatch_targets(*broadcast, {{"a", TargetDisposition::Contacted}},
+                                      /*connected_only=*/true, /*complete=*/false));
+    page = t.get_targets_checked(*broadcast, {}, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(page->population == "connected_only");
+    CHECK(page->targets_incomplete);
+}
+
+TEST_CASE("ExecutionTracker targets: the filter vocabularies are the stored tokens",
+          "[execution_tracker][targets]") {
+    // The route validates `disposition` against kTargetDispositionTokens, so a token the writer
+    // can store and the list cannot filter on (or the reverse) is caught here, from the enum.
+    const std::set<std::string> from_enum{
+        to_token(TargetDisposition::Contacted),      to_token(TargetDisposition::Offline),
+        to_token(TargetDisposition::NotSent),        to_token(TargetDisposition::Quarantined),
+        to_token(TargetDisposition::PluginAbsent),   to_token(TargetDisposition::OsKillSwitched),
+        to_token(TargetDisposition::ConcurrencySkipped), to_token(TargetDisposition::Withheld)};
+    const std::set<std::string> listed(kTargetDispositionTokens.begin(),
+                                       kTargetDispositionTokens.end());
+    CHECK(from_enum == listed);
+    CHECK(listed.size() == kTargetDispositionTokens.size());
+    const std::set<std::string> outcomes(kTargetOutcomeTokens.begin(), kTargetOutcomeTokens.end());
+    CHECK(outcomes == std::set<std::string>{"success", "failure", "timeout", "rejected",
+                                            "timed_out", "unknown", "not_delivered",
+                                            "undetermined"});
+    CHECK(outcomes.count("") == 0); // undecided is the empty outcome, selected by `none`
 }

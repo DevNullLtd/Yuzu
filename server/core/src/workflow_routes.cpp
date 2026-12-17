@@ -4,6 +4,7 @@
 #include "command_capability.hpp"        // CommandCapability / ClassificationError / CommandCapabilityRegistry
 #include "compliance_eval.hpp"
 #include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
+#include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /sse/executions/{id}
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the shared wording of a build-time denial (ADR-3011)
 #include "dispatch_secrets.hpp"     // secret_reference_refusal: the one reference check (ADR-3011)
 #include "dispatch_destructive_gate.hpp" // BR-001: evaluate_destructive_targeting / requires_explicit_targets
@@ -24,6 +25,7 @@
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 #include "mcp_policy.hpp"  // mcp::requires_approval (approval_gated_hint)
 #include "principal_quota_gate.hpp" // detail::adopt_quota_slot_into_stream (UP-1)
+#include "principal_class.hpp" // principal_class_resolved: the attach-time class of the close row (#7815)
 #include "product_pack_model.hpp" // #4029: shared row/detail builders + error classifiers
 #include "rest_a4_envelope.hpp"     // detail::error_json_a4, make_correlation_id
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial (deny_service_scoped_scope_estimate) —
@@ -42,6 +44,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <chrono>
 #include <cstring>
 #include <expected>
@@ -1493,11 +1496,24 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // first-load remains on /fragments/executions/{id}/detail's
     // `execution.detail.view`.
     auto* stream_budget = deps.stream_budget;
+    const auto stream_authority_api = deps.stream_authority_api;
+    const auto audit_as_session = deps.audit_as_session_fn;
     sink.Get(R"(/sse/executions/([A-Za-z0-9_-]{1,128}))",
              [auth_fn, fleet_read_fn, audit_fn, execution_tracker, execution_event_bus,
-              stream_budget](const httplib::Request& req, httplib::Response& res) {
+              stream_budget, stream_authority_api,
+              audit_as_session](const httplib::Request& req, httplib::Response& res) {
                  if (!fleet_read_fn) {
                      spdlog::error("/sse/executions/{{id}}: fleet_read_fn unwired");
+                     res.status = 503;
+                     res.set_content("live updates not available", "text/plain; charset=utf-8");
+                     return;
+                 }
+                 // #7815: the stream authority seam is the only thing that ends this stream when
+                 // the caller's authority changes. An unwired seam must not mean "never
+                 // rechecked": refuse before the gate, the lease and the bus subscription (a
+                 // lexical test pins this check).
+                 if (!stream_authority_api) {
+                     spdlog::error("/sse/executions/{{id}}: stream_authority_api unwired");
                      res.status = 503;
                      res.set_content("live updates not available", "text/plain; charset=utf-8");
                      return;
@@ -1505,9 +1521,32 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  auto gate = fleet_read_fn(req, res, "Execution", "Read");
                  if (!gate.admitted)
                      return;
-                 auto session = auth_fn(req, res);
-                 if (!session)
+                 // One credential for the whole attach: ownership, audit, lease and recheck use
+                 // the session the gate admitted. The second lookup only confirms it: a
+                 // credential that died in between must not be replaced by another one.
+                 const std::optional<auth::Session>& session = gate.session;
+                 const auto confirmed = auth_fn(req, res);
+                 if (!confirmed)
                      return;
+                 if (!session || !stream_attach::same_credential(*session, *confirmed)) {
+                     spdlog::warn("/sse/executions/{{id}}: the credential changed during attach");
+                     res.status = 503;
+                     res.set_header("Retry-After", "5");
+                     res.set_content("live updates unavailable, retry shortly",
+                                     "text/plain; charset=utf-8");
+                     return;
+                 }
+                 const auto stream_audit = [&](const std::string& result,
+                                               const std::string& target_id,
+                                               const std::string& detail) {
+                     if (audit_as_session)
+                         (void)audit_as_session(
+                             req, *session, auth::role_to_string(auth::effective_role(*session)),
+                             "execution.live_subscribe", result, "Execution", target_id, detail);
+                     else
+                         audit_fn(req, "execution.live_subscribe", result, "Execution", target_id,
+                                  detail);
+                 };
                  if (!execution_tracker) {
                      res.status = 503;
                      res.set_content("tracker not available", "text/plain; charset=utf-8");
@@ -1577,8 +1616,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      // matching its success row below), but uses the SAME
                      // non-distinguishing detail text so no enumeration oracle
                      // is reopened via query_audit_log.
-                     (void)audit_fn(req, "execution.live_subscribe", "denied", "Execution",
-                                    exec_id, "not found or outside caller's fleet-read scope");
+                     stream_audit("denied", exec_id,
+                                  "not found or outside caller's fleet-read scope");
                      res.status = 404;
                      res.set_content("execution not found", "text/plain; charset=utf-8");
                      return;
@@ -1596,7 +1635,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // Audit every successful subscribe. Dedup is deferred per
                  // governance Deferred-5 / #700; the comment block above this
                  // route registration explains the contract.
-                 audit_fn(req, "execution.live_subscribe", "success", "Execution", exec_id, "");
+                 stream_audit("success", exec_id, "");
 
                  res.set_header("Cache-Control", "no-cache");
                  res.set_header("X-Accel-Buffering", "no");
@@ -1629,6 +1668,36 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  }
 
                  auto sink_state = std::make_shared<detail::SseSinkState>();
+
+                 // #7815: the stream authority watch and the close facts, captured now while the
+                 // credential is still good. Built AFTER the lease (a throw here returns it) and
+                 // BEFORE the bus subscription (nothing below can then leak a listener: a
+                 // subscription pins its channel against GC until the releaser unsubscribes it,
+                 // and the releaser exists only once the provider is installed).
+                 //
+                 // The provider outlives this handler, so it rechecks with its OWN copy of the
+                 // request (credential headers). Never read `matches` on the copy: its iterators
+                 // point into the original request's path.
+                 auto attach_request = std::make_shared<const httplib::Request>(req);
+                 auto watch = std::make_shared<stream_revalidate::StreamAuthorityWatch>(
+                     stream_revalidate::make_stream_watch(
+                         stream_authority_api, attach_request, session->username,
+                         {{"Execution", "Read"}},
+                         std::vector<stream_revalidate::ScopeSet>{gate.scope}, {},
+                         stream_attach::credential_id(*session)));
+                 stream_revalidate::StreamCloseInfo close_info;
+                 close_info.surface = detail::SseSurface::kDashboardExec;
+                 close_info.request = attach_request;
+                 close_info.principal = {session->username,
+                                         auth::role_to_string(auth::effective_role(*session)),
+                                         std::string(principal_class_resolved(req))};
+                 close_info.target_type = "Execution";
+                 close_info.target_id = exec_id; // raw id, as execution.live_subscribe names it
+                 close_info.correlation_id = detail::ensure_correlation_id(res);
+                 // The close ends the body cleanly (done() then true), and the socket must close
+                 // with it rather than idle in keep-alive holding a worker no lease counts.
+                 res.set_header("Connection", "close");
+
                  // Replay ring-buffer events newer than the client's
                  // Last-Event-ID header (browser EventSource sets this on
                  // auto-reconnect). No header = cursor 0 = the whole ring buffer is
@@ -1660,15 +1729,24 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                              detail::SseEvent sse;
                              sse.event_type = served->event_type;
                              sse.data = std::to_string(served->id) + "\n" + served->data;
-                             {
-                                 std::lock_guard<std::mutex> lk(sink_state->mu);
-                                 sink_state->queue.push_back(std::move(sse));
-                             }
+                             // Bounded, drop-oldest, by count and bytes: the provider writes
+                             // with the connection mutex released, so a slow client's queue is
+                             // what grows, and the bounds stop it. A replay longer than the
+                             // count cap loses its oldest frames and the provider reports the
+                             // gap with an `events-dropped` frame.
+                             detail::enqueue_bounded(sink_state, std::move(sse));
                              sink_state->cv.notify_one();
                          } catch (...) {
                              // A projection failure drops the event for this stream.
                          }
                      });
+                 // Until the releaser below is installed, a throw must not leave the listener
+                 // on the bus.
+                 detail::UnwindGuard undo_subscribe{[&]() noexcept {
+                     try {
+                         bus->unsubscribe(exec_id, sink_state->sub_id);
+                     } catch (...) {}
+                 }};
                  std::string captured_exec_id = exec_id;
 
                  // UP-1: adopt any pending engine QuotaSlot into this
@@ -1678,88 +1756,132 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // adopt_quota_slot_into_stream in principal_quota_gate.hpp).
                  res.set_chunked_content_provider(
                      "text/event-stream",
-                     [sink_state, stream_budget](size_t offset, httplib::DataSink& s) -> bool {
+                     [sink_state, stream_budget, watch, stream_authority_api, close_info,
+                      captured_exec_id](size_t offset, httplib::DataSink& s) -> bool {
                          // Re-implement the existing sse_content_provider in-line
                          // with id-aware framing. We can't reuse `format_sse`
                          // verbatim because it doesn't emit `id:`; the prefixed
                          // `<id>\n<data>` payload we queued above carries the id
                          // we need to peel off here.
-                         std::unique_lock<std::mutex> lk(sink_state->mu);
-                         // #2703 Gate 7 item 2: shutdown close-signal, same
-                         // predicate shape as the /events and /api/v1/events
-                         // siblings — see StreamBudget::closing()'s doc comment.
-                         sink_state->cv.wait_for(lk, std::chrono::seconds(3), [&] {
-                             return !sink_state->queue.empty() || sink_state->closed.load() ||
-                                    (stream_budget && stream_budget->closing());
-                         });
-                         if (sink_state->closed.load() ||
-                             (stream_budget && stream_budget->closing()))
+                         //
+                         // #7815: drain-swap. The queue is swapped out under the sink mutex and
+                         // everything after (the authority recheck, the audit row, every socket
+                         // write) runs with it released, so a stalled reader or a slow auth store
+                         // never blocks a publisher (publishers take the bus mutex, then this
+                         // one). The wait is shortened to the watch's next check.
+                         // A close is final. httplib does not call a provider again after it
+                         // has ended the body, but a second call must still write nothing and
+                         // audit nothing (one close, one row, one count). Checked first, like the
+                         // /api/v1/events route, before anything is taken from the queue.
+                         if (watch->closed())
                              return false;
-                         while (!sink_state->queue.empty()) {
-                             auto ev = std::move(sink_state->queue.front());
-                             sink_state->queue.pop_front();
+                         std::deque<detail::SseEvent> batch;
+                         std::uint64_t dropped_now = 0;
+                         {
+                             std::unique_lock<std::mutex> lk(sink_state->mu);
+                             // #2703 Gate 7 item 2: shutdown close-signal, same
+                             // predicate shape as the /events and /api/v1/events
+                             // siblings — see StreamBudget::closing()'s doc comment.
+                             sink_state->cv.wait_for(
+                                 lk, watch->wait_hint(std::chrono::seconds(3)), [&] {
+                                     return !sink_state->queue.empty() ||
+                                            sink_state->dropped_total.load() > 0 ||
+                                            sink_state->closed.load() ||
+                                            (stream_budget && stream_budget->closing());
+                                 });
+                             if (sink_state->closed.load() ||
+                                 (stream_budget && stream_budget->closing()))
+                                 return false;
+                             dropped_now = sink_state->dropped_total.exchange(0);
+                             // Swaps the queue out, clears its byte count and releases `lk`.
+                             batch = detail::take_queued_events(lk, *sink_state);
+                         }
+                         stream_revalidate::note_frames_dropped(*stream_authority_api,
+                                                                detail::SseSurface::kDashboardExec,
+                                                                dropped_now);
 
-                             // Split <id>\n<data>
-                             std::string id_part, data_part;
-                             if (auto nl = ev.data.find('\n'); nl != std::string::npos) {
-                                 id_part = ev.data.substr(0, nl);
-                                 data_part = ev.data.substr(nl + 1);
-                             } else {
-                                 data_part = std::move(ev.data);
-                             }
-                             std::string out = "id: " + id_part + "\n" + "event: " + ev.event_type +
-                                               "\n" + "data: " + data_part + "\n\n";
-                             const char* p = out.data();
-                             std::size_t rem = out.size();
-                             constexpr std::size_t kMaxSlice = 8192;
-                             while (rem > 0) {
-                                 auto n = std::min(rem, kMaxSlice);
-                                 if (!s.write(p, n))
-                                     return false;
-                                 p += n;
-                                 rem -= n;
-                             }
+                         // The recheck, only when due, with NO mutex held. A close for lost or
+                         // unconfirmed authority discards the swapped frames unwritten: they
+                         // were projected under the authority that has just been lost or
+                         // changed. They stay in the bus ring, so a reconnect that is still
+                         // authorised replays them under its own scope. A lifetime close found
+                         // nothing wrong, and a reconnect after the execution finished gets 410,
+                         // so it writes them first, for as long as no recheck falls due.
+                         const auto write_pending =
+                             [&](const std::function<bool()>& stop) -> detail::SseBatchWrite {
+                             if (dropped_now > 0 &&
+                                 !detail::write_sse_slices(s, detail::format_dropped_marker(
+                                                                  dropped_now, captured_exec_id)))
+                                 return {false, 0};
+                             return detail::write_sse_batch(s, batch,
+                                                            detail::format_id_prefixed_sse, stop);
+                         };
+                         auto& authority = *watch;
+                         const auto decision = authority.on_pass();
+                         if (decision.action ==
+                             stream_revalidate::StreamAuthorityWatch::Action::kClose) {
+                             // By REASON: auth_unavailable is also a stream-renew.
+                             if (decision.reason ==
+                                 stream_revalidate::StreamCloseReason::kLifetimeExpired)
+                                 (void)write_pending([&] { return authority.authority_due(); });
+                             return stream_revalidate::close_stream(s, *stream_authority_api,
+                                                                    close_info, decision);
+                         }
+
+                         const auto done = write_pending([&] { return authority.due(); });
+                         if (!done.ok) {
+                             stream_revalidate::note_client_disconnect(
+                                 *stream_authority_api, detail::SseSurface::kDashboardExec);
+                             return false;
+                         }
+                         if (done.next < batch.size()) {
+                             // The watch is due: go straight back to it.
+                             detail::requeue_bounded(sink_state, batch, done.next);
+                             return true;
                          }
                          static const char* keepalive = "event: heartbeat\ndata: \n\n";
-                         if (!s.write(keepalive, std::strlen(keepalive)))
+                         if (!s.write(keepalive, std::strlen(keepalive))) {
+                             stream_revalidate::note_client_disconnect(
+                                 *stream_authority_api, detail::SseSurface::kDashboardExec);
                              return false;
+                         }
                          (void)offset;
                          return true;
                      },
                      detail::adopt_quota_slot_into_stream(
-                         [sink_state, bus, captured_exec_id,
-                          lease](bool /*success*/) noexcept {
+                         [sink_state, bus, captured_exec_id, lease](bool /*success*/) noexcept {
                              // noexcept + catch-all: runs from ~Response, a DESTRUCTOR,
                              // so an escaping exception is std::terminate whatever
                              // httplib does (#2037's class). The lock_guard below is
                              // the throw site that made the guard necessary. Matches
                              // the MCP sibling.
                              try {
-                             {
-                                 // Under the sink mutex — `closed` is the provider's wait
-                                 // predicate, and a store between its check and its atomic
-                                 // release-and-block is a lost wakeup. Matches the shared
-                                 // sse_resource_release in event_bus.hpp.
-                                 std::lock_guard<std::mutex> lk(sink_state->mu);
-                                 sink_state->closed.store(true);
-                             }
-                             sink_state->cv.notify_all();
-                             // unsubscribe stays OUTSIDE the sink lock (publishers take the bus mutex
-                             // then the sink mutex, so unsubscribing under `mu` inverts that order) and
-                             // in its OWN try so that unsubscribe's OWN throw cannot skip the steps
-                             // after it (the metrics decrement / lease return). A leaked subscription
-                             // pins the sink for the life of the process; contain it, do not propagate
-                             // it out of this ~Response-invoked releaser.
-                             try {
-                                 bus->unsubscribe(captured_exec_id, sink_state->sub_id);
-                             } catch (...) {
-                             }
-                             // The lease dies with this lambda, returning the worker to the
-                             // one budget every streaming surface shares (ADR-0034).
+                                 {
+                                     // Under the sink mutex — `closed` is the provider's wait
+                                     // predicate, and a store between its check and its atomic
+                                     // release-and-block is a lost wakeup. Matches the shared
+                                     // sse_resource_release in event_bus.hpp.
+                                     std::lock_guard<std::mutex> lk(sink_state->mu);
+                                     sink_state->closed.store(true);
+                                 }
+                                 sink_state->cv.notify_all();
+                                 // unsubscribe stays OUTSIDE the sink lock (publishers take the bus
+                                 // mutex then the sink mutex, so unsubscribing under `mu` inverts
+                                 // that order) and in its OWN try so that unsubscribe's OWN throw
+                                 // cannot skip the steps after it (the metrics decrement / lease
+                                 // return). A leaked subscription pins the sink for the life of the
+                                 // process; contain it, do not propagate it out of this
+                                 // ~Response-invoked releaser.
+                                 try {
+                                     bus->unsubscribe(captured_exec_id, sink_state->sub_id);
+                                 } catch (...) {}
+                                 // The lease dies with this lambda, returning the worker to the
+                                 // one budget every streaming surface shares (ADR-0034).
                              } catch (...) {
                                  // Contained — see the note above.
                              }
                          }));
+                 undo_subscribe.dismiss();
              });
 
     // guardian-confinement-2298: fleet-wide schedule list has no single
@@ -4493,7 +4615,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // POST /api/product-packs -- install product pack from YAML bundle
     sink.Post("/api/product-packs", [auth_fn, perm_fn, audit_fn, emit_fn, product_pack_store,
                                      instruction_store, policy_store, workflow_engine,
-                                     authorize_instruction_fn = deps.authorize_instruction_fn](
+                                     authorize_instruction_fn = deps.authorize_instruction_fn,
+                                     policy_binding_refusal_fn = deps.policy_binding_refusal_fn](
                                         const httplib::Request& req, httplib::Response& res) {
         if (!perm_fn(req, res, "ProductPack", "Write"))
             return;
@@ -4547,8 +4670,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return; // auth_fn answered 401
         }
         auto install_fn =
-            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn, &audit_fn,
-             &installer, &req](
+            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn,
+             policy_binding_refusal_fn, &audit_fn, &installer, &req](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4654,6 +4777,53 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
+                // #9402: a Policy document is asked the same Forensics:Read decision as
+                // POST /api/policies, over its fragment's stored pair snapshot, before it is stored.
+                // An unreadable fragment and an unwired function refuse, and an unknown fragment
+                // is refused as the store would answer it, never left to create_policy (a fragment
+                // committed after this lookup would be bound with no decision asked). Each refusal
+                // but the unknown fragment leaves one `policy.create` audit row with the route's
+                // result and reason tokens.
+                if (const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
+                    !fragment_ref.empty()) {
+                    const auto name = PolicyStore::peek_fragment_name(yaml_source);
+                    const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                        if (audit_fn)
+                            audit_fn(req, "policy.create", std::string(result), "policy", name,
+                                     detail + " source=product_pack");
+                    };
+                    const auto frag = policy_store->get_fragment(fragment_ref);
+                    if (!frag) {
+                        audit_refused("error", "reason=authorization_unavailable");
+                        return std::unexpected(std::string(kProductPackDbErrorPrefix) +
+                                               "policy " + name + ": its fragment could not be read");
+                    }
+                    if (!*frag)
+                        return std::unexpected("fragment '" + fragment_ref + "' not found");
+                    if (!(*frag)->instruction_pairs.empty()) {
+                        if (!policy_binding_refusal_fn) {
+                            audit_refused("error", "reason=authorize_unwired");
+                            return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                                   "policy authorization is not available");
+                        }
+                        if (const auto refusal =
+                                policy_binding_refusal_fn(req, (*frag)->instruction_pairs)) {
+                            const auto cls = classify_authority_refusal(refusal->status);
+                            std::string detail = "reason=" + std::string(cls.reason);
+                            if (!refusal->denial_reason.empty())
+                                detail += " dispatch_reason=" + audit_token(refusal->denial_reason);
+                            audit_refused(cls.result, detail);
+                            if (refusal->status == 503)
+                                return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                                       "policy " + name + " could not be authorized: " +
+                                                       refusal->message);
+                            return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) +
+                                                   "policy " + name +
+                                                   " is not authorized for the installing principal: " +
+                                                   refusal->message);
+                        }
+                    }
+                }
                 return policy_store->create_policy(yaml_source);
             } else if (kind == "Workflow") {
                 // kProductPackDbErrorPrefix-tagged (ADR-0064 governance fix): a null/unopen

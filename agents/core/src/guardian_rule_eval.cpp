@@ -45,9 +45,10 @@ EvalOutcome pack(const RuleAssertion& a, const char* guard_type, bool compliant,
         state.in_unknown = false;
         recovered = true;
     }
-    const EmitResult r = decide_emit(compliant, state.emit, a.debounce_ms, now, emit_compliant_edge);
-    if (r.kind == EmitKind::Silent)
-        return EvalOutcome{EvalStatus::Silent, GuardDrift{}, {}, recovered};
+    // Identity, values and verdict are filled before decide_emit, so a pass that emits
+    // nothing (steady compliant, or a debounce-folded drift) still carries them.
+    const ComplianceVerdict verdict =
+        compliant ? ComplianceVerdict::Compliant : ComplianceVerdict::Drifted;
     GuardDrift d;
     d.guard_type = guard_type;
     d.rule_id = a.rule_id;
@@ -55,9 +56,16 @@ EvalOutcome pack(const RuleAssertion& a, const char* guard_type, bool compliant,
     d.detected_value = std::move(detected);
     d.expected_value = std::move(expected);
     d.detection_latency_us = detection_latency_us;
-    d.collapsed_count = r.collapsed_count;
-    d.compliant = (r.kind == EmitKind::CompliantEdge);
-    return EvalOutcome{EvalStatus::Emit, std::move(d), {}, recovered};
+    d.compliant = compliant;
+    const EmitResult r =
+        decide_emit(compliant, state.emit, a.debounce_ms, now, emit_compliant_edge);
+    EvalOutcome out{EvalStatus::Silent, std::move(d), {}, recovered};
+    out.verdict = verdict;
+    if (r.kind == EmitKind::Silent)
+        return out;
+    out.status = EvalStatus::Emit;
+    out.drift.collapsed_count = r.collapsed_count;
+    return out;
 }
 
 } // namespace

@@ -9,8 +9,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "protocols_legs.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <fs_walk_win.hpp> // the pure part: the rule a Windows leg lists a root by (a Windows build adds the leg)
+#include <mount_table_read.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -18,6 +20,8 @@
 #include <cstdint>
 #if defined(_WIN32)
 #include <filesystem>
+#else
+#include <cstring>
 #endif
 #include <map>
 #include <stdexcept>
@@ -44,6 +48,7 @@ struct Fake {
     std::map<std::string, yuzu::agent::BoundedStatus> dir_answer; ///< how an `unanswered` listing's call ended
     std::map<std::string, std::vector<SkippedEntry>> skipped; ///< entries a listing names but never enters
     std::vector<std::string> truncated_dirs;
+    std::vector<const void*> text_blocks; ///< the block of every file text handed out
     std::map<std::string, win::RegRead> regs;   ///< by subkey, the 64-bit view
     std::map<std::string, win::RegRead> regs32; ///< by subkey, the 32-bit view (an absent key answers ERROR_FILE_NOT_FOUND)
     Bounded reg_status = Bounded::Completed; ///< how a registry call ends; anything else answers nothing
@@ -70,7 +75,8 @@ struct Fake {
                 return r;
             }
             r.status = ReadStatus::ok;
-            r.text = it->second;
+            r.text = yuzu::shared::SecretBytes(std::string_view(it->second));
+            text_blocks.push_back(r.text.data());
             return r;
         };
         b.list_dir = [this](const std::string& dir, std::size_t) {
@@ -194,6 +200,7 @@ struct FakeReader {
     std::vector<std::string> paths;
     std::vector<std::vector<std::string>> mounts_seen;
     std::vector<std::pair<std::uint64_t, std::size_t>> asked;
+    std::vector<const void*> blocks; ///< the block of every chunk handed out
 
     [[nodiscard]] ReaderFn fn() {
         return [this](const std::string& path, const std::vector<std::string>& mounts, std::uint64_t offset,
@@ -213,11 +220,14 @@ struct FakeReader {
                 return c;
             c.chunk.stamp.size = bytes.size();
             if (endless) {
-                c.chunk.bytes.assign(max, 'x');
+                c.chunk.bytes = yuzu::shared::SecretBytes(max, 'x');
+                blocks.push_back(c.chunk.bytes.data());
                 return c;
             }
-            c.chunk.bytes = bytes.substr((std::min)(static_cast<std::size_t>(offset), bytes.size()), max);
+            c.chunk.bytes = yuzu::shared::SecretBytes(std::string_view(bytes.substr((std::min)(static_cast<std::size_t>(offset), bytes.size()), max)));
             c.chunk.eof = c.chunk.bytes.size() < max;
+            if (c.chunk.bytes.data() != nullptr) // a chunk that reached the end with no byte holds no block
+                blocks.push_back(c.chunk.bytes.data());
             return c;
         };
     }
@@ -1154,6 +1164,10 @@ TEST_CASE("protocols legs: a UTF-8 mark is stripped, UTF-16 or binary text is re
     CHECK(g.rows[1].find("|server|explicit|") != std::string::npos); // the first directive was not mangled
     CHECK(g.rows[1].find("|tls-version-min|1.3") != std::string::npos);
     CHECK(g.end.state == CoverageState::complete);
+    // The mark is skipped by view, so what follows it is still judged: a mark and then a NUL byte is binary.
+    Fake bn;
+    bn.files["/etc/ssh/sshd_config"] = std::string("\xEF\xBB\xBF" "Ciphers a\0b\n", 15);
+    CHECK(collect(find(plan_linux(), "linux.sshd"), bn).end.reason == reason::unsupported_encoding);
 
     // A UTF-16 sshd_config is not parsed: partial, no rows and no default rows.
     Fake u;
@@ -1877,8 +1891,9 @@ TEST_CASE("protocols legs: mac.profiles is unsupported and makes no call, and th
     CHECK(find(plan_macos(), "mac.managed_prefs").source_kind == "unsupported");
 }
 
-TEST_CASE("protocols legs: a parser that throws propagates out of the file read",
-          "[protocols][legs]") {
+TEST_CASE("protocols legs: a parser that throws propagates out of the file read, and the text is wiped",
+          "[protocols][legs][wipe]") {
+    yuzu::test::WipeProbe probe;
     Fake f;
     f.files["/etc/gnutls/config"] = "[priorities]\nSYSTEM=NORMAL\n";
     auto spec = detail::file_source("t.throws", Family::tls, "t", {"/etc/gnutls/config"},
@@ -1887,6 +1902,127 @@ TEST_CASE("protocols legs: a parser that throws propagates out of the file read"
                                     });
     CHECK_THROWS_AS(collect(spec, f), std::runtime_error);
     CHECK(f.calls == std::vector<std::string>{"read /etc/gnutls/config"});
+    REQUIRE(f.text_blocks.size() == 1);
+    CHECK(yuzu::test::WipeProbe::wiped_once(f.text_blocks[0], 27));
+}
+
+TEST_CASE("protocols legs: a file with a byte-order mark is parsed from its fourth byte, by view, and the one block is wiped when the parser throws",
+          "[protocols][legs][wipe]") {
+    yuzu::test::WipeProbe probe;
+    Fake f;
+    const std::string text = "\xEF\xBB\xBF" "[priorities]\nSYSTEM=NORMAL\n";
+    f.files["/etc/gnutls/config"] = text;
+    std::string seen;
+    const char* seen_at = nullptr;
+    auto spec = detail::file_source("t.bom", Family::tls, "t", {"/etc/gnutls/config"},
+                                    [&](Src&, const std::string&, std::string_view view) -> bool {
+                                        seen = std::string(view);
+                                        seen_at = view.data();
+                                        throw std::runtime_error("a parser threw");
+                                    });
+    CHECK_THROWS_AS(collect(spec, f), std::runtime_error);
+    CHECK(seen == "[priorities]\nSYSTEM=NORMAL\n"); // the parser starts after the mark
+    REQUIRE(f.text_blocks.size() == 1);
+    CHECK(seen_at == static_cast<const char*>(f.text_blocks[0]) + 3); // a view into the one block: no copy of the file text
+    CHECK(yuzu::test::WipeProbe::wiped_once(f.text_blocks[0], text.size()));
+}
+
+TEST_CASE("protocols legs: a certificate file read fills the caller's buffer, and every block is wiped when the read fails or ends",
+          "[protocols][legs][wipe]") {
+    using yuzu::test::WipeProbe;
+    for (const bool good : {true, false}) {
+        INFO((good ? "a file that reads" : "a file whose read fails"));
+        WipeProbe probe;
+        FakeReader r;
+        r.bytes.assign(1000, 'x');
+        if (!good) {
+            r.bytes.assign(600 * 1024, 'x'); // more than one chunk
+            r.status = fr::ReadStatus::io;
+            r.ok_calls = 1; // a good chunk first (a block is handed out), then the refusal
+        }
+        const void* kept = nullptr;
+        {
+            yuzu::shared::SecretBytes out;
+            const ReadStatus status = read_cert_object("/etc/ssl/a.pem", std::vector<std::string>{}, kNever, r.fn(), kFrozenClock, out);
+            CHECK(status == (good ? ReadStatus::ok : ReadStatus::unreadable));
+            if (good) {
+                CHECK(out.size() == 1000);
+                kept = out.data();
+            } else {
+                CHECK(out.empty());
+            }
+        }
+        for (const void* b : r.blocks)
+            CHECK(WipeProbe::wiped(b)); // every chunk the reader handed out
+        if (kept != nullptr)
+            CHECK(WipeProbe::wiped(kept)); // and the buffer the caller was given, when its owner ended
+        CHECK(WipeProbe::every_record_zero());
+        CHECK_FALSE(r.blocks.empty()); // the control: both legs handed out at least one block to wipe
+    }
+}
+
+TEST_CASE("protocols legs: a file read hands every chunk block and its own block back wiped, whatever answer it maps",
+          "[protocols][legs][wipe]") {
+    using S = fr::ReadStatus;
+    using yuzu::test::WipeProbe;
+    struct Exit {
+        const char* what;
+        std::function<void(FakeReader&)> shape;
+        TimePoint deadline;
+        ReadStatus status;
+    };
+    const auto set_bytes = [](std::size_t n) { return [n](FakeReader& r) { r.bytes.assign(n, 'x'); }; };
+    const auto failing = [](S s) {
+        return [s](FakeReader& r) {
+            r.bytes.assign(600 * 1024, 'x');
+            r.status = s;
+            r.ok_calls = 1; // a good chunk first, then the refusal
+        };
+    };
+    const std::vector<Exit> exits{
+        {"a whole file", set_bytes(1000), kNever, ReadStatus::ok},
+        {"a file of several chunks", set_bytes(600 * 1024), kNever, ReadStatus::ok},
+        {"a file exactly at the bound", set_bytes(kMaxConfigBytes), kNever, ReadStatus::ok},
+        {"a file one byte past the bound", set_bytes(kMaxConfigBytes + 1), kNever, ReadStatus::over_bound},
+        {"a file that never ends", [](FakeReader& r) { r.endless = true; }, kNever, ReadStatus::over_bound},
+        {"a refusal after a good chunk: io", failing(S::io), kNever, ReadStatus::unreadable},
+        {"a refusal after a good chunk: changed", failing(S::changed), kNever, ReadStatus::changed},
+        {"a refusal after a good chunk: permission_denied", failing(S::permission_denied), kNever,
+         ReadStatus::permission_denied},
+        {"a refusal after a good chunk: link", failing(S::link), kNever, ReadStatus::link},
+        {"a call that is not answered after a good chunk", [](FakeReader& r) {
+             r.bytes.assign(600 * 1024, 'x');
+             r.call = Bounded::TimedOut;
+             r.ok_calls = 1;
+         }, kNever, ReadStatus::unanswered},
+        {"a deadline that passes between two chunks", set_bytes(600 * 1024), TimePoint{} + std::chrono::seconds(5),
+         ReadStatus::out_of_time},
+    };
+    for (const Exit& e : exits) {
+        INFO(e.what);
+        WipeProbe probe;
+        FakeReader r;
+        e.shape(r);
+        int asks = 0;
+        const Clock ticking = [&] { return asks++ < 2 ? TimePoint{} : TimePoint{} + std::chrono::seconds(10); };
+        const void* kept = nullptr;
+        {
+            const auto got = read_config_file("/etc/ssh/sshd_config", std::vector<std::string>{}, e.deadline, r.fn(),
+                                              e.deadline == kNever ? kFrozenClock : ticking);
+            CHECK(got.status == e.status);
+            if (e.status == ReadStatus::ok)
+                kept = got.text.data();
+            else
+                CHECK(got.text.empty());
+        }
+        REQUIRE_FALSE(r.blocks.empty());
+        for (const void* b : r.blocks)
+            CHECK(WipeProbe::wiped(b)); // every chunk the reader handed out
+        if (kept != nullptr)
+            CHECK(WipeProbe::wiped(kept)); // and the text the caller was given
+        CHECK(WipeProbe::every_record_zero());
+        CHECK(WipeProbe::count() >= r.blocks.size() + 1); // the control: the assembled block was held too
+    }
 }
 
 TEST_CASE("protocols legs: a file read maps every reader answer to one leg status", "[protocols][legs][boundary]") {
@@ -1906,6 +2042,7 @@ TEST_CASE("protocols legs: a file read maps every reader answer to one leg statu
         {S::link, ReadStatus::link},                {S::permission_denied, ReadStatus::permission_denied},
         {S::placeholder, ReadStatus::unreadable},   {S::refused, ReadStatus::unreadable},
         {S::io, ReadStatus::unreadable},            {S::not_regular, ReadStatus::unreadable},
+        {S::busy, ReadStatus::unreadable},
         {S::changed, ReadStatus::changed},          {S::invalid, ReadStatus::invalid},
     };
     for (const auto& [chunk, leg] : rows) {
@@ -2019,6 +2156,7 @@ TEST_CASE("protocols legs: a directory is typed by one bounded reader call befor
         {S::permission_denied, ListStatus::permission_denied, false},
         {S::placeholder, ListStatus::unreadable, false},
         {S::io, ListStatus::unreadable, false},
+        {S::busy, ListStatus::unreadable, false},
         {S::changed, ListStatus::unreadable, false},
         {S::not_regular, ListStatus::ok, true},             // POSIX: a directory
         {S::refused, ListStatus::ok, true},                 // Windows: a directory leaf, or a denial the listing then shows
@@ -2130,6 +2268,21 @@ TEST_CASE("protocols legs: a directory's mount is judged by the reader on the sp
     CHECK(end.reason == reason::include_path_refused);
 }
 
+#if !defined(_WIN32)
+namespace {
+// The strict mount read the Linux shell makes (read_strict_network_mounts), over a table served in one read.
+[[nodiscard]] RefusedMounts strict_mounts_of(std::string table) {
+    return fsw::read_strict_network_mounts_stream(
+        [table = std::move(table), pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
+            const std::size_t n = std::min(len, table.size() - pos);
+            std::memcpy(buf, table.data() + pos, n);
+            pos += n;
+            return static_cast<ssize_t>(n);
+        });
+}
+} // namespace
+#endif
+
 TEST_CASE("protocols legs: a mount table that could not be read refuses every read and listing, with no call",
           "[protocols][legs][boundary]") {
     FakeReader reader;
@@ -2141,18 +2294,24 @@ TEST_CASE("protocols legs: a mount table that could not be read refuses every re
         return fsw::ListResult{};
     };
 
-    // the decision: the table text is read strictly, and a table not read in full is no table
-    CHECK_FALSE(linux_refused_mounts(false, "").has_value());
-    CHECK_FALSE(linux_refused_mounts(false, "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n").has_value());
-    const RefusedMounts empty_host = linux_refused_mounts(true, "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
-    REQUIRE(empty_host.has_value()); // a table that was read and names no network mount is an answer
+    // the decision: a table with a row the parser cannot take is no table, and one that names no network mount is an answer
+#if !defined(_WIN32)
+    const std::string host_row = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+    const RefusedMounts unreadable =
+        strict_mounts_of(host_row + "36 22 0:30 / /mnt/nfs rw - nfs4 server:/export rw\nno separator here\n");
+    CHECK_FALSE(unreadable.has_value());
+    const RefusedMounts empty_host = strict_mounts_of(host_row);
+    REQUIRE(empty_host.has_value());
     CHECK(empty_host->empty());
+#else
+    const RefusedMounts unreadable = std::nullopt;
+#endif
 
     // the read and the listing answer without any OS call
-    const auto file = read_config_file("/mnt/nfs/x.conf", std::nullopt, kNever, reader.fn(), kFrozenClock);
+    const auto file = read_config_file("/mnt/nfs/x.conf", unreadable, kNever, reader.fn(), kFrozenClock);
     CHECK(file.status == ReadStatus::mount_table_unreadable);
     CHECK(file.text.empty());
-    CHECK(list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, std::nullopt, reader.fn()).status ==
+    CHECK(list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, unreadable, reader.fn()).status ==
           ListStatus::mount_table_unreadable);
     CHECK(reader.paths.empty());
     CHECK(listed == 0);
@@ -2160,10 +2319,10 @@ TEST_CASE("protocols legs: a mount table that could not be read refuses every re
     // end to end through the same wiring the shells use: the source is inaccessible, with its own reason
     Boundaries b;
     b.read_file = [&](const std::string& path) {
-        return read_config_file(path, std::nullopt, kNever, reader.fn(), kFrozenClock);
+        return read_config_file(path, unreadable, kNever, reader.fn(), kFrozenClock);
     };
     b.list_dir = [&](const std::string& dir, std::size_t max) {
-        return list_config_dir(ops, dir, max, std::nullopt, reader.fn());
+        return list_config_dir(ops, dir, max, unreadable, reader.fn());
     };
     b.out_of_time = [] { return false; };
     const RowSink sink = [](const Row&) { return true; };
@@ -2174,17 +2333,17 @@ TEST_CASE("protocols legs: a mount table that could not be read refuses every re
     CHECK(listed == 0);
 }
 
+#if !defined(_WIN32)
 TEST_CASE("protocols legs: the mount table is read strictly and its entries reach the reader", "[protocols][legs][boundary]") {
     const std::string table =
         "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
         "36 22 0:30 / /mnt/nfs rw,relatime shared:1 - nfs4 server:/export rw,vers=4.2\n"
         "40 22 0:35 / /mnt/fuse rw - fuse.unknownfs unknown rw\n"
         "41 22 0:36 / /var/lib/overlay rw - overlay overlay rw,lowerdir=/mnt/nfs/lower,upperdir=/var/u,workdir=/var/w\n";
-    const RefusedMounts mounts = linux_refused_mounts(true, table);
+    const RefusedMounts mounts = strict_mounts_of(table);
     REQUIRE(mounts.has_value());
     // strict: the unlisted FUSE client and the overlay over a network mount are refused as well
     CHECK(mounts == std::vector<std::string>{"/mnt/nfs", "/mnt/fuse", "/var/lib/overlay"});
-    CHECK(yuzu::shared::network_mount_points(table) == std::vector<std::string>{"/mnt/nfs"});
 
     FakeReader reader;
     reader.bytes = "Ciphers a\n";
@@ -2194,6 +2353,7 @@ TEST_CASE("protocols legs: the mount table is read strictly and its entries reac
     for (const auto& seen : reader.mounts_seen)
         CHECK(seen == *mounts); // the reader judges the path and the opened file against exactly these
 }
+#endif // !_WIN32
 
 TEST_CASE("protocols legs: glob_match follows fnmatch for one component", "[protocols][legs]") {
     CHECK(glob_match("*.conf", "a.conf"));

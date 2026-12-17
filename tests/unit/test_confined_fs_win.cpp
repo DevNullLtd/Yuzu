@@ -387,6 +387,28 @@ TEST_CASE("open_dir_at and unlink_at refuse structurally invalid names before an
     }
 }
 
+TEST_CASE("open_dir_at opens a directory whose name holds an unpaired surrogate, by its WTF-8 name",
+          "[confined_fs]") {
+    yuzu::test::TempDir root_dir{"yuzu_test_confined_win_wtf8_"};
+    std::filesystem::create_directories(root_dir.path);
+    const std::u16string lone = std::u16string{u"lone"} + static_cast<char16_t>(0xD800);
+    REQUIRE(std::filesystem::create_directory(root_dir.path / std::wstring(lone.begin(), lone.end())));
+
+    OpenRootResult opened = open_root(root_dir.path);
+    REQUIRE(opened.root.has_value());
+    const HANDLE root_handle = opened.root->h_.get();
+    const FileIdentity& root_id = opened.root->identity();
+
+    SECTION("the unpaired surrogate as its own three-byte sequence") {
+        OpenDirResult r = open_dir_at(root_handle, "lone\xED\xA0\x80", root_id);
+        CHECK(r.reason == Reason::None);
+    }
+    SECTION("a byte sequence that is not WTF-8 is refused, never repaired") {
+        OpenDirResult r = open_dir_at(root_handle, "lone\xFF", root_id);
+        CHECK(r.reason == Reason::InvalidName);
+    }
+}
+
 TEST_CASE("delete_matching can run twice against the same ConfinedRoot (root reuse)",
           "[confined_fs]") {
     yuzu::test::TempDir root_dir{"yuzu_test_confined_win_reuse_"};
