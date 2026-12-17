@@ -113,6 +113,21 @@ bool lock_wait_expired(const pg::PgResult& res) {
     return state != nullptr && kLockNotAvailable == state;
 }
 
+/// A statement of a write transaction failed: log it, and set `fault` to StoreUnavailable when it
+/// gave up waiting for a lock (the pool's lock_timeout, or the shorter one a credential write
+/// sets), so every statement of a write answers that the same way, whichever one waited. Any other
+/// failure leaves `fault` as it is. Returns false.
+bool statement_failed(const pg::PgResult& res, const char* step, std::int64_t id, Error& fault) {
+    if (lock_wait_expired(res)) {
+        spdlog::warn("outbound_connection_store: connection {}: gave up waiting for a lock at {}",
+                     id, step);
+        fault = Error::StoreUnavailable;
+    } else {
+        spdlog::error("outbound_connection_store: {}", failure(res, step));
+    }
+    return false;
+}
+
 /// One LIMIT 0 SELECT of every column the runtime statements use, per table: the migration runner
 /// skips a version at or below the stored one, so a database stamped v1 that lost a table or a
 /// column would otherwise open and fail on its first request.
@@ -210,7 +225,8 @@ std::optional<std::vector<Connection>> read_connections(PGconn* conn,
 }
 
 /// The one insert of an allowed list; an empty list inserts nothing.
-bool insert_allowed(PGconn* conn, std::int64_t id, const std::vector<DefinitionRef>& allowed) {
+bool insert_allowed(PGconn* conn, std::int64_t id, const std::vector<DefinitionRef>& allowed,
+                    Error& fault) {
     std::vector<std::string_view> packs;
     std::vector<std::string_view> ids;
     packs.reserve(allowed.size());
@@ -226,10 +242,8 @@ bool insert_allowed(PGconn* conn, std::int64_t id, const std::vector<DefinitionR
         "SELECT $1::bigint, t.p, t.d FROM unnest($2::text[], $3::text[]) AS t(p, d)",
         std::vector<std::string>{std::to_string(id), pg::to_text_array(packs),
                                  pg::to_text_array(ids)});
-    if (res.status() != PGRES_COMMAND_OK) {
-        spdlog::error("outbound_connection_store: {}", failure(res, "allowed list insert failed"));
-        return false;
-    }
+    if (res.status() != PGRES_COMMAND_OK)
+        return statement_failed(res, "allowed list insert failed", id, fault);
     return true;
 }
 
@@ -474,16 +488,8 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
             pg::exec_params(conn, "SELECT count(*) FROM outbound_connection_store.connection",
                             std::vector<std::string>{});
         if (lock.status() != PGRES_TUPLES_OK || count.status() != PGRES_TUPLES_OK) {
-            const pg::PgResult& failed = lock.status() != PGRES_TUPLES_OK ? lock : count;
-            if (lock_wait_expired(failed)) {
-                spdlog::warn("outbound_connection_store: connection {}: gave up waiting for the "
-                             "create lock",
-                             id);
-                fault = Error::StoreUnavailable;
-                return false;
-            }
-            spdlog::error("outbound_connection_store: {}", failure(failed, "count failed"));
-            return false;
+            return statement_failed(lock.status() != PGRES_TUPLES_OK ? lock : count,
+                                    "create lock or count failed", id, fault);
         }
         if (static_cast<std::size_t>(int_at(count, 0, 0)) >= kMaxConnections) {
             fault = Error::TooManyConnections;
@@ -499,15 +505,13 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
             std::vector<std::optional<std::string>>{
                 std::to_string(id), spec.slug, spec.host, std::to_string(spec.port),
                 spec.path_prefix, std::string{name(spec.auth)}, spec.api_key_header, blob});
-        if (row.status() != PGRES_TUPLES_OK) {
-            spdlog::error("outbound_connection_store: {}", failure(row, "insert failed"));
-            return false;
-        }
+        if (row.status() != PGRES_TUPLES_OK)
+            return statement_failed(row, "insert failed", id, fault);
         if (PQntuples(row.get()) == 0) {
             fault = Error::SlugTaken;
             return false;
         }
-        return insert_allowed(conn, id, spec.allowed);
+        return insert_allowed(conn, id, spec.allowed, fault);
     });
     if (!done)
         return std::unexpected(done.error());
@@ -559,17 +563,8 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
             "credential IS NOT NULL, revision FROM outbound_connection_store.connection "
             "WHERE id = $1::bigint FOR UPDATE",
             std::vector<std::string>{std::to_string(id)});
-        if (old.status() != PGRES_TUPLES_OK) {
-            if (lock_wait_expired(old)) {
-                spdlog::warn("outbound_connection_store: connection {}: gave up waiting for the "
-                             "row",
-                             id);
-                fault = Error::StoreUnavailable;
-                return false;
-            }
-            spdlog::error("outbound_connection_store: {}", failure(old, "row lock failed"));
-            return false;
-        }
+        if (old.status() != PGRES_TUPLES_OK)
+            return statement_failed(old, "row lock failed", id, fault);
         if (PQntuples(old.get()) == 0) {
             fault = Error::NotFound;
             return false;
@@ -605,11 +600,11 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
                             "DELETE FROM outbound_connection_store.connection_definition "
                             "WHERE connection_id = $1::bigint",
                             std::vector<std::string>{std::to_string(id)});
-        if (changed.status() != PGRES_COMMAND_OK || cleared.status() != PGRES_COMMAND_OK) {
-            spdlog::error("outbound_connection_store: {}", failure(changed, "update failed"));
-            return false;
-        }
-        return insert_allowed(conn, id, spec.allowed);
+        if (changed.status() != PGRES_COMMAND_OK)
+            return statement_failed(changed, "update failed", id, fault);
+        if (cleared.status() != PGRES_COMMAND_OK)
+            return statement_failed(cleared, "allowed list delete failed", id, fault);
+        return insert_allowed(conn, id, spec.allowed, fault);
     });
     if (done)
         spdlog::info("outbound_connection_store: connection {} ({}) updated", id, spec.slug);

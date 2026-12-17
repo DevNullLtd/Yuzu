@@ -105,6 +105,12 @@ MUTANTS = [
     ("21-looser-setting-kept", "outbound_connection_store.cpp", [
         ("(CASE WHEN s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ",
          "(CASE WHEN s.cur > 0 THEN s.cur ELSE s.cap ")]),
+    ("22-lock-wait-not-mapped-in-statement-helper", "outbound_connection_store.cpp", [
+        ("    if (lock_wait_expired(res)) {\n        spdlog::warn(\"outbound_connection_store: connection {}: gave up",
+         "    if (false && lock_wait_expired(res)) {\n        spdlog::warn(\"outbound_connection_store: connection {}: gave up")]),
+    ("23-stricter-lock-timeout-replaced", "outbound_connection_store.cpp", [
+        ("(CASE WHEN s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ",
+         "(CASE WHEN s.name <> 'lock_timeout' AND s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ")]),
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),
