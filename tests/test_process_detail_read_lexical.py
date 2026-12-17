@@ -54,7 +54,8 @@ TOKEN_READ_CALL = re.compile(r"\bGetTokenInformation\s*\(\s*token\.get\(\)\s*,\s
 TOKEN_CLASSES_READ = ["TokenElevation", "TokenIntegrityLevel", "TokenUser"]
 # What the call shapes above cannot see: what `token` is bound to, and where the owner SID is from.
 TOKEN_BINDING = re.compile(r"\btoken\s*\{\s*opened\s*\?\s*raw_token\s*:\s*nullptr\s*\}")
-OWNER_SID = re.compile(r"\bTOKEN_USER\s*\*\s*>\s*\(\s*token_user\s*\)\s*->\s*User\.Sid\b")
+OWNER_SID = re.compile(r"\bowner_sid_from_token_user\s*\(\s*got_user\s*!=\s*0\s*,\s*user_err\s*,"
+                       r"\s*token_user\s*,\s*facts\s*\)")
 BANS = re.compile(
     r"\b(AdjustTokenPrivileges|LookupPrivilegeValue\w*|SeDebugPrivilege|SE_DEBUG_NAME|"
     r"DuplicateHandle|ReadProcessMemory|VirtualQueryEx|OpenThread|CreateRemoteThread\w*|"
@@ -311,8 +312,7 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("another pid opened", swap("FALSE, pid)", "FALSE, self_pid)"),
          "OpenProcess is not called with the limited right"),
         ("the owner SID taken from the label",
-         swap("TOKEN_USER*>(token_user)->User.Sid",
-              "TOKEN_MANDATORY_LABEL*>(label)->Label.Sid"), "owner SID is not read"),
+         swap("user_err, token_user, facts", "user_err, label, facts"), "owner SID is not read"),
         ("a constant deadline",
          swap("g_process_detail_slot, deadline,",
               "g_process_detail_slot, kProcessDetailDeadline,"), "one bounded read"),

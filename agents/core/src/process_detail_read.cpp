@@ -64,6 +64,9 @@ static_assert(sh::kWinAccessDenied == ERROR_ACCESS_DENIED);
 static_assert(sh::kWinInvalidParameter == ERROR_INVALID_PARAMETER);
 static_assert(sh::kWinInvalidData == ERROR_INVALID_DATA);
 static_assert(sh::kMaxSidBytes == SECURITY_MAX_SID_SIZE);
+static_assert(sh::kWinInvalidSid == ERROR_INVALID_SID);
+// owner_sid_from_token_user reads the SID pointer from the first bytes of the answer.
+static_assert(offsetof(TOKEN_USER, User) == 0 && offsetof(SID_AND_ATTRIBUTES, Sid) == 0);
 #if defined(NTDDI_WIN10_CO) && NTDDI_VERSION >= NTDDI_WIN10_CO && !defined(__MINGW32__)
 static_assert(sh::kProcessMachineTypeInfo == ProcessMachineTypeInfo);
 #endif
@@ -116,18 +119,10 @@ sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
             facts.elevated = elevation.TokenIsElevated != 0;
         // The largest answer a TOKEN_USER can have: the struct, then the SID it points into.
         alignas(TOKEN_USER) unsigned char token_user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
-        if (!::GetTokenInformation(token.get(), TokenUser, token_user, sizeof token_user, &size)) {
-            facts.owner_err = ::GetLastError();
-        } else {
-            const PSID sid = reinterpret_cast<const TOKEN_USER*>(token_user)->User.Sid;
-            const DWORD length = ::IsValidSid(sid) ? ::GetLengthSid(sid) : 0;
-            if (length == 0 || length > facts.owner_sid.size()) {
-                facts.owner_err = ERROR_INVALID_SID;
-            } else {
-                std::memcpy(facts.owner_sid.data(), sid, length);
-                facts.owner_sid_len = length;
-            }
-        }
+        const BOOL got_user =
+            ::GetTokenInformation(token.get(), TokenUser, token_user, sizeof token_user, &size);
+        const DWORD user_err = got_user ? 0 : ::GetLastError();
+        sh::owner_sid_from_token_user(got_user != 0, user_err, token_user, facts);
     }
 
     // IsWow64Process2 is resolved at run time: a static import of an export that kernel32 does not

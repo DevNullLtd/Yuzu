@@ -21,6 +21,7 @@
 #include <binary_header_pe.hpp> // utf16_to_utf8
 #include <process_detail.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -266,8 +267,41 @@ inline constexpr int kProcessMachineTypeInfo = 9;
 
 inline constexpr std::uint16_t kMachineUnknown = 0, kMachineI386 = 0x014c, kMachineArmNt = 0x01c4,
                                kMachineAmd64 = 0x8664, kMachineArm64 = 0xAA64;
-inline constexpr std::uint32_t kWinAccessDenied = 5, kWinInvalidParameter = 87;
+inline constexpr std::uint32_t kWinAccessDenied = 5, kWinInvalidParameter = 87,
+                               kWinInvalidSid = 1337;
 inline constexpr int kWinInvalidData = 13;
+
+/// The owner facts of one TokenUser query. `query_ok` and `error` are the call's answer and its
+/// GetLastError, `answer` its whole buffer: a TOKEN_USER, whose first member points at the SID inside
+/// the same buffer. The SID is copied only when it is structurally one (revision 1, at most 15
+/// sub-authorities, all of its 8 + 4n bytes inside the buffer); anything else is kWinInvalidSid.
+inline void owner_sid_from_token_user(bool query_ok, std::uint32_t error,
+                                      std::span<const unsigned char> answer,
+                                      WinHandleFacts& facts) {
+    facts.owner_sid_len = 0;
+    if (!query_ok) {
+        facts.owner_err = error != 0 ? error : kWinInvalidSid;
+        return;
+    }
+    facts.owner_err = kWinInvalidSid;
+    if (answer.size() < sizeof(std::uintptr_t))
+        return;
+    const auto pointer = detail::load_at<std::uintptr_t>(answer, 0);
+    const auto base = reinterpret_cast<std::uintptr_t>(answer.data());
+    if (pointer < base || pointer - base > answer.size())
+        return;
+    const auto sid = answer.subspan(static_cast<std::size_t>(pointer - base));
+    if (sid.size() < 8 || sid[0] != 1 || sid[1] > 15)
+        return;
+    const std::size_t length = 8u + 4u * sid[1];
+    if (length > sid.size() || length > facts.owner_sid.size())
+        return;
+    // Clamped, so the copy stays inside both buffers whatever the check above says.
+    std::memcpy(facts.owner_sid.data(), sid.data(),
+                std::min({length, sid.size(), facts.owner_sid.size()}));
+    facts.owner_sid_len = static_cast<std::uint32_t>(length);
+    facts.owner_err = 0;
+}
 
 constexpr FieldCause win_cause(std::uint32_t err) {
     return err == kWinAccessDenied ? FieldCause::permission_denied : FieldCause::unreadable;

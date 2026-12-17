@@ -9,10 +9,12 @@
 #include <process_detail_win.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -346,6 +348,95 @@ TEST_CASE("snapshot fetch: a failing query keeps its code, and spent attempts ke
     CHECK(spent.fault == ListFault::os_error);
     CHECK(spent.os_error == 24);
     CHECK(spent.bytes.empty());
+}
+
+namespace {
+
+/// A TokenUser answer: the SID pointer, its attributes, then `sid` at offset 16.
+struct TokenUserAnswer {
+    alignas(8) std::array<unsigned char, 16 + yuzu::shared::kMaxSidBytes> bytes{};
+    std::size_t size{0};
+
+    explicit TokenUserAnswer(const std::vector<unsigned char>& sid) : size(16 + sid.size()) {
+        std::copy(sid.begin(), sid.end(), bytes.begin() + 16);
+        point_at(16);
+    }
+    void point_at(std::ptrdiff_t offset) {
+        const auto pointer = reinterpret_cast<std::uintptr_t>(bytes.data()) +
+                             static_cast<std::uintptr_t>(offset);
+        std::memcpy(bytes.data(), &pointer, sizeof pointer);
+    }
+    WinHandleFacts read() const {
+        WinHandleFacts facts;
+        yuzu::shared::owner_sid_from_token_user(true, 0, std::span{bytes}.first(size), facts);
+        return facts;
+    }
+};
+
+/// Revision 1, the given authority below 2^32 and sub-authorities, in the binary layout.
+std::vector<unsigned char> binary_sid(std::uint32_t authority,
+                                      const std::vector<std::uint32_t>& subs) {
+    std::vector<unsigned char> out{1, static_cast<unsigned char>(subs.size()), 0, 0};
+    for (int shift = 24; shift >= 0; shift -= 8)
+        out.push_back(static_cast<unsigned char>(authority >> shift));
+    for (const std::uint32_t sub : subs)
+        for (int shift = 0; shift < 32; shift += 8)
+            out.push_back(static_cast<unsigned char>(sub >> shift));
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("the owner SID is copied only from a TokenUser answer that holds one",
+          "[process_detail][agent]") {
+    const auto text = [](const WinHandleFacts& facts) {
+        return yuzu::shared::format_sid(std::span{facts.owner_sid}.first(facts.owner_sid_len));
+    };
+    const auto good = TokenUserAnswer{binary_sid(5, {21, 1, 2, 3, 1001})}.read();
+    CHECK(good.owner_err == 0);
+    CHECK(text(good) == std::optional<std::string>{"S-1-5-21-1-2-3-1001"});
+    const auto wide = TokenUserAnswer{binary_sid(0xFFFFFFFF, {1})}.read();
+    CHECK(text(wide) == std::optional<std::string>{"S-1-4294967295-1"});
+    const auto most = TokenUserAnswer{binary_sid(5, std::vector<std::uint32_t>(15, 7))}.read();
+    CHECK(most.owner_err == 0);
+    CHECK(most.owner_sid_len == yuzu::shared::kMaxSidBytes);
+
+    WinHandleFacts refused;
+    yuzu::shared::owner_sid_from_token_user(false, 5, {}, refused);
+    CHECK(refused.owner_err == 5);
+    CHECK(refused.owner_sid_len == 0);
+    WinHandleFacts unnamed; // a failure that set no code is still a failure
+    yuzu::shared::owner_sid_from_token_user(false, 0, {}, unnamed);
+    CHECK(unnamed.owner_err == yuzu::shared::kWinInvalidSid);
+}
+
+TEST_CASE("a TokenUser answer that does not hold one whole SID is invalid",
+          "[process_detail][agent]") {
+    const auto invalid = [](const TokenUserAnswer& answer) {
+        const auto facts = answer.read();
+        return facts.owner_err == yuzu::shared::kWinInvalidSid && facts.owner_sid_len == 0;
+    };
+    auto other_revision = binary_sid(5, {18});
+    other_revision[0] = 2;
+    CHECK(invalid(TokenUserAnswer{other_revision}));
+    auto too_many = binary_sid(5, std::vector<std::uint32_t>(15, 7));
+    too_many[1] = 16;
+    CHECK(invalid(TokenUserAnswer{too_many}));
+    TokenUserAnswer over_long{binary_sid(5, {21, 1, 2, 3, 1001})};
+    --over_long.size; // the count promises one byte more than the answer holds
+    CHECK(invalid(over_long));
+    TokenUserAnswer no_head{binary_sid(5, {18})};
+    no_head.size = 16 + 7;
+    CHECK(invalid(no_head));
+    TokenUserAnswer before{binary_sid(5, {18})};
+    before.point_at(-8);
+    CHECK(invalid(before));
+    TokenUserAnswer beyond{binary_sid(5, {18})};
+    beyond.point_at(4096);
+    CHECK(invalid(beyond));
+    TokenUserAnswer no_pointer{binary_sid(5, {18})};
+    no_pointer.size = 4;
+    CHECK(invalid(no_pointer));
 }
 
 TEST_CASE("list: a spent time budget keeps the rows read and opens no further process",
