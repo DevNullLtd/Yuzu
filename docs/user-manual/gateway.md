@@ -1704,7 +1704,7 @@ for routing is in [ADR-2002](../adr/2002-high-availability-architecture.md) sect
 
 **Upstream client tuning** (proxied calls, registration replay and pending notifications; application env keys read by the upstream
 client at start, except `upstream_call_timeout_ms` and `upstream_rpc_timeout_ms`, which are read on every call; set them in the `yuzu_gw` section of `sys.config`. No
-`YUZU_GW_*` environment variable maps to any of them. Of the five `guardian_*` keys below, the four hold keys are read once, when the supervisor creates the hold table as the gateway starts, and `guardian_forward_max_inflight` when the upstream client starts. Changing any of them needs a gateway restart, which discards the hold):
+`YUZU_GW_*` environment variable maps to any of them. Of the six `guardian_*` keys below, the five hold keys are read once, when the supervisor creates the hold table as the gateway starts, and `guardian_forward_max_inflight` when the upstream client starts. Changing any of them needs a gateway restart, which discards the hold):
 
 | Key | Default | Valid range | Meaning |
 |---|---|---|---|
@@ -1724,6 +1724,7 @@ client at start, except `upstream_call_timeout_ms` and `upstream_rpc_timeout_ms`
 | `guardian_hold_max_bytes` | 256 MiB, clamped to 0.15 of the memory limit when unset, never below 8 MiB | 8 MiB to 1 GiB | Encoded bytes of Guardian frames the hold keeps; also sets each agent's byte share (1/16, at least 1 MiB). A value below 8 MiB is raised to 8 MiB, with a warning that names the key, the value and the minimum (on any memory limit: it is not replaced by the default). Read once at start. See "Guardian forward hold", "Memory" |
 | `guardian_hold_max_per_agent` | 512 | 384 to 10000 | Guardian events the hold keeps for one agent. 384 is one replay tail: a lower value cannot admit a whole replay and is raised to 384 at start (a warning names the key, the value and the tail). Read once at start |
 | `guardian_hold_ttl_ms` | 600000 | 10000 to 600000 | How long a held Guardian event waits before it is returned as `ttl` (`yuzu_gw_guardian_forward_returned_total{reason="ttl"}`). Read once at start |
+| `guardian_hold_peer_divisor` | 4 | 1 to 16 | The share of the hold one source address may take, 1/this. `1` turns the bound off. Read once at start. See "Per-address share" |
 | `guardian_forward_max_inflight` | 50 | 1 to 50 | Guardian forwards in flight at most (it can only lower the limit). Read once at start |
 | `notify_unacked_retry_base_ms` | 1000 | 10 to 60000 | The first backoff before a notification the server refused (`acknowledged=false`) is sent again; each later delay is a random value between this and three times the previous delay, capped at `notify_unacked_retry_max_ms` (the normal phase; a `CONNECTED` in the slow phase waits `notify_unacked_slow_max_ms` instead, see below). See "When the server does not record a notification". Read once at start |
 | `notify_unacked_retry_max_ms` | 60000 | 100 to 3600000 (raised to the base when below it) | The longest backoff between resends of a refused notification in the normal phase: once the server accepts again, every refused notification still in that phase is sent within about this long. A `CONNECTED` already in the slow phase (refused continuously for `notify_unacked_slow_after_ms`, 15 minutes by default) is sent within `notify_unacked_slow_max_ms` instead (600 s by default). Read once at start |
@@ -2647,12 +2648,12 @@ read "What can still be lost" below before you rely on it.
 - **Returned and lost.** Each reason the gateway gives up on an event is on exactly one of two
   counters, `yuzu_gw_guardian_forward_returned_total{reason}` and
   `yuzu_gw_guardian_forward_lost_total{reason}`. **Returned** means the gateway has handed the
-  report back to its agent: `ttl`, `attempts`, `poison` and `crashed` end an event the gateway had accepted,
+  report back to its agent: `ttl`, `attempts`, `poison`, `server_rejecting` and `crashed` end an event the gateway had accepted,
   and `queue_full`, `bytes_full`, `agent_full` and `peer_full` refuse one at arrival. An agent build that keeps its
   own copy of its recent Guardian reports can send a returned report again; an agent build that does
   not (no released build does yet) cannot, and for such an agent a returned report is as gone as a
   lost one, so read `returned` as a loss until your agents keep that copy. **Lost** means sending the
-  same report again cannot work: `rejected` (the server answered `INVALID_ARGUMENT`, its own statement that the report can never be stored, or the gateway cannot encode it),
+  same report again cannot work: `rejected` (the server answered `INVALID_ARGUMENT`, its own statement that the report can never be stored, unless the brake below is on, or the gateway cannot encode it; the current server never answers `INVALID_ARGUMENT` on this call, so `rejected` stays at 0 until the server change that sends it, see "Delivered means" below),
   `too_large` (over the 128 KiB cap), `unavailable` (the hold table does not exist: a defect), and
   `no_custody` / `no_custody_refused` (the agent answered a gateway signal with a failure, so it
   keeps no copy: what the gateway gives up for it from then on is gone; `no_custody` ends an
@@ -2661,8 +2662,18 @@ read "What can still be lost" below before you rely on it.
   could be known.
   `poison` (after the eighth counted try, see "Limits on retrying") is returned, not lost: it is the
   gateway's own inference that the report is the problem, and the gateway does not end a report on
-  its own inference, so the agent is owed and its copy comes back by replay.
+  its own inference, so the agent is owed and its copy comes back by replay. A report that really is
+  bad can therefore come back on every replay, so it cycles (see "Pilot residuals" below).
+  `server_rejecting` is returned for the same reason: while the brake (below) is on, an
+  `INVALID_ARGUMENT` answer is read as a fault of the server and not of the report.
   The two counters share no reason, and `lost` is the one that always means a report is gone.
+  **`no_custody` is kept off a page on purpose.** While no released agent keeps a copy, every agent
+  that answers a signal answers with a failure, so `no_custody` and `no_custody_refused` rise for
+  every agent of the fleet that gives up a report. They are lost in the sense that nothing can bring
+  the report back, and they stay out of the paging alerts only for that reason (commit `c26b58bd3d`
+  made them lost; the gateway reads no agent build's capability, only the answer).
+  The exemption ends when the agent build that keeps a copy ships: from then a `no_custody` increase
+  means an agent that should keep a copy answered that it does not, and it is to be paged on.
 - **Owed agents.** When the gateway gives up on a report with a `returned` reason it records that
   the agent is owed a replay: one small row per agent, in the supervisor's table beside the held
   reports (so a restart of the upstream process keeps it), counted by `yuzu_gw_guardian_owed_agents`
@@ -2681,21 +2692,27 @@ read "What can still be lost" below before you rely on it.
   in which a report of the agent got through each round, otherwise kept the backoff at its first
   step). A row of an agent whose last
   replay was confirmed complete (state `settled`) is kept as that backoff memory and deleted 30 minutes
-  after the replay; a row that is owed or has a replay out is never deleted for being old. A row also ends with the
+  after the replay; a row of an agent with a live session is never deleted for being old or for
+  silence. A row also ends with the
   agent's session: when its own session ends, or the agent registers again on a new connection (an agent
   build that keeps its own copy sends it then, so there is nothing left to ask), the row is deleted. A row whose agent
   has had no session on this node for 120 seconds, unbroken, is deleted by the signal tick and
-  counted in `yuzu_gw_guardian_owed_dropped_total{reason="absent"}`. The clock is checked when a
-  signal is due for the row, so it can end a little later than 120 seconds. So
+  counted in `yuzu_gw_guardian_owed_dropped_total{reason="absent"}`, whatever its state: owed,
+  with a replay out (after its replay timed out), acknowledged, or `no_custody`. The tick checks
+  every owed row and every `no_custody` row each second (not only those due), and the clock starts at the first
+  tick that finds the agent without a session and restarts if a session reappears or the registry
+  cannot answer. Rows of absent agents take neither the hold window (500 a tick) nor the replay window (200 a
+  tick), so a crowd of departed agents cannot hold up a live one. A session that ended abnormally,
+  without removing its own row, is covered by the same reaper. So
   `yuzu_gw_guardian_owed_agents` counts the agents that are owed or have a replay out: it rises when
   an agent becomes owed and falls when the agent confirms its replay complete, ends its session, is
-  absent for two minutes, or answers a signal with a failure; a value that stays high means agents
+  absent for two minutes, or answers a signal with a failure that says it keeps no copy; a value that stays high means agents
   are owed and the gateway cannot ask them or they do not answer (see "The hold and replay signals"
   below, and `yuzu_gw_guardian_owed_unanswered_agents`).
 - **The hold and replay signals.** The hold is a short shock absorber: it keeps a report for at most
   10 minutes and refuses new ones when full. What brings back a report it had to give up on is the
   agent's own copy: an agent build that keeps its recent Guardian reports (no released build does
-  yet; PR 4 of this work adds it) sends them again when the gateway asks. The gateway asks with two
+  yet; it is the agent half of this work, tracked as PR 4) sends them again when the gateway asks. The gateway asks with two
   fixed commands sent to its own connected agent, as the `__guard__` plugin's `hold` and `replay`
   actions, with no parameters. The gateway sends no other command of its own, and nothing an
   upstream server or a request parameter says can make it send one.
@@ -2705,9 +2722,17 @@ read "What can still be lost" below before you rely on it.
     It tells the agent to keep its copy for now, and is repeated because the gateway drops a command
     under stream backpressure and so one send is not enough. Every send carries a new command id, and
     the row names the current one: only the agent's answer `held` to that id ends the repeats. An
-    answer to an older id, a failure, or any other word is counted in
-    `yuzu_gw_guardian_signal_replies_dropped_total` and changes nothing. An agent build that does not
-    answer signals is sent the hold every 60 s for as long as its row lasts (at most 500 holds a tick).
+    answer to an older id, any other word, or a failure that does not say the agent keeps no copy is
+    counted in `yuzu_gw_guardian_signal_replies_dropped_total` and changes nothing. An agent build that
+    stays silent is sent the hold every 60 s for as long as its row lasts (at most 500 holds a tick).
+    **After `held`, no further hold goes.** A report the gateway gives up on later only raises the
+    row's count of reports owed; no signal is sent for it until a replay is asked, and while the
+    replay gate is shut (the server cannot be reached, which is when reports are given up) none is sent
+    for as long as it stays shut. In a test with the gate shut, no signal was sent in 300 s; that is the
+    length of the test, not a limit. What keeps the later reports in the agent's copy is the freeze the
+    one hold started. How long that freeze lasts is a decision the agent half has still to make (see
+    the design document, section 7.3, "What `held` covers"): until it is, treat a long outage as a
+    risk of losing the reports given up late in it, not as covered.
   - `replay` goes to an owed agent only while the gateway is able to take what comes back: the
     upstream client is running, the circuit breaker is closed (or half open with a Guardian report
     delivered in the last 30 s), a call to the server succeeded in the last 30 s (an answered
@@ -2729,7 +2754,8 @@ read "What can still be lost" below before you rely on it.
     fits an empty agent.
   - **Answered and not answered.** A replay is answered by the agent's own reply to it, `done`, with
     the replay's command id (the agent writes it after its resent reports); a report of the agent that
-    arrives is not an answer. If no report of that agent was given up again while the round was out,
+    arrives is not an answer. The agent's contract for these answers (the three words, and never a
+    failure for a passing fault) is stated once in the Guardian design document, section 7.3. If no report of that agent was given up again while the round was out,
     `done` settles the row (`settled`: out of the owed gauges, kept 30 minutes as the backoff memory).
     If one was, the row is owed again, with a longer backoff, and the agent is sent a hold at once
     (`yuzu_gw_guardian_replay_answered_total`, answers `done` and `unclean`). A reply `busy` means the
@@ -2737,17 +2763,24 @@ read "What can still be lost" below before you rely on it.
     replay with no reply in 60 s, extended while the agent is still sending reports (180 s at most),
     is timed out: the row goes back to owed with one more unanswered round, the agent is sent a hold,
     and it is asked again after `min(5 minutes, 30 s * 2^unanswered)`. This is counted in
-    `yuzu_gw_guardian_signal_unanswered_total`. A row is never deleted for silence: no answer says
-    nothing about whether the agent keeps a copy.
+    `yuzu_gw_guardian_signal_unanswered_total`. A row of a live session is never deleted for silence:
+    no answer says nothing about whether the agent keeps a copy. (An agent that never answers is
+    therefore asked again, at intervals that grow to 5 minutes, for as long as its session lasts; an agent of an old
+    build does not do this, because it answers, with a failure.)
   - **Old agents.** An agent build that does not know the actions answers with a failure ("unknown
     __guard__ action"). A reply to a signal is recognised by its command id (it starts `gwg-`, which
     the gateway mints only for these two commands, and a Guardian event carries no command id); it is
-    never forwarded to the server and never logged as an orphan. A failure reply to any signal means
-    the agent keeps no copy for the gateway to ask for: the row becomes `no_custody` for the rest of
-    the session, the agent is sent no further hold or replay, one rate-limited line is logged and
-    `yuzu_gw_guardian_no_custody_total` and `yuzu_gw_guardian_no_custody_agents` count it. Any other
-    reply that changes nothing (a success with another word, an answer to a signal the row has since
-    replaced) is counted in `yuzu_gw_guardian_signal_replies_dropped_total`. A report such an agent has
+    never forwarded to the server and never logged as an orphan. A failure means the agent keeps no
+    copy for the gateway to ask for only when ALL of these hold: it names the CURRENT hold or replay
+    id of the agent's row, it comes from the session the row belongs to, and its text begins with
+    `unknown __guard__ action` or `guardian engine not initialised` (a prefix match). Then the row
+    becomes `no_custody` for the rest of the session, the agent is sent no further hold or replay, one
+    rate-limited line is logged and `yuzu_gw_guardian_no_custody_total` and
+    `yuzu_gw_guardian_no_custody_agents` count it. Any other failure (a transient one such as the
+    agent's own `guardian dispatch threw (firewalled)`, a failure for an id the row has replaced, a
+    failure from another session) changes nothing: the agent keeps being asked, one rate-limited line is
+    logged, and it is counted in `yuzu_gw_guardian_signal_replies_dropped_total` with a success with
+    another word and an answer to a signal the row has since replaced. A report such an agent has
     given up on stays given up: the row is not owed.
   - **A signal not sent.** A signal goes through the agent's session process. If the agent has no
     session here, nothing is sent (`..._signal_not_sent_total`, reason `no_session`) and its row is
@@ -2755,8 +2788,9 @@ read "What can still be lost" below before you rely on it.
     (above). A signal names the session its row belongs to; a session that is a different one
     writes nothing and deletes that row. If the session exists but is not streaming yet, the session process drops the signal
     (reason `not_streaming`): a `hold` is then sent again after 60 s, and a `replay` returns its row to
-    owed, not to be asked for 5 s. (A session that is restarting its owner process cannot name the row;
-    the replay then times out as above.)
+    owed, not to be asked for 5 s. (A session whose owner process is restarting counts the signal as
+    `not_streaming` too, and the held reports and the row survive the restart; a replay it never
+    received times out as above.)
 - **Held, not dropped.** A forward waits while the Guardian lane has no free slot, while the
   breaker does not allow it, and while its own agent has a forward in flight. The gate allows a send
   when the breaker is closed or half open, and never while it is open. With several upstream
@@ -2789,6 +2823,46 @@ read "What can still be lost" below before you rely on it.
   answered on this call, so one that arrives is a server mistake and is retried like any answered
   error, so the report is returned and not lost. An answer that omits `acknowledged` reads as `false` and is retried; a
   server that stores a forward must answer `acknowledged=true`.
+- **The INVALID_ARGUMENT brake.** An `INVALID_ARGUMENT` answer is the server saying one report can
+  never be stored, and the gateway ends that report as `lost{rejected}`. A server that says it of most
+  agents is wrong, not they, and must not retire a fleet's reports one at a time, so the gateway
+  watches for it. **The rule:** each agent's LATEST answer is kept, as `rejected` or as `delivered`,
+  and the brake is ON while at least 3 agents (`invalid_burst_agents`) have `rejected` as their latest
+  answer AND those agents are at least a quarter of all the agents that answered. An answer counts for
+  between 30 and 60 seconds (the window is 60 seconds, kept as two halves; `invalid_burst_ms`), so the
+  brake is not remembered: it goes OFF when the agents deliver or fall silent. **While it is ON** an
+  `INVALID_ARGUMENT` report is not lost but returned, as `returned{reason="server_rejecting"}`, and its
+  agent is owed a replay; one report (an agent and its frame, as the agent's replay sends it again
+  unchanged) is returned at most 3 times (`invalid_returns_per_report`), and the fourth is
+  `lost{rejected}`, so one report cannot come round forever. The count of returns of a report is
+  forgotten when that report is delivered, or between 30 and 60 minutes after its last return
+  (`invalid_return_memory_ms`, 1 hour). A request the gateway cannot encode never enters the brake and
+  is `lost{rejected}`. **The replay gate:** while the brake is ON the gate reads `server_rejecting`
+  (`yuzu_gw_guardian_replay_gate`), ahead of `shared_failure`, and one probe replay goes every 30 s, so
+  the replays that would fail again are not sent in a crowd. The warning `guardian_invalid_argument_burst`
+  is logged, at a limited rate, whenever a report is returned because of it. The brake lives in the upstream client process and in
+  memory only: a restart of that process (not of the gateway as a whole, which loses far more) forgets
+  it, and an agent's earlier answers with it.
+  - *Size.* The window holds the answers of at most the larger of 250,000 agents (`invalid_tracked_max`)
+    and the hold's entry cap (`guardian_hold_max`, up to 1,000,000); the same number bounds the
+    per-report return counts. At about 120 bytes an entry that is about 30 MB at the default and up
+    to 120 MB, for each of the two maps (an estimate, not a measurement). When it is full a new answer evicts a `rejected`
+    entry (the older half first); a `delivered` entry is never evicted, because evicting one would let
+    a flood of new rejecting identities turn the brake ON. With nothing to evict the answer is not
+    recorded and is counted in `yuzu_gw_guardian_brake_unrecorded_total{kind}` (`rejected` or
+    `delivered`, both created at 0). A full map of return counts means the report is lost, never
+    returned without a count.
+  - *Residuals.* (1) **A hostile quarter can turn it on.** Three enrolled agents that are at least a
+    quarter of the agents that answered in the minute can send reports the server rejects and keep the
+    brake ON, which makes their own reports `server_rejecting` (returned, three times each) and slows the
+    gate to a probe a half-minute for everyone. It bounds the loss to a single report's three returns,
+    and it is a change of when a report is retired, not a loss of one the server would have stored. (2) **A
+    fleet bigger than the bound loses coverage**: above the window size, answers go unrecorded, the
+    brake sees only a part of the fleet, and a rise of `brake_unrecorded_total` is the sign. (3) Reports
+    lost before the brake turns ON stay lost: three agents must answer first. (4) The fingerprint is a
+    32 bit hash of the frame, so two different reports of one agent that collide share a count.
+    (5) The current server never answers `INVALID_ARGUMENT` on this call, so the brake cannot turn on
+    until the server change that does (see "Delivered means" below).
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a stream limit). After 8 tries that ended in a
   timeout, an `acknowledged=false` answer, or an error status other than `INVALID_ARGUMENT`, `UNAVAILABLE` and
@@ -2846,7 +2920,9 @@ read "What can still be lost" below before you rely on it.
   tails (768 entries, 1.5 MiB), so one address can always have two replays at once. The address is
   the one the gateway already attributes to the agent's session (see "Client addresses behind a
   proxy"), never a value in a frame. IPv4 is used as it is, IPv6 is cut to its /64 and an IPv4-mapped
-  IPv6 address counts as the IPv4 host. An agent whose address is unknown (no usable address from a
+  IPv6 address counts as the IPv4 host. So every agent in one IPv6 /64 (one subnet) shares one
+  address's quarter, and the IPv6 loopback and every other address that begins with the same four
+  groups share a bucket as well. An agent whose address is unknown (no usable address from a
   trusted proxy, or text that is not an address) is not counted against any address, because a
   share for "unknown" would put every agent behind one proxy into one bucket. A frame over the share
   is refused as `peer_full`, counted returned and the agent is owed a replay; nothing held is
@@ -2856,8 +2932,9 @@ read "What can still be lost" below before you rely on it.
   reaches `peer_full` sooner and recovers about half as fast as a fleet with its own addresses; the
   same holds for every agent when a layer 4 balancer hides the real addresses (a listener in
   `transport` mode behind it). Configure the listener's origin so real addresses are seen, or set
-  the divisor to 1 and accept that one address can then take the whole hold. A rise of
-  `returned{reason="peer_full"}` with nearly all sessions at one address is the sign. This bounds a
+  the divisor to 1 (a key read at start, so the change takes effect at the next gateway start) and
+  accept that one address can then take the whole hold. A rise of `returned{reason="peer_full"}` with nearly all sessions at
+  one address is the sign, and that setting is the off switch for it. This bounds a
   hostile peer, it does not stop one that controls many addresses and many enrolled devices.
 - **Frame size cap.** The whole report is capped at 128 KiB. A frame is refused at the moment of
   arrival, counted lost with reason `too_large`, and never held or accepted (retrying it would only be
@@ -2887,13 +2964,15 @@ read "What can still be lost" below before you rely on it.
   line with both numbers when it clamps. The default is never below 8 MiB: when 0.15 of the limit is
   below that (a limit under about 53 MiB), the budget is 8 MiB and the gateway logs a warning that
   the hold can then be more than 0.15 of the memory (boot is never refused). A value you set yourself
-  is never clamped, and a value of 8 MiB or more is used as given, and a value below 8 MiB is invalid and falls back to the default.
+  is never clamped, and a value of 8 MiB or more is used as given, and a value below 8 MiB is raised to 8 MiB, with a warning.
 
 Optional application environment keys of `yuzu_gw`, with the valid range of each. Set them in the
 `yuzu_gw` section of `sys.config` (there is no environment variable and no shipped `sys.config`
-entry; the defaults apply when a key is not set). **All five are read once, when the gateway
+entry; the defaults apply when a key is not set). **All six are read once, when the gateway
 starts, so a change needs a gateway restart** (which discards the hold, see below). A value outside
-its range is logged and replaced by the default:
+its range is logged and replaced by the default, except the two that have a floor: a smaller positive
+value is raised to the floor, with a warning (`guardian_hold_max_bytes` to 8 MiB,
+`guardian_hold_max_per_agent` to 384):
 
 | Key | Default | Valid range | Meaning |
 |---|---|---|---|
@@ -2922,18 +3001,29 @@ written by the VM, and whether it contains the held frames has not been checked.
   limit the shedder uses, but never below 8 MiB. At a 1.5 GiB limit that is about 230 MiB; the full
   256 MiB needs a limit of about 1.7 GiB; under about 53 MiB the 8 MiB minimum applies and a warning
   is logged. A value you set yourself is never clamped.
-- Sizing guide: give the gateway container about 1.5 GiB of memory at the defaults. During a long
-  server outage the peak is the sum of the gateway's base use (235 to 325 MB at 30 agents, more
-  with a larger fleet), the held stream-status notifications (about 0.9 KB each, so about 160 MB
-  for 180,000), the heartbeat buffer (64 MiB) and the Guardian hold (about 390 MB), which is about 950 MB
-  before your own fleet's base. If your limit is much lower, lower `guardian_hold_max` and
-  `guardian_hold_max_bytes` too (the byte budget cannot go below 8 MiB). These figures are estimates.
+- Sizing guide: **about 1.5 GiB for a fleet of up to a few thousand agents, with every buffer full at
+  once, at the defaults.** During a long server outage the peak is the sum of the gateway's base use
+  (235 to 325 MB at 30 agents; about 42 KiB an idle agent at 5,000 agents and about 35.5 KiB at 20,000,
+  development build, see "Idle memory and CPU"), the held stream-status notifications (about 0.9 KB
+  each, so about 160 MB for the 180,000 the default cap allows, which is sized for 60,000
+  connections), the heartbeat buffer (64 MiB) and the Guardian hold (about 390 MB), which is about 950
+  MB before your own fleet's base. The 1.5 GiB leaves about 550 MB for that base and for the storm
+  peak, which holds for a few thousand idle agents (5,000 x 42 KiB is about 210 MB) and is not
+  derived for 20,000 or 60,000: for those, add the idle figure per agent to the 950 MB and size for
+  the peak, then see "Idle memory and CPU". If your limit is much lower, lower `guardian_hold_max`
+  and `guardian_hold_max_bytes` too (the byte budget cannot go below 8 MiB). These figures are
+  estimates, and the sum was not measured as one run on any fleet.
 
 **What can still be lost.**
 
 - The hold store is **in memory**. **A restart of the gateway, planned or not,** and a crash, a
-  kill or a VM restart of the gateway node each discard every event it holds, and the loss is not
-  counted (the counters go with the node). A planned stop does not flush the store in this
+  kill or a VM restart of the gateway node each discard every event it holds, and every owed row
+  with it (so the gateway forgets which agents it owed a replay, and asks none), and the loss is not
+  counted (the counters go with the node, back to 0: a drop of any `yuzu_gw_*_total` series to 0 is
+  how a restart shows). `max_over_time(yuzu_gw_guardian_forward_held[...])` before it bounds what was
+  held. The same restart forgets the brake. Restarting the agent's owning process alone (a crash of
+  one agent's session process) keeps the held events and the owed row, but a report that arrives
+  while the owner is being replaced, up to 5 seconds, is discarded and not counted (#5695). A planned stop does not flush the store in this
   release: it logs how many events it held and they are lost. Restarting only the upstream client
   process inside the gateway loses nothing: the table survives it.
   **Before a planned restart or upgrade of a gateway**, wait for `yuzu_gw_guardian_forward_held`
@@ -2946,17 +3036,20 @@ written by the VM, and whether it contains the held frames has not been checked.
   its own copy (see "Returned and lost" above); no released agent does yet, so until one does they are
   gone from the agent, and `lost_total` is the count of reports that are gone whatever the agent.
 - **Delivered means the server answered `acknowledged=true`, not that it stored the event.**
-  Until a later release, the server can acknowledge an event it did not store: a payload it
-  cannot read, an empty rule id, a store error, an event whose id collides with a stored event
-  that has different fields, a `__guard__` frame whose action is not `event`, a frame that is
-  not a Guardian event, or a server with no Guardian store wired. (A detail field that is too
-  large is not one of these: the server clears that field and stores the event.) The gateway counts these as
-  `delivered`, so `delivered_total` is an upper bound on what the server holds.
+  Until the server change that gives each of these an honest answer (PR 3; the table of cases and the
+  answer each must get is section 7.4 of the Guardian design document), the server can acknowledge an
+  event it did not store: a payload it cannot read, an empty rule id, a store error, an event whose id
+  collides with a stored event that has different fields, a `__guard__` frame whose action is not
+  `event`, a frame that is not a Guardian event, or a server with no Guardian store wired. (A detail
+  field that is too large is not one of these: the server clears that field and stores the event.)
+  The gateway counts these as `delivered`, so `delivered_total` is an upper bound on what the server
+  holds, and the server never answers `INVALID_ARGUMENT` on this call, so `lost{rejected}`,
+  `returned{server_rejecting}` and the brake stay at 0 until then.
 - An event the agent has already handed to the gateway is gone from the agent. Nothing in the agent
   re-sends it after the gateway node dies; that is not covered by the hold.
 
 The counters balance on a node whose gateway process has not restarted: `accepted` = `delivered`
-+ `held` + the events returned with reason `ttl`, `attempts`, `poison` or `crashed` + the events lost with
++ `held` + the events returned with reason `ttl`, `attempts`, `poison`, `server_rejecting` or `crashed` + the events lost with
 reason `rejected` or `no_custody` (the reasons that end an event after it was accepted, on whichever
 counter each is). The reasons `queue_full`, `bytes_full`, `agent_full`, `peer_full` (returned), `too_large` and
 `unavailable`, `no_custody_refused` (lost) are refusals at admission: counted, never accepted, so leave them out of that
@@ -2969,7 +3062,8 @@ Read the counters in [Metrics](metrics.md) (`yuzu_gw_guardian_forward_*`). Any i
 `yuzu_gw_guardian_forward_lost_total` means at least one Guardian event is gone: sending it again
 cannot work. An increase of `yuzu_gw_guardian_forward_returned_total` means the gateway gave up on
 an event and handed it back to its agent; it is a loss for any agent that does not keep its own copy
-(see "Returned and lost"). Each counter's `reason` label mixes refusals at admission (never accepted)
+(see "Returned and lost"). `server_rejecting` and `poison` rise for a server or a report fault: look
+at the server before the agent. Each counter's `reason` label mixes refusals at admission (never accepted)
 and give-ups after acceptance, and an alert should name the reasons it means (the metrics table
 lists which is which). The old
 `yuzu_gw_guardian_forward_dropped_total` is retired: it stays at 0, so an alert on it never fires.
@@ -2977,55 +3071,120 @@ lists which is which). The old
 asked and answer, so a rule on the oldest age is meaningful, but a short rise at every server outage is
 normal, and no alert ships for any of these series yet.
 
-#### Sizing and recovery time (estimates)
+#### Sizing and recovery time
 
-How fast the gateway can take the reports back is set by how many replays may be out at once. A
-replay reserves a full tail (384 entries, 768 KiB), and the hold plus its reservations stays under
-half of each limit, so the number of replays out at once is the smaller of `(guardian_hold_max_bytes / 2) /
-768 KiB` and `(guardian_hold_max / 2) / 384`, rounded down. At the default `guardian_hold_max`
-(250,000 entries) the byte half is the smaller one up to about 480 MiB. One source address (every agent behind one proxy is one address) may also
-take only `guardian_hold_peer_divisor` of the hold (a quarter by default), which halves the second
-column when all the agents share an address. The times below divide the fleet by a rate of
-`slots / 5 s`, where 5 s is the time one replay is out, taken from the one measurement there is
-(about 33 agents a second at 256 MiB, 170 slots). **These are estimates, not promises.** The
-measurement predates the per-address share and the release of a reservation on the agent's `done`,
-and it measured the gateway, not the server's ingest of 25,000 times a full tail. Measure your own
-fleet before relying on them.
+How fast the gateway can take the reports back is bounded by three things, and the slowest one wins:
+how many replays may be out at once (the slots), how fast the server answers (the stream window, so
+the round trip and the length of the tail), and the per-address share when the agents share an
+address.
 
-| `guardian_hold_max_bytes` | replays out at once | agents a second | 5,000 agents | 25,000 agents |
-|---|---|---|---|---|
-| 8 MiB (the floor) | 5 | about 1 | about 80 minutes | about 7 hours |
-| 64 MiB | 42 | about 8 | about 10 minutes | about 50 minutes |
-| 256 MiB (the default) | 170 | about 33 | about 2.5 minutes | about 13 minutes |
-| 1 GiB (the ceiling) | 325 at the default `guardian_hold_max` (the entry half: 125,000 / 384), 682 if you raise that to 524,000 | about 65 | about 80 seconds | about 6.5 minutes |
+**Slots (arithmetic, from the bounds).** A replay reserves a full tail (384 entries, 768 KiB), and the
+hold plus its reservations stays under half of each limit, so the number of replays out at once is
+the smaller of `(guardian_hold_max_bytes / 2) / 768 KiB` and `(guardian_hold_max / 2) / 384`, rounded
+down. A slot is freed when the agent answers `done` (or the replay times out), and the gateway asks for
+new replays once a second, at most 200 a tick, so a freed slot is used again at the next tick. One
+source address may take only `guardian_hold_peer_divisor` of the hold (a quarter by default) and never
+less than two tails, so with every agent behind one address the slots are the byte share divided by
+768 KiB.
 
-The per-address share is never below two tails (768 entries, 1.5 MiB), so one address can always
-have two replays out at once.
+| `guardian_hold_max_bytes` | replays out at once | of which one address (a quarter) |
+|---|---|---|
+| 8 MiB (the floor) | 5 | 2 |
+| 64 MiB | 42 | 21 |
+| 256 MiB (the default) | 170 | 85 |
+| 1 GiB (the ceiling) | 325 at the default `guardian_hold_max` (the entry half: 125,000 / 384), 682 if you raise that to 524,000 | not derived here |
+
+**What was measured** (all of it with a stub server and agents simulated by processes on one machine;
+the scale test in the first review round, the others on the review bench at the tip `1fae1bbd28` of
+the work; **none re-measured since**, and the bench figures are upper bounds, because the simulated
+agent answers with no delay):
+
+| What | Where | Result |
+|---|---|---|
+| 5,000 agents, each replaying a full tail of 384 frames of 1,792 bytes (1.92 million frames), all on one address, server answering in 1 to 2 ms | the scale test `guardian_replay_wave` | drained in 160 s, about 31 agents a second, peak held 65.3 MB against the 67.1 MB one-address bound, nothing refused |
+| 20-frame tails, distinct addresses, 5 ms per forward | the review bench | 172 agents a second (5,000 agents drained at 172 a second; the slots, used once a tick, bind) |
+| 20-frame tails, distinct addresses, 20 ms per forward | the review bench | 120 a second (the stream window and the round trip bind; the model gives 125) |
+| 20-frame tails, one address, 5 ms | the review bench | 85 a second (the address share, 64 MiB / 768 KiB, binds) |
+| 384-frame tails, either, 5 ms | the review bench | 21.4 a second (the model gives 26) |
+| 384-frame tails, either, 20 ms | the review bench | 6.2 a second (the model gives 6.5) |
+
+From those measured rates, 20,000 agents at the 256 MiB default take about 2 minutes with 20-frame
+tails (4 minutes on one address), and with full tails about 16 minutes at 5 ms and about 54 minutes
+at 20 ms (the review's arithmetic on its own rates, not a further measurement). **So the rate is
+slots or window over the tail, not slots over a fixed slot life**: small tails go much faster than the
+first version of this table said, and a full tail through a server that takes 20 ms a forward is far
+slower than it said. A silent agent holds its reservation for 60 to 180 s before the replay times out,
+which lowers the rate by its share of the slots. **These are not promises.** They did not measure
+the server's own ingest of the tails, nor the cost of the stream writes to a real agent (the
+simulated agents are processes, not connections), nor a device client (none exists yet). Measure your
+own fleet before relying on them. A replay wave that lasts for minutes keeps the Guardian lane at its limit of 50 in flight, and
+that lane feeds `yuzu_gw_upstream_slow`, so an alert on it may fire with a healthy server (the
+review's reading of the code, not tested).
 
 #### A missing drift report
 
 A Guardian drift report that never reached the server leaves a hole in the history of one device:
-the device drifted and the server was never told. Work from the counters, in this order.
+the device drifted and the server was never told. Work from the counters, in this order, and **do not
+conclude that a report was delivered before step 1 has ruled out a restart**.
 
-1. **Was the report ever held?** `yuzu_gw_guardian_forward_accepted_total` counts the reports the
+1. **Did the gateway, or the device's owner process, restart since the report?** A restart of the
+   gateway (a crash, a kill, a deployment or a VM restart) discards every held report and every owed
+   row and counts none of it: the counters go back to 0, so a series that fell is the sign
+   (`resets(yuzu_gw_guardian_forward_accepted_total[...])`, or the container's restart count). The
+   largest `max_over_time(yuzu_gw_guardian_forward_held[...])` before the restart bounds what was
+   held and gone; no counter says which agent it was. A crash of the one session process that owns
+   the device's stream (the owner, #5695) keeps held reports and the owed row, but a report that
+   arrives during its replacement, up to 5 seconds, is discarded and not counted. If the report's
+   time falls near either, the report is not accounted for by any series below; treat it as possibly
+   lost, and ask the device for its own state.
+2. **Was the report ever held?** `yuzu_gw_guardian_forward_accepted_total` counts the reports the
    gateway admitted. A report the agent sent that was never accepted was refused at admission:
    look at the `reason` of `yuzu_gw_guardian_forward_returned_total` and `..._lost_total` for
    `queue_full`, `bytes_full`, `agent_full`, `peer_full`, `too_large`, `unavailable`, `no_custody_refused`.
-2. **Did it end after acceptance?** Compare the same two counters for `ttl`, `attempts`, `poison`,
-   `crashed` (returned) and `rejected`, `no_custody` (lost). A `lost` reason means the report is
-   gone for good. A `returned` reason hands it back to the agent: it comes back only if the agent
-   build keeps its own copy, and no released build does yet, so until one does read it as a loss.
-3. **Is the device owed?** `yuzu_gw_guardian_owed_agents` counts the agents the gateway owes a
+3. **Did it end after acceptance?** Compare the same two counters for `ttl`, `attempts`, `poison`,
+   `server_rejecting`, `crashed` (returned) and `rejected`, `no_custody` (lost). A `lost` reason means
+   the report is gone for good. A `returned` reason hands it back to the agent: it comes back only if
+   the agent build keeps its own copy, and no released build does yet, so until one does read it as
+   a loss.
+4. **Is the device owed?** `yuzu_gw_guardian_owed_agents` counts the agents the gateway owes a
    replay, `yuzu_gw_guardian_owed_unanswered_agents` those that went three replays without
    answering, and `yuzu_gw_guardian_no_custody_agents` those that answered a signal with a failure
-   (they keep no copy: nothing to ask). `yuzu_gw_guardian_replay_gate{reason}` says why replays are
-   held back (anything but `open`).
-4. **Is the gateway the right place to look?** A report the agent never sent, or sent while it had
+   that says they keep no copy (nothing to ask). `yuzu_gw_guardian_replay_gate{reason}` says why replays are
+   held back (anything but `open`; `server_rejecting` means the brake is on).
+5. **Is the gateway the right place to look?** A report the agent never sent, or sent while it had
    no session, is invisible to all of the above. `yuzu_gw_guardian_sessions_without_peer_key` counts
    sessions the per-address share does not bound.
-5. **Still nothing?** The report was accepted and delivered (`..._delivered_total`): "delivered"
-   means the server answered `acknowledged=true`, not that it stored the event, so continue on the
-   server.
+6. **Still nothing, and steps 1 to 5 found no cause?** The report may have been accepted and counted
+   delivered (`..._delivered_total`). "Delivered" means the server answered `acknowledged=true`, which
+   until the server's own change (PR 3) is not proof that it stored the event, so continue on the
+   server: it counts what it stored and what it refused.
+
+#### Pilot residuals
+
+What the first deployment of the hold and replay should expect, stated plainly:
+
+- **The replay path has not been run against a real device client.** The agent half does not exist.
+  Everything above about replays is measured against simulated agents (see the table above) and
+  tests, not an agent. Expect the first pilot to find something.
+- **An owner restart discards reports, uncounted** (the 5-second window above), and a gateway
+  restart discards the hold and the owed rows, uncounted. Neither can be attributed to an agent.
+- **A report the server can never store cycles.** A report that fails on every try is returned
+  (`poison`, after eight counted tries) and comes back with each replay, which the gateway spaces
+  with a backoff that climbs to 10 minutes, so it comes round about every 11 minutes (the plan's
+  figure, not measured) until the server refuses it as permanent (`rejected`, only once the server
+  change PR 3 exists), a newer report of its rule replaces it, or an operator acts. The agent half
+  is planned never to drop a report that is the current verdict of its rule for being replayed,
+  so the cycle is visible, on `yuzu_gw_guardian_owed_oldest_age_seconds`, and not ended by a count.
+- **Agents behind one NAT address, or one IPv6 /64, share one quarter of the hold.** In an outage
+  they reach `peer_full` sooner and recover about half as fast. Setting `guardian_hold_peer_divisor`
+  to 1 (read at start, so it takes effect at the next gateway start) turns the bound off at the price of
+  letting one address take the whole hold; a rise of `returned{reason="peer_full"}` with nearly all sessions at
+  one address is the sign.
+- **Old agents are `no_custody`.** Every released agent answers a signal with a failure, so every
+  give-up for them is lost (`no_custody`), and is the expected state of a fleet until an agent that
+  keeps a copy is released.
+- **The brake can be turned on by a hostile quarter, and a fleet above its bound loses coverage** (see
+  "The INVALID_ARGUMENT brake"); neither is observable until the server answers `INVALID_ARGUMENT`.
 
 ### TLS posture (M1)
 
@@ -6516,28 +6675,29 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_accepted_total` | counter | Guardian forwards admitted to the hold store. A refusal at admission is never counted here. Created at 0 |
 | `yuzu_gw_guardian_forward_delivered_total` | counter | Held forwards the server answered as delivered (`acknowledged=true`; not proof that it stored the event), and removed from the store. Created at 0 |
 | `yuzu_gw_guardian_forward_retried_total` | counter | Sends that failed and were held again, by `reason` (`transport`, `timeout`, `status`, `unacknowledged`, `stream_limit`, `crashed`; all created at 0) |
-| `yuzu_gw_guardian_forward_returned_total` | counter | Guardian forwards the gateway gave up on and handed back to the agent, by `reason` (`ttl`, `attempts`, `poison`, `crashed`, `queue_full`, `bytes_full`, `agent_full`; all created at 0). The first four end a forward the gateway had accepted, the last three refuse one at arrival (never accepted). Only an agent that keeps its own copy sends the report again. See "Guardian forward hold" |
+| `yuzu_gw_guardian_forward_returned_total` | counter | Guardian forwards the gateway gave up on and handed back to the agent, by `reason` (`ttl`, `attempts`, `poison`, `server_rejecting`, `crashed`, `queue_full`, `bytes_full`, `agent_full`, `peer_full`; all created at 0). The first five end a forward the gateway had accepted, the last four refuse one at arrival (never accepted). `server_rejecting`: the server answered INVALID_ARGUMENT while the brake was on. Only an agent that keeps its own copy sends the report again. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on for good, by `reason` (`rejected`, `too_large` (a report over 128 KiB), `unavailable`, `no_custody`, `no_custody_refused`; all created at 0). `rejected` and `no_custody` end a forward the gateway had accepted; `too_large`, `unavailable` and `no_custody_refused` are refusals at admission (never accepted). The two `no_custody` reasons are the give-ups for an agent that answered a gateway signal with a failure and so keeps no copy (every agent before the agent resend build); keep them off a page until your agents carry it. Any increase means a Guardian event did not reach the server and sending it again cannot work. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards indexed again after the upstream process restarted, in flight or not. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Retired, superseded by `yuzu_gw_guardian_forward_returned_total` and `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: wait for 0 before a planned restart |
 | `yuzu_gw_guardian_forward_held_bytes` | gauge | Bytes held now (the encoded size of each held frame, not resident memory) |
 | `yuzu_gw_guardian_forward_oldest_age_seconds` | gauge | Age of the oldest held forward |
-| `yuzu_gw_guardian_owed_agents` | gauge | Agents the gateway owes a replay of their Guardian reports, not yet asked or with a replay out (see "Owed agents" in the hold section); falls when the agent confirms its replay complete, ends its session, is absent for two minutes or answers a signal with a failure; 0 when none |
+| `yuzu_gw_guardian_owed_agents` | gauge | Agents the gateway owes a replay of their Guardian reports, not yet asked or with a replay out (see "Owed agents" in the hold section); falls when the agent confirms its replay complete, ends its session, is absent for two minutes or answers a signal with a failure that says it keeps no copy; 0 when none |
 | `yuzu_gw_guardian_owed_unanswered_agents` | gauge | Owed agents that have gone three replays or more without an answer; each is still asked again, after a backoff of up to five minutes |
 | `yuzu_gw_guardian_no_custody_agents` | gauge | Agents that answered a signal with a failure and are no longer asked or held this session: they keep no copy of their reports |
 | `yuzu_gw_guardian_owed_oldest_age_seconds` | gauge | How long the longest-owed agent has been owed |
 | `yuzu_gw_guardian_signal_sent_total{signal}` | counter | `hold` and `replay` commands written to an agent's session, by `signal` (`hold`, `replay`; created at 0) |
-| `yuzu_gw_guardian_signal_resent_total{signal}` | counter | The signals above that were repeats: a `hold` every 60 s after the first until the agent answers `held`, a `replay` after 35 s with no answer (created at 0) |
-| `yuzu_gw_guardian_signal_not_sent_total{reason}` | counter | A signal that could not be sent, by `reason` (`no_session`, `not_streaming`; created at 0) |
-| `yuzu_gw_guardian_signal_replies_dropped_total` | counter | Replies to a gateway-sent signal that changed nothing, not forwarded and not counted as orphans: an old agent's "unknown __guard__ action", an answer to a hold the row has since replaced, a success with another word |
+| `yuzu_gw_guardian_signal_resent_total{signal}` | counter | The signals above that were repeats: a `hold` every 60 s after the first until the agent answers `held`, a `replay` asked again after an earlier one went unanswered or was answered `busy` (created at 0) |
+| `yuzu_gw_guardian_signal_not_sent_total{reason}` | counter | A signal that could not be sent, by `reason` (`no_session`: the row is kept and deleted only after 120 s without a session; `not_streaming`: the gateway sends again; created at 0) |
+| `yuzu_gw_guardian_signal_replies_dropped_total` | counter | Replies to a gateway-sent signal that changed nothing, not forwarded and not counted as orphans: an answer to a signal the row has since replaced, a success with another word, a failure that does not say the agent keeps no copy |
 | `yuzu_gw_guardian_holds_acked_total` | counter | Holds an agent answered with `held`, for the hold its row names (created at 0) |
 | `yuzu_gw_guardian_signal_unanswered_total` | counter | Replays that got no answer within the timeout; the row goes back to owed and the agent is asked again later (a row is never deleted for it) |
 | `yuzu_gw_guardian_replay_answered_total{answer}` | counter | Agent answers to a replay: `done`, `unclean` (done, but a report was given up again meanwhile) and `busy` (created at 0) |
 | `yuzu_gw_guardian_no_custody_total` | counter | Agents that answered a signal with a failure: they keep no copy of their reports (created at 0) |
-| `yuzu_gw_guardian_replay_gate` | gauge | Why replays go or not, one series per `reason`, 1 on the current one: `open`, `stopping`, `breaker`, `no_recent_success`, `shared_failure` (one probe replay every 30 s), `no_table`; read in the same evaluation as the gate (once a second) |
+| `yuzu_gw_guardian_replay_gate` | gauge | Why replays go or not, one series per `reason`, 1 on the current one: `open`, `stopping`, `breaker`, `no_recent_success`, `shared_failure` (one probe replay every 30 s), `server_rejecting` (the INVALID_ARGUMENT brake is on; one probe every 30 s), `no_table`; read in the same evaluation as the gate (once a second) |
 | `yuzu_gw_guardian_sessions_without_peer_key` | gauge | Agent sessions that sent a Guardian report and have no per-address key, so the per-address share does not bound them, by `cause` (`placeholder`: the address is the placeholder a trusted proxy leaves; `unparsed`: text that is not an address); counted every 30 s over live sessions, 0 when the share is off |
 | `yuzu_gw_guardian_replay_reserved` | gauge | Agents whose replay is out, each with a full tail reserved against the hold's bounds: the count of rows in that state (0 when none) |
+| `yuzu_gw_guardian_brake_unrecorded_total` | counter | Answers the INVALID_ARGUMENT brake could not record because its window was full and had no rejected answer to evict, by `kind` (`rejected`, `delivered`; created at 0). A rise means the fleet is above the brake's bound and it sees part of it. See "The INVALID_ARGUMENT brake" |
 | `yuzu_gw_guardian_forward_window` | gauge | The live number of Guardian forwards allowed in flight (the drain window) |
 | `yuzu_gw_session_limit_rejected_total` | counter | Registrations refused because one connection already holds the configured number of agent sessions, pending plus live (`max_sessions_per_connection`, default 8). Unlabelled, created at 0 at start. A `Register` over the cap is answered `UNAVAILABLE` (14); a `Subscribe` over the cap is also answered `UNAVAILABLE` (14) and is counted the same. A stock agent holds one session per connection (INFERRED), so a rise points to an L4 balancer, forwarder or client that carries several agents on one connection; see "Per-connection session cap" under Configuration. |
 | `yuzu_gw_mgmt_auth_rejected_total` | counter | Management-listener (`:50063`) streams refused by the peer authorization (the SPKI pin and/or, since #6016, the server identity and the serial deny-list), by `reason` (closed set: `pin_mismatch`, `missing_server_auth_eku`, `no_pins_resolved`, `no_pins_configured`, `bad_peer_cert`, `bad_pin_config`, `no_uri_san`, `identity_mismatch`, `identity_unresolved`, `revoked`, `revocation_unknown`, `revocation_stale`, `crl_revoked`, `internal_error`; all created at 0 at start). Alerts: `YuzuGatewayMgmtAuthRejected` (every reason but `pin_mismatch`), `YuzuGatewayMgmtPinMismatch`, `YuzuGatewayMgmtIdentityOutage` |
