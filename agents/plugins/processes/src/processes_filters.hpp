@@ -176,4 +176,42 @@ inline FilterVerdict owner_is(const std::string& user, const Subject& subject, N
     return out;
 }
 
+/// One row of list_hashed or list_tree, judged: the image path and hash it is written with.
+struct HashedRow {
+    FilterVerdict verdict{FilterVerdict::no};
+    std::string path, hash;
+};
+
+/// `resolve()` returns the image path, `hash(path)` its digest or a marker, and
+/// `settle(path, hash)` may drop or replace either. A pid or name that does not match stops before
+/// `resolve`, a resolved path that does not match stops before `hash`, and the verdict is over the
+/// path and hash that `settle` left.
+template <typename Resolve, typename Hash, typename Settle>
+[[nodiscard]] HashedRow judge_hashed_row(const Filters& filters, std::uint32_t pid,
+                                         std::string_view name, Resolve&& resolve, Hash&& hash,
+                                         Settle&& settle) {
+    HashedRow out;
+    Subject subject;
+    subject.pid = pid;
+    subject.name = name;
+    Filters before_reads;
+    before_reads.pid = filters.pid;
+    before_reads.name = filters.name;
+    if (matches(before_reads, subject) == FilterVerdict::no)
+        return out;
+    out.path = resolve();
+    if (filters.path && !out.path.empty() &&
+        ascii_lower(out.path).find(*filters.path) == std::string::npos)
+        return out;
+    out.hash = hash(out.path);
+    settle(out.path, out.hash);
+    if (!out.path.empty())
+        subject.path = out.path;
+    // Only a whole digest is a digest: an empty value and a hash_unavailable marker were not read.
+    if (out.hash.size() == 64)
+        subject.sha256 = out.hash;
+    out.verdict = matches(filters, subject);
+    return out;
+}
+
 } // namespace yuzu::processes

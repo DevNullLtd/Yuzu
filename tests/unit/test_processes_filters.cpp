@@ -1,6 +1,6 @@
 /**
  * test_processes_filters.cpp -- the listing filters of the processes plugin
- * (processes_filters.hpp): parsing, and one process against them.
+ * (processes_filters.hpp): parsing, one process against them, and the hashed row's read order.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace pf = yuzu::processes;
 using V = pf::FilterVerdict;
@@ -165,3 +166,93 @@ TEST_CASE("processes filters: min_age includes its boundary second", "[processes
     CHECK(pf::matches(f, shell()) == pf::matches(f, shell()));
 }
 
+namespace {
+
+/// Three callables that record their calls and answer as told.
+struct Reads {
+    std::string path{"/usr/bin/bash"};
+    std::string hash = kDigest;
+    bool drop_path{false};
+    std::string settled_hash;
+    std::vector<std::string> calls;
+
+    pf::HashedRow judge(const pf::Filters& f) {
+        return pf::judge_hashed_row(
+            f, 4321, "bash",
+            [this] {
+                calls.push_back("resolve");
+                return path;
+            },
+            [this](const std::string&) {
+                calls.push_back("hash");
+                return hash;
+            },
+            [this](std::string& p, std::string& h) {
+                calls.push_back("settle");
+                if (drop_path)
+                    p.clear();
+                if (!settled_hash.empty())
+                    h = settled_hash;
+            });
+    }
+};
+
+using Calls = std::vector<std::string>;
+
+} // namespace
+
+TEST_CASE("judge_hashed_row: with no filter the three reads run once, in order",
+          "[processes][agent]") {
+    Reads reads;
+    const auto row = reads.judge({});
+    CHECK(reads.calls == Calls{"resolve", "hash", "settle"});
+    CHECK(row.verdict == V::yes);
+    CHECK(row.path == "/usr/bin/bash");
+    CHECK(row.hash == kDigest);
+
+    Reads unresolved;
+    unresolved.path.clear();
+    unresolved.hash.clear();
+    CHECK(unresolved.judge({}).verdict == V::yes);
+}
+
+TEST_CASE("judge_hashed_row: a pid or name that does not match makes no read",
+          "[processes][agent]") {
+    Reads by_pid;
+    CHECK(by_pid.judge(filters({{"pid", "1"}})).verdict == V::no);
+    CHECK(by_pid.calls.empty());
+    Reads by_name;
+    CHECK(by_name.judge(filters({{"name", "zsh"}, {"sha256", kDigest}})).verdict == V::no);
+    CHECK(by_name.calls.empty());
+}
+
+TEST_CASE("judge_hashed_row: a resolved path that does not match is not hashed",
+          "[processes][agent]") {
+    Reads reads;
+    CHECK(reads.judge(filters({{"path", "/opt/"}})).verdict == V::no);
+    CHECK(reads.calls == Calls{"resolve"});
+}
+
+TEST_CASE("judge_hashed_row: the verdict is over what settle left", "[processes][agent]") {
+    Reads dropped;
+    dropped.drop_path = true;
+    CHECK(dropped.judge(filters({{"path", "bash"}})).verdict == V::unevaluated);
+
+    Reads replaced;
+    replaced.settled_hash = "hash_unavailable:pid_reused";
+    CHECK(replaced.judge(filters({{"sha256", kDigest}})).verdict == V::unevaluated);
+
+    Reads unresolved;
+    unresolved.path.clear();
+    unresolved.hash.clear();
+    CHECK(unresolved.judge(filters({{"path", "bash"}})).verdict == V::unevaluated);
+    CHECK(unresolved.judge(filters({{"sha256", kDigest}})).verdict == V::unevaluated);
+
+    Reads whole;
+    const auto row = whole.judge(
+        filters({{"pid", "4321"}, {"name", "BASH"}, {"path", "usr"}, {"sha256", kDigest}}));
+    CHECK(row.verdict == V::yes);
+    CHECK(row.path == "/usr/bin/bash");
+    CHECK(row.hash == kDigest);
+    CHECK(Reads{}.judge(filters({{"sha256", std::string(64, 'b')}})).verdict == V::no);
+}
