@@ -16,6 +16,8 @@
 %%% | tail_entries / tail_bytes   | 384 / 768 KiB | the agent's replay tail (256 rule reports and 128 DEX observations) |
 %%% | min_per_agent_entries       | 384     | the tail: a cap below it cannot admit a replay  |
 %%% | hold_ttl_ms                 | 10 min  | the hold's default life; the agent's trim age (15 min) is longer, so a report is never trimmed before the hold gave it up |
+%%% | agent_trim_age_ms           | 15 min  | the age the agent's copy of a report is specified to be kept to; at least 5 min over the hold's TTL (the gateway reads it only in a pin) |
+%%% | replay_floor_ms             | 30 s    | the agent answers `busy' to a replay this soon after the last one it honoured; the gateway then waits this long |
 %%% | backoff_base_ms/max_ms      | 30 s / 10 min | the owed row's backoff, 30 s * 2^Rounds   |
 %%% | id_prefix                   | `gwg-'  | every signal's command id; the session reads a reply by it |
 %%% | reply_words                 | held, done, busy | the agent's three answers              |
@@ -40,7 +42,8 @@
 -module(yuzu_gw_guardian_constants).
 
 -export([report_cap_bytes/0, frame_allowance_bytes/0, tail_entries/0, tail_bytes/0,
-         hold_ttl_ms/0, min_per_agent_entries/0, backoff_base_ms/0, backoff_max_ms/0,
+         hold_ttl_ms/0, agent_trim_age_ms/0, replay_floor_ms/0, min_per_agent_entries/0,
+         backoff_base_ms/0, backoff_max_ms/0,
          id_prefix/0, reply_words/0, signal_actions/0, no_copy_failure_prefixes/0,
          invalid_burst_agents/0, invalid_burst_ms/0, invalid_burst_fraction/0,
          invalid_returns_per_report/0, invalid_return_memory_ms/0, invalid_tracked_max/0]).
@@ -63,6 +66,21 @@ tail_bytes() -> 786432.
 %% @doc The hold's default time to live in ms.
 -spec hold_ttl_ms() -> pos_integer().
 hold_ttl_ms() -> 600000.
+
+%% @doc The age the agent's copy of a report is specified to be kept to (15 minutes, in ms): the
+%% agent does not trim a report from its copy sooner. It must stay at least five minutes over
+%% hold_ttl_ms/0, so a report the gateway gives up on is still in the agent's copy when the agent
+%% is asked for it (pinned in yuzu_gw_guardian_constants_tests). No released agent has this copy;
+%% the agent's own constant is the PR 4 twin of this one, and the gateway reads this one nowhere
+%% but in that pin.
+-spec agent_trim_age_ms() -> pos_integer().
+agent_trim_age_ms() -> 900000.
+
+%% @doc The least time between two replays the agent honours: it answers `busy' and sends nothing
+%% to a replay that comes sooner than this after the last one it sent (30 seconds). The gateway
+%% waits this long before it asks again after a `busy'.
+-spec replay_floor_ms() -> pos_integer().
+replay_floor_ms() -> 30000.
 
 %% @doc The lowest valid guardian_hold_max_per_agent: a cap below one tail can never admit a
 %% whole replay round (plan v3 hp-5).

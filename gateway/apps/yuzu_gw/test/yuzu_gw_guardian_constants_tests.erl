@@ -20,6 +20,8 @@ the_values_are_pinned_test() ->
     ?assertEqual(384, C:tail_entries()),
     ?assertEqual(786432, C:tail_bytes()),
     ?assertEqual(600000, C:hold_ttl_ms()),
+    ?assertEqual(900000, C:agent_trim_age_ms()),
+    ?assertEqual(30000, C:replay_floor_ms()),
     ?assertEqual(384, C:min_per_agent_entries()),
     ?assertEqual(600000, C:backoff_max_ms()),
     ?assertEqual(30000, C:backoff_base_ms()),
@@ -39,6 +41,16 @@ the_tail_and_the_cap_agree_test() ->
     ?assertEqual(C:tail_entries(), C:min_per_agent_entries()),
     ?assertEqual(768 * 1024, C:tail_bytes()),
     ?assert(C:tail_bytes() =< 1024 * 1024).
+
+%% The agent keeps a report longer than the gateway holds it, by at least five minutes: the
+%% gateway's hold gives a report up after hold_ttl_ms and may then ask the agent for it, so the
+%% agent must still have it (the freeze a `hold' puts on the agent's trim is a second guard, not
+%% the first). An agent's replay floor is under the shortest ask timeout, so a `busy' is never
+%% read as no answer.
+the_trim_age_outlives_the_hold_test() ->
+    C = yuzu_gw_guardian_constants,
+    ?assert(C:agent_trim_age_ms() - C:hold_ttl_ms() >= 300000),
+    ?assert(C:replay_floor_ms() < yuzu_gw_guardian_signal:ask_timeout_ms()).
 
 %% The modules that carry a constant agree with the module that owns it.
 the_users_read_the_owner_test() ->

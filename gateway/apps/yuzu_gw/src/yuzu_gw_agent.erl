@@ -124,9 +124,10 @@
 -define(REATTACH_WAIT_MS, 2000).
 -define(SETTLE_WAIT_MS, 10000).
 -define(REREGISTER_MS, 10000).
-%% An agent that answered a replay `busy' is not asked again for this long (plan v3 row 6); a
-%% replay that reached a session that was not streaming, for this long (row 9).
--define(BUSY_RETRY_MS, 30000).
+%% An agent that answered a replay `busy' is not asked again for the agent's replay floor
+%% (yuzu_gw_guardian_constants:replay_floor_ms/0); a replay that reached a session that was not
+%% streaming, for this long (row 9).
+-define(BUSY_RETRY_MS, yuzu_gw_guardian_constants:replay_floor_ms()).
 -define(NOT_STREAMING_RETRY_MS, 5000).
 
 -record(data, {
