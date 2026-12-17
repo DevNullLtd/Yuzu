@@ -16,7 +16,9 @@ The reader looks at EVERY process on the host, so what it may do is pinned in so
     translated), and makes one bounded read, on its own slot, with the caller's deadline;
   * the public header includes exactly the four headers named here and keeps std::function, default
     arguments and test seams out;
-  * neither agent core nor the shared headers include a plugin header.
+  * neither agent core nor the shared headers include a plugin header;
+  * one plugin file names the reader: the shell of processes.detail. Another plugin that reads every
+    process on the host is a new action with its own review.
 
 Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
 planted mutant in self_check(), so a check that stops matching fails the gate.
@@ -126,6 +128,33 @@ BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
 BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*ProcessDetailRead\s*>\s*\(\s*"
                                r"g_process_detail_slot\s*,\s*deadline\s*,")
 SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_process_detail_slot\s*=")
+PLUGINS = "agents/plugins"
+PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".cc", ".mm", ".m"}
+READER = re.compile(r"\bread_process_details\b|\bprocess_detail_read\.hpp\b")
+READER_ALLOWED = "agents/plugins/processes/src/processes_plugin.cpp"
+
+
+def plugin_findings(plugins: dict[str, str]) -> list[str]:
+    """One message per plugin file that names the reader. `plugins` maps a path to its text."""
+    out = []
+    named = {name for name, src in plugins.items() if READER.search(lexh.lex(src))}
+    for name in sorted(named - {READER_ALLOWED}):
+        out.append(f"{name}: a plugin names the process reader; only {READER_ALLOWED} may")
+    if READER_ALLOWED not in named:
+        out.append(f"{READER_ALLOWED}: does not name the process reader: the gate would pass vacuously")
+    return out
+
+
+def plugin_texts() -> dict[str, str]:
+    """The plugin sources that mention the reader at all."""
+    found = {}
+    for path in sorted((ROOT / PLUGINS).rglob("*")):
+        if path.suffix not in PLUGIN_SUFFIXES or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "process_detail" in text:
+            found[path.relative_to(ROOT).as_posix()] = text
+    return found
 
 
 def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
@@ -233,6 +262,21 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
 
 def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
     """Every planted mutant must be flagged by the check it is planted for."""
+    shell = {READER_ALLOWED: "#include <yuzu/agent/process_detail_read.hpp>\n"}
+    second = "agents/plugins/x/src/x.cpp"
+    for name, plugins, expected in (
+            ("a second plugin including the header",
+             {**shell, second: '#include "yuzu/agent/process_detail_read.hpp"\n'}, f"{second}: a plugin"),
+            ("a second plugin calling the reader",
+             {**shell, second: "auto r = yuzu::agent::read_process_details(d);\n"}, f"{second}: a plugin"),
+            ("a header of the processes plugin",
+             {**shell, "agents/plugins/processes/src/x.hpp": "auto p = &read_process_details;\n"},
+             "x.hpp: a plugin"),
+            ("no reader in the shell", {READER_ALLOWED: "int f();\n"}, "vacuously")):
+        if not any(expected in f for f in plugin_findings(plugins)):
+            return [f"self-check: did not flag the plugin mutant: {name}"]
+    if plugin_findings({**shell, second: "// read_process_details is agent-core's\nint f();\n"}):
+        return ["self-check: flagged a comment that names the reader"]
     win = SHARED[2]
     detail = SHARED[1]
 
@@ -411,7 +455,8 @@ def main() -> int:
 
     tu, public = read(TU), read(PUBLIC)
     shared = {p: read(p) for p in SHARED}
-    errs = findings(tu, public, shared) or self_check(tu, public, shared)
+    errs = findings(tu, public, shared) + plugin_findings(plugin_texts())
+    errs = errs or self_check(tu, public, shared)
     for e in errs:
         print("FAIL:", e)
     return 1 if errs else 0
