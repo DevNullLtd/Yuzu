@@ -7,19 +7,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
@@ -33,19 +33,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "",
+          "fallback": "no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "",
+          "fallback": "no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
@@ -59,19 +59,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "",
+          "fallback": "no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "",
+          "fallback": "no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
@@ -85,19 +85,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
@@ -137,19 +137,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused",
           "mechanism": "agent-core bounded chunk read",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused",
           "mechanism": "agent-core bounded chunk read",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused",
           "mechanism": "agent-core bounded chunk read",
           "rung": "1",
           "support": "supported"
@@ -320,19 +320,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused",
           "mechanism": "agent-core bounded chunk read",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused",
           "mechanism": "agent-core bounded chunk read",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused",
           "mechanism": "agent-core bounded chunk read",
           "rung": "1",
           "support": "supported"
@@ -347,19 +347,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
@@ -399,19 +399,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused",
           "mechanism": "agent-core bounded chunk read+std::regex",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused",
           "mechanism": "agent-core bounded chunk read+std::regex",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused",
           "mechanism": "agent-core bounded chunk read+std::regex",
           "rung": "1",
           "support": "supported"
@@ -451,19 +451,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused",
           "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"

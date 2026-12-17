@@ -457,18 +457,18 @@ implementation is.
 | files | list_dir | linux | supported | 1 | std::filesystem | - |
 | files | list_dir | macos | supported | 1 | std::filesystem | - |
 | files | list_dir | windows | supported | 1 | std::filesystem | - |
-| files | file_hash | linux | supported | 1 | agent-core bounded chunk read | - |
-| files | file_hash | macos | supported | 1 | agent-core bounded chunk read | - |
-| files | file_hash | windows | supported | 1 | agent-core bounded chunk read | - |
-| files | create_temp | linux | supported | 1 | agent-core bounded write | - |
-| files | create_temp | macos | supported | 1 | agent-core bounded write | - |
-| files | create_temp | windows | supported | 1 | agent-core bounded write | - |
-| files | create_temp_dir | linux | supported | 1 | agent-core bounded write | - |
-| files | create_temp_dir | macos | supported | 1 | agent-core bounded write | - |
-| files | create_temp_dir | windows | supported | 1 | agent-core bounded write | - |
-| files | read | linux | supported | 1 | agent-core bounded chunk read | - |
-| files | read | macos | supported | 1 | agent-core bounded chunk read | - |
-| files | read | windows | supported | 1 | agent-core bounded chunk read | - |
+| files | file_hash | linux | supported | 1 | agent-core bounded chunk read | the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused |
+| files | file_hash | macos | supported | 1 | agent-core bounded chunk read | the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused |
+| files | file_hash | windows | supported | 1 | agent-core bounded chunk read | the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused |
+| files | create_temp | linux | supported | 1 | agent-core bounded write | no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | create_temp | macos | supported | 1 | agent-core bounded write | no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | create_temp | windows | supported | 1 | agent-core bounded write | no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | create_temp_dir | linux | supported | 1 | agent-core bounded write | no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | create_temp_dir | macos | supported | 1 | agent-core bounded write | no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | create_temp_dir | windows | supported | 1 | agent-core bounded write | no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | read | linux | supported | 1 | agent-core bounded chunk read | the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused |
+| files | read | macos | supported | 1 | agent-core bounded chunk read | the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused |
+| files | read | windows | supported | 1 | agent-core bounded chunk read | the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused |
 | files | get_acl | linux | supported | 1 | posix_stat+getxattr(system.posix_acl_*) | - |
 | files | get_acl | macos | supported | 1 | posix_stat+acl_get_file(ACL_TYPE_EXTENDED) | - |
 | files | get_acl | windows | supported | 1 | win32_acl | - |
@@ -478,21 +478,21 @@ implementation is.
 | files | get_version_info | linux | unsupported | - | - | - |
 | files | get_version_info | macos | supported | 2 | subprocess_runner:plutil | - |
 | files | get_version_info | windows | supported | 1 | win32_version_info | - |
-| files | search_content | linux | supported | 1 | agent-core bounded chunk read+std::regex | - |
-| files | search_content | macos | supported | 1 | agent-core bounded chunk read+std::regex | - |
-| files | search_content | windows | supported | 1 | agent-core bounded chunk read+std::regex | - |
-| files | replace | linux | supported | 1 | agent-core bounded chunk read and write | - |
-| files | replace | macos | supported | 1 | agent-core bounded chunk read and write | - |
-| files | replace | windows | supported | 1 | agent-core bounded chunk read and write | - |
-| files | write_content | linux | supported | 1 | agent-core bounded write | - |
-| files | write_content | macos | supported | 1 | agent-core bounded write | - |
-| files | write_content | windows | supported | 1 | agent-core bounded write | - |
-| files | append | linux | supported | 1 | agent-core bounded write | - |
-| files | append | macos | supported | 1 | agent-core bounded write | - |
-| files | append | windows | supported | 1 | agent-core bounded write | - |
-| files | delete_lines | linux | supported | 1 | agent-core bounded chunk read and write | - |
-| files | delete_lines | macos | supported | 1 | agent-core bounded chunk read and write | - |
-| files | delete_lines | windows | supported | 1 | agent-core bounded chunk read and write | - |
+| files | search_content | linux | supported | 1 | agent-core bounded chunk read+std::regex | the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused |
+| files | search_content | macos | supported | 1 | agent-core bounded chunk read+std::regex | the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused |
+| files | search_content | windows | supported | 1 | agent-core bounded chunk read+std::regex | the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a cloud placeholder or offline file are refused |
+| files | replace | linux | supported | 1 | agent-core bounded chunk read and write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | replace | macos | supported | 1 | agent-core bounded chunk read and write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | replace | windows | supported | 1 | agent-core bounded chunk read and write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | write_content | linux | supported | 1 | agent-core bounded write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | write_content | macos | supported | 1 | agent-core bounded write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | write_content | windows | supported | 1 | agent-core bounded write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | append | linux | supported | 1 | agent-core bounded write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | append | macos | supported | 1 | agent-core bounded write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | append | windows | supported | 1 | agent-core bounded write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | delete_lines | linux | supported | 1 | agent-core bounded chunk read and write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | delete_lines | macos | supported | 1 | agent-core bounded chunk read and write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
+| files | delete_lines | windows | supported | 1 | agent-core bounded chunk read and write | the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on Windows, off a fixed local drive) is refused |
 | filesystem_posture | mounts | linux | constrained | 1 | /proc/self/mountinfo + statvfs(3) | capacity columns are omitted for network filesystems (nfs/cifs/smb/ceph/afs and network FUSE mounts) because a statvfs against an unreachable server blocks the dispatch worker indefinitely; the mount itself is still listed |
 | filesystem_posture | mounts | macos | supported | 1 | getmntinfo(3) MNT_NOWAIT | - |
 | filesystem_posture | mounts | windows | constrained | 1 | FindFirstVolumeW + GetVolumeInformationW + GetDriveTypeW + GetDiskFreeSpaceExW | enumerates local volumes only; a mapped network drive is not a volume and is not listed, and no per-mount option string exists so that column reads '-' |
