@@ -4073,6 +4073,15 @@ own scale before relying on it.
   seconds (50 agents did in the runs above; thousands is unmeasured). The gateway asks for a listen
   backlog of 4096; raise `net.core.somaxconn` on the gateway host for fleets of 10000 or
   more, or the kernel caps it lower.
+- **CPU for new connections.** Each new TLS connection costs CPU, and a gateway with too little loses
+  agents. Measured on 2026-12-17 (synthetic agents, loopback): a gateway limited to one core was
+  restarted while about 1,100 other TLS connections a second were opened to it. Of its 3,000 agents
+  about 480 were back after two and a half minutes, commands to the others failed as not connected, and
+  all were back 204 s after the extra connections stopped. The second gateway and its agents were not
+  affected: a containment command reached 100 of them in 0.2 s. So give each gateway several cores, let
+  only the networks of your agents reach port 50051, and limit new connections for each source in front
+  of the gateway. To contain a device whose gateway is overloaded, write a quarantine record: the server
+  applies it when the device is connected again, while a direct command is not repeated.
 
 #### Origin counters
 
