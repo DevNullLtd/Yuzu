@@ -11,7 +11,6 @@
 #include "background_jobs.hpp" // YUZU_ASSERT_BACKGROUND_JOB
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
-#include "server_four_eyes_options.hpp" // the flag names in the refusal message
 
 namespace yuzu::server {
 

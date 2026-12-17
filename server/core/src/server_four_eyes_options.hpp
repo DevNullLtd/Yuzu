@@ -3,26 +3,22 @@
 /// @file server_four_eyes_options.hpp
 /// CLI/env registration for the four-eyes (two-person integrity) flags, ADR-1009 P1. Split out of
 /// `main.cpp` so `test_four_eyes_state.cpp` pins the names, env spellings and defaults (same
-/// shape as `server_gateway_peer_options.hpp`). The names appear in the boot refusal message
-/// (`four_eyes_state.cpp`) and in `docs/user-manual/four-eyes.md`.
+/// shape as `server_gateway_peer_options.hpp`). The name constants are declared in
+/// `four_eyes_state.hpp`, because the boot refusal message (`four_eyes_state.cpp`) names them and
+/// must not include this CLI11 header; they also appear in `docs/user-manual/four-eyes.md`.
 ///
 /// Both flags are bound to the `bool` itself, never to an `->each()` callback: CLI11 runs
 /// `each` for an environment value too, so `=0` or `=false` would switch it ON.
 
 #include <CLI/CLI.hpp>
 
-#include <string_view>
+#include <string>
 
 #include <yuzu/server/server.hpp>
 
-namespace yuzu::server {
+#include "four_eyes_state.hpp" // the flag name constants
 
-inline constexpr std::string_view kFourEyesMandatoryFlag = "--four-eyes-mandatory";
-inline constexpr std::string_view kFourEyesMandatoryEnv{"YUZU_FOUR_EYES_MANDATORY"};
-inline constexpr std::string_view kFourEyesAcknowledgeDisableFlag =
-    "--four-eyes-acknowledge-disable";
-inline constexpr std::string_view kFourEyesAcknowledgeDisableEnv{
-    "YUZU_FOUR_EYES_ACKNOWLEDGE_DISABLE"};
+namespace yuzu::server {
 
 inline void register_four_eyes_options(CLI::App& app, Config& cfg) {
     app.add_flag(std::string{kFourEyesMandatoryFlag}, cfg.four_eyes_mandatory,
