@@ -557,7 +557,7 @@ inline constexpr std::array<CommandCapability, 61> kPluginActionCatalogueB{{
     },
 
     // ── processes (agents/plugins/processes/src/processes_plugin.cpp) ─────
-    // 4 actions, all process-enumeration reads (list/hashed/tree/query) —
+    // 5 actions, all process-enumeration reads (list/hashed/tree/query/detail) —
     // never sends a signal or otherwise touches a process.
     {
         .plugin = "processes",
@@ -595,6 +595,17 @@ inline constexpr std::array<CommandCapability, 61> kPluginActionCatalogueB{{
     {
         .plugin = "processes",
         .action = "query",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "processes",
+        .action = "detail",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Inventory",
