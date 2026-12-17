@@ -2411,6 +2411,7 @@ TEST_CASE("fix coordinator: a refused rule that is then written is not later cal
 
 TEST_CASE("fix coordinator: a rule refused by a pass is named although another write finished",
           "[guardian][fix]") {
+    std::atomic<bool> passed{false}; // outlives the rig: a fixer thread sets it
     Rig rig;
     auto b = drift(rig, "b");
     b.key = "key2"; // its own thread, the same registry key
@@ -2424,7 +2425,6 @@ TEST_CASE("fix coordinator: a rule refused by a pass is named although another w
     rig.actions->set_hold(true);
     rig.send(drift(rig, "a"));
     REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
-    std::atomic<bool> passed{false};
     REQUIRE(rig.co->dispatcher()("key2", [&passed](const FixPreRead&) { passed = true; }));
     REQUIRE(yuzu::test::spin_until([&] { return passed.load(); })); // b refused behind a
     auto other = drift(rig, "c");
@@ -2497,6 +2497,7 @@ TEST_CASE("fix coordinator: a deadline on one key says nothing of a refusal on a
 
 TEST_CASE("fix coordinator: a refused offer overtaken by a new report is not offered again",
           "[guardian][fix]") {
+    std::atomic<bool> decided{false}; // outlives the rig: a fixer thread sets it
     Rig rig;
     auto c = drift(rig, "c");
     c.key = "key2"; // a second thread, to decide a drift while the policy thread is busy
@@ -2518,7 +2519,6 @@ TEST_CASE("fix coordinator: a refused offer overtaken by a new report is not off
     rig.ms->fetch_add(10'000);
     rig.co->wake_for_test();
     REQUIRE(yuzu::test::spin_until([&] { return rig.port->latched.load(); }));
-    std::atomic<bool> decided{false};
     REQUIRE(rig.co->dispatcher()("key2", [&](const FixPreRead&) {
         rig.feed({drift(rig, "b")}); // a new report is queued behind its drift record
         decided = true;
