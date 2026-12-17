@@ -370,8 +370,8 @@ handle_event([yuzu, gw, upstream, notify_coalesced], #{count := N}, _Meta, _Conf
 
 %% Guardian side-channel forwarding (the hold, yuzu_gw_upstream). `forward_accepted`
 %% counts a forward admitted to the hold table; every admitted forward ends as
-%% `forward_delivered`, `forward_returned` (reason ttl, attempts, poison, crashed: the agent
-%% will send it again) or `forward_lost` (reason rejected, no_custody: gone) or is still
+%% `forward_delivered`, `forward_returned` (reason ttl, attempts, poison, crashed: handed back to the agent,
+%% which can send it again only if it keeps its own copy, the agent half of this work) or `forward_lost` (reason rejected, no_custody: gone) or is still
 %% held, so accepted = delivered + returned + lost (those reasons) + held. A refusal at
 %% admission is counted too, but was never accepted: queue_full, bytes_full and
 %% agent_full, peer_full as `forward_returned`, too_large and unavailable as `forward_lost`. Which
@@ -467,8 +467,8 @@ handle_event([yuzu, gw, guardian, signal_unanswered], #{count := N}, _Meta, _Con
 
 %% An owed row the gateway deleted because it no longer belongs to a session: the agent had
 %% no session for 120 s (`absent'), or a signal or a session entering `streaming' found the
-%% row naming an older session (`stale_session'). The agent resends its own copy on a new
-%% session, so nothing is owed any more.
+%% row naming an older session (`stale_session'). An agent build that keeps its own copy
+%% resends it on a new session (the agent half of this work), so nothing is owed any more.
 handle_event([yuzu, gw, guardian, owed_dropped], #{count := N}, Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total,
                            [closed(maps:get(reason, Meta, unknown), guardian_owed_dropped_reasons())],
@@ -1141,9 +1141,9 @@ metric_specs() ->
         {counter, [
             {name, yuzu_gw_guardian_forward_returned_total},
             {labels, [reason]},
-            {help, "Guardian forwards the gateway gave up on that the agent will send "
-                   "again, by reason: ttl (held too long), attempts (8 counted failures: "
-                   "an answered error, a timeout or an unacknowledged answer, counted "
+            {help, "Guardian forwards the gateway gave up on and handed back to the agent, "
+                   "by reason: ttl (held too long), attempts (8 counted failures: "
+                   "an answered error other than UNAVAILABLE and RESOURCE_EXHAUSTED, a timeout or an unacknowledged answer, counted "
                    "while some upstream call was succeeding and either another agent's "
                    "forward was delivered after the entry's first failed try or no other "
                    "agent has a failing head), poison (the same eight counted failures "
@@ -1154,8 +1154,10 @@ metric_specs() ->
                    "ended an accepted forward; and queue_full, bytes_full, agent_full and peer_full "
                    "(one agent's entries or its share of the bytes; one source address's share "
                    "of the hold), refusals at "
-                   "admission that were never accepted. Only an agent that keeps its own "
-                   "copy sends the report again. Not a loss by itself"}]},
+                   "admission that were never accepted. A returned report is sent again "
+                   "only by an agent build that keeps its own copy of its recent reports; "
+                   "no released build does yet, so until one does a returned report is "
+                   "gone from the agent"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_lost_total},
             {labels, [reason]},
@@ -1186,8 +1188,9 @@ metric_specs() ->
             {labels, [signal]},
             {help, "Commands the gateway wrote to an agent's stream about the Guardian "
                    "reports it gave up on, by signal: hold (keep your own copy; sent when "
-                   "the agent is first owed a replay, then every 60 seconds, five times "
-                   "at most) and replay (send your copy again; sent when the server is "
+                   "the agent is first owed a replay, then every 60 seconds while it has "
+                   "not answered held; an agent that can be replayed at once is sent "
+                   "replay and no hold) and replay (send your copy again; sent when the server is "
                    "reachable and the hold has room). A sent signal is not an answered "
                    "one: the down channel has no acknowledgement"}]},
         {counter, [
@@ -1200,9 +1203,9 @@ metric_specs() ->
             {name, yuzu_gw_guardian_signal_not_sent_total},
             {labels, [reason]},
             {help, "Signals that were not written to an agent's stream, by reason: "
-                   "no_session (this node holds no live session for the agent) and "
-                   "not_streaming (the session was not yet or no longer streaming). The "
-                   "gateway sends again"}]},
+                   "not_streaming (the session was not yet or no longer streaming), which the "
+                   "gateway sends again, and no_session (this node holds no live session "
+                   "for the agent), which it does not: the row is deleted"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_replies_dropped_total},
             {labels, []},

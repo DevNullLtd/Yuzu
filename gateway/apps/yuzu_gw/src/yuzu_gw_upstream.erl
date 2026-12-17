@@ -124,7 +124,7 @@
 %%%   Counters: every end other than delivery is a give-up, counted by
 %%%   yuzu_gw_guardian:give_up/2 on the counter its reason has in the give-up table
 %%%   (yuzu_gw_guardian): `returned' (ttl, attempts, poison, crashed, and the refusals
-%%%   queue_full, bytes_full, agent_full, peer_full: the agent keeps its own copy and sends it again) or
+%%%   queue_full, bytes_full, agent_full, peer_full: handed back to the agent, which sends it again only if it keeps its own copy) or
 %%%   `lost' (rejected, too_large, unavailable). accepted (admitted) =
 %%%   delivered + held + the give-ups after acceptance (ttl, attempts, poison, crashed
 %%%   returned; rejected lost). A refused admission is counted too but was never accepted.

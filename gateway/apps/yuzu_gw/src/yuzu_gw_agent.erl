@@ -390,8 +390,8 @@ registering(internal, {register, ConnKey, Ack},
             %% The cross-node lookup group, joined here and not by the registry
             %% (yuzu_gw_registry's module doc).
             ok = yuzu_gw_registry:join_agent_group(AgentId),
-            %% A new session is a reconnect: the agent resends its own copy of what it
-            %% holds when its stream starts, so a row left by an earlier session of it
+            %% A new session is a reconnect: an agent build that keeps its own copy resends it
+            %% when its stream starts (the agent half of this work), so a row left by an earlier session of it
             %% (this node still owed it a replay) has no use (plan v2 3.2).
             drop_owed_row(AgentId),
             %% Recorded before the notice is cast: a successor of an owner

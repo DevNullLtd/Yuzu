@@ -1723,7 +1723,7 @@ client at start, except `upstream_call_timeout_ms` and `upstream_rpc_timeout_ms`
 | `guardian_hold_max` | 250000 | 1000 to 1000000 | Guardian events the hold keeps for the whole node. Read once at start (a change needs a restart). See "Guardian forward hold" |
 | `guardian_hold_max_bytes` | 256 MiB, clamped to 0.15 of the memory limit when unset, never below 8 MiB | 8 MiB to 1 GiB | Encoded bytes of Guardian frames the hold keeps; also sets each agent's byte share (1/16, at least 1 MiB). A value below 8 MiB is raised to 8 MiB, with a warning that names the key, the value and the minimum (on any memory limit: it is not replaced by the default). Read once at start. See "Guardian forward hold", "Memory" |
 | `guardian_hold_max_per_agent` | 512 | 384 to 10000 | Guardian events the hold keeps for one agent. 384 is one replay tail: a lower value cannot admit a whole replay and is raised to 384 at start (a warning names the key, the value and the tail). Read once at start |
-| `guardian_hold_ttl_ms` | 600000 | 10000 to 600000 | How long a held Guardian event waits before it is lost as `ttl`. Read once at start |
+| `guardian_hold_ttl_ms` | 600000 | 10000 to 600000 | How long a held Guardian event waits before it is returned as `ttl` (`yuzu_gw_guardian_forward_returned_total{reason="ttl"}`). Read once at start |
 | `guardian_forward_max_inflight` | 50 | 1 to 50 | Guardian forwards in flight at most (it can only lower the limit). Read once at start |
 | `notify_unacked_retry_base_ms` | 1000 | 10 to 60000 | The first backoff before a notification the server refused (`acknowledged=false`) is sent again; each later delay is a random value between this and three times the previous delay, capped at `notify_unacked_retry_max_ms` (the normal phase; a `CONNECTED` in the slow phase waits `notify_unacked_slow_max_ms` instead, see below). See "When the server does not record a notification". Read once at start |
 | `notify_unacked_retry_max_ms` | 60000 | 100 to 3600000 (raised to the base when below it) | The longest backoff between resends of a refused notification in the normal phase: once the server accepts again, every refused notification still in that phase is sent within about this long. A `CONNECTED` already in the slow phase (refused continuously for `notify_unacked_slow_after_ms`, 15 minutes by default) is sent within `notify_unacked_slow_max_ms` instead (600 s by default). Read once at start |
@@ -2682,8 +2682,8 @@ read "What can still be lost" below before you rely on it.
   step). A row of an agent whose last
   replay was confirmed complete (state `settled`) is kept as that backoff memory and deleted 30 minutes
   after the replay; a row that is owed or has a replay out is never deleted for being old. A row also ends with the
-  agent's session: when its own session ends, or the agent registers again on a new connection (it
-  sends its own copy then, so there is nothing left to ask), the row is deleted. A row whose agent
+  agent's session: when its own session ends, or the agent registers again on a new connection (an agent
+  build that keeps its own copy sends it then, so there is nothing left to ask), the row is deleted. A row whose agent
   has had no session on this node for 120 seconds, unbroken, is deleted by the signal tick and
   counted in `yuzu_gw_guardian_owed_dropped_total{reason="absent"}`. The clock is checked when a
   signal is due for the row, so it can end a little later than 120 seconds. So
@@ -2791,8 +2791,9 @@ read "What can still be lost" below before you rely on it.
   server that stores a forward must answer `acknowledged=true`.
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a stream limit). After 8 tries that ended in a
-  timeout, an `acknowledged=false` answer, or an error status other than `INVALID_ARGUMENT` (for example
-  `INTERNAL`), the event ends instead of holding its agent's queue until the TTL, in a minute or two at the
+  timeout, an `acknowledged=false` answer, or an error status other than `INVALID_ARGUMENT`, `UNAVAILABLE` and
+  `RESOURCE_EXHAUSTED` (for example `INTERNAL`; those two, like a refused or lost connection, count nothing and
+  are held to the TTL), the event ends instead of holding its agent's queue until the TTL, in a minute or two at the
   default timeout, and which counter it lands on depends on the evidence. If every counted try after
   the first had another agent's Guardian forward delivered after this event's first failed try, the
   report itself looks like the problem and it ends as `returned{reason="poison"}`: the agent is
@@ -2975,6 +2976,55 @@ lists which is which). The old
 `yuzu_gw_guardian_owed_agents` and `yuzu_gw_guardian_owed_oldest_age_seconds` now fall as agents are
 asked and answer, so a rule on the oldest age is meaningful, but a short rise at every server outage is
 normal, and no alert ships for any of these series yet.
+
+#### Sizing and recovery time (estimates)
+
+How fast the gateway can take the reports back is set by how many replays may be out at once. A
+replay reserves a full tail (384 entries, 768 KiB), and the hold plus its reservations stays under
+half of the byte budget, so the number of replays out at once is `(guardian_hold_max_bytes / 2) /
+768 KiB`, rounded down. One source address (every agent behind one proxy is one address) may also
+take only `guardian_hold_peer_divisor` of the hold (a quarter by default), which halves the second
+column when all the agents share an address. The times below divide the fleet by a rate of
+`slots / 5 s`, where 5 s is the time one replay is out, taken from the one measurement there is
+(about 33 agents a second at 256 MiB, 170 slots). **These are estimates, not promises.** The
+measurement predates the per-address share and the release of a reservation on the agent's `done`,
+and it measured the gateway, not the server's ingest of 25,000 times a full tail. Measure your own
+fleet before relying on them.
+
+| `guardian_hold_max_bytes` | replays out at once | agents a second | 5,000 agents | 25,000 agents |
+|---|---|---|---|---|
+| 8 MiB (the floor) | 5 | about 1 | about 80 minutes | about 7 hours |
+| 64 MiB | 42 | about 8 | about 10 minutes | about 50 minutes |
+| 256 MiB (the default) | 170 | about 33 | about 2.5 minutes | about 13 minutes |
+| 1 GiB (the ceiling) | 682 | about 130 | about 40 seconds | about 3 minutes |
+
+The per-address share is never below two tails (768 entries, 1.5 MiB), so one address can always
+have two replays out at once.
+
+#### A missing drift report
+
+A Guardian drift report that never reached the server leaves a hole in the history of one device:
+the device drifted and the server was never told. Work from the counters, in this order.
+
+1. **Was the report ever held?** `yuzu_gw_guardian_forward_accepted_total` counts the reports the
+   gateway admitted. A report the agent sent that was never accepted was refused at admission:
+   look at the `reason` of `yuzu_gw_guardian_forward_returned_total` and `..._lost_total` for
+   `queue_full`, `bytes_full`, `agent_full`, `peer_full`, `too_large`, `unavailable`.
+2. **Did it end after acceptance?** Compare the same two counters for `ttl`, `attempts`, `poison`,
+   `crashed` (returned) and `rejected`, `no_custody` (lost). A `lost` reason means the report is
+   gone for good. A `returned` reason hands it back to the agent: it comes back only if the agent
+   build keeps its own copy, and no released build does yet, so until one does read it as a loss.
+3. **Is the device owed?** `yuzu_gw_guardian_owed_agents` counts the agents the gateway owes a
+   replay, `yuzu_gw_guardian_owed_unanswered_agents` those that went three replays without
+   answering, and `yuzu_gw_guardian_no_custody_agents` those that answered a signal with a failure
+   (they keep no copy: nothing to ask). `yuzu_gw_guardian_replay_gate{reason}` says why replays are
+   held back (anything but `open`).
+4. **Is the gateway the right place to look?** A report the agent never sent, or sent while it had
+   no session, is invisible to all of the above. `yuzu_gw_guardian_sessions_without_peer_key` counts
+   sessions the per-address share does not bound.
+5. **Still nothing?** The report was accepted and delivered (`..._delivered_total`): "delivered"
+   means the server answered `acknowledged=true`, not that it stored the event, so continue on the
+   server.
 
 ### TLS posture (M1)
 

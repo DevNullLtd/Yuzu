@@ -35,8 +35,8 @@
 -export_type([reason/0, counter/0, disposition/0]).
 
 %% Every reason the gateway gives up on a Guardian forward, and what each one means
-%% (plan 3.1, "the give-up table"). `returned' says the agent will send the report
-%% again, because it keeps its own copy and the gateway asks for it; `lost' says the
+%% (plan 3.1, "the give-up table"). `returned' says the report is handed back to the agent,
+%% which can send it again only if it keeps its own copy (the agent half of this work); `lost' says the
 %% report is gone. `owed' says the agent is marked as owed a replay. `after_acceptance'
 %% separates the two ends a forward can have: refused at admission (never counted
 %% accepted) or retired after it was accepted. This is the ONE place the three facts
@@ -150,7 +150,7 @@ disposition(Reason) ->
 -spec reasons() -> [reason()].
 reasons() -> [R || {R, _, _, _} <- ?GIVE_UPS].
 
-%% @doc The reasons of the `returned' counter: the agent will send the report again.
+%% @doc The reasons of the `returned' counter: the report is handed back to the agent.
 -spec returned_reasons() -> [reason()].
 returned_reasons() -> [R || {R, returned, _, _} <- ?GIVE_UPS].
 

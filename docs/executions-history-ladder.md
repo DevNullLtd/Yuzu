@@ -256,6 +256,12 @@ event and leave an orphan `agent_exec_status` row that the executions drawer /
   `query_by_execution`; there is no `ExecutionTracker` row, and `FileSearchJobStore` is the job's
   completion authority, deliberately outside this ladder.
 
+**`gwg-` is reserved and is not on that list.** It is the command-id prefix of the two fixed
+commands the Erlang gateway sends its own agents (`__guard__` `hold` and `replay`), minted only by
+`yuzu_gw_guardian_signal:command/2`. It is gateway-minted, never server-minted: a reply carrying it
+is dropped in the gateway's session and never reaches the server, so no server code sees it and
+none may mint it. A server-side prefix must not start with `gwg-`.
+
 All ids are **server-minted, never caller-supplied** into `notify_exec_tracker`,
 and their namespaces are disjoint from real tracker ids (32-hex, no prefix), so a
 caller cannot collide a real execution into the skip. **Any new correlation-id

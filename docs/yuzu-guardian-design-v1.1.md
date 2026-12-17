@@ -1087,6 +1087,20 @@ Server → Agent:  CommandRequest  { plugin: "__guard__", action: "get_status" }
 Agent → Server:  CommandResponse { plugin: "__guard__", action: "status", output: "<GuaranteedStateStatus>" }
 ```
 
+The gateway also ORIGINATES two commands to its own connected agents; the server never sees them
+(gateway plan v3, `docs/user-manual/gateway.md` "The hold and replay signals"):
+
+```
+Gateway → Agent: CommandRequest  { plugin: "__guard__", action: "hold" }     command_id "gwg-<16 hex>", no params
+Gateway → Agent: CommandRequest  { plugin: "__guard__", action: "replay" }   command_id "gwg-<16 hex>", no params
+Agent → Gateway: CommandResponse { command_id: "gwg-...", status: SUCCESS, output: "held" | "done" | "busy" }
+```
+
+`hold` asks the agent to keep its copy of its recent reports; `replay` asks it to send that copy
+again (a tail of at most 384 entries and 768 KiB). The answers are read by the gateway's session
+and dropped, never forwarded. An agent build that does not know the actions answers FAILURE
+("unknown __guard__ action"); the gateway then records the agent as keeping no copy.
+
 ---
 
 ## 8. Agent implementation
@@ -3114,6 +3128,23 @@ Guardian ladder must check these.
   through this same gate-and-substitute shape — never append a second,
   parallel "also emit compliant" event alongside a health report, which
   reopens the exact false-green window this PR closed.
+
+- **The gateway originates exactly two agent commands, and keeps a copy contract with the agent
+  (gateway plan v3).** `hold` and `replay` of the `__guard__` plugin, parameterless, built only by
+  `yuzu_gw_guardian_signal:command/2` (two clauses; a third command or any parameter is a security
+  decision, not an edit), sent only to an agent with a live session on that gateway node, addressed by
+  the gateway-asserted agent id, and never because of an upstream answer or a request value. The `gwg-`
+  command-id prefix is minted only there; a reply carrying it is dropped in the gateway's session
+  (`is_signal_reply/1`), never forwarded and never an orphan. The agent half is a copy of its recent
+  reports: at most 384 entries and 768 KiB (`yuzu_gw_guardian_constants:tail_entries/0` and
+  `tail_bytes/0`), trimmed no sooner than the gateway's hold gives a report up (the hold's default TTL
+  is 10 minutes and the agent's trim age is 15, so a report is never trimmed before the hold gave it
+  up). The two sides are two code bases, so each writes the same numbers out as literals in its own
+  test (`yuzu_gw_guardian_constants_tests` here, the agent's twin with the agent half): a change to one
+  side fails its own test. The gateway's replay gate and per-agent reservation bound what comes back
+  (the hold plus the reservations stays under half of its limits), so signals cannot fill the hold.
+
+---
 
 ## 25. Lifecycle-audit journal (ADR-0021 Stage 2, item 7)
 
