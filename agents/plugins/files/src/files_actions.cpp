@@ -1110,6 +1110,17 @@ bool has_nested_quantifiers(std::string_view pattern) {
 //     (final #else) — UNSUPPORTED.
 namespace {
 
+// What the content and write actions refuse, on every OS: stated on each leg that uses them.
+constexpr const char* kReadLimits =
+    "the path is taken as written and no link is followed; a file on a network, FUSE or pseudo filesystem and a "
+    "cloud placeholder or offline file are refused";
+constexpr const char* kChangeLimits =
+    "the path is taken as written and no link is followed; a target on a network, FUSE or pseudo filesystem (on "
+    "Windows, off a fixed local drive) is refused";
+constexpr const char* kTempLimits =
+    "no link is followed below a given directory; a directory on a network, FUSE or pseudo filesystem (on Windows, "
+    "off a fixed local drive) is refused";
+
 constexpr YuzuActionDescriptor kActionDescriptors[] = {
     {
         "exists",
@@ -1125,27 +1136,27 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         "file_hash",
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", kReadLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", kReadLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", kReadLimits},
     },
     {
         "create_temp",
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kTempLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kTempLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kTempLimits},
     },
     {
         "create_temp_dir",
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kTempLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kTempLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kTempLimits},
     },
     {
         "read",
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", kReadLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", kReadLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read", kReadLimits},
     },
     {
         "get_acl",
@@ -1167,33 +1178,33 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         "search_content",
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read+std::regex", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read+std::regex", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read+std::regex", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read+std::regex", kReadLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read+std::regex", kReadLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read+std::regex", kReadLimits},
     },
     {
         "replace",
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", kChangeLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", kChangeLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", kChangeLimits},
     },
     {
         "write_content",
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kChangeLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kChangeLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kChangeLimits},
     },
     {
         "append",
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kChangeLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kChangeLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", kChangeLimits},
     },
     {
         "delete_lines",
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", kChangeLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", kChangeLimits},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", kChangeLimits},
     },
 };
 static_assert(std::size(kActionDescriptors) == yuzu::filesystem::kFileActionCount);
