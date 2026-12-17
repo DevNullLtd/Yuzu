@@ -20,7 +20,9 @@ supplying it again. A `Write` holder can widen the allowed definitions of a conn
 holds a credential.
 
 A service-scoped API token is refused. An MCP-tier token can read over REST or MCP and is refused
-`403` on every write.
+`403` on every write. **Over REST an MCP-tier token gets the fuller view** (path prefix, header name,
+`has_credential`, `revision`), not the narrower MCP projection; neither carries a secret or a user
+name. This is accepted: the read is gated by the same permission as the MCP tools.
 
 ## REST
 
@@ -137,5 +139,8 @@ call writes its `mcp.<tool>` row.
 - The host check at write time is advisory, as above.
 - No MCP create or replace, and API tokens skip MFA.
 - No test call, and nothing sends a request.
-- The request body the HTTP library holds, and copies the JSON parser makes while reading it, are
-  not wiped from memory.
+- **The plaintext credential stays in memory after a write.** A create or replace body arrives as
+  the HTTP library's request buffer, which the server does not wipe, and the JSON parser may have
+  copied it while reading. The server copies the user name and secret into wiping buffers and zeroes
+  the parsed `credential` strings, but cannot wipe the library's buffer. Anyone who can read this
+  process's memory can read a credential written recently.

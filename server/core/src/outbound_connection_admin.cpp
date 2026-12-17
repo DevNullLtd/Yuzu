@@ -1,13 +1,20 @@
 #include "outbound_connection_admin.hpp"
 
-#include <yuzu/secure_zero.hpp>
-
 #include <algorithm>
+#include <cstdint>
+#include <expected>
+#include <initializer_list>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <set>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+
+#include <yuzu/secure_zero.hpp>
 
 #include "bounded_resolver.hpp"
 #include "outbound_destination_guard.hpp"
@@ -54,6 +61,9 @@ struct WipeCredential {
     }
 };
 
+/// A wiping copy of `text`. The cast views the string's `char` storage as `uint8_t` (both may alias
+/// any object) for the length of the call only: SecureBuffer copies the bytes before this returns,
+/// so nothing keeps a pointer into `text`. The caller's string is not wiped here.
 [[nodiscard]] SecureBuffer buffer_of(const std::string& text) {
     return SecureBuffer{std::span{reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}};
 }

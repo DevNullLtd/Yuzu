@@ -6,20 +6,21 @@
 
 #include "mcp_tool_registry.hpp"
 
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+#include <nlohmann/json.hpp>
+
 #include "mcp_jsonrpc.hpp"      // kInvalidParams, kInternalError, kTierDenied, success_response
 #include "mcp_policy.hpp"       // tier_allows
 #include "mcp_retry.hpp"        // kMcpStoreFaultRetryMs
 #include "mcp_tool_deps.hpp"    // ToolDeps (provider closures)
 #include "mcp_tool_helpers.hpp" // answer, answer_unwired, dump_replace
 #include "outbound_connection_admin.hpp" // connection_projection, refusal_of
-
-#include <nlohmann/json.hpp>
-
-#include <cstdint>
-#include <limits>
-#include <optional>
-#include <span>
-#include <string>
 
 namespace yuzu::server::mcp {
 namespace {

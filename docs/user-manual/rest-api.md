@@ -14276,7 +14276,7 @@ These endpoints drive the **Settings → Security and sign-in → Two-factor sig
 **`POST /api/settings/mfa/recovery-codes`** — Regenerate the 10 recovery codes.
 
 - **Permission:** Admin only. The route does not itself check that the account has an enrolled factor: for an account with no MFA enrolled it writes a set of 10 codes that no sign-in can redeem (redeeming a recovery code requires an enrolled factor).
-- **Step-up:** one of the 43 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
+- **Step-up:** one of the 48 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
 - **Effect:** Atomic DELETE + 10×INSERT inside a Postgres transaction, serialized on the caller's `auth.users` row (`SELECT … FOR UPDATE`) so two concurrent regenerations cannot interleave (#3779). All prior codes (consumed and unconsumed) are invalidated. If the account has been deactivated, the codes are **not** reissued and the request fails.
 - **Response (200):** HTML fragment with the fresh 10 codes as a one-time reveal. Same `Cache-Control: no-store` headers.
 - **Response (409):** the account's factor changed after the step-up check admitted the request (compared under the account's row lock, in the same transaction as the write). Nothing was regenerated and the committed code set is untouched; the fragment asks the user to reload, and the session is not ended. Counted `yuzu_auth_mfa_factor_changed_total{route="recovery_codes"}`.
@@ -14286,7 +14286,7 @@ These endpoints drive the **Settings → Security and sign-in → Two-factor sig
 **`POST /api/settings/mfa/disable`** — Clear MFA state for the logged-in admin.
 
 - **Permission:** Admin only.
-- **Step-up:** one of the 43 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
+- **Step-up:** one of the 48 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
 - **Effect:** ONE Postgres transaction (`MfaDisableOwner`, #6079) serialised on the caller's `auth.users` row (`SELECT ... FOR UPDATE`), where the factor generation the step-up check admitted is compared (a different value is the `409` below and clears nothing). In that one transaction: UPDATE users (clears `mfa_totp_secret`, `mfa_enrolled_at`; stamps `mfa_disabled_at`), DELETE `mfa_recovery_codes`, DELETE every durable session of the account (with the session write-generation bump) and INSERT the outcome audit row. They all commit or all roll back. **Self-target guard (PR 3):** while `--mfa-enforcement` protects the caller's role (`required` → all roles; `admin-only` → admins), the disable is refused - the operator cannot strip the MFA that policy requires of them. After a successful disable every session of the account is ended, the caller's included, because any of them may hold an MFA proof made under the factor just cleared. API tokens are not ended.
 - **Response (200):** on success an empty body with the `yuzu_session` cookie cleared and `HX-Redirect: /home` (the same exit as logout; the user signs in again). When the self-target guard fires, the unchanged "Enabled" fragment with an inline "MFA is required by policy" message. This route has no REST v1 or MCP twin yet (ledgered exception #6325, `scripts/ci/api-parity/auth-mfa.json`): the self-target-guard refusal is HTTP 200 `text/html` with no machine-readable marker, so an automated caller must read the audit row to tell it from success. There is no longer a cleared-but-sessions-live outcome: a clear whose sessions cannot be ended rolls back whole (see the `503` below for the one lost-COMMIT exception). **Cancel setup** on an enrolment that was never verified clears no usable factor, so it ends no session and does not redirect: the not-enrolled fragment is returned.
 - **Response (409):** the account's factor changed after the step-up check admitted the request (an enrolled account was re-enrolled, or an un-enrolled one finished enrolling, so a cancel cannot strip a factor that did not exist when it was requested). Nothing was cleared and no session was ended; the fragment asks the user to reload. Counted `yuzu_auth_mfa_factor_changed_total{route="disable"}`.
@@ -14597,6 +14597,10 @@ audit are in [Outbound connections](outbound-connections.md). Nothing sends a re
 List every connection (at most 1000, not paged). **Permission:** `OutboundConnection:Read`.
 `data` is `{connections, total}`; each entry has the fields of the response below. Not audited.
 
+#### `GET /api/v1/outbound/connections/{id}`
+
+One connection. **Permission:** `OutboundConnection:Read`. Not audited.
+
 #### `POST /api/v1/outbound/connections`
 
 Create a connection (`201`, `Location`). **Permission:** `OutboundConnection:Write`, MFA step-up.
@@ -14621,10 +14625,6 @@ MFA step-up.
 
 Clear the pause flag. No body; send `Content-Length: 0`. **Permission:** `OutboundConnection:Write`,
 MFA step-up.
-
-#### `GET /api/v1/outbound/connections/{id}`
-
-One connection. **Permission:** `OutboundConnection:Read`. Not audited.
 
 **Response:**
 

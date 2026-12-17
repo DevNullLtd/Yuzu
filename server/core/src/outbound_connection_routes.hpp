@@ -21,18 +21,17 @@
 ///
 /// Every response is `Cache-Control: no-store, private`. Errors are the A4 envelope.
 
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+#include <httplib.h>
 #include <yuzu/server/auth.hpp>
 
 #include "audited_write.hpp" // WriteGate
 #include "http_route_sink.hpp"
 #include "outbound_connection_admin.hpp"
-
-#include <httplib.h>
-
-#include <functional>
-#include <memory>
-#include <optional>
-#include <string>
 
 namespace yuzu::server {
 

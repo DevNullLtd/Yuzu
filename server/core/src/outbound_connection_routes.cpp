@@ -4,20 +4,22 @@
 
 #include "outbound_connection_routes.hpp"
 
+#include <charconv>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include <nlohmann/json.hpp>
+
 #include "body_cap_policy.hpp" // the pre-routing twin of kConnectionBodyMaxBytes
 #include "outbound_connection_store.hpp"
 #include "outbound_pack.hpp"
 #include "rest_a4_envelope_http.hpp"
 #include "rest_admin_session_denials.hpp"
 #include "rest_audit.hpp"
-
-#include <nlohmann/json.hpp>
-
-#include <charconv>
-#include <cstdint>
-#include <string>
-#include <string_view>
-#include <utility>
 
 namespace yuzu::server {
 
@@ -78,12 +80,21 @@ void store_error(httplib::Response& res, ob::ConnectionError error) {
     rest_error(res, r.status, r.message, r.retryable, r.remediation);
 }
 
+/// The id a path names, or nullopt for digits that do not fit.
 std::optional<std::int64_t> parse_id(std::string_view digits) {
     std::int64_t id = 0;
     const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), id);
     if (ec != std::errc{} || end != digits.data() + digits.size())
         return std::nullopt;
     return id;
+}
+
+/// The audit target of a request that names a connection by path: the id as the store has it, so
+/// `/connections/007/pause` and `/connections/7/pause` leave the same target, and a fixed token for
+/// digits that are no id, so a long path never becomes an audit value.
+std::string audit_target(std::string_view digits) {
+    const auto id = parse_id(digits);
+    return id ? std::to_string(*id) : std::string{"invalid-id"};
 }
 
 ob::CredentialChange snapshot_credential(const ob::ConnectionSpec& spec) {
@@ -180,6 +191,9 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             rest_error(res, 413, "request body too large");
             return std::nullopt;
         }
+        // Known residual: `req.body` is the HTTP library's buffer and holds the plaintext credential
+        // until the request ends. It is not wiped here (the library owns it), and the parser may
+        // have copied it. parse_connection_body zeroes the parsed credential strings it builds.
         auto parsed = ob::parse_connection_body(req.body, mode);
         if (!parsed) {
             refuse(req, res, action, target, "bad_body", {}, 400, parsed.error().message, true,
@@ -256,7 +270,7 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
         auto current = deps_.store->get(*id);
         if (!current) {
-            refuse_error(req, res, action, raw, current.error());
+            refuse_error(req, res, action, audit_target(raw), current.error());
             return std::nullopt;
         }
         return std::move(*current);
@@ -334,7 +348,8 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
              [this, write_gate, store_ready, read_body, target_of, host_admitted, refuse_error,
               succeed, reread](const httplib::Request& req, httplib::Response& res) {
                  const std::string raw = req.matches[1].str();
-                 const auto session = write_gate(req, res, kUpdate, raw);
+                 const std::string target = audit_target(raw);
+                 const auto session = write_gate(req, res, kUpdate, target);
                  if (!session)
                      return;
                  if (deps_.step_up_fn &&
@@ -342,7 +357,7 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      return;
                  if (!store_ready(res))
                      return;
-                 const auto body = read_body(req, res, kUpdate, raw, ob::BodyMode::Replace);
+                 const auto body = read_body(req, res, kUpdate, target, ob::BodyMode::Replace);
                  if (!body)
                      return;
                  const auto current = target_of(req, res, kUpdate, raw);
@@ -351,7 +366,7 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // An unchanged host is not looked up again, so a name service outage blocks no
                  // replace that keeps it.
                  if (body->spec.host != current->spec.host &&
-                     !host_admitted(req, res, kUpdate, raw, body->spec))
+                     !host_admitted(req, res, kUpdate, target, body->spec))
                      return;
                  std::optional<ob::CredentialInput> credential;
                  if (body->credential)
@@ -361,15 +376,15 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  const auto detail_text = ob::connection_audit_detail(
                      detail::ensure_correlation_id(res), body->spec, change, &current->spec);
                  if (!detail::audit_attempted(deps_.audit_fn, req, res, kUpdate.verb, kTargetType,
-                                              raw, detail_text))
+                                              target, detail_text))
                      return;
                  const auto done =
                      deps_.store->update(current->id, body->revision, body->spec, credential);
                  if (!done) {
-                     refuse_error(req, res, kUpdate, raw, done.error(), body->spec.slug);
+                     refuse_error(req, res, kUpdate, target, done.error(), body->spec.slug);
                      return;
                  }
-                 succeed(req, res, kUpdate, raw, detail_text, 200, reread(current->id));
+                 succeed(req, res, kUpdate, target, detail_text, 200, reread(current->id));
              });
 
     sink.Delete(R"(/api/v1/outbound/connections/([0-9]+))", [this, write_gate, store_ready,
@@ -377,7 +392,8 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                              succeed](const httplib::Request& req,
                                                                       httplib::Response& res) {
         const std::string raw = req.matches[1].str();
-        const auto session = write_gate(req, res, kDelete, raw);
+        const std::string target = audit_target(raw);
+        const auto session = write_gate(req, res, kDelete, target);
         if (!session)
             return;
         if (deps_.step_up_fn &&
@@ -390,15 +406,15 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             return;
         const auto detail_text = ob::connection_audit_detail(
             detail::ensure_correlation_id(res), current->spec, snapshot_credential(current->spec));
-        if (!detail::audit_attempted(deps_.audit_fn, req, res, kDelete.verb, kTargetType, raw,
+        if (!detail::audit_attempted(deps_.audit_fn, req, res, kDelete.verb, kTargetType, target,
                                      detail_text))
             return;
         const auto done = deps_.store->remove(current->id);
         if (!done) {
-            refuse_error(req, res, kDelete, raw, done.error(), current->spec.slug);
+            refuse_error(req, res, kDelete, target, done.error(), current->spec.slug);
             return;
         }
-        succeed(req, res, kDelete, raw, detail_text, 200,
+        succeed(req, res, kDelete, target, detail_text, 200,
                 json{{"id", current->id}, {"removed", true}});
     });
 
@@ -408,26 +424,28 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                            reread](const httplib::Request& req, httplib::Response& res,
                                    const Action& action, bool paused) {
         const std::string raw = req.matches[1].str();
+        const std::string target = audit_target(raw);
         const auto current = target_of(req, res, action, raw);
         if (!current)
             return;
         const auto detail_text = ob::connection_audit_detail(
             detail::ensure_correlation_id(res), current->spec, snapshot_credential(current->spec));
-        if (!detail::audit_attempted(deps_.audit_fn, req, res, action.verb, kTargetType, raw,
+        if (!detail::audit_attempted(deps_.audit_fn, req, res, action.verb, kTargetType, target,
                                      detail_text))
             return;
         const auto done = deps_.store->set_paused(current->id, paused);
         if (!done) {
-            refuse_error(req, res, action, raw, done.error(), current->spec.slug);
+            refuse_error(req, res, action, target, done.error(), current->spec.slug);
             return;
         }
-        succeed(req, res, action, raw, detail_text, 200, reread(current->id));
+        succeed(req, res, action, target, detail_text, 200, reread(current->id));
     };
 
     sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/pause)",
               [this, write_gate, store_ready, set_flag](const httplib::Request& req,
                                                         httplib::Response& res) {
-                  const auto session = write_gate(req, res, kPause, req.matches[1].str());
+                  const auto session =
+                      write_gate(req, res, kPause, audit_target(req.matches[1].str()));
                   if (!session)
                       return;
                   if (deps_.step_up_fn &&
@@ -440,7 +458,8 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/resume)",
               [this, write_gate, store_ready, set_flag](const httplib::Request& req,
                                                         httplib::Response& res) {
-                  const auto session = write_gate(req, res, kResume, req.matches[1].str());
+                  const auto session =
+                      write_gate(req, res, kResume, audit_target(req.matches[1].str()));
                   if (!session)
                       return;
                   if (deps_.step_up_fn &&

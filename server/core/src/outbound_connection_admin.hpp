@@ -11,8 +11,6 @@
 /// of the parsed `credential` object are zeroed. The request body the HTTP library holds, and any
 /// copy the JSON parser made while reading it, are not wiped.
 
-#include <nlohmann/json.hpp>
-
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +19,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+
+#include <nlohmann/json.hpp>
 
 #include "outbound_connection.hpp"
 #include "secure_buffer.hpp"
