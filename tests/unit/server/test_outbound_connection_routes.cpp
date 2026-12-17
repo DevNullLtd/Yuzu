@@ -658,6 +658,59 @@ TEST_CASE("outbound connection routes[pg]: unknown ids, taken slug and stale rev
     CHECK(h.stored(id).spec.slug == "records");
 }
 
+TEST_CASE(
+    "outbound connection routes[pg]: every audit row names the stored id, not the path's digits",
+    "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body());
+    const std::string padded = "/00" + std::to_string(id) + "/";
+    const std::string target = std::to_string(id);
+    const auto only_target = [&](const std::string& action) {
+        std::size_t n = 0;
+        for (const auto& row : h.audit) {
+            if (row.action != action)
+                continue;
+            ++n;
+            INFO(action << " " << row.result);
+            CHECK(row.target_id == target);
+        }
+        CHECK(n >= 2); // an attempted row and an outcome row
+    };
+    const std::string base = std::string{kBase} + padded.substr(0, padded.size() - 1);
+
+    h.audit.clear();
+    CHECK(h.call("POST", base + "/pause")->status == 200);
+    only_target("outbound.connection.pause");
+    h.audit.clear();
+    CHECK(h.call("POST", base + "/resume")->status == 200);
+    only_target("outbound.connection.resume");
+    h.audit.clear();
+    CHECK(h.call("PUT", base, replace_body(h.stored(id)).dump())->status == 200);
+    only_target("outbound.connection.update");
+    // A refusal before the connection is read (a bad body) names the same target.
+    h.audit.clear();
+    CHECK(h.call("PUT", base, "{}")->status == 400);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].target_id == target);
+    h.audit.clear();
+    CHECK(h.call("DELETE", base)->status == 200);
+    only_target("outbound.connection.delete");
+
+    // Digits that are no id never become an audit value; an MCP-tier refusal uses the same rule.
+    h.audit.clear();
+    const std::string huge(60, '9');
+    CHECK(h.call("POST", std::string{kBase} + "/" + huge + "/pause")->status == 404);
+    h.mcp_tier = "supervised";
+    h.auth_source = "mcp_token";
+    CHECK(h.call("DELETE", std::string{kBase} + "/" + huge)->status == 403);
+    REQUIRE(h.audit.size() == 2);
+    for (const auto& row : h.audit) {
+        INFO(row.line());
+        CHECK(row.target_id == "invalid-id");
+    }
+}
+
 TEST_CASE("outbound connection routes[pg]: replace keeps the credential or demands it",
           "[pg][outbound_connection_routes]") {
     Harness h;
