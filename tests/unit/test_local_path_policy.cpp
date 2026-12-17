@@ -1628,8 +1628,8 @@ bool make_oversize_sleep(const fs::path& dest) {
 
 } // namespace
 
-// One dispatch per action (procfetch, list_hashed, list_tree): each is a whole-box hash, so the
-// ordinary and the oversize child share it rather than paying for a second walk.
+// One dispatch: it is a whole-box hash, so the ordinary and the oversize child share it rather than
+// paying for a second walk.
 TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and one over the 512 MiB cap reads hash_unavailable:too_large",
           "[shared][local_path][procfetch]") {
     if (find_plugin("procfetch").empty())
@@ -1686,24 +1686,38 @@ TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image thro
     }
     const std::string want = file_sha256(exe.c_str());
     yuzu::agent::LocalDispatcher dispatcher;
-    const auto hashed = dispatcher.run(plugin.descriptor, "list_hashed");
-    CHECK(hashed.rc == 0);
+    // The value assertions dispatch with the child's pid as the filter: one image is hashed, so the
+    // result does not depend on how many processes the host runs or on the action's hash budget.
+    const auto rows_of = [&](const char* action, pid_t pid) {
+        const std::string value = std::to_string(pid);
+        const std::vector<YuzuParam> params{{"pid", value.c_str()}};
+        auto result = dispatcher.run(plugin.descriptor, action, params);
+        CHECK(result.rc == 0);
+        return std::move(result.captured);
+    };
+    const std::string hashed = rows_of("list_hashed", child.pid());
     // proc|pid|ppid|name|sha256|path
-    const auto tree = dispatcher.run(plugin.descriptor, "list_tree");
-    CHECK(tree.rc == 0);
+    const std::string tree = rows_of("list_tree", child.pid());
     REQUIRE(child.exec_done(exe)); // still running after both dispatches: no row is a zombie's
-    const std::string sha256 = processes_sha256_of(hashed.captured, child.pid());
+    const std::string sha256 = processes_sha256_of(hashed, child.pid());
     CHECK(is_lower_hex(sha256, 64));
     // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
     CHECK(sha256 == want);
-    const auto t = split_bar(row_starting(tree.captured, "proc|" + std::to_string(child.pid()) + "|"));
+    const auto t = split_bar(row_starting(tree, "proc|" + std::to_string(child.pid()) + "|"));
     REQUIRE(t.size() >= 6);
     CHECK(t[4] == want);
+    // Without a filter the child is one row of the whole listing. Only the shape is asserted.
+    const auto all = dispatcher.run(plugin.descriptor, "list_tree");
+    CHECK(all.rc == 0);
+    CHECK(split_bar(row_starting(all.captured, "proc|" + std::to_string(child.pid()) + "|")).size() >=
+          6);
     if (!big_running)
         SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
+    const std::string big_hashed = rows_of("list_hashed", big_child->pid());
+    const std::string big_tree = rows_of("list_tree", big_child->pid());
     REQUIRE(big_child->exec_done(big.string()));
-    CHECK(processes_sha256_of(hashed.captured, big_child->pid()) == "hash_unavailable:too_large");
-    const auto bt = split_bar(row_starting(tree.captured, "proc|" + std::to_string(big_child->pid()) + "|"));
+    CHECK(processes_sha256_of(big_hashed, big_child->pid()) == "hash_unavailable:too_large");
+    const auto bt = split_bar(row_starting(big_tree, "proc|" + std::to_string(big_child->pid()) + "|"));
     REQUIRE(bt.size() >= 6);
     CHECK(bt[4] == "hash_unavailable:too_large");
 }
