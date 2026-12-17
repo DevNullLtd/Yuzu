@@ -16,6 +16,8 @@
 #include <system_error>
 #include <vector>
 
+#include <proc_perf.hpp> // parse_number
+
 namespace yuzu::shared {
 
 /// A name longer than this, in bytes, is not returned.
@@ -61,12 +63,7 @@ struct AccountNameList {
 
 /// A uid from its text: decimal digits only, 0 to 2^32-1.
 inline std::optional<std::uint32_t> parse_uid_text(std::string_view text) {
-    std::uint32_t uid = 0;
-    const char* const last = text.data() + text.size();
-    const auto [end, error] = std::from_chars(text.data(), last, uid);
-    if (text.empty() || error != std::errc{} || end != last)
-        return std::nullopt;
-    return uid;
+    return proc_perf::detail::parse_number<std::uint32_t>(text);
 }
 
 /// A SID from its `S-1-...` text, in the binary layout of MS-DTYP 2.4.2.2: the inverse of
