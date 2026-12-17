@@ -2419,7 +2419,7 @@ TEST_CASE("CaStore::recorded_leaf_for_csr returns the leaf made with the CSR's o
     REQUIRE(ca_key);
     pki::CaParams cp;
     cp.subject = {"Yuzu Test CA", "Yuzu"};
-    cp.validity = pki::validity_days_from_now(30);
+    cp.validity = pki::validity_days_from_now(60); // outlives the leaves below
     auto ca = pki::self_sign_ca(*ca_key, cp);
     REQUIRE(ca);
     CaRoot root;
