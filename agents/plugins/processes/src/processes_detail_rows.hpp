@@ -207,7 +207,7 @@ owner_id_of(const yuzu::shared::ProcessDetail& row, NameRule rule = kHostNameRul
     using enum yuzu::shared::ListFault;
     switch (fault) {
     case none:
-        return "";
+        return "not_listed";
     case os_error:
         return "os_error";
     case empty:
