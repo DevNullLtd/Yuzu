@@ -3938,7 +3938,7 @@
         {
           "action": "search",
           "not_captured": null,
-          "params": "root=C:\\yuzu-dev\\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both",
+          "params": "root=C:\\yuzu-dev\\snr-files-plugin-sample\\search pattern=yuzu-fs-control-* kinds=both",
           "rc": 0,
           "result_status": {
             "completeness": "FULL",
@@ -3947,11 +3947,11 @@
           },
           "row_count": 8,
           "rows": [
-            "match|/C:/yuzu-dev/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:0073000000093a1e|2|1797275426|system",
-            "extents|342805ea2805abc4:0073000000093a1e|ok|1|0:0:2:resident",
-            "match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|342805ea2805abc4:002b000000094ad2|2|1797275426|system",
-            "extents|342805ea2805abc4:002b000000094ad2|ok|1|0:0:2:resident",
-            "match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|342805ea2805abc4:0190000000094b92|-|-|system"
+            "match|/C:/yuzu-dev/snr-files-plugin-sample/search/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:025d0000000ede8d|2|1797522310|system",
+            "extents|342805ea2805abc4:025d0000000ede8d|ok|1|0:0:2:resident",
+            "match|/C:/yuzu-dev/snr-files-plugin-sample/search/yuzu-fs-control-d1.bin|file|342805ea2805abc4:028b0000000ede89|2|1797522310|system",
+            "extents|342805ea2805abc4:028b0000000ede89|ok|1|0:0:2:resident",
+            "match|/C:/yuzu-dev/snr-files-plugin-sample/search/yuzu-fs-control-dir|directory|342805ea2805abc4:04e80000000ede6e|-|-|system"
           ],
           "truncated": false
         },
@@ -3975,7 +3975,7 @@
         {
           "action": "exists",
           "not_captured": null,
-          "params": "path=C:\\Windows\\System32\\drivers\\etc\\hosts",
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\notes.txt",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3986,14 +3986,84 @@
           "rows": [
             "exists|true",
             "type|file",
-            "size|1405"
+            "size|78"
           ],
           "truncated": false
         },
         {
           "action": "list_dir",
           "not_captured": null,
-          "params": "path=C:\\Windows\\System32\\drivers\\etc",
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\search",
+          "rc": 0,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
+          },
+          "row_count": 3,
+          "rows": [
+            "entry|n1|directory|0",
+            "entry|yuzu-fs-control-d1.bin|file|2",
+            "entry|yuzu-fs-control-dir|directory|0"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "file_hash",
+          "not_captured": null,
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\notes.txt",
+          "rc": 0,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
+          },
+          "row_count": 3,
+          "rows": [
+            "hash|c633960bbccccc43f9b6f3e7cbe62aac9ad2715d87f212ee7b6ac1afa9968d53",
+            "algorithm|sha256",
+            "size|78"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "create_temp",
+          "not_captured": null,
+          "params": "directory=C:\\yuzu-dev\\snr-files-plugin-sample\\tmp persist=true",
+          "rc": 0,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
+          },
+          "row_count": 2,
+          "rows": [
+            "path|C:\\yuzu-dev\\snr-files-plugin-sample\\tmp\\yuzu-26d4dc94fe0a933b.tmp",
+            "persist|true"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "create_temp_dir",
+          "not_captured": null,
+          "params": "directory=C:\\yuzu-dev\\snr-files-plugin-sample\\tmp persist=true",
+          "rc": 0,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
+          },
+          "row_count": 2,
+          "rows": [
+            "path|C:\\yuzu-dev\\snr-files-plugin-sample\\tmp\\yuzu-36d4dc94fe0a933b",
+            "persist|true"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "read",
+          "not_captured": null,
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\notes.txt",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -4002,108 +4072,38 @@
           },
           "row_count": 6,
           "rows": [
-            "entry|hosts|file|1405",
-            "entry|hosts.ics|file|444",
-            "entry|lmhosts.sam|file|3683",
-            "entry|networks|file|407",
-            "entry|protocol|file|1358"
-          ],
-          "truncated": false
-        },
-        {
-          "action": "file_hash",
-          "not_captured": null,
-          "params": "path=C:\\Windows\\System32\\drivers\\etc\\hosts",
-          "rc": 0,
-          "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
-          },
-          "row_count": 3,
-          "rows": [
-            "hash|9321feab332edbba521c7ea3eb978d9844cb4f62a4730dab9cf60fb79649037d",
-            "algorithm|sha256",
-            "size|1405"
-          ],
-          "truncated": false
-        },
-        {
-          "action": "create_temp",
-          "not_captured": null,
-          "params": "",
-          "rc": 0,
-          "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
-          },
-          "row_count": 2,
-          "rows": [
-            "path|C:\\WINDOWS\\TEMP\\yuzu-391d5e4c88ea2e641a93b5dd96849117.tmp",
-            "persist|true"
-          ],
-          "truncated": false
-        },
-        {
-          "action": "create_temp_dir",
-          "not_captured": null,
-          "params": "",
-          "rc": 0,
-          "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
-          },
-          "row_count": 2,
-          "rows": [
-            "path|C:\\WINDOWS\\TEMP\\yuzu-41a05a87a8d5aae48423ac53334d0429",
-            "persist|true"
-          ],
-          "truncated": false
-        },
-        {
-          "action": "read",
-          "not_captured": null,
-          "params": "path=C:\\Windows\\System32\\drivers\\etc\\hosts",
-          "rc": 0,
-          "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
-          },
-          "row_count": 39,
-          "rows": [
-            "line|1|﻿# Copyright (c) 1993-2009 Microsoft Corp.",
-            "line|2|#",
-            "line|3|# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.",
-            "line|4|#",
-            "line|5|# This file contains the mappings of IP addresses to host names. Each"
+            "line|1|# sample settings",
+            "line|2|listen=127.0.0.1:8080",
+            "line|3|name=localhost",
+            "line|4|backend=localhost:9000",
+            "total_lines|4"
           ],
           "truncated": false
         },
         {
           "action": "get_acl",
           "not_captured": null,
-          "params": "path=C:\\WINDOWS\\TEMP\\yuzu_acl_599f97e1\\cond.txt",
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\acl.txt",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 3,
+          "row_count": 5,
           "rows": [
-            "sddl|O:BAD:PAI(XA;;FA;;;WD;(Member_of {SID(BA)}))",
+            "sddl|O:BAD:PAI(A;;FR;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)",
             "control|protected,auto_inherited",
-            "ace|allow_conditional|\\Everyone|0x001f01ff|-"
+            "ace|allow|\\Everyone|0x00120089|-",
+            "ace|allow|NT AUTHORITY\\SYSTEM|0x001f01ff|-",
+            "ace|allow|BUILTIN\\Administrators|0x001f01ff|-"
           ],
           "truncated": false
         },
         {
           "action": "get_signature",
           "not_captured": null,
-          "params": "path=C:\\Windows\\System32\\notepad.exe",
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\bin\\sample.exe",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -4112,50 +4112,54 @@
           },
           "row_count": 1,
           "rows": [
-            "signature_status|unsigned"
+            "signature_status|valid"
           ],
           "truncated": false
         },
         {
           "action": "find_by_hash",
           "not_captured": null,
-          "params": "directory=C:\\Windows\\System32\\drivers\\etc sha256=031da282a9436540be78beab34801f32c1429491e881838b0ddf4f8c16e122cc",
+          "params": "root=C:\\yuzu-dev\\snr-files-plugin-sample\\search sha256=8b53639f152c8fc6ef30802fde462ba0be9cf085f7580dc69efd72e002abbb35",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
+            "completeness": "FULL",
             "provenance": "",
-            "status": "UNDECLARED"
+            "status": "OK"
           },
-          "row_count": 2,
+          "row_count": 5,
           "rows": [
-            "match|C:\\Windows\\System32\\drivers\\etc\\hosts|1224",
-            "matches_found|1"
+            "match|/C:/yuzu-dev/snr-files-plugin-sample/search/yuzu-fs-control-d1.bin|file|342805ea2805abc4:028b0000000ede89|2|1797522310|system",
+            "extents|342805ea2805abc4:028b0000000ede89|ok|1|0:0:2:resident",
+            "volume|/C:|NTFS|complete|none|extents=collected|entries=14",
+            "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none",
+            "search|ok|none|windows_upcase_v1|seq=0|q=c128eebb|links_skipped=0"
           ],
           "truncated": false
         },
         {
           "action": "search_dir",
           "not_captured": null,
-          "params": "root=C:\\Windows\\System32\\drivers\\etc pattern=*hosts* match_type=both",
+          "params": "root=C:\\yuzu-dev\\snr-files-plugin-sample\\search pattern=yuzu-fs-control-* kinds=both",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
+            "completeness": "FULL",
             "provenance": "",
-            "status": "UNDECLARED"
+            "status": "OK"
           },
-          "row_count": 4,
+          "row_count": 8,
           "rows": [
-            "result|C:\\Windows\\System32\\drivers\\etc\\hosts|file",
-            "result|C:\\Windows\\System32\\drivers\\etc\\hosts.ics|file",
-            "result|C:\\Windows\\System32\\drivers\\etc\\lmhosts.sam|file",
-            "total_matches|3"
+            "match|/C:/yuzu-dev/snr-files-plugin-sample/search/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:025d0000000ede8d|2|1797522310|system",
+            "extents|342805ea2805abc4:025d0000000ede8d|ok|1|0:0:2:resident",
+            "match|/C:/yuzu-dev/snr-files-plugin-sample/search/yuzu-fs-control-d1.bin|file|342805ea2805abc4:028b0000000ede89|2|1797522310|system",
+            "extents|342805ea2805abc4:028b0000000ede89|ok|1|0:0:2:resident",
+            "match|/C:/yuzu-dev/snr-files-plugin-sample/search/yuzu-fs-control-dir|directory|342805ea2805abc4:04e80000000ede6e|-|-|system"
           ],
           "truncated": false
         },
         {
           "action": "get_version_info",
           "not_captured": null,
-          "params": "path=C:\\Windows\\System32\\notepad.exe",
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\bin\\sample.exe",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -4164,37 +4168,36 @@
           },
           "row_count": 8,
           "rows": [
-            "file_version|6.2.26100.9278",
-            "product_version|10.0.26100.9278",
-            "company_name|Microsoft Corporation",
-            "file_description|Notepad",
-            "internal_name|Notepad"
+            "file_version|3.14.6150.1013",
+            "product_version|3.14.6150.1013",
+            "company_name|Python Software Foundation",
+            "file_description|Python",
+            "internal_name|Python Console"
           ],
           "truncated": false
         },
         {
           "action": "search_content",
           "not_captured": null,
-          "params": "path=C:\\Windows\\System32\\drivers\\etc\\hosts pattern=localhost",
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\notes.txt pattern=localhost",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 4,
+          "row_count": 3,
           "rows": [
-            "match|19|# localhost name resolution is handled within DNS itself.",
-            "match|20|#\t127.0.0.1       localhost",
-            "match|21|#\t::1             localhost",
-            "total_matches|3"
+            "match|3|name=localhost",
+            "match|4|backend=localhost:9000",
+            "total_matches|2"
           ],
           "truncated": false
         },
         {
           "action": "replace",
           "not_captured": null,
-          "params": "path=C:\\WINDOWS\\TEMP\\yuzu_capture_599f97e1\\yuzu_capture_tmp.txt search=yuzu-capture replace=yuzu-replaced",
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\edit.txt search=yuzu-capture replace=yuzu-replaced",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -4204,15 +4207,15 @@
           "row_count": 3,
           "rows": [
             "replacements_made|1",
-            "file_size_before|24",
-            "file_size_after|12"
+            "file_size_before|39",
+            "file_size_after|27"
           ],
           "truncated": false
         },
         {
           "action": "write_content",
           "not_captured": null,
-          "params": "path=C:\\WINDOWS\\TEMP\\yuzu_capture_599f97e1\\yuzu_capture_tmp.txt content=\"yuzu-capture written\" overwrite=true",
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\edit.txt content=\"yuzu-capture written\" overwrite=true",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -4223,14 +4226,14 @@
           "rows": [
             "status|ok",
             "bytes_written|20",
-            "path|C:\\Windows\\Temp\\yuzu_capture_599f97e1\\yuzu_capture_tmp.txt"
+            "path|C:\\yuzu-dev\\snr-files-plugin-sample\\edit.txt"
           ],
           "truncated": false
         },
         {
           "action": "append",
           "not_captured": null,
-          "params": "path=C:\\WINDOWS\\TEMP\\yuzu_capture_599f97e1\\yuzu_capture_tmp.txt content=\"yuzu-capture appended\"",
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\edit.txt content=\"yuzu-capture appended\"",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -4241,14 +4244,14 @@
           "rows": [
             "status|ok",
             "bytes_appended|22",
-            "total_size|20"
+            "total_size|42"
           ],
           "truncated": false
         },
         {
           "action": "delete_lines",
           "not_captured": null,
-          "params": "path=C:\\WINDOWS\\TEMP\\yuzu_capture_599f97e1\\yuzu_capture_tmp.txt start_line=1 end_line=1",
+          "params": "path=C:\\yuzu-dev\\snr-files-plugin-sample\\edit.txt start_line=1 end_line=1",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -4265,12 +4268,12 @@
         }
       ],
       "stamp": {
-        "date": "2026-12-14",
+        "date": "2026-12-17",
         "host_class": "bare-metal",
-        "leg_hash": "pending",
+        "leg_hash": "4d1c38563e1d",
         "os": "windows",
         "os_version": "Windows 10.0.26300 x86_64",
-        "privilege": "interactive user (elevated) for the search and package_files blocks; every other block is from a capture of 2026-10-04 on Windows 10.0.26200 as LocalSystem"
+        "privilege": "interactive user (elevated)"
       }
     }
   },

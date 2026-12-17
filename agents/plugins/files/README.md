@@ -786,18 +786,18 @@ The gap cause `private_namespace` is reserved for a search, which never writes i
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-14 · interactive user (elevated) for the search and package_files blocks; every other block is from a capture of 2026-10-04 on Windows 10.0.26200 as LocalSystem · leg-hash pending
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-17 · interactive user (elevated) · leg-hash 4d1c38563e1d
 
 ```
-== action=search root=C:\yuzu-dev\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
-match|/C:/yuzu-dev/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:0073000000093a1e|2|1797275426|system
-extents|342805ea2805abc4:0073000000093a1e|ok|1|0:0:2:resident
-match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|342805ea2805abc4:002b000000094ad2|2|1797275426|system
-extents|342805ea2805abc4:002b000000094ad2|ok|1|0:0:2:resident
-match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|342805ea2805abc4:0190000000094b92|-|-|system
+== action=search root=C:\yuzu-dev\snr-files-plugin-sample\search pattern=yuzu-fs-control-* kinds=both
+match|/C:/yuzu-dev/snr-files-plugin-sample/search/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:025d0000000ede8d|2|1797522310|system
+extents|342805ea2805abc4:025d0000000ede8d|ok|1|0:0:2:resident
+match|/C:/yuzu-dev/snr-files-plugin-sample/search/yuzu-fs-control-d1.bin|file|342805ea2805abc4:028b0000000ede89|2|1797522310|system
+extents|342805ea2805abc4:028b0000000ede89|ok|1|0:0:2:resident
+match|/C:/yuzu-dev/snr-files-plugin-sample/search/yuzu-fs-control-dir|directory|342805ea2805abc4:04e80000000ede6e|-|-|system
 volume|/C:|NTFS|complete|none|extents=collected|entries=14
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
-search|ok|none|windows_upcase_v1|seq=0|q=4efbf165|links_skipped=0
+search|ok|none|windows_upcase_v1|seq=0|q=89411c42|links_skipped=0
 [result_status] OK / FULL
 
 == action=package_files package=tar
@@ -805,112 +805,110 @@ coverage|partial|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|lo
 search|failed|unsupported|-|seq=0|q=-|links_skipped=0
 [result_status] UNAVAILABLE / UNKNOWN / files:unsupported
 
-== action=exists path=C:\Windows\System32\drivers\etc\hosts
+== action=exists path=C:\yuzu-dev\snr-files-plugin-sample\notes.txt
 exists|true
 type|file
-size|1405
+size|78
 [result_status] UNDECLARED / UNKNOWN
 
-== action=list_dir path=C:\Windows\System32\drivers\etc
-entry|hosts|file|1405
-entry|hosts.ics|file|444
-entry|lmhosts.sam|file|3683
-entry|networks|file|407
-entry|protocol|file|1358
-entry|services|file|17635
+== action=list_dir path=C:\yuzu-dev\snr-files-plugin-sample\search
+entry|n1|directory|0
+entry|yuzu-fs-control-d1.bin|file|2
+entry|yuzu-fs-control-dir|directory|0
 [result_status] UNDECLARED / UNKNOWN
 
-== action=file_hash path=C:\Windows\System32\drivers\etc\hosts
-hash|9321feab332edbba521c7ea3eb978d9844cb4f62a4730dab9cf60fb79649037d
+== action=file_hash path=C:\yuzu-dev\snr-files-plugin-sample\notes.txt
+hash|c633960bbccccc43f9b6f3e7cbe62aac9ad2715d87f212ee7b6ac1afa9968d53
 algorithm|sha256
-size|1405
+size|78
 [result_status] UNDECLARED / UNKNOWN
 
-== action=create_temp
-path|C:\WINDOWS\TEMP\yuzu-391d5e4c88ea2e641a93b5dd96849117.tmp
+== action=create_temp directory=C:\yuzu-dev\snr-files-plugin-sample\tmp persist=true
+path|C:\yuzu-dev\snr-files-plugin-sample\tmp\yuzu-26d4dc94fe0a933b.tmp
 persist|true
 [result_status] UNDECLARED / UNKNOWN
 
-== action=create_temp_dir
-path|C:\WINDOWS\TEMP\yuzu-41a05a87a8d5aae48423ac53334d0429
+== action=create_temp_dir directory=C:\yuzu-dev\snr-files-plugin-sample\tmp persist=true
+path|C:\yuzu-dev\snr-files-plugin-sample\tmp\yuzu-36d4dc94fe0a933b
 persist|true
 [result_status] UNDECLARED / UNKNOWN
 
-== action=read path=C:\Windows\System32\drivers\etc\hosts
-line|1|﻿# Copyright (c) 1993-2009 Microsoft Corp.
-line|2|#
-line|3|# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.
-line|4|#
-line|5|# This file contains the mappings of IP addresses to host names. Each
-line|6|# entry should be kept on an individual line. The IP address should
-line|7|# be placed in the first column followed by the corresponding host name.
-line|8|# The IP address and the host name should be separated by at least one
-line|9|# space.
-line|10|#
-line|11|# Additionally, comments (such as these) may be inserted on individual
-line|12|# lines or following the machine name denoted by a '#' symbol.
-… 12 of 39 rows shown
+== action=read path=C:\yuzu-dev\snr-files-plugin-sample\notes.txt
+line|1|# sample settings
+line|2|listen=127.0.0.1:8080
+line|3|name=localhost
+line|4|backend=localhost:9000
+total_lines|4
+file_size|78
 [result_status] UNDECLARED / UNKNOWN
 
-== action=get_acl path=C:\WINDOWS\TEMP\yuzu_acl_599f97e1\cond.txt
-sddl|O:BAD:PAI(XA;;FA;;;WD;(Member_of {SID(BA)}))
+== action=get_acl path=C:\yuzu-dev\snr-files-plugin-sample\acl.txt
+sddl|O:BAD:PAI(A;;FR;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)
 control|protected,auto_inherited
-ace|allow_conditional|\Everyone|0x001f01ff|-
+ace|allow|\Everyone|0x00120089|-
+ace|allow|NT AUTHORITY\SYSTEM|0x001f01ff|-
+ace|allow|BUILTIN\Administrators|0x001f01ff|-
 [result_status] UNDECLARED / UNKNOWN
 
-== action=get_signature path=C:\Windows\System32\notepad.exe
-signature_status|unsigned
+== action=get_signature path=C:\yuzu-dev\snr-files-plugin-sample\bin\sample.exe
+signature_status|valid
 [result_status] UNDECLARED / UNKNOWN
 
-== action=find_by_hash directory=C:\Windows\System32\drivers\etc sha256=031da282a9436540be78beab34801f32c1429491e881838b0ddf4f8c16e122cc
-match|C:\Windows\System32\drivers\etc\hosts|1224
-matches_found|1
+== action=find_by_hash root=C:\yuzu-dev\snr-files-plugin-sample\search sha256=8b53639f152c8fc6ef30802fde462ba0be9cf085f7580dc69efd72e002abbb35
+match|/C:/yuzu-dev/snr-files-plugin-sample/search/yuzu-fs-control-d1.bin|file|342805ea2805abc4:028b0000000ede89|2|1797522310|system
+extents|342805ea2805abc4:028b0000000ede89|ok|1|0:0:2:resident
+volume|/C:|NTFS|complete|none|extents=collected|entries=14
+coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
+search|ok|none|windows_upcase_v1|seq=0|q=c128eebb|links_skipped=0
+[result_status] OK / FULL
+
+== action=search_dir root=C:\yuzu-dev\snr-files-plugin-sample\search pattern=yuzu-fs-control-* kinds=both
+match|/C:/yuzu-dev/snr-files-plugin-sample/search/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:025d0000000ede8d|2|1797522310|system
+extents|342805ea2805abc4:025d0000000ede8d|ok|1|0:0:2:resident
+match|/C:/yuzu-dev/snr-files-plugin-sample/search/yuzu-fs-control-d1.bin|file|342805ea2805abc4:028b0000000ede89|2|1797522310|system
+extents|342805ea2805abc4:028b0000000ede89|ok|1|0:0:2:resident
+match|/C:/yuzu-dev/snr-files-plugin-sample/search/yuzu-fs-control-dir|directory|342805ea2805abc4:04e80000000ede6e|-|-|system
+volume|/C:|NTFS|complete|none|extents=collected|entries=14
+coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
+search|ok|none|windows_upcase_v1|seq=0|q=89411c42|links_skipped=0
+[result_status] OK / FULL
+
+== action=get_version_info path=C:\yuzu-dev\snr-files-plugin-sample\bin\sample.exe
+file_version|3.14.6150.1013
+product_version|3.14.6150.1013
+company_name|Python Software Foundation
+file_description|Python
+internal_name|Python Console
+original_filename|python.exe
+product_name|Python
+legal_copyright|Copyright © 2001 Python Software Foundation. Copyright © 2000 BeOpen.com. Copyright © 1995-2001 CNRI. Copyright © 1991-1995 SMC.
 [result_status] UNDECLARED / UNKNOWN
 
-== action=search_dir root=C:\Windows\System32\drivers\etc pattern=*hosts* match_type=both
-result|C:\Windows\System32\drivers\etc\hosts|file
-result|C:\Windows\System32\drivers\etc\hosts.ics|file
-result|C:\Windows\System32\drivers\etc\lmhosts.sam|file
-total_matches|3
+== action=search_content path=C:\yuzu-dev\snr-files-plugin-sample\notes.txt pattern=localhost
+match|3|name=localhost
+match|4|backend=localhost:9000
+total_matches|2
 [result_status] UNDECLARED / UNKNOWN
 
-== action=get_version_info path=C:\Windows\System32\notepad.exe
-file_version|6.2.26100.9278
-product_version|10.0.26100.9278
-company_name|Microsoft Corporation
-file_description|Notepad
-internal_name|Notepad
-original_filename|NOTEPAD.EXE.MUI
-product_name|Microsoft® Windows® Operating System
-legal_copyright|© Microsoft Corporation. All rights reserved.
-[result_status] UNDECLARED / UNKNOWN
-
-== action=search_content path=C:\Windows\System32\drivers\etc\hosts pattern=localhost
-match|19|# localhost name resolution is handled within DNS itself.
-match|20|#	127.0.0.1       localhost
-match|21|#	::1             localhost
-total_matches|3
-[result_status] UNDECLARED / UNKNOWN
-
-== action=replace path=C:\WINDOWS\TEMP\yuzu_capture_599f97e1\yuzu_capture_tmp.txt search=yuzu-capture replace=yuzu-replaced
+== action=replace path=C:\yuzu-dev\snr-files-plugin-sample\edit.txt search=yuzu-capture replace=yuzu-replaced
 replacements_made|1
-file_size_before|24
-file_size_after|12
+file_size_before|39
+file_size_after|27
 [result_status] UNDECLARED / UNKNOWN
 
-== action=write_content path=C:\WINDOWS\TEMP\yuzu_capture_599f97e1\yuzu_capture_tmp.txt content="yuzu-capture written" overwrite=true
+== action=write_content path=C:\yuzu-dev\snr-files-plugin-sample\edit.txt content="yuzu-capture written" overwrite=true
 status|ok
 bytes_written|20
-path|C:\Windows\Temp\yuzu_capture_599f97e1\yuzu_capture_tmp.txt
+path|C:\yuzu-dev\snr-files-plugin-sample\edit.txt
 [result_status] UNDECLARED / UNKNOWN
 
-== action=append path=C:\WINDOWS\TEMP\yuzu_capture_599f97e1\yuzu_capture_tmp.txt content="yuzu-capture appended"
+== action=append path=C:\yuzu-dev\snr-files-plugin-sample\edit.txt content="yuzu-capture appended"
 status|ok
 bytes_appended|22
-total_size|20
+total_size|42
 [result_status] UNDECLARED / UNKNOWN
 
-== action=delete_lines path=C:\WINDOWS\TEMP\yuzu_capture_599f97e1\yuzu_capture_tmp.txt start_line=1 end_line=1
+== action=delete_lines path=C:\yuzu-dev\snr-files-plugin-sample\edit.txt start_line=1 end_line=1
 lines_deleted|1
 total_lines_before|2
 total_lines_after|1
