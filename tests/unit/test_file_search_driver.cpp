@@ -641,9 +641,9 @@ TEST_CASE("file_search request: the all-volumes root is accepted alike by both n
         const auto all = parse_request("*", "abc*", "", "", fsr::byte_exact(), normalise);
         REQUIRE(all.has_value());
         CHECK(all->query.root == fsr::kAllVolumesRoot);
-        for (const char* near : {"**", "* ", " *", "*/x", "*x", "a*"}) {
-            INFO(near);
-            const auto r = parse_request(near, "abc*", "", "", fsr::byte_exact(), normalise);
+        for (const char* miss : {"**", "* ", " *", "*/x", "*x", "a*"}) {
+            INFO(miss);
+            const auto r = parse_request(miss, "abc*", "", "", fsr::byte_exact(), normalise);
             REQUIRE_FALSE(r.has_value());
             CHECK(r.error() == RequestError::root_not_absolute);
         }
