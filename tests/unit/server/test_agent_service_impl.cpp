@@ -5209,6 +5209,33 @@ TEST_CASE("WP01: a Register repeated with the same CSR after a lost answer gets 
                 CHECK(resp.issued_certificate() == "RECORDED-lost-1");
                 CHECK(resp.session_id().empty());
                 CHECK(signed_count == 0);
+                CHECK(wp01::reregistration_count(h.metrics, path, "certificate_resent", "audit") == 1.0);
+            }
+            SECTION("audit mode admits another key and a failed lookup as before, never with the recorded leaf") {
+                h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Audit);
+                gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Audit);
+                for (const bool fails : {false, true}) {
+                    probe.csr_lookup_fails = fails;
+                    apb::RegisterResponse resp;
+                    REQUIRE(call(gateway, true, {}, "CSR", resp).ok());
+                    CHECK(resp.issued_certificate() == "LEAF-lost-1");
+                    CHECK_FALSE(resp.session_id().empty());
+                }
+                CHECK(wp01::reregistration_count(h.metrics, path, "no_proof", "audit") == 1.0);
+                CHECK(wp01::reregistration_count(h.metrics, path, "lookup_failed", "audit") == 1.0);
+                CHECK(wp01::reregistration_count(h.metrics, path, "certificate_resent", "audit") == 0.0);
+            }
+            SECTION("a real single-use token sent with the CSR is still unused afterwards") {
+                probe.csr_matches = true;
+                const auto token = mint_enrollment_token(h.auth_mgr, "unspent", 1, std::chrono::hours(1));
+                apb::RegisterResponse resp;
+                REQUIRE(call(gateway, true, token, "CSR", resp).ok());
+                CHECK(resp.issued_certificate() == "RECORDED-lost-1");
+                probe.csr_matches = false; // the same token now does its own job
+                apb::RegisterResponse again;
+                REQUIRE(call(gateway, true, token, "OTHER-CSR", again).ok());
+                CHECK(again.issued_certificate() == "LEAF-lost-1");
+                CHECK_FALSE(again.session_id().empty());
             }
             SECTION("a failed lookup is a retryable store outage, not missing proof") {
                 probe.csr_matches = true;

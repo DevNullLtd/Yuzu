@@ -1404,19 +1404,26 @@ release_notify_workers_until(Deadline) ->
 %% The server sent the recorded certificate again and opened no session: there
 %% is nothing to adopt, so the agent is disconnected and registers again.
 resent_certificate_replay_disconnects() ->
+    [no_session_replay_disconnects(Id, Extra)
+     || {Id, Extra} <- [{<<"resent">>, #{issued_certificate => <<"LEAF-PEM">>}}, {<<"bare">>, #{}}]].
+
+no_session_replay_disconnects(Id, Extra) ->
     watch(),
-    A = bind_agent(<<"resent">>),
+    A = bind_agent(Id),
     mock_unary(fun(<<"ProxyRegister">>, _Req, Hdr) when Hdr =/= undefined ->
-                       {ok, #{accepted => true, session_id => <<>>,
-                              issued_certificate => <<"LEAF">>}, #{}};
+                       {ok, Extra#{accepted => true, session_id => <<>>}, #{}};
                   (M, R, H) -> default_rpc(M, R, H)
                end),
-    ok = yuzu_gw_upstream:replay_sessions([sid(A)]),
-    await(fun() -> lists:member({agent, disconnect, pid(A)}, agent_calls()) end),
-    await_idle(),
-    ?assertEqual([pid(A)], disconnects()),
+    {_, Lines} = capture_logs(fun() ->
+        ok = yuzu_gw_upstream:replay_sessions([sid(A)]),
+        await(fun() -> lists:member({agent, disconnect, pid(A)}, agent_calls()) end),
+        await_idle()
+    end),
+    ?assert(lists:member(pid(A), disconnects())),
     ?assertEqual([], reannounces()),
-    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()).
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    ?assertMatch([_], [T || {warning, T} <- Lines, binary:match(T, <<"opened no session">>) =/= nomatch]),
+    ?assertEqual([], [T || {_, T} <- Lines, binary:match(T, <<"LEAF-PEM">>) =/= nomatch]).
 
 %% E20: the server answers OK but with accepted=false. The agent is
 %% disconnected so it follows its own registration path; no reannounce (the
