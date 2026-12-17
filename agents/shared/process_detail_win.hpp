@@ -377,6 +377,11 @@ assemble_windows_list(const SysProcWalk& walk,
         }
         out.rows.push_back(std::move(row));
     }
+    if (out.rows.empty()) { // the Idle entry alone: a real snapshot holds the caller
+        out = {};
+        out.fault = ListFault::empty;
+        return out;
+    }
     out.refused = tally.refused;
     return out;
 }

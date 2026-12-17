@@ -499,7 +499,7 @@ TEST_CASE("list: an enumeration with no pid is not a listing", "[process_detail]
         [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
     CHECK_FALSE(list.listed);
     CHECK(list.fault == ListFault::empty);
-    CHECK(list.list_error == EIO);
+    CHECK(list.list_error == 0); // no call failed
     CHECK(list.rows.empty());
 }
 

@@ -8,7 +8,7 @@
  *
  * Reading the result: rows are meaningful only when status == Completed and list.listed. When status
  * is not Completed the list is empty and list_error is 0. When it is Completed and the OS
- * enumeration did not finish or held no pid, listed is false, list_error is set and there are NO
+ * enumeration did not finish or held no process, listed is false, fault says why and there are NO
  * rows. truncated means the row cap (kMaxProcessDetailRows) was reached and the rows are only the
  * first of them. refused counts reads the OS refused. None of these is an empty success.
  */

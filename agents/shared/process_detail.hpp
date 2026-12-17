@@ -36,9 +36,9 @@
  * carries that read's cause in every field, those otherwise `unsupported` included.
  *
  * `listed` is true only when the OS enumeration ran to its end or stopped at the row cap, and it held
- * at least one pid (a real listing holds the caller); otherwise `list_error` is set (the errno on
- * Linux and macOS, always 13 on Windows) and there are NO rows. `truncated` is set only by the row
- * cap.
+ * at least one process (a real listing holds the caller); otherwise there are NO rows, `fault` says
+ * why and `list_error` is the OS error code where a call failed (the errno on Linux and macOS, 13 on
+ * Windows). `truncated` is set only by the row cap.
  *
  * A /proc mounted with hidepid=2 or above, read without CAP_SYS_PTRACE, gives a shorter list with
  * nothing refused: that cannot be flagged.
@@ -203,7 +203,7 @@ inline ProcessDetailList assemble_posix_list(
     // A real listing always holds the caller: an enumeration with no pid is not a listing.
     if (pids.error != 0 || pids.pids.empty()) {
         out.fault = pids.error != 0 ? ListFault::os_error : ListFault::empty;
-        out.list_error = pids.error != 0 ? pids.error : EIO;
+        out.list_error = pids.error;
         return out;
     }
     out.listed = true;

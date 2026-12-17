@@ -258,6 +258,21 @@ TEST_CASE("windows list: the empty buffer a refused snapshot leaves is not liste
     CHECK(list.rows.empty());
 }
 
+TEST_CASE("windows list: a snapshot holding only the Idle entry is not a listing",
+          "[process_detail][agent]") {
+    std::size_t asked = 0;
+    const auto list = yuzu::shared::assemble_windows_list(walk(snapshot({{.pid = 0}})),
+                                                          [&](std::uint32_t) {
+                                                              ++asked;
+                                                              return good_facts();
+                                                          });
+    CHECK_FALSE(list.listed);
+    CHECK(list.fault == ListFault::empty);
+    CHECK(list.list_error == 0);
+    CHECK(list.rows.empty());
+    CHECK(asked == 0);
+}
+
 TEST_CASE("windows list: pid 0 is skipped and facts are read once per row with a create time",
           "[process_detail][agent]") {
     const auto buf = snapshot({{.pid = 0}, {.pid = 1, .created = 0}, {.pid = 2}});
