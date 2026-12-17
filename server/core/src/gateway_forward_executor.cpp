@@ -5,6 +5,7 @@
 #include <yuzu/log_token.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <exception>
 #include <utility>
 
