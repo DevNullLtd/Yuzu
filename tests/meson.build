@@ -5547,6 +5547,16 @@ test('process detail reader lexical gate',
   timeout: 30,
 )
 
+# The account-name lookup behind processes.detail: where an account is looked up by id in agent
+# core, its one bounded read and the buffers of its two OS calls are pinned in source text. Lexical;
+# carries its own mutation self-test.
+test('account name read lexical gate',
+  _python3_test,
+  args: [files('test_account_name_read_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # The open-descriptor reader (agent core) describes what a process has open and never reads it: the
 # libproc flavours on macOS, the held-descriptor /proc route with one readlinkat and one statx on
 # Linux, no process or file call on Windows, one bounded read on its own slot, the public header's
