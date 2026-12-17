@@ -16,6 +16,8 @@
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 
+#include <processes_detail_rows.hpp> // kDetailColumns
+
 #include "local_dispatcher.hpp"
 #include "pkg_inventory_test_support.hpp"
 
@@ -114,6 +116,20 @@ yuzu::agent::LocalDispatcher::Result run(const LoadedPlugin& plugin, const std::
     return dispatcher.run(plugin.descriptor, action, raw);
 }
 
+/// One row's fields, split on every '|' that is not escaped.
+std::vector<std::string> fields_of(std::string_view row) {
+    std::vector<std::string> out(1);
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        if (row[i] == '\\' && i + 1 < row.size() && row[i + 1] == '|')
+            out.back() += row[++i];
+        else if (row[i] == '|')
+            out.emplace_back();
+        else
+            out.back() += row[i];
+    }
+    return out;
+}
+
 std::string own_pid() {
 #if defined(_WIN32)
     return std::to_string(_getpid());
@@ -194,4 +210,86 @@ TEST_CASE("processes plugin: list_hashed and list_tree with a pid filter answer 
         CHECK(captured_rows(refused.captured) ==
               std::vector<std::string>{"error|filter_not_supported|user"});
     }
+}
+
+TEST_CASE("processes plugin: detail with a pid filter answers that process and a summary",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "detail", {{"pid", own_pid()}});
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    INFO(result.captured);
+    REQUIRE(rows.size() == 2);
+    const auto process = fields_of(rows[0]);
+    const auto summary = fields_of(rows[1]);
+    REQUIRE(process.size() == yuzu::processes::kDetailColumns.size());
+    REQUIRE(summary.size() == yuzu::processes::kDetailColumns.size());
+    CHECK(process[0] == "process");
+    CHECK(process[1] == own_pid());
+    const std::string owner = process[4];
+#if defined(_WIN32)
+    CHECK(owner.starts_with("S-1-"));
+#else
+    CHECK(owner == std::to_string(::geteuid()));
+#endif
+    CHECK(summary[0] == "summary");
+    CHECK(summary[28] == "1"); // rows_written
+
+    // The id the row carries selects the row again through the user filter.
+    const auto owned = run(*plugin, "detail", {{"pid", own_pid()}, {"user", owner}});
+    const auto owned_rows = captured_rows(owned.captured);
+    REQUIRE(owned_rows.size() == 2);
+    CHECK(fields_of(owned_rows[0])[1] == own_pid());
+}
+
+TEST_CASE("processes plugin: detail with no filter ends in one summary that agrees with its status",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "detail", {});
+    CHECK(result.rc == 0);
+    REQUIRE_FALSE(result.truncated);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() >= 2);
+    for (const auto& row : rows) {
+        const auto fields = fields_of(row);
+        INFO(row);
+        REQUIRE(fields.size() == yuzu::processes::kDetailColumns.size());
+        CHECK(fields[0] == (&row == &rows.back() ? "summary" : "process"));
+    }
+    const auto summary = fields_of(rows.back());
+    CHECK(summary[28] == std::to_string(rows.size() - 1));
+    if (summary[24] == "complete") {
+        CHECK(result.result_provenance.empty());
+        CHECK(result.result_status != YUZU_RESULT_STATUS_CONSTRAINED);
+    } else {
+        CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(result.result_provenance == "processes:detail:" + summary[25]);
+    }
+}
+
+TEST_CASE("processes plugin: detail refuses a filter it does not take before it reads anything",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    for (const char* key : {"sha256", "path"}) {
+        const auto result = run(*plugin, "detail", {{key, "x"}});
+        CHECK(result.rc == 1);
+        CHECK(captured_rows(result.captured) ==
+              std::vector<std::string>{std::string{"error|filter_not_supported|"} + key});
+    }
+    const auto invalid = run(*plugin, "detail", {{"min_age", "soon"}});
+    CHECK(invalid.rc == 1);
+    CHECK(captured_rows(invalid.captured) == std::vector<std::string>{"error|filter_invalid|min_age"});
 }

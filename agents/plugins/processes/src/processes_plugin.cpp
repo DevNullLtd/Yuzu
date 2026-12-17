@@ -10,17 +10,23 @@
  *                   tree reconstruction: proc|pid|ppid|name|sha256|path.
  *                   Filters: pid, name, path, sha256.
  *   "query"       — Filter process list by case-insensitive name match.
+ *   "detail"      — One row per process with its owner, times, memory, I/O and state, then
+ *                   one summary row. Filters: pid, name, user, min_age.
  *
  * Output is pipe-delimited via write_output():
  *   proc|pid|name                  (list / query)
  *   proc|pid|name|sha256|path      (list_hashed; sha256/path empty if unresolved)
  *   proc|pid|ppid|name|sha256|path (list_tree; ppid 0 = root; sha256/path empty if unresolved)
+ *   process|... and summary|...    (detail; the columns are kDetailColumns)
  */
 
-#include <yuzu/agent/plugin_loader.hpp> // yuzu::agent::sha256_file
+#include <yuzu/agent/account_name_read.hpp>   // yuzu::agent::read_account_names
+#include <yuzu/agent/plugin_loader.hpp>       // yuzu::agent::sha256_file
+#include <yuzu/agent/process_detail_read.hpp> // yuzu::agent::read_process_details
 #include <yuzu/plugin.hpp>
 #include <proc_access.hpp> // WP13 UP14: /proc refusal tally
 
+#include "processes_detail_answer.hpp"
 #include "processes_filters.hpp"
 #include "processes_rows.hpp"
 
@@ -473,6 +479,24 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "CreateToolhelp32Snapshot", nullptr},
     },
+    {
+        /* .action      = */ "detail",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/<pid>/stat, status, io and fd + getpwuid_r",
+         "arch, integrity_rid and elevated are unsupported; io and handles of another user's "
+         "process need CAP_SYS_PTRACE; CONSTRAINED/PARTIAL when a field is refused: "
+         "processes:detail:permission_denied"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "libproc + getsid + getpwuid_r",
+         "integrity_rid and elevated are unsupported; a non-root agent is refused fields of other "
+         "users' processes: processes:detail:permission_denied; cpu_time_100ns is unsupported in a "
+         "translated agent"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "NtQuerySystemInformation + limited process and token queries + LookupAccountSidW",
+         "owner_id is the token user's SID; real_uid and controlling_tty are unsupported; "
+         "CONSTRAINED/PARTIAL when a process refuses a query: processes:detail:permission_denied"},
+    },
 };
 
 } // namespace
@@ -486,7 +510,8 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"list", "list_hashed", "list_tree", "query", nullptr};
+        static const char* acts[] = {"list", "list_hashed", "list_tree", "query", "detail",
+                                     nullptr};
         return acts;
     }
 
@@ -514,6 +539,9 @@ public:
         }
         if (action == "query") {
             return do_query(ctx, params);
+        }
+        if (action == "detail") {
+            return do_detail(ctx, params);
         }
 
         ctx.write_output(std::format("unknown action: {}", action));
@@ -643,6 +671,36 @@ private:
         }
         report_exe_gaps(ctx, tally);
         report_unevaluated(ctx, tally, unevaluated);
+        return 0;
+    }
+
+    // Two bounded agent-core reads, the listing and then the names behind its owner ids. What is
+    // written and what the answer says about itself is processes_detail_answer.hpp.
+    int do_detail(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto filters = yuzu::processes::parse_filters(
+            [&params](std::string_view key) { return params.get(key); },
+            yuzu::processes::kDetailFilters);
+        if (!filters) {
+            ctx.write_output(filters.error());
+            return 1;
+        }
+        const auto read = yuzu::agent::read_process_details(yuzu::agent::kProcessDetailDeadline);
+        const std::int64_t now_unix_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        const auto ids = yuzu::processes::owner_ids_to_look_up(read.list, *filters, now_unix_ms);
+        yuzu::agent::AccountNameRead names;
+        if (!ids.empty())
+            names = yuzu::agent::read_account_names(ids, yuzu::agent::kAccountNameDeadline);
+        const auto answer = yuzu::processes::build_detail_answer(
+            read.status, read.list, ids, names.status, names.list, *filters, now_unix_ms,
+            yuzu::processes::kDetailMaxBytes);
+        for (const std::string& row : answer.rows)
+            ctx.write_output(row);
+        if (!answer.provenance.empty())
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  answer.provenance);
         return 0;
     }
 
