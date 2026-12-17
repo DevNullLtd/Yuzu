@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -266,8 +267,12 @@ TEST_CASE("the handle count follows this process's real descriptors",
         return *self.handles;
     };
     // Other threads of this process open and close descriptors too, so a measurement counts only
-    // when the listings on both sides of it agree.
-    for (int attempt = 0; attempt < 5; ++attempt) {
+    // when the listings on both sides of it agree. A reader that leaks a descriptor, or closes one
+    // it does not own, moves the count on every attempt: that fails.
+    constexpr int kAttempts = 5;
+    int rose = 0;
+    std::set<std::int64_t> deltas;
+    for (int attempt = 0; attempt < kAttempts; ++attempt) {
         const std::uint64_t before = handles();
         std::uint64_t during = 0;
         {
@@ -278,11 +283,17 @@ TEST_CASE("the handle count follows this process's real descriptors",
             }
             during = handles();
         }
-        if (handles() != before)
-            continue;
-        CHECK(during == before + 8);
-        return;
+        const auto delta = static_cast<std::int64_t>(handles() - before);
+        if (delta == 0) {
+            CHECK(during == before + 8);
+            return;
+        }
+        rose += delta > 0 ? 1 : 0;
+        deltas.insert(delta);
     }
+    CAPTURE(rose, deltas.size(), *deltas.begin(), *deltas.rbegin());
+    REQUIRE(rose < kAttempts);
+    REQUIRE(deltas.size() > 1);
     SKIP("this process's descriptor count did not hold still for one measurement");
 }
 #endif
