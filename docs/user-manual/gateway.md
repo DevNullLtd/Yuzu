@@ -2682,7 +2682,11 @@ read "What can still be lost" below before you rely on it.
   The gateway does not ask whether the agent has a session at that moment: between an agent's
   session process dying and its replacement registering the registry has none, although the stream
   is alive and the agent will not send again by itself. A report of an older session of the agent
-  that is given up after the agent reconnected leaves the row alone, and a signal or a session that
+  that is given up after the agent reconnected leaves the row alone. A report of the session the
+  registry names, or of one when the registry names none (the owner is restarting), that is given up
+  over an OLDER session's row takes the row for its own session (a swap of exactly the row that was
+  read, repeated up to three times if the row changed meanwhile), so the older session's late hold
+  cannot delete it with nothing owed; a registry that names a different live session leaves the row. A signal or a session that
   finds a row naming another session deletes it, counted in
   `yuzu_gw_guardian_owed_dropped_total{reason="stale_session"}`. A report that cannot be sent again
   (`lost`) marks nobody. The row also holds the backoff for asking the agent to replay: an agent

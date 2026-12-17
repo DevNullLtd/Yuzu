@@ -1580,6 +1580,36 @@ a_mark_names_its_session_and_another_sessions_upstream_mark_is_refused_test() ->
         ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count())
     end).
 
+%% R3 (sec3-2 / G8-4): an upstream give-up that meets another session's row writes nothing and
+%% hands back the row it read; replace_row/4 swaps that EXACT row (compare-and-swap) for a fresh
+%% row of the entry's session, and leaves the row alone, answering `stale', when it is no longer
+%% the row that was read (another writer got there first).
+a_stale_row_is_replaced_only_while_it_is_the_row_that_was_read_test() ->
+    with_store([], fun() ->
+        Up = fun(S) -> #{session => S, peer => <<"p">>, from => upstream} end,
+        {ok, created, _} = yuzu_gw_guardian_store:mark(a, Up(<<"s-1">>), 100, undefined),
+        {ok, other_session, Stale} = yuzu_gw_guardian_store:mark(a, Up(<<"s-2">>), 200, <<"h">>),
+        ?assertEqual(yuzu_gw_guardian_store:owed(a), Stale),
+        ?assertMatch(#{session := <<"s-1">>}, Stale),
+        %% the row as it was read: replaced, with the hold the caller minted
+        {ok, replaced, New} = yuzu_gw_guardian_store:replace_row(Stale, Up(<<"s-2">>), 300, <<"h">>),
+        ?assertMatch(#{session := <<"s-2">>, state := owed, gen := 1, hold_id := <<"h">>}, New),
+        ?assertEqual(New, yuzu_gw_guardian_store:owed(a)),
+        %% the same stale row again: the row is not that row any more, so nothing is written
+        ?assertEqual(stale, yuzu_gw_guardian_store:replace_row(Stale, Up(<<"s-3">>), 400, <<"i">>)),
+        ?assertEqual(New, yuzu_gw_guardian_store:owed(a)),
+        %% a row changed after it was read (here raised by its own session): also left alone
+        {ok, other_session, Read} = yuzu_gw_guardian_store:mark(a, Up(<<"s-4">>), 500, <<"j">>),
+        {ok, raised, _} = yuzu_gw_guardian_store:mark(a, Up(<<"s-2">>), 600, undefined),
+        ?assertEqual(stale, yuzu_gw_guardian_store:replace_row(Read, Up(<<"s-4">>), 700, <<"j">>)),
+        ?assertMatch(#{session := <<"s-2">>, gen := 2}, yuzu_gw_guardian_store:owed(a)),
+        %% no row at all: stale too (a deleted row is not resurrected by a stale decision)
+        true = yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(a)),
+        ?assertEqual(stale, yuzu_gw_guardian_store:replace_row(Read, Up(<<"s-4">>), 800, <<"j">>)),
+        ?assertEqual(none, yuzu_gw_guardian_store:owed(a)),
+        ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count())
+    end).
+
 %% A row that keeps no custody is not touched by an upstream give-up of its own session, and is
 %% replaced by a live session's own refusal of another one (the new session may hold custody).
 a_no_custody_row_is_replaced_only_by_a_newer_session_test() ->

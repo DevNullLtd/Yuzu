@@ -140,7 +140,7 @@
 
 -export([note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, frame_fingerprint/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
-         ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, owed/1,
+         ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, replace_row/4, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, no_custody_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
@@ -543,7 +543,9 @@ mark_owed(AgentId, Origin, NowMs) when is_map(Origin), is_integer(NowMs) ->
 %% `owed'), `replaced' (the session's own refusal over another session's row), `no_custody' (the
 %% row of the agent's own session says it keeps no copy: the caller counts the report lost,
 %% plan v3 decision 3), `other_session' (see mark_owed/3) or `ignored' (no table); the last
-%% three write nothing and return `none'.
+%% three write nothing: `no_custody' and `ignored' return `none', and `other_session' returns the
+%% other session's row AS IT WAS READ, so that a caller that decides the row should be replaced
+%% can do it with replace_row/4 on exactly that row.
 -spec mark(term(), origin(), integer(), undefined | binary()) ->
     {ok, created | raised | returned | replaced | other_session | no_custody | ignored,
      owed_row() | none}.
@@ -561,7 +563,7 @@ mark(AgentId, Origin, NowMs, HoldId) ->
                 no_custody ->
                     {ok, no_custody, none};
                 other_session ->
-                    {ok, other_session, none};
+                    {ok, other_session, row_map(Old)};
                 {New, Event} ->
                     case cas_owed(Old, map_row(New)) of
                         true  -> {ok, Event, New};
@@ -570,6 +572,22 @@ mark(AgentId, Origin, NowMs, HoldId) ->
             end
     catch
         error:badarg -> {ok, ignored, none}
+    end.
+
+%% @doc Replace Stale, the row mark/4 read and found to be another session's, by a fresh `owed'
+%% row of the session and peer of Origin, carrying HoldId (the caller sends that first hold). It is a
+%% compare-and-swap on the EXACT row that was read: `stale' (nothing written, no row made) when the
+%% row has changed or gone since (a newer session marked its own, the tick moved it, or it was
+%% raised), so a decision taken from a read of the registry and the row can never overwrite a row
+%% it did not read. The caller decides what `stale' means (yuzu_gw_guardian reads again).
+-spec replace_row(owed_row(), origin(), integer(), binary()) -> {ok, replaced, owed_row()} | stale.
+replace_row(#{agent := AgentId} = Stale, Origin, NowMs, HoldId) when is_binary(HoldId) ->
+    New = fresh(AgentId, Origin, NowMs, HoldId),
+    try cas_owed(map_row(Stale), map_row(New)) of
+        true  -> {ok, replaced, New};
+        false -> stale
+    catch
+        error:badarg -> stale
     end.
 
 %% A new row, `owed' and ready now, for the session and peer of Origin; a hold sent now by its

@@ -117,6 +117,12 @@ agent_test_() ->
        fun a_give_up_over_a_stale_row_owes_the_live_session/0},
       {"R3: a give-up of an OLDER session's entry that meets the live session's row changes nothing (the reconnect resent it); one for a session that is not live either changes nothing",
        fun a_give_up_of_an_older_entry_leaves_the_live_row/0},
+      {"R3 (sec3-2, G8-4 B): the rebind replaces exactly the older session's row it read; a row a newer session wrote between the registry read and the write is left, and the newer session's own give-up stays owed",
+       fun the_rebind_never_overwrites_a_row_written_after_it_was_read/0},
+      {"R3 (sec3-2): a row the older session raised while the rebind was reading the registry is read again and still replaced, so the live session's report is owed",
+       fun a_row_changed_while_the_rebind_reads_is_read_again/0},
+      {"R3 (G8-4 A): a give-up of an entry whose session the registry does not name (its owner is mid-restart) still takes an older session's row, so the older session's stale clause cannot delete it with nothing owed",
+       fun a_give_up_while_the_owner_restarts_keeps_the_row_owed/0},
       {"plan 3.2: a new session clears the owed row an earlier one of the agent left (a reconnect resends the agent's copy)",
        fun new_session_clears_the_owed_row/0},
       {"plan 3.2: the end of the session clears its owed row, so the owed gauge falls",
@@ -895,13 +901,134 @@ a_give_up_of_an_older_entry_leaves_the_live_row() ->
         {ok, _} = yuzu_gw_agent:get_info(Pid),
         ?assertEqual(Row, yuzu_gw_guardian_store:owed(AgentId)),
         receive {send_command, _} -> ?assert(false, a_hold_for_an_older_entry) after 50 -> ok end,
-        %% and with no live session at all: the row is not moved either
+        %% and with a DIFFERENT live session, a give-up of an entry that is neither the row's nor
+        %% the live one's leaves the row as it is (a session that is not reachable)
+        ?assertEqual(Row, yuzu_gw_guardian_store:owed(AgentId)),
         stop_agent(Pid),
+        ok = wait_for_registry_gone(AgentId)
+    end).
+
+%% R3, the compare-and-swap (sec3-2 / G8-4 B). The agent's live session is `sess-r3-5' (the NEWER
+%% session) and an older session's row is on the table. A give-up of the entry of a session in
+%% between (`sess-r3-mid') reads the registry, which still names that session (the read is from before
+%% the newer one registered); while it does, the newer session registers and its own refusal writes
+%% its row (the lookup below does that, once). The rebind used to replace whatever row was there by
+%% then, so the newer session's row became the older one's and was deleted by the newer session's own
+%% first hold: its report owed nothing. Now the rebind swaps only the row it read, finds it changed,
+%% reads again and finds the newer session live.
+the_rebind_never_overwrites_a_row_written_after_it_was_read() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"r3-5">>, self()),
+        SNew = <<"sess-r3-5">>,
+        SMid = <<"sess-r3-mid">>,
+        SOld = <<"sess-r3-old">>,
+        Up = fun(S) -> #{session => S, peer => <<"10.0.0.1">>, from => upstream} end,
+        {ok, created, _} = yuzu_gw_guardian_store:mark(AgentId, Up(SOld), 0, undefined),
+        Test = self(),
+        Calls = atomics:new(1, []),
+        meck:new(yuzu_gw_registry, [passthrough, no_link]),
+        try
+            meck:expect(yuzu_gw_registry, lookup_local_session,
+                        fun(A) when A =:= AgentId, self() =:= Test ->
+                                case atomics:add_get(Calls, 1, 1) of
+                                    1 ->
+                                        ok = yuzu_gw_guardian:give_up(
+                                               AgentId, queue_full, 1,
+                                               #{session => SNew, peer => <<"10.0.0.2">>, from => session}),
+                                        {ok, {Pid, SMid}};
+                                    _ ->
+                                        meck:passthrough([A])
+                                end;
+                           (A) ->
+                                meck:passthrough([A])
+                        end),
+            ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(SMid)),
+            {ok, _} = yuzu_gw_agent:get_info(Pid),
+            %% the newer session's row stands, its own; nothing made it the older one's
+            ?assertMatch(#{session := SNew, state := owed, gen := 1, peer := <<"10.0.0.2">>},
+                         yuzu_gw_guardian_store:owed(AgentId)),
+            ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
+            %% and its hold, the one that row names, is the only one written (the live session keeps it)
+            #{hold_id := HoldId} = yuzu_gw_guardian_store:owed(AgentId),
+            receive {send_command, #{command_id := HoldId, action := <<"hold">>}} -> ok
+            after 1000 -> ?assert(false, no_hold_for_the_newer_session) end,
+            receive {send_command, _} -> ?assert(false, a_second_hold) after 50 -> ok end
+        after
+            catch meck:unload(yuzu_gw_registry),
+            stop_agent(Pid)
+        end
+    end).
+
+%% R3, the other way the compare-and-swap can lose: the row it read is still the OLDER session's but
+%% has changed (that session's own other entry was given up meanwhile and raised it). Leaving it would
+%% leave the live session's report owed nothing (the older session's stale clause deletes the row), so
+%% the decision is taken again from what is there now.
+a_row_changed_while_the_rebind_reads_is_read_again() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"r3-7">>, self()),
+        SLive = <<"sess-r3-7">>,
+        SOld = <<"sess-r3-old">>,
+        Up = fun(S) -> #{session => S, peer => <<"10.0.0.1">>, from => upstream} end,
+        {ok, created, _} = yuzu_gw_guardian_store:mark(AgentId, Up(SOld), 0, undefined),
+        Test = self(),
+        Calls = atomics:new(1, []),
+        meck:new(yuzu_gw_registry, [passthrough, no_link]),
+        try
+            meck:expect(yuzu_gw_registry, lookup_local_session,
+                        fun(A) when A =:= AgentId, self() =:= Test ->
+                                case atomics:add_get(Calls, 1, 1) of
+                                    1 -> {ok, raised, _} = yuzu_gw_guardian_store:mark(
+                                                             AgentId, Up(SOld), 5, undefined),
+                                         meck:passthrough([A]);
+                                    _ -> meck:passthrough([A])
+                                end;
+                           (A) ->
+                                meck:passthrough([A])
+                        end),
+            ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(SLive)),
+            {ok, _} = yuzu_gw_agent:get_info(Pid),
+            ?assertMatch(#{session := SLive, state := owed, gen := 1}, yuzu_gw_guardian_store:owed(AgentId)),
+            #{hold_id := HoldId} = yuzu_gw_guardian_store:owed(AgentId),
+            receive {send_command, #{command_id := HoldId, action := <<"hold">>}} -> ok
+            after 1000 -> ?assert(false, no_hold_for_the_live_session) end
+        after
+            catch meck:unload(yuzu_gw_registry),
+            stop_agent(Pid)
+        end
+    end).
+
+%% R3 (G8-4 A, the UP-15 case): the registry has no session for the agent at the moment of the
+%% give-up (its owner is mid-restart: the process and its stream are alive, the registry row is gone).
+%% An older session's row is on the table. The rebind used to leave it on a registry read that said
+%% nothing, and the older session's stale clause then deleted it when the owner came back: nothing
+%% owed for good. Now the row is taken for the entry's session, and the owner that comes back under
+%% that session holds it.
+a_give_up_while_the_owner_restarts_keeps_the_row_owed() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"r3-6">>, self()),
+        S2 = <<"sess-r3-6">>,
+        S1 = <<"sess-r3-old">>,
+        Up = fun(S) -> #{session => S, peer => <<"10.0.0.1">>, from => upstream} end,
+        ok = yuzu_gw_registry:deregister_agent(AgentId),
         ok = wait_for_registry_gone(AgentId),
-        {ok, created, _} = yuzu_gw_guardian_store:mark(<<"r3-3">>, Up(<<"s-a">>), 0, undefined),
-        Row3 = yuzu_gw_guardian_store:owed(<<"r3-3">>),
-        ok = yuzu_gw_guardian:give_up(<<"r3-3">>, ttl, 1, Up(<<"s-b">>)),
-        ?assertEqual(Row3, yuzu_gw_guardian_store:owed(<<"r3-3">>))
+        {ok, created, _} = yuzu_gw_guardian_store:mark(AgentId, Up(S1), 0, undefined),
+        ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(S2)),
+        ?assertMatch(#{session := S2, state := owed, gen := 1}, yuzu_gw_guardian_store:owed(AgentId)),
+        %% the owner is back (the registry names the session again), and the older session's late
+        %% hold cast is handled by it: the row is S2's now, so nothing is deleted
+        ok = yuzu_gw_registry:register_agent(AgentId, Pid, S2, [], <<>>),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, yuzu_gw_guardian_signal:new_id(), false, S1),
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertMatch(#{session := S2, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        %% and the session that took it holds it: its own hold goes to the stream
+        HoldId = yuzu_gw_guardian_signal:new_id(),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, HoldId, false, S2),
+        receive {send_command, #{command_id := HoldId, action := <<"hold">>}} -> ok
+        after 1000 -> ?assert(false, no_hold_for_the_returned_owner) end,
+        stop_agent(Pid)
     end).
 
 wait_for_registry_gone(AgentId) ->

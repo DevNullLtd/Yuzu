@@ -86,6 +86,9 @@
 %% server's "__guard__" intercept in agent_service_impl.cpp and the agent's
 %% reserved-name handling in agent.cpp).
 -define(GUARD_PLUGIN, <<"__guard__">>).
+%% How many times the rebind of an older session's row (owe_live_session/5) reads again after
+%% its compare-and-swap found the row changed, before it leaves the row.
+-define(OWE_TRIES, 3).
 
 %% @doc If ResponseFrame is a Guardian side-channel message, hold it for the
 %% upstream and return `forwarded`; otherwise return `passthrough` so the
@@ -223,36 +226,66 @@ custody_reason(false) -> no_custody_refused.
 %% session's (made by an earlier give-up, its hold cast to the live session's process and not yet
 %% handled, which will delete it) and this entry is the LIVE session's: it is owed under the live
 %% session, exactly as that session's own refusal would owe it (the row is replaced, a first hold
-%% goes to the live session). "Live" is the registry's session for the agent on this node; with
-%% none, or another one, the row is left as it is (a session that is neither is not reachable, and
-%% an agent build that keeps its own copy resends it when it connects), and a mark never waits for the registry.
+%% goes to the live session). The replacement is a compare-and-swap on the EXACT row that was read
+%% (yuzu_gw_guardian_store:replace_row/4), never a write over whatever is there by then: a newer
+%% session that marked its own row since keeps it, and the decision is taken again from a fresh
+%% read (at most ?OWE_TRIES times, then the row is left). Only a registry that names ANOTHER live
+%% session keeps the row from being replaced (a session that is neither is not reachable, and an
+%% agent build that keeps its own copy resends it when it connects). A registry that names none (an
+%% owner mid-restart, UP-15, or no registry yet) does not: the entry's session may be about to
+%% answer, and a row left as the older session's would be deleted by that session's own stale
+%% clause with nothing owed; if no session ever answers, the row is deleted after 120 s of absence
+%% like any other, and a different session that registers drops it (its copy is resent). A mark never
+%% waits for the registry beyond one local ETS read.
 owe(AgentId, Origin) ->
     owe(AgentId, Origin, yuzu_gw_guardian_signal:new_id()).
 
 owe(AgentId, Origin, HoldId) ->
+    owe(AgentId, Origin, HoldId, ?OWE_TRIES).
+
+owe(AgentId, Origin, HoldId, Tries) ->
     case yuzu_gw_guardian_store:mark(AgentId, Origin, erlang:monotonic_time(millisecond), HoldId) of
         {ok, Event, #{hold_id := HoldId} = Row} when Event =:= created; Event =:= returned;
                                                       Event =:= replaced ->
             yuzu_gw_guardian_signal:first_hold(Row);
         {ok, no_custody, none} ->
             no_custody;
-        {ok, other_session, none} ->
-            owe_live_session(AgentId, Origin, HoldId);
+        {ok, other_session, Stale} ->
+            owe_live_session(AgentId, Origin, HoldId, Stale, Tries);
         _NoNewHold ->
             ok
     end.
 
-%% The entry's session is not the row's: if it is the live one, the row is the live session's now.
-owe_live_session(AgentId, #{session := Session} = Origin, HoldId) when Session =/= undefined ->
-    case yuzu_gw_registry:lookup_local_session(AgentId) of
-        {ok, {_Pid, Session}} ->
-            %% the session's own refusal replaces another session's row (store:mark/4)
-            owe(AgentId, Origin#{from => session}, HoldId);
-        _NotTheLiveSession ->
-            ok
+%% The entry's session is not the row's (Stale, as mark/4 read it): unless another session is the
+%% live one, the row is the entry's session's now.
+owe_live_session(AgentId, #{session := Session} = Origin, HoldId, Stale, Tries)
+  when Session =/= undefined ->
+    case another_session_is_live(AgentId, Session) of
+        true ->
+            ok;
+        false ->
+            case yuzu_gw_guardian_store:replace_row(Stale, Origin, erlang:monotonic_time(millisecond),
+                                                    HoldId) of
+                {ok, replaced, Row} ->
+                    yuzu_gw_guardian_signal:first_hold(Row);
+                stale when Tries > 1 ->
+                    %% the row changed since it was read: decide again from what is there now
+                    owe(AgentId, Origin, HoldId, Tries - 1);
+                stale ->
+                    ok
+            end
     end;
-owe_live_session(_AgentId, _Origin, _HoldId) ->
+owe_live_session(_AgentId, _Origin, _HoldId, _Stale, _Tries) ->
     ok.
+
+%% Whether the registry names a live session of the agent that is not Session. No session, or no
+%% registry, is not one.
+another_session_is_live(AgentId, Session) ->
+    case yuzu_gw_registry:lookup_local_session(AgentId) of
+        {ok, {_Pid, Session}} -> false;
+        {ok, {_Pid, _Other}}  -> true;
+        _NoSession            -> false
+    end.
 
 event_name(returned) -> forward_returned;
 event_name(lost)     -> forward_lost.
