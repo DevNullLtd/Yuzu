@@ -3503,7 +3503,7 @@ TEST_CASE("openapi documents: the response status set of the hand-checked operat
         // FileSearchJob routes (file_search_job_routes.cpp, sink.Post("/api/v1/file-search/jobs")):
         // 202 (started, joined, pending_approval); 400 (a body the parse refuses, or a refusal of the
         // runner's shape and targets checks); 401 (auth_fn, a changed principal); 403 (service-scoped
-        // token, engine session, Execution:Execute, a cross-site cookie write, Forensics:Read, an
+        // token, engine session, Execution:Execute, a cross-site cookie write, FileRetrieval:Read, an
         // approval that cannot be used); 411 and 413 (the pre-routing body cap of a class that requires a
         // measurable body); 415 (a Content-Encoding the same stage refuses); 429 (the per-account bound
         // on pending approvals); 500 (the approval could not be created, an unknown token); 503 (a
@@ -3519,8 +3519,7 @@ TEST_CASE("openapi documents: the response status set of the hand-checked operat
         {"/file-search/jobs/{id}/cancel", "post", {"200", "401", "403", "404", "411", "413", "415", "500", "503"}},
         // sink.Get(.../jobs/([A-Za-z0-9_-]{1,128})/results): as the status route, plus 400 (a limit
         // outside 1..1000, a malformed cursor, an unknown or repeated query parameter); 403 also covers
-        // a missing Forensics:Read; 503 also covers a Forensics check that cannot be answered and an
-        // audit row that is not stored (nothing is served).
+        // a missing Response:Read; 503 also covers an audit row that is not stored (nothing is served).
         {"/file-search/jobs/{id}/results", "get", {"200", "400", "401", "403", "404", "411", "413", "415", "500", "503"}},
         // register_routes(): sink.Post("/api/v1/quarantine"): 201; 400 (body, whitelist, dispatch
         // check cannot classify); 401 (auth_fn); 403 (scoped gate, dispatch check); 500 (gate or

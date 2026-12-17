@@ -129,7 +129,7 @@ REQUIRED: list[tuple[str, str, str, str]] = [
 COUNTS: list[tuple[str, str, str, int, str]] = [
     ("job-match-statements", STORE_CPP, "file_search_job_store.job_match", 4,
      "job_match is touched by the answer writer's three statements and the one results SELECT, and nothing else: "
-     "a new statement is a new reader or writer of Forensics-tier rows"),
+     "a new statement is a new reader or writer of stored search matches"),
     ("job-match-results-select", STORE_CPP, "FROM dev LEFT JOIN file_search_job_store.job_match m ON m.job_id = $1", 1,
      "the results SELECT reads job_match once, joined to the devices of one job"),
 ]
