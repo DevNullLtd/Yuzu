@@ -562,9 +562,8 @@ void add_reserved(yuzu::filesystem::reserved::Set& set, std::string_view raw, bo
 
 // Windows network/device refusal. The agent runs as LocalSystem, so a `\\host\share\f` path would
 // make the machine account authenticate to that host and read from it, outside the caller's
-// per-device dispatch visibility. The shared predicate (agents/shared/local_path_policy.hpp;
-// action_refused_mounts applies the same drive-type rule to a list_dir target) judges the LEXICAL spelling BEFORE any
-// filesystem call, and again on the canonical result. RESIDUAL: the Windows decision is lexical, so
+// per-device dispatch visibility. The shared predicate (agents/shared/local_path_policy.hpp)
+// judges the LEXICAL spelling BEFORE any filesystem call, and again on the canonical result. RESIDUAL: the Windows decision is lexical, so
 // a junction or directory symlink to a share is followed by the canonicalising call itself before
 // the re-check can refuse it (follow-up: #8208); this plugin does not open handle-relative. POSIX: no mount-table
 // check here -- validate_path runs several times per action and operators legitimately read NFS
