@@ -2409,6 +2409,68 @@ TEST_CASE("CaStore::live_agent_leaf_pems lists only live AGENT leaves of that id
     CHECK(none->empty());
 }
 
+TEST_CASE("CaStore::recorded_leaf_for_csr returns the leaf made with the CSR's own key, with the chain",
+          "[ca_store][pg][wp01][agent_leaf_state]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, ca_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    CaStore store{pool};
+    REQUIRE(store.is_open());
+    auto ca_key = pki::generate_private_key(pki::KeyAlgo::EcP256);
+    REQUIRE(ca_key);
+    pki::CaParams cp;
+    cp.subject = {"Yuzu Test CA", "Yuzu"};
+    cp.validity = pki::validity_days_from_now(30);
+    auto ca = pki::self_sign_ca(*ca_key, cp);
+    REQUIRE(ca);
+    CaRoot root;
+    root.cert_pem = *ca;
+    root.chain_pem = "CHAIN-PEM";
+    root.key_ref = "test";
+    REQUIRE(store.set_root(root).has_value());
+
+    struct Made {
+        std::string csr, cert;
+    };
+    const auto make = [&](const std::string& serial, const std::string& id) {
+        auto key = pki::generate_private_key(pki::KeyAlgo::EcP256);
+        REQUIRE(key);
+        pki::CsrParams rp;
+        rp.subject = {id, "Yuzu"};
+        auto csr = pki::make_csr(*key, rp);
+        REQUIRE(csr);
+        pki::LeafParams lp;
+        lp.subject = {id, "Yuzu"};
+        lp.validity = pki::validity_days_from_now(30);
+        lp.usage = pki::LeafUsage{.client_auth = true};
+        auto leaf = pki::sign_csr(*csr, *ca, *ca_key, lp);
+        REQUIRE(leaf);
+        auto r = agent_leaf(serial, id, now_s() + 30 * 86400);
+        r.cert_pem = leaf->cert_pem;
+        REQUIRE(store.record_issued(r).has_value());
+        return Made{*csr, leaf->cert_pem};
+    };
+    const auto a = make("C1", "agent-x");
+    const auto b = make("C2", "agent-x");
+    const auto other = make("C3", "agent-y");
+
+    for (const auto& m : {a, b}) {
+        auto got = store.recorded_leaf_for_csr(m.csr, "agent-x");
+        REQUIRE(got.has_value());
+        REQUIRE(got->has_value());
+        CHECK((*got)->first == m.cert);
+        CHECK((*got)->second == *ca + "CHAIN-PEM");
+    }
+    const auto no_match = [&](const std::string& csr, const std::string& id) {
+        auto got = store.recorded_leaf_for_csr(csr, id);
+        return got.has_value() && !got->has_value();
+    };
+    CHECK(no_match(other.csr, "agent-x")); // another agent's key
+    CHECK(no_match(a.csr, "agent-y"));     // the right key under another id
+    CHECK(no_match("", "agent-x"));
+    REQUIRE(store.revoke("C1", "compromised").value_or(false));
+    CHECK(no_match(a.csr, "agent-x")); // a revoked leaf is never sent again
+}
+
 TEST_CASE("CaStore: kRevokeReasonReenrolled is a system marker an operator cannot write",
           "[ca_store][pg][wp01]") {
     YUZU_REQUIRE_PG_DB_TPL(db, ca_store_tpl);

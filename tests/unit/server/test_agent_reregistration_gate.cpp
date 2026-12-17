@@ -245,7 +245,7 @@ TEST_CASE("reregistration audit sink path: the aggregate row is a system row wit
     const ReregistrationEvidence ev{};
     auto audit_attempt = [&](const std::string& id, const std::string& src) {
         (void)apply_reregistration_gate(ReregistrationProofMode::Audit, &hooks, "direct", id, id, ev,
-                                        &metrics, sink, src);
+                                        std::string{}, &metrics, sink, src);
     };
     detail::reregistration_audit_clock_skew_ms() += 1'000'000;
     audit_attempt("window-reset", "x");
@@ -275,7 +275,8 @@ TEST_CASE("reregistration audit sink path: the aggregate row is a system row wit
     // enforce: a flood on ONE id is bounded to the refusal budget, still refused each time.
     for (int i = 0; i < 100; ++i) {
         const auto v = apply_reregistration_gate(ReregistrationProofMode::Enforce, &hooks, "direct",
-                                                 "flood-id", "flood-id", ev, &metrics, sink);
+                                                 "flood-id", "flood-id", ev, std::string{},
+                                                 &metrics, sink);
         CHECK(v.route == ReregistrationVerdict::Route::Refuse);
     }
     CHECK(refusal_rows > 0);

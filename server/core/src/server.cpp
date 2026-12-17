@@ -15046,28 +15046,18 @@ private:
             [](std::string_view segment) { return uri_encode_segment(segment); });
     }
 
-    /// The recorded (certificate, issuing chain) of the live leaf of `agent_id` whose private key
-    /// signed `csr_pem`; nullopt when there is none or the store could not answer (the caller then
-    /// treats the CSR as no proof). Same chain as sign_agent_csr returns.
+    /// CaStore::recorded_leaf_for_csr, with a failed read logged and answered as no match.
     std::optional<std::pair<std::string, std::string>>
     recorded_leaf_for_csr(const std::string& csr_pem, const std::string& agent_id) {
-        if (!ca_store_ || csr_pem.empty() || csr_pem.size() > pki::kMaxCsrPemBytes)
+        if (!ca_store_)
             return std::nullopt;
-        auto leaves = ca_store_->live_agent_leaf_pems(agent_id);
-        if (!leaves) {
+        auto leaf = ca_store_->recorded_leaf_for_csr(csr_pem, agent_id);
+        if (!leaf) {
             spdlog::warn("PKI: the certificates of agent {} could not be read: {}",
-                         ::yuzu::log_id_token(agent_id), ::yuzu::log_key_token(leaves.error()));
+                         ::yuzu::log_id_token(agent_id), ::yuzu::log_key_token(leaf.error()));
             return std::nullopt;
         }
-        for (auto& pem : *leaves) {
-            if (!pki::csr_proves_cert_key(csr_pem, pem))
-                continue;
-            const auto root = ca_store_->get_root();
-            if (!root || !*root)
-                return std::nullopt;
-            return std::make_pair(std::move(pem), (*root)->cert_pem + (*root)->chain_pem);
-        }
-        return std::nullopt;
+        return std::move(*leaf);
     }
 
     /// WP01 / owner decision D4: an agent re-enrolled with a single-use enrollment token and was

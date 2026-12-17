@@ -1126,6 +1126,10 @@ bool cert_matches_key(std::string_view, std::string_view) {
     (void)unavailable();
     return false;
 }
+bool csr_proves_cert_key(std::string_view, std::string_view) {
+    (void)unavailable();
+    return false;
+}
 bool cert_is_ca(std::string_view) {
     (void)unavailable();
     return false;

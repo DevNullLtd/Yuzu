@@ -6,6 +6,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "utf8_sanitize.hpp"
+#include "x509_ca.hpp"
 
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
@@ -1377,6 +1378,26 @@ CaStore::live_agent_leaf_pems(const std::string& agent_id) {
     for (int r = 0; r < n; ++r)
         out.push_back(text_col(res.get(), r, 0));
     return out;
+}
+
+std::expected<std::optional<std::pair<std::string, std::string>>, std::string>
+CaStore::recorded_leaf_for_csr(const std::string& csr_pem, const std::string& agent_id) {
+    if (csr_pem.empty() || csr_pem.size() > pki::kMaxCsrPemBytes)
+        return std::nullopt;
+    auto leaves = live_agent_leaf_pems(agent_id);
+    if (!leaves)
+        return std::unexpected(leaves.error());
+    for (auto& pem : *leaves) {
+        if (!pki::csr_proves_cert_key(csr_pem, pem))
+            continue;
+        const auto root = get_root();
+        if (!root)
+            return std::unexpected(root.error());
+        if (!*root)
+            return std::unexpected(std::string(kCaDbErrorPrefix) + "no CA root on record");
+        return std::make_pair(std::move(pem), (*root)->cert_pem + (*root)->chain_pem);
+    }
+    return std::nullopt;
 }
 
 std::expected<std::vector<std::string>, std::string>

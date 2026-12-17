@@ -901,6 +901,8 @@ TEST_CASE("x509_ca: csr_proves_cert_key accepts only a genuine CSR made with the
         BIO_free(out);
         return pem;
     }();
+    REQUIRE(broken.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
+    REQUIRE(broken.size() == csr.size()); // only the signature differs, so it is the signature check
     CHECK_FALSE(csr_proves_cert_key(broken, leaf->cert_pem));
 
     CHECK_FALSE(csr_proves_cert_key("", leaf->cert_pem));
