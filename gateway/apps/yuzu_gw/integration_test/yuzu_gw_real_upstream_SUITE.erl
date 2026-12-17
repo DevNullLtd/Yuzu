@@ -808,8 +808,9 @@ start_test_agent(AgentId, SessionId, RegisterReq) ->
 %% What the server says about a session, asked on the same wire the gateway uses
 %% (a BatchHeartbeat for it through the real client): `known' when the server
 %% resolves it and acknowledges the heartbeat. Listed back, it is `unknown' when
-%% the server does not hold it, or `awaiting_replay' when the server lists it only
-%% to have it replayed (a directory row but no local entry, or no delivery path).
+%% the server's directory does not hold it, or `awaiting_replay' when it is listed
+%% only to have it replayed (for example a directory row but no local entry, or no
+%% delivery path).
 server_session_state(SessionId) ->
     Def = #{marshal   => fun(M) -> gateway_pb:encode_msg(M, 'yuzu.gateway.v1.BatchHeartbeatRequest') end,
             unmarshal => fun(B) -> gateway_pb:decode_msg(B, 'yuzu.gateway.v1.BatchHeartbeatResponse') end},
