@@ -1,6 +1,7 @@
 // libFuzzer harness for agents/shared/binary_header_macho.hpp - the bounded Mach-O thin and
-// universal header and load-command reader. Every byte of a scanned file is attacker-chosen, so
-// read_macho must be total: no crash, no out-of-bounds read, no unbounded work.
+// universal header and load-command reader, and the code-signature locator. Every byte of a scanned
+// file is attacker-chosen, so read_macho and locate_macho_signatures must be total: no crash, no
+// out-of-bounds read, no unbounded work.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when
 // adding sources.
@@ -33,5 +34,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     starved.max_bytes = 96;
     starved.max_reads = 3;
     (void)bh::read_macho(src, {}, starved);
+
+    // 4. The code-signature locator: defaults, a two-entry SuperBlob cap, and a starved budget.
+    (void)bh::locate_macho_signatures(src);
+    bh::MachoLimits few_blobs;
+    few_blobs.max_superblob_count = 2;
+    (void)bh::locate_macho_signatures(src, few_blobs);
+    (void)bh::locate_macho_signatures(src, {}, starved);
     return 0;
 }

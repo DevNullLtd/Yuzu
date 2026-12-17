@@ -102,8 +102,11 @@ struct MemTree {
         };
         // The paged listing: the page PageSelector selects from the directory's entries, with no identity (a
         // test that needs one decorates the call, as it does list()).
-        o.list_page = [this](const std::string& d, const ListFloor& floor, std::size_t cap) {
+        o.list_page = [this](const std::string& d, const ListFloor& floor, std::size_t cap,
+                             const std::function<bool()>&) {
             page_calls.push_back({d, floor});
+            if (floor.name.empty())
+                listed.push_back(d); // the first page of a directory is a listing of it
             clock += list_step;
             ListResult r;
             const auto it = dirs.find(d);

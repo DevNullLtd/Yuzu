@@ -107,6 +107,17 @@ void DiscoveryRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
                          return;
                      }
 
+                     if (!is_valid_entra_tenant_id(ec.tenant_id)) {
+                         (void)detail::emit_behavioral_audit(
+                             audit_fn, req, res, "directory.sync", "failure", "Directory",
+                             "entra", "invalid_tenant_id");
+                         res.status = 400;
+                         res.set_content(
+                             R"({"error":"tenant_id is not a valid Entra tenant id"})",
+                             "application/json");
+                         return;
+                     }
+
                      // Audit-first (ADR-0033 section 9): no `attempted` row, no sync. The
                      // row names the provider only; the credentials never reach it.
                      if (!detail::audit_attempted(audit_fn, req, res, "directory.sync",
@@ -515,10 +526,10 @@ void DiscoveryRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
                      }
                  }
 
-                 std::string created_by = "unknown";
                  auto session = auth_fn(req, res);
-                 if (session)
-                     created_by = session->username;
+                 if (!session)
+                     return; // auth_fn answered 401: the gate's credential is gone
+                 const std::string created_by = session->username;
 
                  auto depl_result = patch_manager->deploy_patch(
                      kb_id, agent_ids, reboot, created_by, reboot_delay, reboot_at);
@@ -764,11 +775,9 @@ void DiscoveryRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
                      }
                  }
 
-                 auto session = auth_fn(req, res);
-                 if (session) {
-                     audit_fn(req, "deployment.create", "success", "DeploymentJob",
-                              *result, target);
-                 }
+                 // The job exists: the row is written whether or not the credential still
+                 // resolves (the audit writer names the request's first actor).
+                 audit_fn(req, "deployment.create", "success", "DeploymentJob", *result, target);
 
                  res.status = 201;
                  nlohmann::json resp = {{"id", *result}, {"status", "pending"}};

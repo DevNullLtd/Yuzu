@@ -1,0 +1,180 @@
+# imprint
+
+<!-- BEGIN GENERATED: plugin-doc-gen header -->
+| | |
+|---|---|
+| **What it does** | Retained file identity index kept on each device: owner-only store, byte budget with eviction, a local switch, and the baseline that walks the device's local volumes and hashes their files under the governor |
+| **Version** | 1.0.0 |
+| **Kind** | Action · mutating · on-demand |
+| **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
+| **Actions** | `configure` (definition `crossplatform.imprint.configure`) |
+| **Security** | securable `Infrastructure` · operation Write · risk Medium · dispatch Mutating · approval gate AdminOrApproval |
+| **Roles** | execute: endpoint-admin · author: content-author |
+<!-- END GENERATED -->
+
+## How it works
+
+Imprint is the retained file identity index of ADR-3019. In this build it holds the store, the byte budget, the switch and the baseline: the first complete index of the device's local volumes. `init` opens `<agent.data_dir>/imprint.db` (owner-only: POSIX mode 0600, a Windows owner-only DACL) and starts one maintenance worker thread, which `shutdown` joins after setting the flag that ends a hash in flight. A store that cannot be made owner-only, or cannot be opened, leaves the plugin loaded and every call answers a failed status row.
+
+`configure` is the one action. With no parameter it changes nothing and answers the five settings, the indexing state, the store's size and its entry count. With parameters it checks every one first and stores none if any is malformed; otherwise it stores all of them in one transaction and wakes the worker. Imprint is on by default (`enabled=true`), with a 4 GiB byte budget, a 1 GiB free-disk floor and no excluded directory.
+
+The worker's tick keeps the store inside its budget in bounded batches that check for a stop between batches, then runs one step of the baseline. Over the budget it evicts the coldest directory first; below the free-disk floor it admits nothing new but still evicts and trims; with `enabled=false` it writes nothing.
+
+**The baseline** starts by itself while the switch is on, has no start action and no pace setting, and yields to the device's load. Each step reads the device's volume list and plans one unit per local volume it can walk (a volume it can name and cannot index is `unsupported`, and a network mount is excluded and reported). A volume is walked first, in sorted depth-first slices that commit their entries and their position in one transaction, so a stop or a restart resumes at the last commit. When no volume is being walked, a digest pass hashes the files whose digest is pending, smallest first, in batches. Every name of a hard-linked file is an entry, and only the default data stream is read.
+
+- **Exclusions.** Four categories are always excluded, have no setting and are reported under their own reasons: network mounts, cloud placeholders, pseudo-filesystems and the macOS system and data volume duplicates. `excluded_dirs` adds directories; an excluded directory is never entered, is reported by one `excluded` coverage row, and the entries stored under it are removed before a changed list takes effect. A list entry at or above a volume's root excludes the whole volume. A path reached through a link excludes nothing: only the walked spelling is compared.
+- **Hashing under a held handle.** A file is hashed through the descriptor (Linux, macOS) or handle (Windows) that was opened, checked and stamped, never through a path checked earlier. The digest is recorded only when the stamp is equal before and after the read; a file that changed under the read stays pending. A cloud placeholder, a link and a non-regular file are skipped and never read.
+- **Pace.** Every listing, stamp and hash is a bounded agent-core call at lowered disk priority. The hash worker reads the device's load between its reads and naps and pauses by it; on Windows it also reads at background I/O priority. A pause is the worker's own wait, which a stop request ends.
+- **Retries.** A pass that ends with files still pending (a timeout, a file held open elsewhere, a changed file) is not begun again for an hour, unless a slice has stored entries since.
+
+```mermaid
+flowchart LR
+  OP[Operator / workflow] --> SRV[Server<br/>authz: Infrastructure.Write]
+  SRV -- gRPC mTLS --> HOST[Agent plugin host] --> EX[imprint.execute]
+  EX --> CFG[configure: validate all, then store all]
+  CFG --> DB[(imprint.db in agent.data_dir)]
+  DB --> W[maintenance worker: evict, trim, stay idle when off]
+  EX --> ROWS[setting / indexing / store rows + typed result status] --> RS[(ResponseStore)] --> API[REST /api/responses]
+```
+
+## OS capability
+
+<!-- BEGIN GENERATED: plugin-doc-gen capability -->
+| Action | Windows | macOS | Linux |
+|---|---|---|---|
+| `configure` | ✅ supported · rung 1 · sqlite | ✅ supported · rung 1 · sqlite | ✅ supported · rung 1 · sqlite |
+
+**Declared limits per leg** (descriptor fallback text, verbatim):
+
+- **`configure` / Windows** — the baseline reads the directories and files of the fixed NTFS drives through handle-relative opens and hashes regular files under a held handle, never a cloud placeholder
+- **`configure` / macOS** — the baseline reads the directories and files of the local filesystems from the mount table through no-follow opens and hashes regular files under a held descriptor, never a dataless file
+- **`configure` / Linux** — the baseline reads the directories and files of the local filesystems on the allow-list from /proc/self/mountinfo through no-follow opens and hashes regular files under a held descriptor
+<!-- END GENERATED -->
+
+## Privileges and prerequisites
+
+| OS | Runs as | Extra grant needed | Measured | If the read is refused |
+|---|---|---|---|---|
+| Windows | agent service account | None: it writes only its own store in the agent data directory and reads the fixed NTFS drives' directories and files through handle-relative opens | not measured yet | `error\|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated |
+| macOS | agent service account | None: it writes only its own store in the agent data directory and reads the local volumes' directories and files through no-follow opens | `configure` 2026-12-13, macOS arm64 build host, standard user (euid 501); the baseline's reads are not measured yet | `error\|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated |
+| Linux | agent service account | None: it writes only its own store in the agent data directory and reads the local volumes' directories and files through no-follow opens | not measured yet | `error\|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated |
+
+A link at the store file or at one of its three sidecar names (`-wal`, `-shm`, `-journal`) is refused, and so is a store that is not a regular file. The data directory is resolved once and the store is opened through the resolved path, so a link at the directory itself is followed (a data directory legitimately sits behind a link on macOS). On Windows a store owned by another account or carrying more than one name is refused as well. A directory or file the agent's account cannot read is reported as unreadable or as failed coverage and is never read another way; an agent that runs unprivileged therefore indexes less than one that runs as the system account. No external binaries, no subprocesses, no network access.
+
+## Data contract
+
+### Inputs
+
+<!-- BEGIN GENERATED: plugin-doc-gen inputs -->
+| Definition | Parameter | Type | Required | Default | Constraints | Description |
+|---|---|---|---|---|---|---|
+| `crossplatform.imprint.configure` | `enabled` | string | no | - | pattern: ^(true\|false)$ | "true" (default) keeps Imprint on; "false" stops every index write and all maintenance on the device, except that a file already being hashed is read on to its deadline (up to about an hour) and holds maintenance until then. Valid: "true" \| "false". |
+| `crossplatform.imprint.configure` | `tags_enabled` | string | no | - | pattern: ^(true\|false)$ | Whether Imprint may write and rely on its tag on a file (ADR-3019 D14). "true" is the default. This build writes no tag, so the value is stored and reported and changes nothing else. Valid: "true" \| "false". |
+| `crossplatform.imprint.configure` | `budget_bytes` | string | no | - | pattern: ^[0-9]+$ | Cap on what imprint.db holds (used pages plus the write-ahead log), in whole bytes. Default 4294967296 (4 GiB). A value that is not a whole number is refused with an error\| line and nothing changes. A value under 67108864 (64 MiB) is stored, stops admission and reads disabled_budget_too_small, and the store is still trimmed to it: 16777216 (16 MiB) or less every directory below a volume root is evicted. Use enabled=false to stop indexing and keep the index. Lowering it makes maintenance evict the coldest directories until the store fits; raising it again does not restore what was evicted. |
+| `crossplatform.imprint.configure` | `free_disk_floor_bytes` | string | no | - | pattern: ^[0-9]+$ | Free bytes the volume holding the store must keep. Below it, Imprint admits no new entry (the state reads paused_low_disk); eviction and trimming carry on. Default 1073741824 (1 GiB). Whole bytes; zero turns the floor off. |
+| `crossplatform.imprint.configure` | `excluded_dirs` | string | no | - | pattern: ^\s*\[[\s\S]*\]\s*$ | A JSON array of absolute directory paths Imprint leaves out of the index, for example ["/srv/backups","D:/scratch"]; "[]" clears the list. Default "[]". At most 256 paths, each at most 4096 bytes: a Linux or macOS path starts with / and a Windows path with a drive letter, and a relative path, a UNC path, a path with a . or .. component and a NUL are refused. The list replaces the stored one, repeated and trailing separators are dropped, a path is matched on whole components and compared by the device's own case rule (the invariant upper-case on Windows). A listed directory and everything below it is never entered, is reported as excluded, and loses any entry already stored under it before a new list takes effect. Network mounts, cloud placeholders, pseudo filesystems and the macOS system and data duplicates are always left out and have no setting. A malformed list stores nothing and the call answers an error\| line. |
+<!-- END GENERATED -->
+
+### Outputs
+
+Rows are pipe-delimited `<row_kind>|<name>|<value>`. `configure` answers five `setting` rows (`enabled`, `tags_enabled`, `budget_bytes`, `free_disk_floor_bytes`, `excluded_dirs`, the last as a JSON array in its stored spelling with a `|` in a path written as the escape `\u007c`), one `indexing|state|<state>` row and three `store` rows (`data_bytes`, `physical_bytes` and `entries`, the number of names the index holds; each is `unknown` when it could not be read, never 0). A failure answers one `error|<text>` row with return code 1; an unknown action answers `unknown action: <name>`.
+
+<!-- BEGIN GENERATED: plugin-doc-gen outputs -->
+**`crossplatform.imprint.configure` — `row_kind|name|value`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `row_kind` | string | `setting` `indexing` `store` | Windows, Linux, macOS | `setting` | What the row reports. Values: setting \| indexing \| store. |
+| `name` | string | - | Windows, Linux, macOS | `budget_bytes` | The setting key (enabled, tags_enabled, budget_bytes, free_disk_floor_bytes, excluded_dirs), "state" on the indexing row, or the store figure (data_bytes, physical_bytes, entries) on a store row. |
+| `value` | string | - | Windows, Linux, macOS | `4294967296` | The value as a string. The indexing state is one of off, disabled_budget_too_small, measurement_failed, budget_reduction_pending, capped, paused_low_disk, active. The excluded_dirs value is the stored list as compact ASCII JSON, with a \| in a path written as \u007c so a row keeps its three columns. The store sizes are whole bytes and entries is the number of names the index holds; each is "unknown" when it could not be read. |
+<!-- END GENERATED -->
+
+### Result status
+
+Surfaced as `plugin_result_status` on the command response.
+
+| Status | Completeness | Provenance | When |
+|---|---|---|---|
+| `OK` | full | none | `configure` answered the settings, with or without a change |
+| `UNAVAILABLE` | unknown | `imprint:store_unavailable` | the store could not be opened at start |
+| `UNAVAILABLE` | unknown | `imprint:settings_unreadable` | the stored settings could not be read |
+| `UNAVAILABLE` | unknown | `imprint:settings_not_saved` | the settings could not be stored; none of the request is kept |
+| `UNAVAILABLE` | unknown | `windows:leg:exception` · `linux:leg:exception` · `macos:leg:exception` | the action failed inside the plugin; it answers one `error` row with this token |
+
+### Where the data goes
+
+- **Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response, land in the ResponseStore (90-day default retention), and are queryable at `/api/responses/{id}` and exportable as JSON from `/api/responses/{id}/export`.
+- **Not consumed by** the daily-sync device record, the Echo warehouse, DEX or metrics.
+- **Sensitivity.** The rows are the settings, the indexing state, two byte counts and an entry count. They name no person, file or installed software, except that the `excluded_dirs` row carries the directory paths the operator named, which can be a user's home. The store file sits in the agent data directory and holds every file name on the device's local volumes with each file's identity, size, times and SHA-256, so it is owner-only and is opened only when it can be made so; nothing in it leaves the device in this build. An entry stays in the store until it is evicted under the byte budget, removed because its directory was excluded, or overwritten by a later walk or digest pass; `enabled=false` keeps the index, a budget of 0 still keeps the names directly in a volume's root, and this build has no action that erases the index. A copied data directory carries the settings and the index with it.
+- **Siblings:** `crossplatform.echo.configure` (another local store with its own byte budget).
+
+## Sample output
+
+<!-- BEGIN GENERATED: plugin-doc-gen samples -->
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-16 · interactive user (elevated) · leg-hash a4739f4dab72
+
+```
+== action=configure
+setting|enabled|true
+setting|tags_enabled|true
+setting|budget_bytes|4294967296
+setting|free_disk_floor_bytes|1073741824
+setting|excluded_dirs|[]
+indexing|state|active
+store|data_bytes|86016
+store|physical_bytes|176688
+store|entries|0
+[result_status] OK / FULL
+```
+
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-15 · euid 501 · leg-hash a4739f4dab72
+
+```
+== action=configure
+setting|enabled|true
+setting|tags_enabled|true
+setting|budget_bytes|4294967296
+setting|free_disk_floor_bytes|1073741824
+setting|excluded_dirs|[]
+indexing|state|active
+store|data_bytes|86016
+store|physical_bytes|172568
+store|entries|0
+[result_status] OK / FULL
+```
+
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-16 · euid 0 · leg-hash a4739f4dab72
+
+```
+== action=configure
+setting|enabled|true
+setting|tags_enabled|true
+setting|budget_bytes|4294967296
+setting|free_disk_floor_bytes|1073741824
+setting|excluded_dirs|[]
+indexing|state|active
+store|data_bytes|86016
+store|physical_bytes|119008
+store|entries|0
+[result_status] OK / FULL
+```
+<!-- END GENERATED -->
+
+## Caveats and known gaps
+
+1. **`indexing|state|active` means the store is open and inside its budget.** It does not say the baseline has finished: the walk and the digest pass run in the background and only while the device is not busy, and the entry count grows as slices commit. A volume that has been walked and hashed still reads `building`: `current` and `reconciling` are set by no code path in this build, and the change feed that would keep the index current is not part of this plugin.
+2. **The switch is local to the device.** `enabled=false` stops index writes, the walk, the hashing and maintenance on that device only, from its next step: nothing is stored after it, but a file already being hashed is read on to its end or its deadline (up to about an hour) and holds the worker, budget eviction included, until then. The server kill switch (`PUT /api/v1/plugin-config/imprint/kill-switch?action=configure`) stops the server sending `configure`; it does not turn the index off.
+3. **Only proven corruption moves the store.** A store that fails the integrity check or is not a database is set aside beside itself as `imprint.db.corrupt-<time>` and an empty store is built. Any other open failure (busy, I/O, permission, cannot open) fails closed and moves nothing.
+4. **The budget evicts and does not restore.** A budget under 64 MiB is stored, stops admission (the baseline stores nothing) and still evicts to the budget: the state reads `disabled_budget_too_small` until the budget is raised, and at 16 MiB or less (0 included) every directory below a volume root is evicted. Lowering the budget evicts the coldest directories first, and raising it again does not bring them back. `enabled=false` is how to stop indexing and keep the index.
+5. **What the baseline cannot see or does not walk.** A stamp is a file's identity, size and times: a file rewritten after its digest was recorded keeps the old digest, because a volume is walked once, again only after the exclusion list changes or the volume is replaced, so a name created behind the walk's position (between two slices, or between two pages of a directory) can be missing from the index and nothing in this build finds it later. A listing or stamp that does not answer in its deadline drops its slice and the walk position stands; at the third deadline passed in a row the slice is kept with a `failed` coverage row for what did not answer, and the walk goes on. A call that never returns holds up its own volume only, until it returns or the agent restarts (on Windows, one that never returns from reading a file's bytes holds up hashing on every volume); a mount table read or volume list that never returns stops the whole walk. A shutdown ends the wait for a stalled listing, stamp, hash, mount table read or free-space probe within two seconds. The store's own calls wait for the store lock and run their statements under a 30 s deadline (the integrity check of an open under 120 s plus 120 s for each GiB of the file). A shutdown interrupts the store calls, but not the open's integrity check. A system call that itself blocks inside SQLite or the file system, the file checks of an open and the close of the store are not bounded. Merging coverage rows at their ceiling also removes the parent's remaining names, which the single walk does not index again. The FAT family and, on Windows, any volume that is not NTFS have no stable file ids; a Windows drive that is not fixed is not walked, and a Windows volume reached only through a folder has no volume row (the volume that holds the folder carries one `excluded` row for it); a plan holds at most 64 volumes in byte order of the mount path, and on a Linux or macOS device with more, the rest are not walked and the first volume walked carries one `plan_partial` gap row; a mount table the reader cannot read whole (more than 16,384 mounts) is not walked, and a volume it does not name is not reported detached; a filesystem that reports no creation time for a volume's root cannot show that the volume was replaced by another at the same mount point. A Windows placeholder row carries no size and no time, because the file is never opened, and a file whose hash timed out stays pending and is retried by the hourly rule. A stored name that names another object after the walk (a file replaced by a rename-save or a package update) stays pending as `identity_mismatch` and is hashed in full again each hour, since nothing in this build walks the volume again to store the other object. On Windows a directory junction at a file's name is refused by the open, so that file is `unreadable` (`access_denied`) and not skipped as `link`; a file symbolic link is `link`.
+
+## Source and tests
+
+<!-- BEGIN GENERATED: plugin-doc-gen source -->
+- Plugin: `agents/plugins/imprint/src/imprint_baseline.cpp` · `agents/plugins/imprint/src/imprint_baseline.hpp` · `agents/plugins/imprint/src/imprint_budget.hpp` · `agents/plugins/imprint/src/imprint_db.cpp` · `agents/plugins/imprint/src/imprint_db.hpp` · `agents/plugins/imprint/src/imprint_exclusions.hpp` · `agents/plugins/imprint/src/imprint_fs.hpp` · `agents/plugins/imprint/src/imprint_fs_posix.cpp` · `agents/plugins/imprint/src/imprint_fs_win.cpp` · `agents/plugins/imprint/src/imprint_maintenance.cpp` · `agents/plugins/imprint/src/imprint_maintenance.hpp` · `agents/plugins/imprint/src/imprint_plugin.cpp` · `agents/plugins/imprint/src/imprint_volumes.hpp`
+- Definitions: `content/definitions/imprint.yaml`
+- Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_imprint.hpp`
+- Tests: `tests/test_imprint_definition.py` · `tests/test_imprint_source_tripwire.py` · `tests/unit/test_imprint_baseline.cpp` · `tests/unit/test_imprint_budget.cpp` · `tests/unit/test_imprint_db.cpp` · `tests/unit/test_imprint_exclusions.cpp` · `tests/unit/test_imprint_fs_posix.cpp` · `tests/unit/test_imprint_fs_win.cpp` · `tests/unit/test_imprint_local_dispatcher.cpp` · `tests/unit/test_imprint_volumes.cpp`
+- Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/20261213-adr-imprint-and-renumber.changed.md` · `changelog.d/20261213-imprint-plugin-skeleton.added.md` · `changelog.d/20261214-imprint-baseline.added.md`
+<!-- END GENERATED -->

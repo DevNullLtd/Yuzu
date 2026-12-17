@@ -122,6 +122,28 @@ Memory Device
           std::to_string(16384LL * 1024 * 1024));
 }
 
+TEST_CASE("parse_dmidecode_memory: a label with nothing after the colon never throws (#7958)",
+          "[hardware][linux][memory]") {
+    // Each of the four read labels bare, in turn, beside one complete device.
+    for (const char* bare : {"Locator:", "Size:", "Type:", "Speed:"}) {
+        INFO("bare label: " << bare);
+        std::string dmi = "Handle 0x0024, DMI type 17, 40 bytes\nMemory Device\n";
+        dmi += std::string{"\t"} + bare + "\n";
+        dmi += "\tLocator: A0\n\tSize: 4096 MB\n\tType: DDR4\n\tSpeed: 2400 MT/s\n";
+        std::vector<std::string> rows;
+        REQUIRE_NOTHROW(rows = parse_dmidecode_memory(dmi));
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0] == "dimm|A0|4096|DDR4|2400|-|-|-");
+    }
+    // A bare label that comes last wins: a bare Size gives no module, a bare Locator an empty slot.
+    REQUIRE_NOTHROW(parse_dmidecode_memory("Memory Device\n\tSize: 4096 MB\n\tSize:\n"));
+    CHECK(parse_dmidecode_memory("Memory Device\n\tSize: 4096 MB\n\tSize:\n").empty());
+    // Output cut mid-label and mid-value.
+    for (const char* cut : {"Memory Device\n\tSize: 4096 MB\n\tLoca", "Memory Device\n\tSize: 4096 MB\n\tLocator",
+                            "Memory Device\n\tSize: 4096", "Memory Device\n\tSize:", "Memory Device\n\tSize"})
+        CHECK_NOTHROW(parse_dmidecode_memory(cut));
+}
+
 TEST_CASE("parse_dmidecode_memory: empty slot ('No Module Installed') is skipped",
           "[hardware][linux][memory]") {
     static constexpr const char* kDmi = R"(Handle 0x0024, DMI type 17, 40 bytes
@@ -392,4 +414,126 @@ TEST_CASE("build_linux_disk_rows: indices increment only across surviving (non-e
 TEST_CASE("build_linux_disk_rows: empty device list -> empty", "[hardware][linux][disks]") {
     FakeSysfs fs;
     CHECK(build_linux_disk_rows({}, fs.reader(), fs.linker()).empty());
+}
+
+// ── parse_cpuinfo / nominal_clock_mhz / build_cpu_rows ───────────────────────
+
+namespace {
+
+// Two-socket x86 text in the kernel's own field order: "physical id" comes AFTER "model name" inside a block.
+std::string x86_cpuinfo(const char* mhz_a, const char* mhz_b) {
+    std::string t;
+    auto block = [&](int cpu, int phys, const char* mhz) {
+        t += "processor\t: " + std::to_string(cpu) + "\n";
+        t += "vendor_id\t: GenuineIntel\n";
+        t += "model name\t: Intel(R) Xeon(R) Gold 6248 CPU @ 2.50GHz\n";
+        t += "stepping\t: 7\n";
+        t += std::string{"cpu MHz\t\t: "} + mhz + "\n";
+        t += "physical id\t: " + std::to_string(phys) + "\n";
+        t += "siblings\t: 40\n";
+        t += "cpu cores\t: 20\n\n";
+    };
+    block(0, 0, mhz_a);
+    block(1, 0, mhz_a);
+    block(20, 1, mhz_b);
+    return t;
+}
+
+} // namespace
+
+TEST_CASE("parse_cpuinfo: two packages, cores, threads, stepping and the first logical cpu",
+          "[hardware][linux][processors]") {
+    const auto pkgs = parse_cpuinfo(x86_cpuinfo("2494.140", "3100.000"));
+    REQUIRE(pkgs.size() == 2);
+    CHECK(pkgs[0].physical_id == 0);
+    CHECK(pkgs[0].model == "Intel(R) Xeon(R) Gold 6248 CPU @ 2.50GHz");
+    CHECK(pkgs[0].cores == 20);
+    CHECK(pkgs[0].threads == 40);
+    CHECK(pkgs[0].stepping == "7");
+    CHECK(pkgs[0].first_cpu == 0);
+    CHECK(pkgs[1].physical_id == 1);
+    CHECK(pkgs[1].model == pkgs[0].model); // model name before physical id still lands on ITS package
+    CHECK(pkgs[1].first_cpu == 20);
+}
+
+TEST_CASE("parse_cpuinfo: a non-numeric physical id, cpu cores or siblings never throws",
+          "[hardware][linux][processors]") {
+    const std::string text =
+        "processor\t: 0\nmodel name\t: X\nphysical id\t: zero\nsiblings\t: many\ncpu cores\t: 99999999999999999999999\n"
+        "stepping\t: x\n\n"
+        "processor\t: 1\nmodel name\t: X\nphysical id\t: \nsiblings\t:\ncpu cores\n";
+    std::vector<CpuPackage> pkgs;
+    REQUIRE_NOTHROW(pkgs = parse_cpuinfo(text));
+    REQUIRE(pkgs.size() == 1); // both unparsable ids read as package 0
+    CHECK(pkgs[0].physical_id == 0);
+    CHECK(pkgs[0].cores == 0);
+    CHECK(pkgs[0].threads == 0);
+    CHECK(build_cpu_rows(text, [](const std::string&) { return std::string{}; }, {}).size() == 1);
+}
+
+TEST_CASE("parse_cpuinfo: a non-x86 cpuinfo keeps the single-row shape (characterisation)",
+          "[hardware][linux][processors]") {
+    // arm64 prints no physical id, cpu cores or siblings; some kernels print a model name.
+    const std::string named = "processor\t: 0\nBogoMIPS\t: 50.00\nmodel name\t: ARMv8 Processor rev 4 (v8l)\n\n"
+                              "processor\t: 1\nBogoMIPS\t: 50.00\nmodel name\t: ARMv8 Processor rev 4 (v8l)\n";
+    const auto rows = build_cpu_rows(named, [](const std::string&) { return std::string{}; }, {});
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0] == "cpu|0|ARMv8 Processor rev 4 (v8l)|0|0|0|-|-");
+    // No model name, cores, siblings or stepping: nothing to report, the caller writes the sentinel.
+    CHECK(parse_cpuinfo("processor\t: 0\nBogoMIPS\t: 50.00\nFeatures\t: fp asimd\n").empty());
+    CHECK(parse_cpuinfo("").empty());
+}
+
+TEST_CASE("nominal_clock_mhz: token, then base_frequency, then cpuinfo_max_freq, then 0",
+          "[hardware][linux][processors]") {
+    // The model-name token wins over both sysfs values.
+    CHECK(nominal_clock_mhz("Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz", "2700000\n", "3100000\n") == 2300);
+    CHECK(nominal_clock_mhz("Intel(R) Core(TM) i7 @ 3.60 GHz", "", "") == 3600);
+    CHECK(nominal_clock_mhz("Pentium III @ 933MHz", "", "") == 933);
+    CHECK(nominal_clock_mhz("X @ 2.666GHz", "", "") == 2666);
+    // No token: cpufreq base_frequency, kHz rounded to nearest MHz.
+    CHECK(nominal_clock_mhz("AMD EPYC 7763 64-Core Processor", "2450000\n", "3500000\n") == 2450);
+    CHECK(nominal_clock_mhz("AMD EPYC", "2449500", "3500000") == 2450);
+    CHECK(nominal_clock_mhz("AMD EPYC", "2449499", "3500000") == 2449);
+    // Neither base_frequency nor a token: cpuinfo_max_freq.
+    CHECK(nominal_clock_mhz("AMD EPYC", "", "3500000\n") == 3500);
+    // Nothing at all, and garbage in each place.
+    CHECK(nominal_clock_mhz("", "", "") == 0);
+    CHECK(nominal_clock_mhz("X @ fast GHz", "n/a", "-1") == 0);
+    CHECK(nominal_clock_mhz("X @ 2.3 THz", "0", "99999999999999999999999") == 0);
+    CHECK(nominal_clock_mhz("X @ GHz", "abc", "") == 0);
+}
+
+TEST_CASE("build_cpu_rows: two cpuinfo texts that differ only in the live cpu MHz give identical rows (#6863)",
+          "[hardware][linux][processors]") {
+    const auto no_sysfs = [](const std::string&) { return std::string{}; };
+    const auto a = build_cpu_rows(x86_cpuinfo("1200.000", "1200.000"), no_sysfs, {});
+    const auto b = build_cpu_rows(x86_cpuinfo("3777.777", "800.123"), no_sysfs, {});
+    REQUIRE(a.size() == 2);
+    CHECK(a == b);
+    CHECK(a[0] == "cpu|0|Intel(R) Xeon(R) Gold 6248 CPU @ 2.50GHz|20|40|2500|-|7");
+    // The cpufreq attributes are read from the package's first logical cpu.
+    std::vector<std::string> asked;
+    const auto spy = [&](const std::string& path) {
+        asked.push_back(path);
+        return std::string{};
+    };
+    (void)build_cpu_rows("processor\t: 20\nmodel name\t: AMD EPYC\nphysical id\t: 1\n", spy, {});
+    REQUIRE(asked.size() == 2);
+    CHECK(asked[0] == "/sys/devices/system/cpu/cpu20/cpufreq/base_frequency");
+    CHECK(asked[1] == "/sys/devices/system/cpu/cpu20/cpufreq/cpuinfo_max_freq");
+}
+
+TEST_CASE("build_cpu_rows: socket designations apply only when there is one per package",
+          "[hardware][linux][processors]") {
+    const auto no_sysfs = [](const std::string&) { return std::string{}; };
+    const auto text = x86_cpuinfo("1", "1");
+    const auto joined = build_cpu_rows(text, no_sysfs, {"CPU0", "CPU1"});
+    REQUIRE(joined.size() == 2);
+    CHECK(joined[0].ends_with("|2500|CPU0|7"));
+    CHECK(joined[1].ends_with("|2500|CPU1|7"));
+    for (const auto& r : build_cpu_rows(text, no_sysfs, {"CPU0"}))
+        CHECK(r.ends_with("|2500|-|7"));
+    // Placeholder text from firmware is the absent marker.
+    CHECK(build_cpu_rows(text, no_sysfs, {"To Be Filled By O.E.M.", "  "})[0].ends_with("|-|7"));
 }

@@ -112,10 +112,17 @@ enum class CredentialCheck : int {
     /// PRODUCER INVARIANT: every site that returns this must be bounded by a
     /// staleness limit the consumer knows about. `McpStreamPump` clamps its
     /// authoritative floor forward by `Config::revalidate_max_staleness`, which
-    /// is wired from the ONE current producer's cache TTL
-    /// (`EnginePrincipalStore::kAuthCacheTtl`). A second producer with a longer
-    /// window, added without raising that config, would silently over-grant
-    /// grace — the clamp would credit a confirmation that never happened.
+    /// is wired from its ONE producer's cache TTL, the engine liveness cache
+    /// (`EnginePrincipalStore::kAuthCacheTtl`). A second producer reaching that
+    /// pump with a longer window, added without raising that config, would
+    /// silently over-grant grace — the clamp would credit a confirmation that
+    /// never happened.
+    ///
+    /// The other producer is `AuthRoutes::stream_authority`, for a session
+    /// cookie served from a cache that was not freshly confirmed
+    /// (`kSessionConfirmationFreshness`). It never reaches the pump
+    /// (`revalidate_stream` reports such a session as `kValid`); its consumer,
+    /// `StreamAuthorityWatch`, rides it like `kIndeterminate`.
     kValidStale,
 };
 
@@ -134,6 +141,27 @@ enum class CredentialReadMode : int {
     /// A cookie session has no such cache to bypass: it is adjudicated by
     /// `AuthManager::validate_session` in both modes (see `revalidate_stream`).
     kAuthoritative,
+};
+
+/// How old the last successful session-generation poll may be for a cached session still to count
+/// as freshly confirmed by the database (#7815, stream rechecks only). Above the ~1 s poll
+/// interval, so that a validation which lost the single-flight poll to another caller is not called
+/// stale.
+inline constexpr std::chrono::milliseconds kSessionConfirmationFreshness{5000};
+
+/// Whether a session validation counts as ACTIVITY. Passed explicitly (no default) to
+/// `AuthManager::validate_session`, so each caller states whether the read may slide the idle
+/// window.
+///
+/// `kNone` runs the identical adjudication as `kSlide` (the absolute expiry, the idle verdict
+/// including the authoritative re-read, the account gate and the cache-epoch guarded insert) and
+/// skips ONLY the two writes that record activity: the in-memory slide of `last_activity_at` /
+/// `steady_last_activity`, and the durable `SessionStore::touch_activity` mirror. A held-open
+/// stream that rechecks its cookie every tick uses it, so an open page cannot keep an idle
+/// session alive (#7815).
+enum class SessionTouch : int {
+    kSlide, ///< an ordinary request: the read counts as activity
+    kNone,  ///< a recheck: adjudicate, never record activity
 };
 
 struct UserEntry {
@@ -234,6 +262,12 @@ struct Session {
     std::string oidc_sub;             // OIDC subject claim (empty for local auth)
     std::string token_scope_service;  // Non-empty = token scoped to this service
     std::string mcp_tier;             // "readonly", "operator", "supervised", or "" (not MCP)
+    /// The `ApiToken::token_id` of the bearer credential this session was synthesized from
+    /// (`AuthRoutes::synthesize_token_session`); empty for every cookie session. Never persisted
+    /// (token sessions are synthesized per request). Read only through
+    /// `IssuanceCaller::from_session_fields`, so `ApiTokenStore` can recheck the caller's own
+    /// token row under the principal lock (token issuance hardening).
+    std::string api_token_id;
     /// Discriminator for the session's principal class — "human" (default) or
     /// "engine". Token sessions are synthesized fresh per request and never
     /// persisted (design doc §6); `synthesize_token_session` sets this from the
@@ -762,6 +796,14 @@ enum class RemoveUserOutcome : std::uint8_t {
                               ///< (#5214)
 };
 
+/// Outcome of `AuthManager::provision_sso_identity` (#5182). The OIDC callback lets the sign-in
+/// proceed on `kOk` and `kInvalidPrincipal` only; every other outcome refuses it.
+enum class SsoProvisionOutcome : std::uint8_t {
+    kOk,               ///< the row was written, or there is no durable store to write
+    kInvalidPrincipal, ///< the store refused the principal id shape; no row can exist
+    kWriteFailed,      ///< any other store failure (pool, SQL, embedded NUL)
+};
+
 /// Outcome of `AuthManager::update_role_checked` (#4966), the demotion twin of `RemoveUserOutcome`.
 enum class UpdateRoleOutcome : std::uint8_t {
     Updated,                  ///< the role now equals the requested one (written, or already so)
@@ -1054,6 +1096,13 @@ public:
     /// call this.
     void age_session_generation_refresh_for_test(std::chrono::milliseconds age);
 
+    /// TEST-ONLY: run `fn` (no lock held) when a generation poll has found a change, before the
+    /// cache is cleared, so a test can read in that span (#7815). Production code MUST NOT call
+    /// this.
+    void set_before_session_cache_clear_for_test(std::function<void()> fn) {
+        before_session_cache_clear_for_test_ = std::move(fn);
+    }
+
     /// TEST-ONLY: installs a callback fired in `validate_session_durable` after the
     /// session to serve has been obtained (from the cache, or from the store on a
     /// miss) and before the tail's cache insert, with NO lock held. It lets a test
@@ -1170,8 +1219,20 @@ public:
                              std::int64_t now_ms);
 
     /// Look up a session by cookie token. An empty token (no cookie) and an over-long one
-    /// never match; both return nullopt before any cache or store access.
-    std::optional<Session> validate_session(const std::string& token) const;
+    /// never match; both return nullopt before any cache or store access. `touch` says whether
+    /// a valid answer counts as activity (`SessionTouch`); the verdict is the same either way.
+    ///
+    /// `unreadable`, when non-null, is set to true if the nullopt came from a session or account
+    /// store read that could not be completed, and to false otherwise. The return value does not
+    /// change: an unreadable store never yields a session.
+    ///
+    /// `confirmation_age`, when non-null, is set to how long ago the database confirmed the
+    /// answer: zero for a session just read from the store (and for the store-less deployment),
+    /// otherwise the age of the last successful session-generation poll, which is what a cache
+    /// hit or an unreadable answer rests on. Reading it costs no database round trip.
+    std::optional<Session>
+    validate_session(const std::string& token, SessionTouch touch, bool* unreadable = nullptr,
+                     std::chrono::milliseconds* confirmation_age = nullptr) const;
 
     /// Authoritative read of `token`'s durable MFA proof for the approver freshness gate
     /// (#6079). Always goes to `SessionStore::find` (never the validate cache), so a cached
@@ -1203,8 +1264,9 @@ private:
     /// the store-less deployment keeps the legacy body unchanged. A degraded
     /// authoritative read for an uncached token fails the request (401), never a
     /// silent grant.
-    std::optional<Session> validate_session_durable(const std::string& token,
-                                                    bool idle_enabled) const;
+    std::optional<Session>
+    validate_session_durable(const std::string& token, bool idle_enabled, SessionTouch touch,
+                             bool* unreadable, std::chrono::milliseconds* confirmation_age) const;
 
     /// Account gate for a session built from a store row (the only way a session reaches the
     /// `validate_session_durable` cache). Closed three-way on `auth_source`: `local` is
@@ -1213,7 +1275,8 @@ private:
     /// account); ANY other value, empty included, is refused. On every refusal the cache entry
     /// for `key` is also erased, so a copy cached before a stale-distrust window cannot flip
     /// a refusal back to a grant when trust returns. Called with no lock held.
-    [[nodiscard]] bool session_account_admits(const std::string& key, const Session& session) const;
+    [[nodiscard]] bool session_account_admits(const std::string& key, const Session& session,
+                                              bool* unreadable) const;
 
 public:
 
@@ -1559,26 +1622,36 @@ public:
     /// #1852 — auto-provision (or refresh) a durable `users` row for an
     /// OIDC-authenticated principal, so JIT admin elevation (which reads
     /// `auth.db users.elevation_eligible`) has something to key on. Forwards
-    /// to `AuthDB::upsert_sso_identity(..., "oidc")` when `auth_db_` is set
-    /// (a legacy config-file-only deployment has no durable store — a
-    /// silent no-op). `principal` is the stable `"oidc:" + iss + "#" + sub`
-    /// form (matches `create_oidc_session`'s construction exactly — pass
-    /// the SAME string). Call this AFTER `create_oidc_session` at the route
-    /// layer, NOT from inside `create_oidc_session` itself: that method
-    /// holds `mu_` for the in-memory session map, and this performs
-    /// independent auth.db I/O that must not serialize behind it.
-    /// **Fail-soft**: an AuthDB error is logged and swallowed — the
-    /// caller's session is already minted and must not be un-minted
-    /// because provisioning failed; the principal simply cannot elevate
-    /// until a future successful login provisions it. SAML is NOT wired
-    /// to this method yet — ADR-2001 PR4a gave SAML a reserved-prefix
-    /// stable principal (`saml_principal_id`, see `create_saml_session`),
-    /// but no `auth.db` `users` row is ever provisioned for it, so a SAML
-    /// session still cannot elevate (JIT elevation's identity-source guard,
-    /// auth_routes.cpp, fails closed on the absent row) — that remains a
-    /// separate follow-up (docs/auth-architecture.md).
-    void provision_sso_identity(const std::string& principal, const std::string& iss,
-                                const std::string& sub, const std::string& display_name);
+    /// to `AuthDB::upsert_sso_identity(..., "oidc", idp_admin_group)` when
+    /// `auth_db_` is set (a legacy config-file-only deployment has no durable
+    /// store: `kOk`, nothing written). `principal` is the stable
+    /// `"oidc:" + iss + "#" + sub` form (matches `create_oidc_session`'s
+    /// construction exactly: pass the SAME string). Call this AFTER
+    /// `create_oidc_session` at the route layer, NOT from inside
+    /// `create_oidc_session` itself: that method holds `mu_` for the
+    /// in-memory session map, and this performs independent auth.db I/O that
+    /// must not serialize behind it.
+    ///
+    /// `idp_admin_group` is the administrator group the sign-in resolved admin
+    /// through, or empty when it resolved `user` for any reason. The caller
+    /// derives it from the SAME decision the session was minted with, never a
+    /// second one. A non-empty value is recorded with the database clock, an
+    /// empty one clears the record (see `AuthDB::upsert_sso_identity`).
+    ///
+    /// Outcome: `kOk` (written, or no durable store), `kInvalidPrincipal` (the
+    /// store refused the id shape: no row can exist, the sign-in proceeds) or
+    /// `kWriteFailed` (any other store failure: the caller MUST refuse the
+    /// sign-in and invalidate the session it just minted, because a demoting
+    /// sign-in whose write failed would leave an earlier administrator record
+    /// in place). SAML is NOT wired to this method yet: it has no durable
+    /// `users` row, so a SAML session cannot elevate (JIT elevation's
+    /// identity-source guard, auth_routes.cpp, fails closed on the absent
+    /// row), a separate follow-up (docs/auth-architecture.md).
+    [[nodiscard]] SsoProvisionOutcome provision_sso_identity(const std::string& principal,
+                                                             const std::string& iss,
+                                                             const std::string& sub,
+                                                             const std::string& display_name,
+                                                             const std::string& idp_admin_group);
 
     const std::filesystem::path& config_path() const { return cfg_path_; }
 
@@ -2101,6 +2174,9 @@ private:
     /// a store. Takes `session_gen_mtx_`; caller must NOT hold it.
     [[nodiscard]] bool session_generation_view_stale() const;
 
+    /// Age of the last successful session-generation poll; nullopt if none ever succeeded.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> session_generation_age() const;
+
     /// Shared body of every enrollment/pending store call: resolves the attached
     /// AuthDB (null => `StoreError::Unavailable`, fail closed) and counts a
     /// degrade (`yuzu_auth_enrollment_store_degrade_total{op,reason}`) on any
@@ -2160,6 +2236,7 @@ private:
     mutable std::mutex session_gen_mtx_;
     mutable std::uint64_t cached_session_gen_ = 0;
     mutable bool session_gen_valid_ = false;
+    std::function<void()> before_session_cache_clear_for_test_;
     mutable std::int64_t last_session_gen_refresh_ms_ = 0;
     // steady-ms of the last SUCCESSFUL generation read (bounded stale-serve, the
     // rbac_store pattern). 0 = never succeeded. Read by

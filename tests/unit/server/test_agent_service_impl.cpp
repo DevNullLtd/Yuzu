@@ -40,6 +40,7 @@
 #include "certificate_inventory_store.hpp"
 #include "enrollment_token_rejection.hpp"
 #include "event_bus.hpp"
+#include "execution_scope_rules.hpp" // #9163: the record owner stamp and ExecutionOwnerKey::owns
 #include "execution_tracker.hpp"
 #include "gateway_mgmt_stub_pool.hpp" // #4672: build_gateway_forward_terminal_failure
 #include "gateway_service_impl.hpp"
@@ -268,6 +269,71 @@ TEST_CASE("record_command_dispatch: an empty execution_id never erases a recorde
     REQUIRE(by_exec->size() == 1);
     CHECK((*by_exec)[0].execution_id == "exec-42");
     CHECK((*by_exec)[0].plugin == "echo");
+}
+
+// #9163: the wrapper threads the dispatch owner to the record, the owner stamped the way
+// `ServerImpl::derive_dispatch_caller` stamps it (`stamp_record_owner`, #9703)
+// binds a poll only for the session that dispatched, and a different owner on the same id changes
+// nothing.
+TEST_CASE("record_command_dispatch: the owner is recorded, binds only its own session, and a "
+          "conflicting owner leaves the record unchanged (#9163)",
+          "[pg][agent_service][executions][owner_key]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+
+    yuzu::server::auth::Session mina;
+    mina.username = "mina";
+    yuzu::server::auth::Session carol;
+    carol.username = "carol";
+    yuzu::server::auth::Session svc_token; // a service-scoped token minted by mina
+    svc_token.username = "mina";
+    svc_token.token_scope_service = "A";
+    const auto stamp = [](const yuzu::server::auth::Session& s) {
+        yuzu::server::DispatchCaller c;
+        yuzu::server::stamp_record_owner(c, s);
+        return c.record_owner;
+    };
+
+    SECTION("an operator dispatch records the owner and only that operator owns the record") {
+        h.svc.record_command_dispatch("echo-own-1", "echo", "sql", "exec-1", nullptr, stamp(mina));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-1");
+        REQUIRE(rec.has_value());
+        CHECK(rec->plugin == "echo");
+        CHECK(rec->action == "sql");
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(carol).owns(*rec));
+        // The minting account's service-scoped token owns nothing, even for its minter's record.
+        CHECK_FALSE(yuzu::server::execution_owner_key(svc_token).owns(*rec));
+    }
+    SECTION("a service-scoped session stamps an empty owner: the record is owned by nobody") {
+        CHECK(stamp(svc_token).empty());
+        h.svc.record_command_dispatch("echo-own-2", "echo", "sql", "exec-1", nullptr,
+                                      stamp(svc_token));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-2");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+        CHECK_FALSE(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(svc_token).owns(*rec));
+    }
+    SECTION("a dispatch with no owner argument records an empty owner") {
+        h.svc.record_command_dispatch("echo-own-3", "echo", "sql", "exec-1");
+        const auto rec = ts.tracker->lookup_command_record("echo-own-3");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+        CHECK_FALSE(yuzu::server::execution_owner_key(mina).owns(*rec));
+    }
+    SECTION("a second dispatch of the same id by another operator changes nothing") {
+        h.svc.record_command_dispatch("echo-own-4", "echo", "sql", "exec-1", nullptr, stamp(mina));
+        h.svc.record_command_dispatch("echo-own-4", "echo", "sql", "exec-2", nullptr, stamp(carol));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-4");
+        REQUIRE(rec.has_value());
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(carol).owns(*rec));
+    }
 }
 
 // ── process_gateway_response: per-status branches ──────────────────────────
@@ -785,6 +851,47 @@ TEST_CASE("evaluate_peer_binding: exact match short-circuits to ok (#1128)",
     const std::vector<std::string> wide{"0.0.0.0/0"};
     CHECK(AgentServiceImpl::evaluate_peer_binding(true, "10.0.0.1", "8.8.8.8", false, wide) ==
           O::exact_ok);
+}
+
+// ── ADR-3011 — does the Subscribe peer prove the agent? (stream_identity_bound) ──
+
+TEST_CASE("[stream_identity_bound] no identities is unbound: a plaintext listener and a TLS peer "
+          "with no client certificate both reach here with nothing (ADR-3011)",
+          "[agent_service][stream_identity_bound]") {
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "agent-1", false, false));
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "agent-1", true, true));
+}
+
+TEST_CASE("[stream_identity_bound] identities that do not contain the agent id are unbound "
+          "(a mismatched certificate)",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> other{"agent-2", "yuzu://install/agent/agent-2"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(other, "agent-1", false, false));
+    // The match is exact: a prefix or a different case is a different identity.
+    const std::vector<std::string> near{"agent-10", "AGENT-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(near, "agent-1", false, false));
+}
+
+TEST_CASE("[stream_identity_bound] a matching identity the wired recognizer rejects is unbound "
+          "(a foreign CA with a spoofed name)",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"agent-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(ids, "agent-1", /*recognizer_wired=*/true,
+                                                        /*recognised=*/false));
+}
+
+TEST_CASE("[stream_identity_bound] a matching identity with no recognizer wired, or one the "
+          "recognizer accepts, is bound",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"host.example", "agent-1"};
+    CHECK(AgentServiceImpl::stream_identity_bound(ids, "agent-1", false, false));
+    CHECK(AgentServiceImpl::stream_identity_bound(ids, "agent-1", true, true));
+}
+
+TEST_CASE("[stream_identity_bound] an empty agent id is unbound", "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"", "agent-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(ids, "", false, false));
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "", true, true));
 }
 
 TEST_CASE("evaluate_peer_binding: default (no accommodation) rejects a mismatch (#1128)",
@@ -2168,9 +2275,9 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
           "[pg][agent_service][gateway][inventory][device_ci]") {
     // Regression for the round-2 H1: the gateway generic-blob loop must skip every
     // TYPED source (is_typed_inventory_source) — else device_ci's serial/UUID/MAC
-    // lands in the generic InventoryStore, which is read on Infrastructure:Read,
-    // bypassing the new Inventory:Read securable (and breaking direct/gateway parity,
-    // since the direct path has no generic loop).
+    // lands in the generic InventoryStore, whose reads are gated as generic blobs
+    // (Inventory:Read) rather than through the typed source's own reader (and breaking
+    // direct/gateway parity, since the direct path has no generic loop).
     using yuzu::server::detail::GatewayUpstreamServiceImpl;
     using yuzu::server::InventoryStore;
     YUZU_REQUIRE_PG_DB_TPL(db, inventory_h1_tpl);
@@ -2184,7 +2291,7 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
 
@@ -2209,19 +2316,20 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
     // ADR-0070 D12 (slice-2 PR 2a-1): certificate_inventory is reserved as typed
     // before its seam exists, so the gateway drops it rather than storing it here.
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-inv", "certificate_inventory"));
-    auto custom_row = inv.get("agent-gw-inv", "custom_source");
+    auto custom_row = inv.get("agent-gw-inv", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
+
 }
 
 TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the generic "
           "InventoryStore (typed-registry same-change rule + SoftwareLicensing boundary)",
           "[pg][agent_service][gateway][inventory][software_licensing]") {
     // Clone of the device_ci H1 parity case for the software_licensing typed key
-    // (ADR-0024 Decision 5 / roadmap C-9 pattern): the gateway generic-blob loop
+    // (ADR-3018 Decision 5 / roadmap C-9 pattern): the gateway generic-blob loop
     // must skip every TYPED source (is_typed_inventory_source) — else detected-
-    // licence rows (incl. `user_ref`, the ADR-0024 D11 pseudonym) land in the
-    // generic InventoryStore, which is read on Infrastructure:Read, bypassing
+    // licence rows (incl. `user_ref`, the ADR-3018 D11 pseudonym) land in the
+    // generic InventoryStore, which is read on Inventory:Read, bypassing
     // the SoftwareLicensing securable (and breaking direct/gateway parity,
     // since the direct path has no generic loop).
     using yuzu::server::detail::GatewayUpstreamServiceImpl;
@@ -2235,7 +2343,7 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
     // No SoftwareLicensingStore wired — the skip must hold regardless of the
@@ -2258,7 +2366,7 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
 
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-lic", "software_licensing")); // not stored
-    auto custom_row = inv.get("agent-gw-lic", "custom_source");
+    auto custom_row = inv.get("agent-gw-lic", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
 }
@@ -2380,7 +2488,7 @@ TEST_CASE("ProxyInventory: app_usage is NOT double-stored into the generic Inven
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
     AppUsageStore usage{pool};
@@ -2406,9 +2514,46 @@ TEST_CASE("ProxyInventory: app_usage is NOT double-stored into the generic Inven
     CHECK(rows->size() == 1);
     // ...but the generic store never sees it.
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-usage-mixed", "app_usage")); // not stored
-    auto custom_row = inv.get("agent-gw-usage-mixed", "custom_source");
+    auto custom_row = inv.get("agent-gw-usage-mixed", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
+}
+
+TEST_CASE("ProxyInventory: a generic entry whose plugin name is over the cursor bound is dropped, "
+          "the report's other entries are stored",
+          "[pg][agent_service][gateway][inventory]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    using yuzu::server::InventoryStore;
+    YUZU_REQUIRE_PG_DB_TPL(db, app_usage_composition_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+    InventoryStore inv{pool};
+    REQUIRE(inv.is_open());
+    gateway_svc.set_inventory_store(&inv);
+
+    auto reg = make_gw_register(h.auth_mgr, "agent-gw-longkey", /*csr_pem=*/"");
+    apb::RegisterResponse rresp;
+    REQUIRE(gateway_svc.ProxyRegister(/*context=*/nullptr, &reg, &rresp).ok());
+    REQUIRE(rresp.accepted());
+
+    const std::string long_plugin(yuzu::server::kMaxPluginBytes + 1, 'z');
+    apb::InventoryReport rpt;
+    rpt.set_session_id(rresp.session_id());
+    rpt.mutable_collected_at()->set_millis_epoch(-5'000'000); // nonsense clock
+    (*rpt.mutable_plugin_data())[long_plugin] = "{\"k\":1}";
+    (*rpt.mutable_plugin_data())["custom_source"] = "{\"k\":2}";
+    apb::InventoryAck ack;
+    REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
+    CHECK(ack.received());
+
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-longkey", long_plugin));
+    auto row = inv.get("agent-gw-longkey", "custom_source", std::nullopt);
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->collected_at > 0); // the receipt time, not the negative value on the wire
 }
 
 namespace {
@@ -2520,7 +2665,7 @@ TEST_CASE("ProxyInventory (gateway): certificate_inventory reaches the typed sto
     REQUIRE(certs.row_counts("agent-gw-cert").has_value());
     CHECK(certs.row_counts("agent-gw-cert")->cert_fact == 1);
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-cert", "certificate_inventory"));
-    auto custom_row = inv.get("agent-gw-cert", "custom_source");
+    auto custom_row = inv.get("agent-gw-cert", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic sources still work
 
@@ -2562,7 +2707,7 @@ TEST_CASE("ProxyInventory: over-cap source maps are rejected before generic writ
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
     CHECK(ack.received());
 
-    auto rows = inv.get_agent_inventory("agent-gw-source-cap");
+    auto rows = inv.get_agent_inventory("agent-gw-source-cap", std::nullopt);
     REQUIRE(rows.has_value());
     CHECK(rows->empty());
     CHECK(h.metrics
@@ -2611,11 +2756,11 @@ TEST_CASE("ProxyInventory: a per-source blob nesting past kMcpMaxJsonDepth is re
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
     CHECK(ack.received()); // overall report still acked
 
-    auto poisoned_row = inv.get("agent-gw-depth", "poisoned_source");
+    auto poisoned_row = inv.get("agent-gw-depth", "poisoned_source", std::nullopt);
     REQUIRE(poisoned_row.has_value()); // not degraded
     CHECK_FALSE(poisoned_row->has_value()); // rejected, never stored
 
-    auto healthy_row = inv.get("agent-gw-depth", "healthy_source");
+    auto healthy_row = inv.get("agent-gw-depth", "healthy_source", std::nullopt);
     REQUIRE(healthy_row.has_value());
     REQUIRE(healthy_row->has_value());
     CHECK((*healthy_row)->data_json == R"({"k":1})"); // healthy sibling stored correctly

@@ -9,6 +9,11 @@
  *   - the resource directory is walked as exactly three fixed levels (no recursion, so no cycle),
  *     every header and entry wholly inside the directory's declared size;
  *   - the version data is read once into one buffer and the node tree is parsed inside it.
+ *
+ * locate_pe_signatures reads no resource: it walks the optional header to data directory 4 (the
+ * certificate table) and returns the file range of each PKCS#7 SignedData entry, with a flag for an entry of
+ * another type that it stepped over and a flag for entries it left unlisted at the bound. Nothing is verified
+ * and no digest is computed; the range is the bytes of the entry.
  */
 
 #pragma once
@@ -38,6 +43,7 @@ struct PeLimits {
     std::size_t max_key_units{128};
     std::size_t max_value_units{4096};
     std::size_t max_translations{64}; // over every VarFileInfo Translation value, in all
+    std::size_t max_signatures{16};   // PKCS#7 entries locate_pe_signatures lists; the rest set PeSignatures::more
 };
 
 struct PeStringTable {
@@ -56,6 +62,19 @@ struct PeVersionInfo {
     std::array<std::uint16_t, 4> product_version{};
     std::vector<PeStringTable> string_tables;
     std::vector<std::pair<std::uint16_t, std::uint16_t>> translations;
+};
+
+// One WIN_CERTIFICATE entry of type WIN_CERT_TYPE_PKCS_SIGNED_DATA in the certificate table.
+struct PeSignature {
+    std::uint64_t offset{0}; // file offset of the entry's bCertificate bytes (past its 8-byte header)
+    std::uint64_t size{0};   // dwLength minus that header
+};
+
+// What locate_pe_signatures found in the certificate table.
+struct PeSignatures {
+    std::vector<PeSignature> entries; // the first PKCS#7 entries, at most PeLimits::max_signatures, in file order
+    bool other_type{false};           // an entry of another wCertificateType was stepped over: not listed, not read
+    bool more{false};                 // a PKCS#7 entry past max_signatures was left unlisted; the walk ended there
 };
 
 // Portable UTF-16 -> UTF-8. An unpaired surrogate becomes U+FFFD.
@@ -327,6 +346,87 @@ private:
     std::size_t nodes_{0};
 };
 
+// What the DOS, COFF and optional-header walk found: enough for a reader to take any data directory.
+struct Headers {
+    std::uint16_t machine{0};
+    bool pe32_plus{false};
+    std::size_t num_sections{0};
+    std::size_t opt_size{0};   // SizeOfOptionalHeader, proven to lie inside the file
+    std::uint64_t opt_off{0};  // file offset of the optional header
+    std::size_t dirs_off{0};   // the data-directory table, relative to the optional header
+    std::uint32_t nrva{0};     // NumberOfRvaAndSizes as the file states it
+    std::string opt;           // the first min(opt_size, 240) bytes of the optional header
+};
+
+// The DOS header, the PE signature and COFF header, and the optional header's magic and directory
+// count. `coff_characteristics`, when given, is cleared on entry and set as soon as the COFF header is
+// read. A reader that needs data directory `i` checks `i < nrva` and that `opt_size` reaches the end
+// of its 8-byte entry at `dirs_off + 8 * i` before it loads one.
+[[nodiscard]] inline std::expected<Headers, ParseError>
+read_headers(Reader& rd, const PeLimits& lim, std::optional<std::uint16_t>* coff_characteristics) {
+    if (coff_characteristics)
+        coff_characteristics->reset();
+
+    // DOS header: "MZ" and e_lfanew at 0x3C.
+    if (rd.size() < 2)
+        return std::unexpected(ParseError::not_this_format);
+    const std::uint64_t dos_len = rd.size() < 64 ? rd.size() : 64;
+    auto dos = rd.read(0, static_cast<std::size_t>(dos_len));
+    if (!dos)
+        return std::unexpected(dos.error());
+    if ((*dos)[0] != 'M' || (*dos)[1] != 'Z')
+        return std::unexpected(ParseError::not_this_format);
+    const auto lfanew = load<std::uint32_t>(*dos, 0x3C, kLE);
+    if (!lfanew)
+        return std::unexpected(ParseError::truncated);
+
+    // "PE\0\0" + COFF header (20 bytes).
+    auto coff = rd.read(*lfanew, 24);
+    if (!coff)
+        return std::unexpected(coff.error());
+    if (coff->compare(0, 4, std::string_view("PE\0\0", 4)) != 0)
+        return std::unexpected(ParseError::not_this_format);
+    Headers h;
+    h.machine = *load<std::uint16_t>(*coff, 4, kLE);
+    if (coff_characteristics)
+        *coff_characteristics = *load<std::uint16_t>(*coff, 22, kLE);
+    h.num_sections = *load<std::uint16_t>(*coff, 6, kLE);
+    h.opt_size = *load<std::uint16_t>(*coff, 20, kLE);
+    if (h.num_sections > lim.max_sections)
+        return std::unexpected(ParseError::limit_exceeded);
+
+    // Optional header: magic and NumberOfRvaAndSizes.
+    if (h.opt_size < 2)
+        return std::unexpected(ParseError::malformed);
+    const auto opt_off = checked_add(*lfanew, 24);
+    if (!opt_off)
+        return std::unexpected(ParseError::truncated);
+    h.opt_off = *opt_off;
+    // The declared optional header must lie inside the file, whichever return follows: a size that
+    // runs past the end is truncated whether or not the file has a resource directory.
+    const auto opt_end = checked_add(h.opt_off, h.opt_size);
+    if (!opt_end || *opt_end > rd.size())
+        return std::unexpected(ParseError::truncated);
+    constexpr std::size_t kMaxOptRead = 112 + 16 * 8; // PE32+ fixed part + 16 directory entries
+    auto opt = rd.read(h.opt_off, h.opt_size < kMaxOptRead ? h.opt_size : kMaxOptRead);
+    if (!opt)
+        return std::unexpected(opt.error());
+    h.opt = std::move(*opt);
+    const std::uint16_t magic = *load<std::uint16_t>(h.opt, 0, kLE);
+    if (magic != 0x10b && magic != 0x20b)
+        return std::unexpected(ParseError::malformed);
+    h.pe32_plus = magic == 0x20b;
+    const std::size_t nrva_off = h.pe32_plus ? 108 : 92;
+    h.dirs_off = nrva_off + 4;
+    if (h.opt_size < h.dirs_off)
+        return std::unexpected(ParseError::malformed);
+    const auto nrva = load<std::uint32_t>(h.opt, nrva_off, kLE);
+    if (!nrva)
+        return std::unexpected(ParseError::truncated);
+    h.nrva = *nrva;
+    return h;
+}
+
 } // namespace pe_detail
 
 inline constexpr std::uint16_t kImageFileDll{0x2000}; // COFF Characteristics: IMAGE_FILE_DLL
@@ -343,77 +443,29 @@ read_pe_version(const Source& src, const PeLimits& lim = {}, ReadBudget budget =
                 std::optional<std::uint16_t>* coff_characteristics = nullptr) {
     using namespace pe_detail;
     const auto fail = [](ParseError e) { return std::unexpected(e); };
-    if (coff_characteristics)
-        coff_characteristics->reset();
     Reader rd(src, budget);
-
-    // DOS header: "MZ" and e_lfanew at 0x3C.
-    if (src.size < 2)
-        return fail(ParseError::not_this_format);
-    const std::uint64_t dos_len = src.size < 64 ? src.size : 64;
-    auto dos = rd.read(0, static_cast<std::size_t>(dos_len));
-    if (!dos)
-        return fail(dos.error());
-    if ((*dos)[0] != 'M' || (*dos)[1] != 'Z')
-        return fail(ParseError::not_this_format);
-    const auto lfanew = load<std::uint32_t>(*dos, 0x3C, kLE);
-    if (!lfanew)
-        return fail(ParseError::truncated);
-
-    // "PE\0\0" + COFF header (20 bytes).
-    auto coff = rd.read(*lfanew, 24);
-    if (!coff)
-        return fail(coff.error());
-    if (coff->compare(0, 4, std::string_view("PE\0\0", 4)) != 0)
-        return fail(ParseError::not_this_format);
+    const auto hdr = read_headers(rd, lim, coff_characteristics);
+    if (!hdr)
+        return fail(hdr.error());
     PeVersionInfo info;
-    info.machine = *load<std::uint16_t>(*coff, 4, kLE);
-    if (coff_characteristics)
-        *coff_characteristics = *load<std::uint16_t>(*coff, 22, kLE);
-    const std::size_t num_sections = *load<std::uint16_t>(*coff, 6, kLE);
-    const std::size_t opt_size = *load<std::uint16_t>(*coff, 20, kLE);
-    if (num_sections > lim.max_sections)
-        return fail(ParseError::limit_exceeded);
-
-    // Optional header: magic, NumberOfRvaAndSizes, data directory index 2 (resources).
-    if (opt_size < 2)
-        return fail(ParseError::malformed);
-    const auto opt_off = checked_add(*lfanew, 24);
-    if (!opt_off)
-        return fail(ParseError::truncated);
-    // The declared optional header must lie inside the file, whichever return follows: a size that
-    // runs past the end is truncated whether or not the file has a resource directory.
-    const auto opt_end = checked_add(*opt_off, opt_size);
-    if (!opt_end || *opt_end > rd.size())
-        return fail(ParseError::truncated);
-    constexpr std::size_t kMaxOptRead = 112 + 16 * 8; // PE32+ fixed part + 16 directory entries
-    auto opt = rd.read(*opt_off, opt_size < kMaxOptRead ? opt_size : kMaxOptRead);
-    if (!opt)
-        return fail(opt.error());
-    const std::uint16_t magic = *load<std::uint16_t>(*opt, 0, kLE);
-    if (magic != 0x10b && magic != 0x20b)
-        return fail(ParseError::malformed);
-    info.pe32_plus = magic == 0x20b;
-    const std::size_t nrva_off = info.pe32_plus ? 108 : 92;
-    const std::size_t dirs_off = nrva_off + 4;
-    if (opt_size < dirs_off)
-        return fail(ParseError::malformed);
-    const auto nrva = load<std::uint32_t>(*opt, nrva_off, kLE);
-    if (!nrva)
-        return fail(ParseError::truncated);
-    if (*nrva <= 2)
+    info.machine = hdr->machine;
+    info.pe32_plus = hdr->pe32_plus;
+    const std::size_t num_sections = hdr->num_sections;
+    const std::size_t opt_size = hdr->opt_size;
+    const std::size_t dirs_off = hdr->dirs_off;
+    if (hdr->nrva <= 2)
         return info; // no resource directory slot
     if (opt_size < dirs_off + 24) // data directory index 2 must lie inside the optional header
         return fail(ParseError::malformed);
-    const auto res_rva = load<std::uint32_t>(*opt, dirs_off + 16, kLE);
-    const auto res_size = load<std::uint32_t>(*opt, dirs_off + 20, kLE);
+    const auto res_rva = load<std::uint32_t>(hdr->opt, dirs_off + 16, kLE);
+    const auto res_size = load<std::uint32_t>(hdr->opt, dirs_off + 20, kLE);
     if (!res_rva || !res_size)
         return fail(ParseError::truncated);
     if (*res_rva == 0 || *res_size == 0)
         return info; // no resource directory
 
     // Section table.
-    const auto sec_off = checked_add(*opt_off, opt_size);
+    const auto sec_off = checked_add(hdr->opt_off, opt_size);
     if (!sec_off)
         return fail(ParseError::truncated);
     std::vector<Section> secs;
@@ -528,6 +580,77 @@ read_pe_version(const Source& src, const PeLimits& lim = {}, ReadBudget budget =
     if (auto r = VersionParser(*blob, lim, info).run(); !r)
         return fail(r.error());
     return info;
+}
+
+// The PKCS#7 SignedData entries of the certificate table (data directory 4), in file order, as file
+// ranges. An image with no such directory yields an empty list: NumberOfRvaAndSizes of 4 or less, a
+// SizeOfOptionalHeader that ends before the directory's 8-byte entry, or an entry of zero offset or
+// size. Unlike the other directories, this entry's address is a FILE offset. An entry of any other
+// type is stepped over and sets other_type. The first lim.max_signatures PKCS#7 entries are listed; the
+// next one sets `more` and ends the walk, so the entries after it are neither listed nor checked.
+// Errors are those of read_pe_version for the headers, plus: truncated for a
+// table that ends past the file, malformed for a table with fewer than 8 bytes left where an entry
+// header should start (a table under 8 bytes, or bytes left after the last padded entry), an entry
+// shorter than its 8-byte header or running past the table. A Source that throws, or an allocation
+// that fails, reads as io: nothing escapes. The walk reads only the headers and one 8-byte entry header per entry, all on the one
+// Reader, so the budget bounds the entries examined (each step advances at least eight bytes).
+[[nodiscard]] inline std::expected<PeSignatures, ParseError>
+locate_pe_signatures(const Source& src, const PeLimits& lim = {}, ReadBudget budget = {}) try {
+    using namespace pe_detail;
+    Reader rd(src, budget);
+    const auto hdr = read_headers(rd, lim, nullptr);
+    if (!hdr)
+        return std::unexpected(hdr.error());
+    PeSignatures out;
+    constexpr std::size_t kSecurityDir = 4;                // IMAGE_DIRECTORY_ENTRY_SECURITY
+    constexpr std::size_t kDirEntry = 8;                   // IMAGE_DATA_DIRECTORY
+    constexpr std::uint16_t kWinCertTypePkcsSignedData = 2; // WIN_CERT_TYPE_PKCS_SIGNED_DATA
+    const std::size_t entry_off = hdr->dirs_off + kSecurityDir * kDirEntry;
+    if (hdr->nrva <= kSecurityDir || hdr->opt_size < entry_off + kDirEntry)
+        return out;
+    const auto table_off = load<std::uint32_t>(hdr->opt, entry_off, kLE);
+    const auto table_size = load<std::uint32_t>(hdr->opt, entry_off + 4, kLE);
+    if (!table_off || !table_size)
+        return std::unexpected(ParseError::truncated);
+    if (*table_off == 0 || *table_size == 0)
+        return out;
+    const auto table_end = checked_add(*table_off, *table_size);
+    if (!table_end || *table_end > rd.size())
+        return std::unexpected(ParseError::truncated);
+
+    // WIN_CERTIFICATE: dwLength u32, wRevision u16, wCertificateType u16, then the certificate.
+    // Each entry starts on an 8-byte boundary.
+    constexpr std::uint64_t kEntryHeader = 8;
+    std::uint64_t pos = *table_off;
+    while (pos < *table_end) {
+        if (*table_end - pos < kEntryHeader)
+            return std::unexpected(ParseError::malformed); // a partial entry header: the table is not whole
+        const auto head = rd.read(pos, kEntryHeader);
+        if (!head)
+            return std::unexpected(head.error());
+        const std::uint64_t length = *load<std::uint32_t>(*head, 0, kLE);
+        const std::uint16_t type = *load<std::uint16_t>(*head, 6, kLE);
+        if (length < kEntryHeader)
+            return std::unexpected(ParseError::malformed);
+        const auto entry_end = checked_add(pos, length);
+        if (!entry_end || *entry_end > *table_end)
+            return std::unexpected(ParseError::malformed);
+        if (type != kWinCertTypePkcsSignedData) {
+            out.other_type = true;
+        } else if (out.entries.size() >= lim.max_signatures) {
+            out.more = true;
+            return out;
+        } else {
+            out.entries.push_back({pos + kEntryHeader, length - kEntryHeader});
+        }
+        const auto padded = checked_add(*entry_end, 7);
+        if (!padded)
+            return std::unexpected(ParseError::malformed);
+        pos = *padded & ~std::uint64_t{7};
+    }
+    return out;
+} catch (...) {
+    return std::unexpected(ParseError::io); // a throwing Source, or an allocation failure
 }
 
 } // namespace yuzu::shared::binary_header

@@ -574,6 +574,10 @@ struct Config {
     // Fleet visualization (PR 3 of feat/viz-engine ladder)
     bool viz_disable{false}; // Kill switch: reject all /viz/fleet requests (DEP-1)
 
+    /// Kill switch: skip the hourly prune of file search job rows, which are then kept
+    /// indefinitely (--file-search-job-retention-disable). Off by default: the prune runs.
+    bool file_search_job_retention_disable{false};
+
     // Product pack signature enforcement (#802 / W7.4)
     /// When true, install_pack accepts packs WITHOUT a `signature` field
     /// (legacy unsigned packs). Default false — the secure posture rejects

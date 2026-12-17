@@ -57,6 +57,8 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // (rest_api_v1.cpp) and legacy GET /api/executions/{id}/children
     // (execution_routes.cpp) handlers' shared (securable, operation) gate.
     {"get_execution_children", "Execution", "Read", true},
+    // Pinned against GET /api/v1/executions/{id}/targets (rest_api_v1.cpp).
+    {"get_execution_targets", "Execution", "Read", true},
     // #4029 (api-parity Batch A content/catalog half): instruction-definition
     // read twins, pinned against instruction_definition_model.hpp / the new
     // GET /api/v1/instructions* routes (rest_api_v1.cpp).
@@ -119,6 +121,14 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"get_dex_device_app_perf", "GuaranteedState", "Read", true},
     // #2146 PR B: the per-device live read twin (POST /api/v1/dex/devices/{id}/live).
     {"get_device_live", "GuaranteedState", "Read", true},
+    // #2146: the Actions lens twin (GET /api/v1/hardware/{id}/actions): the route's first gate is
+    // the scoped Inventory:Read, the handler also decides the scoped Execution:Execute.
+    {"list_device_actions", "Inventory", "Read", true},
+    // #2146 PR D: the two per-device DEX echo read twins (POST /api/v1/dex/devices/{id}/perf-live and
+    // /procperf-live): the route's first gate is the scoped GuaranteedState:Read, the handler also decides
+    // the scoped Execution:Execute.
+    {"get_dex_device_perf_live", "GuaranteedState", "Read", true},
+    {"get_dex_device_procperf_live", "GuaranteedState", "Read", true},
     // #4035: the 8 genuinely-new REST+MCP twins from the same issue.
     {"get_dex_app", "GuaranteedState", "Read", true},
     {"list_dex_apps", "GuaranteedState", "Read", true},
@@ -139,6 +149,10 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"list_guardian_events", "GuaranteedState", "Read", true},
     {"get_guardian_rule_status", "GuaranteedState", "Read", true},
     {"get_guardian_device_guards", "GuaranteedState", "Read", true},
+    // Pinned against the GET /api/v1/guaranteed-state/baselines and .../baselines/{baseline_id}
+    // routes (the same global GuaranteedState:Read gate).
+    {"list_guardian_baselines", "GuaranteedState", "Read", true},
+    {"get_guardian_baseline", "GuaranteedState", "Read", true},
     // The read-only twin of raise_guardian_policy_generation, pinned against GET
     // /api/v1/guaranteed-state/policy-generation (the same GuaranteedState:Read gate).
     {"get_guardian_policy_generation", "GuaranteedState", "Read", true},
@@ -246,6 +260,13 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // handler runs perm_fn(Execution, Execute), the REST route's own RBAC gate.
     {"query_software_components", "Inventory", "Read", true},
     {"get_software_sync_status", "Execution", "Read", true},
+    // The file search job twins, pinned against file_search_job_routes.cpp. All four REST routes
+    // gate on Execution:Execute through perm_fn; the two reads are declared (Execution, Read) so the
+    // supervised tier asks no ticket for them, and the handler checks Execution:Execute itself.
+    {"create_file_search_job", "Execution", "Execute", false},
+    {"cancel_file_search_job", "Execution", "Execute", false},
+    {"get_file_search_job", "Execution", "Read", true},
+    {"get_file_search_job_results", "Execution", "Read", true},
     // /crypto slice 1 twins, pinned against GET /api/v1/crypto/libraries{,/devices}
     // (crypto_routes.cpp): the same Inventory:Read gate through fleet_read_fn.
     {"get_crypto_libraries", "Inventory", "Read", true},

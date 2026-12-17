@@ -318,7 +318,7 @@ TEST_CASE("RbacStore: seed data — system roles exist", "[rbac_store][pg]") {
 TEST_CASE("RbacStore: seed data — securable types", "[rbac_store][pg]") {
     RBAC_STORE(store);
     auto types = store.list_securable_types();
-    // +SoftwareLicensing (ADR-0024) +AccessReview (SOC 2 CC6.2) +EnginePrincipal
+    // +SoftwareLicensing (ADR-3018) +AccessReview (SOC 2 CC6.2) +EnginePrincipal
     // (#2376, cut away from Security:Read) +PluginConfig +PluginSecret
     // +UploadGrant (PR1.9a, peer finding PLAN-001) +PowerManagement (Wave 6 W1B) = 27,
     // +Workflow (#4030/#4032 — previously gated but never seeded) = 28,
@@ -350,7 +350,7 @@ TEST_CASE("RbacStore: seed data — securable types", "[rbac_store][pg]") {
     CHECK(has("FileRetrieval"));
     CHECK(has("GuaranteedState"));
     CHECK(has("Inventory"));
-    CHECK(has("SoftwareLicensing")); // SLE securable (ADR-0024 Decision 9) — NOT `License`
+    CHECK(has("SoftwareLicensing")); // SLE securable (ADR-3018 Decision 9) — NOT `License`
     CHECK(has("AccessReview")); // Periodic Access Reviews (SOC 2 CC6.2), dedicated + narrow
     CHECK(has("PluginConfig")); // PR1.9a: plugin kill-switch config
     CHECK(has("PluginSecret")); // PR1.9a: plugin secret material
@@ -436,7 +436,7 @@ TEST_CASE("RbacStore: seed data — Administrator has all permissions", "[rbac_s
     // power_health set_power_plan; 26th-24th: UploadGrant/PluginSecret/
     // PluginConfig, PR1.9a peer finding PLAN-001; 23rd: EnginePrincipal,
     // #2376; 22nd: AccessReview, SOC 2 CC6.2; 21st: SoftwareLicensing,
-    // ADR-0024.)
+    // ADR-3018.)
     CHECK(perms.size() == 198);
     for (auto& p : perms)
         CHECK(p.effect == "allow");
@@ -468,7 +468,7 @@ TEST_CASE("RbacStore: seed data — Viewer has read-only", "[rbac_store][pg]") {
     RBAC_STORE(store);
     auto perms = store.get_role_permissions("Viewer");
     // 24 types * Read only (everything except Infrastructure; incl. Inventory +
-    // SoftwareLicensing, ADR-0024, + EnginePrincipal, #2376, + Workflow,
+    // SoftwareLicensing, ADR-3018, + EnginePrincipal, #2376, + Workflow,
     // #4030/#4032, + ProductPack, #4029, + Directory, #4031 — AD/Entra
     // directory-sync PII, same precedent as UserManagement). Enrollment/
     // OidcConfig deliberately do NOT join Viewer's list — see the seeding
@@ -2613,7 +2613,7 @@ TEST_CASE("RbacStore: ITServiceOwner role seeded with correct permissions", "[rb
     // conjunction and still can) = 93 permissions total. Push, the Workflow
     // grant, and the Decommission grant are deliberately NOT cross-seeded on
     // other securables — see the rationale in
-    // rbac_store.cpp seed_defaults(). (18th type: SoftwareLicensing, ADR-0024 —
+    // rbac_store.cpp seed_defaults(). (18th type: SoftwareLicensing, ADR-3018 —
     // ITServiceOwner full CRUD per the D-9 matrix.)
     CHECK(perms.size() == 93);
     size_t push_count = 0;
@@ -2898,6 +2898,72 @@ TEST_CASE("RbacStore: a fault at COMMIT itself (not an earlier statement) must n
         role_denies(second_reopen, "ITServiceOwner", "Decommission", "Delete"));
 }
 
+TEST_CASE("RbacStore: a seed grant whose COMMIT fails is logged and the reseed continues past it",
+          "[rbac_store][pg]") {
+    // seed_defaults() runs each grant() in its own mini-transaction and is fire-and-forget by
+    // design: one failed grant must not abort the rest of the reseed. PgTxn::commit() is
+    // [[nodiscard]]; the grant lambda checks it and logs. A DEFERRABLE INITIALLY DEFERRED
+    // constraint trigger is the real-Postgres way to make the INSERT succeed and only the COMMIT
+    // fail. Grant A is absent and fails at COMMIT; grant B is a LATER grant() call in the same
+    // pass and is also absent, so it proves the pass kept going.
+    RBAC_STORE(store);
+    REQUIRE(role_grants(store, "Administrator", "GuaranteedState", "Push"));
+    REQUIRE(role_grants(store, "Administrator", "ApiToken", "Rotate"));
+
+    {
+        pg::PgConn conn{PQconnectdb(rbac_db_fx_.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        // Direct SQL, not remove_permission(): that would write a revoked_seed_defaults marker
+        // and the reseed would then deliberately skip the grant.
+        pg::PgResult del_res{PQexec(
+            conn.get(), "DELETE FROM rbac_store.role_permissions WHERE role_name = "
+                        "'Administrator' AND ((securable_type = 'GuaranteedState' AND "
+                        "operation = 'Push') OR (securable_type = 'ApiToken' AND "
+                        "operation = 'Rotate'));")};
+        REQUIRE(del_res.ok());
+        pg::PgResult fn_res{PQexec(
+            conn.get(), "CREATE OR REPLACE FUNCTION rbac_store.f_seed_grant_commit_fail() "
+                        "RETURNS trigger AS $$ BEGIN RAISE EXCEPTION "
+                        "'test-induced seed grant COMMIT failure'; END; $$ LANGUAGE plpgsql;")};
+        REQUIRE(fn_res.ok());
+        pg::PgResult trig_res{PQexec(
+            conn.get(),
+            "CREATE CONSTRAINT TRIGGER t_seed_grant_commit_fail AFTER INSERT ON "
+            "rbac_store.role_permissions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+            "WHEN (NEW.role_name = 'Administrator' AND NEW.securable_type = 'GuaranteedState' "
+            "AND NEW.operation = 'Push') EXECUTE FUNCTION "
+            "rbac_store.f_seed_grant_commit_fail();")};
+        REQUIRE(trig_res.ok());
+    }
+    REQUIRE(role_denies(store, "Administrator", "GuaranteedState", "Push"));
+    REQUIRE(role_denies(store, "Administrator", "ApiToken", "Rotate"));
+
+    yuzu::test::LogCapture capture(spdlog::level::err);
+    RbacStore reopened{rbac_pool_fx_};
+    REQUIRE(reopened.is_open());
+    capture.stop();
+    const std::string logs = capture.text();
+
+    // A failed commit is reported, naming the grant, and the grant stays absent (fails closed).
+    CHECK_THAT(logs, Catch::Matchers::ContainsSubstring(
+                         "could not commit the grant Administrator GuaranteedState:Push"));
+    CHECK(role_denies(reopened, "Administrator", "GuaranteedState", "Push"));
+    // The later grant of the same pass was still applied.
+    CHECK(role_grants(reopened, "Administrator", "ApiToken", "Rotate"));
+
+    // Clearing the fault lets the next start restore the missing grant.
+    {
+        pg::PgConn conn{PQconnectdb(rbac_db_fx_.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult drop_res{PQexec(conn.get(), "DROP TRIGGER t_seed_grant_commit_fail ON "
+                                                 "rbac_store.role_permissions;")};
+        REQUIRE(drop_res.ok());
+    }
+    RbacStore healed{rbac_pool_fx_};
+    REQUIRE(healed.is_open());
+    CHECK(role_grants(healed, "Administrator", "GuaranteedState", "Push"));
+}
+
 // ── check_scoped_permission ──────────────────────────────────────────────────
 
 namespace {
@@ -3132,6 +3198,11 @@ TEST_CASE("RbacStore: check_scoped_permission_checked reports a member or ancest
 // A revoked-default role must stay NEUTRAL in that resolution — never a
 // deny_group — so a principal's independent grant via a DIFFERENT role
 // scoped to the SAME management group still controls.
+//
+// #7858: this case used to hold the revoked default on `ITServiceOwner` (planted by direct SQL,
+// because the store refuses that role at group scope). It is re-seated on two roles the store
+// accepts at group scope and that both hold Tag:Write: `Operator` (the independent grant) and a
+// custom role whose Tag:Write is revoked, so the case needs no planted row.
 TEST_CASE("RbacStore: revoking one role's default does not create a scoped deny_group "
           "vetoing a different role's independent grant",
           "[rbac_store][pg]") {
@@ -3140,11 +3211,13 @@ TEST_CASE("RbacStore: revoking one role's default does not create a scoped deny_
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     ManagementGroupStore mgmt{pool};
 
-    // Both ITServiceOwner and Operator seed Tag:Write by default.
-    REQUIRE(role_grants(rbac, "ITServiceOwner", "Tag", "Write"));
+    // Both roles hold Tag:Write before the revoke: Operator by seed, the custom role by grant.
+    REQUIRE(rbac.create_role({"RevokedTagWriter", "", false, 0}).has_value());
+    REQUIRE(rbac.set_permission({"RevokedTagWriter", "Tag", "Write", "allow"}).has_value());
+    REQUIRE(role_grants(rbac, "RevokedTagWriter", "Tag", "Write"));
     REQUIRE(role_grants(rbac, "Operator", "Tag", "Write"));
-    REQUIRE(rbac.remove_permission("ITServiceOwner", "Tag", "Write").has_value());
-    CHECK(role_denies(rbac, "ITServiceOwner", "Tag", "Write"));
+    REQUIRE(rbac.remove_permission("RevokedTagWriter", "Tag", "Write").has_value());
+    CHECK(role_denies(rbac, "RevokedTagWriter", "Tag", "Write"));
 
     ManagementGroup g;
     g.name = "Service: CRM";
@@ -3153,16 +3226,14 @@ TEST_CASE("RbacStore: revoking one role's default does not create a scoped deny_
     REQUIRE(group_id.has_value());
     mgmt.add_member(*group_id, "agent-crm-1");
 
-    // alice holds BOTH roles scoped to the SAME group: ITServiceOwner
-    // (revoked default) and Operator (independent, unrevoked grant). The store refuses a
-    // group-scoped ITServiceOwner, so that row is planted by direct SQL (test-only seam): it
-    // stands in for a row an older build left behind, which the resolver still reads.
-    GroupRoleAssignment a_ito;
-    a_ito.group_id = *group_id;
-    a_ito.principal_type = "user";
-    a_ito.principal_id = "alice";
-    a_ito.role_name = "ITServiceOwner";
-    yuzu::test::plant_group_role_row(db.dsn(), a_ito);
+    // alice holds BOTH roles scoped to the SAME group: the revoked custom role and Operator
+    // (independent, unrevoked grant). Both are stored through assign_role: neither is refused.
+    GroupRoleAssignment a_rev;
+    a_rev.group_id = *group_id;
+    a_rev.principal_type = "user";
+    a_rev.principal_id = "alice";
+    a_rev.role_name = "RevokedTagWriter";
+    REQUIRE(mgmt.assign_role(a_rev).has_value());
     GroupRoleAssignment a_op;
     a_op.group_id = *group_id;
     a_op.principal_type = "user";
@@ -3170,13 +3241,280 @@ TEST_CASE("RbacStore: revoking one role's default does not create a scoped deny_
     a_op.role_name = "Operator";
     REQUIRE(mgmt.assign_role(a_op).has_value());
     // Both rows must exist: Operator alone would also admit the check below, so without this the
-    // test could pass with the ITServiceOwner row missing, which is the case it exists for.
+    // test could pass with the revoked-role row missing, which is the case it exists for.
     REQUIRE(mgmt.get_group_roles(*group_id).size() == 2);
+    // And both reach the resolver.
+    auto resolved = mgmt.get_assignments_for_principal("alice", {});
+    REQUIRE(resolved.has_value());
+    REQUIRE(resolved->size() == 2);
 
     // If the revoked role's absence were (wrongly) treated as a deny_group,
     // this would come back false. It must not — the revoked role is
     // neutral, exactly as if alice never held it for this (type,op).
     CHECK(rbac.check_scoped_permission("alice", "Tag", "Write", "agent-crm-1", &mgmt));
+}
+
+// ── #7858: a group role row the store refuses to create confers no authority ─────────────────
+//
+// The scoped resolver (RbacStore::resolve_perm_groups) counts no allow from a row whose role
+// `assign_role` refuses (every built-in role except Operator and Viewer; these cases use
+// `ITServiceOwner`, test_group_role_authority_filter.cpp covers them all, and the deny that still
+// applies). Every row is stood up by `plant_group_role_row_confirmed` (the store will not author
+// it), which proves it is stored and listed before a case asserts it grants nothing.
+namespace {
+struct StaleRowGroups {
+    std::string g1; // members a1, a2
+    std::string g2; // member a3
+};
+
+StaleRowGroups seed_stale_row_groups(ManagementGroupStore& mgmt) {
+    StaleRowGroups out;
+    ManagementGroup a;
+    a.name = "Service: CRM";
+    a.membership_type = "static";
+    auto g1 = mgmt.create_group(a);
+    REQUIRE(g1.has_value());
+    out.g1 = *g1;
+    ManagementGroup b;
+    b.name = "Service: ERP";
+    b.membership_type = "static";
+    auto g2 = mgmt.create_group(b);
+    REQUIRE(g2.has_value());
+    out.g2 = *g2;
+    REQUIRE(mgmt.add_member(out.g1, "a1").has_value());
+    REQUIRE(mgmt.add_member(out.g1, "a2").has_value());
+    REQUIRE(mgmt.add_member(out.g2, "a3").has_value());
+    return out;
+}
+
+GroupRoleAssignment stale_row(const std::string& group, const std::string& ptype,
+                              const std::string& pid, const std::string& role = "ITServiceOwner") {
+    GroupRoleAssignment a;
+    a.group_id = group;
+    a.principal_type = ptype;
+    a.principal_id = pid;
+    a.role_name = role;
+    return a;
+}
+
+std::vector<std::string> sorted_copy(std::vector<std::string> v) {
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+// Every answer the resolver gives a principal, for the pairs below, as one comparable value.
+struct ResolverAnswers {
+    bool exec_a1{}, tag_a1{}, infra_a1{}, via_group_exec{}, via_group_tag{};
+    bool exec_checked_is_value{};
+    std::vector<std::string> exec_visible, response_visible;
+    ListReadDecision list_decision{ListReadDecision::DenyAll};
+    std::vector<std::string> list_visible;
+    bool list_read_failed{};
+};
+
+ResolverAnswers resolver_answers(const RbacStore& rbac, const ManagementGroupStore& mgmt,
+                                 const std::string& user) {
+    ResolverAnswers r;
+    r.exec_a1 = rbac.check_scoped_permission(user, "Execution", "Execute", "a1", &mgmt);
+    r.tag_a1 = rbac.check_scoped_permission(user, "Tag", "Write", "a1", &mgmt);
+    r.infra_a1 = rbac.check_scoped_permission(user, "Infrastructure", "Read", "a1", &mgmt);
+    r.via_group_exec = rbac.holds_permission_via_any_group(user, "Execution", "Execute", &mgmt);
+    r.via_group_tag = rbac.holds_permission_via_any_group(user, "Tag", "Write", &mgmt);
+    r.exec_checked_is_value =
+        rbac.check_scoped_permission_checked(user, "Execution", "Execute", "a1", &mgmt)
+            .has_value();
+    if (auto v = rbac.visible_agents_for_permission(user, "Execution", "Execute", &mgmt))
+        r.exec_visible = sorted_copy(*v);
+    else
+        r.exec_visible = {"<degraded>"};
+    if (auto v = rbac.visible_agents_for_permission(user, "Response", "Read", &mgmt))
+        r.response_visible = sorted_copy(*v);
+    else
+        r.response_visible = {"<degraded>"};
+    auto d = rbac.authorize_list_read(user, "Response", "Read", &mgmt);
+    r.list_decision = d.decision;
+    r.list_visible = sorted_copy(d.visible_agents);
+    r.list_read_failed = d.read_failed;
+    return r;
+}
+
+void check_same_answers(const ResolverAnswers& a, const ResolverAnswers& b) {
+    CHECK(a.exec_a1 == b.exec_a1);
+    CHECK(a.tag_a1 == b.tag_a1);
+    CHECK(a.infra_a1 == b.infra_a1);
+    CHECK(a.via_group_exec == b.via_group_exec);
+    CHECK(a.via_group_tag == b.via_group_tag);
+    CHECK(a.exec_checked_is_value == b.exec_checked_is_value);
+    CHECK(a.exec_visible == b.exec_visible);
+    CHECK(a.response_visible == b.response_visible);
+    CHECK(a.list_decision == b.list_decision);
+    CHECK(a.list_visible == b.list_visible);
+    CHECK(a.list_read_failed == b.list_read_failed);
+}
+} // namespace
+
+TEST_CASE("RbacStore (#7858): a planted row of a refused role confers no scoped authority, on a "
+          "user row and on a row held through an RBAC group",
+          "[rbac_store][pg][authority_filter]") {
+    RBAC_STORE(rbac);
+    YUZU_REQUIRE_PG_DB_TPL(db, scoped_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore mgmt{pool};
+    rbac.set_rbac_enabled(true);
+    const auto groups = seed_stale_row_groups(mgmt);
+
+    // The control: a principal with no group row at all.
+    const auto nobody = resolver_answers(rbac, mgmt, "nobody");
+    REQUIRE_FALSE(nobody.exec_a1);
+    REQUIRE(nobody.exec_visible.empty());
+
+    SECTION("R1: a user row (the pair is one the role holds, in the group's subtree)") {
+        REQUIRE(role_grants(rbac, "ITServiceOwner", "Execution", "Execute"));
+        REQUIRE(role_grants(rbac, "ITServiceOwner", "Tag", "Write"));
+        yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt,
+                                                   stale_row(groups.g1, "user", "alice"));
+        const auto alice = resolver_answers(rbac, mgmt, "alice");
+        CHECK_FALSE(alice.exec_a1);
+        CHECK_FALSE(alice.tag_a1);
+        CHECK(alice.exec_checked_is_value); // a value (false), not a degrade
+        CHECK_FALSE(alice.via_group_exec);
+        CHECK_FALSE(alice.via_group_tag);
+        CHECK(alice.exec_visible.empty());
+        CHECK(alice.response_visible.empty());
+        // Field for field the answer of a principal with no group row.
+        check_same_answers(alice, nobody);
+    }
+
+    SECTION("R5: a row held through an RBAC group the user is in") {
+        REQUIRE(rbac.create_group({"ops", "", "local", "", 0}).has_value());
+        REQUIRE(rbac.add_group_member("ops", "gina").has_value());
+        yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt,
+                                                   stale_row(groups.g1, "group", "ops"));
+        const auto gina = resolver_answers(rbac, mgmt, "gina");
+        CHECK_FALSE(gina.exec_a1);
+        CHECK(gina.exec_visible.empty());
+        check_same_answers(gina, nobody);
+        // The control for the wiring: the same group-held row of an accepted role DOES reach.
+        REQUIRE(mgmt.assign_role(stale_row(groups.g1, "group", "ops", "Operator")).has_value());
+        CHECK(resolver_answers(rbac, mgmt, "gina").exec_a1);
+    }
+
+    SECTION("R2: Operator and Viewer rows are unchanged (control)") {
+        REQUIRE(mgmt.assign_role(stale_row(groups.g1, "user", "olive", "Operator")).has_value());
+        REQUIRE(mgmt.assign_role(stale_row(groups.g1, "user", "vera", "Viewer")).has_value());
+        const auto olive = resolver_answers(rbac, mgmt, "olive");
+        CHECK(olive.exec_a1);
+        CHECK(olive.tag_a1);
+        CHECK(olive.exec_visible == std::vector<std::string>{"a1", "a2"});
+        CHECK(olive.list_decision == ListReadDecision::AdmitScoped);
+        const auto vera = resolver_answers(rbac, mgmt, "vera");
+        CHECK_FALSE(vera.exec_a1);
+        CHECK(vera.response_visible == std::vector<std::string>{"a1", "a2"});
+    }
+
+    SECTION("R3: a refused row on one group beside a Viewer row on another") {
+        yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt,
+                                                   stale_row(groups.g1, "user", "alice"));
+        REQUIRE(mgmt.assign_role(stale_row(groups.g2, "user", "alice", "Viewer")).has_value());
+        const auto alice = resolver_answers(rbac, mgmt, "alice");
+        CHECK(alice.response_visible == std::vector<std::string>{"a3"}); // G2's members only
+        CHECK_FALSE(alice.exec_a1);
+        CHECK(alice.exec_visible.empty());
+        CHECK_FALSE(rbac.check_scoped_permission("alice", "Execution", "Execute", "a3", &mgmt));
+    }
+
+    SECTION("R4: Operator and a refused row on the SAME group") {
+        REQUIRE(role_grants(rbac, "ITServiceOwner", "Infrastructure", "Read"));
+        REQUIRE(role_denies(rbac, "Operator", "Infrastructure", "Read"));
+        yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt,
+                                                   stale_row(groups.g1, "user", "alice"));
+        REQUIRE(mgmt.assign_role(stale_row(groups.g1, "user", "alice", "Operator")).has_value());
+        const auto alice = resolver_answers(rbac, mgmt, "alice");
+        CHECK(alice.exec_a1);        // a pair Operator holds is admitted
+        CHECK_FALSE(alice.infra_a1); // a pair only the refused role holds is not
+    }
+
+    SECTION("R6: no cache: every answer follows the table at once, on the same store objects") {
+        yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt,
+                                                   stale_row(groups.g1, "user", "alice"));
+        CHECK_FALSE(rbac.check_scoped_permission("alice", "Execution", "Execute", "a1", &mgmt));
+        REQUIRE(mgmt.unassign_role(groups.g1, "user", "alice", "ITServiceOwner").has_value());
+        REQUIRE(mgmt.assign_role(stale_row(groups.g1, "user", "alice", "Operator")).has_value());
+        CHECK(rbac.check_scoped_permission("alice", "Execution", "Execute", "a1", &mgmt));
+        // Plant again beside it: a pair only the refused role holds stays denied.
+        yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt,
+                                                   stale_row(groups.g1, "user", "alice"));
+        CHECK_FALSE(rbac.check_scoped_permission("alice", "Infrastructure", "Read", "a1", &mgmt));
+        CHECK(rbac.check_scoped_permission("alice", "Execution", "Execute", "a1", &mgmt));
+    }
+
+    SECTION("R9: a degraded management-group store is still an error, never an empty answer") {
+        yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt,
+                                                   stale_row(groups.g1, "user", "alice"));
+        break_mgmt_table(db.dsn(), "DROP TABLE management_group_store.management_group_roles");
+        auto down = rbac.check_scoped_permission_checked("alice", "Execution", "Execute", "a1",
+                                                         &mgmt);
+        REQUIRE_FALSE(down.has_value());
+        CHECK(down.error() == kRbacErrMgmtGroupReadDegraded);
+        CHECK_FALSE(rbac.check_scoped_permission("alice", "Execution", "Execute", "a1", &mgmt));
+    }
+}
+
+TEST_CASE("RbacStore (#7858): a deny on a refused role still applies through its stored row",
+          "[rbac_store][pg][authority_filter]") {
+    // R7, owner ruling: the row grants nothing, but a deny written onto the refused role by
+    // direct SQL still vetoes the holder's OTHER role, on every pair the deny names.
+    RBAC_STORE(seed_rbac);
+    YUZU_REQUIRE_PG_DB_TPL(db, scoped_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore mgmt{pool};
+    {
+        yuzu::server::pg::PgConn c{PQconnectdb(rbac_db_fx_.dsn().c_str())};
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(
+            c.get(), "UPDATE rbac_store.role_permissions SET effect = 'deny' WHERE role_name = "
+                     "'ITServiceOwner' AND securable_type = 'Tag' AND operation = 'Write'")};
+        REQUIRE(r.ok());
+        REQUIRE(std::string(PQcmdTuples(r.get())) == "1");
+    }
+    // A fresh store on the same database reads the hand-written deny (no cache to bypass).
+    RbacStore rbac{rbac_pool_fx_};
+    rbac.use_no_session_store_for_test();
+    REQUIRE(rbac.is_open());
+    rbac.set_rbac_enabled(true);
+    REQUIRE(role_denies(rbac, "ITServiceOwner", "Tag", "Write"));
+
+    const auto groups = seed_stale_row_groups(mgmt);
+    yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt, stale_row(groups.g1, "user", "alice"));
+    REQUIRE(mgmt.assign_role(stale_row(groups.g1, "user", "alice", "Operator")).has_value());
+    CHECK_FALSE(rbac.check_scoped_permission("alice", "Tag", "Write", "a1", &mgmt));
+    // A pair the deny does not name is still admitted through Operator.
+    CHECK(rbac.check_scoped_permission("alice", "Execution", "Execute", "a1", &mgmt));
+    REQUIRE(mgmt.unassign_role(groups.g1, "user", "alice", "ITServiceOwner").has_value());
+    CHECK(rbac.check_scoped_permission("alice", "Tag", "Write", "a1", &mgmt));
+}
+
+TEST_CASE("RbacStore (#7858): with RBAC enforcement off a refused row changes no answer",
+          "[rbac_store][pg][authority_filter]") {
+    // R8. With enforcement off the legacy branch decides the gates and the group rows are not
+    // what admits; the legacy visibility join answers the full fleet with or without the row.
+    RBAC_STORE(rbac);
+    YUZU_REQUIRE_PG_DB_TPL(db, scoped_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore mgmt{pool};
+    rbac.set_rbac_enabled(false);
+    mgmt.set_rbac_enabled_probe([&rbac]() { return rbac_enforcement_in_effect(&rbac); });
+    REQUIRE_FALSE(rbac_enforcement_in_effect(&rbac));
+    const auto groups = seed_stale_row_groups(mgmt);
+
+    auto without = mgmt.get_visible_agents("alice");
+    REQUIRE(without.has_value());
+    yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt, stale_row(groups.g1, "user", "alice"));
+    auto with = mgmt.get_visible_agents("alice");
+    REQUIRE(with.has_value());
+    CHECK(sorted_copy(*with) == sorted_copy(*without));
+    CHECK(sorted_copy(*with) == std::vector<std::string>{"a1", "a2", "a3"});
+    CHECK_FALSE(rbac_enforcement_in_effect(&rbac));
 }
 
 // The load-bearing ADR-0041 invariant (Gate 3 QE BLOCKING): every authz read
@@ -4246,6 +4584,44 @@ std::string read_write_generation_raw(PgPool& pool) {
     return PQgetvalue(r.get(), 0, 0);
 }
 } // namespace
+
+// #8952 A-up-3a: the Decommission carry-forward DELETE removes a grant a warm
+// peer may have cached as ALLOW, so it must advance write_generation in the
+// same transaction; a boot with nothing to carry forward must not.
+TEST_CASE("RbacStore: the Decommission carry-forward that deletes a grant advances "
+          "write_generation once, and a later boot does not",
+          "[rbac_store][pg][sg5]") {
+    RBAC_STORE(store);
+    REQUIRE(role_grants(store, "ITServiceOwner", "Decommission", "Delete"));
+    REQUIRE(store.remove_permission("ITServiceOwner", "SoftwareLicensing", "Delete").has_value());
+
+    const auto before = std::stoull(read_write_generation_raw(rbac_pool_fx_));
+    {
+        RbacStore reopened{rbac_pool_fx_};
+        REQUIRE(reopened.is_open());
+        CHECK(role_denies(reopened, "ITServiceOwner", "Decommission", "Delete"));
+    }
+    const auto after_carry = std::stoull(read_write_generation_raw(rbac_pool_fx_));
+    CHECK(after_carry == before + 1);
+
+    {
+        RbacStore again{rbac_pool_fx_};
+        REQUIRE(again.is_open());
+    }
+    CHECK(std::stoull(read_write_generation_raw(rbac_pool_fx_)) == after_carry);
+}
+
+TEST_CASE("RbacStore: a boot with no revoked conjunct grant leaves write_generation alone",
+          "[rbac_store][pg][sg5]") {
+    RBAC_STORE(store);
+    const auto before = std::stoull(read_write_generation_raw(rbac_pool_fx_));
+    {
+        RbacStore reopened{rbac_pool_fx_};
+        REQUIRE(reopened.is_open());
+        CHECK(role_grants(reopened, "ITServiceOwner", "Decommission", "Delete"));
+    }
+    CHECK(std::stoull(read_write_generation_raw(rbac_pool_fx_)) == before);
+}
 
 TEST_CASE("RbacStore: set_rbac_enforcement(true) refuses when the caller holds no "
           "authenticatable Administrator grant (fresh store) — flag unchanged, no generation "

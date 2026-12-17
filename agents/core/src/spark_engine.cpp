@@ -2180,8 +2180,9 @@ SparkEngine::subscription_establishment(SubscriptionId id) const {
                                   ait->second.coverage};
     // An inert mechanism may have dropped a coverage transition; do not trust the cache.
     // `.inert` here is deliberately the UNION of every inert cause (#4685, #8985): boot-inert,
-    // and each runtime cause (a File/Registry failed-pass episode; a Service worker that is
-    // dead, has lost its bus or is stalled inside a pass) - matching spark_heartbeat.hpp's CSV,
+    // and each runtime cause (a File/Registry failed-pass episode; a File worker stalled inside
+    // a pass; a Service worker that is dead, has lost its bus or is stalled inside a pass) -
+    // matching spark_heartbeat.hpp's CSV,
     // not Guardian's narrower boot-inert-only capability filter (guardian_engine.cpp), since
     // any kind of gap means this mechanism cannot currently be trusted to have delivered a
     // coverage transition.

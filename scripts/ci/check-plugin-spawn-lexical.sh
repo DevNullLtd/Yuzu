@@ -69,6 +69,32 @@
 # contains such an adjacency (verified), so this is a theoretical residual of
 # the same tier-(a) lexical class delegated to review + CodeQL.
 #
+# SECOND FAMILY -- user-session primitives (docs/user-session-bridge.md). Entering a signed-in
+# user's session, taking or borrowing that user's token, and opening a local IPC endpoint are the
+# user-session bridge's job and nothing else's: a plugin that does any of them has made a second,
+# unreviewed route to a user's session. The same token scanner reports, outside the bridge's
+# sanctioned files (SESSION_BRIDGE_ALLOWLIST) and the pre-existing sites frozen by file and token
+# (SESSION_GRANDFATHERED):
+#   * calls: WTSQueryUserToken, ImpersonateNamedPipeClient, ImpersonateLoggedOnUser,
+#     DuplicateTokenEx, LogonUser[Ex][AW], CreateNamedPipe[AW], WTSSendMessage[AW], RunEx,
+#     run_session_task, register_session_task and the two `_for_test` seams of
+#     win_session_task.hpp (run_session_task_for_test, run_named_session_task_for_test: the second
+#     runs the real runner under a caller-chosen task name, and ADR-3008 lets no plugin call a
+#     `_for_test` seam); on macOS kick_session_helper (the launchctl start of the helper) and the
+#     XPC and Mach lookups that open a service endpoint (xpc_connection_create_mach_service,
+#     xpc_connection_create, bootstrap_look_up); on Linux rendezvous_accept (the daemon's side of
+#     the per-start socket) and dial_rendezvous (the helper's side of it);
+#   * string-literal words `asuser`, `runuser` and `kickstart` (launchctl asuser, runuser, the
+#     launchctl verb that starts the helper);
+#   * raw Unix-domain socket spellings, as a bare identifier (no call needed to create one):
+#     AF_UNIX, AF_LOCAL, PF_UNIX, PF_LOCAL and sockaddr_un. The existing plugin clients of an
+#     OS-owned socket (the firewall snapshot broker, the CUPS socket, the container-runtime
+#     socket) are named in SESSION_GRANDFATHERED; a new one is a design decision, not an edit.
+# KNOWN LIMIT: `sudo -u` / `su -` adjacency (a spawn that runs as another user through a
+# runner-sanctioned argv) is NOT detected here: the argv is data, not a token. It is
+# review-enforced, as are a socket made through a numeric family constant and a primitive reached
+# through a function pointer stored in a variable.
+#
 # Usage:
 #   scripts/ci/check-plugin-spawn-lexical.sh              # scan the real tree
 #   scripts/ci/check-plugin-spawn-lexical.sh --selftest    # fixture self-test
@@ -408,6 +434,22 @@ def tokenize(spliced, line_map, orig_offsets, original_text):
     return tokens
 
 
+def call_paren(tokens, idx):
+    """Index of the `(` that invokes the identifier token at `idx`, or None.
+
+    The invoking `(` is not always ADJACENT to the identifier: C++ function-pointer DECAY lets a
+    call place `)` in between, and all of `(system)("x")`, `(*system)("x")` and
+    `(0, system)("x")` invoke `system` while a strict-adjacency test sees `)` and moves on
+    (K-FN-01 -- every one compiled and every one was missed). Skip a run of closing parens before
+    deciding. This stays a LEXICAL test: it does not track a pointer stored in a variable and
+    called later (`auto p = &system; p("x");`), which needs dataflow -- see the residual ledger in
+    the module header and ADR-3002's tier-(b) CodeQL leg."""
+    lp = idx + 1
+    while lp < len(tokens) and tokens[lp][0] == "other" and tokens[lp][1] == ")":
+        lp += 1
+    return lp if lp < len(tokens) and tokens[lp][0] == "lparen" else None
+
+
 def find_calls(text):
     """Every banned raw-spawn CALL in `text` as [(token_name, orig_line,
     signature)]: a banned identifier token immediately followed (in the
@@ -435,19 +477,8 @@ def find_calls(text):
         kind, name, line, _off = tokens[idx]
         if kind != "id" or not is_banned(name):
             continue
-        # The invoking `(` is not always ADJACENT to the identifier: C++
-        # function-pointer DECAY lets a call place `)` in between, and all of
-        # `(system)("x")`, `(*system)("x")` and `(0, system)("x")` invoke
-        # `system` while a strict-adjacency test sees `)` and moves on (K-FN-01
-        # -- every one compiled and every one was missed). Skip a run of closing
-        # parens before deciding. This stays a LEXICAL test: it does not track a
-        # pointer stored in a variable and called later (`auto p = &system;
-        # p("x");`), which needs dataflow -- see the residual ledger in the
-        # module header and ADR-3002's tier-(b) CodeQL leg.
-        lp = idx + 1
-        while lp < len(tokens) and tokens[lp][0] == "other" and tokens[lp][1] == ")":
-            lp += 1
-        if lp >= len(tokens) or tokens[lp][0] != "lparen":
+        lp = call_paren(tokens, idx)  # past any decay parens (K-FN-01)
+        if lp is None:
             continue
         # Walk to the matching ')' over the TOKEN stream (a ')' inside a literal
         # is part of that literal's single token, never a closer), collecting the
@@ -469,6 +500,75 @@ def find_calls(text):
         calls.append((name, line, sig))
     return calls
 
+
+
+# ---- second family: user-session primitives (see the module header) ------
+# Whole identifiers (the tokenizer never splits one), fully matched: `RunExtra(` and
+# `run_session_tasks(` are not hits; the two `_for_test` seams of win_session_task.hpp are.
+SESSION_CALL_RE = re.compile("|".join([
+    r"WTSQueryUserToken", r"ImpersonateNamedPipeClient", r"ImpersonateLoggedOnUser",
+    r"DuplicateTokenEx", r"LogonUser(?:Ex)?[AW]?", r"CreateNamedPipe[AW]?", r"WTSSendMessage[AW]?",
+    r"RunEx", r"run_session_task", r"register_session_task", r"run_session_task_for_test",
+    r"run_named_session_task_for_test",
+    r"kick_session_helper", r"xpc_connection_create_mach_service", r"xpc_connection_create",
+    r"bootstrap_look_up", r"rendezvous_accept", r"dial_rendezvous",
+]))
+# A raw Unix-domain socket needs no call to be named: the address family or the address type is
+# the whole decision, so these count as bare identifiers.
+SESSION_SOCKET_TOKENS = frozenset({"AF_UNIX", "AF_LOCAL", "PF_UNIX", "PF_LOCAL", "sockaddr_un"})
+SESSION_WORD_RE = re.compile(r"\b(?:asuser|runuser|kickstart)\b")
+
+
+def find_session_primitives(text):
+    """[(token, line)] for every user-session call, raw Unix-domain socket identifier and
+    `asuser`/`runuser` string-literal word in `text`. Comments never count; the contents of a
+    literal count only for those two words."""
+    spliced, line_map, orig_offsets = splice_phase2(text)
+    tokens = tokenize(spliced, line_map, orig_offsets, text)
+    hits = []
+    for idx, (kind, name, line, _off) in enumerate(tokens):
+        if kind == "lit":
+            m = SESSION_WORD_RE.search(name)
+            if m:
+                hits.append((m.group(0), line))
+        elif kind == "id":
+            if name in SESSION_SOCKET_TOKENS:
+                hits.append((name, line))
+            elif SESSION_CALL_RE.fullmatch(name) and call_paren(tokens, idx) is not None:
+                hits.append((name, line))
+    return hits
+
+
+# The bridge's own sanctioned files: path -> the tokens it may use (None = every one). main.cpp
+# only registers the installer's task; it never runs one and never opens a pipe.
+SESSION_BRIDGE_ALLOWLIST = {
+    "agents/core/src/session_bridge_win.cpp": None,
+    "agents/core/src/win_session_task.cpp": None,
+    "agents/core/src/win_session_task.hpp": None,
+    "agents/core/src/main.cpp": frozenset({"register_session_task"}),
+    # macOS: the trigger is the one file that runs launchctl for the helper, the backend is the one
+    # file that opens the Mach service and calls the trigger, and the rules header spells the
+    # launchctl verb in the command line it builds.
+    "agents/core/src/mac_session_trigger.cpp": None,
+    "agents/core/src/mac_session_trigger.hpp": None,
+    "agents/core/src/session_bridge_mac.mm": None,
+    "agents/core/src/session_bridge_mac_rules.hpp": frozenset({"kickstart"}),
+    # Linux: the backend is the one file that publishes the per-start socket, accepts the helper on
+    # it and dials it (the byte channel it hands over, session_unix_channel.hpp, never names an
+    # address family and stays outside this list).
+    "agents/core/src/session_bridge_linux.cpp": None,
+    "agents/core/src/session_bridge_linux.hpp": None,
+}
+# Pre-existing sites, frozen by file AND token (a new token in the same file still fails). None is
+# session IPC: each reads an OS-owned service through a client the file already shipped.
+SESSION_GRANDFATHERED = {
+    "agents/shared/macos_console_user.hpp": frozenset({"asuser"}),  # launchctl asuser argv word
+    "agents/plugins/firewall/src/firewall_snapshot_reader.hpp": frozenset({"AF_UNIX", "sockaddr_un"}),
+    "agents/plugins/firewall/src/firewall_plugin.cpp": frozenset({"sockaddr_un"}),  # sun_path static_assert
+    "agents/plugins/printing/src/printing_plugin.cpp": frozenset({"AF_UNIX"}),  # CUPS socket client
+    "agents/plugins/virtualization/src/virtualization_linux.cpp": frozenset({"AF_UNIX"}),  # runtime socket client
+}
+SESSION_ALLOWED = {**SESSION_GRANDFATHERED, **SESSION_BRIDGE_ALLOWLIST}
 
 
 # ---- allowlist tier 1: the canonical registered allowlist entry --------
@@ -570,6 +670,27 @@ def scan(root, allowlist):
             # vouch for the rest of this file, so report it rather than let a
             # swallowed tail read as clean.
             findings.append((rel, e.line, "<unterminated-literal>"))
+    return findings
+
+
+def scan_session(root, allowed):
+    """Findings for the second family: user-session primitives outside `allowed` (path -> permitted
+    tokens, None = all). Fails closed like scan(): a file it cannot read or lex is reported."""
+    findings = []
+    for rel, full in iter_scanned_files(root):
+        permitted = allowed.get(rel, frozenset())
+        if permitted is None:
+            continue
+        try:
+            with open(full, "r", encoding="utf-8", errors="replace") as f:
+                hits = find_session_primitives(f.read())
+        except OSError as e:
+            findings.append((rel, 0, f"<unreadable: {type(e).__name__}>"))
+            continue
+        except UnterminatedLiteral as e:
+            findings.append((rel, e.line, "<unterminated-literal>"))
+            continue
+        findings.extend((rel, line, tok) for tok, line in hits if tok not in permitted)
     return findings
 
 
@@ -679,7 +800,8 @@ def run_full_scan(root):
         for rel in sorted(GRANDFATHERED):
             base_text = base_file_content(root, base, rel)
             findings.extend(scan_added(rel, os.path.join(root, rel), base_text))
-    if findings:
+    session_findings = scan_session(root, SESSION_ALLOWED)
+    if findings or session_findings:
         for rel, lineno, tok in findings:
             print(
                 f"::error file={rel},line={lineno}::raw spawn token `{tok}(` outside the "
@@ -688,9 +810,20 @@ def run_full_scan(root):
                 f"or if this is a genuinely pre-existing site awaiting migration, add it to "
                 f"GRANDFATHERED in scripts/ci/check-plugin-spawn-lexical.sh with a tracking issue."
             )
-        print(f"\n{len(findings)} raw spawn token(s) found outside the allowlist.", file=sys.stderr)
+        for rel, lineno, tok in session_findings:
+            print(
+                f"::error file={rel},line={lineno}::user-session primitive `{tok}` outside the "
+                f"user-session bridge's sanctioned files -- a plugin never enters a user's session, "
+                f"takes a user's token or opens a local IPC endpoint: declare a session action and "
+                f"let the bridge run it (docs/user-session-bridge.md). A new sanctioned file is a "
+                f"security decision recorded in SESSION_BRIDGE_ALLOWLIST in "
+                f"scripts/ci/check-plugin-spawn-lexical.sh."
+            )
+        print(f"\n{len(findings)} raw spawn token(s) and {len(session_findings)} user-session "
+              f"primitive(s) found outside the allowlists.", file=sys.stderr)
         return 1
-    print("check-plugin-spawn-lexical: clean (no raw spawn tokens outside the registered allowlist).")
+    print("check-plugin-spawn-lexical: clean (no raw spawn tokens or user-session primitives "
+          "outside the registered allowlists).")
     return 0
 
 
@@ -1078,6 +1211,110 @@ def run_selftest():
             print(f"SELFTEST FAILED: K-R5-02 -- a pure reflow of a frozen call false-positived: {rf_new}")
             return 1
 
+        # Second family (user-session primitives and raw Unix-domain sockets): one failing probe per
+        # token in a plugin path, the same tokens passing in a sanctioned file, and the false-positive
+        # guards.
+        sess_tokens = ["WTSQueryUserToken", "ImpersonateNamedPipeClient", "ImpersonateLoggedOnUser",
+                       "DuplicateTokenEx", "LogonUserA", "LogonUserW", "LogonUserExA", "LogonUserExW",
+                       "CreateNamedPipeA", "CreateNamedPipeW", "WTSSendMessageA", "WTSSendMessageW",
+                       "RunEx", "run_session_task", "register_session_task", "kick_session_helper",
+                       "xpc_connection_create_mach_service", "xpc_connection_create",
+                       "bootstrap_look_up", "rendezvous_accept", "dial_rendezvous"]
+        sess_dir = os.path.join(tmp, "session_family", "agents", "plugins", "fixture_plugin", "src")
+        os.makedirs(sess_dir)
+        with open(os.path.join(sess_dir, "fixture_plugin.cpp"), "w") as f:
+            f.write("".join(f"void probe{i}() {{ {t}(0); }}\n" for i, t in enumerate(sess_tokens)))
+            f.write('const char* a = "asuser";\nconst char* b = "/usr/sbin/runuser -u x";\n')
+            f.write('const char* k = "kickstart";\n')
+            f.write("int s1 = socket(AF_UNIX, 1, 0);\nint s2 = socket(AF_LOCAL, 1, 0);\n"
+                    "int s3 = socket(PF_UNIX, 1, 0);\nsockaddr_un addr;\n")
+        sess_found = {tok for _r, _l, tok in scan_session(os.path.join(tmp, "session_family"), {})}
+        for expected in sess_tokens + ["asuser", "runuser", "kickstart", "AF_UNIX", "AF_LOCAL", "PF_UNIX",
+                                       "sockaddr_un"]:
+            if expected not in sess_found:
+                print(f"SELFTEST FAILED: session-family probe `{expected}` was NOT flagged: {sorted(sess_found)}")
+                return 1
+
+        # A name split across two lines by a backslash-newline is one name.
+        split_dir = os.path.join(tmp, "session_split", "agents", "plugins", "fixture_plugin", "src")
+        os.makedirs(split_dir)
+        with open(os.path.join(split_dir, "fixture_plugin.cpp"), "w") as f:
+            f.write("void s() { kick_session_hel\\\nper(0); xpc_connection_create_mach_serv\\\nice(0);"
+                    " rendezvous_acce\\\npt(0); dial_rendezv\\\nous(0); }\n")
+        split_found = {tok for _r, _l, tok in scan_session(os.path.join(tmp, "session_split"), {})}
+        for expected in ("kick_session_helper", "xpc_connection_create_mach_service",
+                         "rendezvous_accept", "dial_rendezvous"):
+            if expected not in split_found:
+                print(f"SELFTEST FAILED: the split spelling of `{expected}` was NOT flagged: {sorted(split_found)}")
+                return 1
+
+        # The same primitives in the bridge's own files pass; main.cpp passes only for the one token
+        # it is named for; a grandfathered file passes only for its own tokens.
+        ok_root = os.path.join(tmp, "session_allowed")
+        for rel, body in {
+            "agents/core/src/session_bridge_win.cpp": "void a() { CreateNamedPipeW(0); run_session_task(1); }\n",
+            "agents/core/src/win_session_task.cpp": "void b() { task->RunEx(0); }\n",
+            "agents/core/src/main.cpp": "void c() { register_session_task(0); }\n",
+            "agents/plugins/printing/src/printing_plugin.cpp": "void d() { cli.set_address_family(AF_UNIX); }\n",
+            "agents/shared/macos_console_user.hpp": 'const char* e = "asuser";\n',
+            "agents/core/src/mac_session_trigger.cpp": "void t() { kick_session_helper(1, d); }\n",
+            "agents/core/src/session_bridge_mac.mm":
+                "void u() { xpc_connection_create_mach_service(n, q, 1); kick_session_helper(1, d); }\n",
+            "agents/core/src/session_bridge_mac_rules.hpp": 'const char* k = "kickstart";\n',
+            "agents/core/src/session_bridge_linux.cpp":
+                "void r() { sockaddr_un a; int f = socket(AF_UNIX, 1, 0); rendezvous_accept(d, 1, u, p);"
+                " dial_rendezvous(d, 1, b); }\n",
+            "agents/core/src/session_bridge_linux.hpp": "struct sockaddr_un; void q() { rendezvous_accept(d); }\n",
+        }.items():
+            os.makedirs(os.path.join(ok_root, os.path.dirname(rel)), exist_ok=True)
+            with open(os.path.join(ok_root, rel), "w") as f:
+                f.write(body)
+        ok_findings = scan_session(ok_root, SESSION_ALLOWED)
+        if ok_findings:
+            print(f"SELFTEST FAILED: a sanctioned session-family site was flagged: {ok_findings}")
+            return 1
+        for rel, body, tok in (
+            ("agents/core/src/main.cpp", "void c() { CreateNamedPipeW(0); }\n", "CreateNamedPipeW"),
+            ("agents/plugins/printing/src/printing_plugin.cpp", "void d() { sockaddr_un a; }\n", "sockaddr_un"),
+            ("agents/core/src/session_helper.cpp", "void h() { LogonUserW(0); }\n", "LogonUserW"),
+            ("agents/core/src/session_bridge_mac_rules.hpp", "void x() { kick_session_helper(1, d); }\n",
+             "kick_session_helper"),
+            ("agents/core/src/session_bridge.cpp", 'const char* k = "kickstart";\n', "kickstart"),
+            ("agents/core/src/session_unix_channel.hpp", "void c() { sockaddr_un a; }\n", "sockaddr_un"),
+            ("agents/core/src/session_unix_channel.hpp", "int c = socket(AF_UNIX, 1, 0);\n", "AF_UNIX"),
+            ("agents/core/src/session_helper.cpp", "void h() { dial_rendezvous(d, 1, b); }\n",
+             "dial_rendezvous"),
+            ("agents/shared/macos_console_user.hpp", 'const char* e = "kickstart";\n', "kickstart"),
+            ("agents/plugins/printing/src/printing_plugin.cpp",
+             "void m() { xpc_connection_create_mach_service(n, q, 0); }\n",
+             "xpc_connection_create_mach_service"),
+            ("agents/plugins/printing/src/printing_plugin.cpp",
+             "void e() { run_session_task_for_test(d, f); }\n", "run_session_task_for_test"),
+            ("agents/plugins/printing/src/printing_plugin.cpp",
+             "void f() { run_named_session_task_for_test(n, 1, s, d); }\n",
+             "run_named_session_task_for_test"),
+        ):
+            os.makedirs(os.path.join(ok_root, os.path.dirname(rel)), exist_ok=True)
+            with open(os.path.join(ok_root, rel), "w") as f:
+                f.write(body)
+            if tok not in {t for _r, _l, t in scan_session(ok_root, SESSION_ALLOWED)}:
+                print(f"SELFTEST FAILED: `{tok}` in {rel} was NOT flagged outside its sanctioned tokens")
+                return 1
+
+        # Guards: a comment, a literal that is not one of the two words and a longer identifier
+        # are not hits (the tokenizer matches whole identifiers).
+        guard_dir = os.path.join(tmp, "session_guard", "agents", "plugins", "fixture_plugin", "src")
+        os.makedirs(guard_dir)
+        with open(os.path.join(guard_dir, "fixture_plugin.cpp"), "w") as f:
+            f.write("// WTSQueryUserToken( AF_UNIX sockaddr_un asuser runuser mentioned in prose\n"
+                    'const char* n = "RunEx( CreateNamedPipeW( AF_UNIX";\n'
+                    "void g() { RunExtra(1); run_session_tasks(2); LogonUserless(3); }\n"
+                    "int sudo_user_name = 0;\n")
+        guard_findings = scan_session(os.path.join(tmp, "session_guard"), {})
+        if guard_findings:
+            print(f"SELFTEST FAILED: the session family false-positived: {guard_findings}")
+            return 1
+
         # Exit-code contract of run_full_scan (header "Exit status"): each
         # code is asserted so the documented set cannot drift from the code.
         import contextlib
@@ -1108,6 +1345,15 @@ def run_selftest():
                 rc = run_full_scan(ec_root)
             if rc != 1:
                 print(f"SELFTEST FAILED: exit-code contract -- seeded spawn returned {rc}, expected 1")
+                return 1
+
+            # 1: a seeded user-session primitive in a plugin (the second family).
+            with open(ec_file, "w") as f:
+                f.write("void bad() { WTSQueryUserToken(0, 0); }\n")
+            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                rc = run_full_scan(ec_root)
+            if rc != 1:
+                print(f"SELFTEST FAILED: exit-code contract -- seeded session primitive returned {rc}, expected 1")
                 return 1
 
             # 1: a scan error (unterminated literal) is also exit 1.

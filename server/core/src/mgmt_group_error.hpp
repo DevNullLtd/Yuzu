@@ -62,6 +62,12 @@ namespace yuzu::server {
 /// scan's own list names the same text as a validation message.
 inline constexpr std::string_view kMgmtGroupNameConflict = "a group with that name already exists";
 
+/// The text `ManagementGroupStore::update_group` returns when the stored row no longer equals the
+/// row the caller read (another update landed in between). Pinned equal to the store's literal by
+/// a test (`[mgmt_group_error]`); the scan's own list names the same text as a validation message.
+inline constexpr std::string_view kMgmtGroupModifiedSinceRead =
+    "group changed since it was read; read it again and retry";
+
 /// The three FIXED audit tokens of a failed group create, named once so a call site compares
 /// against the constant instead of a hand-typed literal. `kMgmtGroupTokenStoreError` is also the
 /// store-fault token of the delete rows; the other failure tokens (`group_not_found`,
@@ -69,6 +75,9 @@ inline constexpr std::string_view kMgmtGroupNameConflict = "a group with that na
 inline constexpr std::string_view kMgmtGroupTokenNameConflict = "name_conflict";
 inline constexpr std::string_view kMgmtGroupTokenStoreError = "store_error";
 inline constexpr std::string_view kMgmtGroupTokenValidationRefused = "validation_refused";
+/// The update was refused because the group changed after it was read
+/// (`kMgmtGroupModifiedSinceRead`).
+inline constexpr std::string_view kMgmtGroupTokenConflict = "conflict";
 /// The delete's COMMIT was not acknowledged and the transaction status does not settle it (it was
 /// unavailable or in progress, or it said committed and the group is still there or unreadable),
 /// so whether the delete took effect is unknown (a delete failure row only; the
@@ -83,6 +92,8 @@ inline constexpr std::string_view kMgmtGroupTokenOutcomeUnknown = "outcome_unkno
 [[nodiscard]] constexpr std::string_view create_failure_token(std::string_view err) noexcept {
     if (err == kMgmtGroupNameConflict)
         return kMgmtGroupTokenNameConflict;
+    if (err == kMgmtGroupModifiedSinceRead)
+        return kMgmtGroupTokenConflict;
     if (mgmt_group_error_is_store_fault(err))
         return kMgmtGroupTokenStoreError;
     return kMgmtGroupTokenValidationRefused;

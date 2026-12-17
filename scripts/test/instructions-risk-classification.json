@@ -99,6 +99,8 @@
     "device.interaction.input":               "interactive",
     "device.interaction.survey":              "interactive",
     "device.interaction.set_dnd":             "interactive",
+    "device.interaction.survey_result":       "interactive",
+    "device.interaction.survey_cancel":       "interactive",
 
     "server.directory.sync_entra":                  "destructive",
     "server.directory.configure_group_mappings":    "destructive",

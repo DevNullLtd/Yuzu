@@ -34,6 +34,14 @@
     <key>WorkingDirectory</key>
     <string>/Library/Application Support/Yuzu</string>
 
+    <!-- The agent listens here for the per-user session helper, which dials
+         this name from the user's login session (user-session bridge) -->
+    <key>MachServices</key>
+    <dict>
+        <key>com.yuzu.agent.session-bridge</key>
+        <true/>
+    </dict>
+
     <!-- Logging (stderr goes to system log by default) -->
     <key>StandardOutPath</key>
     <string>/Library/Logs/Yuzu/yuzu-agent.stdout.log</string>

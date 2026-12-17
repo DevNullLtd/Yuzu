@@ -13,8 +13,9 @@ No other test catches a regression: tests/test_image_publish.py writes
 runs only on a tag. A dropped `flavor`, or a new metadata-action step without
 one, would first fail at the next stable tag, after the full build matrix.
 
-The threat is an accidental edit, not hostile YAML: a committer able to hide a
-step could as easily edit this test. The files are read with PyYAML, so
+The threat is an accidental edit, not hostile YAML or a disguised script: a
+committer able to hide a step, or a write to TAGS, could as easily edit this
+test (owner ruling, 2026-12-06, #9273). The files are read with PyYAML, so
 quoting, escapes, anchors and aliases, folded scalars and flow style resolve
 to the values GitHub sees (an earlier stdlib line reader could not keep up;
 owner decision 2026-11-30). The loader refuses non-scalar keys everywhere and
@@ -25,24 +26,23 @@ may not use merge keys at all). It refuses a value under the `!!omap`,
 merge value under one is either merged as plain mappings and walked or
 refused, and a key under one keeps its text like any other. It keeps keys as
 their text, as GitHub reads them, so YAML 1.1 booleans such as `on` and `yes`
-stay distinct keys. It reads no timestamps either: a date-like value stays a
-string, as GitHub reads it.
+stay distinct keys. It reads booleans and dates in values as YAML 1.2 does:
+only true and false are booleans (`id: on` is the step id "on"), and there are
+no timestamps, so a date-like value stays a string. Other YAML 1.1 forms, such
+as `0b11` or `1_000`, still read as numbers; no check reads a number.
 
 Which files: every top-level workflow in .github/workflows (`.yml` or
 `.yaml`) and every `action.yml`/`action.yaml`, all matched in any letter case,
 that `git ls-files` lists as tracked or untracked-and-not-ignored, and that
 still exists in the work tree. So a local, untracked action.yml can fail the
-lint on a developer's machine but not in CI. The listing runs without the
-caller's repository-local variables (`git rev-parse --local-env-vars`: GIT_DIR,
-GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG_PARAMETERS and the rest), so a hook
-or `rebase -x` cannot point it at another repository or index; a checkout that
-works only with GIT_DIR or GIT_WORK_TREE set, or with `-c` settings passed
-through the environment, fails instead. If git cannot list the files, takes
-longer than GIT_TIMEOUT, or lists a scanned file as skip-worktree (a sparse
-checkout, or a bit set by hand, whose work-tree copy is absent or not what
-git tracks), the test fails. The
-timeout is best effort: a git stuck in uninterruptible I/O is sent SIGKILL
-but may not exit, so the call can still block, and the work-tree reads that
+lint on a developer's machine but not in CI. The listing is
+scripts/ci/bounded_git.py's ls_files() (#9637): bounded, without the caller's
+GIT_* variables (but a few that only choose config files), with
+core.fsmonitor and core.hooksPath overridden; that module's docstring says
+what each means. If git cannot be
+started, cannot list the files, overruns its bound, or lists a scanned file as
+skip-worktree (a sparse checkout, or a bit set by hand, whose work-tree copy is
+absent or not what git tracks), the test fails. The work-tree reads that
 follow have no bound.
 
 What it pins in those files:
@@ -97,10 +97,35 @@ What it pins in those files:
   and nothing else (ASCII whitespace around it or inside the braces is
   ignored, other whitespace refused; ASCII letters in any case, as GitHub
   resolves them; the `steps['<id>']` index form is refused) for the id of
-  one of the job's own metadata-action steps, and its `run`
-  reads `$TAGS`. A tag list typed by hand into TAGS would skip the flavor pin.
+  one of the job's own metadata-action steps (an id that is not read as text,
+  such as `id: true`, is refused by name), and its `run` reads `$TAGS` and
+  names TAGS only to read it, so it cannot write TAGS itself (an assignment
+  such as `TAGS=`, `TAGS+=` or `TAGS[0]=`, with or without `export`, `local`
+  or `declare`, or `read`, `mapfile`, `readarray`, `unset`, `printf -v`,
+  `declare -n` or `for` naming it). The rule is a closed whitelist, so it
+  fails closed: every mention of the name TAGS in the script must be a plain
+  read, `$TAGS`, `${TAGS}`, or `${TAGS` followed by `:-`, `-`, `:?`, `?`, `:+`
+  or `+`. Any other mention, an echo, a comment and other read-only forms such
+  as `${#TAGS}` or `${TAGS[@]}` included, is refused, as is a longer name
+  ending in TAGS after a letter (`XTAGS`) or after a positional parameter
+  (`$1TAGS`, which bash reads as TAGS). The script is checked as written and
+  with its backslash-newlines removed, as bash removes them, so a line
+  continuation cannot split or hide the name. A tag list typed by hand into
+  TAGS would skip the flavor pin.
   tests/test_image_vuln_gate.py separately requires exactly one
-  `scripts/ci/image-publish.sh tag` in each of the four publish jobs.
+  `scripts/ci/image-publish.sh tag` in each job of its GATED_PUSH_JOBS;
+- any job in any workflow whose step runs `image-publish.sh tag` is one of
+  those three jobs of release.yml, or a job of release.yml named in
+  HAND_TAGGED_JOBS (docker-publish-agent-bundle, which has no metadata-action
+  step and sets its one tag by hand on purpose), so a new publish job cannot
+  skip these checks. A mention of `image-publish.sh tag` in a comment or an
+  echo in a `run` counts as a call here (this fails closed). Each
+  HAND_TAGGED_JOBS name must still be such a job of release.yml; that check
+  counts the same mentions, so there it fails open: a stale entry whose job
+  only mentions the call in a comment or an echo survives. Such a mention can
+  also meet the plain substring counts of the call in
+  tests/test_image_vuln_gate.py (an echo; it skips a line that is only a
+  comment) and tests/test_image_publish.py.
 
 What it cannot see: an action from another repository that wraps
 metadata-action (a remote composite action or reusable workflow); a fork whose
@@ -117,14 +142,27 @@ with no ref (`action: someone/metadata-action`), should the wrapper accept
 one; a reference whose `@` comes from an expression placed straight after the
 name (`docker/metadata-action${{ env.AT_REF }}`); a wrapper given the
 owner and the repository as separate inputs; a Tag step whose script reads
-`$TAGS` but also, or instead, passes a hand-typed tag, or assigns TAGS itself
+`$TAGS` but also, or instead, passes a hand-typed tag, or writes TAGS in a
+form that does not spell the name (`eval`, a name built by expansion such as
+`declare ${T}GS=...` or a computed nameref, a quoting split such as `T''AGS`);
+more generally, anything bash runs that is not the run's literal text: a
+sourced script, an alias (its text is read again as source, so one ending in
+a backslash can join the next line into the name), code delivered through the
+environment (`BASH_ENV`, a `BASH_FUNC_*` function, `PS4` under `set -x`,
+`BASHOPTS` or `SHELLOPTS`), whether set on the step or by an earlier step
+through `GITHUB_ENV`, and a `shell:` set on the step or as a job or workflow
+`defaults.run.shell`
 (image-publish.sh's distinct-tags check refuses a second `:latest` on a stable
 release only; on a prerelease a hand-typed `:latest` is the only one, and it
-is accepted); a second tag mover not spelled `image-publish.sh tag` (the
-script path in a variable, a quoted `"tag"`, a line break after the script
-name, a local action or a reusable workflow); and a publish job not named
-above: docker-publish-agent-bundle, which has no metadata-action step and
-sets its one tag by hand on purpose, and any publish job added later.
+is accepted: #9638); a tag mover not spelled `image-publish.sh tag` (a quote
+closing the script path, as in `"scripts/ci/image-publish.sh" tag`, is still
+seen), in a new job or an existing one (the script path in a variable, a
+quoted `"tag"`, the path quoted in pieces as in `image-publish".sh" tag`, a
+line continuation (a backslash and a line break) after the script name, a
+repository script that wraps it, a local action or a reusable workflow;
+tests/test_image_vuln_gate.py follows repository scripts); the tag a
+HAND_TAGGED_JOBS job sets by hand; and merge-conflict markers in a file that
+still parses (git lists a conflicted file as unmerged, not skip-worktree).
 
 The real files are checked as they stand. The checks themselves are proved
 against an embedded fixture shaped like release.yml: each mutation of it must
@@ -143,6 +181,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -153,8 +192,14 @@ except ImportError:  # handled in __main__
     yaml = None
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts" / "ci"))  # run as `python3 -I`, which leaves it off
+from bounded_git import GIT_TIMEOUT, SKIP_WORKTREE_REMEDY, SkipWorktreeError, ls_files  # noqa: E402
 RELEASE_NAME = ".github/workflows/release.yml"
 PUBLISH_JOBS = ("docker-publish", "docker-publish-postgres", "docker-publish-chisel")
+# Jobs that run `image-publish.sh tag` with a tag set by hand, on purpose: the agent
+# bundle has no metadata-action step and gets `:X.Y.Z` only. Any other job that runs
+# the tag mover must be in PUBLISH_JOBS, so a new publish job cannot skip the checks.
+HAND_TAGGED_JOBS = ("docker-publish-agent-bundle",)
 
 MENTION_RE = re.compile(r"/(?:metadata-action|ghaction-docker-meta)(?![A-Za-z0-9_-])", re.IGNORECASE)
 TEXT_MENTION_RE = re.compile(r"metadata-action|ghaction-docker-meta", re.IGNORECASE)
@@ -173,19 +218,43 @@ REF_PREFIXES = ("docker://", "./", "docker/")
 ODD_CHARS = {chr(c): f"U+{c:04X}" for c in (0x85, 0x2028, 0x2029, 0xFEFF)}
 ACCEPTED_FLAVORS = ("latest=false", "latest=false\n")
 STRUCTURAL_VALUE_KEYS = ("repository", "image")
-# Bound on each git call. Docs Lint sets no step timeout (only the job's 5 minutes), and 20 s
-# stays under meson's 30 s test timeout, so a one-off hung call is still reported by name
-# there; a hang that repeats on every call outlasts meson, which reports only a timeout
-# (unittest prints errors at the end). Best effort: see the module docstring.
-GIT_TIMEOUT = 20
 ASCII_WHITESPACE = " \t\n\r\f\v"  # what re.ASCII's \s matches
-# A publish job's Tag step: it runs `image-publish.sh tag`, its TAGS is the
-# job's own metadata-action output (GitHub reads the expression in any letter
-# case; re.ASCII keeps a look-alike such as U+017F from matching `s`), and its
-# script reads $TAGS.
-TAG_RUN_RE = re.compile(r"image-publish\.sh\s+tag(?![A-Za-z0-9_-])")
+# A publish job's Tag step: it runs `image-publish.sh tag` (a quote may close the script
+# path, as in `exec "scripts/ci/image-publish.sh" tag`, the form TAG_MOVER in
+# tests/test_image_vuln_gate.py also accepts), its TAGS is the job's own metadata-action
+# output (GitHub reads the expression in any letter case; re.ASCII keeps a look-alike such
+# as U+017F from matching `s`), and its script reads $TAGS.
+TAG_RUN_RE = re.compile(r"image-publish\.sh[\"']?\s+tag(?![A-Za-z0-9_-])")
 TAGS_EXPR_RE = re.compile(r"\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.tags\s*\}\}", re.IGNORECASE | re.ASCII)
 TAGS_USE_RE = re.compile(r"\$\{?TAGS(?![A-Za-z0-9_])")
+# The script must not replace TAGS before reading it. Rather than list the ways bash can write a
+# variable, tags_write() admits only reads: every mention of the name must be `$TAGS`, `${TAGS}`
+# or `${TAGS` followed by one of TAGS_READ_AFTER (see the module docstring). One linear scan.
+# A letter may precede the name (an option cluster such as `printf -vTAGS` or `read -raTAGS`), so only
+# `_` and a digit stop a match on the left, so a name such as MY_TAGS is not a mention; a longer name
+# such as XTAGS is refused (fails closed). A digit right after `$` does not stop it: in `$1TAGS` bash
+# expands the empty positional parameter and is left with TAGS.
+TAGS_NAME_RE = re.compile(r"(?:(?<=\$[0-9])|(?<![0-9_]))TAGS(?![A-Za-z0-9_])")
+TAGS_READ_AFTER = ("}", ":-", "-", ":?", "?", ":+", "+")
+# The operators a refusal names after `${TAGS` (the `}` is `${TAGS}`, named on its own).
+TAGS_READ_OPERATORS = ", ".join(f"`{s}`" for s in TAGS_READ_AFTER if s != "}")
+
+
+def tags_write(run):
+    """The script text around the first mention of TAGS in run that is not a plain read, or None.
+
+    bash removes a backslash-newline before it reads words (`$\\` then `1TAGS` on the next line is
+    `$1TAGS`), so the text is checked as written and with those removed.
+    """
+    for text in (run, run.replace("\\\n", "")):
+        for m in TAGS_NAME_RE.finditer(text):
+            i, j = m.start(), m.end()
+            if text[i - 1:i] == "$" and i > 0:
+                continue
+            if i > 1 and text[i - 2:i] == "${" and text.startswith(TAGS_READ_AFTER, j):
+                continue
+            return text[max(0, i - 40):j + 40].strip()
+    return None
 
 
 def is_scanned(rel):
@@ -197,51 +266,14 @@ def is_scanned(rel):
     return name in ("action.yml", "action.yaml")
 
 
-def run_git(root, *args, env=None):
-    """stdout of `git -C root *args`, or RuntimeError when git fails (its stderr kept) or overruns GIT_TIMEOUT."""
-    try:
-        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=True,
-                              timeout=GIT_TIMEOUT, env=env).stdout
-    except subprocess.TimeoutExpired as e:
-        err = (e.stderr or b"").decode("utf-8", "replace").strip()
-        detail = f"; its stderr so far: {err}" if err else ""
-        raise RuntimeError(f"git {args[0]} did not finish within {GIT_TIMEOUT} s in {root}{detail}") from e
-    except subprocess.CalledProcessError as e:
-        err = e.stderr.decode("utf-8", "replace").strip()
-        detail = f": {err}" if err else ""
-        stripped = "" if env is None else " (run without the caller's repository-local GIT_* variables)"
-        raise RuntimeError(f"git {args[0]} failed in {root}{detail}{stripped}; this lint needs a git checkout") from e
-
-
-def repo_env():
-    """os.environ without the variables git treats as repository-local (`git rev-parse --local-env-vars`).
-
-    A GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE left set by a hook or `rebase -x`
-    would otherwise point the listing at another repository or index. The list is
-    git's own and needs no repository, so it is read from ROOT with the caller's
-    environment. Dropping GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT also drops `-c`
-    settings passed through the environment (safe.directory in a container, say).
-    """
-    local = set(run_git(ROOT, "rev-parse", "--local-env-vars").decode("ascii").split())
-    return {k: v for k, v in os.environ.items() if k.upper() not in local}
-
-
 def discover(root=ROOT):
     """Repo-relative paths of every scanned file that git lists (tracked or new, not ignored).
 
-    RuntimeError when git fails or overruns GIT_TIMEOUT, or lists a scanned path as skip-worktree.
+    RuntimeError when git fails or overruns its bound; SkipWorktreeError when it lists a scanned
+    path as skip-worktree (scripts/ci/bounded_git.py's ls_files()).
     """
-    out = run_git(root, "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", env=repo_env())
-    # Each entry is "<status> <path>"; S marks a skip-worktree entry (a sparse checkout, or
-    # `update-index --skip-worktree`), whose work-tree copy is absent or not what git tracks.
-    entries = [(e[:1], os.fsdecode(e[2:])) for e in out.split(b"\0") if e]
-    skipped = sorted(p for status, p in entries if status == b"S" and is_scanned(p))
-    if skipped:
-        raise RuntimeError(f"skip-worktree entries in {root} (a sparse checkout?): {skipped}; this lint reads "
-                           f"the work tree, so run it in a full checkout (`git sparse-checkout disable` clears "
-                           f"the bits, restores missing files and keeps local edits; it also sets "
-                           f"extensions.worktreeConfig in the repository's config)")
-    return sorted({p for _, p in entries if is_scanned(p) and (Path(root) / p).is_file()})
+    listed = ls_files(root, "--cached", "--others", "--exclude-standard", reads=is_scanned)
+    return sorted({p for p in listed if is_scanned(p) and (Path(root) / p).is_file()})
 
 
 def sources(root=ROOT):
@@ -262,10 +294,13 @@ if yaml is not None:
         merge_used = False
 
     # GitHub reads YAML 1.2, which has no timestamp type: `2026-13-45` is a
-    # string there, never a ValueError. A copy, so SafeLoader keeps its own.
+    # string there, never a ValueError. Its booleans are only true and false, so
+    # `id: on` is the step id "on", not True. A copy, so SafeLoader keeps its own.
     StrictLoader.yaml_implicit_resolvers = {
-        first: [r for r in resolvers if r[0] != "tag:yaml.org,2002:timestamp"]
+        first: [r for r in resolvers if r[0] not in ("tag:yaml.org,2002:timestamp", "tag:yaml.org,2002:bool")]
         for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()}
+    StrictLoader.add_implicit_resolver(
+        "tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
 
     def _refuse_non_scalar(key_node):
         if not isinstance(key_node, yaml.ScalarNode):
@@ -426,8 +461,8 @@ def tag_step_problems(job, job_steps, meta_steps):
     """Problems with a publish job's Tag step: one step runs `image-publish.sh tag` with this job's meta tags.
 
     A tag list typed by hand into TAGS would skip the flavor pin altogether. The count of
-    `image-publish.sh tag` calls in all four publish jobs is also pinned, by a plain substring,
-    in tests/test_image_vuln_gate.py.
+    `image-publish.sh tag` calls in each job of GATED_PUSH_JOBS is also pinned, by a plain
+    substring, in tests/test_image_vuln_gate.py.
     """
     where = f"{RELEASE_NAME}: job {job}"
     tag_steps = [s for s in job_steps if isinstance(s, dict) and isinstance(s.get("run"), str)
@@ -435,19 +470,75 @@ def tag_step_problems(job, job_steps, meta_steps):
     if len(tag_steps) != 1:
         return [f"{where} has {len(tag_steps)} steps running `image-publish.sh tag`, expected exactly one"]
     step = tag_steps[0]
-    meta_ids = sorted({s["id"].lower() for s in job_steps
-                       if id(s) in meta_steps and isinstance(s, dict) and isinstance(s.get("id"), str)})
+    metas = [s for s in job_steps if id(s) in meta_steps and isinstance(s, dict)]
+    found = [f"{where}: a metadata-action step's id {s['id']!r} is not read as text (YAML reads "
+             f"it as a number, a boolean or null); rename it to start with a letter or `_`"
+             for s in metas if "id" in s and not isinstance(s["id"], str)]
+    meta_ids = sorted({s["id"].lower() for s in metas if isinstance(s.get("id"), str)})
     env = step.get("env")
     tags = env.get("TAGS") if isinstance(env, dict) else None
     shown = repr(tags) if isinstance(env, dict) and "TAGS" in env else "missing"
     m = TAGS_EXPR_RE.fullmatch(tags.strip(ASCII_WHITESPACE)) if isinstance(tags, str) else None
-    found = []
     if m is None or m.group(1).lower() not in meta_ids:
         found.append(f"{where}: the Tag step's env TAGS is {shown}, expected `${{{{ steps.<id>.outputs.tags }}}}` "
                      f"naming this job's metadata-action step (ids: {meta_ids})")
     if not TAGS_USE_RE.search(step["run"]):
         found.append(f"{where}: the Tag step's run does not read $TAGS")
+    w = tags_write(step["run"])
+    if w:
+        found.append(f"{where}: the Tag step's run mentions TAGS other than as a plain read ({w!r}); it must "
+                     f"only read the env value, as `$TAGS`, `${{TAGS}}` or `${{TAGS` followed by one of "
+                     f"{TAGS_READ_OPERATORS} (a closed list: widen tags_write() deliberately for another form)")
     return found
+
+
+def tag_mover_problems(name, doc):
+    """A job running `image-publish.sh tag` must be a checked publish job of release.yml, or named in HAND_TAGGED_JOBS."""
+    jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    found = []
+    for job, spec in (jobs.items() if isinstance(jobs, dict) else ()):
+        job_steps = spec.get("steps") if isinstance(spec, dict) else None
+        if not isinstance(job_steps, list) or not any(
+                isinstance(s, dict) and isinstance(s.get("run"), str) and TAG_RUN_RE.search(s["run"]) for s in job_steps):
+            continue
+        if name == RELEASE_NAME and job in PUBLISH_JOBS + HAND_TAGGED_JOBS:
+            continue
+        if name != RELEASE_NAME:
+            fix = (f"move the job into {RELEASE_NAME}, then name it in this file's PUBLISH_JOBS or "
+                   f"HAND_TAGGED_JOBS")
+        else:
+            fix = ("name it in this file's PUBLISH_JOBS (its tags then come from its metadata-action step) or, "
+                   "for a tag set by hand, HAND_TAGGED_JOBS")
+        found.append(f"{name}: job {job} runs `image-publish.sh tag` but is not one of {RELEASE_NAME}'s checked "
+                     f"publish jobs; {fix}, and in tests/test_image_vuln_gate.py's GATED_PUSH_JOBS. "
+                     f"{MENTION_COUNTS} {NEW_IMAGE_LISTS}")
+    return found
+
+
+# A job that only names the call (in a comment or an echo) is refused like one that makes it.
+# tests/test_image_vuln_gate.py counts mentions in other places (jobs_of() keeps every line of a
+# job but one that is only a comment), so the remedy names both.
+MENTION_COUNTS = ("A mention in a `run` counts as a call (a comment or an echo, say), and "
+                  "tests/test_image_vuln_gate.py counts one anywhere in the job except on a line that is only "
+                  "a comment, so a step name counts too: if the job does not move a tag, reword every mention "
+                  "instead.")
+# Where else a new published image must be listed. tests/test_image_vuln_gate.py
+# (publish_job_list_errors) and tests/test_image_publish.py check these lists against release.yml
+# (#9726), but the refusal names them so the author need not wait for those failures (in CI they run
+# on the Linux meson leg, after the build). A job that runs after the release job (as
+# docker-publish-agent-bundle does) needs other entries, so the refusal says which case is which.
+NEW_IMAGE_LISTS = (
+    "A new published image also needs entries in other lists; tests/test_image_vuln_gate.py and "
+    "tests/test_image_publish.py fail until they agree with release.yml. For every new image: its gate "
+    "step's image name in tests/test_image_vuln_gate.py's gate-report evidence test and in its PUBLISHED "
+    "list, and the image in pre-release.yml's security-scan loops. If its job runs before the release job, "
+    "also: the job in the release job's `needs:`, entries in scripts/check-release-artifacts.sh's "
+    "GATE_REPORT_IMAGES and SBOM_BASES, and an entry in tests/test_image_publish.py's SBOM_EDIT_ORDER. If "
+    "its job lists the release job in its own `needs:`, as docker-publish-agent-bundle does, it needs "
+    "none of the \"If its job runs before the release job\" entries and cannot be in the release job's "
+    "`needs:`; a job like "
+    "attach-bundle-gate-report, with the same job-level `if:`, downloads and attaches its gate report "
+    "instead")
 
 
 def problems(texts):
@@ -465,6 +556,15 @@ def problems(texts):
                                  f"this job's own steps (the lint does not follow a reusable workflow or local action)")
                 if isinstance(job_steps, list):
                     found += tag_step_problems(job, job_steps, steps)
+            for job in HAND_TAGGED_JOBS:
+                spec = jobs.get(job) if isinstance(jobs, dict) else None
+                job_steps = spec.get("steps") if isinstance(spec, dict) else None
+                if not (isinstance(job_steps, list) and any(isinstance(s, dict) and isinstance(s.get("run"), str)
+                                                            and TAG_RUN_RE.search(s["run"]) for s in job_steps)):
+                    found.append(f"{RELEASE_NAME}: HAND_TAGGED_JOBS names {job}, which is not a job of this file "
+                                 f"that runs `image-publish.sh tag`; drop or rename the entry, or restore the call")
+        if parsed and name.startswith(".github/workflows/"):
+            found += tag_mover_problems(name, doc)
     if RELEASE_NAME not in texts:
         found.append(f"{RELEASE_NAME}: not found")
     return found
@@ -498,8 +598,22 @@ TAG_STEP = """\
           exec scripts/ci/image-publish.sh tag "$RUNNER_TEMP/g" x 1 "$REF" "${tags[@]}"
 """
 TAGS_ENV = "          TAGS: ${{ steps.meta.outputs.tags }}\n"
+
+# The agent-bundle job's shape: a tag set by hand, allowed by name (HAND_TAGGED_JOBS).
+BUNDLE_JOB = """\
+  docker-publish-agent-bundle:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Tag the release
+        env:
+          REF: ghcr.io/example/yuzu-agent-bundle@sha256:0
+          TAG: ghcr.io/example/yuzu-agent-bundle:1.2.3
+        run: exec scripts/ci/image-publish.sh tag "$RUNNER_TEMP/g" b 1 "$REF" "$TAG"
+"""
+NEW_PUBLISH_JOB = BUNDLE_JOB.replace("docker-publish-agent-bundle:", "docker-publish-new:")
 FIXTURE = "name: Release\non:\n  push:\n    tags: ['v*']\njobs:\n" + "".join(
-    f"  {job}:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo build\n{META}{TAG_STEP}" for job in PUBLISH_JOBS)
+    f"  {job}:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo build\n{META}{TAG_STEP}"
+    for job in PUBLISH_JOBS) + BUNDLE_JOB
 
 FLAVOR = "          flavor: |\n            latest=false\n"
 USES = f"uses: docker/metadata-action@{PIN} # v6.2.0\n"
@@ -702,7 +816,81 @@ class SelfTest(unittest.TestCase):
                                   "job docker-publish: the Tag step's run does not read $TAGS"),
             "Tag step removed": (r.replace(TAG_STEP, "", 1), "job docker-publish has 0 steps running `image-publish.sh tag`"),
             "second Tag step": (r.replace(TAG_STEP, TAG_STEP * 2, 1), "job docker-publish has 2 steps running"),
+            "new publish job with hand-typed TAGS": (r + NEW_PUBLISH_JOB,
+                                                     "job docker-publish-new runs `image-publish.sh tag` but is not one of"),
+            "hand-tagged job renamed": (r.replace("docker-publish-agent-bundle:", "docker-publish-bundle:", 1),
+                                        "HAND_TAGGED_JOBS names docker-publish-agent-bundle, which is not a job"),
+            "meta step id true": (r.replace("        id: meta\n", "        id: true\n", 1).replace(
+                "steps.meta.outputs", "steps.true.outputs", 1), "a metadata-action step's id True is not read as text"),
         }
+        for label, line in {"TAGS assigned": "TAGS=ghcr.io/example/yuzu-x:latest",
+                            "TAGS exported": "export TAGS=ghcr.io/example/yuzu-x:latest",
+                            "TAGS appended": "TAGS+=$'\\n'ghcr.io/example/yuzu-x:latest",
+                            "TAGS element assigned": "TAGS[1]=ghcr.io/example/yuzu-x:latest",
+                            "TAGS declared": "declare TAGS=ghcr.io/example/yuzu-x:latest",
+                            "TAGS read": "read -r TAGS <<< ghcr.io/example/yuzu-x:latest",
+                            "TAGS from printf -v": "printf -v TAGS '%s' ghcr.io/example/yuzu-x:latest",
+                            "TAGS unset": "unset TAGS",
+                            "TAGS from mapfile with a quoted | delimiter": "mapfile -d '|' -t TAGS <<< 'x:latest|'",
+                            "TAGS from readarray with a quoted ; delimiter": "readarray -d ';' -t TAGS < /dev/null",
+                            "TAGS read with a quoted & delimiter": "read -r -d '&' TAGS <<< 'x:latest&'",
+                            "TAGS read after a line continuation": "read -r \\\n            TAGS <<< x:latest",
+                            "TAGS unset after a line continuation": "unset -v \\\n            TAGS",
+                            "TAGS from printf -v after a continuation": "printf -v \\\n            TAGS '%s' x:latest",
+                            "TAGS from printf -v with the name attached": "printf -vTAGS '%s' x:latest",
+                            "TAGS read with the name attached": "read -raTAGS <<< x:latest",
+                            "TAGS element with ] in its index": "TAGS[${a[0]}]=x:latest",
+                            "TAGS element with a long index": "TAGS[" + "0+" * 200 + "0]=x:latest",
+                            "TAGS defaulted by expansion": ': "${TAGS:=x:latest}"',
+                            "TAGS as a nameref target": "declare -n T=TAGS",
+                            "TAGS as a loop variable": "for TAGS in x:latest; do :; done",
+                            "TAGS named in a comment": "# TAGS is set below",
+                            "TAGS declared after an empty positional parameter": "declare -g $1TAGS=x:latest",
+                            "TAGS read after an empty positional parameter": "read -r $9TAGS <<< x:latest",
+                            "TAGS after a parameter split by a continuation": "declare -g $\\\n          1TAGS=x:latest",
+                            "TAGS split by a continuation": "TA\\\n          GS=x:latest",
+                            # Read-only, but outside the closed whitelist: refused (fails closed).
+                            "TAGS length read": 'echo "${#TAGS}"',
+                            "TAGS read as an array": 'printf "%s\\n" "${TAGS[@]}"'}.items():
+            cases[label] = (r.replace("        run: |\n          mapfile", f"        run: |\n          {line}\n          mapfile", 1),
+                            "job docker-publish: the Tag step's run mentions TAGS other than as a plain read")
+        cases["refusal says the whitelist is closed"] = (
+            cases["TAGS length read"][0], "(a closed list: widen tags_write() deliberately for another form)")
+        cases["hand-tagged job stops calling the tag mover"] = (
+            r.replace('run: exec scripts/ci/image-publish.sh tag "$RUNNER_TEMP/g" b 1 "$REF" "$TAG"', "run: echo done", 1),
+            "HAND_TAGGED_JOBS names docker-publish-agent-bundle, which is not a job of this file that runs "
+            "`image-publish.sh tag`; drop or rename the entry, or restore the call")
+        cases["tag mover's refusal names the other image lists"] = (
+            r + NEW_PUBLISH_JOB, "GATED_PUSH_JOBS. " + MENTION_COUNTS + " " + NEW_IMAGE_LISTS)
+        self.assertEqual(MENTION_COUNTS, "A mention in a `run` counts as a call (a comment or an echo, say), and "
+                                         "tests/test_image_vuln_gate.py counts one anywhere in the job except on a "
+                                         "line that is only a comment, so a step name counts too: if the job does "
+                                         "not move a tag, reword every mention instead.")
+        cases["a mention of the tag mover in an echo counts"] = (
+            r + NEW_PUBLISH_JOB.replace('run: exec scripts/ci/image-publish.sh tag "$RUNNER_TEMP/g" b 1 "$REF" "$TAG"',
+                                        "run: echo 'image-publish.sh tag runs in release.yml'"),
+            "job docker-publish-new runs `image-publish.sh tag` but is not one of")
+        cases["new publish job with a quoted script path"] = (
+            r + NEW_PUBLISH_JOB.replace("exec scripts/ci/image-publish.sh tag", 'exec "scripts/ci/image-publish.sh" tag'),
+            "job docker-publish-new runs `image-publish.sh tag` but is not one of")
+        cases["second Tag step with a quoted script path"] = (
+            r.replace(TAG_STEP, TAG_STEP + TAG_STEP.replace("exec scripts/ci/image-publish.sh",
+                                                             "exec 'scripts/ci/image-publish.sh'"), 1),
+            "job docker-publish has 2 steps running")
+        # Hard-coded in full, so any edit to NEW_IMAGE_LISTS must be repeated here: the case above
+        # pins only that the refusal carries the constant, whatever it says.
+        self.assertEqual(NEW_IMAGE_LISTS, (
+            "A new published image also needs entries in other lists; tests/test_image_vuln_gate.py and "
+            "tests/test_image_publish.py fail until they agree with release.yml. For every new image: its gate "
+            "step's image name in tests/test_image_vuln_gate.py's gate-report evidence test and in its PUBLISHED "
+            "list, and the image in pre-release.yml's security-scan loops. If its job runs before the release "
+            "job, also: the job in the release job's `needs:`, entries in scripts/check-release-artifacts.sh's "
+            "GATE_REPORT_IMAGES and SBOM_BASES, and an entry in tests/test_image_publish.py's SBOM_EDIT_ORDER. "
+            "If its job lists the release job in its own `needs:`, as docker-publish-agent-bundle does, it needs "
+            "none of the \"If its job runs before the release job\" entries and cannot be in the release job's "
+            "`needs:`; a job like "
+            "attach-bundle-gate-report, with the same job-level `if:`, downloads and attaches its gate report "
+            "instead"))
         # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
         # silently dropping its case too.
         self.assertEqual(sorted(ODD_CHARS.values()), ["U+0085", "U+2028", "U+2029", "U+FEFF"])
@@ -745,10 +933,36 @@ class SelfTest(unittest.TestCase):
             "not UTF-8": ({"bad.yml": UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")}, "bad.yml: cannot be read"),
             "vendored action declares flavor": ({"third_party/m/action.yml": "name: m\ninputs:\n  flavor:\n    required: false\n"
                                                  "runs:\n  using: node20\n  main: index.js\n"}, "declares a `flavor` input"),
+            "hand-tagged job outside release.yml": ({"other.yml": "on: push\njobs:\n" + BUNDLE_JOB},
+                                                    "other.yml: job docker-publish-agent-bundle runs `image-publish.sh tag`"),
+            "tag mover outside release.yml is told to move": ({"other.yml": "on: push\njobs:\n" + NEW_PUBLISH_JOB},
+                                                              "publish jobs; move the job into .github/workflows/release.yml"),
+            # A mention counts as a call for this check: it fails closed.
+            "tag mover named only in an echo": ({"other.yml": "on: push\njobs:\n  note:\n    runs-on: ubuntu-24.04\n"
+                                                 "    steps:\n      - run: echo run image-publish.sh tag later\n"},
+                                                "other.yml: job note runs `image-publish.sh tag`"),
         }
         for label, (files, expect) in cases.items():
             with self.subTest(label=label):
                 self.check(label, self.release(FIXTURE, **files), expect)
+
+    def test_tags_write_reads_only(self):
+        """Only plain reads of TAGS pass, whatever separates the words; a long script is scanned linearly."""
+        for read in ('"$TAGS"', "${TAGS}", "${TAGS:-x}", "${TAGS-x}", "${TAGS:?x}", "${TAGS?x}", "${TAGS:+x}",
+                     "${TAGS+x}", "$TAGS_COUNT", "MY_TAGS=1", "X1_TAGS=1", "$1_TAGS", "tags=1"):
+            self.assertIsNone(tags_write(f"echo {read}\n"), read)
+        # bash ends a line only at \n, so no other line break may hide a write.
+        for sep in ("\f", "\v", "\r", "\x1c", "\x85", "\u2028"):
+            self.assertIsNotNone(tags_write(f"read -r -d '{sep}' TAGS"), repr(sep))
+        # bash joins a backslash-newline before it reads words.
+        for split in ("declare -g $\\\n1TAGS=x", "TA\\\nGS=x", "read -r T\\\nAGS"):
+            self.assertIsNotNone(tags_write(split), repr(split))
+        for unit in ("read ", "printf -v ", '"$TAGS" ', "${TAGS} "):
+            text = unit * (300_000 // len(unit))
+            start = time.monotonic()
+            self.assertIsNone(tags_write(text))
+            self.assertLess(time.monotonic() - start, 0.5, unit)  # about 15 ms on Linux
+        self.assertEqual(tags_write("read -r x\nTAGS=y"), "read -r x\nTAGS=y")
 
     def test_loader_fault_is_named_as_such(self):
         text = "name: loader fault probe\n"
@@ -809,6 +1023,18 @@ class SelfTest(unittest.TestCase):
             "another image-publish.sh subcommand starting with tag": (
                 r.replace(TAG_STEP, TAG_STEP + '      - run: exec scripts/ci/image-publish.sh tagged "$RUNNER_TEMP/g" x\n'),
                 {}),
+            "the agent-bundle job sets its tag by hand": (r, {}),
+            # Accepted here so its TAGS are still checked; tests/test_image_publish.py (TAG_LAST and its
+            # count) and tests/shell/test_release_guard.sh refuse this shape: the Tag line is unquoted.
+            "Tag step with a quoted script path": (
+                r.replace("exec scripts/ci/image-publish.sh tag", 'exec "scripts/ci/image-publish.sh" tag'), {}),
+            # GitHub reads YAML 1.2: `on` is the text "on", so it is a usable step id.
+            "meta step id is a YAML 1.1 boolean word": (
+                r.replace("        id: meta\n", "        id: on\n").replace("steps.meta.outputs", "steps.on.outputs"), {}),
+            "run tests TAGS and sets a TAGS_ variable": (
+                r.replace("        run: |\n          mapfile",
+                          '        run: |\n          test -n "$TAGS" && : "${TAGS:?}"\n          TAGS_COUNT=0\n'
+                          "          mapfile"), {}),
         }
         for label, (mutated, extra) in variants.items():
             with self.subTest(label=label):
@@ -822,7 +1048,7 @@ class SelfTest(unittest.TestCase):
                 os.environ["GIT_CEILING_DIRECTORIES"] = str(Path(tmp).parent)
                 # The developer's own git config, default excludes file (~/.config/git/ignore)
                 # and template info/exclude must not hide a fixture path. discover() drops
-                # GIT_CONFIG_COUNT (a repository-local variable), so the excludes file is
+                # GIT_CONFIG_COUNT (as it does every GIT_* variable but a few), so the excludes file is
                 # moved through XDG_CONFIG_HOME, which it keeps.
                 os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
                 os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -832,8 +1058,10 @@ class SelfTest(unittest.TestCase):
                 (Path(tmp) / "tpl/info/exclude").write_bytes(b"tools/\n.github/\n")
                 os.environ["GIT_TEMPLATE_DIR"] = str(Path(tmp) / "tpl")
 
-                def git(*args):
-                    r = subprocess.run(["git", "-C", tmp, "-c", "init.defaultBranch=main", *args], capture_output=True,
+                def git(*args, cwd=tmp):
+                    # scratch repository: not bounded_git (#9637)
+                    r = subprocess.run(["git", "-C", cwd, "-c", "init.defaultBranch=main", "-c", "user.name=t",
+                                        "-c", "user.email=t@example.invalid", *args], capture_output=True,
                                        timeout=GIT_TIMEOUT)
                     self.assertEqual(r.returncode, 0, f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace')}")
 
@@ -873,28 +1101,17 @@ class SelfTest(unittest.TestCase):
                 self.assertEqual(discover(Path(tmp)), sorted(expected))
                 self.assertEqual(sources(Path(tmp)), {p: "name: x\n" for p in expected})
 
-                # The caller's repository-local variables (a hook's GIT_DIR, GIT_WORK_TREE,
-                # GIT_INDEX_FILE) must not redirect the listing.
-                os.environ.update(GIT_DIR=str(Path(tmp) / "nowhere"), GIT_WORK_TREE=str(Path(tmp) / "tools"),
-                                  GIT_INDEX_FILE=str(Path(tmp) / "no-index"))
-                self.assertEqual(discover(Path(tmp)), sorted(expected))
-                for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-                    del os.environ[k]
-
                 # A skip-worktree entry on a path the lint does not scan is no reason to refuse.
                 git("add", "docs/actions.yml")
                 git("update-index", "--skip-worktree", "docs/actions.yml")
                 self.assertEqual(discover(Path(tmp)), sorted(expected))
 
-                # A skip-worktree entry (a sparse checkout) is refused, not read as absent.
+                # A skip-worktree entry on a scanned path is refused, not read as absent (the
+                # refusal, and the sparse-checkout cases, are tests/test_bounded_git.py's).
                 git("update-index", "--skip-worktree", ".github/workflows/a.yml")
-                with self.assertRaisesRegex(RuntimeError, r"skip-worktree entries .*\.github/workflows/a\.yml") as cm:
+                with self.assertRaisesRegex(SkipWorktreeError, r"skip-worktree entries .*\.github/workflows/a\.yml") as cm:
                     discover(Path(tmp))
-                # The remedy it names must not discard the edits a skip-worktree bit can hide.
-                self.assertIn("`git sparse-checkout disable`", str(cm.exception))
-                for destructive in ("git checkout", "git update-index", "git reset", "git restore", "git stash",
-                                    "git clean", "--force"):
-                    self.assertNotIn(destructive, str(cm.exception))
+                self.assertIn(SKIP_WORKTREE_REMEDY, str(cm.exception))
         finally:
             # Drop every GIT_* (ours and any the test left), then restore the caller's own.
             for k in [k for k in os.environ if k.startswith("GIT_")]:
@@ -904,29 +1121,6 @@ class SelfTest(unittest.TestCase):
                 os.environ.pop("XDG_CONFIG_HOME", None)
             else:
                 os.environ["XDG_CONFIG_HOME"] = saved_xdg
-
-    def test_git_overrun_and_failure_are_errors(self):
-        timeout = subprocess.TimeoutExpired(["git"], GIT_TIMEOUT)
-        with mock.patch.object(subprocess, "run", side_effect=timeout):
-            with self.assertRaisesRegex(RuntimeError, rf"git ls-files did not finish within {GIT_TIMEOUT} s in ") as cm:
-                run_git(ROOT, "ls-files")
-            self.assertNotIn("stderr so far", str(cm.exception))
-        timeout = subprocess.TimeoutExpired(["git"], GIT_TIMEOUT, stderr=b"waiting for fsmonitor")
-        with mock.patch.object(subprocess, "run", side_effect=timeout):
-            with self.assertRaisesRegex(RuntimeError, r"within \d+ s in .*; its stderr so far: waiting for fsmonitor$"):
-                run_git(ROOT, "ls-files")
-        failed = subprocess.CalledProcessError(128, ["git"], stderr=b"fatal: not a git repository")
-        with mock.patch.object(subprocess, "run", side_effect=failed):
-            with self.assertRaisesRegex(RuntimeError, "git ls-files failed in .*: fatal: not a git repository; this"):
-                run_git(ROOT, "ls-files")
-            with self.assertRaisesRegex(RuntimeError, r"not a git repository \(run without the caller's "
-                                                      r"repository-local GIT_\* variables\); this"):
-                run_git(ROOT, "ls-files", env={})
-        with mock.patch.object(subprocess, "run", wraps=subprocess.run) as spy:
-            discover()
-        self.assertTrue(spy.call_args_list)
-        for call in spy.call_args_list:
-            self.assertEqual(call.kwargs.get("timeout"), GIT_TIMEOUT, call)
 
     def test_scanned_paths(self):
         for p in (".github/workflows/a.yml", ".github/workflows/a.yaml", ".github/workflows/a.YML", "action.yml",

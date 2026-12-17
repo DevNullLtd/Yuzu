@@ -148,6 +148,30 @@ struct EntraConfig {
     std::string client_secret;
 };
 
+/// True when `tenant` is the shape of an Entra tenant id: a GUID (8-4-4-4-12 hex) or a DNS-style
+/// name (`contoso.onmicrosoft.com`; `common`, `organizations` and `consumers` are such names), 1 to
+/// 253 bytes of `[A-Za-z0-9.-]` with an alphanumeric first and last byte and no empty label. The
+/// value is a path segment of the fixed Microsoft token endpoint, so anything that could end the
+/// segment or the request target (`/ ? # @ \ % :`, space, a control byte) is refused. Pure.
+[[nodiscard]] inline bool is_valid_entra_tenant_id(std::string_view tenant) noexcept {
+    if (tenant.empty() || tenant.size() > 253)
+        return false;
+    const auto alnum = [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    };
+    if (!alnum(tenant.front()) || !alnum(tenant.back()))
+        return false;
+    char prev = '\0';
+    for (char c : tenant) {
+        if (!alnum(c) && c != '.' && c != '-')
+            return false;
+        if (c == '.' && prev == '.')
+            return false;
+        prev = c;
+    }
+    return true;
+}
+
 struct LdapConfig {
     std::string server;
     int port{389};

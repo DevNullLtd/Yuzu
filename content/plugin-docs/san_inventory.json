@@ -1,0 +1,390 @@
+{
+  "actions": [
+    {
+      "action": "fc_hba",
+      "definition_ids": [
+        "crossplatform.san.fc_hba"
+      ],
+      "legs": {
+        "linux": {
+          "fallback": "not read yet: one unsupported status row, linux:planned",
+          "mechanism": "/sys/class/fc_host",
+          "rung": "1",
+          "support": "planned"
+        },
+        "macos": {
+          "fallback": "not read yet: one unsupported status row, macos:planned",
+          "mechanism": "no source ruled; stays planned",
+          "rung": "1",
+          "support": "planned"
+        },
+        "windows": {
+          "fallback": "not read yet: one unsupported status row, windows:planned",
+          "mechanism": "WMI Fibre Channel adapter classes",
+          "rung": "1",
+          "support": "planned"
+        }
+      }
+    },
+    {
+      "action": "iscsi",
+      "definition_ids": [
+        "crossplatform.san.iscsi"
+      ],
+      "legs": {
+        "linux": {
+          "fallback": "not read yet: one unsupported status row, linux:planned",
+          "mechanism": "/sys/class/iscsi_session + /sys/class/iscsi_connection",
+          "rung": "1",
+          "support": "planned"
+        },
+        "macos": {
+          "fallback": "not read yet: one unsupported status row, macos:planned",
+          "mechanism": "no source ruled; stays planned",
+          "rung": "1",
+          "support": "planned"
+        },
+        "windows": {
+          "fallback": "not read yet: one unsupported status row, windows:planned",
+          "mechanism": "WMI iSCSI initiator session class",
+          "rung": "1",
+          "support": "planned"
+        }
+      }
+    }
+  ],
+  "caveats": [
+    "**No operating system is read.** Linux (`/sys/class/fc_host`, `/sys/class/iscsi_session` and `/sys/class/iscsi_connection`) and Windows (the WMI Fibre Channel adapter and iSCSI initiator session classes) are planned. An empty section means nothing was read, never that the device has no adapter or session.",
+    "**macOS has no source ruled.** Its leg stays planned.",
+    "**The daily-record bounds are assumed.** A record keeps at most 8 `fc_hba` rows and 6 `iscsi` rows, and no capture exists to size them against.",
+    "**Never read a credential.** A leg reads no CHAP user, secret or other credential attribute, and no row column holds one."
+  ],
+  "definitions": [
+    {
+      "approval_mode": "auto",
+      "author_roles": [
+        "content-author"
+      ],
+      "description": "Reports each Fibre Channel adapter port: port and node WWN, model, driver, speed and state. Not read yet on any OS: every dispatch answers one unsupported status row (windows:planned, linux:planned or macos:planned) until its leg lands. It is dispatched by the daily device-record sync, so its status (including the planned one) is recorded as the fc_hba section of the record.",
+      "display_name": "Fibre Channel Adapters",
+      "execute_roles": [
+        "endpoint-admin",
+        "endpoint-operator"
+      ],
+      "gather": {},
+      "id": "crossplatform.san.fc_hba",
+      "platforms": [
+        "windows",
+        "linux",
+        "darwin"
+      ]
+    },
+    {
+      "approval_mode": "auto",
+      "author_roles": [
+        "content-author"
+      ],
+      "description": "Reports each iSCSI session: initiator name, target, portal and state. Not read yet on any OS: every dispatch answers one unsupported status row (windows:planned, linux:planned or macos:planned) until its leg lands. It is dispatched by the daily device-record sync, so its status (including the planned one) is recorded as the iscsi section of the record.",
+      "display_name": "iSCSI Sessions",
+      "execute_roles": [
+        "endpoint-admin",
+        "endpoint-operator"
+      ],
+      "gather": {},
+      "id": "crossplatform.san.iscsi",
+      "platforms": [
+        "windows",
+        "linux",
+        "darwin"
+      ]
+    }
+  ],
+  "description": "Fibre Channel adapter and iSCSI session inventory (planned on every OS: no host data is read)",
+  "how_it_works": "Both actions are reads and change nothing. `fc_hba` is the Fibre Channel adapter inventory and `iscsi` is the iSCSI session inventory. No operating system is read: on Windows, Linux and macOS each action writes one `status|<action>|unsupported|<os>:planned` row and sets the result status `UNAVAILABLE`. The plugin opens no file or device, starts no process and makes no network call.\n\nThe action names are also the `fc_hba` and `iscsi` section kinds of the `device_ci` daily record. The action row layouts are `fc_hba|port_wwn|node_wwn|model|driver|source|speed|state` and `iscsi|initiator_name|target|portal|source|state`, stored columns first. The daily record keeps the first five columns of an `fc_hba` row and the first four of an `iscsi` row.",
+  "inputs": [],
+  "kind": {
+    "collector": true,
+    "gathered": false,
+    "mutating": false
+  },
+  "leg_hash": "8b2906d6cfc3",
+  "manifest_version": 1,
+  "name": "san_inventory",
+  "outputs": [
+    {
+      "columns": [
+        {
+          "description": "Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), fc_hba (one per adapter port read).",
+          "example": "status",
+          "name": "row_kind",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": [
+            "status",
+            "fc_hba"
+          ]
+        },
+        {
+          "description": "Port World Wide Name, 16 lower-case hex digits with no separators. Status rows: the action name.",
+          "example": "0123456789abcdef",
+          "name": "port_wwn",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Node World Wide Name, 16 lower-case hex digits with no separators. Status rows: the level (unsupported).",
+          "example": "fedcba9876543210",
+          "name": "node_wwn",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Adapter model, or \"-\". Status rows: the reason token (<os>:planned).",
+          "example": "-",
+          "name": "model",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Driver name, or \"-\". Absent on status rows.",
+          "example": "example_fc",
+          "name": "driver",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Where the row was read from. Absent on status rows.",
+          "example": "sysfs",
+          "name": "source",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Current link speed as the OS reports it, or \"-\". Not stored in the device record. Absent on status rows.",
+          "example": "16 Gbit",
+          "name": "speed",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Current port state as the OS reports it, or \"-\". Not stored in the device record. Absent on status rows.",
+          "example": "Online",
+          "name": "state",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        }
+      ],
+      "definition_id": "crossplatform.san.fc_hba"
+    },
+    {
+      "columns": [
+        {
+          "description": "Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), iscsi (one per session read).",
+          "example": "status",
+          "name": "row_kind",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": [
+            "status",
+            "iscsi"
+          ]
+        },
+        {
+          "description": "Initiator name of this device; it can contain the host name. Status rows: the action name.",
+          "example": "iqn.2001-04.com.example:host1",
+          "name": "initiator_name",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Target name. Status rows: the level (unsupported).",
+          "example": "iqn.2001-05.com.example:storage.disk1",
+          "name": "target",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Target portal address, or \"-\". Status rows: the reason token (<os>:planned).",
+          "example": "192.0.2.10:3260",
+          "name": "portal",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Where the row was read from. Absent on status rows.",
+          "example": "sysfs",
+          "name": "source",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Current session state as the OS reports it, or \"-\". Not stored in the device record. Absent on status rows.",
+          "example": "LOGGED_IN",
+          "name": "state",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        }
+      ],
+      "definition_id": "crossplatform.san.iscsi"
+    }
+  ],
+  "outputs_note": "Rows are pipe-delimited and the first field is the row kind. Every answer is the single row `status|<action>|unsupported|<os>:planned`, so the second field carries the action name, the third the level and the fourth the reason token. The columns below are the row contract of `fc_hba` and `iscsi` rows; no leg emits them. An unknown action answers `unknown action: <name>` with return code 1.",
+  "platforms": {
+    "linux": "planned",
+    "macos": "planned",
+    "windows": "planned"
+  },
+  "privileges": [
+    {
+      "grant": "None: nothing is read",
+      "if_refused": "n/a, always one `unsupported` status row (`windows:planned`)",
+      "measured": "n/a, nothing is read",
+      "os": "Windows",
+      "runs_as": "agent service account"
+    },
+    {
+      "grant": "None: nothing is read",
+      "if_refused": "n/a, always one `unsupported` status row (`macos:planned`)",
+      "measured": "n/a, nothing is read",
+      "os": "macOS",
+      "runs_as": "agent service account"
+    },
+    {
+      "grant": "None: nothing is read",
+      "if_refused": "n/a, always one `unsupported` status row (`linux:planned`)",
+      "measured": "n/a, nothing is read",
+      "os": "Linux",
+      "runs_as": "agent service account"
+    }
+  ],
+  "readme": "agents/plugins/san_inventory/README.md",
+  "result_status": [
+    {
+      "completeness": "unknown",
+      "provenance": "`windows:planned` · `linux:planned` · `macos:planned`",
+      "status": "`UNAVAILABLE`",
+      "when": "every dispatch of either action: nothing is read"
+    },
+    {
+      "completeness": "unknown",
+      "provenance": "`windows:leg:exception` · `linux:leg:exception` · `macos:leg:exception`",
+      "status": "`UNAVAILABLE`",
+      "when": "the action failed inside the plugin; it answers one `unsupported` status row with this token"
+    }
+  ],
+  "samples": {},
+  "security": [
+    {
+      "action": "fc_hba",
+      "dispatch_class": "ReadOnly",
+      "execute_gate": "None",
+      "mutability": "None",
+      "operation": "Read",
+      "risk_tier": "Low",
+      "securable": "Inventory"
+    },
+    {
+      "action": "iscsi",
+      "dispatch_class": "ReadOnly",
+      "execute_gate": "None",
+      "mutability": "None",
+      "operation": "Read",
+      "risk_tier": "Low",
+      "securable": "Inventory"
+    }
+  ],
+  "source": {
+    "capability_rows": [
+      "server/core/src/capability_decls/plugin_action_catalogue_san_inventory.hpp"
+    ],
+    "changelog": [],
+    "definitions": [
+      "content/definitions/san_inventory.yaml"
+    ],
+    "plugin": [
+      "agents/plugins/san_inventory/src/san_inventory_legs.hpp",
+      "agents/plugins/san_inventory/src/san_inventory_plugin.cpp"
+    ],
+    "privilege_row": true,
+    "tests": [
+      "tests/test_san_inventory_definition.py",
+      "tests/unit/test_san_inventory_local_dispatcher.cpp"
+    ]
+  },
+  "version": "1.0.0",
+  "where_the_data_goes": [
+    "**Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response, land in the ResponseStore (90-day default retention), and are queryable at `/api/responses/{id}` and exportable as JSON from `/api/responses/{id}/export`.",
+    "**Daily-sync consumer.** The `device_ci` daily-sync source (ADR-0016) invokes `fc_hba` and then `iscsi` on a bounded worker (60 s limit each), after the other section actions, and records each section's status. A host without this plugin reports both sections as unavailable (`agent:plugin_not_loaded`).",
+    "**Not consumed by** the Echo warehouse, DEX, or metrics.",
+    "**Sensitivity.** The row contract holds device and network identifiers: port and node WWNs, initiator and target names (an initiator name can contain the host name) and target portal addresses. No credential is read: no CHAP user or secret has a column, and no leg opens anything.",
+    "**Siblings:** `crossplatform.storage.topology` (storage layers above the physical disks), `device.hardware.disks` (physical inventory)."
+  ]
+}

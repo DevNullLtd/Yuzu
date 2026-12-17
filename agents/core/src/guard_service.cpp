@@ -102,6 +102,8 @@ ServiceEmit service_classify_edge(ServiceGuard::Desired want, ServiceState got,
 
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
 
+#include "guardian_fix_actions.hpp" // control_service
+
 namespace yuzu::agent {
 namespace {
 
@@ -254,10 +256,15 @@ void ServiceGuard::run() try {
     const std::wstring wname = to_wide(cfg_.service_name);
     const char* expected_token = (cfg_.desired == Desired::Running) ? "running" : "stopped";
 
+    // Declaration order is load-bearing: locals destroy in reverse, so svc closes
+    // BEFORE ctx and notify, the storage the notify registration points at, are
+    // destroyed (NotifyServiceStatusChangeW documents that the SERVICE_NOTIFY
+    // structure must stay valid until the callback runs or the notification is
+    // cancelled). Do not reorder.
     ScHandle scm;
-    ScHandle svc;
     SERVICE_NOTIFYW notify{}; // MUST outlive each registration until its callback runs
     WatchCtx ctx;
+    ScHandle svc;
 
     // On a SERVICE_NOTIFY_DELETED (or CREATED) delivery the SCM allocates
     // notify.pszServiceNames and the caller MUST LocalFree it — otherwise the watch
@@ -297,22 +304,8 @@ void ServiceGuard::run() try {
     // (success, action-name). Treats "already in the desired state" race results
     // (1056 ALREADY_RUNNING / 1062 NOT_ACTIVE) as success. Never sc.exe / net.
     auto remediate = [&](Det got) -> std::pair<bool, const char*> {
-        SERVICE_STATUS ss{};
-        if (cfg_.desired == Desired::Running) {
-            if (got == Det::Stopped) {
-                bool ok = StartServiceW(svc.get(), 0, nullptr) ||
-                          GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
-                return {ok, "service-start"};
-            }
-            if (got == Det::Paused)
-                return {ControlService(svc.get(), SERVICE_CONTROL_CONTINUE, &ss) != 0,
-                        "service-continue"};
-            return {false, "service-start"}; // Absent: cannot start a non-existent service
-        }
-        // Desired::Stopped — got is Running or Paused (Stopped/Absent are compliant)
-        bool ok = ControlService(svc.get(), SERVICE_CONTROL_STOP, &ss) != 0 ||
-                  GetLastError() == ERROR_SERVICE_NOT_ACTIVE;
-        return {ok, "service-stop"};
+        const auto r = fix_actions::control_service(svc.get(), cfg_.desired, got);
+        return {r.success, r.action};
     };
 
     // Classify the terminal observation via the pure, unit-tested service_classify_edge
@@ -516,8 +509,11 @@ void ServiceGuard::run() try {
 
     free_names(); // release any name buffer left from the final delivery before unwind
 
-    // RAII: scm / svc close on scope exit, including an exception unwind. Any
-    // outstanding notify registration is cancelled when its service handle closes.
+    // RAII: on scope exit, including an exception unwind, destruction runs svc, ctx,
+    // notify, scm. svc closes first, which Microsoft documents as cancelling the notify
+    // registration, before the storage it points at (ctx, notify) is destroyed. An APC
+    // already queued is not withdrawn; none can run here because this thread makes no
+    // further alertable wait.
 } catch (const std::exception& e) {
     spdlog::error("Guardian ServiceGuard[{}]: watch thread exception: {} — watch stopping",
                   yuzu::log_id_token(cfg_.rule_id), e.what());

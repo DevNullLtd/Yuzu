@@ -63,10 +63,10 @@ TEST_CASE("step-up policy: kExempt and kOwnGate rows carry a reason, kRequired a
     }
 }
 
-TEST_CASE("step-up policy: the gated set is exactly the 40 kRequired and 2 kFactorCredential "
+TEST_CASE("step-up policy: the gated set is exactly the 41 kRequired and 2 kFactorCredential "
           "routes with an in-handler call",
           "[stepup][policy]") {
-    CHECK(count_class(StepUpClass::kRequired) == 40);
+    CHECK(count_class(StepUpClass::kRequired) == 41);
     CHECK(count_class(StepUpClass::kFactorCredential) == 2);
     CHECK(count_class(StepUpClass::kOwnGate) == 3);
     CHECK(count_class(StepUpClass::kStrong) == 0);
@@ -105,24 +105,45 @@ TEST_CASE("step-up policy: kFactorCredential is exactly the two factor-credentia
 
 TEST_CASE("step-up policy: the table's total and per-class row counts are pinned",
           "[stepup][policy]") {
-    // Executable pins for the table counts (262 mutating REST routes: 40 required, 2
-    // factor-credential, 3 own-gate, 144 exempt, 73 pending; #2146 batch C added the eight v1
+    // Executable pins for the table counts (268 mutating REST routes: 41 required, 2
+    // factor-credential, 3 own-gate, 149 exempt, 73 pending; #2146 batch C added the eight v1
     // instruction-definition and instruction-set authoring rows (create, update, delete, import,
     // yaml, validate-yaml, set create, set delete); #2146 batch B added the two v1 execution
     // cancel/rerun rows, the v1 commands row, the v1 instruction-definition execute row and the
     // v1 workflow execute row, the software-title curation routes added the aliases, reject and
     // pack rows, the per-group collection settings added its PUT row, the lifecycle rule import
     // added its POST and DELETE rows, ADR-0070 R1 added four revocation-source rows, the DEX
-    // Scoring tab added its save, preview and reset rows, and the removals feed epoch bump added its
-    // POST row). A row added or reclassified without
+    // Scoring tab added its save, preview and reset rows, the removals feed epoch bump added its
+    // POST row, the query-parameter form of the RBAC role unassign added its DELETE row, and the
+    // policy fragment re-approve route added its POST row, the DEX per-device perf and procperf
+    // reads added two read-shaped POST rows, and the file search job routes added the create and
+    // cancel POST rows). A row added or reclassified without
     // these numbers moving together fails here.
-    CHECK(kStepUpPolicyCount == 262);
-    CHECK(count_class(StepUpClass::kExempt) == 144);
+    CHECK(kStepUpPolicyCount == 268);
+    CHECK(count_class(StepUpClass::kExempt) == 149);
     CHECK(count_class(StepUpClass::kPendingRuling) == 73);
     CHECK(count_class(StepUpClass::kRequired) + count_class(StepUpClass::kFactorCredential) +
               count_class(StepUpClass::kOwnGate) + count_class(StepUpClass::kStrong) +
               count_class(StepUpClass::kExempt) + count_class(StepUpClass::kPendingRuling) ==
           kStepUpPolicyCount);
+}
+
+TEST_CASE("step-up policy: the file search job create and cancel POSTs are exempt under their own "
+          "reasons",
+          "[stepup][policy]") {
+    // Create is execution dispatch (its gate is the runner's administrator-or-ticket rule and the
+    // approval); cancel closes a job and starts no work. The status GET is not a mutation and has no row.
+    const auto* create = step_up_policy_for("POST", R"(/api/v1/file-search/jobs)");
+    const auto* cancel = step_up_policy_for(
+        "POST", R"(/api/v1/file-search/jobs/([A-Za-z0-9_-]{1,128})/cancel)");
+    REQUIRE(create != nullptr);
+    REQUIRE(cancel != nullptr);
+    CHECK(create->cls == StepUpClass::kExempt);
+    CHECK(create->reason == step_up_detail::kExecutionDispatch);
+    CHECK(cancel->cls == StepUpClass::kExempt);
+    CHECK(cancel->reason == step_up_detail::kCancelsRecord);
+    CHECK(step_up_policy_for("GET", R"(/api/v1/file-search/jobs/([A-Za-z0-9_-]{1,128}))") ==
+          nullptr);
 }
 
 TEST_CASE("step-up policy: the DEX Scoring tab's three POSTs are exempt operational data",
@@ -138,6 +159,26 @@ TEST_CASE("step-up policy: the DEX Scoring tab's three POSTs are exempt operatio
         CHECK(e->cls == StepUpClass::kExempt);
         CHECK(e->reason == step_up_detail::kOperationalData);
     }
+}
+
+TEST_CASE("step-up policy: fragment create and re-approve are exempt under their own owner-ruled "
+          "class",
+          "[stepup][policy]") {
+    // WP06 F4: the two routes that store an authorised-pair snapshot are exempt by owner ruling
+    // (jcass931, 2026-12-02), under a class of their own. This pins the exact keys and the class so
+    // a change of that decision is deliberate, not a drift.
+    const auto* create = step_up_policy_for("POST", R"(/api/policy-fragments)");
+    const auto* reapprove = step_up_policy_for("POST", R"(/api/policy-fragments/([^/]+)/reapprove)");
+    REQUIRE(create != nullptr);
+    REQUIRE(reapprove != nullptr);
+    CHECK(reapprove->cls == StepUpClass::kExempt);
+    CHECK(reapprove->cls == create->cls);
+    CHECK(reapprove->reason == create->reason);
+    CHECK(reapprove->reason == step_up_detail::kPolicySnapshotApproval);
+    CHECK(step_up_detail::kPolicySnapshotApproval.find("owner ruling, jcass931, 2026-12-02") !=
+          std::string_view::npos);
+    // The lifecycle class never claims an approval step policy evaluation does not have.
+    CHECK(step_up_detail::kPolicyLifecycle.find("no approval step") != std::string_view::npos);
 }
 
 TEST_CASE("step-up policy: kOwnGate is the three elevation routes", "[stepup][policy]") {
@@ -356,7 +397,8 @@ TEST_CASE("step-up policy: every kExempt reason is one of the named exempt class
         kSyncTrigger,          kAgentUploadProtocol,    kScimBearer,      kMcpTransport,
         kContentAuthoring,     kPolicyLifecycle,        kEvidenceCapture, kCancelsRecord,
         kCreatesRerunRecord,   kAlertingConfig,         kMfaEnrolment,    kSchedulingGatedWork,
-        kSelfNotificationState, kReferenceDataReplace,  kCollectionSettings, kLifecycleRules};
+        kSelfNotificationState, kReferenceDataReplace,  kCollectionSettings, kLifecycleRules,
+        kPolicySnapshotApproval};
     std::set<std::string_view> used;
     for (const auto& e : kStepUpPolicy) {
         if (e.cls != StepUpClass::kExempt)

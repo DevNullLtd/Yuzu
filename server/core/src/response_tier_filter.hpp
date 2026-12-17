@@ -72,8 +72,8 @@ private:
 
 /// What a `ResponseStore` read may return with respect to the Forensics tier. Not
 /// default-constructible; built only through the factories below (`exclude`,
-/// `for_fixed_plugin_poll`, `refuse_unwired`, `unrestricted_internal_consumer`) so every call site
-/// names its decision.
+/// `for_fixed_plugin_poll`, `policy_verdict_read`, `refuse_unwired`, `unrestricted_internal_consumer`)
+/// so every call site names its decision.
 class ResponseTierFilter {
 public:
     ResponseTierFilter() = delete;
@@ -94,9 +94,10 @@ public:
     /// server dispatched itself from a fixed, non-Forensics plugin set. The four live callers are
     /// the echo fleet snapshot poll, the deployment collect, the pre-flight check collation and the
     /// quarantine containment reconciler; they are frozen by
-    /// tests/test_response_store_read_tripwire.py. The policy evaluator, the bundle collate and the
-    /// result-set materializer read through a real filter instead. Do not use this to silence a
-    /// filter on anything an operator can reach.
+    /// tests/test_response_store_read_tripwire.py. The bundle collate and the result-set
+    /// materializer read through a real filter instead, and the policy evaluator reads through
+    /// `policy_verdict_read` (below). Do not use this to silence a filter on anything an operator
+    /// can reach.
     [[nodiscard]] static ResponseTierFilter unrestricted_internal_consumer() {
         return ResponseTierFilter{Key{}};
     }
@@ -110,6 +111,16 @@ public:
     /// unfiltered, since the same wiring gap would then hide a real filter.
     [[nodiscard]] static ResponseTierFilter for_fixed_plugin_poll(const ForensicsPluginSet* plugins) {
         return plugins ? exclude(*plugins, authz::deny_all()) : refuse_unwired();
+    }
+
+    /// The policy evaluator's Check-phase read (#9402): it admits every row, Forensics-tier ones
+    /// included, because the evaluator reduces a Forensics answer to a verdict and stores a fixed
+    /// token (`policy_restricted_verdict.hpp`). Nothing of such a row may leave the caller but that
+    /// verdict. One caller, frozen by tests/test_response_store_read_tripwire.py (CHECK 2c): a
+    /// second call site is a security decision. A null set (never wired; impossible in production,
+    /// boot refuses without one) reads nothing, as `refuse_unwired()`.
+    [[nodiscard]] static ResponseTierFilter policy_verdict_read(const ForensicsPluginSet* plugins) {
+        return plugins ? ResponseTierFilter{Key{}} : refuse_unwired();
     }
 
     /// Fail-closed sink for a surface whose plugin set was never wired (impossible in production:

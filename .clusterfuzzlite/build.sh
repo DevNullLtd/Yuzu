@@ -71,6 +71,11 @@ build_target fuzz_file_search_names \
 build_target fuzz_file_search_glob \
   "$SRC_DIR/tests/fuzz/fuzz_file_search_glob.cpp"
 
+# The frame codec takes the typed result enums and stream budgets from the SDK header.
+build_target fuzz_session_bridge_wire \
+  "-I$SRC_DIR/sdk/include" \
+  "$SRC_DIR/tests/fuzz/fuzz_session_bridge_wire.cpp"
+
 # file_search_volumes.hpp includes the shared file_search headers and the walker (agents/shared) by bare
 # name, so this harness needs the two include paths tests/fuzz/meson.build gives it.
 build_target fuzz_file_search_volume_cursor \
@@ -81,7 +86,35 @@ build_target fuzz_file_search_volume_cursor \
 build_target fuzz_ntfs_usn \
   "$SRC_DIR/tests/fuzz/fuzz_ntfs_usn.cpp"
 
+# The mount-table parsers of agents/shared/network_fstype.hpp and the strict stream reader of agents/shared/mount_table_read.hpp
+# (with posix_secure_read.hpp on Linux), already on the include path above.
+build_target fuzz_mount_entries \
+  "$SRC_DIR/tests/fuzz/fuzz_mount_entries.cpp"
+
 # The pure closure of the certificate extractor (cert_der.hpp, cert_object.hpp under agents/shared, already
 # on the include path above). No libcrypto: this container has no OpenSSL.
 build_target fuzz_cert_der \
   "$SRC_DIR/tests/fuzz/fuzz_cert_der.cpp"
+
+# The pure decoders of the certificate relatives and firmware certificates (agents/shared, already on the include
+# path above). No libcrypto. They take their value bounds from cert_rows.hpp, which reaches yuzu/string_utils.hpp
+# through row_field.hpp, so this harness needs the SDK include path tests/fuzz/meson.build gives it.
+build_target fuzz_cert_relatives \
+  "-I$SRC_DIR/sdk/include" \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_relatives.cpp"
+
+# The pure layout readers of the keystore scan (JKS, JCEKS, BKS): no libcrypto and no SQLite, like fuzz_cert_der.
+# certificates_keystore_java.hpp includes cert_der.hpp by bare name, so this harness needs the agents/shared include
+# path (the certificates/src path mirrors tests/fuzz/meson.build and is not needed: the harness includes the readers
+# by relative path).
+build_target fuzz_cert_keystore \
+  "-I$SRC_DIR/agents/shared" \
+  "-I$SRC_DIR/agents/plugins/certificates/src" \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_keystore.cpp"
+
+# The carried-certificate readers (cert_cms.hpp, cert_jwk.hpp under agents/shared). cert_jwk.hpp needs nlohmann
+# json (on the include path above) and, through cert_rows.hpp and row_field.hpp, <yuzu/string_utils.hpp> from the
+# SDK include directory. It uses no libcrypto and no libxml2.
+build_target fuzz_cert_carried \
+  "-I$SRC_DIR/sdk/include" \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_carried.cpp"

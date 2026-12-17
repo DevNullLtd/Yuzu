@@ -18,7 +18,11 @@
 ///    strong enum so a zero (httplib reads 0 as unbounded) or a bare literal cannot be passed.
 ///    An over-cap response makes the request fail: the Result is falsy (`Error::Read`) and carries
 ///    no Response. A caller that needs the status of such an answer uses `post_status_only`, which
-///    captures the status from the response head before the body is read.
+///    captures the status from the response head before the body is read, or
+///    `post_status_with_body_prefix` when it also wants the first bytes of the body as diagnostic
+///    text (the ClickHouse sink): the prefix is bounded, and the cap still bounds the exchange
+///    because `harden_outbound_client` set it. A client that was not hardened and is given a
+///    receiver is unbounded: the helper never replaces `harden_outbound_client`.
 ///  - A consumer that READS the body calls `response_is_identity_encoded` before any use of the
 ///    body, on every status (a non-200 branch included), and refuses a response that is not. A
 ///    status-only consumer never reads the body and needs no check.
@@ -27,6 +31,7 @@
 
 #include <httplib.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <concepts>
 #include <string>
@@ -96,6 +101,57 @@ template <OutboundHttpClient C>
     out.error = result.error();
     // httplib skips the response_handler for a 204 (no body block), so a successful Result carries
     // the status that the handler never saw.
+    if (result)
+        out.status = result->status;
+    out.body_discarded = !result && out.status != 0;
+    return out;
+}
+
+[[nodiscard]] inline bool response_is_identity_encoded(const httplib::Response& res); // below
+
+/// How many leading body bytes `post_status_with_body_prefix` keeps.
+inline constexpr std::size_t kStatusBodyPrefixBytes = 512;
+
+/// `StatusOnlyOutcome` plus a bounded prefix of the response body, for a caller that logs the
+/// peer's own diagnostic text on a failure. `body_prefix` holds at most `kStatusBodyPrefixBytes`
+/// raw bytes (a log caller escapes them) and is empty when the answer has no body (a 204, a 304) or
+/// when the body was not identity-encoded; `body_identity_encoded` is false for a response whose
+/// `Content-Encoding` is not identity, and then no byte of the body is kept.
+struct StatusBodyPrefixOutcome : StatusOnlyOutcome {
+    std::string body_prefix;
+    bool body_identity_encoded = true;
+};
+
+/// Sibling of `post_status_only` (which is unchanged): the same request and the same status
+/// capture, plus a content receiver that keeps the first `kStatusBodyPrefixBytes` bytes and always
+/// returns true, so the receiver never aborts the exchange itself. The exchange is bounded by the
+/// client's `payload_max_length` (`harden_outbound_client`); an over-cap answer yields its status
+/// and `body_discarded`, with whatever prefix arrived before the cap.
+template <OutboundHttpClient C>
+[[nodiscard]] StatusBodyPrefixOutcome
+post_status_with_body_prefix(C& client, const std::string& path, const httplib::Headers& headers,
+                             const std::string& body, const std::string& content_type) {
+    StatusBodyPrefixOutcome out;
+    httplib::Request req;
+    req.method = "POST";
+    req.path = path;
+    req.headers = headers;
+    req.body = body;
+    if (!content_type.empty())
+        req.set_header("Content-Type", content_type);
+    req.response_handler = [&out](const httplib::Response& r) {
+        out.status = r.status;
+        out.body_identity_encoded = response_is_identity_encoded(r);
+        return true;
+    };
+    req.content_receiver = [&out](const char* data, std::size_t len, std::size_t /*offset*/,
+                                  std::size_t /*total*/) {
+        if (out.body_identity_encoded && out.body_prefix.size() < kStatusBodyPrefixBytes)
+            out.body_prefix.append(data, std::min(len, kStatusBodyPrefixBytes - out.body_prefix.size()));
+        return true;
+    };
+    const auto result = client.send(req);
+    out.error = result.error();
     if (result)
         out.status = result->status;
     out.body_discarded = !result && out.status != 0;

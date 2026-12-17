@@ -58,6 +58,7 @@ struct Config;
 class RbacStore;
 class AccessReviewStore;
 class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
+class CollectionSettingsOrphanOwner; // #7274, borrowed (reaps a deleted group's collection settings)
 class DirectorySync;
 class ScimStore;
 
@@ -246,6 +247,14 @@ public:
     /// "data unavailable" row, never a fleet-grants-only table.
     void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
         access_review_grant_owner_ = owner;
+    }
+
+    /// #7274 - the cross-store owner that reaps a deleted management group's collection settings
+    /// and history. The group-delete route calls its post-delete pass AFTER the audit rows, only
+    /// for a delete confirmed committed. Borrowed; must outlive this object. Unset (nullptr) = no
+    /// reap on this surface; the next restart reaps.
+    void set_collection_settings_orphan_owner(CollectionSettingsOrphanOwner* owner) {
+        collection_settings_orphan_owner_ = owner;
     }
 
     /// Inject the RBAC store (nullable — same deferred-wiring pattern as
@@ -548,6 +557,7 @@ private:
     // server.cpp's, which outlives this object.
     EnginePrincipalStore* engine_principal_store_{nullptr};
     const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
+    CollectionSettingsOrphanOwner* collection_settings_orphan_owner_{nullptr}; // #7274, borrowed
     // Nullable — see set_rbac_store() / set_access_review_store() /
     // set_access_review_directory_sync(). Non-owning; lifetime is
     // server.cpp's, which outlives this object.

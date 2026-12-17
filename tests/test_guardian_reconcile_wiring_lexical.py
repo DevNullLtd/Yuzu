@@ -53,9 +53,11 @@ Invariants over the FLOW:
      report_agent_ahead(agent_id, agent_gen, std::nullopt);] return;`: the return is an
      unconditional statement of the case, never the body of the agent-ahead check.
   k. decide() is the direct operand of the `switch` and is called with its real argument order
-     INCLUDING the `&shed_cause` out-parameter, `decide(agent_id, agent_gen, current, &shed_cause)`
-     (the out-parameter is mandatory: the Shed log is worded by it; a `true ||` bypass in front
-     of the call is also red).
+     INCLUDING the `&shed_cause` out-parameter and the session the agent reports from,
+     `decide(agent_id, agent_gen, current, &shed_cause, reported_session)` (the out-parameter is
+     mandatory: the Shed log is worded by it; a `true ||` bypass in front of the call is also
+     red). `reported_session` is `session_id_(agent_id)` for a behind agent: without it a
+     restarted agent waits out its back-off (#5612).
   l. The push is labelled with the FRESH generation: `fresh_generation` is read through
      `guardian_generation_cache_.get_fresh()` AFTER decide and BEFORE the bundle get, and the
      bundle get and `build_agent_push(` are keyed by it, never by `agent_gen` or the cached
@@ -89,7 +91,9 @@ Invariants over the FLOW:
      call (HA WS-5, #5685: four outcomes). A degraded route-directory read aborts through
      `abort_degraded` and returns, an undelivered push counts `undelivered` and returns, and only
      the two delivered outcomes reach the `sent`/`sent_remote` counter and the `success` audit
-     row, so a failed send is neither counted as sent nor audited as a success.
+     row, so a failed send is neither counted as sent nor audited as a success. `record_delivered(`
+     is called exactly once, after the undelivered arm returns, and a newly stuck agent is
+     reported (#5612).
 
   w. A rule bundle that an invalidation overtook is never sent (the epoch check): the flow reads
      `const auto bundle_epoch = guardian_rule_bundle_cache_.epoch();` BEFORE the fresh generation
@@ -112,11 +116,12 @@ Invariants over the WIRING (server.cpp):
 
   i. `guardian_last_reconcile_` and `guardian_reconcile_mu_` no longer exist; the claim-map sweep
      (`guardian_reconcile_gate_.sweep(`) is called; and the pre-seed loop for
-     `yuzu_server_guardian_reconciles_total` includes "shed".
+     `yuzu_server_guardian_reconciles_total` includes "shed"; the persistently-behind gauge is
+     pre-seeded to 0.
   p (invalidation). The body of the `guardian_push_fn_` lambda (not merely anywhere else) invalidates the
      reconcile caches, through the wrapper of (z) (see `p (placement)` below).
-  q. The 15 s maintenance tick publishes the three saturation gauges
-     (`yuzu_server_guardian_reconcile_in_flight`, `..._budget_balance_ms`, `..._claims`) from the
+  q. The 15 s maintenance tick publishes the four reconcile gauges
+     (`yuzu_server_guardian_reconcile_in_flight`, `..._budget_balance_ms`, `..._claims`, `..._agents_persistently_behind`) from the
      gate and budget in their OWN try block with both catch arms (`std::exception`, named or not,
      and `...`, parsed from the try body's closing brace), placed after
      `publish_cohort_perf_gauges();` and before `registry_.reap_stale_sessions(` and the
@@ -152,14 +157,21 @@ Invariants over the WIRING (server.cpp):
      and returns `sess->os`; `random_suffix` is `bytes_to_hex(random_bytes(8))`; `eval_scope`
      passes its own `agent_id` and `expr` and the real `tag_store_.get()` /
      `custom_properties_store_.get()`; `send_push` builds the command from its own `command_id`
-     and `push_bytes` and sends to its own `agent_id`. `audit` is exactly
+     and `push_bytes`, sends to its own `agent_id` and passes its own 4th parameter (the session id
+     the run started with) through to `send_guardian_push` as the SECOND argument, never a re-read
+     of the registry, a literal, or the agent id (#8906). `audit` is exactly
      `if (audit_store_ && audit_store_->is_open()) (void)audit_store_->log(ev);` (a `log(` of
      anything but its own parameter, or an `is_open() || true`, is red), and `send_push`'s body is
      pinned whole: a command that is not classified returns
      `{.outcome = GuardianPushOutcome::undelivered}` before any send, and everything else is
-     `return send_guardian_push(agent_id, *classified);`. `ServerImpl::send_guardian_push` is
-     pinned with it (HA WS-5, #5685): it switches on `route.kind` right after
-     `resolve_guardian_directory_route(registry_, gateway_route_store_.get(), agent_id)`, and in
+     `return send_guardian_push(agent_id, session_id, *classified);`. `ServerImpl::send_guardian_push`
+     is pinned with it (HA WS-5, #5685): its signature is `(agent_id, session_id, cmd)`, and it
+     switches on `route.kind` right after
+     `resolve_guardian_directory_route(registry_, gateway_route_store_.get(), agent_id, session_id)`
+     (the session id the run started with is the resolver's 4th argument, #8906; the resolver,
+     which this gate does not read, refuses an empty or no-longer-held id first on every arm
+     (this replica's registry only), and that is pinned by the behavioural tests in
+     test_guardian_directory_route.cpp), and in
      each of its two sending arms (`send_system_reserved(agent_id, cmd, kPush)` for `not_needed`,
      `registry_.send_via_directory(agent_id, cmd, route.cluster_id)` for `routed`) the two
      `steady_clock::now()` reads are the statements immediately before and after the send
@@ -518,9 +530,12 @@ def flow_problems(src):
     # (k) the real argument order, the mandatory &shed_cause out-parameter, and decide() as the
     # direct switch operand (so a `true ||` bypass in front of it is red).
     if decide and not re.search(
-            r"\bswitch \( ?guardian_reconcile_gate_\.decide\( ?agent_id, ?agent_gen, ?current, ?&shed_cause ?\) ?\) ?\{", b):
+            r"\bswitch \( ?guardian_reconcile_gate_\.decide\( ?agent_id, ?agent_gen, ?current, ?&shed_cause, "
+            r"?reported_session ?\) ?\) ?\{", b):
         out.append("decide( is no longer the direct switch operand called as "
-                   "decide(agent_id, agent_gen, current, &shed_cause) (k)")
+                   "decide(agent_id, agent_gen, current, &shed_cause, reported_session) (k)")
+    if decide and not re.search(r"\breported_session ?= ?agent_gen < current \? ?session_id_\( ?agent_id ?\) ?:", b):
+        out.append("reported_session is no longer the behind agent's session_id_(agent_id) (k)")
     # (k2) the shed log is worded by cause: both causes are distinguished.
     shed_body = case_body(b, "Shed", "Admit")
     if decide and shed_body is not None and not (
@@ -652,6 +667,16 @@ def flow_problems(src):
                 out.append("the success audit row is no longer written inside the delivered-push branch (s)")
             if undelivered and undelivered.start() > delivered.start():
                 out.append("the sent counter now precedes the undelivered return (s)")
+
+    # (s2) the back-off advances only on a delivered push (#5612).
+    calls = list(re.finditer(r"if ?\( ?guardian_reconcile_gate_\.record_delivered\( ?agent_id, ?fresh_generation, "
+                             r"?session_id_at_start ?\) ?\) ?report_agent_stuck\( ?agent_id, ?agent_gen, "
+                             r"?fresh_generation ?\) ?;", b))
+    gone = re.search(r"\bif \( ?\w+ ?== ?GuardianPushOutcome::undelivered ?\) ?\{.*?\breturn ?; ?\}", b)
+    if len(re.findall(r"\brecord_delivered\(", b)) != 1 or len(calls) != 1 or not gone or \
+            calls[0].start() < gone.end():
+        out.append("record_delivered( is no longer called exactly once, after the undelivered arm "
+                   "returns, with the push's generation and session, reporting a newly stuck agent (s)")
 
     # (w) an invalidated bundle is never sent.
     epoch_read = re.search(r"\b(?:const )?(?:auto|std::uint64_t) bundle_epoch = (?:this ?-> ?)?"
@@ -960,14 +985,14 @@ def problems(src):
                           r"(?:\{ ?)?\(void\) ?audit_store_ ?-> ?log\( ?" + esc(audit_p[0]) + r" ?\) ?; ?(?:\} ?)?\}$"))
         else:
             out.append("could not read the .audit lambda's parameter (u)")
-        if len(send_p) == 3:
-            agent_p, cmd_p, bytes_p = (esc(x) for x in send_p)
+        if len(send_p) == 4:
+            agent_p, cmd_p, bytes_p, session_p = (esc(x) for x in send_p)
             exact.append(("send_push",
                           r"^\{ ?(?:const )?auto classified = build_classified_command\( ?yuzu::server::DispatchCaller ?\{ ?"
                           r"\.system = true ?\} ?, ?\"__guard__\", ?\"push_rules\", ?" + cmd_p + r", ?\{ ?\} ?, ?" + bytes_p +
                           r" ?\) ?; ?if ?\( ?! ?classified ?\) ?(?:\{ ?)?"
                           r"return ?\{ ?\.outcome = GuardianPushOutcome::undelivered ?\} ?; ?(?:\} ?)?"
-                          r"return send_guardian_push\( ?" + agent_p + r", ?\* ?classified ?\) ?; ?\}$"))
+                          r"return send_guardian_push\( ?" + agent_p + r", ?" + session_p + r", ?\* ?classified ?\) ?; ?\}$"))
         else:
             out.append("could not read the .send_push lambda's parameters (u)")
         for name, pat in exact:
@@ -980,22 +1005,30 @@ def problems(src):
                        "send_guardian_push may, inside a success branch (u)")
         # HA WS-5 (#5685): the route-directory decision is `resolve_guardian_directory_route`
         # (guardian_directory_route.hpp, behavioural tests in test_guardian_directory_route.cpp:
-        # a degraded read, another session's row, an expired lease and a tombstone are each their
-        # own outcome). What stays lexical is how ServerImpl::send_guardian_push CONSUMES it.
+        # a degraded read, another session's row, an expired lease, a tombstone and a session id
+        # the registry no longer holds, or an empty one, are each their own outcome). What stays
+        # lexical is how ServerImpl::send_guardian_push CONSUMES it.
         sg = block_after(t, "GuardianPushSend send_guardian_push(")
         if sg is None:
             out.append("could not isolate ServerImpl::send_guardian_push (u)")
         else:
+            # #8906: the parameter order is pinned in the DEFINITION too. Both strings are
+            # `const std::string&`, so a swapped definition compiles and would hand the session
+            # id to the resolver as the agent id (and the lambda above would still read right).
+            if not re.search(r"\bGuardianPushSend send_guardian_push\( ?const std::string& agent_id, ?"
+                             r"const std::string& session_id, ?const detail::ClassifiedCommand& cmd ?\) ?\{", t):
+                out.append("send_guardian_push no longer has the signature (const std::string& agent_id, "
+                           "const std::string& session_id, const detail::ClassifiedCommand& cmd) (u)")
             if not re.search(r"\bconstexpr auto kPush ?= ?yuzu::server::SystemReservedPush::guardian_push_rules ?;", sg):
                 out.append("send_guardian_push no longer pushes as SystemReservedPush::guardian_push_rules (u)")
             if not re.search(r"\bconst auto route ?= ?yuzu::server::resolve_guardian_directory_route\( ?registry_, ?"
-                             r"gateway_route_store_ ?\. ?get\( ?\), ?agent_id ?\) ?;", sg):
+                             r"gateway_route_store_ ?\. ?get\( ?\), ?agent_id, ?session_id ?\) ?;", sg):
                 out.append("send_guardian_push no longer takes its route from resolve_guardian_directory_route"
-                           "(registry_, gateway_route_store_.get(), agent_id) (u)")
+                           "(registry_, gateway_route_store_.get(), agent_id, session_id) (u)")
             # The switch must be on the resolver's own `route.kind`, directly after the resolve (no
             # early return or reassignment between them), and the `count` lambda must be the
             # unlabelled-by-caller shape that increments the push counter under kPush's label.
-            if not re.search(r"gateway_route_store_ ?\. ?get\( ?\), ?agent_id ?\) ?; ?switch \( ?route ?\. ?kind ?\) ?\{", sg):
+            if not re.search(r"gateway_route_store_ ?\. ?get\( ?\), ?agent_id, ?session_id ?\) ?; ?switch \( ?route ?\. ?kind ?\) ?\{", sg):
                 out.append("send_guardian_push must switch on route.kind immediately after resolving it (u)")
             if not re.search(r'auto count ?= ?\[&\]\( ?const char\* result ?\) ?\{ ?metrics_ ?\. ?counter\( ?'
                              r'"yuzu_server_system_reserved_push_total", ?\{ ?\{ ?"capability", ?std::string\( ?'
@@ -1051,6 +1084,8 @@ def problems(src):
                 out.append("send_guardian_push has a return that does not carry in_send (u)")
 
     # (i) whole-file items.
+    if not re.search(r'metrics_\.gauge\( ?"yuzu_server_guardian_agents_persistently_behind" ?\)\.set\( ?0\.0 ?\)', t):
+        out.append("the persistently-behind gauge is no longer pre-seeded to 0 (i)")
     # (?<![\w"])/(?![\w"]): a string literal that is exactly the name is data, not a member.
     if re.search(r'(?<![\w"])(?:guardian_last_reconcile_|guardian_reconcile_mu_)(?![\w"])', t):
         out.append("guardian_last_reconcile_ / guardian_reconcile_mu_ exist again in server.cpp (i)")
@@ -1317,7 +1352,9 @@ def q_problems(t2):
     for name, src in (("yuzu_server_guardian_reconcile_in_flight", r"guardian_reconcile_gate_\.in_flight\(\)"),
                       ("yuzu_server_guardian_reconcile_budget_balance_ms",
                        r"guardian_reconcile_budget_\.balance_ms\(\)"),
-                      ("yuzu_server_guardian_reconcile_claims", r"guardian_reconcile_gate_\.claims_size\(\)")):
+                      ("yuzu_server_guardian_reconcile_claims", r"guardian_reconcile_gate_\.claims_size\(\)"),
+                      ("yuzu_server_guardian_agents_persistently_behind",
+                       r"guardian_reconcile_gate_\.persistently_behind\(\)")):
         if not re.search(r'metrics_ ?\.gauge\( ?"' + name + r'" ?\) ?\.set\([^;]*' + src, tick):
             out.append(f"{name} is no longer set from {src.replace(chr(92), '')} in the gauge block (q)")
 
@@ -1410,7 +1447,8 @@ def _wafter(marker, old, new):
     return mut
 
 
-DECIDE_SWITCH = "switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current, &shed_cause))"
+DECIDE_SWITCH = ("switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current, &shed_cause, "
+                 "reported_session))")
 BEGIN = "auto admitted = guardian_reconcile_gate_.begin_admitted(agent_id);"
 SHED_OPEN = "case GuardianReconcileGate::Decision::Shed: {"
 EVAL = "const auto eval = eval_scope_("
@@ -1488,6 +1526,8 @@ MUTATIONS = [
     ("read the generation around the cache", _sub("guardian_generation_cache_.get()", "store.current_policy_generation()"), "(g)"),
     ("reintroduce guardian_last_reconcile_", lambda s: s + "\nstd::unordered_map<std::string, int> guardian_last_reconcile_;\n", "(i)"),
     ("drop the claim-map sweep", _sub("(void)guardian_reconcile_gate_.sweep();", "(void)0;"), "(i)"),
+    ("drop the persistently-behind pre-seed",
+     _sub('metrics_.gauge("yuzu_server_guardian_agents_persistently_behind").set(0.0);', ""), "(i)"),
     ("drop shed from the pre-seed loop", _sub('"rate_limited", "shed", "degraded"', '"rate_limited", "degraded"'), "(i)"),
 ]
 
@@ -1517,7 +1557,7 @@ MUTATIONS += [
             r"if (agent_gen > current) return \1"), "(j)"),
     ("rate_limited counter label changed", _sub('{{"result", "rate_limited"}})', '{{"result", "ratelimited"}})'), "(j)"),
     ("decide called with swapped generations",
-     _wsub(DECIDE_SWITCH, "switch (guardian_reconcile_gate_.decide(agent_id, current, agent_gen, &shed_cause))"), "(k)"),
+     _wsub(DECIDE_SWITCH, "switch (guardian_reconcile_gate_.decide(agent_id, current, agent_gen, &shed_cause, reported_session))"), "(k)"),
     ("push labelled from the cached read (get_fresh -> get)",
      _sub("guardian_generation_cache_.get_fresh()", "guardian_generation_cache_.get()"), "(l)"),
     ("bundle keyed by the agent's generation",
@@ -1580,6 +1620,9 @@ MUTATIONS += [
     ("claims gauge no longer published in the gauge block",
      _resub(r'metrics_\s*\.gauge\("yuzu_server_guardian_reconcile_claims"\)\s*\.set\(static_cast<double>\(guardian_reconcile_gate_\.claims_size\(\)\)\);',
             "(void)0;"), "(q)"),
+    ("persistently-behind gauge no longer published in the gauge block",
+     _resub(r'\.set\(static_cast<double>\(guardian_reconcile_gate_\.persistently_behind\(\)\)\);',
+            ".set(0.0);"), "(q)"),
     ("gauge block loses its catch (...) arm",
      _resub(r'(Guardian reconcile gauge publish failed: \{\}", e\.what\(\)\);\s*\})\s*catch \(\.\.\.\) \{\s*spdlog::warn\("Guardian reconcile gauge publish failed: unknown exception"\);\s*\}',
             r"\1"), "(q)"),
@@ -1621,7 +1664,10 @@ MUTATIONS += [
     ("decide( loses its &shed_cause out-parameter",
      _wsub(DECIDE_SWITCH, "switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current))"), "(k)"),
     ("decide( bypassed by a leading true ||",
-     _wsub(DECIDE_SWITCH, "switch (true || guardian_reconcile_gate_.decide(agent_id, agent_gen, current, &shed_cause))"), "(k)"),
+     _wsub(DECIDE_SWITCH, "switch (true || guardian_reconcile_gate_.decide(agent_id, agent_gen, current, "
+                          "&shed_cause, reported_session))"), "(k)"),
+    ("the reporting session is not read",
+     _sub("agent_gen < current ? session_id_(agent_id) : std::string{}", "std::string{}"), "(k)"),
 ]
 
 # Invariants that live in server.cpp; every other lettered entry above mutates the flow header.
@@ -1830,7 +1876,7 @@ MUTATIONS += [
      _sub(SEND, "if (false) {"), "(s)"),
     ("a second send decides the outcome",
      _sub(OUTCOME, "const GuardianPushOutcome push_outcome =\n"
-                   "            send_push_(agent_id, command_id, push.SerializeAsString()).outcome;"), "(s)"),
+                   "            send_push_(agent_id, command_id, push.SerializeAsString(), session_id_at_start).outcome;"), "(s)"),
     ("an undelivered push no longer returns",
      _sub('{{"result", "undelivered"}})\n                .increment();\n            return;', '{{"result", "undelivered"}})\n                .increment();'), "(s)"),
     ("a degraded route read is no longer an aborted reconcile",
@@ -1843,6 +1889,12 @@ MUTATIONS += [
      _sub('remote ? "sent_remote" : "sent"', '"sent"'), "(s)"),
     ("success audit dropped from the delivered-push branch",
      _after('ev.result = "success";', "audit_(ev);", "(void)0;"), "(s)"),
+    ("a delivered push no longer advances the back-off",
+     _sub("guardian_reconcile_gate_.record_delivered(agent_id, fresh_generation,", "(void)(agent_id, fresh_generation,"), "(s)"),
+    ("the back-off advances before the send outcome is known",
+     lambda s: _sub(SEND, "guardian_reconcile_gate_.record_delivered(agent_id, fresh_generation, session_id_at_start); " + SEND)(s), "(s)"),
+    ("a newly stuck agent is no longer reported",
+     _sub("report_agent_stuck(agent_id, agent_gen, fresh_generation);", "(void)0;"), "(s)"),
     ("sent counter label changed",
      _sub('{{"result", remote ? "sent_remote" : "sent"}})', '{{"result", remote ? "sent_remote" : "sent_"}})'), "(s)"),
 ]
@@ -1983,7 +2035,15 @@ SERVER_MUTATIONS = [m for m in MUTATIONS if m[2] in SERVER_LETTERS] + [
     ("push dependency uses a CONSTANT command id (ignores its command_id parameter)",
      _wafter(FLOW_CTOR, '"push_rules", command_id,', '"push_rules", std::string("fixed-id"),'), "(u)"),
     ("push dependency sends to the wrong agent_id",
-     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, *classified);", "send_guardian_push(other_agent_id_, *classified);"), "(u)"),
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", "send_guardian_push(other_agent_id_, session_id, *classified);"), "(u)"),
+    ("push dependency swaps the agent id and the session id",
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", "send_guardian_push(session_id, agent_id, *classified);"), "(u)"),
+    ("push dependency forwards a registry re-read instead of its session id parameter",
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", "send_guardian_push(agent_id, registry_.session_id_of(agent_id), *classified);"), "(u)"),
+    ("push dependency forwards an empty session id",
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", 'send_guardian_push(agent_id, std::string{}, *classified);'), "(u)"),
+    ("push dependency forwards the agent id as the session id",
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", "send_guardian_push(agent_id, agent_id, *classified);"), "(u)"),
     ("scope dependency passes null tag and property stores",
      _wafter(FLOW_CTOR, "evaluate_scope_for_agent(agent_id, expr, tag_store_.get(), custom_properties_store_.get())",
              "evaluate_scope_for_agent(agent_id, expr, nullptr, nullptr)"), "(u)"),
@@ -2024,8 +2084,8 @@ SERVER_MUTATIONS = [m for m in MUTATIONS if m[2] in SERVER_LETTERS] + [
      _wafter(FLOW_CTOR, "return {.outcome = GuardianPushOutcome::undelivered};",
              "return {.outcome = GuardianPushOutcome::sent};"), "(u)"),
     ("push dependency forwards the gateway queue itself",
-     _wafter(FLOW_CTOR, "return send_guardian_push(agent_id, *classified);",
-             "forward_gateway_pending(); return send_guardian_push(agent_id, *classified);"), "(u)"),
+     _wafter(FLOW_CTOR, "return send_guardian_push(agent_id, session_id, *classified);",
+             "forward_gateway_pending(); return send_guardian_push(agent_id, session_id, *classified);"), "(u)"),
     # HA WS-5 (#5685): the route-directory consult in ServerImpl::send_guardian_push.
     ("send_guardian_push reports success on its final fall-through",
      _after(SGP, 'count("undelivered");\n        return {.outcome = GuardianPushOutcome::undelivered,',
@@ -2056,8 +2116,21 @@ SERVER_MUTATIONS = [m for m in MUTATIONS if m[2] in SERVER_LETTERS] + [
     ("send_guardian_push count lambda increments another counter",
      _after(SGP, '"yuzu_server_system_reserved_push_total"', '"yuzu_server_other_total"'), "(u)"),
     ("send_guardian_push takes the route from another agent",
-     _after(SGP, "gateway_route_store_.get(),\n                                                           agent_id);",
-            "gateway_route_store_.get(),\n                                                           other_agent_id_);"), "(u)"),
+     _wafter(SGP, "gateway_route_store_.get(), agent_id, session_id);",
+             "gateway_route_store_.get(), other_agent_id_, session_id);"), "(u)"),
+    # #8906: the resolver's 4th argument is the session id the run STARTED with, the parameter.
+    ("send_guardian_push passes the agent id to the resolver as the session id",
+     _wafter(SGP, "gateway_route_store_.get(), agent_id, session_id);",
+             "gateway_route_store_.get(), agent_id, agent_id);"), "(u)"),
+    ("send_guardian_push passes a registry re-read to the resolver as the session id",
+     _wafter(SGP, "gateway_route_store_.get(), agent_id, session_id);",
+             "gateway_route_store_.get(), agent_id, registry_.session_id_of(agent_id));"), "(u)"),
+    ("send_guardian_push passes an empty session id to the resolver",
+     _wafter(SGP, "gateway_route_store_.get(), agent_id, session_id);",
+             "gateway_route_store_.get(), agent_id, std::string{});"), "(u)"),
+    ("send_guardian_push signature swaps agent_id and session_id",
+     _wsub("send_guardian_push(const std::string& agent_id, const std::string& session_id,",
+           "send_guardian_push(const std::string& session_id, const std::string& agent_id,"), "(u)"),
     # (u) only the send to the agent is timed, on both paths, and the time is reported.
     ("send_guardian_push starts its clock before the route-directory read",
      lambda s: _after(SGP, "const auto route =",
@@ -2150,7 +2223,7 @@ BENIGN_SERVER = [
      _wafter(FLOW_CTOR, 'build_classified_command( yuzu::server::DispatchCaller{.system = true}, "__guard__", "push_rules", command_id, /*parameters=*/{}, push_bytes);',
              'build_classified_command(yuzu::server::DispatchCaller{.system = true}, /*caller*/ "__guard__", "push_rules", /*id*/ command_id, {}, /*bytes*/ push_bytes);')),
     ("send_guardian_push call re-wrapped",
-     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, *classified);", "send_guardian_push(\n agent_id,\n *classified);")),
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", "send_guardian_push(\n agent_id,\n session_id,\n *classified);")),
     ("send_guardian_push local send re-wrapped",
      _wafter(SGP, "send_system_reserved(agent_id, cmd, kPush)", "send_system_reserved(\n agent_id,\n cmd,\n kPush)")),
     ("a string literal that is exactly the word return, in send_guardian_push",
@@ -2174,8 +2247,8 @@ BENIGN_SERVER = [
      _wafter(FLOW_CTOR, "[this](const AuditEvent& ev) { if (audit_store_ && audit_store_->is_open()) (void)audit_store_->log(ev); }",
              "[this](const AuditEvent& event) { if (audit_store_ && audit_store_->is_open()) (void)audit_store_->log(event); }")),
     ("send_push parameters renamed",
-     _wafter(FLOW_CTOR, "[this](const std::string& agent_id, const std::string& command_id, const std::string& push_bytes) -> yuzu::server::GuardianPushSend { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", command_id, /*parameters=*/{}, push_bytes); if (!classified) return {.outcome = GuardianPushOutcome::undelivered}; return send_guardian_push(agent_id, *classified);",
-             "[this](const std::string& target, const std::string& cid, const std::string& bytes) -> yuzu::server::GuardianPushSend { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", cid, /*parameters=*/{}, bytes); if (!classified) return {.outcome = GuardianPushOutcome::undelivered}; return send_guardian_push(target, *classified);")),
+     _wafter(FLOW_CTOR, "[this](const std::string& agent_id, const std::string& command_id, const std::string& push_bytes, const std::string& session_id) -> yuzu::server::GuardianPushSend { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", command_id, /*parameters=*/{}, push_bytes); if (!classified) return {.outcome = GuardianPushOutcome::undelivered}; return send_guardian_push(agent_id, session_id, *classified);",
+             "[this](const std::string& target, const std::string& cid, const std::string& bytes, const std::string& sid) -> yuzu::server::GuardianPushSend { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", cid, /*parameters=*/{}, bytes); if (!classified) return {.outcome = GuardianPushOutcome::undelivered}; return send_guardian_push(target, sid, *classified);")),
     ("rule-mutation hook calling the wrapper through this->",
      _wafter("set_on_rule_mutation(",
              "invalidate_guardian_reconcile_caches();", "this->invalidate_guardian_reconcile_caches();")),

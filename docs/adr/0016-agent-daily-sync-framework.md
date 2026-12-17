@@ -532,7 +532,7 @@ else the `PACKAGER` tag.
 > `None`) and with the home directory's name in clear as the row's owner. That is
 > deliberate, under the owner's rulings of 2026-11-18 (the owner name, inside `packages`)
 > and 2026-11-20 (no receipt field is read or carried on a user row: its install time, tap
-> and requested flag are `-`). The sync still never collects a user row. ADR-0024 D11's
+> and requested flag are `-`). The sync still never collects a user row. ADR-3018 D11's
 > pseudonymous `user_ref` is not reused: that ADR confines it to its own source and
 > requires any other use to be its own decision.
 
@@ -657,7 +657,7 @@ and 0x1E-terminated. A blob whose first byte is not `0x02` parses exactly as bef
 | `scalar_record` | positions 0-21 = the frozen v1 fields (unchanged order); positions 22-32 appended: `chassis_type`, `chassis_serial`, `chassis_asset_tag`, `chassis_source`, `board_vendor`, `board_product`, `board_serial`, `board_source`, `machine_id_hash`, `machine_id_algorithm`, `machine_id_source`. Missing trailing positions stay blank; extras are ignored. |
 | status record | `status` 1F `<section>` 1F `<level>` 1F `<reason>` — one per registered section, including the three status-only ones (`chassis`, `baseboard`, `machine_id`, whose values are the appended scalars). Last wins. An unregistered section is ignored. |
 | list row | `<kind>` 1F `<c1>` ... `<cn>` — columns per kind below. A short row is padded blank, extra fields are ignored, an unknown kind is ignored. Each blob's ignored tokens (unknown kinds and sections, the scalar record, status records or kinds that carried extra fields) are named in one debug log line, so version skew is diagnosable. |
-| blob ceiling | 96 KiB (98,304 bytes) total, on the server and, equal by contract, on the agent (`kDeviceCiMaxBlobBytes` in `device_ci_kinds.hpp` and in `sync_source_device_ci.hpp`; the two binaries share no header, so each side's test pins its own constant to the literal 98304). The v1 agent's cap moves from 64 KiB to 96 KiB with it; that is behaviour-neutral, as its record is about 1 KiB. Derived from the section registry below, not from a transport limit: a p99 large host is about 25 KiB, and every kind at its row cap with a p99.9-wide row sums to about 75 KiB (table below). A conforming sender never reaches the ceiling (see "A host over the caps"). Every field is clamped to 1,024 bytes. |
+| blob ceiling | 96 KiB (98,304 bytes) total, on the server and, equal by contract, on the agent (`kDeviceCiMaxBlobBytes` in `device_ci_kinds.hpp` and in `sync_source_device_ci.hpp`; the two binaries share no header, so each side's test pins its own constant to the literal 98304). Derived from the section registry below, not from a transport limit: a p99 large host is about 25 KiB, and every kind at its row cap with a p99.9-wide row sums to about 77 KiB (table below). A conforming sender never reaches the ceiling (see "A host over the caps"). Every field is clamped to 1,024 bytes. |
 
 Section registry (one declaration, `server/core/src/device_ci_kinds.hpp`, shared by the
 parser and the store; the agent-side v2 writer MUST apply the same caps). The row budget is the
@@ -675,9 +675,11 @@ ceiling bounds the blob.
 | `volume` | volume, mount_points, device, fstype, total_bytes, detail | 128 | 144 | 18,432 |
 | `partition` | disk, partition, size_bytes, type, mount_points, detail | 192 | 120 | 23,040 |
 | `topology` | topo_kind, name, uuid, members, detail | 96 | 144 | 13,824 |
-| rows subtotal | | | | 73,600 |
+| `fc_hba` | port_wwn, node_wwn, model, driver, source | 8 | 96 | 768 |
+| `iscsi` | initiator_name, target, portal, source | 6 | 200 | 1,200 |
+| rows subtotal | | | | 75,568 |
 | scalar record + status records | declared budget | | | 3,072 |
-| registry-derived total | 74.9 KiB, 78.0% of the 98,304-byte ceiling | | | 76,672 |
+| registry-derived total | 76.8 KiB, 79.99% of the 98,304-byte ceiling | | | 78,640 |
 
 A `static_assert` in `device_ci_kinds.hpp` holds that total to at most 80% of the ceiling, so
 changing a cap or a budget fails the build until the ceiling is reconsidered on both the server
@@ -685,19 +687,21 @@ and the agent. A second `static_assert` keeps every row budget between the short
 and the clamp-bound row, and at or above the measured width recorded beside it (`row_floor`), so
 a budget cannot be cut below a width actually observed to dodge the 80% line.
 
-The `partition` and `topology` budgets are assumed widths: no Linux or macOS captures exist yet
-(a Windows `partition` capture does: 76 to 85 wire bytes against the 95 floor, 2026-11-04), so they
-are re-measured when the storage legs land (`swap` has no capture either, its legs being planned, and
-its floor is its shortest possible row). `topology`'s cap is 96, not the 192 starting target,
-because 192 x 144 B would put the registry-derived total past the 80% line.
+The `partition` and `topology` budgets are set against few captures: `partition` measured 76 to 85
+wire bytes on Windows (2026-11-04) and about 59 on one macOS host, against the 95 floor; `topology`
+(about 84) and `swap` (about 45) are measured on that one macOS host only, and no Linux captures
+exist, so they are re-measured as the other legs land. The `swap` floor is its shortest possible
+row. `topology`'s cap is 96, not the 192 starting target,
+because 192 x 144 B would put the registry-derived total past the 80% line. The `fc_hba` and `iscsi`
+caps, budgets and floors are assumed, with no capture on any OS.
 
 **A host over the caps (sender contract).** The agent v2 writer implements this contract (see
 the 2026-11-01 entry below). The sender keeps the first N rows of each kind (N = the kind's row
 cap) in a fixed sorted order, so the blob and its hash are stable day to day, and marks the
 section `constrained` with kept-of-total counts in its reason (a token distinct from the
 server's own `server_cap:<cap>`). If the blob would still exceed the ceiling it trims whole
-sections' tail rows, least valuable first: `topology`, `partition`, `volume`, `dimm`, `disk`,
-`cpu`, `swap` (swap last; see the 2026-11-01 entry), each trimmed section staying `constrained`
+sections' tail rows, least valuable first: `topology`, `partition`, `volume`, `iscsi`, `fc_hba`,
+`dimm`, `disk`, `cpu`, `swap` (swap last; see the 2026-11-01 entry), each trimmed section staying `constrained`
 with its kept-of-total. The scalar record and
 the per-section status records are never trimmed (together about 2-3 KiB, budgeted at 3 KiB), so
 a record always fits and the base fields always land. Trimmed rows are not stored: the daily
@@ -711,9 +715,9 @@ such drop writes one warn log line (`device_ci: oversized blob from agent=...`) 
 **Plugin-action to section mapping (agent-side writer obligation).** The section identifier on
 the wire is always the row-kind token, never the plugin action name: `chassis`->`chassis`,
 `baseboard`->`baseboard`, `machine_id`->`machine_id`, `swap`->`swap`, `volumes`->`volume`,
-`partitions`->`partition`, `topology`->`topology`. `partitions`->`partition` is the one
-rename. Fibre Channel and iSCSI tables are deferred: no column contract exists yet, so
-they land as an additive store migration with their own PR.
+`partitions`->`partition`, `topology`->`topology`, `fc_hba`->`fc_hba`, `iscsi`->`iscsi`.
+`partitions`->`partition` is the one rename. The `fc_hba` and `iscsi` actions are
+`san_inventory`'s (2026-12-11 entry).
 
 **`swap.used_mb` is excluded** from the daily row — it is volatile telemetry that changes
 every cycle, the same hash-stability rule as the 2026-06-30 entry. The on-demand action
@@ -763,7 +767,10 @@ chassis, board and machine-id values and stale child rows to be served as curren
 agent's next full report on the upgraded server.
 
 **Personal data.** `chassis_serial`, `board_serial` and the DIMM `serial` column join the
-serial/UUID/MAC behavioural-PII tier. The `volume` and `partition` mount-point column can name an
+serial/UUID/MAC behavioural-PII tier, and so do the `fc_hba` port and node WWN and the `iscsi`
+initiator name, target name and target portal address (an initiator name can contain the host
+name). No column holds a CHAP user, a secret or any other credential attribute, and no leg reads
+or stores one. The `volume` and `partition` mount-point column can name an
 account or a personal label as the OS reports it, so the agent redacts such entries before sending
 (2026-11-01 entry, "Mount points (personal data)"). As of the 2026-11-04 entry at the end of this
 file (H.7), the sections are served on REST and MCP behind the audited `inventory.device.ci` read.
@@ -776,16 +783,17 @@ what the writer does and the order in which a fresh deployment brings its compon
 **v2 is emitted unconditionally.** There is no capability negotiation and no agent-side
 fallback flag; this supersedes the 2026-10-29 sentence that the agent change "may
 additionally gate emission on an ack-advertised capability". The class "a host that cannot
-produce v2" is empty by construction: an older hardware plugin (`unknown action`, rc 1), a
-missing `disk_actions` plugin and every planned leg each become a typed section status, so the
-22 base fields always land. The v1 writer is unchanged and stays byte-pinned; the v2 scalar
+produce v2" is empty by construction: a hardware plugin without the action (`unknown action`,
+rc 1), a missing `disk_actions` or `san_inventory` plugin and every planned leg each become a
+typed section status, so the 22 base fields always land. The v1 writer is byte-pinned; the v2 scalar
 record is the same clamp-join over 33 fields, and its first 22 fields equal the v1 blob.
 
 **Independent optional sections.** The 15 original actions keep abort-on-failure (a failed
-required action skips the cycle). The seven added with v2 (`chassis`, `baseboard`, `swap`,
-`machine_id`, and `disk_actions` `volumes`, `partitions`, `topology`) never abort it. All ten
-section-bearing actions, including the three that already existed (`processors`, `memory`,
-`disks`), map to a section status from the ABI4 typed result:
+required action skips the cycle). The nine optional section actions (`chassis`, `baseboard`,
+`swap`, `machine_id`, `disk_actions` `volumes`, `partitions`, `topology`, and `san_inventory`
+`fc_hba`, `iscsi`) never abort it on a typed section status; a section action that does not answer on its worker, or whose answer's provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`, skips the whole cycle (2026-12-08 and 2026-12-10 entries). All twelve
+section-bearing actions, including `processors`, `memory` and
+`disks`, map to a section status from the ABI4 typed result:
 
 | Source | Level | Reason |
 |---|---|---|
@@ -795,8 +803,8 @@ section-bearing actions, including the three that already existed (`processors`,
 | typed PERMISSION_DENIED | `permission_denied` | same |
 | rc != 0 | `unavailable` | `agent:action_absent` when the output starts `unknown action`, else `agent:rc=<n>` |
 | capture truncated | `unavailable` | `agent:truncated` |
-| `disk_actions` not loaded | `unavailable` | `agent:plugin_not_loaded` |
-| Windows `volumes` | `unavailable` | `agent:windows_volumes_unbounded` (the action is not run; see below) |
+| `disk_actions` or `san_inventory` not loaded | `unavailable` | `agent:plugin_not_loaded` |
+| provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending` | none: the cycle is skipped | see below |
 | a mount point was redacted | `constrained` | `agent:mount_points_redacted`, placed before any plugin reason |
 
 **No rows from a failed section.** A section whose level is `unavailable` or
@@ -813,32 +821,32 @@ only because the writer minimises it: before the blob is built, every entry that
 `/Users`, `/home`, `/Documents and Settings` or `/Volumes` is replaced with `[redacted]`. The match
 ignores case, reads `\` as `/`, ignores a leading drive letter and looks through a
 `/System/Volumes/Data` prefix, which macOS can use to spell the firmlinked user tree. The boot volume's label is user-chosen, so every
-`/Volumes` entry goes. A piece that is not a path (the tail of a label that held a comma) is
-replaced with it. A section in which any entry was replaced is `constrained` with
+`/Volumes` entry goes. The Linux removable-media roots `/media` and `/run/media`
+(`/media/<user>/<label>`) are matched the same way, on every OS, so every entry under them goes,
+and so does a Windows folder mount such as `D:\Media\<name>`. A piece that is
+not a path (the tail of a label that held a comma) is replaced with it. A section in which any entry was replaced is `constrained` with
 `agent:mount_points_redacted`, placed before any plugin reason so the reason clamp cannot drop it.
 Drive letters, `/`, the `/System/Volumes/*` volumes themselves and any other folder mount pass
 through as the OS reported them, so the column can still name a folder an administrator chose; it is
-minimised, not proven free of names. Not covered by this paragraph: those other folder mounts; the
-user-chosen roots the Linux legs will report once they emit mount points (`/media/<user>`,
-`/run/media/<user>`), which the leg that adds them must add to the roots table and to this paragraph;
-free text in the other columns once a leg fills them with user-chosen labels; and the v1 `hostname`,
+minimised, not proven free of names. Not covered by this paragraph: those other folder mounts;
+free text in the other columns once a leg fills them with user-chosen labels (the Linux `topology` leg does: its `name` column carries the logical-volume, volume-group, md array or multipath map name, with a multipath alias or WWID; its `uuid` column the uuid or WWID; and its `detail` column `vg=<volume group name>` or `level=<md level>`; its `members` column holds kernel block device names only, never logical-volume, volume-group or md names; all are sent as read); and the v1 `hostname`,
 `domain` and `ou` fields, which name a machine and are frozen. Redaction removes one route to a personal
 name. It does not change the stable-identifier capability (serial, UUID, MAC, chassis, board) that makes
 works-council review applicable, and it is not a consent mechanism: `--inventory-disable` remains the only
 control over the collection. The serial, board-serial and DIMM-serial columns of the 2026-10-29 "Personal data" paragraph
 are unchanged.
 
-**Windows `volumes` is not run.** The Windows `volumes` leg issues synchronous `DeviceIoControl`
-calls on handles opened without a deadline (`disk_actions_win.cpp`, "BOUNDING"). The daily sync runs
-on the thread the agent joins on reconnect and on shutdown, so one wedged drive would leave the
-endpoint unable to reconnect or to stop cleanly. Until those calls have a bound, the Windows writer
-does not run the action: the `volume` section is `unavailable` with `agent:windows_volumes_unbounded`
-and carries no rows. The operator-triggered `volumes` action is unchanged. The Windows
+**Windows `volumes` reads through agent-core.** The Windows `volumes` leg calls
+`yuzu::agent::win::read_volumes` (ADR-3008 D6, `kVolumesDeadline`, 15 seconds for the whole walk),
+which runs every blocking volume call on one bounded worker. A wedged drive ends the read at its
+deadline, so the sync thread, the reconnect join and shutdown are unaffected, and the action is
+dispatched like every other section on every OS. A read that does not complete answers with
+provenance `windows:volumes:<cause>`, the cause being `deadline_exceeded`, `call_in_progress` or
+`abandoned_call_pending`; the writer counts such an answer, like a collector timeout, as not
+answered: the cycle is skipped, nothing is sent and the stored record stands. The Windows
 `partitions` leg reads `Win32_DiskPartition` and `Win32_LogicalDiskToPartition`, and cross-checks the
-drive letters against `Win32_LogicalDisk`, through the bounded WMI helper (`agents/shared/wmi_bounded.hpp`, per-call deadlines), so it runs on the sync thread; only
-Windows `topology` is status-only (`windows:planned`). No other section is affected. The Windows volume rows return when the platform gap named in `disk_actions_win.cpp` (plugin OS
-calls have no deadline, #3925) is closed. The reason is expected on every Windows host and needs no
-operator action; the operator-triggered `volumes` action still works there.
+drive letters against `Win32_LogicalDisk`, through the bounded WMI helper (`agents/shared/wmi_bounded.hpp`, per-call deadlines), and runs on a
+worker like the other section actions; only Windows `topology` is status-only (`windows:planned`). No other section is affected.
 
 **Pipes inside a field.** The plugins write a literal `|` as `\|` and fold a literal `\` to `/`
 (`safe_output_field`). The writer splits the list rows and the three scalar groups on an unescaped
@@ -861,8 +869,9 @@ carries two. The token is distinct from the server's own `server_cap:<n>`. `swap
 placeholder (volume name `-`) are not rows.
 
 **Ceiling trim.** If the blob still exceeds the 96 KiB ceiling, tail rows are popped kind by
-kind in the order `topology`, `partition`, `volume`, `dimm`, `disk`, `cpu`, `swap`, each trimmed
-kind `constrained` with its final kept-of-total. This clarifies the six-kind order recorded
+kind in the order `topology`, `partition`, `volume`, `iscsi`, `fc_hba`, `dimm`, `disk`, `cpu`,
+`swap`, each trimmed
+kind `constrained` with its final kept-of-total. This clarifies the order recorded
 above: `swap` is appended last so the sender's termination proof holds for every registered
 row-bearing kind (the scalar record and status records are never trimmed, and their clamp-bound
 worst case is `static_assert`ed under the ceiling on both sides). In practice the earlier kinds
@@ -894,7 +903,7 @@ kind:
 | `-` | `row_hash` | a deletion by row hash (64 lowercase hex); applied by the SAM-14 delta apply below |
 | `comp` | `kind`, `name`, `version`, `version_source`, `path`, `size`, `mtime`, `anchor_app` | a component row; `version_source` is one of `filename`, `pom`, `manifest`, `metadata`, `package_json`, `pe`, `elf`, `macho`, `unreadable`; stored by the SAM-14 component store below |
 
-`facet` is a `kSoftwareSources` value (the collector source) or `component_inventory`, 1 to 64
+`facet` is a `kSoftwareSources` value (the collector source) or `components`, 1 to 64
 characters of `[a-z0-9_.]`. `status` is `full`, `delta`, `constrained`, `timeout`, `oversize`,
 `not_collected` or `disabled`; only `full` and `delta` sections carry records. `duration_ms` and
 `bytes_read` are agent-reported diagnostics: anything that is not plain digits reads as 0. Every
@@ -921,7 +930,7 @@ v2 parser is unchanged.
 
 **Containment.** A grammar violation inside a section refuses that section only: a `+`, `-` or
 `comp` record in a status-only section; a `-` record in a `full` section; a `+` source other
-than the facet; `+` in `component_inventory` or `comp` anywhere else; an unknown status, facet or
+than the facet; `+` in `components` or `comp` anywhere else; an unknown status, facet or
 record kind; a malformed row hash; an unknown `version_source`; a `+` whose slot 14 is not a
 canonical attribute field (`bad_attributes`); a repeated facet; a row over the
 per-call cap; a record holding a NUL byte; a final record with no terminator. The rest of a refused section is skipped to the next `S`, and the other sections
@@ -975,7 +984,7 @@ advisory lock as the v2 replace):
   `disabled`). Rows, the stored section hash and `last_confirmed_at` are left alone.
 - *`delta`.* Applied by the SAM-14 rules in the entry below (row-hash `-` / `+` against the held
   rows, verified against the agent's `expect`).
-- *`component_inventory`.* Applied by the SAM-14 rules in the entry below: the rows live in
+- *`components`.* Applied by the SAM-14 rules in the entry below: the rows live in
   `software_components`, the section hash is real and joins the report hash.
 - *Refused sections.* A refused section is skipped before any write, so its previously held
   rows, facet state and section hash stay as they were, and the report hash still includes that
@@ -983,7 +992,7 @@ advisory lock as the v2 replace):
   nacked `need_full` on every cycle until the agent is fixed (`YuzuInventorySectionIngestRefused`
   alerts on it); this is by design, not a stuck state to repair on the server.
 - *Report state.* `inventory_state` (the report hash and `last_seen`) is written only by a call
-  that applied at least one section: a `full`, a status-only, a `component_inventory` or a `delta`
+  that applied at least one section: a `full`, a status-only, a `components` or a `delta`
   that verified. A call made up only of refused, need-full and mismatched sections is a nack, not
   a received report: it leaves the hash and `last_seen` alone, and the section the agent sends on
   the resend is what advances them.
@@ -1104,7 +1113,7 @@ decision is reversible and is revisited when a measurement exists.
 
 **Observability.** Each section bumps `yuzu_inventory_section_ingest_total{facet,outcome}`
 (`outcome`: `stored`, `status_only`, `need_full`, `mismatch`, `rejected`, `error`; `facet`
-is a collector source, `component_inventory`, or `unknown`, never the agent's raw string). The
+is a collector source, `components`, or `unknown`, never the agent's raw string). The
 apply is timed under `yuzu_inventory_ingest_duration_seconds{source="installed_software",phase="v3"}`,
 and the source-level
 `yuzu_inventory_ingest_total` outcome is `stored`, `need_full`, `error` or `dropped`. The
@@ -1523,7 +1532,7 @@ the lookup question for an application or a component: how many installs, on whi
 polled when, in what state.
 
 - **Row status.** `status` is derived from the row's own collection facet (`software_facet_state`
-  for the row's `source`; `component_inventory` for a component) by ONE rule: `disabled` when the
+  for the row's `source`; `components` for a component) by ONE rule: `disabled` when the
   facet is switched off, `current` when it last reported a `full` or `delta` section, `unconfirmed`
   otherwise, including a device with no facet record. The rule is one SQL fragment
   (`kRowStatusCaseSql`) used by the reads, the status filter, the rollup and the live totals, and
@@ -2147,12 +2156,12 @@ change; it needs a server change and is tracked as SAM-45b (#8361).
 
 ### 2026-11-29 — the component producer: one facet from one sweep dispatch
 
-**Decision.** The component facet (`component_inventory`) now has a producer. The installed-software
-source builds it as one more section of the v3 report, from ONE dispatch of the `component_inventory`
-plugin's `sweep` action per collection (a hard stop of 60 seconds for a walk whose own budget is 45
-seconds), never from the four on-demand actions: the time and entry bounds hold per collection cycle,
-not per kind. It is not a table row (its answer is a set of component rows, not software rows), so it
-has its own state beside the table's (`component_inventory.acked`, `.need_full` and `.token`). The
+**Decision.** The component facet (`components`) now has a producer. The installed-software
+source builds it as one more section of the v3 report, from the `sweep` action of the `components`
+plugin, called once for each slice of the collection's pass (a hard stop of 60 seconds for a slice whose
+own bound is 45 seconds, see the 2026-12-15 entry), never from the four on-demand actions: the time and
+entry bounds hold per slice of a collection, not per kind. It is not a table row (its answer is a set of component rows, not software rows), so it
+has its own state beside the table's (`components.acked`, `.need_full` and `.token`). The
 `kinds` parameter of the dispatch lists the kinds whose switch is on.
 
 - **The allowlist is applied once, and the planner is the one normalisation point.**
@@ -2179,8 +2188,8 @@ has its own state beside the table's (`component_inventory.acked`, `.need_full` 
   partial. The component facet never answers `oversize`: a section that cannot ship whole is cut, not
   refused.
 - **The kill-carried lines.** The collection-settings document keeps its six required collector
-  lines. `plugin.component_inventory` (the plugin-wide switch, or the switch of the `sweep` action) and
-  `plugin.component_inventory_<scan|python|node|native>` (one kind each) are optional lines, carried
+  lines. `plugin.components` (the plugin-wide switch, or the switch of the `sweep` action) and
+  `plugin.components_<java|python|node|native>` (one kind each) are optional lines, carried
   only while the switch is set, so with no switch set the effective settings and their version are
   unchanged. Only all-OS switches are read; a per-OS or a per-group switch is not carried. A set switch
   makes the effective settings differ from the fleet default, so they are pushed even to a device that
@@ -2205,8 +2214,130 @@ legs of the coverage filter, and a per-group switch. No measurement of a cycle o
 claimed: how long a cycle takes, how many entries it examines and how often each bound is reached are
 not measured. The reference is [The Daily Sync](../user-manual/daily-sync.md).
 
+### 2026-12-08 — one bounded-collection primitive: `device_ci` sections on the shared workers
+
+**Where it lives.** `CollectorWorkers`, `drain_collector_workers`, `CollectorRunner` and the one
+call function `bounded_collector_call` are in `agents/core/src/bounded_collectors.{hpp,cpp}`. There
+is one `CollectorWorkers` instance, `AgentImpl::collector_workers_`, handed to both the
+`installed_software` and the `device_ci` source, and one call function behind both. It is the
+per-plugin single-flight for plugin captures; it is not the ADR-3008 slot-per-OS-call driver
+(`bounded_single_flight.hpp`).
+
+**What runs on it.** The nine `device_ci` section actions (`chassis`, `baseboard`, `swap`,
+`machine_id`, `volumes`, `partitions`, `topology`, `fc_hba`, `iscsi`) each run on a detached worker
+under `kDeviceCiSectionLimit`, 60 seconds, one at a time. The Windows `partitions` leg runs on a
+worker, under the bounded WMI helper, and the Windows `volumes` leg reads through agent-core's
+bounded `read_volumes`. The 15 required actions stay on the sync thread and have no
+limit. The per-plugin flag keeps out the other bounded collector calls; neither the required actions
+nor an operator-triggered dispatch take it.
+
+**What an unanswered section does.** A section action that times out, finds its plugin busy or
+cannot start a worker skips the whole `device_ci` cycle: `collect` returns nothing at the first such
+section, no later section is dispatched and nothing is sent. The server replaces a device's stored
+scalars and child rows with whatever a report says, so, like the core-identity guard, the skip keeps
+the record the server holds. A section whose action answers with a failure, a truncation or an
+absent plugin keeps its typed section status in the blob.
+
+**Delivery.** A skipped cycle leaves the scheduler's last acknowledged hash untouched, so the first
+cycle after the worker returns is an ordinary one: it sends the hash alone when the record is
+unchanged. A test drives a real `SyncScheduler` through the skipped and the recovered cycle.
+
+**One key per plugin.** The single-flight key is the plugin name, so it is shared across sources: a
+stuck `hardware` section worker makes `hardware.drivers_inventory` of `installed_software` report
+`timeout` with the token `busy`, and a stuck `drivers_inventory` worker makes `device_ci` skip its
+cycle at its first `hardware` section. The sections take three keys, `hardware` (the key
+`drivers_inventory` uses), `disk_actions` and `san_inventory`; a held ticket on any skips the cycle. A completed
+worker frees its slot at once, and a refused slot also skips the cycle.
+
+**Reconnect and shutdown.** The sync thread is joined on reconnect. A `device_ci` section that does
+not answer ends the collection after its own 60-second limit; when every section answers just
+inside its limit the join waits at most 540 seconds. These figures come on top of
+the installed-software pass: the `hardware` flag is shared, so one stalled `hardware` worker is
+waited out once per pass, by whichever source reaches it first. The 15 required actions have no
+bound. A stop that lands while a source waits out its limit ends in the 20-second shutdown watchdog
+(exit code 4); an abandoned worker ends in the 3-second drain and `hard_exit(3)`, on both teardown
+paths.
+
+### 2026-12-10 — Windows `volumes` is dispatched like every section
+
+**Where the bound lives.** A worker in `device_ci` bounds the wait, not the call: a wedged
+`DeviceIoControl` would hold `disk_actions` busy for the life of the process and make every stop a
+hard exit. The Windows `volumes` leg therefore does not make its OS calls under the collector worker.
+It calls `yuzu::agent::win::read_volumes` (ADR-3008 D6, `kVolumesDeadline`, 15 seconds), where one
+bounded worker owns the find handle, every volume handle and the thread error mode, and the
+collector worker only waits on the leg's own answer.
+
+**What changes in the writer.** The `volumes` action is dispatched on every OS, in the order
+`volumes`, `partitions`, `topology`, `fc_hba`, `iscsi`, and the writer carries nine section limits on every OS. A
+section answer whose typed provenance ends in `:deadline_exceeded`, `:call_in_progress` or
+`:abandoned_call_pending` (what `forward_bounded_failure` writes, tested by `carries_bounded_cause`)
+counts as not answered, exactly like a collector timeout: `collect` returns nothing, no later
+section is dispatched, the scheduler's last acknowledged hash stays and the server keeps the stored
+volume rows. A typed section status that does not end in one of those causes (for example a WMI
+token such as `wmi_deadline_exceeded`) keeps its place in the blob. The rule is generic: a later
+section whose action forwards a bounded cause skips the cycle the same way.
+
+**What a skipped read costs.** While a read is wedged, every cycle is skipped (the slot answers
+`abandoned_call_pending`) until the call returns or the agent restarts. The agent log names the
+cause; the record on the server stays at its last acknowledged state.
+
+**Reconnect and shutdown.** One reconnect wait covers nine sections on every OS (540 seconds at
+most, as above). The 15-second read deadline sits inside the 60-second section limit, so a wedged
+volume ends the section at the read's own deadline and the collector worker is free again at once.
+
+### 2026-12-11 — `device_ci` section kinds `fc_hba` and `iscsi`
+
+**What there is.** The `san_inventory` plugin has the actions `fc_hba` (Fibre Channel adapters)
+and `iscsi` (iSCSI sessions). Every OS leg of both is planned: each answers one `unsupported`
+status row, so both sections read `unavailable` with `<os>:planned` and no rows. The planned
+sources are `/sys/class/fc_host` and `/sys/class/iscsi_session` with
+`/sys/class/iscsi_connection` on Linux and the WMI Fibre Channel adapter and iSCSI initiator
+session classes on Windows; no macOS source is ruled.
+
+**Columns.** `fc_hba`: `port_wwn`, `node_wwn`, `model`, `driver`, `source`. `iscsi`:
+`initiator_name`, `target`, `portal`, `source`. The on-demand action rows carry the stored
+columns first, then the link `speed` and port `state` of an adapter and the session `state`. The
+daily record keeps none of the three:
+they change between cycles and would change the hash every time (the rule that excludes
+`swap.used_mb`).
+
+**Bounds.** Both kinds follow `topology` in the registry. Row caps: 8 `fc_hba` and 6 `iscsi`.
+Row budgets: 96 and 200 bytes, floors 56 and 65. The caps, budgets and floors are ASSUMED: no
+capture exists, so they are re-measured as the legs land. The ceiling trim drops `iscsi` and
+then `fc_hba` after `volume` and before `dimm`.
+
+**Store.** Migration 8 is additive: the child tables `device_ci_fc_hba` and `device_ci_iscsi`,
+each referencing `device_ci` with `ON DELETE CASCADE`. Its statements are
+`CREATE TABLE IF NOT EXISTS`, so a re-run over a database that has the tables changes nothing.
+
+### 2026-12-15 — the component producer carries a pass over slices
+
+**Decision.** One collection of the component facet is the slices of one pass of the `components` plugin's
+`sweep`, not one call. A slice is at most 45 seconds of the plugin's own bound inside the sync thread's hard
+stop of 60 seconds. The first slice carries no cursor; each later slice carries the `cursor` row the one
+before it handed back, and the pass ends when a slice hands back none. The cursor is held in memory between
+two calls only: it is never logged, cached or stored, and a sweep with the `kinds` of the first slice is the
+only call it can resume.
+
+- **The bounds of a collection.** At most 8 slices and 6 minutes. A pass still going at either bound ends
+  unfinished.
+- **An unfinished pass is partial.** A pass that ends at its bound, or whose next slice is answered
+  `walk_in_progress`, `device_busy` or `bad_cursor`, or is ended by the device's load, sends the rows it gathered with every kind that has a leg marked
+  `<kind>=part` and `lim=1` (the kinds switched off or not read on this OS keep `=off` and `=na`). The device
+  reads `unconfirmed`, and the rows the pass did not reach are deleted as for any partial kind. A refusal of
+  the FIRST slice searched nothing and is a status-only section: the rows the server holds are kept.
+- **The coverage rows are part of the completeness statement.** The sync reads the slice's `gap`, `gaps_dropped`
+  and `coverage` rows. When every kind's own row is complete and a `gap` row, or a `coverage|partial` row, says
+  a place was not read, the answer does not say which kind lost it, so every requested kind that has a leg is
+  marked `=part`. A pass the plugin gave up (a slice end with no cursor) is a budget: `lim=1`. No
+  `coverage` row, more than one `coverage` or `cursor` row, a cursor beside a pass that is over or a
+  `coverage|complete` row beside a cursor is a malformed answer, which is status-only.
+- **No operator root.** The sync passes no `root`; the roots are the plugin's machine roots.
+
 ## Routed-concern invariants
 
 Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.
 
-Agent daily-sync framework + installed-software inventory (ADR-0016) — agent pushes per-source state daily over `ReportInventory` (hash-skip); sources: #1 `installed_software` (blob v3, a section per source: `installed_apps.list_inventory` — `list` rows are never hashed; `pkg_inventory.*`, `windows_optional_features.list`, `msi_packages.list_inventory`, `runtimes.*`, `middleware.ibm_mq`, `hardware.drivers_inventory`), #2 `app_perf`, #3 `device_ci` (serial/UUID/MAC = GDPR personal data → behavioural-PII tier). CRITICAL: (1) `inventory_state.last_seen`/`first_seen` = SERVER receipt time, never agent `collected_at` (#1685); (2) a new sync source is a new `plugin_data` map KEY, NOT a proto field (no `agent_pb`/`gateway_pb` regen); (3) Windows registry STRING reads use `Reg*W` via `win_str.hpp`, never `Reg*A` (#1662/#1682); (4) the v3 section hash is hashed byte-for-byte on agent (`agents/core/src/installed_software_v3.cpp`, the only writer) + server (`software_inventory_store.cpp`): 16 slots, slot 14 the attribute field (the ONE key table and canonical form of `common/include/yuzu/install_row_attributes.hpp`, included by both ends; the `uninstall_string` reservation of #5186 is withdrawn), slot 13 (install_location) an agent-side allowlist (§8: kept under a machine root, else blanked), source = facet, publisher never empty — a one-sided change breaks hash agreement for good; the writer follows the `v3:` held-facet rule and commits on ack (a status-only ack ERASES the facet's acked set); a degraded answer is a status-only section, never rows, except in a sweep answer that passed every check: a `component_inventory` kind whose walk did not finish (a bound reached, an unreadable directory or a changed file) or that had a row dropped (by the parser, or one of two rows sharing a path) sends the rows it kept marked `<kind>=part`, and rows the walk no longer reaches are deleted; a section cut at its row or byte cap is marked `cut=`; either way the device's components read `unconfirmed`; a path the component path rule refuses (outside a machine root, or a member name that is not plain) is a policy refusal and marks nothing; every other degraded component answer (non-zero return, truncated capture, malformed or contradictory answer, unknown completeness, unreadable mount table, the first-collection hold) stays status-only; collector workers drain before plugin shutdown.
+Agent daily-sync framework + installed-software inventory (ADR-0016) — agent pushes per-source state daily over `ReportInventory` (hash-skip); sources: #1 `installed_software` (blob v3, a section per source: `installed_apps.list_inventory` — `list` rows are never hashed; `pkg_inventory.*`, `windows_optional_features.list`, `msi_packages.list_inventory`, `runtimes.*`, `middleware.ibm_mq`, `hardware.drivers_inventory`), #2 `app_perf`, #3 `device_ci` (serial/UUID/MAC = GDPR personal data → behavioural-PII tier). CRITICAL: (1) `inventory_state.last_seen`/`first_seen` = SERVER receipt time, never agent `collected_at` (#1685); (2) a new sync source is a new `plugin_data` map KEY, NOT a proto field (no `agent_pb`/`gateway_pb` regen); (3) Windows registry STRING reads use `Reg*W` via `win_str.hpp`, never `Reg*A` (#1662/#1682); (4) the v3 section hash is hashed byte-for-byte on agent (`agents/core/src/installed_software_v3.cpp`, the only writer) + server (`software_inventory_store.cpp`): 16 slots, slot 14 the attribute field (the ONE key table and canonical form of `common/include/yuzu/install_row_attributes.hpp`, included by both ends; the `uninstall_string` reservation of #5186 is withdrawn), slot 13 (install_location) an agent-side allowlist (§8: kept under a machine root, else blanked), source = facet, publisher never empty — a one-sided change breaks hash agreement for good; the writer follows the `v3:` held-facet rule and commits on ack (a status-only ack ERASES the facet's acked set); a degraded answer is a status-only section, never rows, except in a sweep answer that passed every check: a `components` kind whose walk did not finish (a pass the sync ended at its slice or time bound or whose next slice was refused, an unreadable directory or a changed file) or that had a row dropped (by the parser, or one of two rows sharing a path) sends the rows it kept marked `<kind>=part`, and rows the walk did not reach are deleted; a section cut at its row or byte cap is marked `cut=`; either way the device's components read `unconfirmed`; a path the component path rule refuses (outside a machine root, or a member name that is not plain) is a policy refusal and marks nothing; every other degraded component answer (non-zero return, truncated capture, malformed or contradictory answer, unknown completeness, unreadable mount table, the first-collection hold) stays status-only; collector workers drain before plugin shutdown.
+
+Generic-store reads (the blob store behind `inventory/tables`, `inventory/{agent_id}/{plugin}`, `inventory/query` and `inventory/evaluate`, the legacy `/api/inventory/*` routes and the MCP tools `query_inventory`, `list_inventory_tables` and `get_agent_inventory`): every read takes the caller's `InventoryAgentScope` as a required argument from the fleet-read gate (`nullopt` is unrestricted, a present empty list is deny-all), a service-scoped token is refused before the gate on every surface, and a new typed source registers in `kTypedInventorySources` so it never reaches this store. The wiring is pinned best-effort by `tests/test_inventory_scope_wiring_lexical.py` (a lexical check, not a control-flow proof).
