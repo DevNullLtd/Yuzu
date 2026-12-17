@@ -920,6 +920,33 @@ template <class Consume>
         [] { return yuzu::agent::subprocess_cancel_requested(); }, std::forward<Consume>(consume));
 }
 
+// An output iterator for std::match_results::format that appends to a string and throws once the string would pass
+// kContentMaxBytes, so a replacement is never built past the size a write takes.
+struct ResultTooLarge {};
+
+class CappedAppend {
+public:
+    using iterator_category = std::output_iterator_tag;
+    using value_type = void;
+    using difference_type = std::ptrdiff_t;
+    using pointer = void;
+    using reference = void;
+
+    explicit CappedAppend(std::string& out) noexcept : out_(&out) {}
+    CappedAppend& operator=(char c) {
+        if (out_->size() >= kContentMaxBytes)
+            throw ResultTooLarge{};
+        out_->push_back(c);
+        return *this;
+    }
+    CappedAppend& operator*() noexcept { return *this; }
+    CappedAppend& operator++() noexcept { return *this; }
+    CappedAppend operator++(int) noexcept { return *this; }
+
+private:
+    std::string* out_;
+};
+
 // The whole of a file an action rewrites, the stamp it carried and the mounts its write refuses.
 struct Original {
     std::string bytes;
@@ -2303,26 +2330,25 @@ struct FileActions {
                 return 1;
             }
 
-            if (max_replacements <= 0) {
-                // Count matches first
-                auto it = std::sregex_iterator(content.begin(), content.end(), re);
-                auto end = std::sregex_iterator();
-                count = static_cast<int>(std::distance(it, end));
-                content = std::regex_replace(content, re, replace_s);
-            } else {
-                std::string result;
-                auto it = std::sregex_iterator(content.begin(), content.end(), re);
-                auto end = std::sregex_iterator();
-                size_t last_pos = 0;
-                for (; it != end && count < max_replacements; ++it, ++count) {
-                    auto& m = *it;
-                    result.append(content, last_pos, static_cast<size_t>(m.position()) - last_pos);
-                    result.append(replace_s);
-                    last_pos = static_cast<size_t>(m.position() + m.length());
+            // Without a count the replacement is a format string ($&, $1); with one it is taken as written.
+            std::string result;
+            CappedAppend out{result};
+            auto last = content.cbegin();
+            try {
+                const auto end = std::sregex_iterator();
+                for (auto it = std::sregex_iterator(content.begin(), content.end(), re);
+                     it != end && (max_replacements <= 0 || count < max_replacements); ++it, ++count) {
+                    out = std::copy(last, (*it)[0].first, out);
+                    out = max_replacements <= 0 ? it->format(out, replace_s)
+                                                : std::copy(replace_s.cbegin(), replace_s.cend(), out);
+                    last = (*it)[0].second;
                 }
-                result.append(content, last_pos, content.size() - last_pos);
-                content = std::move(result);
+                std::copy(last, content.cend(), out);
+            } catch (const ResultTooLarge&) {
+                ctx.write_output("error|file too large");
+                return 1;
             }
+            content = std::move(result);
         } else {
             // Literal replace
             std::string haystack;
@@ -2337,8 +2363,17 @@ struct FileActions {
             }
 
             std::string result;
+            // False once `piece` would take the result past the size a write takes: nothing more is built.
+            const auto put = [&result](std::string_view piece) {
+                if (piece.size() > kContentMaxBytes - result.size())
+                    return false;
+                result += piece;
+                return true;
+            };
+            const std::string_view text{content};
+            bool fits = true;
             size_t pos = 0;
-            while (pos < content.size()) {
+            while (fits && pos < content.size()) {
                 size_t found = std::string::npos;
                 // Search from current position
                 if (case_sensitive) {
@@ -2347,30 +2382,24 @@ struct FileActions {
                     found = haystack.find(needle, pos);
                 }
 
-                if (found == std::string::npos) {
-                    result.append(content, pos, content.size() - pos);
+                if (found == std::string::npos || (max_replacements > 0 && count >= max_replacements)) {
+                    fits = put(text.substr(pos));
                     break;
                 }
 
-                if (max_replacements > 0 && count >= max_replacements) {
-                    result.append(content, pos, content.size() - pos);
-                    break;
-                }
-
-                result.append(content, pos, found - pos);
-                result.append(replace_s);
+                fits = put(text.substr(pos, found - pos)) && put(replace_s);
                 pos = found + search_s.size();
                 ++count;
+            }
+            if (!fits) {
+                ctx.write_output("error|file too large");
+                return 1;
             }
             content = std::move(result);
         }
 
         const auto size_after = content.size();
         if (!dry_run && count > 0) {
-            if (size_after > kContentMaxBytes) {
-                ctx.write_output("error|file too large");
-                return 1;
-            }
             const auto done = write_file({.op = yuzu::agent::FileWriteOp::replace,
                                           .path = *target,
                                           .bytes = std::move(content),
@@ -2500,15 +2529,12 @@ struct FileActions {
             return 1;
         }
 
-        // The lines std::getline gives; a '\r' stays with its line, so line endings are kept.
-        std::vector<std::string> lines;
-        std::string carry;
-        yuzu::shared::fs_read::feed_lines(carry, original->bytes,
-                                          [&lines](std::string_view line) { lines.emplace_back(line); });
-        if (!carry.empty())
-            lines.push_back(std::move(carry));
-
-        int total_before = static_cast<int>(lines.size());
+        // The lines std::getline gives: each ends at its '\n' and the last may have none. They are counted and the
+        // range is erased in place, so nothing is held per line; a '\r' stays with its line.
+        std::string content = std::move(original->bytes);
+        int total_before = static_cast<int>(std::ranges::count(content, '\n'));
+        if (!content.empty() && content.back() != '\n')
+            ++total_before;
         if (start_line > total_before) {
             ctx.write_output("error|start_line beyond end of file");
             return 1;
@@ -2518,15 +2544,17 @@ struct FileActions {
         if (end_line > total_before) end_line = total_before;
 
         int deleted = end_line - start_line + 1;
-        lines.erase(lines.begin() + (start_line - 1), lines.begin() + end_line);
-
-        // Rebuild content
-        std::string content;
-        for (size_t i = 0; i < lines.size(); ++i) {
-            content += lines[i];
-            if (i + 1 < lines.size()) content += '\n';
-        }
-        if (!lines.empty()) content += '\n'; // trailing newline
+        const auto past_lines = [&content](std::size_t from, int count) {
+            for (; count > 0 && from < content.size(); --count) {
+                const auto newline = content.find('\n', from);
+                from = newline == std::string::npos ? content.size() : newline + 1;
+            }
+            return from;
+        };
+        const std::size_t first = past_lines(0, start_line - 1);
+        content.erase(first, past_lines(first, deleted) - first);
+        if (!content.empty() && content.back() != '\n')
+            content += '\n'; // what remains ends with a newline
 
         const auto done = write_file({.op = yuzu::agent::FileWriteOp::replace,
                                       .path = *target,
@@ -2539,7 +2567,7 @@ struct FileActions {
 
         ctx.write_output(std::format("lines_deleted|{}", deleted));
         ctx.write_output(std::format("total_lines_before|{}", total_before));
-        ctx.write_output(std::format("total_lines_after|{}", static_cast<int>(lines.size())));
+        ctx.write_output(std::format("total_lines_after|{}", total_before - deleted));
         return 0;
     }
 

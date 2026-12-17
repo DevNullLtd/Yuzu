@@ -159,6 +159,28 @@ yuzu::agent::FileWrite stuck_write(const yuzu::agent::FileWriteRequest& request,
     return counted_write(request, stop_at);
 }
 
+// The text the chunk seam serves, and the bytes the write seam was handed.
+std::string g_text;
+std::string g_written;
+
+yuzu::shared::fs_read::Chunk text_chunk(const std::string&, std::uint64_t offset, std::size_t max_bytes) {
+    const auto part = std::string_view{g_text}.substr((std::min)(static_cast<std::size_t>(offset), g_text.size()),
+                                                      max_bytes);
+    yuzu::shared::fs_read::Chunk c;
+    c.status = yuzu::shared::fs_read::ReadStatus::ok;
+    c.stamp.dev = c.stamp.id = 1;
+    c.stamp.size = g_text.size();
+    c.bytes = yuzu::shared::SecretBytes(part);
+    c.eof = part.size() < max_bytes;
+    return c;
+}
+
+yuzu::agent::FileWrite capturing_write(const yuzu::agent::FileWriteRequest& request,
+                                       std::chrono::steady_clock::time_point stop_at) {
+    g_written = request.bytes;
+    return counted_write(request, stop_at);
+}
+
 // One dispatch of `action` on `path`, with the parameters each of the seven content and write actions needs.
 auto run_on(const YuzuPluginDescriptor* descriptor, const char* action, const std::string& path,
             const std::string& base_dir) {
@@ -350,6 +372,134 @@ TEST_CASE("files plugin: a read behind an abandoned chunk call names that cause 
         CHECK(r.result_provenance == std::string{"files:"} + action + ":abandoned_call_pending");
     }
     CHECK(g_chunk_calls.load() == 1);
+}
+
+TEST_CASE("files plugin: replace refuses a result over 100 MB without building it, a dry run included",
+          "[agent][filesystem_plugin][write]") {
+    const auto plugin_path = find_filesystem_plugin();
+    if (plugin_path.empty()) {
+        require_plugin_or_skip();
+        return;
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    REQUIRE(handle.has_value());
+
+    yuzu::test::TempDir dir{"yuzu_test_fs_grow_"};
+    fs::create_directories(dir.path);
+    const std::string path = (fs::canonical(dir.path) / "f").generic_string(); // never opened: the seams answer
+
+    yuzu::test::ScopeExit restore{[] {
+        yuzu::agent::detail::set_file_content_for_test(nullptr, false);
+        yuzu::agent::detail::set_file_write_for_test(nullptr, false);
+    }};
+    yuzu::agent::detail::set_file_content_for_test(&text_chunk, true);
+    yuzu::agent::detail::set_file_write_for_test(&counted_write, true);
+    g_text.assign(64 << 10, 'a'); // 65536 matches, each replaced by 4 KiB: 256 MiB
+    const std::string replacement(4 << 10, 'b');
+    g_write_calls = 0;
+
+    struct Case {
+        const char* regex;
+        const char* max;
+        const char* dry_run;
+    };
+    for (const Case c : {Case{"false", "0", "false"}, Case{"false", "0", "true"}, Case{"true", "0", "false"},
+                         Case{"true", "0", "true"}, Case{"true", "60000", "false"}}) {
+        INFO("regex=" << c.regex << " max_replacements=" << c.max << " dry_run=" << c.dry_run);
+        const std::array<YuzuParam, 6> params{{{"path", path.c_str()},
+                                               {"search", "a"},
+                                               {"replacement", replacement.c_str()},
+                                               {"regex", c.regex},
+                                               {"max_replacements", c.max},
+                                               {"dry_run", c.dry_run}}};
+        yuzu::agent::LocalDispatcher d;
+        const auto r = d.run(handle->descriptor(), "replace", params);
+        CHECK(r.rc == 1);
+        CHECK(r.captured.find("error|file too large") != std::string::npos);
+        CHECK(r.captured.find("replacements_made|") == std::string::npos);
+    }
+    CHECK(g_write_calls == 0);
+
+    // A format string that expands one match past the limit is refused inside the expansion.
+    std::string expanding;
+    for (int i = 0; i < 2000; ++i)
+        expanding += "$&";
+    const std::array<YuzuParam, 4> params{
+        {{"path", path.c_str()}, {"search", "a+"}, {"replacement", expanding.c_str()}, {"regex", "true"}}};
+    yuzu::agent::LocalDispatcher d;
+    const auto r = d.run(handle->descriptor(), "replace", params);
+    CHECK(r.rc == 1);
+    CHECK(r.captured.find("error|file too large") != std::string::npos);
+    CHECK(g_write_calls == 0);
+}
+
+TEST_CASE("files plugin: replace and delete_lines hand the write the bytes they state",
+          "[agent][filesystem_plugin][write]") {
+    const auto plugin_path = find_filesystem_plugin();
+    if (plugin_path.empty()) {
+        require_plugin_or_skip();
+        return;
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    REQUIRE(handle.has_value());
+
+    yuzu::test::TempDir dir{"yuzu_test_fs_lines_"};
+    fs::create_directories(dir.path);
+    const std::string path = (fs::canonical(dir.path) / "f").generic_string(); // never opened: the seams answer
+
+    yuzu::test::ScopeExit restore{[] {
+        yuzu::agent::detail::set_file_content_for_test(nullptr, false);
+        yuzu::agent::detail::set_file_write_for_test(nullptr, false);
+    }};
+    yuzu::agent::detail::set_file_content_for_test(&text_chunk, true);
+    yuzu::agent::detail::set_file_write_for_test(&capturing_write, true);
+
+    struct Delete {
+        const char* text;
+        const char* first;
+        const char* last;
+        const char* left;
+        const char* counts;
+    };
+    for (const Delete c : {Delete{"a\r\nb\nc", "2", "2", "a\r\nc\n", "lines_deleted|1\ntotal_lines_before|3\ntotal_lines_after|2"},
+                           Delete{"a\nb\nc\n", "1", "3", "", "lines_deleted|3\ntotal_lines_before|3\ntotal_lines_after|0"},
+                           Delete{"a\n\n", "1", "1", "\n", "lines_deleted|1\ntotal_lines_before|2\ntotal_lines_after|1"},
+                           Delete{"x\ny", "2", "9", "x\n", "lines_deleted|1\ntotal_lines_before|2\ntotal_lines_after|1"}}) {
+        INFO(c.first << ".." << c.last);
+        g_text = c.text;
+        g_written = "not written";
+        const std::array<YuzuParam, 3> params{{{"path", path.c_str()}, {"start_line", c.first}, {"end_line", c.last}}};
+        yuzu::agent::LocalDispatcher d;
+        const auto r = d.run(handle->descriptor(), "delete_lines", params);
+        CHECK(r.rc == 0);
+        CHECK(r.captured.find(c.counts) != std::string::npos);
+        CHECK(g_written == c.left);
+    }
+
+    struct Replace {
+        const char* search;
+        const char* replacement;
+        const char* regex;
+        const char* max;
+        const char* left;
+    };
+    for (const Replace c : {Replace{"(b+)", "<$1>", "true", "0", "a<bb>a<b>"},
+                            Replace{"(b+)", "<$1>", "true", "1", "a<$1>ab"},
+                            Replace{"bb", "c", "false", "0", "acab"},
+                            Replace{"b", "", "false", "2", "aab"}}) {
+        INFO(c.search << " -> " << c.replacement << " max " << c.max);
+        g_text = "abbab";
+        g_written = "not written";
+        const std::array<YuzuParam, 5> params{{{"path", path.c_str()},
+                                               {"search", c.search},
+                                               {"replacement", c.replacement},
+                                               {"regex", c.regex},
+                                               {"max_replacements", c.max}}};
+        yuzu::agent::LocalDispatcher d;
+        const auto r = d.run(handle->descriptor(), "replace", params);
+        CHECK(r.rc == 0);
+        CHECK(g_written == c.left);
+    }
 }
 
 TEST_CASE("files plugin: file_hash reads through the bounded chunk reads",
