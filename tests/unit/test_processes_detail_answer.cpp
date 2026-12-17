@@ -64,7 +64,7 @@ pd::DetailAnswer answer(const ProcessDetailList& list, std::vector<AccountName> 
     const auto ids = pd::owner_ids_to_look_up(list, filters, kNow, pd::NameRule::posix);
     return pd::build_detail_answer(BoundedStatus::Completed, list, ids, names_status,
                                    AccountNameList{std::move(names), false}, filters, kNow,
-                                   pd::NameRule::posix);
+                                   pd::kDetailMaxBytes, pd::NameRule::posix);
 }
 
 bool has(const std::string& text, std::string_view part) {
@@ -171,7 +171,8 @@ TEST_CASE("processes detail answer: ids past the cap and ids past the time budge
     const auto ids = pd::owner_ids_to_look_up(list, {}, kNow, pd::NameRule::posix);
     const auto cut = pd::build_detail_answer(
         BoundedStatus::Completed, list, ids, BoundedStatus::Completed,
-        AccountNameList{{named("alice"), AccountName{}}, true}, {}, kNow, pd::NameRule::posix);
+        AccountNameList{{named("alice"), AccountName{}}, true}, {}, kNow, pd::kDetailMaxBytes,
+        pd::NameRule::posix);
     CHECK(has(cut.rows.at(1), "|502||not_attempted|"));
     CHECK(cut.provenance == "processes:detail:owner_names_cut_time_budget");
 }
@@ -247,7 +248,8 @@ TEST_CASE("processes detail answer: no listing is a summary row alone, with its 
         ProcessDetailList list;
         list.fault = fault;
         list.list_error = error;
-        return pd::build_detail_answer(status, list, {}, BoundedStatus::Rejected, {}, {}, kNow);
+        return pd::build_detail_answer(status, list, {}, BoundedStatus::Rejected, {}, {}, kNow,
+                                       pd::kDetailMaxBytes);
     };
     struct Case {
         BoundedStatus status;
@@ -271,4 +273,74 @@ TEST_CASE("processes detail answer: no listing is a summary row alone, with its 
         CHECK(out.rows[0].ends_with("|not_listed|" + std::string{c.cause} + "|0|0|0|0|0|0|0|0|0"));
         CHECK(out.provenance == "processes:detail:" + std::string{c.cause});
     }
+}
+
+TEST_CASE("processes detail answer: rows stop at the first one that does not fit the budget",
+          "[processes]") {
+    auto list = listing({process(10, "a", 501), process(11, std::string(400, 'b'), 501),
+                         process(12, "c", 501)});
+    const std::vector<std::string> ids{"501"};
+    const AccountNameList names{{named("alice")}, false};
+    const auto build = [&](std::size_t max_bytes) {
+        return pd::build_detail_answer(BoundedStatus::Completed, list, ids,
+                                       BoundedStatus::Completed, names, {}, kNow, max_bytes,
+                                       pd::NameRule::posix);
+    };
+    const auto whole = build(pd::kDetailMaxBytes);
+    REQUIRE(whole.rows.size() == 4);
+    const std::size_t first = whole.rows[0].size() + 1, second = whole.rows[1].size() + 1,
+                      third = whole.rows[2].size() + 1;
+
+    CHECK(build(pd::kSummaryReserveBytes + first + second + third).provenance.empty());
+
+    // Room for the first and the third, but not the second: the third is not written either.
+    const auto cut = build(pd::kSummaryReserveBytes + first + third);
+    REQUIRE(cut.rows.size() == 2);
+    CHECK(has(cut.rows[0], "process|10|"));
+    CHECK(cut.rows[1].ends_with("|partial|byte_budget|3|3|1|0|0|0|0|0|0"));
+    CHECK(cut.provenance == "processes:detail:byte_budget");
+
+    // A budget smaller than the reserve still writes the summary.
+    const auto none = build(10);
+    REQUIRE(none.rows.size() == 1);
+    CHECK(none.rows[0].ends_with("|partial|byte_budget|3|3|0|0|0|0|0|0|0"));
+}
+
+TEST_CASE("processes detail answer: a full listing with owners fits the shipped budget, and "
+          "rows of the longest shape stop at it",
+          "[processes]") {
+    const std::string sid = "S-1-5-21-1111111111-2222222222-3333333333-500";
+    ProcessDetail shape = process(1, std::string(20, 'p'), 0);
+    yuzu::shared::for_each_field(shape, [](auto& field) {
+        using Value = typename std::remove_cvref_t<decltype(field)>::value_type;
+        if constexpr (std::is_integral_v<Value> && !std::is_same_v<Value, bool>)
+            field = static_cast<Value>(123456789);
+    });
+    shape.owner_sid = sid;
+    ProcessDetailList list = listing(
+        std::vector<ProcessDetail>(yuzu::shared::kMaxProcessDetailRows, shape));
+    const auto build = [&](std::string owner_name) {
+        return pd::build_detail_answer(BoundedStatus::Completed, list, {sid},
+                                       BoundedStatus::Completed,
+                                       AccountNameList{{named(std::move(owner_name))}, false}, {},
+                                       kNow, pd::kDetailMaxBytes, pd::NameRule::windows);
+    };
+    const auto bytes_of = [](const pd::DetailAnswer& out) {
+        std::size_t bytes = 0;
+        for (const std::string& row : out.rows)
+            bytes += row.size() + 1;
+        return bytes;
+    };
+    const auto usual = build("EXAMPLE\\" + std::string(20, 'u'));
+    CHECK(usual.provenance.empty());
+    CHECK(usual.rows.size() == yuzu::shared::kMaxProcessDetailRows + 1);
+    CHECK(bytes_of(usual) <= pd::kDetailMaxBytes);
+
+    for (ProcessDetail& row : list.rows)
+        row.name.assign(512, 'p');
+    const auto longest = build(std::string(yuzu::shared::kMaxAccountNameBytes, 'u'));
+    CHECK(longest.provenance == "processes:detail:byte_budget");
+    CHECK(longest.rows.size() < yuzu::shared::kMaxProcessDetailRows);
+    CHECK(longest.rows.size() > 1);
+    CHECK(bytes_of(longest) <= pd::kDetailMaxBytes);
 }

@@ -19,6 +19,7 @@
 
 #include <account_names.hpp>
 #include <constraint_accumulator.hpp>
+#include <row_byte_budget.hpp>
 
 #include <yuzu/agent/account_name_read.hpp> // kMaxAccountNameIds
 #include <yuzu/agent/bounded_status.hpp>
@@ -73,6 +74,9 @@ owner_ids_to_look_up(const yuzu::shared::ProcessDetailList& listing, Filters fil
     return out;
 }
 
+/// The most bytes one answer writes, newlines and the summary row included.
+inline constexpr std::size_t kDetailMaxBytes = 8u * 1024u * 1024u;
+
 /// The rows to write, the summary row last. An empty provenance is a complete answer.
 struct DetailAnswer {
     std::vector<std::string> rows;
@@ -80,13 +84,15 @@ struct DetailAnswer {
 };
 
 /// `ids` are what `names` was asked for, in order; with no ids no name read was made and
-/// `names_status` is not looked at.
+/// `names_status` is not looked at. Process rows stop at the first one that does not fit
+/// `max_bytes` less the summary's reserve (kDetailMaxBytes is what the action passes).
 [[nodiscard]] inline DetailAnswer
 build_detail_answer(yuzu::agent::BoundedStatus listing_status,
                     const yuzu::shared::ProcessDetailList& listing,
                     const std::vector<std::string>& ids, yuzu::agent::BoundedStatus names_status,
                     const yuzu::shared::AccountNameList& names, const Filters& filters,
-                    std::int64_t now_unix_ms, NameRule rule = kHostNameRule) {
+                    std::int64_t now_unix_ms, std::size_t max_bytes,
+                    NameRule rule = kHostNameRule) {
     using yuzu::agent::BoundedStatus;
     using yuzu::shared::AccountNameCause;
     DetailAnswer out;
@@ -111,6 +117,8 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
     for (std::size_t i = 0; i < ids.size(); ++i)
         asked.emplace(ids[i], i);
     bool names_capped = false, names_cut = false, names_unread = false, names_call_failed = false;
+    yuzu::shared::RowByteBudget budget;
+    budget.max_bytes = max_bytes > kSummaryReserveBytes ? max_bytes - kSummaryReserveBytes : 0;
 
     for (const yuzu::shared::ProcessDetail& row : listing.rows) {
         const yuzu::shared::Field<std::string> id = owner_id_of(row, rule);
@@ -161,7 +169,11 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
         ++summary.rows_matched;
         summary.unidentified += detail::is_unidentified(row) ? 1 : 0;
         summary.refused += detail::has_refused_field(row) ? 1 : 0;
-        out.rows.push_back(detail_process_row(row, owner, now_unix_ms, rule));
+        if (budget.refused)
+            continue;
+        std::string text = detail_process_row(row, owner, now_unix_ms, rule);
+        if (budget.charge(text.size() + 1))
+            out.rows.push_back(std::move(text));
     }
 
     namespace cause = detail_cause;
@@ -169,6 +181,8 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
         causes.add_failure(cause::kRowCap);
     if (listing.cut_time_budget)
         causes.add_failure(cause::kTimeBudget);
+    if (budget.refused)
+        causes.add_failure(cause::kByteBudget);
     if (summary.filter_unevaluated != 0)
         causes.add_failure(cause::kFilterUnevaluated);
     if (summary.refused != 0)
