@@ -154,6 +154,20 @@ TEST_CASE("processes filters: a user that is an id is compared by value", "[proc
     CHECK(judged("S-1-5", "S-1-5-18", R::windows) == V::no);
 }
 
+TEST_CASE("processes filters: a Windows account name is compared without ASCII case only",
+          "[processes][agent]") {
+    pf::Subject s = shell();
+    s.owner_id = "S-1-5-21-1-2-3-1002";
+    const auto win = [&s](const char* user) {
+        return pf::matches(filters({{"user", user}}), s, pf::NameRule::windows);
+    };
+    s.owner_name = "CORP\\MULLER";
+    CHECK(win("muller") == V::yes);
+    s.owner_name = "CORP\\M\xC3\x9CLLER";   // a capital U with diaeresis, in UTF-8
+    CHECK(win("m\xC3\xBCller") == V::no);   // the small letter is another byte pair
+    CHECK(win("m\xC3\x9Cller") == V::yes);
+}
+
 TEST_CASE("processes filters: a column that was not read is unevaluated", "[processes][agent]") {
     pf::Subject bare;
     bare.pid = 7;

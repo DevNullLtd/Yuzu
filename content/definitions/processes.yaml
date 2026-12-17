@@ -222,7 +222,10 @@ spec:
           Only processes owned by this account: a decimal uid or an account
           name on Linux and macOS, a SID, DOMAIN\name or name on Windows.
           Names are compared exactly on Linux and macOS and without regard
-          to case on Windows.
+          to ASCII case on Windows. An id is compared by its value. Under an
+          account name, a process whose owner has no name is counted as
+          unevaluated, so a host with owners that no account has reads
+          partial.
         validation:
           maxLength: 512
       min_age:
