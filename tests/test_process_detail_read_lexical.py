@@ -62,10 +62,19 @@ BANS = re.compile(
     r"TerminateProcess|QueryFullProcessImageName\w*|GetProcessImageFileName\w*|"
     r"GetModuleFileNameEx\w*|CreateFile\w*|K32\w+|EnumProcess\w*|"
     r"LookupAccountSid\w*|LookupAccountName\w*|LsaLookup\w*|ConvertSidToStringSid\w*|"
+    r"NtQueryInformationToken|ZwQueryInformationToken|RtlConvertSidToUnicodeString|"
     r"GetCurrent\w*Token|OpenThreadToken|SetThreadToken|Impersonate\w+|"
     r"task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
     r"processor_set_tasks\w*|task_threads|task_info|(?:mach_)?vm_\w+|ptrace|"
     r"proc_pidpath|proc_regionfilename|proc_pidfdinfo|proc_fd|proc_fdtype|pbi_nfiles)\b")
+# The token user query fills this buffer, by its own size: the SID check reads nothing outside it.
+TOKEN_USER_CALL = re.compile(
+    r"\bGetTokenInformation\s*\(\s*token\.get\(\)\s*,\s*TokenUser\s*,\s*token_user\s*,\s*"
+    r"sizeof\s+token_user\s*,\s*&size\s*\)")
+TOKEN_USER_BUFFER = re.compile(
+    r"\btoken_user\s*\[\s*sizeof\s*\(\s*TOKEN_USER\s*\)\s*\+\s*SECURITY_MAX_SID_SIZE\s*\]")
+# The pid the handle is opened on is the listed one, and nothing reassigns it.
+CONST_PID = re.compile(r"\bread_handle_facts\s*\(\s*const\s+std::uint32_t\s+pid\s*\)\s*\{")
 # The one Rtl function, resolved by name in the Windows header: the Win32 code of a failed snapshot
 # query. Matched with strings kept, because GetProcAddress takes the name as one.
 RTL_NAME = re.compile(r"\bRtl[A-Z]\w*")
@@ -194,6 +203,10 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         out.append(f"{TU}: `token` is not bound to the opened token handle")
     if not OWNER_SID.search(ident):
         out.append(f"{TU}: the owner SID is not read from the TokenUser answer")
+    if not TOKEN_USER_CALL.search(ident) or not TOKEN_USER_BUFFER.search(ident):
+        out.append(f"{TU}: the TokenUser query does not fill token_user by its own size")
+    if not CONST_PID.search(ident):
+        out.append(f"{TU}: read_handle_facts does not take the listed pid as a const")
     if len(BOUNDED_READ.findall(ident)) != 1 or not BOUNDED_READ_CALL.search(ident):
         out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
     if len(SLOT_DEFINITION.findall(ident)) != 1:
@@ -313,6 +326,13 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
          "OpenProcess is not called with the limited right"),
         ("the owner SID taken from the label",
          swap("user_err, token_user, facts", "user_err, label, facts"), "owner SID is not read"),
+        ("a TokenUser answer of another size",
+         swap("sizeof token_user, &size", "4096, &size"), "by its own size"),
+        ("a shorter TokenUser buffer",
+         swap("sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]", "sizeof(TOKEN_USER)]"), "by its own size"),
+        ("a pid that can be reassigned",
+         swap("read_handle_facts(const std::uint32_t pid)", "read_handle_facts(std::uint32_t pid)"),
+         "as a const"),
         ("a constant deadline",
          swap("g_process_detail_slot, deadline,",
               "g_process_detail_slot, kProcessDetailDeadline,"), "one bounded read"),
@@ -333,6 +353,7 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         "task_info", "mach_vm_read", "vm_region", "ptrace", "proc_pidpath", "proc_regionfilename",
         "proc_pidfdinfo", "proc_fd", "proc_fdtype", "pbi_nfiles", "LookupAccountSidW",
         "LookupAccountNameW", "LsaLookupSids2", "ConvertSidToStringSidW", "OpenThreadToken",
+        "NtQueryInformationToken", "ZwQueryInformationToken", "RtlConvertSidToUnicodeString",
         "SetThreadToken", "ImpersonateLoggedOnUser")]
 
     errs = []

@@ -75,7 +75,7 @@ using KernelHandle = detail::ScopedWinHandle<&detail::close_handle_>;
 
 /// The handle-only facts of one pid. Each failed call keeps its own error; deciding what a
 /// failure means, and whether the handle names the listed process, is settle_windows_row.
-sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
+sh::WinHandleFacts read_handle_facts(const std::uint32_t pid) {
     sh::WinHandleFacts facts;
     const KernelHandle process{::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
     if (!process) {
