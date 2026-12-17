@@ -654,7 +654,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 **Known limits.**
 
 - Coverage gives counts. `?include=agents` and the MCP `get_execution_status` list the devices the server gave up on as `timed_out` or `unknown`; no read lists the devices that were never reached.
-- The server's gateway forward ends after 300 seconds, so a longer response window does not help a gateway-routed command: a command still running then is recorded as `unknown`, and its later answer does not reach the server.
+- The server's gateway forward ends after 300 seconds (60 seconds for a containment command or a Guardian rule push), so a longer response window does not help a gateway-routed command: a command still running then is recorded as `unknown`, and its later answer does not reach the server.
 - An agent does not re-send the result of a command that finishes while it is disconnected.
 - The per-device target rows (`execution_target`) have no retention or pruning and no erasure path.
 - Known exception to the `succeeded` rule: if several database writes fail while a scheduled command is being sent or re-sent, the run can read `succeeded` without devices that only the failed attempt reached.

@@ -2362,7 +2362,7 @@ the alert resolves about 5 minutes after that, so it can still fire for an agent
 A restart does **not** re-send an in-flight operator command to the agent: an offline agent gets no
 queued commands (by code reading; a chaos run to measure it is tracked in #6935). But while an
 endpoint has no durable dedup record, a command redelivered to it by **any** path is not absorbed:
-the server tries a gateway forward up to three times with the same command id, and a scheduled
+a scheduled
 command can be re-driven after a fault (the undelivered backlog is visible as
 `yuzu_server_command_outbox_pending`, but it counts every undelivered occurrence and does not
 identify re-drives). You cannot see from the product whether a redelivery is in
