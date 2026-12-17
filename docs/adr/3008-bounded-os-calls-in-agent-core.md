@@ -339,9 +339,23 @@ pairs of calls, each `Completed` with no time-budget cut. A listing took 3.7 ms 
 and 9.1 ms at the slowest, so `kProcessDetailDeadline` is about 1,100 times the slowest. The name read for the owner
 ids of each listing took 0.020 ms at the fastest, 0.029 ms at the median and 1.6 ms at the slowest, the first call, so
 `kAccountNameDeadline` is about 3,000 times the slowest; one distinct owner id was readable by that account, so this is
-the time of one local lookup. Not covered by these figures: root and service accounts, Linux, Windows, a
-directory-joined host and a batch of many ids. A host that measures a healthy listing over 2,500 ms or a healthy batch
-over 1,250 ms raises the constant.
+the time of one local lookup.
+
+Further figures for the name lookup (2026-12-17, local accounts only):
+
+- Windows, a debug build with an elevated token on a host that was not idle: 40 calls of `read_account_names` over 9
+  distinct owner ids, each `Completed`; the first took 1.083 ms, which was also the slowest, and the median was
+  0.475 ms.
+- Linux, an Ubuntu 26.04 VM at euid 0 with `files systemd` as its name service, `getpwuid_r` called from a throwaway
+  program: the first call in a process took at most 0.119 ms for a uid that exists and 0.623 ms for a uid that no
+  account has (100 processes each), and a warm pass over 29 local uids at most 0.285 ms. The whole `detail` action on
+  that VM, process start included, took at most 53 ms over 30 runs of 13 rows.
+- macOS 27.2.1 arm64, a non-root account, `getpwuid_r` called from a throwaway program: the first call took 1.737 ms
+  for the account's own uid, 0.590 ms for uid 0 and 1.162 ms for a uid that no account has. A whole unfiltered `detail`
+  answer, process start included, took 183 to 285 ms.
+
+Not measured: a directory service or a directory-joined host, root on macOS and a Windows service account. A host that
+measures a healthy listing over 2,500 ms or a healthy batch over 1,250 ms raises the constant.
 
 `yuzu::agent::read_open_descriptors` (`agents/core/include/yuzu/agent/open_descriptor_read.hpp`,
 `kOpenDescriptorsDeadline` 30000 ms, `g_open_descriptor_slot`) bounds one listing of what one process, or every
