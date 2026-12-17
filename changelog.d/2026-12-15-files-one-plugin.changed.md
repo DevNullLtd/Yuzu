@@ -14,7 +14,7 @@
   and the actions that write or sweep a tree need an administrator or an approval. `certificates`,
   `interaction` and the Forensics plugins keep their restricted tier.
   `search_dir` is `search` with `kinds` defaulting to `directories`: the same roots, limits, cursor
-  and rows, without the agent's own files. Both take `regex` (the pattern as a bounded regular
+  and rows. Both take `regex` (the pattern as a bounded regular
   expression), `max_depth` (1 to 61) and `base_dir`; a `search_dir` slice that did not search
   everything answers `CONSTRAINED`. `find_by_hash` takes `root`, `sha256`, an optional `pattern` and
   a `cursor`: it walks, slices, paces and is approved as `search` is, reports only files with that
