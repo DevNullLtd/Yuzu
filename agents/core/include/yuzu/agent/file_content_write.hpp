@@ -11,13 +11,15 @@
  * blocked worker returns, so there is never a second blocked thread. The worker owns the request and every
  * descriptor or handle it opens.
  *
- * NO LATE COMMIT. The worker writes no chunk and renames nothing at or after its stop point, three quarters of
- * the deadline: a caller that stopped waiting is not followed by a commit (an append reads the stop point once,
- * before its first byte, and a temp entry before its create).
+ * NO LATE COMMIT. The worker starts no chunk and no rename at or after its stop point, three quarters of the
+ * deadline. Two operations read the stop point once instead: an append before its first byte, so its later chunks
+ * can be written after the caller stopped waiting, and a temp entry before its create.
  *
- * WHAT A CALL THAT DID NOT COMPLETE MEANS. TimedOut: the target holds either the complete old content or the
- * complete new content (replace and create_exclusive), and which is not known; an append may have added part of
- * the bytes. Busy, Abandoned and Rejected: nothing was started by this call. Never an empty success.
+ * WHAT A CALL THAT DID NOT COMPLETE MEANS. TimedOut of a replace: the target holds either the complete old content
+ * or the complete new content, and which is not known. TimedOut of a create_exclusive: the file is written at its
+ * own name, so part of it can be there while the worker is blocked, and it is absent or complete once the worker
+ * ends. TimedOut of an append: some or all of the bytes may have been added, or may still be. Busy, Abandoned and
+ * Rejected: nothing was started by this call. Never an empty success.
  *
  * The write itself is the held-parent helpers of agents/shared/atomic_file_write.hpp, called from this unit
  * alone; the parent is acquired through the walker's confinement (no link or reparse point at any component).

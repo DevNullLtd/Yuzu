@@ -295,12 +295,13 @@ or directory. Its deadline is `file_write_deadline(bytes)`: `kFileWriteBaseDeadl
 `kFileWriteFloorBytesPerSecond` (4 MiB/s). One deadline covers the open of the parent directory (no link or
 reparse point followed at any component; no refused mount on Linux and macOS, a fixed local volume on Windows),
 the stamp checks, the writes, the flush and the rename. A second write while one is in flight answers `Busy` at
-once. The worker writes no chunk and renames nothing at or after its stop point, three quarters of the deadline
-(an append reads it once, before its first byte; a temporary entry before its create), so a caller that stopped
-waiting is not followed by a commit. After `TimedOut`, a replaced or newly created target holds either the
-complete old content or the complete new content, and which is not known; an append may have added part of the
-bytes, and a temporary entry may remain. `Busy`, `Abandoned` and `Rejected` started no write. The caller's content
-caps bound the bytes.
+once. The worker starts no chunk and no rename at or after its stop point, three quarters of the deadline. Two
+operations read the stop point once instead: an append before its first byte, so its later chunks can be written
+after the caller stopped waiting, and a temporary entry before its create. After `TimedOut`, a replaced target
+holds either the complete old content or the complete new content, and which is not known. A newly created target
+is written at its own name: part of it can be there while the worker is blocked, and it is absent or complete once
+the worker ends. An append may have added some or all of the bytes or may still add them, and a temporary entry
+may remain. `Busy`, `Abandoned` and `Rejected` started no write. The caller's content caps bound the bytes.
 
 `yuzu::agent::read_efi_variable` (`agents/core/include/yuzu/agent/efi_variable_read.hpp`, `kEfiVariableDeadline` 5000 ms,
 `g_efi_slot`) bounds one read of one UEFI firmware variable of a closed set of six (`PK`, `KEK`, `db`, `dbx`,
