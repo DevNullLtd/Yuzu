@@ -1,0 +1,179 @@
+/**
+ * processes_filters.hpp -- the filters of the processes plugin's listing actions: parsing the
+ * parameters and judging one process against them. Pure: no OS call and no clock, unit-tested on
+ * every OS.
+ *
+ * A verdict has three values. `unevaluated` is a process a set filter could not be checked against
+ * (the column it needs was not read); it is neither a match nor a non-match, and the action counts
+ * it instead of writing or silently dropping the row.
+ */
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+#include <account_names.hpp> // parse_uid_text, parse_sid_text
+
+namespace yuzu::processes {
+
+/// Every filter parameter, and the ones each action takes.
+inline constexpr std::array<std::string_view, 6> kFilterKeys{"pid",  "name",   "user",
+                                                             "path", "sha256", "min_age"};
+inline constexpr std::array<std::string_view, 2> kListFilters{"pid", "name"};
+inline constexpr std::array<std::string_view, 1> kQueryFilters{"name"};
+inline constexpr std::array<std::string_view, 4> kHashedFilters{"pid", "name", "path", "sha256"};
+inline constexpr std::array<std::string_view, 4> kDetailFilters{"pid", "name", "user", "min_age"};
+
+[[nodiscard]] inline std::string ascii_lower(std::string_view text) {
+    std::string out{text};
+    for (char& c : out)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+/// The set filters. `name`, `path` and `sha256` are held lower-case; `user` as given.
+struct Filters {
+    std::optional<std::uint32_t> pid;
+    std::optional<std::string> name, user, path, sha256;
+    std::optional<std::uint64_t> min_age; ///< whole seconds
+};
+
+/// The filters in the parameters, or the one output row that refuses them: a filter the action does
+/// not take is `error|filter_not_supported|<key>`, a value that does not parse
+/// `error|filter_invalid|<key>`. `get(key)` returns the parameter's value; an empty value is unset.
+template <typename Get>
+[[nodiscard]] std::expected<Filters, std::string>
+parse_filters(const Get& get, std::span<const std::string_view> taken) {
+    for (const std::string_view key : kFilterKeys)
+        if (!std::string_view{get(key)}.empty() &&
+            std::find(taken.begin(), taken.end(), key) == taken.end())
+            return std::unexpected("error|filter_not_supported|" + std::string{key});
+    const auto invalid = [](std::string_view key) {
+        return std::unexpected("error|filter_invalid|" + std::string{key});
+    };
+    const auto whole_number = [](std::string_view text, auto& value) {
+        const char* const last = text.data() + text.size();
+        const auto [end, error] = std::from_chars(text.data(), last, value);
+        return error == std::errc{} && end == last;
+    };
+    Filters out;
+    if (const std::string_view text{get("pid")}; !text.empty()) {
+        std::uint32_t pid = 0;
+        if (!whole_number(text, pid))
+            return invalid("pid");
+        out.pid = pid;
+    }
+    if (const std::string_view text{get("min_age")}; !text.empty()) {
+        std::uint64_t seconds = 0;
+        if (!whole_number(text, seconds))
+            return invalid("min_age");
+        out.min_age = seconds;
+    }
+    if (const std::string_view text{get("sha256")}; !text.empty()) {
+        if (text.size() != 64 || !std::all_of(text.begin(), text.end(), [](unsigned char c) {
+                return std::isxdigit(c) != 0;
+            }))
+            return invalid("sha256");
+        out.sha256 = ascii_lower(text);
+    }
+    if (const std::string_view text{get("name")}; !text.empty())
+        out.name = ascii_lower(text);
+    if (const std::string_view text{get("path")}; !text.empty())
+        out.path = ascii_lower(text);
+    if (const std::string_view text{get("user")}; !text.empty())
+        out.user = std::string{text};
+    return out;
+}
+
+/// Ordered so that the verdict of several filters is the largest of theirs.
+enum class FilterVerdict { yes, unevaluated, no };
+
+/// How an account name is compared: exactly, or without case and also by the part after the
+/// domain.
+enum class NameRule { posix, windows };
+
+#if defined(_WIN32)
+inline constexpr NameRule kHostNameRule = NameRule::windows;
+#else
+inline constexpr NameRule kHostNameRule = NameRule::posix;
+#endif
+
+/// What was read of one process. An unset member was not read.
+struct Subject {
+    std::uint32_t pid{0};
+    std::optional<std::string_view> name, owner_id, owner_name, path, sha256;
+    bool owner_unnamed{false}; ///< the OS answered that no account has owner_id
+    std::optional<std::uint64_t> age_seconds;
+};
+
+namespace detail {
+
+inline FilterVerdict verdict_of(bool matched) {
+    return matched ? FilterVerdict::yes : FilterVerdict::no;
+}
+
+inline FilterVerdict contains(const std::optional<std::string_view>& text,
+                              const std::string& needle_lower) {
+    if (!text)
+        return FilterVerdict::unevaluated;
+    return verdict_of(ascii_lower(*text).find(needle_lower) != std::string::npos);
+}
+
+inline FilterVerdict owner_is(const std::string& user, const Subject& subject, NameRule rule) {
+    if (!subject.owner_id)
+        return FilterVerdict::unevaluated;
+    if (*subject.owner_id == user)
+        return FilterVerdict::yes;
+    // A filter that is itself an id is settled by the id: no name is needed.
+    const bool filter_is_id = rule == NameRule::windows
+                                  ? yuzu::shared::parse_sid_text(user).has_value()
+                                  : yuzu::shared::parse_uid_text(user).has_value();
+    if (filter_is_id || subject.owner_unnamed)
+        return FilterVerdict::no;
+    if (!subject.owner_name)
+        return FilterVerdict::unevaluated;
+    if (rule == NameRule::posix)
+        return verdict_of(*subject.owner_name == user);
+    const std::string wanted = ascii_lower(user);
+    const std::string name = ascii_lower(*subject.owner_name);
+    const std::size_t slash = name.find_last_of('\\');
+    return verdict_of(name == wanted ||
+                      (slash != std::string::npos && name.substr(slash + 1) == wanted));
+}
+
+} // namespace detail
+
+/// One process against every set filter. A `no` from any filter is the answer; otherwise one
+/// filter that could not be checked makes it `unevaluated`.
+[[nodiscard]] inline FilterVerdict matches(const Filters& filters, const Subject& subject,
+                                           NameRule rule = kHostNameRule) {
+    FilterVerdict out = FilterVerdict::yes;
+    const auto add = [&out](FilterVerdict one) { out = std::max(out, one); };
+    if (filters.pid)
+        add(detail::verdict_of(subject.pid == *filters.pid));
+    if (filters.name)
+        add(detail::contains(subject.name, *filters.name));
+    if (filters.path)
+        add(detail::contains(subject.path, *filters.path));
+    if (filters.sha256)
+        add(subject.sha256 ? detail::verdict_of(ascii_lower(*subject.sha256) == *filters.sha256)
+                           : FilterVerdict::unevaluated);
+    if (filters.user)
+        add(detail::owner_is(*filters.user, subject, rule));
+    if (filters.min_age)
+        add(subject.age_seconds ? detail::verdict_of(*subject.age_seconds >= *filters.min_age)
+                                : FilterVerdict::unevaluated);
+    return out;
+}
+
+} // namespace yuzu::processes

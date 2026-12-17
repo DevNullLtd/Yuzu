@@ -1,0 +1,167 @@
+/**
+ * test_processes_filters.cpp -- the listing filters of the processes plugin
+ * (processes_filters.hpp): parsing, and one process against them.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <processes_filters.hpp>
+
+#include <map>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace pf = yuzu::processes;
+using V = pf::FilterVerdict;
+
+namespace {
+
+using Params = std::map<std::string, std::string, std::less<>>;
+
+auto parse(const Params& params, std::span<const std::string_view> taken) {
+    return pf::parse_filters(
+        [&params](std::string_view key) -> std::string_view {
+            const auto found = params.find(key);
+            return found == params.end() ? std::string_view{} : std::string_view{found->second};
+        },
+        taken);
+}
+
+/// The filters of parameters that parse, over every key.
+pf::Filters filters(const Params& params) {
+    const auto parsed = parse(params, pf::kFilterKeys);
+    REQUIRE(parsed.has_value());
+    return *parsed;
+}
+
+const std::string kDigest(64, 'a');
+
+pf::Subject shell() {
+    pf::Subject s;
+    s.pid = 4321;
+    s.name = "BashHelper";
+    s.owner_id = "1001";
+    s.owner_name = "alice";
+    s.path = "/Usr/Bin/bash";
+    s.sha256 = kDigest;
+    s.age_seconds = 60;
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("processes filters: no filter parameter matches every process", "[processes][agent]") {
+    const auto none = filters({});
+    CHECK(pf::matches(none, shell()) == V::yes);
+    CHECK(pf::matches(none, pf::Subject{}) == V::yes);
+    CHECK(pf::matches(filters({{"pid", ""}, {"user", ""}}), pf::Subject{}) == V::yes);
+}
+
+TEST_CASE("processes filters: an action refuses the keys it does not take", "[processes][agent]") {
+    const auto refusal = [](std::span<const std::string_view> taken, const char* key,
+                            const char* value) {
+        const auto parsed = parse({{key, value}}, taken);
+        return parsed ? std::string{} : parsed.error();
+    };
+    for (const char* key : {"user", "path", "sha256", "min_age"})
+        CHECK(refusal(pf::kListFilters, key, "1") ==
+              std::string{"error|filter_not_supported|"} + key);
+    for (const char* key : {"pid", "user", "path", "sha256", "min_age"})
+        CHECK(refusal(pf::kQueryFilters, key, "1") ==
+              std::string{"error|filter_not_supported|"} + key);
+    for (const char* key : {"user", "min_age"})
+        CHECK(refusal(pf::kHashedFilters, key, "1") ==
+              std::string{"error|filter_not_supported|"} + key);
+    for (const char* key : {"path", "sha256"})
+        CHECK(refusal(pf::kDetailFilters, key, "1") ==
+              std::string{"error|filter_not_supported|"} + key);
+    CHECK(refusal(pf::kListFilters, "name", "x").empty());
+    CHECK(refusal(pf::kDetailFilters, "user", "x").empty());
+    // A refused key is named even beside a value that would not parse.
+    CHECK(parse({{"pid", "x"}, {"sha256", "x"}}, pf::kListFilters).error() ==
+          "error|filter_not_supported|sha256");
+}
+
+TEST_CASE("processes filters: a value that does not parse names its key", "[processes][agent]") {
+    const auto error = [](const char* key, std::string value) {
+        const auto parsed = parse({{key, std::move(value)}}, pf::kFilterKeys);
+        return parsed ? std::string{} : parsed.error();
+    };
+    for (const char* pid : {"x", "-1", "12a", " 12", "4294967296"})
+        CHECK(error("pid", pid) == "error|filter_invalid|pid");
+    for (const std::string& digest :
+         {std::string(63, 'a'), std::string(65, 'a'), std::string(63, 'a') + "g"})
+        CHECK(error("sha256", digest) == "error|filter_invalid|sha256");
+    for (const char* age : {"-1", "soon", "1.5", "60s"})
+        CHECK(error("min_age", age) == "error|filter_invalid|min_age");
+    CHECK(error("pid", "4294967295").empty());
+    CHECK(error("sha256", std::string(64, 'F')).empty());
+    CHECK(error("min_age", "0").empty());
+}
+
+TEST_CASE("processes filters: pid is exact, name and path are substrings without case",
+          "[processes][agent]") {
+    CHECK(pf::matches(filters({{"pid", "4321"}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"pid", "432"}}), shell()) == V::no);
+    CHECK(pf::matches(filters({{"name", "shhel"}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"name", "zsh"}}), shell()) == V::no);
+    CHECK(pf::matches(filters({{"path", "USR/bin"}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"path", "/opt"}}), shell()) == V::no);
+    CHECK(pf::matches(filters({{"sha256", std::string(64, 'A')}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"sha256", std::string(64, 'b')}}), shell()) == V::no);
+}
+
+TEST_CASE("processes filters: user is the owner id or the account name", "[processes][agent]") {
+    using R = pf::NameRule;
+    const auto posix = [](const char* user, const pf::Subject& s) {
+        return pf::matches(filters({{"user", user}}), s, R::posix);
+    };
+    CHECK(posix("1001", shell()) == V::yes);
+    CHECK(posix("alice", shell()) == V::yes);
+    CHECK(posix("Alice", shell()) == V::no);
+    CHECK(posix("bob", shell()) == V::no);
+
+    pf::Subject windows = shell();
+    windows.owner_id = "S-1-5-21-1-2-3-1001";
+    windows.owner_name = "DESK\\Alice";
+    const auto win = [&windows](const char* user) {
+        return pf::matches(filters({{"user", user}}), windows, R::windows);
+    };
+    CHECK(win("S-1-5-21-1-2-3-1001") == V::yes);
+    CHECK(win("desk\\alice") == V::yes);
+    CHECK(win("alice") == V::yes);
+    CHECK(win("desk") == V::no);
+    CHECK(win("S-1-5-18") == V::no);
+}
+
+TEST_CASE("processes filters: a column that was not read is unevaluated", "[processes][agent]") {
+    pf::Subject bare;
+    bare.pid = 7;
+    for (const Params& params : {Params{{"name", "x"}}, Params{{"path", "x"}},
+                                 Params{{"sha256", kDigest}}, Params{{"user", "alice"}},
+                                 Params{{"min_age", "1"}}})
+        CHECK(pf::matches(filters(params), bare) == V::unevaluated);
+    // A no from another filter settles it.
+    CHECK(pf::matches(filters({{"pid", "8"}, {"user", "alice"}}), bare) == V::no);
+
+    // The owner is known and its name is not: a name filter waits for it, an id filter does not.
+    pf::Subject unnamed = shell();
+    unnamed.owner_name.reset();
+    CHECK(pf::matches(filters({{"user", "alice"}}), unnamed, pf::NameRule::posix) ==
+          V::unevaluated);
+    CHECK(pf::matches(filters({{"user", "1001"}}), unnamed, pf::NameRule::posix) == V::yes);
+    CHECK(pf::matches(filters({{"user", "1002"}}), unnamed, pf::NameRule::posix) == V::no);
+    unnamed.owner_unnamed = true; // the OS answered that the id has no name
+    CHECK(pf::matches(filters({{"user", "alice"}}), unnamed, pf::NameRule::posix) == V::no);
+}
+
+TEST_CASE("processes filters: min_age includes its boundary second", "[processes][agent]") {
+    CHECK(pf::matches(filters({{"min_age", "59"}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"min_age", "60"}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"min_age", "61"}}), shell()) == V::no);
+    // The answer is a function of its arguments alone.
+    const auto f = filters({{"min_age", "60"}, {"name", "bash"}});
+    CHECK(pf::matches(f, shell()) == pf::matches(f, shell()));
+}
+
