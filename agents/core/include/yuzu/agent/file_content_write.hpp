@@ -53,7 +53,6 @@ struct FileWriteRequest {
     std::string bytes{};
     std::optional<yuzu::shared::fs_read::FileStamp> expect{}; ///< replace: the stamp the target must still carry
     std::vector<std::string> refused_mounts{};                ///< POSIX: never opened or looked under
-    bool carry_mode{true};                                    ///< replace: keep the target's mode (Windows: DACL)
     bool create{true};     ///< replace, create_exclusive: whether an absent target may be created
     bool newline{false};   ///< append: a '\n' first when the target does not end a line
     std::string prefix{};  ///< temp ops: the caller's part of the name, before the random part

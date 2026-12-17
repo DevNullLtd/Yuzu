@@ -970,8 +970,6 @@ struct Original {
     }
     if (done.warnings && done.warnings->dir_fsync_failed)
         ctx.write_output("warning|dir_fsync_failed");
-    if (done.warnings && done.warnings->mode_reassert_failed)
-        ctx.write_output("warning|mode_reassert_failed");
     return true;
 }
 

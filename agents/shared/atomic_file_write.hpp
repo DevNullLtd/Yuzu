@@ -200,8 +200,7 @@ struct HeldWriteOptions {
     /// Replace only: the stamp the leaf must still carry, compared before the temp is created and
     /// again before the rename.
     std::optional<fs_read::FileStamp> expect{};
-    bool create{true};     ///< without `expect`: whether an absent leaf may be created
-    bool carry_mode{true}; ///< an existing leaf's rwx bits go onto the file that replaces it
+    bool create{true}; ///< without `expect`: whether an absent leaf may be created
     std::chrono::steady_clock::time_point stop_at{std::chrono::steady_clock::time_point::max()};
     const PosixFdOps* fd_ops{nullptr}; ///< TEST SEAM; nullptr = real syscalls
 #ifdef _WIN32
@@ -591,9 +590,11 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
 } // namespace detail
 
 /// Atomically replace, or create, `leaf` in the held directory `parent`: an exclusive temp beside
-/// it, the bytes in chunks, the mode carry-over, a flush, the rename, a flush of the directory.
-/// Every failure up to and including the rename leaves the old file whole and no temp. After the
-/// rename the answer is `written`, a hardening step that failed being its warning.
+/// it, the bytes in chunks, a flush, the rename, a flush of the directory. A temp that replaces a
+/// file is created owner-only and given that file's rwx bits before its first byte; bits that
+/// cannot be set fail the write. Every failure up to and including the rename leaves the old file
+/// whole and no temp. After the rename the answer is `written`, a directory flush that failed
+/// being its warning.
 [[nodiscard]] inline HeldWrite write_file_atomic_at(int parent, const std::string& leaf,
                                                     std::string_view bytes,
                                                     const HeldWriteOptions& opts = {}) {
@@ -611,14 +612,14 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
     const std::string tmp = leaf + ".tmp." + detail::temp_suffix();
     std::optional<WriteWarning> warning;
     const int raw = ops.openat(parent, tmp.c_str(),
-                               O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0666);
+                               O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW,
+                               present ? 0600 : 0666);
     if (raw < 0)
         return {.outcome = detail::outcome_of_errno(errno)};
     detail::FdOwner file(ops, raw);
     detail::EntryGuard temp(ops, parent, tmp);
-    // Before the first byte, so the new file is never wider than the one it replaces.
-    if (present && opts.carry_mode && ops.fchmod(file.get(), st.st_mode & 0777) != 0)
-        warning.emplace().mode_reassert_failed = true;
+    if (present && ops.fchmod(file.get(), st.st_mode & 0777) != 0)
+        return {.outcome = detail::outcome_of_errno(errno)};
     std::uint64_t done = 0;
     if (const auto o = detail::write_chunks(ops, file.get(), bytes, opts.stop_at, done);
         o != WriteOutcome::written)
@@ -877,7 +878,8 @@ private:
 } // namespace detail
 
 /// The Windows leg of write_file_atomic_at: `parent` is a held directory HANDLE; the temp is
-/// created, written, flushed and renamed relative to it. The POSIX leg's outcomes and stop point.
+/// created, written, flushed and renamed relative to it, shared with no other open, and given the
+/// DACL of the file it replaces before its first byte. The POSIX leg's outcomes and stop point.
 [[nodiscard]] inline HeldWrite write_file_atomic_at(void* parent, const std::string& leaf,
                                                     std::string_view bytes,
                                                     const HeldWriteOptions& opts = {}) {
@@ -894,17 +896,15 @@ private:
     const std::string suffix = detail::temp_suffix();
     const std::wstring tmp = *name + L".tmp." + std::wstring(suffix.begin(), suffix.end());
     const auto created = yuzu::win::open_in_dir(
-        parent, tmp, FILE_GENERIC_WRITE | DELETE | WRITE_DAC | SYNCHRONIZE, FILE_SHARE_READ,
+        parent, tmp, FILE_GENERIC_WRITE | DELETE | WRITE_DAC | SYNCHRONIZE, 0,
         nt::kFileCreate, nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
     if (created.status != yuzu::win::NoReparseOpen::ok)
         return {.outcome = detail::outcome_of_status(created.nt_status)};
     const HANDLE file = created.file.get();
     detail::DeleteGuard temp(file);
     std::optional<WriteWarning> warning;
-    // Before the first byte, so the new file is never wider than the one it replaces.
-    if (old.get() != INVALID_HANDLE_VALUE && opts.carry_mode &&
-        !detail::carry_dacl(parent, *name, file))
-        warning.emplace().mode_reassert_failed = true;
+    if (old.get() != INVALID_HANDLE_VALUE && !detail::carry_dacl(parent, *name, file))
+        return {.outcome = WriteOutcome::io};
     std::uint64_t done = 0;
     if (const auto o = detail::write_chunks(file, bytes, opts.stop_at, done);
         o != WriteOutcome::written)
@@ -920,7 +920,7 @@ private:
         return {.outcome = detail::outcome_of_status(s)};
     temp.dismiss();
     if (!FlushFileBuffers(file)) // the renamed file's own metadata
-        warning = WriteWarning{{}, warning && warning->mode_reassert_failed, true};
+        warning.emplace().dir_fsync_failed = true;
     return {.outcome = WriteOutcome::written,
             .bytes_written = bytes.size(),
             .size = bytes.size(),

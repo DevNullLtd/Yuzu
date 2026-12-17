@@ -134,17 +134,46 @@ TEST_CASE("WriteAt: a failure before or at the rename keeps the old file and lea
         };
         want = WriteOutcome::permission_denied;
     }
+    SECTION("mode carry-over") {
+        ops.fchmod = [](int, mode_t) {
+            errno = EPERM;
+            return -1;
+        };
+        ops.write = [](int, const void*, std::size_t) -> ssize_t {
+            FAIL_CHECK("no byte is written to a temp that does not carry the mode");
+            return -1;
+        };
+        want = WriteOutcome::permission_denied;
+    }
     const Held held;
     CHECK(write_file_atomic_at(held.dir.fd(), "t", "NEW", {.fd_ops = &ops}).outcome == want);
     CHECK(held.get("t") == "ORIGINAL");
     CHECK(held.entries() == 1);
 }
 
-TEST_CASE("WriteAt: a hardening failure around a completed rename is a warning",
+TEST_CASE("WriteAt: the temp of a replacement is created owner-only, that of a new file under the umask",
+          "[filesystem][write_at]") {
+    PosixFdOps ops;
+    ops.openat = [](int d, const char* n, int f, mode_t m) {
+        if ((f & O_CREAT) != 0)
+            g_calls = static_cast<int>(m);
+        return ::openat(d, n, f, m);
+    };
+    const Held held;
+    REQUIRE(::chmod((held.td.path / "t").c_str(), 0644) == 0);
+    CHECK(write_file_atomic_at(held.dir.fd(), "t", "NEW", {.fd_ops = &ops}).outcome == WriteOutcome::written);
+    CHECK(g_calls == 0600);
+    struct stat st{};
+    REQUIRE(::stat((held.td.path / "t").c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0644);
+    CHECK(write_file_atomic_at(held.dir.fd(), "new", "NEW", {.fd_ops = &ops}).outcome == WriteOutcome::written);
+    CHECK(g_calls == 0666);
+}
+
+TEST_CASE("WriteAt: a directory flush that fails after a completed rename is a warning",
           "[filesystem][write_at]") {
     PosixFdOps ops;
     g_calls = 0;
-    bool mode = false;
     SECTION("directory re-open") {
         ops.openat = [](int d, const char* n, int f, mode_t m) {
             if (std::string_view{n} == ".") {
@@ -163,19 +192,11 @@ TEST_CASE("WriteAt: a hardening failure around a completed rename is a warning",
             return ++g_calls == 2 ? (errno = EIO, -1) : rc;
         };
     }
-    SECTION("mode carry-over") {
-        ops.fchmod = [](int, mode_t) {
-            errno = EPERM;
-            return -1;
-        };
-        mode = true;
-    }
     const Held held;
     const auto got = write_file_atomic_at(held.dir.fd(), "t", "NEW", {.fd_ops = &ops});
     CHECK(got.outcome == WriteOutcome::written);
     REQUIRE(got.warning.has_value());
-    CHECK(got.warning->mode_reassert_failed == mode);
-    CHECK(got.warning->dir_fsync_failed == !mode);
+    CHECK(got.warning->dir_fsync_failed);
     CHECK(held.get("t") == "NEW");
     CHECK(held.entries() == 1);
 }

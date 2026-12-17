@@ -205,7 +205,7 @@ using Held = yuzu::shared::ScopedFile;
 
     const auto parent = native(*held);
     sh::HeldWriteOptions opts{
-        .expect = q.expect, .create = q.create, .carry_mode = q.carry_mode, .stop_at = stop_at};
+        .expect = q.expect, .create = q.create, .stop_at = stop_at};
 #if defined(_WIN32)
     opts.stamp = &fsw::content_stamp;
 #endif
