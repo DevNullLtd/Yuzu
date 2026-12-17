@@ -81,8 +81,8 @@ class PgPool;
 
 /// The four-eyes flag names and environment spellings. They live here, not in
 /// `server_four_eyes_options.hpp`, because the boot refusal message (`four_eyes_state.cpp`, in
-/// `yuzu_server_core`) names them and that header includes CLI11: a library TU that includes
-/// CLI11 references its compiled symbols, which `yuzu_server_core` does not link (#10612 review).
+/// `yuzu_server_core`) names them and that header includes CLI11: a source file in that library
+/// that includes CLI11 references its compiled symbols, which `yuzu_server_core` does not link.
 inline constexpr std::string_view kFourEyesMandatoryFlag = "--four-eyes-mandatory";
 inline constexpr std::string_view kFourEyesMandatoryEnv{"YUZU_FOUR_EYES_MANDATORY"};
 inline constexpr std::string_view kFourEyesAcknowledgeDisableFlag =

@@ -2,7 +2,8 @@
  * test_four_eyes_state.cpp - four-eyes P1 (ADR-1009 ruling (c)): the durable four-eyes state.
  *
  * Pure: the boot rule (`decide_four_eyes_boot`), the enforcing rule with its 180 s stale bound
- * (`decide_four_eyes_mode`), and the flag names/defaults (server_four_eyes_options.hpp).
+ * (`decide_four_eyes_mode`), and the flag names (four_eyes_state.hpp) and defaults
+ * (server_four_eyes_options.hpp).
  * Postgres (YUZU_REQUIRE_PG_DB, real database): every transition and refusal the plan lists,
  * against the real approval schema (migration v5) and the real audit store.
  */
