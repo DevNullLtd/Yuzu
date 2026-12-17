@@ -7,7 +7,8 @@ Pinned in source text:
   * the processes plugin names no account lookup and neither reader's test seam;
   * the exported read_account_names takes the ids and a deadline: no default argument, no
     std::function and no overload (ADR-3008 D5);
-  * the lookup TU makes one bounded read, on its own slot, with the caller's deadline; each OS call
+  * the lookup TU makes one bounded read, on its own slot, with the caller's deadline and a time
+    budget counted from the call with that deadline; each OS call
     is given its own buffer and that buffer's size; a passwd lookup is made once per id, with a
     buffer at its ceiling; no SID is parsed by the OS.
 
@@ -34,7 +35,7 @@ PUBLIC = "agents/core/include/yuzu/agent/account_name_read.hpp"
 SIGNATURE = re.compile(
     r"\bYUZU_EXPORT\s+AccountNameRead\s+read_account_names\s*\(\s*const\s+std::vector<std::string>&"
     r"\s*ids\s*,\s*std::chrono::milliseconds\s+deadline\s*\)\s*;")
-BY_ID = re.compile(r"\b(LookupAccountSid\w*|getpwuid_r)\b")
+BY_ID = re.compile(r"\b(LookupAccountSid\w*|getpwuid\w*)\b")
 # The code uses allowed per file; comments and string literals are not counted.
 FROZEN = {
     TU: {"LookupAccountSidW": 1, "getpwuid_r": 1},
@@ -50,6 +51,12 @@ PINS = {
     "one bounded read, its own slot, the caller's deadline":
         r"\brun_bounded_read\s*<\s*AccountNameRead\s*>\s*\(\s*g_account_name_slot\s*,\s*deadline\s*,",
     "one slot": r"\bSingleFlightSlot\s*&\s*g_account_name_slot\s*=",
+    "the time budget is asked with the caller's deadline":
+        r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,",
+    "the OS lookup runs with the caller's deadline, the budget counted from the call":
+        r"const\s+auto\s+started\s*=\s*std::chrono::steady_clock::now\s*\(\s*\)\s*;[\s\S]{0,200}?"
+        r"return\s+run\s*\(\s*std::move\(\*owned\)\s*,\s*deadline\s*,\s*look_up\s*,\s*"
+        r"\[\s*started\s*,\s*deadline\s*\]",
     "getpwuid_r and its buffer":
         r"::getpwuid_r\s*\(\s*uid\s*,\s*&entry\s*,\s*buffer\.data\(\)\s*,\s*buffer\.size\(\)\s*,"
         r"\s*&found\s*\)",
@@ -138,6 +145,8 @@ def self_check(files: dict[str, str]) -> list[str]:
          added("agents/core/src/process_enum.cpp", "void f() { getpwuid_r(0,0,0,0,0); }"),
          "account lookups by id"),
         ("a lookup in the plugin", added(plugin, "void f() { getpwuid(0); }"), "names getpwuid"),
+        ("a lookup without a buffer in another core file", added(other, "void f() { ::getpwuid(0); }"),
+         "account lookups by id"),
         ("a name lookup in a plugin header", added(PLUGIN + "src/x.hpp", "auto p = LookupAccountNameW;"),
          "names LookupAccountNameW"),
         ("the account seam in the plugin", added(plugin, "auto p = read_account_names_for_test;"),
@@ -152,6 +161,23 @@ def self_check(files: dict[str, str]) -> list[str]:
          "one slot"),
         ("a second bounded read", added(TU, "auto x = run_bounded_read<int>(s, d, w, f);"),
          "a second bounded read"),
+        ("a halved time budget",
+         swapped(TU, "time_budget_spent(started, deadline,", "time_budget_spent(started, deadline / 2,"),
+         "asked with the caller's deadline"),
+        ("the budget arguments swapped",
+         swapped(TU, "time_budget_spent(started, deadline,", "time_budget_spent(deadline, started,"),
+         "asked with the caller's deadline"),
+        ("a second budget check", added(TU, "bool x = time_budget_spent(started, deadline, now);"),
+         "asked with the caller's deadline"),
+        ("the budget not counted from the call",
+         swapped(TU, "const auto started = std::chrono::steady_clock::now();", "const auto started = epoch();"),
+         "the budget counted from the call"),
+        ("a halved deadline for the driver",
+         swapped(TU, "std::move(*owned), deadline, look_up", "std::move(*owned), deadline / 2, look_up"),
+         "the budget counted from the call"),
+        ("another lookup for the production read",
+         swapped(TU, "deadline, look_up, [started", "deadline, other_lookup, [started"),
+         "the OS lookup runs"),
         ("another size for the passwd buffer", swapped(TU, "buffer.size(), &found", "4096, &found"),
          "getpwuid_r and its buffer"),
         ("a higher passwd ceiling", swapped(TU, "64 * 1024;", "64 * 1024 * 1024;"),

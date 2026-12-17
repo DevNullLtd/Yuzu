@@ -13,7 +13,8 @@ The reader looks at EVERY process on the host, so what it may do is pinned in so
   * Linux: /proc is walked through enumerate_proc_pids and read through the no-follow, descriptor
     relative route; no exe, cmdline, environ, maps or mem;
   * the core TU calls no Nt*/Zw* function and reads one sysctl by name (whether the agent runs
-    translated), and makes one bounded read, on its own slot, with the caller's deadline;
+    translated), and makes one bounded read, on its own slot, with the caller's deadline and a time
+    budget counted from the call with that deadline;
   * the public header includes exactly the four headers named here and keeps std::function, default
     arguments and test seams out;
   * neither agent core nor the shared headers include a plugin header;
@@ -63,7 +64,7 @@ BANS = re.compile(
     r"DuplicateHandle|ReadProcessMemory|VirtualQueryEx|OpenThread|CreateRemoteThread\w*|"
     r"TerminateProcess|QueryFullProcessImageName\w*|GetProcessImageFileName\w*|"
     r"GetModuleFileNameEx\w*|CreateFile\w*|K32\w+|EnumProcess\w*|"
-    r"LookupAccountSid\w*|LookupAccountName\w*|LsaLookup\w*|ConvertSidToStringSid\w*|"
+    r"LookupAccountSid\w*|LookupAccountName\w*|LsaLookup\w*|ConvertSidToStringSid\w*|getpwuid\w*|"
     r"NtQueryInformationToken|ZwQueryInformationToken|RtlConvertSidToUnicodeString|"
     r"GetCurrent\w*Token|OpenThreadToken|SetThreadToken|Impersonate\w+|"
     r"task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
@@ -128,6 +129,11 @@ BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
 BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*ProcessDetailRead\s*>\s*\(\s*"
                                r"g_process_detail_slot\s*,\s*deadline\s*,")
 SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_process_detail_slot\s*=")
+# The time budget starts at the call, on the calling thread, and is asked with the unscaled deadline.
+TIME_BUDGET_CALL = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,")
+BUDGET_STARTED_AT_CALL = re.compile(
+    r"const\s+auto\s+started\s*=\s*std::chrono::steady_clock::now\s*\(\s*\)\s*;\s*"
+    r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*started\s*,\s*deadline\s*\]")
 PLUGINS = "agents/plugins"
 PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".cc", ".mm", ".m"}
 READER = re.compile(r"\bread_process_details\b|\bprocess_detail_read\.hpp\b")
@@ -240,6 +246,12 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
     if len(SLOT_DEFINITION.findall(ident)) != 1:
         out.append(f"{TU}: g_process_detail_slot is not defined exactly once")
+    if len(TIME_BUDGET_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: time_budget_spent(started, deadline, ...) must be asked exactly once, "
+                   "with the caller's deadline")
+    if len(BUDGET_STARTED_AT_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: the time budget is not counted from the call: `started` must be read from "
+                   "steady_clock::now() in read_process_details straight before `return run(deadline, ...)`")
     for needed in NEEDED:
         if not re.search(rf"\b{needed}\b", ident):
             out.append(f"{TU}: does not contain {needed}: the gate would pass vacuously")
@@ -384,6 +396,22 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
          swap("g_process_detail_slot, deadline,", "g_other_slot, deadline,"), "one bounded read"),
         ("a second slot definition",
          add("SingleFlightSlot& g_process_detail_slot = other;"), "defined exactly once"),
+        ("a halved time budget",
+         swap("time_budget_spent(started, deadline,", "time_budget_spent(started, deadline / 2,"),
+         "asked exactly once"),
+        ("the budget arguments swapped",
+         swap("time_budget_spent(started, deadline,", "time_budget_spent(deadline, started,"),
+         "asked exactly once"),
+        ("a second budget check", add("bool x = time_budget_spent(started, deadline, now);"),
+         "asked exactly once"),
+        ("the budget started inside the worker",
+         swap("const auto started = std::chrono::steady_clock::now();\n    return run(deadline, "
+              "[started, deadline] {",
+              "return run(deadline, [deadline] {\n        const auto started = "
+              "std::chrono::steady_clock::now();"), "not counted from the call"),
+        ("a halved deadline for the driver",
+         swap("return run(deadline, [started", "return run(deadline / 2, [started"),
+         "not counted from the call"),
     ]
     tu_mutants += [(f"core TU names {n}", add(f"{n}(x);"), f"names {n}") for n in (
         "NtReadVirtualMemory", "ZwReadVirtualMemory", "sysctl", "sysctlbyname", "KERN_PROCARGS2")]
@@ -396,7 +424,7 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         "task_inspect_for_pid", "task_name_for_pid", "processor_set_tasks", "task_threads",
         "task_info", "mach_vm_read", "vm_region", "ptrace", "proc_pidpath", "proc_regionfilename",
         "proc_pidfdinfo", "proc_fd", "proc_fdtype", "pbi_nfiles", "LookupAccountSidW",
-        "LookupAccountNameW", "LsaLookupSids2", "ConvertSidToStringSidW", "OpenThreadToken",
+        "LookupAccountNameW", "getpwuid", "getpwuid_r", "LsaLookupSids2", "ConvertSidToStringSidW", "OpenThreadToken",
         "NtQueryInformationToken", "ZwQueryInformationToken", "RtlConvertSidToUnicodeString",
         "SetThreadToken", "ImpersonateLoggedOnUser")]
 
