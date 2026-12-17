@@ -6,7 +6,19 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#if defined(_WIN32)
+#include <cstddef> // first: mingw's libstdc++ defines NOMINMAX itself
+// Undefined, so the check below does not depend on what the build passes.
+#undef WIN32_LEAN_AND_MEAN
+#undef NOMINMAX
+#endif
+
 #include <process_detail_win.hpp>
+
+// The header defines both for its own includes only. Removing either of its #undefs stops here.
+#if defined(_WIN32) && (defined(WIN32_LEAN_AND_MEAN) || defined(NOMINMAX))
+#error "process_detail_win.hpp left WIN32_LEAN_AND_MEAN or NOMINMAX defined for its includer"
+#endif
 
 #include <algorithm>
 #include <array>
