@@ -128,6 +128,7 @@ yuzu::shared::fs_read::Chunk stuck_chunk(const std::string&, std::uint64_t, std:
 std::atomic<std::uint64_t> g_fed_size{0};
 
 yuzu::shared::fs_read::Chunk fed_chunk(const std::string&, std::uint64_t offset, std::size_t max_bytes) {
+    ++g_chunk_calls;
     constexpr std::uint64_t kMiB = 1 << 20;
     const std::uint64_t size = g_fed_size;
     const auto n = static_cast<std::size_t>((std::min<std::uint64_t>)(max_bytes, offset < size ? size - offset : 0));
@@ -157,6 +158,20 @@ yuzu::agent::FileWrite stuck_write(const yuzu::agent::FileWriteRequest& request,
                                    std::chrono::steady_clock::time_point stop_at) {
     g_write_gate.wait();
     return counted_write(request, stop_at);
+}
+
+// The operation the write seam was handed last, and the answer it gives.
+yuzu::agent::FileWriteOp g_write_op{};
+yuzu::shared::WriteOutcome g_write_outcome{};
+
+yuzu::agent::FileWrite answering_write(const yuzu::agent::FileWriteRequest& request,
+                                       std::chrono::steady_clock::time_point) {
+    ++g_write_calls;
+    g_write_op = request.op;
+    yuzu::agent::FileWrite out;
+    out.outcome = g_write_outcome;
+    out.bytes_written = 7;
+    return out;
 }
 
 // The text the chunk seam serves, and the bytes the write seam was handed.
@@ -232,6 +247,7 @@ TEST_CASE("files plugin: the content and write actions refuse a path outside bas
             CHECK(r.captured.find("error|") != std::string::npos);
         }
     }
+    CHECK(g_chunk_calls == 0);
     CHECK(g_write_calls == 0);
 
     for (const char* action : kContentAndWriteActions) {
@@ -526,6 +542,54 @@ TEST_CASE("files plugin: append refuses content over 100 MB before any write", "
     CHECK(r.rc == 1);
     CHECK(r.captured.find("error|content too large (104857601 bytes, max 104857600)") != std::string::npos);
     CHECK(g_write_calls == 0);
+}
+
+TEST_CASE("files plugin: write_content replaces only with overwrite=true, and a partial append states its bytes",
+          "[agent][filesystem_plugin][write]") {
+    const auto plugin_path = find_filesystem_plugin();
+    if (plugin_path.empty()) {
+        require_plugin_or_skip();
+        return;
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    REQUIRE(handle.has_value());
+
+    yuzu::test::TempDir dir{"yuzu_test_fs_write_ops_"};
+    fs::create_directories(dir.path);
+    const std::string path = (fs::canonical(dir.path) / "f").generic_string(); // never opened: the seam answers
+
+    yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_file_write_for_test(nullptr, false); }};
+    yuzu::agent::detail::set_file_write_for_test(&answering_write, true);
+    const auto run = [&](const char* action, std::vector<YuzuParam> extra = {}) {
+        extra.push_back({"path", path.c_str()});
+        extra.push_back({"content", "c"});
+        yuzu::agent::LocalDispatcher d;
+        return d.run(handle->descriptor(), action, extra);
+    };
+    using yuzu::agent::FileWriteOp;
+    using yuzu::shared::WriteOutcome;
+
+    g_write_outcome = WriteOutcome::written;
+    CHECK(run("write_content").rc == 0);
+    CHECK(g_write_op == FileWriteOp::create_exclusive);
+    CHECK(run("write_content", {{"overwrite", "false"}}).rc == 0);
+    CHECK(g_write_op == FileWriteOp::create_exclusive);
+    CHECK(run("write_content", {{"overwrite", "true"}}).rc == 0);
+    CHECK(g_write_op == FileWriteOp::replace);
+
+    g_write_outcome = WriteOutcome::exists;
+    const auto refused = run("write_content");
+    CHECK(refused.rc == 1);
+    CHECK(refused.captured.find("error|") != std::string::npos);
+    CHECK(refused.captured.find("status|ok") == std::string::npos);
+
+    g_write_outcome = WriteOutcome::partial;
+    const auto partial = run("append");
+    CHECK(partial.rc == 1);
+    CHECK(g_write_op == FileWriteOp::append);
+    CHECK(partial.captured.find("error|partial") != std::string::npos);
+    CHECK(partial.captured.find("bytes_appended|7") != std::string::npos);
+    CHECK(partial.captured.find("status|ok") == std::string::npos);
 }
 
 TEST_CASE("files plugin: file_hash reads through the bounded chunk reads",
