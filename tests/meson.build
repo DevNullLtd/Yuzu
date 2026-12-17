@@ -6719,6 +6719,12 @@ test('forensics tier wiring lexical',
   suite: 'docs',
   timeout: 30,
 )
+test('mint reenrolment tokens',
+  _python3_test,
+  args: [files('test_mint_reenrolment_tokens.py')],
+  suite: 'docs',
+  timeout: 30,
+)
 # WP01: the agent re-registration proof gate must stay wired into BOTH ingest paths, server.cpp
 # must wire/clear the hooks, and the test seam must not leak into production. Unit tests use fake
 # hooks, so only this lexical gate (plus its mutation selftest) guards the production wiring.

@@ -294,6 +294,9 @@ jobs:
       - name: Policy dispatch wiring gate self-test (G01)
         run: python3 -I tests/test_policy_dispatch_wiring_lexical_selftest.py
 
+      - name: Re-enrolment token script
+        run: python3 -I tests/test_mint_reenrolment_tokens.py
+
       # WP01: the agent re-registration proof gate stays wired into the direct and gateway ingest
       # paths (unit tests use fake hooks, so a deleted wiring line would leave them green).
       - name: Re-registration gate wiring gate (WP01)

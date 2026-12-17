@@ -58,6 +58,10 @@ the default and `enforce` is not made the default by this change.
    refused (retrying) until one is issued. A plaintext gateway, or a TLS listener without
    `witness_client_cert`, cannot witness, so under `enforce` its leaf-holding agents are refused
    (`unattested_gateway`, reported before any token is considered).
+   *Update 2026-12-17:* an agent whose first answer was lost still holds the private key. Its repeated
+   CSR is now answered with the recorded certificate and no session (`certificate_resent`), so it is no
+   longer refused. A first version admitted the repeat; it was rejected in review, because a CSR
+   carries no nonce and a copied one would have replaced the real agent's session.
 5. **Multi-use tokens** are refused INSIDE the consume UPDATE (`require_single_use`): the use is not
    counted.
 6. **Token-holder takeover (accepted, #8171).** Under `enforce` a holder of an unspent single-use token
