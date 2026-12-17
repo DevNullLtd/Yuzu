@@ -1,4 +1,4 @@
-// Portable tests of every pure Windows decision of the file_search plugin (file_search_win_rules.hpp): the
+// Portable tests of every pure Windows decision of the files plugin (file_search_win_rules.hpp): the
 // root normaliser and label, the entry classifier with the MEASURED attribute and tag values, the extents
 // decision and the readings of the two ioctls, the one id policy, the volume tokens and the refusal maps.
 // No OS header, no filesystem: this file runs on every OS.

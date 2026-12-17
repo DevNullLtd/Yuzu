@@ -1,5 +1,5 @@
 /**
- * test_file_search_posix_shell.cpp -- the pieces of the file_search plugin that bind the operating system:
+ * test_file_search_posix_shell.cpp -- the pieces of the files plugin that bind the operating system:
  * the thread-capability planner and (Linux, where the capability is permitted) its system calls and the
  * plugin's own worker environment and lookup hook, the macOS name rule and mount-table converter, and the
  * extents of real files. The driver, the volume plan and the rows are pure and are tested beside it

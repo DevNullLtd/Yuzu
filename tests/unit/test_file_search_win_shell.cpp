@@ -1,5 +1,5 @@
 /**
- * test_file_search_win_shell.cpp -- the Windows shell of the file_search plugin (file_search_win.cpp) over a
+ * test_file_search_win_shell.cpp -- the Windows shell of the files plugin (file_search_win.cpp) over a
  * salted yuzu_test_ temp tree: the leg's listing, root check and facts, the two ioctls, the volume reader, the
  * name rule, the cursor key, the profile roots and the worker environment. Every DECISION it relies on is
  * unit-tested portably in test_file_search_win_rules.cpp; this file proves the binding.
