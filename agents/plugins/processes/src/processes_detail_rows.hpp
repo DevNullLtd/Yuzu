@@ -222,14 +222,14 @@ owner_id_of(const yuzu::shared::ProcessDetail& row, NameRule rule = kHostNameRul
     return "exception";
 }
 
-/// The tokens `list_causes` carries besides a list_fault_token and a read's bounded cause.
+/// The tokens `list_causes` carries besides a list_fault_token, a read's bounded cause and the
+/// field_cause_token of a field that was not read.
 namespace detail_cause {
 inline constexpr std::string_view kRowCap = "row_cap";
 inline constexpr std::string_view kTimeBudget = "cut_time_budget";
 inline constexpr std::string_view kTorn = "torn";
 inline constexpr std::string_view kByteBudget = "byte_budget";
 inline constexpr std::string_view kFilterUnevaluated = "filter_unevaluated";
-inline constexpr std::string_view kRefused = "permission_denied";
 inline constexpr std::string_view kUnidentified = "unidentified";
 inline constexpr std::string_view kNamesCapped = "owner_names_capped";
 inline constexpr std::string_view kNamesTimeBudget = "owner_names_cut_time_budget";

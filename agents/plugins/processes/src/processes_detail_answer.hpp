@@ -35,12 +35,18 @@ inline bool is_unidentified(const yuzu::shared::ProcessDetail& row) {
     return row.name.empty() && !row.ppid && !row.start_token && !row.start_unix_ms;
 }
 
-inline bool has_refused_field(yuzu::shared::ProcessDetail row) {
-    bool refused = false;
-    yuzu::shared::for_each_field(row, [&refused](const auto& field) {
-        refused |= !field && field.error() == yuzu::shared::FieldCause::permission_denied;
+constexpr unsigned cause_bit(yuzu::shared::FieldCause cause) {
+    return 1u << static_cast<unsigned>(cause);
+}
+
+/// The causes of a row's fields that hold no value, one bit each.
+inline unsigned field_causes_of(yuzu::shared::ProcessDetail row) {
+    unsigned out = 0;
+    yuzu::shared::for_each_field(row, [&out](const auto& field) {
+        if (!field)
+            out |= cause_bit(field.error());
     });
-    return refused;
+    return out;
 }
 
 /// What the filters see of a row, the owner's id and name left out.
@@ -117,6 +123,7 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
     for (std::size_t i = 0; i < ids.size(); ++i)
         asked.emplace(ids[i], i);
     bool names_capped = false, names_cut = false, names_unread = false, names_call_failed = false;
+    unsigned field_causes = 0; // of the rows that pass
     yuzu::shared::RowByteBudget budget;
     budget.max_bytes = max_bytes > kSummaryReserveBytes ? max_bytes - kSummaryReserveBytes : 0;
 
@@ -168,7 +175,10 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
         }
         ++summary.rows_matched;
         summary.unidentified += detail::is_unidentified(row) ? 1 : 0;
-        summary.refused += detail::has_refused_field(row) ? 1 : 0;
+        const unsigned row_causes = detail::field_causes_of(row);
+        field_causes |= row_causes;
+        summary.refused +=
+            (row_causes & detail::cause_bit(yuzu::shared::FieldCause::permission_denied)) != 0 ? 1 : 0;
         if (budget.refused)
             continue;
         std::string text = detail_process_row(row, owner, now_unix_ms, rule);
@@ -187,8 +197,14 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
         causes.add_failure(cause::kByteBudget);
     if (summary.filter_unevaluated != 0)
         causes.add_failure(cause::kFilterUnevaluated);
-    if (summary.refused != 0)
-        causes.add_failure(cause::kRefused);
+    // A field the OS has a source for and did not give, by the token its cell holds. `unsupported`
+    // has no source and `exited` went with its process: neither is a gap.
+    using yuzu::shared::FieldCause;
+    for (const FieldCause one :
+         {FieldCause::permission_denied, FieldCause::resource_exhausted, FieldCause::oversized,
+          FieldCause::budget_exhausted, FieldCause::unreadable})
+        if ((field_causes & detail::cause_bit(one)) != 0)
+            causes.add_failure(field_cause_token(one));
     if (summary.unidentified != 0)
         causes.add_failure(cause::kUnidentified);
     if (names_capped)

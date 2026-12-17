@@ -232,7 +232,8 @@ TEST_CASE("processes detail answer: refused and unidentified rows count only whe
 
     const auto all = answer(list, {named("alice")});
     REQUIRE(all.rows.size() == 4);
-    CHECK(all.provenance == "processes:detail:permission_denied,unidentified");
+    // The unidentified row's fields carry its read's cause, unreadable here.
+    CHECK(all.provenance == "processes:detail:permission_denied,unreadable,unidentified");
     CHECK(all.rows.back().ends_with("|3|3|3|0|0|1|1|0|0"));
 
     pd::Filters by_pid;
@@ -243,6 +244,33 @@ TEST_CASE("processes detail answer: refused and unidentified rows count only whe
     by_name.name = "c";
     const auto named_rows = answer(list, {named("alice")}, by_name);
     CHECK(named_rows.provenance == "processes:detail:filter_unevaluated");
+}
+
+TEST_CASE("processes detail answer: a supported field that was not read makes the answer partial",
+          "[processes]") {
+    struct Case {
+        FieldCause cause;
+        std::string_view token;
+    };
+    for (const Case c : {Case{FieldCause::resource_exhausted, "resource_exhausted"},
+                         Case{FieldCause::oversized, "oversized"},
+                         Case{FieldCause::budget_exhausted, "budget_exhausted"},
+                         Case{FieldCause::unreadable, "unreadable"}}) {
+        ProcessDetail row = process(10, "a", 501);
+        row.handles = std::unexpected(c.cause);
+        const auto out = answer(listing({row}), {named("alice")});
+        INFO(c.token);
+        CHECK(out.provenance == "processes:detail:" + std::string{c.token});
+        CHECK(out.rows.back().ends_with("|partial|" + std::string{c.token} + "|1|1|1|0|0|0|0|0|0"));
+        pd::Filters other; // the row is ruled out, so its field is no part of the answer
+        other.pid = 99;
+        CHECK(answer(listing({row}), {named("alice")}, other).provenance.empty());
+    }
+    // A field with no source on this OS, and one that went with its process, are no gap.
+    ProcessDetail gone = process(10, "a", 501);
+    gone.handles = std::unexpected(FieldCause::exited);
+    gone.io_read_bytes = std::unexpected(FieldCause::unsupported);
+    CHECK(answer(listing({gone}), {named("alice")}).provenance.empty());
 }
 
 TEST_CASE("processes detail answer: a listing that was cut is partial", "[processes]") {

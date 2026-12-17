@@ -234,10 +234,14 @@ TEST_CASE("processes detail summary row fits its reserve with every cause and co
     };
     for (const auto token :
          {cause::kRowCap, cause::kTimeBudget, cause::kTorn, cause::kByteBudget,
-          cause::kFilterUnevaluated,
-          cause::kRefused, cause::kUnidentified, cause::kNamesCapped, cause::kNamesTimeBudget,
-          cause::kNamesUnread})
+          cause::kFilterUnevaluated, cause::kUnidentified, cause::kNamesCapped,
+          cause::kNamesTimeBudget, cause::kNamesUnread})
         add(token);
+    using yuzu::shared::FieldCause;
+    for (const auto field_cause :
+         {FieldCause::permission_denied, FieldCause::resource_exhausted, FieldCause::oversized,
+          FieldCause::budget_exhausted, FieldCause::unreadable})
+        add(pd::field_cause_token(field_cause));
     for (int i = 0; i <= static_cast<int>(yuzu::shared::ListFault::exception); ++i)
         add(pd::list_fault_token(static_cast<yuzu::shared::ListFault>(i)));
     add(std::to_string((std::numeric_limits<int>::min)())); // an os_error's code
