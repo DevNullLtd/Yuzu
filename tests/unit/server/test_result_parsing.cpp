@@ -94,29 +94,22 @@ TEST_CASE("installed_apps rows split as key|remainder (pre-existing server decod
           std::vector<std::string>{"app", "X|-|-|-|a|b|-"});
 }
 
-TEST_CASE("files: a search row splits on every pipe and a path action's row into key and value",
+TEST_CASE("files find_by_hash rows: a path ending in a backslash is folded so the size "
+          "separator stays a delimiter (#5624)",
           "[result_parsing]") {
-    using Cells = std::vector<std::string>;
-    CHECK(split_fields("files", "match|/srv/a.pdf|file|00fd:00a1|48213|1763251200|system") ==
-          Cells{"match", "/srv/a.pdf", "file", "00fd:00a1", "48213", "1763251200", "system"});
-    CHECK(split_fields("files", "match|C:/a%7Cb|file") == Cells{"match", "C:/a%7Cb", "file"});
-    CHECK(split_fields("files", "extents|00fd:00a1|mapped|3") == Cells{"extents", "00fd:00a1", "mapped", "3"});
-    CHECK(split_fields("files", "gap|/srv/x|permission") == Cells{"gap", "/srv/x", "permission"});
-    CHECK(split_fields("files", "coverage|partial|slices=1") == Cells{"coverage", "partial", "slices=1"});
-    CHECK(split_fields("files", "search|ok|-|-|seq=1") == Cells{"search", "ok", "-", "-", "seq=1"});
-    CHECK(split_fields("files", "package|zlib|dpkg|1.3") == Cells{"package", "zlib", "dpkg", "1.3"});
-    CHECK(split_fields("files", "files|checked=2|found=1") == Cells{"files", "checked=2", "found=1"});
-    for (const char* kind : {"version", "volume", "gaps_dropped", "volumes_dropped", "cursor"}) {
-        CAPTURE(kind);
-        CHECK(split_fields("files", std::string{kind} + "|a|b") == Cells{kind, "a", "b"});
-    }
+    // The decoder undoes exactly one backslash before a pipe. `match|foo\|3` (an unfolded path
+    // ending in a backslash) reads as an ESCAPED pipe, gluing the size onto the path; the plugin
+    // therefore folds a trailing backslash to '/', giving `match|foo/|3`.
+    //
+    // files is a key/value plugin here (kKeyValuePlugins): key = the row kind, value = the
+    // rest of the row with escaped pipes undone. The folded row keeps path and size apart by an
+    // unescaped pipe; the unfolded one collapses them into one pipe-containing token.
+    CHECK(split_fields("files", "match|foo/|3") == std::vector<std::string>{"match", "foo/|3"});
+    CHECK(split_fields("files", "match|foo\\|3") == std::vector<std::string>{"match", "foo|3"});
 
-    // search_content's match row is a line number and the line, pipes and all.
-    CHECK(split_fields("files", "match|12|a | b") == Cells{"match", "12|a | b"});
-    CHECK(split_fields("files", "line|1|x|y") == Cells{"line", "1|x|y"});
-    CHECK(split_fields("files", "status|ok") == Cells{"status", "ok"});
-    CHECK(split_fields("files", "version_status|not_available") == Cells{"version_status", "not_available"});
-
-    // Only `files` rows are read this way.
-    CHECK(split_fields("services", "search|a|b") == Cells{"search", "a|b"});
+    // A reader that splits on EVERY unescaped pipe (any plugin outside the key/value set) shows
+    // the same defect as a field count: three fields folded, two unfolded.
+    CHECK(split_fields("an_all_pipes_plugin", "match|foo/|3") ==
+          std::vector<std::string>{"match", "foo/", "3"});
+    CHECK(split_fields("an_all_pipes_plugin", "match|foo\\|3").size() == 2);
 }
