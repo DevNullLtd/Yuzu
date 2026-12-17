@@ -111,6 +111,10 @@ agent_test_() ->
        fun a_replay_to_a_session_not_streaming_is_released/0},
       {"plan v3 row 14: a session entering streaming sends the hold of an owed row not yet acknowledged, once, with a new id on the row; an acknowledged or absent row sends nothing",
        fun streaming_entry_sends_the_unacknowledged_hold/0},
+      {"R3 (UP2-4, CH2-1): a give-up of the LIVE session's entry that meets a row an older session left (its hold cast not yet handled) owes the agent under the live session: the row is the live session's and it is sent a hold, and the older session's late cast deletes nothing",
+       fun a_give_up_over_a_stale_row_owes_the_live_session/0},
+      {"R3: a give-up of an OLDER session's entry that meets the live session's row changes nothing (the reconnect resent it); one for a session that is not live either changes nothing",
+       fun a_give_up_of_an_older_entry_leaves_the_live_row/0},
       {"plan 3.2: a new session clears the owed row an earlier one of the agent left (a reconnect resends the agent's copy)",
        fun new_session_clears_the_owed_row/0},
       {"plan 3.2: the end of the session clears its owed row, so the owed gauge falls",
@@ -807,6 +811,81 @@ a_failure_for_another_sessions_row_changes_nothing() ->
         ?assertEqual({0, 1}, failure_counts()),
         stop_agent(Pid)
     end).
+
+%% R3 (UP2-4 / CH2-1, the chaos probe t6:up24 as a test on the real session process). The agent
+%% reconnected as `sess-r3-1'; the upstream process expires its OLD session's entry first (the row
+%% is made for that session and its hold is cast to the live session process, which will delete
+%% the stale row when it handles it) and, before the process does, the LIVE session's entry. The
+%% second give-up used to be returned with no row and no hold, and the stale cast then removed
+%% the only row: nothing owed, the live session's report never asked for.
+a_give_up_over_a_stale_row_owes_the_live_session() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"r3-1">>, self()),
+        Live = <<"sess-r3-1">>,
+        Old = <<"sess-r3-old">>,
+        Up = fun(S) -> #{session => S, peer => <<"10.0.0.1">>, from => upstream} end,
+        ok = sys:suspend(Pid),
+        try
+            ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(Old)),
+            ?assertMatch(#{session := Old, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+            meck:reset(telemetry),
+            ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(Live)),
+            %% counted returned, like the first, and the agent is owed under the live session
+            ?assertEqual(1, length([x || {_, {telemetry, execute, [[yuzu, gw, guardian, forward_returned], _,
+                                                                    #{reason := ttl}]}, _}
+                                             <- meck:history(telemetry)])),
+            ?assertMatch(#{session := Live, state := owed, gen := 1, hold_acked := false},
+                         yuzu_gw_guardian_store:owed(AgentId))
+        after
+            ok = sys:resume(Pid)
+        end,
+        %% the process handles the older session's hold (a stale row: nothing to delete now) and
+        %% then the live session's own, which is written to the stream with the row's hold id
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        #{hold_id := HoldId} = yuzu_gw_guardian_store:owed(AgentId),
+        ?assertMatch(#{session := Live, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        receive {send_command, #{command_id := HoldId, action := <<"hold">>}} -> ok
+        after 1000 -> ?assert(false, no_hold_for_the_live_session) end,
+        stop_agent(Pid)
+    end).
+
+a_give_up_of_an_older_entry_leaves_the_live_row() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"r3-2">>, self()),
+        Live = <<"sess-r3-2">>,
+        Up = fun(S) -> #{session => S, peer => <<"10.0.0.1">>, from => upstream} end,
+        ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(Live)),
+        receive {send_command, #{action := <<"hold">>}} -> ok after 1000 -> ?assert(false, no_hold) end,
+        Row = yuzu_gw_guardian_store:owed(AgentId),
+        %% an entry of an older session, given up after the live session's row exists: the
+        %% reconnect resent it, so nothing changes and no hold goes
+        ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(<<"sess-r3-old">>)),
+        %% one that belongs to a session that is neither the row's nor the live one
+        ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(<<"sess-r3-other">>)),
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(Row, yuzu_gw_guardian_store:owed(AgentId)),
+        receive {send_command, _} -> ?assert(false, a_hold_for_an_older_entry) after 50 -> ok end,
+        %% and with no live session at all: the row is not moved either
+        stop_agent(Pid),
+        ok = wait_for_registry_gone(AgentId),
+        {ok, created, _} = yuzu_gw_guardian_store:mark(<<"r3-3">>, Up(<<"s-a">>), 0, undefined),
+        Row3 = yuzu_gw_guardian_store:owed(<<"r3-3">>),
+        ok = yuzu_gw_guardian:give_up(<<"r3-3">>, ttl, 1, Up(<<"s-b">>)),
+        ?assertEqual(Row3, yuzu_gw_guardian_store:owed(<<"r3-3">>))
+    end).
+
+wait_for_registry_gone(AgentId) ->
+    wait_for_registry_gone(AgentId, 400).
+
+wait_for_registry_gone(AgentId, 0) ->
+    erlang:error({still_registered, AgentId});
+wait_for_registry_gone(AgentId, N) ->
+    case yuzu_gw_registry:lookup_local_session(AgentId) of
+        error -> ok;
+        _     -> timer:sleep(5), wait_for_registry_gone(AgentId, N - 1)
+    end.
 
 a_replay_to_a_session_not_streaming_is_released() ->
     with_store(fun() ->
