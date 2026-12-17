@@ -2896,8 +2896,8 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
    - **2026-12-13 - the file search start-token retry (#8890) is answered only
      for a first step that MCP `execute_instruction` dispatched under an
      approval; it has no REST twin, and the REST route to an approved search is
-     the file search job.** A first step of `files.search` that is `busy`
-     or `failed` answers one start token, which the approved caller sends back
+     the file search job.** A first step of `files.search`, `files.search_dir`
+     or `files.find_by_hash` that is `busy` or `failed` answers one start token, which the approved caller sends back
      with the same `approval_id` and arguments to run the search again under
      the spent approval. The routed invariant is "REST and MCP, or a recorded
      ledger exception", so the absent REST path is recorded here.
@@ -2911,8 +2911,9 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        execute routes redeem no ticket for a raw plugin action
        (`dispatch_caller.hpp`, site 2: "REST has no ticket flow"), so they have
        no spent approval to retry under.
-     - **The REST route to an approved search is the file search job.** Its
-       tick sets no binding (`dispatch_caller.hpp`, site 4), so the device
+     - **The REST route to an approved search is the file search job.** The job
+       runs `files.search` only, so an approved `search_dir` or `find_by_hash`
+       has the MCP path alone. Its tick sets no binding (`dispatch_caller.hpp`, site 4), so the device
        answers it no start token, and the runner retries a first slice itself
        (`file_search_job_rules.hpp`, `next_device_step`): a `busy` answer is not
        a stall and ends a device only after 120 in a row (`busy_limit`); a
