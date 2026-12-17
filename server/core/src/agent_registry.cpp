@@ -17,6 +17,9 @@
 #include "dex_perf_rules.hpp"
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet rollup + device accessors (#2240)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet telemetry table (#2298 gate 3, item 6d)
+#include "guardian_fix_fleet_tags.hpp" // Spark fix path count set (#10159)
+#include "spark_file_verify_fleet_tags.hpp" // File verification count set (#7658)
+#include "spark_registry_verify_fleet_tags.hpp" // Registry verification set with a MAX row (#7658)
 #include "guardian_arm_fleet_tags.hpp" // Guardian arm-ledger fleet telemetry table (rung 9c PR-3)
 #include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet telemetry table (#5605)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet telemetry table (rung 9c PR-3)
@@ -1215,7 +1218,19 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "filter is present; no file content is returned or hashed. One call is one slice: "
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
          "(an empty result is never confusable with a partial or failed one); a busy answer has "
-         "neither and does not end the search. Linux, macOS and "
+         "neither and does not end the search. The root is an absolute path, or on Windows a volume label "
+         "such as /C:, or * alone for every local volume of the device, at most 64 (on Linux and macOS it plans as /, and a "
+         "container's overlay root is searched when every layer it names is a local directory; "
+         "a mount that is not searched has its own row, and snapshot (an APFS snapshot mounted away "
+         "from the root, a past state of a volume the search already covers: to search it, name its mount "
+         "point as the root) and volume_unreadable (a Windows volume that could not be queried: retry "
+         "once it answers; a volume still blocked from an earlier attempt is skipped until it returns) are "
+         "such rows; on Windows the listing "
+         "and query of the volumes share one 10 second budget, and an overrun ends the slice with "
+         "mount_table_unreadable: search a volume by naming it as the root). The product filter is a name pattern "
+         "(* at most four times, and ?, ASCII case ignored) matched against the product name the file "
+         "declares; a declared name over 256 bytes is a version_unreadable gap. "
+         "Linux, macOS and "
          "Windows (fixed volumes only; the product filter is Windows only; folders are walked, except that a whole-volume search by an elevated agent of an "
          "NTFS volume, on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC, reads "
          "the volume's NTFS file records: matches then come in record order, not path order, names are listed "
@@ -1267,15 +1282,15 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"hardware.memory", "Installed memory modules (DIMMs) with size and type"},
         {"hardware.disks", "Physical disk drives with size and media type"},
         {"hardware.drivers", "Installed device drivers with version, date, provider, class"},
-        {"hardware.chassis", "Chassis type, serial and asset tag (read on Windows; planned on Linux and macOS this release: one unsupported status row)"},
-        {"hardware.baseboard", "Baseboard vendor, product and serial (read on Windows; planned on Linux and macOS this release: one unsupported status row)"},
-        {"hardware.swap", "Swap devices and page files with total and used size (read on Windows; planned on Linux and macOS this release: one unsupported status row)"},
-        {"hardware.machine_id", "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not secret from a holder of the raw id (read on Windows; planned on Linux and macOS this release: one unsupported status row)"},
+        {"hardware.chassis", "Chassis type, serial and asset tag (read on Windows and Linux; macOS has no public source and answers one unsupported status row)"},
+        {"hardware.baseboard", "Baseboard vendor, product and serial (read on Windows and Linux; macOS has no public source and answers one unsupported status row)"},
+        {"hardware.swap", "Swap devices and page files with total and used size (read on Windows, Linux and macOS; the macOS total is the swap allocated at the time of the read)"},
+        {"hardware.machine_id", "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not secret from a holder of the raw id (read on Windows and Linux; macOS has no OS machine identifier beyond the hardware UUID and answers one unsupported status row)"},
         // disk_actions
         {"disk_actions.smart", "Per-physical-drive health: model, transport, media type and, where the OS exposes it, wear indicators"},
-        {"disk_actions.volumes", "Mapping between physical drives and the logical volumes they back, with mount points"},
-        {"disk_actions.partitions", "Partitions of each physical disk with size, type and mount points (read on Windows via WMI: Win32_DiskPartition view, no Microsoft Reserved partition, drive letters only, unmeasured on dynamic disks/BitLocker/Storage Spaces; planned on Linux and macOS: one unsupported status row)"},
-        {"disk_actions.topology", "LVM, md, multipath and APFS container layers above the physical disks (planned on every OS this release; one unsupported status row)"},
+        {"disk_actions.volumes", "Mapping between physical drives and the logical volumes they back, with mount points (block-device mounts only on Linux)"},
+        {"disk_actions.partitions", "Partitions of each physical disk with size, type and mount points (read on Windows via WMI: Win32_DiskPartition view, no Microsoft Reserved partition, drive letters only, unmeasured on dynamic disks/BitLocker/Storage Spaces; read on macOS via diskutil: internal physical disks only; read on Linux from /proc/self/mountinfo and /sys/class/block, with the filesystem type as the partition type)"},
+        {"disk_actions.topology", "LVM, md, multipath and APFS container layers above the physical disks (read on macOS: APFS containers on internal physical disks; read on Linux from sysfs, constrained: LVM, md and multipath layouts are not captured on real hardware; planned on Windows: one unsupported status row)"},
         // os_info
         {"os_info.os_name", "Full OS product name"},
         {"os_info.os_version", "OS version string"},
@@ -1380,7 +1395,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
         {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
         {"certificates.protocols", "Report the protocols a device is configured to speak and the certificate each service is configured to present"},
-        {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords none, empty and changeit only; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
+        {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords in this order in a machine directory: the secret named by keystore_secret_ref when one is delivered, then none, empty and the Java default, and in a user directory (a home wherever it sits, a service account's included) only none, empty and the Java default; an /etc/passwd that is not read in full leaves no machine directory; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
+        {"certificates.walk", "Walk the local disks of a device for certificate files and keystores after the likely locations (discover's stores, then scan's places, then every local mount or fixed drive), under approval; network and pseudo filesystems are not walked; Windows profile directories and macOS ones under /Users/<name>, /private/var/root or /Volumes/<volume> are not read, a macOS home kept elsewhere is; tries keystore passwords none, empty and changeit only; a cursor resumes it"},
         // event_logs
         {"event_logs.errors", "Recent error events from a specified log"},
         {"event_logs.query", "Search events by keyword"},
@@ -1454,6 +1470,11 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"peripherals.usb", "List attached USB devices (vendor/product ids, class, names, serial, hub flag)"},
         {"peripherals.pci", "List PCI devices (vendor/device/class codes, driver)"},
         {"peripherals.thunderbolt", "List Thunderbolt/USB4 controllers and attached devices"},
+        // san_inventory
+        {"san_inventory.fc_hba", "Fibre Channel adapters with port and node WWN (planned on every OS; one unsupported status row)"},
+        {"san_inventory.iscsi", "iSCSI sessions with initiator name, target and portal (planned on every OS; one unsupported status row)"},
+        // imprint
+        {"imprint.configure", "Read or set Imprint's local switch and byte budget (the retained file identity index on this device)"},
         // pkg_inventory
         {"pkg_inventory.managers",
          "List package managers present on the host with manager-level config facts "
@@ -1471,34 +1492,34 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"sccm.site", "Get SCCM site assignment info"},
         // firmware_posture
         {"firmware_posture.firmware", "Report BIOS/firmware vendor, version, release date and update-pending posture"},
-        // component_inventory
-        {"component_inventory.scan",
+        // components
+        {"components.java",
          "List Java archives (.jar/.war/.ear) and the libraries nested one level inside them "
-         "under the machine-wide application roots, with name, version, version source, path, "
-         "size and anchor application (Linux, macOS and Windows; read-only, no "
-         "subprocess, machine roots only)"},
-        {"component_inventory.native",
+         "under the machine-wide application roots, or under the one directory the optional root "
+         "parameter names, with name, version, version source, path, size and anchor application "
+         "(Linux, macOS and Windows; read-only, no subprocess)"},
+        {"components.native",
          "List versioned shared libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll "
-         "on Windows) shipped inside applications under the machine-wide application roots, "
-         "with name, version, version source, path, size and anchor application, at most "
+         "on Windows) shipped inside applications under the machine-wide application roots or the "
+         "optional root parameter's directory, with name, version, version source, path, size and anchor application, at most "
          "5,000 rows (Linux, macOS and Windows; read-only, no subprocess; package-owned trees "
          "are not read; on by default; the kill switch with action=native switches it off)"},
-        {"component_inventory.python",
+        {"components.python",
          "List installed Python distributions (the METADATA, PKG-INFO or .egg-info file of each) "
-         "under the machine-wide Python roots, with name, version, version source, path, size "
+         "under the machine-wide Python roots or the optional root parameter's directory, with name, version, version source, path, size "
          "and anchor application, at most 20,000 rows (Linux and macOS; Windows planned; "
-         "read-only, no subprocess, nothing is run; per-user installs are not read; enabled "
-         "by default)"},
-        {"component_inventory.node",
+         "read-only, no subprocess, nothing is run; per-user installs are read only through the "
+         "root parameter; enabled by default)"},
+        {"components.node",
          "List installed Node packages (the package.json of each package under a node_modules "
-         "directory) under the machine-wide Node roots, with name, version, version source, "
+         "directory) under the machine-wide Node roots or the optional root parameter's directory, with name, version, version source, "
          "path, size and anchor application, at most 20,000 rows (Linux and macOS; Windows "
-         "planned; read-only, no subprocess, nothing is run; per-user installs are not read; "
-         "enabled by default)"},
-        {"component_inventory.sweep",
+         "planned; read-only, no subprocess, nothing is run; per-user installs are read only "
+         "through the root parameter; enabled by default)"},
+        {"components.sweep",
          "One bounded walk for all component kinds (Java archives, Python distributions, Node "
          "packages, native libraries), for the agent's daily software sync; the server refuses "
-         "an operator dispatch (read-only, no subprocess, machine roots only)"},
+         "an operator dispatch (read-only, no subprocess, machine roots only, no root parameter)"},
         // runtimes
         {"runtimes.dotnet",
          "List installed .NET (Core/5+) shared frameworks and SDKs by flavour, version and "
@@ -1529,6 +1550,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"interaction.input", "Show a text input dialog, return entered text"},
         {"interaction.survey", "Show a multi-question survey form, collect responses"},
         {"interaction.set_dnd", "Enable or disable Do Not Disturb mode"},
+        {"interaction.survey_result",
+         "Read the answers collected for a survey sent with an answer window, by stream id or by the survey's command id"},
+        {"interaction.survey_cancel",
+         "Withdraw a pending survey: close its forms and stop asking, keeping the answers already collected"},
         // asset_tags
         {"asset_tags.sync", "Push current structured tags from server; detect changes"},
         {"asset_tags.status", "Report locally cached tags and sync metadata"},
@@ -2524,9 +2549,10 @@ static void collect_result_set_ids(const yuzu::scope::Expression& expr,
 
 // The from_result_set:<id> references whose result depends on the set being COMPLETE: every
 // use other than a plain membership test (the bare atom, which the parser lowers to EXISTS)
-// outside any NOT. An incomplete set (an agent failed or never answered) is missing members, so a
-// plain positive reference can only under-match, but under a NOT (or LEN, STARTSWITH ...) a
-// missing member evaluates as "matches". Such references must abort on an incomplete set.
+// outside any NOT. An incomplete set (an agent failed, never answered, or was left out of an
+// inventory read) may be missing members, so a plain positive reference can only under-match, but
+// under a NOT (or LEN, STARTSWITH ...) a missing member evaluates as "matches". Such references
+// must abort on an incomplete set.
 static void collect_completeness_dependent_result_set_ids(const yuzu::scope::Expression& expr,
                                                           bool negated,
                                                           std::vector<std::string>& out) {
@@ -3620,6 +3646,44 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             keys[i] = kGuardianSparkFaultMetrics[i].tag;
         return keys;
     }();
+    // #7658: the File mechanism's directory-identity verification set (kSparkFileVerifyRows): the
+    // same COUNT OF AGENTS per normalized `os` shape as the fault trio above, read through the
+    // shared closed-set helper. One bucket per os the sweep saw, built from THIS sweep only.
+    std::unordered_map<std::string, SparkCountOsBucket<kNSparkFileVerifyRows>> sfv_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNSparkFileVerifyRows> sfv_keys = [] {
+        std::array<std::string, kNSparkFileVerifyRows> keys;
+        for (std::size_t i = 0; i < kNSparkFileVerifyRows; ++i)
+            keys[i] = kSparkFileVerifyRows[i].tag;
+        return keys;
+    }();
+    // #10159: the Spark fix path set (kGuardianSparkFixRows), a count of agents per os.
+    std::unordered_map<std::string, SparkCountOsBucket<kNGuardianSparkFixRows>> gfix_os;
+    static const std::array<std::string, kNGuardianSparkFixRows> gfix_keys = [] {
+        std::array<std::string, kNGuardianSparkFixRows> keys;
+        for (std::size_t i = 0; i < kNGuardianSparkFixRows; ++i)
+            keys[i] = kGuardianSparkFixRows[i].tag;
+        return keys;
+    }();
+    // #7658 PR 3: the Registry mechanism's path-verification set (kSparkRegistryVerifyRows plus its
+    // one MAX row): a count of agents per normalized `os` for the seven count rows and the fleet
+    // MAXIMUM of the lane gauge, one combined bucket per os built from THIS sweep only.
+    std::unordered_map<std::string, SparkCountMaxOsBucket<kNSparkRegistryVerifyRows,
+                                                          kNSparkRegistryVerifyMaxRows>>
+        srv_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNSparkRegistryVerifyRows> srv_keys = [] {
+        std::array<std::string, kNSparkRegistryVerifyRows> keys;
+        for (std::size_t i = 0; i < kNSparkRegistryVerifyRows; ++i)
+            keys[i] = kSparkRegistryVerifyRows[i].tag;
+        return keys;
+    }();
+    static const std::array<std::string, kNSparkRegistryVerifyMaxRows> srv_max_keys = [] {
+        std::array<std::string, kNSparkRegistryVerifyMaxRows> keys;
+        for (std::size_t i = 0; i < kNSparkRegistryVerifyMaxRows; ++i)
+            keys[i] = kSparkRegistryVerifyMaxRows[i].tag;
+        return keys;
+    }();
     // Same static-destruction-safety rationale as gj_keys above.
     static const std::array<std::string, kNGuardianHealthMetrics> gh_keys = [] {
         std::array<std::string, kNGuardianHealthMetrics> keys;
@@ -4102,6 +4166,59 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             }
         }
 
+        // #7658: the File verification set, a count of agents per os. The bucket is touched for
+        // EVERY agent so `_reporting`/`_tag_rejected` publish (0 included) for each os the sweep
+        // saw. Measured only if the presence row (a 0/1 witness the agent writes LAST) is valid AND
+        // all six tags are present; a partial set or a refused value is counted once in `rejected`
+        // and a partial set is in no count. A measured agent with a refused sibling value is in
+        // `reporting` AND `rejected`; its valid rows count and a count never exceeds `reporting`.
+        // A fully absent set is skipped (every released agent today). Six in-place lookups under
+        // the existing mu_ pass: no copy, no new lock.
+        {
+            auto& bucket = sfv_os[net_os];
+            SparkCountSetTally tally;
+            std::array<bool, kNSparkFileVerifyRows> counted{};
+            tally_spark_count_rows(snap.status_tags, sfv_keys, kSparkFileVerifyPresenceIndex, tally,
+                                   counted);
+            if (tally.rejected(kNSparkFileVerifyRows))
+                ++bucket.rejected;
+            if (tally.measured(kNSparkFileVerifyRows)) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNSparkFileVerifyRows; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
+        // #10159: the fix path set, read the same way as the File verification set above.
+        {
+            auto& bucket = gfix_os[net_os];
+            SparkCountSetTally tally;
+            std::array<bool, kNGuardianSparkFixRows> counted{};
+            tally_spark_count_rows(snap.status_tags, gfix_keys, kGuardianSparkFixPresenceIndex,
+                                   tally, counted);
+            if (tally.rejected(kNGuardianSparkFixRows))
+                ++bucket.rejected;
+            if (tally.measured(kNGuardianSparkFixRows)) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNGuardianSparkFixRows; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
+        // #7658 PR 3: the Registry verification set, a count of agents per os plus a fleet MAX.
+        // The bucket is touched for EVERY agent so `_reporting`/`_tag_rejected` publish (0
+        // included) for each os the sweep saw. Measured only if the presence row (a 0/1 witness
+        // the agent writes LAST) is valid AND all eight tags are present; a partial set or a
+        // refused value (the lane value above 16 included) is counted once in `rejected`, and a
+        // partial set is in no count and no MAX. A measured agent with a refused sibling is in
+        // `reporting` AND `rejected`; its valid count rows count, its refused MAX value is unused.
+        // A fully absent set is skipped (every released agent today). Eight in-place lookups
+        // under the existing mu_ pass: no copy, no new lock.
+        accumulate_spark_count_max_set(snap.status_tags, srv_keys, kSparkRegistryVerifyPresenceIndex,
+                                       srv_max_keys, kSparkRegistryVerifyMaxRows, srv_os[net_os]);
+
         // Guardian durable lifecycle-journal telemetry (#2298 gate 3). Unconditional -
         // unlike spark there is no posture/denominator tag to gate on: the writer is
         // sparse, so simply having a key IS the report. Reads go through get_view() so
@@ -4527,6 +4644,27 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
                     .gauge(kGuardianSparkFaultMetrics[i].gauge, {{kGuardianSparkFaultLabelOs, os}})
                     .set(static_cast<double>(bucket.counts[i]));
     }
+
+    // #7658: the File verification set, published from the SAME table the HELP is registered from.
+    // The whole family (six counts and both meta gauges) is cleared and republished by one call,
+    // from this sweep's buckets only (NOT scrape-atomic: see the publisher's note, which sets
+    // `_reporting` last). An os with a fresh agent publishes both meta gauges (0 included), its
+    // counts exist only while its `_reporting` is above 0, and when the last fresh agent of an os
+    // ages out every series for that os disappears at the next sweep.
+    publish_spark_count_set(metrics, kSparkFileVerifyRows, kSparkFileVerifyReportingGauge,
+                            kSparkFileVerifyTagRejectedGauge, sfv_os);
+    // #10159: the Spark fix path set, the same publisher.
+    publish_spark_count_set(metrics, kGuardianSparkFixRows, kGuardianSparkFixReportingGauge,
+                            kGuardianSparkFixTagRejectedGauge, gfix_os);
+
+    // #7658 PR 3: the Registry verification set, published from the SAME tables the HELP is
+    // registered from, by ONE ordered call (`_reporting` cleared first and set last, the seven
+    // counts and the MAX family between). The MAX gauge exists only for an os whose `_reporting`
+    // is above 0 and that saw a valid value: never a fabricated 0. Not scrape-atomic (see the
+    // publisher's note).
+    publish_spark_count_max_set(metrics, kSparkRegistryVerifyRows, kSparkRegistryVerifyMaxRows,
+                                kSparkRegistryVerifyReportingGauge,
+                                kSparkRegistryVerifyTagRejectedGauge, srv_os);
 
     // #7658: reached only when every step above completed (a throw leaves the previous value). A
     // sweep that throws part-way leaves the families above half-published, which is why this

@@ -197,7 +197,8 @@ private:
 /// RAII transaction guard — direct port of `SqliteTxn`. The CALLER issues
 /// `BEGIN` (so it can choose `BEGIN`/`BEGIN ISOLATION LEVEL ...` and map the
 /// begin-failure error itself) and then constructs the guard. On scope exit
-/// the guard issues `ROLLBACK` unless `commit()` has succeeded — so any early
+/// the guard issues `ROLLBACK` unless `commit()` has succeeded or has already
+/// rolled back an aborted transaction — so any early
 /// return OR exception between `BEGIN` and a successful `commit()` leaves the
 /// connection rolled back, never wedged in an open transaction.
 ///
@@ -239,24 +240,40 @@ public:
         return *this;
     }
 
-    /// Run `COMMIT`; on success disarm the rollback. If the COMMIT itself
-    /// fails the guard stays armed and the destructor rolls back. Calling
-    /// again after a successful commit is a no-op returning true.
+    /// Run `COMMIT`; on success disarm the rollback. Calling again after a
+    /// successful commit is a no-op returning true. The result must be used:
+    /// `false` means the work is not known to have persisted, and a caller must
+    /// not report success after it.
+    ///
+    /// If the COMMIT itself fails the guard stays armed and the destructor
+    /// issues one ROLLBACK, whose result is not checked. `false` does not prove
+    /// that nothing persisted: when the connection is lost after the server
+    /// applied the COMMIT and before its reply arrived, the transaction is
+    /// committed and commit() still returns false.
     ///
     /// An ABORTED transaction (a prior statement failed, including a bound
     /// parameter `exec_params` refused for a NUL byte) is rolled back here and
     /// commit() returns false: Postgres would complete `COMMIT` as a rollback
     /// and still answer `PGRES_COMMAND_OK`, which used to read as success for
-    /// work that did not persist. The rollback is issued at once and, once it
-    /// takes effect, the guard is disarmed: the connection is idle when
-    /// commit() returns and the destructor cannot roll back a transaction the
-    /// caller started later. (If the ROLLBACK itself did not take effect the
-    /// guard stays armed and the destructor retries it.)
+    /// work that did not persist. The ROLLBACK is issued at once. The guard is
+    /// then disarmed unless the connection still reports the aborted
+    /// transaction (`PQTRANS_INERROR`): either the rollback took effect (the
+    /// connection is idle, so the destructor cannot roll back a transaction the
+    /// caller starts later) or the connection is gone (nothing is left to roll
+    /// back on it). Only while the connection is still in the aborted
+    /// transaction does the guard stay armed; the destructor then issues
+    /// ROLLBACK once more. It does not loop.
     /// A failed statement the caller recovered from with `ROLLBACK TO
-    /// SAVEPOINT` leaves the transaction usable and still commits. A
-    /// transaction that is already idle (the caller ended it) takes the
-    /// previous path.
-    bool commit() noexcept {
+    /// SAVEPOINT` leaves the transaction usable and still commits.
+    ///
+    /// A connection that is already idle (the caller ended the transaction
+    /// itself) is not the aborted case: `COMMIT` runs, the server answers
+    /// `PGRES_COMMAND_OK` after a "no transaction in progress" WARNING, and
+    /// commit() returns true although THIS guard committed nothing. `true`
+    /// therefore proves the guard saw a successful COMMIT, not that its own
+    /// statements persisted; a caller that ends the transaction itself must not
+    /// also rely on commit().
+    [[nodiscard]] bool commit() noexcept {
         if (!conn_)
             return false;
         if (committed_)
@@ -280,7 +297,9 @@ public:
 private:
     PGconn* conn_{nullptr};
     bool committed_{false};
-    bool rolled_back_{false}; // commit() rolled back an aborted transaction and the ROLLBACK took effect
+    // commit() rolled back an aborted transaction and the ROLLBACK took effect, or the connection
+    // was lost.
+    bool rolled_back_{false};
 };
 
 } // namespace yuzu::server::pg

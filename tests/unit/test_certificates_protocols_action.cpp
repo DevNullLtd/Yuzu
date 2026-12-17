@@ -23,6 +23,7 @@
 #include "protocols_action.hpp"
 
 #include "cert_corpus_fixtures.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <base64.hpp>
 
@@ -35,6 +36,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -126,8 +128,9 @@ struct Fake {
     std::vector<std::string> calls;
     bool out_of_time = false;
     bool throw_after_fill = false;
-    const char* buffer_seen = nullptr; ///< where the scratch buffer's bytes were when the read had filled it
-    std::size_t buffer_len = 0;
+    std::optional<ReadStatus> fail_after_fill; ///< a refusal answered after the read had filled the block
+    const void* buffer_seen = nullptr; ///< where the scratch block was when the read had filled it
+    std::size_t buffer_cap = 0;
     std::string at_read; ///< what the scratch buffer held the moment the read had filled it
 
     [[nodiscard]] Boundaries boundaries() {
@@ -138,19 +141,21 @@ struct Fake {
             r.status = ListStatus::absent;
             return r;
         };
-        b.read_cert_file = [this](const std::string& path, std::string& out) {
+        b.read_cert_file = [this](const std::string& path, yuzu::shared::SecretBytes& out) {
             calls.push_back("read " + path);
             if (const auto s = status.find(path); s != status.end())
                 return s->second;
             const auto it = files.find(path);
             if (it == files.end())
                 return ReadStatus::absent;
-            out = it->second;
+            out = yuzu::shared::SecretBytes(std::string_view(it->second));
             buffer_seen = out.data();
-            buffer_len = out.size();
-            at_read = out;
+            buffer_cap = out.capacity();
+            at_read = std::string(out.view());
             if (throw_after_fill)
                 throw std::runtime_error("a boundary threw");
+            if (fail_after_fill)
+                return *fail_after_fill;
             return ReadStatus::ok;
         };
         b.find_cert = [this](const std::string& store, const std::array<std::uint8_t, 20>& sha1) {
@@ -191,9 +196,8 @@ TEST_CASE("protocols resolver: a path to one PEM certificate resolves to discove
     f.files["/etc/ssl/site.pem"] = pem("CERTIFICATE", kLeaf);
     auto bd = f.boundaries();
     ResolveMemo memo(false, false);
-    std::string scratch;
     auto b = path_binding("/etc/ssl/site.pem");
-    const auto r = resolve_binding(b, bd, memo, scratch);
+    const auto r = resolve_binding(b, bd, memo);
     CHECK_FALSE(r.out_of_time);
     CHECK_FALSE(r.gap);
     CHECK(b.resolve == Resolve::resolved);
@@ -207,7 +211,7 @@ TEST_CASE("protocols resolver: a path to one PEM certificate resolves to discove
     d.files["/etc/ssl/ca.der"] = kCa;
     auto bd2 = d.boundaries();
     auto c = path_binding("/etc/ssl/ca.der");
-    (void)resolve_binding(c, bd2, memo, scratch);
+    (void)resolve_binding(c, bd2, memo);
     CHECK(c.resolve == Resolve::resolved);
     CHECK(c.cert_id == id_of(kCa));
     CHECK(c.cert_id == kCaId);
@@ -217,49 +221,103 @@ TEST_CASE("protocols resolver: a path to one PEM certificate resolves to discove
     n.files["/etc/ssl/notes.txt"] = "this is some SECRETWORDS and not a certificate\n";
     auto bd3 = n.boundaries();
     auto t = path_binding("/etc/ssl/notes.txt");
-    (void)resolve_binding(t, bd3, memo, scratch);
+    (void)resolve_binding(t, bd3, memo);
     CHECK(t.resolve == Resolve::not_a_certificate);
     CHECK(t.cert_id == "-");
     CHECK(format_row(t).find("SECRETWORDS") == std::string::npos);
 }
 
-TEST_CASE("protocols resolver: a file holding a private key and a certificate resolves, and no row nor buffer keeps the key",
+TEST_CASE("protocols resolver: a file holding a private key and a certificate resolves, and no row keeps the key",
           "[protocols][action]") {
     const std::string key_block = "-----BEGIN PRIVATE KEY-----\n" + std::string(kKeyText) + "\n-----END PRIVATE KEY-----\n";
+    yuzu::test::WipeProbe probe;
     Fake f;
     f.files["/etc/ssl/both.pem"] = key_block + pem("CERTIFICATE", kLeaf);
     auto bd = f.boundaries();
     ResolveMemo memo(false, false);
-    std::string scratch;
     auto b = path_binding("/etc/ssl/both.pem");
-    (void)resolve_binding(b, bd, memo, scratch);
+    (void)resolve_binding(b, bd, memo);
     CHECK(b.resolve == Resolve::resolved);
     CHECK(b.cert_id == id_of(kLeaf));
     const std::string row = format_row(b);
     CHECK(row.find(kKeyText) == std::string::npos);
     CHECK(row.find("PRIVATE") == std::string::npos);
 
-    // The buffer is zero after return. The control: when the read filled it, it did hold the key text, so the
-    // zero check below is not a check of an empty buffer.
+    // The control: when the read had filled the block it held the key text, so the wipe record below is not a
+    // record of an empty block.
     REQUIRE(f.buffer_seen != nullptr);
-    REQUIRE(f.buffer_len == f.files["/etc/ssl/both.pem"].size());
-    CHECK(f.buffer_seen == scratch.data()); // the caller's own buffer, filled in place
-    CHECK(f.at_read.find(kKeyText) != std::string::npos); // the control: when the read had filled it, it held the key
-    for (std::size_t i = 0; i < f.buffer_len; ++i)
-        CHECK(f.buffer_seen[i] == '\0'); // and after return every byte of it is zero
+    CHECK(f.at_read.find(kKeyText) != std::string::npos);
+    CHECK(yuzu::test::WipeProbe::wiped_once(f.buffer_seen, f.buffer_cap)); // and after return the whole block is zero
+}
 
-    // and after a boundary that throws once it has filled the buffer
+TEST_CASE("protocols resolver: a boundary that throws after filling the buffer leaves the block wiped",
+          "[protocols][action]") {
+    const std::string key_block = "-----BEGIN PRIVATE KEY-----\n" + std::string(kKeyText) + "\n-----END PRIVATE KEY-----\n";
+    yuzu::test::WipeProbe probe;
     Fake t;
     t.files["/etc/ssl/both.pem"] = key_block + pem("CERTIFICATE", kLeaf);
     t.throw_after_fill = true;
-    auto bd2 = t.boundaries();
-    ResolveMemo memo2(false, false);
-    std::string scratch2;
+    auto bd = t.boundaries();
+    ResolveMemo memo(false, false);
     auto c = path_binding("/etc/ssl/both.pem");
-    CHECK_THROWS_AS(resolve_binding(c, bd2, memo2, scratch2), std::runtime_error);
+    CHECK_THROWS_AS(resolve_binding(c, bd, memo), std::runtime_error);
     REQUIRE(t.buffer_seen != nullptr);
-    for (std::size_t i = 0; i < t.buffer_len; ++i)
-        CHECK(t.buffer_seen[i] == '\0');
+    CHECK(yuzu::test::WipeProbe::wiped_once(t.buffer_seen, t.buffer_cap));
+}
+
+TEST_CASE("protocols resolver: a read that fails after filling the buffer leaves the block wiped",
+          "[protocols][action]") {
+    const std::string key_block = "-----BEGIN PRIVATE KEY-----\n" + std::string(kKeyText) + "\n-----END PRIVATE KEY-----\n";
+    yuzu::test::WipeProbe probe;
+    Fake f;
+    f.files["/etc/ssl/both.pem"] = key_block + pem("CERTIFICATE", kLeaf);
+    f.fail_after_fill = ReadStatus::unreadable;
+    auto bd = f.boundaries();
+    ResolveMemo memo(false, false);
+    auto b = path_binding("/etc/ssl/both.pem");
+    (void)resolve_binding(b, bd, memo);
+    CHECK(b.resolve == Resolve::unreadable);
+    CHECK(b.cert_id == "-");
+    REQUIRE(f.buffer_seen != nullptr);
+    CHECK(f.at_read.find(kKeyText) != std::string::npos); // the control: the failed read had filled the block
+    CHECK(yuzu::test::WipeProbe::wiped_once(f.buffer_seen, f.buffer_cap));
+}
+
+TEST_CASE("protocols resolver: a parse that refuses the file leaves the scratch block and every object block wiped",
+          "[protocols][action]") {
+    // a file with no certificate block: the scratch block is the only block, and the parse refuses it
+    {
+        yuzu::test::WipeProbe probe;
+        Fake n;
+        n.files["/etc/ssl/notes.txt"] = std::string(kKeyText) + " and no certificate\n";
+        auto bd = n.boundaries();
+        ResolveMemo memo(false, false);
+        auto b = path_binding("/etc/ssl/notes.txt");
+        (void)resolve_binding(b, bd, memo);
+        CHECK(b.resolve == Resolve::not_a_certificate);
+        REQUIRE(n.buffer_seen != nullptr);
+        CHECK(yuzu::test::WipeProbe::wiped_once(n.buffer_seen, n.buffer_cap));
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+    // a key body framed by a certificate label: the parse hands the resolver an object whose DER it rejects, and
+    // that object's block is wiped with the scratch block (the control is the record count: scratch, the decoded
+    // text, and the object)
+    {
+        yuzu::test::WipeProbe probe;
+        const std::string key_der =
+            std::string("\x30\x14\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x08\x04\x06KEYKEY", 22);
+        Fake k;
+        k.files["/etc/ssl/key.pem"] = pem("CERTIFICATE", key_der);
+        auto bd = k.boundaries();
+        ResolveMemo memo(false, false);
+        auto b = path_binding("/etc/ssl/key.pem");
+        (void)resolve_binding(b, bd, memo);
+        CHECK(b.resolve == Resolve::not_a_certificate);
+        REQUIRE(k.buffer_seen != nullptr);
+        CHECK(yuzu::test::WipeProbe::wiped(k.buffer_seen));
+        CHECK(yuzu::test::WipeProbe::count() >= 3);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
 }
 
 TEST_CASE("protocols wipe: detail::wipe zeroes the whole capacity, so a cleared string and an erased front are wiped too",
@@ -296,15 +354,14 @@ TEST_CASE("protocols resolver: one two-certificate file answers by use, in eithe
         f.files["/etc/ssl/bundle.pem"] = bundle;
         auto bd = f.boundaries();
         ResolveMemo memo(false, false);
-        std::string scratch;
         auto presented = path_binding("/etc/ssl/bundle.pem", Use::presented);
         auto anchor = path_binding("/etc/ssl/bundle.pem", Use::trust_anchor);
         if (presented_first) {
-            (void)resolve_binding(presented, bd, memo, scratch);
-            (void)resolve_binding(anchor, bd, memo, scratch);
+            (void)resolve_binding(presented, bd, memo);
+            (void)resolve_binding(anchor, bd, memo);
         } else {
-            (void)resolve_binding(anchor, bd, memo, scratch);
-            (void)resolve_binding(presented, bd, memo, scratch);
+            (void)resolve_binding(anchor, bd, memo);
+            (void)resolve_binding(presented, bd, memo);
         }
         INFO(presented_first);
         CHECK(presented.resolve == Resolve::resolved);
@@ -318,11 +375,10 @@ TEST_CASE("protocols resolver: one two-certificate file answers by use, in eithe
     one.files["/etc/ssl/one.pem"] = pem("CERTIFICATE", kCa);
     auto bd = one.boundaries();
     ResolveMemo memo(false, false);
-    std::string scratch;
     auto a = path_binding("/etc/ssl/one.pem", Use::trust_anchor);
     auto p = path_binding("/etc/ssl/one.pem", Use::presented);
-    (void)resolve_binding(a, bd, memo, scratch);
-    (void)resolve_binding(p, bd, memo, scratch);
+    (void)resolve_binding(a, bd, memo);
+    (void)resolve_binding(p, bd, memo);
     CHECK(a.resolve == Resolve::resolved);
     CHECK(p.resolve == Resolve::resolved);
     CHECK(a.cert_id == p.cert_id);
@@ -336,9 +392,8 @@ TEST_CASE("protocols resolver: a TRUSTED CERTIFICATE block resolves to the certi
     f.files["/etc/ssl/trusted.pem"] = pem("TRUSTED CERTIFICATE", body);
     auto bd = f.boundaries();
     ResolveMemo memo(false, false);
-    std::string scratch;
     auto b = path_binding("/etc/ssl/trusted.pem", Use::trust_anchor);
-    (void)resolve_binding(b, bd, memo, scratch);
+    (void)resolve_binding(b, bd, memo);
     CHECK(b.resolve == Resolve::resolved);
     CHECK(b.cert_id == id_of(kCa));  // what discover calls its id
     CHECK(b.cert_id != id_of(body)); // the control: the whole decoded block hashes to another value
@@ -351,10 +406,9 @@ TEST_CASE("protocols resolver: a file with one good and one undecodable certific
     f.files["/etc/ssl/half.pem"] = pem("CERTIFICATE", kLeaf) + broken;
     auto bd = f.boundaries();
     ResolveMemo memo(false, false);
-    std::string scratch;
     for (const auto use : {Use::presented, Use::trust_anchor}) {
         auto b = path_binding("/etc/ssl/half.pem", use);
-        (void)resolve_binding(b, bd, memo, scratch);
+        (void)resolve_binding(b, bd, memo);
         CHECK(b.resolve == Resolve::not_a_certificate);
         CHECK(b.cert_id == "-");
     }
@@ -373,9 +427,8 @@ TEST_CASE("protocols resolver: a block a label frames as a certificate but no re
         f.files["/etc/ssl/x.pem"] = file;
         auto bd = f.boundaries();
         ResolveMemo memo(false, false);
-        std::string scratch;
         auto b = path_binding("/etc/ssl/x.pem", use);
-        (void)resolve_binding(b, bd, memo, scratch);
+        (void)resolve_binding(b, bd, memo);
         return b;
     };
     struct Case {
@@ -419,9 +472,8 @@ TEST_CASE("protocols resolver: a refused path makes no boundary call", "[protoco
         f.files[c.path] = pem("CERTIFICATE", kLeaf);
         auto bd = f.boundaries();
         ResolveMemo memo(false, c.windows);
-        std::string scratch;
         auto b = path_binding(c.path);
-        (void)resolve_binding(b, bd, memo, scratch);
+        (void)resolve_binding(b, bd, memo);
         INFO(c.path);
         CHECK(b.resolve == Resolve::refused_path);
         CHECK(f.calls.empty());
@@ -431,9 +483,8 @@ TEST_CASE("protocols resolver: a refused path makes no boundary call", "[protoco
     f.files["/etc/ssl/site.pem"] = pem("CERTIFICATE", kLeaf);
     auto bd = f.boundaries();
     ResolveMemo memo(false, false);
-    std::string scratch;
     auto b = path_binding("/etc/ssl/site.pem");
-    (void)resolve_binding(b, bd, memo, scratch);
+    (void)resolve_binding(b, bd, memo);
     CHECK(f.calls.size() == 1);
 
     // macOS: a path under /etc is read at its /private form
@@ -442,7 +493,7 @@ TEST_CASE("protocols resolver: a refused path makes no boundary call", "[protoco
     auto bd2 = m.boundaries();
     ResolveMemo mac_memo(true, false);
     auto mb = path_binding("/etc/ssl/site.pem");
-    (void)resolve_binding(mb, bd2, mac_memo, scratch);
+    (void)resolve_binding(mb, bd2, mac_memo);
     CHECK(mb.resolve == Resolve::resolved);
     CHECK(m.calls == std::vector<std::string>{"read /private/etc/ssl/site.pem"});
 }
@@ -470,9 +521,8 @@ TEST_CASE("protocols resolver: every read status has one token, one coverage eff
         f.status["/etc/ssl/site.pem"] = row.status;
         auto bd = f.boundaries();
         ResolveMemo memo(false, false);
-        std::string scratch;
         auto b = path_binding("/etc/ssl/site.pem");
-        const auto r = resolve_binding(b, bd, memo, scratch);
+        const auto r = resolve_binding(b, bd, memo);
         INFO(static_cast<int>(row.status));
         CHECK(b.resolve == row.token);
         CHECK(r.gap == row.gap);
@@ -484,9 +534,8 @@ TEST_CASE("protocols resolver: every read status has one token, one coverage eff
     f.status["/etc/ssl/site.pem"] = ReadStatus::out_of_time;
     auto bd = f.boundaries();
     ResolveMemo memo(false, false);
-    std::string scratch;
     auto b = path_binding("/etc/ssl/site.pem");
-    auto r = resolve_binding(b, bd, memo, scratch);
+    auto r = resolve_binding(b, bd, memo);
     CHECK(r.out_of_time);
     CHECK(b.resolve == Resolve::not_attempted);
     // ... and the same when the clock has run out before the call: no call is made, nothing is stored
@@ -495,10 +544,10 @@ TEST_CASE("protocols resolver: every read status has one token, one coverage eff
     late.out_of_time = true;
     auto bd2 = late.boundaries();
     auto lb = path_binding("/etc/ssl/site.pem");
-    CHECK(resolve_binding(lb, bd2, memo, scratch).out_of_time);
+    CHECK(resolve_binding(lb, bd2, memo).out_of_time);
     CHECK(late.calls.empty());
     late.out_of_time = false; // control: with time left the same binding resolves, so the cut answer was not kept
-    CHECK_FALSE(resolve_binding(lb, bd2, memo, scratch).out_of_time);
+    CHECK_FALSE(resolve_binding(lb, bd2, memo).out_of_time);
     CHECK(lb.resolve == Resolve::resolved);
 
     // a file one byte past the object bound, read by read_cert_object (the call make_cert_file_reader makes), is over
@@ -511,11 +560,11 @@ TEST_CASE("protocols resolver: every read status has one token, one coverage eff
             c.call = Bounded::Completed;
             c.chunk.status = yuzu::shared::fs_read::ReadStatus::ok;
             c.chunk.stamp.size = content.size();
-            c.chunk.bytes = content.substr((std::min)(static_cast<std::size_t>(offset), content.size()), max);
+            c.chunk.bytes = yuzu::shared::SecretBytes(std::string_view(content.substr((std::min)(static_cast<std::size_t>(offset), content.size()), max)));
             c.chunk.eof = c.chunk.bytes.size() < max;
             return c;
         };
-        std::string out;
+        yuzu::shared::SecretBytes out;
         const auto status = read_cert_object("/etc/ssl/big.pem", std::vector<std::string>{},
                                              std::chrono::steady_clock::time_point::max(), reader,
                                              [] { return std::chrono::steady_clock::time_point{}; }, out);
@@ -534,14 +583,13 @@ TEST_CASE("protocols resolver: a sha1 reference is one find in the named store, 
     f.stores["WebHosting/" + kThumb] = found(std::string(64, 'b'));
     auto bd = f.boundaries();
     ResolveMemo memo(false, true);
-    std::string scratch;
 
     auto my = sha1_binding_of(kThumb);
-    CHECK_FALSE(resolve_binding(my, bd, memo, scratch).gap);
+    CHECK_FALSE(resolve_binding(my, bd, memo).gap);
     CHECK(my.resolve == Resolve::resolved);
     CHECK(my.cert_id == id);
     auto other = sha1_binding_of(kThumb, "WebHosting");
-    (void)resolve_binding(other, bd, memo, scratch);
+    (void)resolve_binding(other, bd, memo);
     CHECK(other.cert_id == std::string(64, 'b'));
     CHECK(f.calls == std::vector<std::string>{"find MY " + kThumb, "find WebHosting " + kThumb});
 
@@ -553,8 +601,8 @@ TEST_CASE("protocols resolver: a sha1 reference is one find in the named store, 
     ResolveMemo memo2(false, true);
     auto missing = sha1_binding_of(kThumb); // nothing scripted: the fake's find answers not_in_store()
     auto no_store = sha1_binding_of(kThumb, "Gone");
-    CHECK_FALSE(resolve_binding(missing, bd2, memo2, scratch).gap);
-    CHECK_FALSE(resolve_binding(no_store, bd2, memo2, scratch).gap);
+    CHECK_FALSE(resolve_binding(missing, bd2, memo2).gap);
+    CHECK_FALSE(resolve_binding(no_store, bd2, memo2).gap);
     CHECK(missing.resolve == Resolve::not_found);
     CHECK(no_store.resolve == Resolve::not_found);
 
@@ -566,7 +614,7 @@ TEST_CASE("protocols resolver: a sha1 reference is one find in the named store, 
     auto bd3 = big.boundaries();
     ResolveMemo memo3(false, true);
     auto o = sha1_binding_of(kThumb);
-    CHECK_FALSE(resolve_binding(o, bd3, memo3, scratch).gap);
+    CHECK_FALSE(resolve_binding(o, bd3, memo3).gap);
     CHECK(o.resolve == Resolve::over_object_bound);
 
     // CH-1: a failed OPEN or a failed FIND could not find out: unreadable and a gap. The open and the find each
@@ -594,7 +642,7 @@ TEST_CASE("protocols resolver: a sha1 reference is one find in the named store, 
         ResolveMemo memo4(false, true);
         auto b = sha1_binding_of(kThumb);
         INFO(static_cast<int>(answer.status) << "/" << answer.open_error << "/" << answer.find_error);
-        CHECK(resolve_binding(b, bd4, memo4, scratch).gap);
+        CHECK(resolve_binding(b, bd4, memo4).gap);
         CHECK(b.resolve == Resolve::unreadable);
     }
     Fake control;
@@ -602,7 +650,7 @@ TEST_CASE("protocols resolver: a sha1 reference is one find in the named store, 
     auto bd6 = control.boundaries();
     ResolveMemo memo6(false, true);
     auto absent_one = sha1_binding_of(kThumb);
-    CHECK_FALSE(resolve_binding(absent_one, bd6, memo6, scratch).gap);
+    CHECK_FALSE(resolve_binding(absent_one, bd6, memo6).gap);
     CHECK(absent_one.resolve == Resolve::not_found);
 
     // an unbound find (off Windows) is not_attempted, with no gap
@@ -611,7 +659,7 @@ TEST_CASE("protocols resolver: a sha1 reference is one find in the named store, 
     bd5.find_cert = nullptr;
     ResolveMemo memo5(false, false);
     auto none = sha1_binding_of(kThumb);
-    CHECK_FALSE(resolve_binding(none, bd5, memo5, scratch).gap);
+    CHECK_FALSE(resolve_binding(none, bd5, memo5).gap);
     CHECK(none.resolve == Resolve::not_attempted);
 }
 
@@ -619,16 +667,15 @@ TEST_CASE("protocols resolver: a reference make_binding cut stays unsupported an
     Fake f;
     auto bd = f.boundaries();
     ResolveMemo memo(false, false);
-    std::string scratch;
     auto cut = make_binding(kCtx, Role::server, 1, "http", "-", RefKind::path, "pkcs11:token=x;pin-value=S3CRET");
     REQUIRE(cut.resolve == Resolve::unsupported_ref);
-    const auto r = resolve_binding(cut, bd, memo, scratch);
+    const auto r = resolve_binding(cut, bd, memo);
     CHECK_FALSE(r.gap);
     CHECK(cut.resolve == Resolve::unsupported_ref);
     CHECK(f.calls.empty());
     // and a binding with no reference at all
     auto none = make_binding(kCtx, Role::server, 1, "http", "-", RefKind::none, "-");
-    (void)resolve_binding(none, bd, memo, scratch);
+    (void)resolve_binding(none, bd, memo);
     CHECK(none.resolve == Resolve::not_attempted);
     CHECK(f.calls.empty());
 }
@@ -640,11 +687,10 @@ TEST_CASE("protocols resolver: a reference named twice in a slice is one boundar
     f.status["/etc/ssl/denied.pem"] = ReadStatus::permission_denied;
     auto bd = f.boundaries();
     ResolveMemo memo(false, false);
-    std::string scratch;
     auto first = path_binding("/etc/ssl/denied.pem");
     auto second = path_binding("/etc/ssl/denied.pem", Use::trust_anchor);
-    CHECK(resolve_binding(first, bd, memo, scratch).gap);
-    CHECK(resolve_binding(second, bd, memo, scratch).gap); // the gap is as true the second time
+    CHECK(resolve_binding(first, bd, memo).gap);
+    CHECK(resolve_binding(second, bd, memo).gap); // the gap is as true the second time
     CHECK(f.calls.size() == 1);
 
     // the 257th distinct reference still resolves, and is read again each time (nothing is kept past the cap)
@@ -655,14 +701,14 @@ TEST_CASE("protocols resolver: a reference named twice in a slice is one boundar
         const std::string path = "/etc/ssl/c" + std::to_string(i) + ".pem";
         many.files[path] = pem("CERTIFICATE", kLeaf);
         auto b = path_binding(path);
-        (void)resolve_binding(b, bd2, memo2, scratch);
+        (void)resolve_binding(b, bd2, memo2);
         CHECK(b.resolve == Resolve::resolved);
     }
     const auto before = many.calls.size();
     auto last = path_binding("/etc/ssl/c" + std::to_string(kMaxResolveMemo) + ".pem");
-    (void)resolve_binding(last, bd2, memo2, scratch);
+    (void)resolve_binding(last, bd2, memo2);
     auto earliest = path_binding("/etc/ssl/c0.pem");
-    (void)resolve_binding(earliest, bd2, memo2, scratch);
+    (void)resolve_binding(earliest, bd2, memo2);
     CHECK(many.calls.size() == before + 1); // the 257th was not kept (read again); the first still is
     CHECK(last.resolve == Resolve::resolved);
 }
@@ -818,7 +864,7 @@ struct World {
         ProtoEnv env;
         env.request = &req;
         env.plan = plan;
-        env.key = key;
+        env.key.value = key;
         env.device_busy = [this] {
             ++busy_reads;
             return busy;

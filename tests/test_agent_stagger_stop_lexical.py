@@ -14,6 +14,9 @@
      `is_protective_action` (dropping either keeps every unit test green while a queued containment
      action can stall behind stuck ordinary commands).
 
+  5. the reconnect loop's inline final-teardown block arms its own ShutdownDeadlineGuard as its first
+     statement, in the block's own scope (the run()-exit guard is not armed yet when that block runs).
+
 The behavioural proof of the slicing is tests/unit/test_interruptible_wait.cpp; this pins the wiring the
 unit tests cannot see.
 
@@ -57,6 +60,12 @@ def check(src):
     # run()'s teardown guard closes the start gate before any plugin is shut down, on EVERY exit.
     if not re.search(r"ShutdownDeadlineGuard watchdog\{kShutdownDeadlineGrace\};[^;]*(?:;\s*//[^\n]*|\n\s*//[^\n]*)*\s*command_pool_closing_\.store\(true", src):
         defects.append("run()'s teardown guard does not set command_pool_closing_ before shutting plugins down")
+    # The inline final teardown (before run()'s ScopeExit) has a deadline of its own, in the block's scope.
+    if not re.search(r"if \(stop_requested_\.load\(std::memory_order_acquire\)\) \{\s*"
+                     r"yuzu::agent::ShutdownDeadlineGuard teardown_watchdog\{kShutdownDeadlineGrace\};\s*"
+                     r"quiesce_run_workers\(\);", strip_comments(src)):
+        defects.append("the inline final-teardown block does not arm ShutdownDeadlineGuard before it joins the workers "
+                       "and shuts the plugins down")
     # The reserved lane (ADR-2005). Matched on comment-stripped source so a comment cannot satisfy a pin.
     code = strip_comments(src)
     pools = re.findall(r"std::make_unique<ThreadPool>\(([^;]*?)\);", code, re.S)
@@ -104,6 +113,8 @@ def replace_last(src, old, new):
 
 def selftest(src):
     mutants = {
+        "final teardown has no deadline": src.replace("yuzu::agent::ShutdownDeadlineGuard teardown_watchdog{kShutdownDeadlineGrace};", "", 1),
+        "final teardown deadline ends before the teardown": src.replace("yuzu::agent::ShutdownDeadlineGuard teardown_watchdog{kShutdownDeadlineGrace};", "{ yuzu::agent::ShutdownDeadlineGuard teardown_watchdog{kShutdownDeadlineGrace}; }", 1),
         "bare sleep": src.replace("if (!sleep_interruptible(std::chrono::seconds(total_delay),", "std::this_thread::sleep_for(std::chrono::seconds(total_delay)); if (!sleep_interruptible(std::chrono::seconds(0),", 1),
         "no closing flag set": src.replace("command_pool_closing_.store(true, std::memory_order_release);", ""),
         "run() exit guard does not close the gate": src.replace("command_pool_closing_.store(true, std::memory_order_release);", "", 1),

@@ -39,9 +39,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 OPTIONS = ROOT / "meson.options"
 BUILD = ROOT / "meson.build"
 SETUP = ROOT / "scripts" / "setup.sh"
@@ -126,9 +129,10 @@ def problems(options: str, build: str, other_builds: dict) -> list:
 
 
 def other_meson_builds() -> dict:
-    out = subprocess.run(["git", "ls-files", "*meson.build"], cwd=ROOT,
-                         capture_output=True, text=True)
-    paths = out.stdout.split() if out.returncode == 0 else []
+    if not (ROOT / ".git").exists():
+        paths = []  # not a git checkout (a source tarball): no other meson.build is checked
+    else:
+        paths = bounded_git.ls_files(ROOT, "*meson.build")  # in a checkout, a failed listing fails
     return {p: (ROOT / p).read_text(encoding="utf-8") for p in paths
             if p != "meson.build" and (ROOT / p).is_file()}
 
@@ -141,6 +145,19 @@ class ServerFeatureOptionLexical(unittest.TestCase):
 
     def test_source_is_clean(self):
         self.assertEqual(problems(self.options, self.build, self.others), [])
+
+    def test_listing_failure_fails_in_a_checkout_only(self):
+        """A failed listing in a checkout raises; only a tree with no .git checks no other meson.build."""
+        failure = RuntimeError("git ls-files did not finish within 10 s")
+        module = sys.modules[__name__]
+        with unittest.mock.patch.object(bounded_git, "ls_files", side_effect=failure), \
+                tempfile.TemporaryDirectory(prefix="yuzu_test_server_opt_") as tmp:
+            # Both halves use a scratch ROOT, so the test holds in a source tarball too.
+            with unittest.mock.patch.object(module, "ROOT", Path(tmp)):
+                self.assertEqual(other_meson_builds(), {})  # no .git: not a checkout
+                (Path(tmp) / ".git").mkdir()
+                with self.assertRaises(RuntimeError):
+                    other_meson_builds()
 
     def test_mutations_are_caught(self):
         mutations = {

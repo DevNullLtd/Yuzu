@@ -14,11 +14,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "dispatch_denial.hpp" // detail::DispatchDenialReason
 
 namespace yuzu::server::file_search_job {
 
@@ -81,6 +84,52 @@ inline constexpr std::size_t kMaxAnswerBytes = 16u * 1024 * 1024;
 /// include), so no row the plugin can send is refused. Three layers use this one number: the answer
 /// rule below, the refusal in the store's record_answer, and the column CHECK of migration 3.
 inline constexpr std::size_t kMaxMatchRowBytes = 192u * 1024;
+
+/// The results reader's page: entries (a match row, or a device with no match row) served by default
+/// and at most, and the bytes of one response page. A surface's byte budget (`kResultsPageBytes` for
+/// REST, `kMcpResultsPageBytes` for MCP) bounds the stored row bytes in the store's one statement
+/// (memory) and the serialized page in the runner (wire).
+inline constexpr int kResultsDefaultRows = 200;
+inline constexpr int kResultsMaxRows = 1000;
+inline constexpr std::size_t kResultsPageBytes = 4u * 1024 * 1024;
+/// Characters of a device's `reason` a results page carries; the page read cuts it in SQL.
+inline constexpr int kResultsReasonChars = 256;
+/// What a results response body holds besides its devices: its fixed text and the longest cursor
+/// token (`fr1:`, a key of at most two digits, `:` and a 256-byte agent id in base64url, 351 bytes
+/// quoted). The job id's own text is subtracted separately.
+inline constexpr std::size_t kResultsEnvelopeBytes = 1024;
+/// What one device object holds besides the text of its agent id, state, reason and coverage: its
+/// keys, its two numbers, its punctuation and the comma before it (95 bytes, spelled out).
+inline constexpr std::size_t kResultsDeviceFixedBytes = 128;
+static_assert(kResultsDefaultRows >= 1 && kResultsDefaultRows <= kResultsMaxRows,
+              "the default page is inside the allowed range");
+static_assert(kMaxMatchRowBytes < kResultsPageBytes,
+              "the one entry a page always holds fits the page's byte cap");
+// One longest entry always fits a REST page with its envelope. A byte or character of text is at worst
+// six bytes on the wire (a control character's JSON escape); the row is capped by the table's CHECK
+// (kMaxMatchRowBytes), the agent id by the longest id the server accepts (256 bytes), the reason by
+// the SQL cut, the state by its CHECK (`in_flight` is the longest value) and the coverage is written only as `complete`,
+// `partial` or empty. A row's comma is one more byte, and the job id (at most 128 bytes) is
+// subtracted by `results_fit`.
+inline constexpr std::size_t kResultsLongestEntryBytes =
+    6 * (kMaxMatchRowBytes + 256 + std::size_t{kResultsReasonChars} + 9 + 8) + 1 +
+    kResultsDeviceFixedBytes + kResultsEnvelopeBytes + 6 * 128;
+static_assert(kResultsLongestEntryBytes <= kResultsPageBytes,
+              "one longest entry plus the envelope fits a results page");
+
+/// The byte budget of an MCP results page. A page is cut to it, and a page always holds its first
+/// entry, which may be larger.
+inline constexpr std::size_t kMcpResultsPageBytes = 1u * 1024 * 1024;
+/// The most bytes one MCP results answer holds, besides the request id the caller chose. A page
+/// payload is at most the larger of the budget and one longest entry (about 1.13 MiB when a row of
+/// kMaxMatchRowBytes is all control bytes: over the budget, and served alone). `structuredContent`
+/// carries the payload once. The text copy is a JSON string of a compact dump, which holds no raw
+/// control byte, so only its quotes and backslashes grow (`detail::json_escape`, mcp_jsonrpc.hpp):
+/// at most twice the payload. The last 8 KiB is the envelope around both.
+inline constexpr std::size_t kMcpResultsAnswerMaxBytes =
+    3 * std::max(kMcpResultsPageBytes, kResultsLongestEntryBytes) + 8u * 1024;
+static_assert(kMcpResultsAnswerMaxBytes <= kResultsPageBytes,
+              "an MCP results answer is never larger than a REST results page");
 
 /// True once a tick that began at `started_ms` has spent its budget at `now_ms` (the same monotonic
 /// clock for both; zero is a valid reading).
@@ -179,6 +228,121 @@ enum class CreateDecision { ok, empty_targets, confirmation_required };
     if (distinct_targets > kConfirmAbove && !confirm)
         return CreateDecision::confirmation_required;
     return CreateDecision::ok;
+}
+
+// ---- the job's spec ----
+
+/// The longest root and pattern a job may carry. They mirror the plugin's own ceilings
+/// (kMaxRootBytes, agents/plugins/file_search/src/file_search_rows.hpp; kMaxPatternBytes,
+/// agents/shared/file_search_query.hpp), which the server cannot include: a job is refused here, once,
+/// and not after one slice has been sent to every device. Pinned by literals in the rules test.
+inline constexpr std::size_t kMaxRootBytes = 4'096;
+inline constexpr std::size_t kMaxPatternBytes = 128;
+
+enum class SpecDecision { ok, invalid_root, invalid_pattern, invalid_kinds };
+
+[[nodiscard]] constexpr std::string_view to_token(SpecDecision d) noexcept {
+    switch (d) {
+    case SpecDecision::ok:
+        return "ok";
+    case SpecDecision::invalid_root:
+        return "invalid_root";
+    case SpecDecision::invalid_pattern:
+        return "invalid_pattern";
+    case SpecDecision::invalid_kinds:
+        return "invalid_kinds";
+    }
+    return {};
+}
+
+/// A text the job stores and every slice repeats: no byte below 0x20 (so no NUL) and no 0x7F.
+[[nodiscard]] constexpr bool is_plain_spec_text(std::string_view text) noexcept {
+    return std::ranges::none_of(text, [](char c) {
+        const auto b = static_cast<unsigned char>(c);
+        return b < 0x20 || b == 0x7F;
+    });
+}
+
+/// The shape of a job's root, pattern and kinds, judged before anything is stored or asked. The
+/// agent stays the authority for the full grammar of each: only what the server must hold to is
+/// decided here. A root and a pattern are non-empty, within their caps and plain text; kinds is
+/// exactly one of the plugin's tokens, or empty (files).
+[[nodiscard]] constexpr SpecDecision validate_spec(std::string_view root, std::string_view pattern,
+                                                   std::string_view kinds) noexcept {
+    if (root.empty() || root.size() > kMaxRootBytes || !is_plain_spec_text(root))
+        return SpecDecision::invalid_root;
+    if (pattern.empty() || pattern.size() > kMaxPatternBytes || !is_plain_spec_text(pattern))
+        return SpecDecision::invalid_pattern;
+    if (!kinds.empty() && kinds != "files" && kinds != "directories" && kinds != "both")
+        return SpecDecision::invalid_kinds;
+    return SpecDecision::ok;
+}
+
+// ---- the job's approval ----
+
+/// The definition id every file search job approval carries (a ticket's `definition_id`).
+inline constexpr std::string_view kApprovalDefinitionId = "file_search_job.create";
+/// A job id as a caller may name one: 1 to 128 of `A-Z a-z 0-9 _ -`, the path segment the REST
+/// routes accept.
+[[nodiscard]] constexpr bool is_valid_job_id(std::string_view id) noexcept {
+    return !id.empty() && id.size() <= 128 && std::ranges::all_of(id, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '-';
+    });
+}
+
+/// The longest approval id `create` accepts.
+inline constexpr std::size_t kMaxApprovalIdBytes = 128;
+
+/// An approval id is a token: non-empty, at most kMaxApprovalIdBytes, every byte in 0x21..0x7E. An
+/// empty id is no approval (the job runs on its creator's administrator role) and is never legal here.
+[[nodiscard]] constexpr bool is_valid_approval_id(std::string_view id) noexcept {
+    return !id.empty() && id.size() <= kMaxApprovalIdBytes &&
+           std::ranges::all_of(id, [](char c) {
+               const auto b = static_cast<unsigned char>(c);
+               return b >= 0x21 && b <= 0x7E;
+           });
+}
+
+/// The text whose SHA-256 is a job's `targets_sha256`: each of the sorted, de-duplicated ids
+/// (`normalize_targets`) followed by a newline. One function, so the runner that stores the digest
+/// and the surface that mints the ticket cannot spell it two ways.
+[[nodiscard]] inline std::string targets_digest_input(std::span<const std::string> sorted_ids) {
+    std::string out;
+    for (const std::string& id : sorted_ids) {
+        out += id;
+        out += '\n';
+    }
+    return out;
+}
+
+/// What an approval of a job binds, as the ticket's scope text: a marker line naming the cover
+/// window (the job window, which is also how long a first use covers), then the search by its root,
+/// pattern and kinds (each length-prefixed, so `a` + `bc` is not `ab` + `c`), the device count and
+/// the SHA-256 of the sorted device ids. The ids themselves are not part of it: a list of a fleet's
+/// size can be neither stored nor compared at each tick. The surface that mints the ticket and the
+/// runner that checks it both call this one function, from the same stored values, so a job whose
+/// stored row differs from what was approved asks for a different subject and is not covered.
+[[nodiscard]] inline std::string approval_subject(std::string_view root, std::string_view pattern,
+                                                  std::string_view kinds, std::size_t total,
+                                                  std::string_view targets_sha256) {
+    const auto prefixed = [](std::string_view key, std::string_view value) {
+        std::string line(key);
+        line += '=';
+        line += std::to_string(value.size());
+        line += ':';
+        line += value;
+        line += '\n';
+        return line;
+    };
+    std::string out = "file_search_job window_s=" + std::to_string(kJobWindowMs / 1000) + "\n";
+    out += prefixed("root", root);
+    out += prefixed("pattern", pattern);
+    out += prefixed("kinds", kinds);
+    out += "devices=" + std::to_string(total) + "\n";
+    out += "targets_sha256=";
+    out += targets_sha256;
+    return out;
 }
 
 /// The trial cohort: the first kCanaryDevices of the normalized (sorted) ids.
@@ -494,6 +658,60 @@ struct CanaryVerdict {
     if (window_passed)
         return {CanaryAction::fail, std::string(kReasonCanaryNoAnswer)};
     return {};
+}
+
+// ---- a refused slice ----
+
+/// The three-state question a refused slice asks before its job may be ended.
+enum class RefusalAsk { None, SendPermission, CreatorAccount, KillSwitch };
+
+/// What the dispatch chokepoint's refusal reason asks. The chokepoint fails closed, so a refusal on
+/// its own does not say whether the answer behind it is "no" or could not be read. `None` = no
+/// question is asked and the job is held. No `default:` arm: a reason added without a ruling is a
+/// build failure.
+[[nodiscard]] constexpr RefusalAsk refusal_ask(detail::DispatchDenialReason reason) noexcept {
+    using Reason = detail::DispatchDenialReason;
+    switch (reason) {
+    case Reason::Forbidden:
+        return RefusalAsk::SendPermission;
+    case Reason::AnonymousOperator:
+        return RefusalAsk::CreatorAccount;
+    case Reason::KillSwitched:
+        return RefusalAsk::KillSwitch;
+    case Reason::Unclassified:
+    case Reason::Ambiguous:
+    case Reason::ApprovalRequired:
+    case Reason::SecretNotConfigured:
+    case Reason::SecretUnavailable:
+    case Reason::SecretNotUtf8:
+        return RefusalAsk::None;
+    }
+    return RefusalAsk::None;
+}
+
+/// The reason a job ends with when the question's answer is a definite "no". Empty for `None`.
+[[nodiscard]] constexpr std::string_view refusal_end_reason(RefusalAsk ask) noexcept {
+    switch (ask) {
+    case RefusalAsk::SendPermission:
+        return "file_retrieval_read_denied";
+    case RefusalAsk::CreatorAccount:
+        return "creator_account_not_found";
+    case RefusalAsk::KillSwitch:
+        return detail::to_string(detail::DispatchDenialReason::KillSwitched); // the denial token
+    case RefusalAsk::None:
+        return {};
+    }
+    return {};
+}
+
+/// The end reason of a refused slice, given the answer to its question (true = the send is
+/// permitted). Empty = the job is held: only a definite "no" ends it, never an answer that could
+/// not be determined and never one that disagrees with the refusal.
+[[nodiscard]] inline std::string_view
+refusal_verdict(RefusalAsk ask, const std::expected<bool, std::string>& permitted) noexcept {
+    if (!permitted.has_value() || *permitted)
+        return {};
+    return refusal_end_reason(ask);
 }
 
 } // namespace yuzu::server::file_search_job

@@ -74,8 +74,8 @@ def main() -> int:
     # The unmutated tree is clean (the tripwire itself is green), every check individually.
     for label, fn in t.CHECKS:
         expect(fn(files) == [], f"the real tree must pass {label}: {fn(files)[:2]}")
-    expect(len(t.BOUND_OWNER_KEYS) == 12 and sum(t.BOUND_OWNER_KEYS.values()) == 12,
-           "twelve guarded owner-key handlers are frozen")
+    expect(len(t.BOUND_OWNER_KEYS) == 14 and sum(t.BOUND_OWNER_KEYS.values()) == 14,
+           "fourteen guarded owner-key handlers are frozen")
 
     # ---- CHECK 1: dispatched_by compares and uses --------------------------------------------
     anchor_rt = "            scope_arg = confined_list_scope(owner, gate.scope);\n"
@@ -186,6 +186,18 @@ def main() -> int:
             ("a default on get_children_checked", "execution_tracker.hpp",
              "get_children_checked(const std::string& parent_id, const ExecutionScope& scope) const;",
              "get_children_checked(const std::string& parent_id, const ExecutionScope& scope = std::nullopt) const;"),
+            ("the scope dropped from the targets read", "rest_api_v1.cpp",
+             "get_targets_checked(exec_id, query, scope_arg)", "get_targets_checked(exec_id, query)"),
+            ("a literal nullopt on the targets read", "rest_api_v1.cpp",
+             "get_targets_checked(exec_id, query, scope_arg)",
+             "get_targets_checked(exec_id, query, std::nullopt)"),
+            ("a braced empty scope on the targets read", "rest_api_v1.cpp",
+             "get_targets_checked(exec_id, query, scope_arg)", "get_targets_checked(exec_id, query, {})"),
+            ("a default scope on get_targets_checked", "execution_tracker.hpp",
+             "const ExecutionTargetQuery& q,\n"
+             "                                                           const ExecutionScope& scope) const;",
+             "const ExecutionTargetQuery& q,\n"
+             "                                                           const ExecutionScope& scope = std::nullopt) const;"),
             ("a new unchecked read of the tracker", "health_routes.cpp",
              "deps.execution_tracker->query_executions({.limit = 1000})",
              "deps.execution_tracker->query_executions({.limit = 99999})")):
@@ -230,7 +242,33 @@ def main() -> int:
                      "        auto more = deps.execution_tracker->query_executions_checked(q, scope_arg);"),
               "CHECK 3")
 
+    # The targets route's scope is built by confined_list_scope, never by hand.
+    must_fail("a hand-built scope on the targets route", t.check_scope_args,
+              mutate(files, "rest_api_v1.cpp",
+                     "scope_arg = confined_list_scope(owner, gate.scope);\n            }\n\n"
+                     "            // Query parameters",
+                     "scope_arg = yuzu::server::ExecutionScope{};\n            }\n\n"
+                     "            // Query parameters"), "CHECK 3")
+
     # ---- CHECK 4: the visibility predicates --------------------------------------------------
+    must_fail("a string-typed execution_targets_visible call", t.check_predicate_calls,
+              mutate(files, "rest_api_v1.cpp",
+                     "page->visible_any,\n                                                        gate.scope, owner)",
+                     "page->visible_any,\n                                                        gate.scope, session_name)"),
+              "CHECK 4")
+    must_fail("a four-argument execution_targets_visible call", t.check_predicate_calls,
+              mutate(files, "rest_api_v1.cpp", "statuses, page->visible_any,", "statuses,"), "CHECK 4")
+    must_fail("a string owner parameter on execution_targets_visible", t.check_predicate_calls,
+              mutate(files, "execution_scope_rules.hpp",
+                     "                                                    const ExecutionOwnerKey& owner) {\n"
+                     "    return execution_visible(exec, statuses, scope, owner) ||",
+                     "                                                    const std::string& owner) {\n"
+                     "    return execution_visible(exec, statuses, scope, owner) ||"), "CHECK 4")
+    must_fail("execution_visible fed a string inside execution_targets_visible", t.check_predicate_calls,
+              mutate(files, "execution_scope_rules.hpp",
+                     "    return execution_visible(exec, statuses, scope, owner) ||",
+                     "    std::string owner_name; return execution_visible(exec, statuses, scope, owner_name) ||"),
+              "CHECK 4")
     must_fail("a string-typed execution_visible call", t.check_predicate_calls,
               mutate(files, "execution_routes.cpp", "execution_visible(e, statuses, gate.scope, owner)",
                      "execution_visible(e, statuses, gate.scope, session->username)"), "CHECK 4")
@@ -302,8 +340,25 @@ def main() -> int:
               mutate(files, "execution_routes.cpp", "            if (username.empty()) {",
                      "            if (owner.empty()) {"), "CHECK 6")
     must_fail("an MCP guard replaced by a check on the key", t.check_guards,
-              mutate(files, "mcp_server.cpp", "if (gate.scope && session->username.empty()) {",
-                     "if (gate.scope && owner.empty()) {"), "CHECK 6")
+              mutate(files, "mcp_server.cpp",
+                     r'(tool_name == "list_executions".*?)if \(gate\.scope && session->username\.empty\(\)\) \{',
+                     r"\1if (gate.scope && owner.empty()) {", regex=True), "CHECK 6")
+    # MCP get_execution_targets. Each mutation is anchored after its `tool_name ==` header, so it
+    # cannot land in a sibling handler with the same lines.
+    mcp_targets = r'(tool_name == "get_execution_targets".*?)'
+    must_fail("the MCP targets handler passes session->username as the owner", t.check_predicate_calls,
+              mutate(files, "mcp_server.cpp", mcp_targets + r"gate\.scope, owner\)\) \{",
+                     r"\1gate.scope, session->username)) {", regex=True), "CHECK 4")
+    must_fail("the scope dropped from the MCP targets read", t.check_scope_args,
+              mutate(files, "mcp_server.cpp", "parsed->query, scope_arg)", "parsed->query)"),
+              "CHECK 3")
+    must_fail("the MCP targets handler's raw-username guard removed", t.check_guards,
+              mutate(files, "mcp_server.cpp", mcp_targets + r"session->username\.empty\(\)",
+                     r"\1owner_unresolved", regex=True), "CHECK 6")
+    must_fail("a four-argument execution_targets_visible call in the MCP handler",
+              t.check_predicate_calls,
+              mutate(files, "mcp_server.cpp", mcp_targets + r"statuses, page->visible_any,",
+                     r"\1statuses,", regex=True), "CHECK 4")
     must_fail("a new unguarded owner-key binding", t.check_guards,
               mutate(files, "workflow_routes.cpp", anchor_rt.strip() + "\n",
                      anchor_rt.strip() + "\n            const ExecutionOwnerKey extra = execution_owner_key(*session);\n"),
@@ -311,6 +366,21 @@ def main() -> int:
     must_fail("an owner-key binding in a new handler name", t.check_guards,
               mutate(files, "mcp_server.cpp", 'if (tool_name == "get_execution_children") {',
                      'if (tool_name == "get_execution_children_v2") {'), "CHECK 6")
+
+    must_fail("the targets route's raw-username guard replaced by a key check", t.check_guards,
+              mutate(files, "rest_api_v1.cpp",
+                     "if (session->username.empty()) {\n                    res.status = 503;\n"
+                     "                    res.set_content(\n"
+                     "                        detail::a4_error(res,\n"
+                     "                                         \"unable to resolve caller identity for a confined read\",\n"
+                     "                                         {.retry_after_ms = 5000}),\n"
+                     "                        \"application/json\");\n                    return;\n                }\n"
+                     "                owner = execution_owner_key(*session);\n"
+                     "                scope_arg = confined_list_scope(owner, gate.scope);\n            }\n\n"
+                     "            // Query parameters",
+                     "owner = execution_owner_key(*session);\n"
+                     "                scope_arg = confined_list_scope(owner, gate.scope);\n            }\n\n"
+                     "            // Query parameters"), "CHECK 6")
 
     must_fail("an inert owner-key use in a renamed (new) handler", t.check_guards,
               mutate(files, "mcp_server.cpp", 'if (tool_name == "get_execution_status") {',
@@ -321,17 +391,20 @@ def main() -> int:
                      "const bool owns_execution = exec && (execution_owner_key(*session).owns(*exec) ||"
                      " execution_owner_key(*session).owns(*exec));"), "CHECK 6")
 
-    # #9163: the record-owner stamp in server.cpp is a frozen, inert use.
-    stamp = "yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess))"
-    must_fail("a second record-owner stamp in the frozen server.cpp handler", t.check_guards,
-              mutate(files, "server.cpp", stamp,
-                     stamp + " + yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess))"),
-              "CHECK 6")
+    # #9163/#9703: the record-owner stamp in `stamp_record_owner` is a frozen, inert use.
+    stamp = "record_owner_of(execution_owner_key(sess))"
+    must_fail("a second record-owner stamp in the frozen stamp_record_owner", t.check_guards,
+              mutate(files, "execution_scope_rules.hpp", stamp,
+                     stamp + " + record_owner_of(execution_owner_key(sess))"), "CHECK 6")
     must_fail("the record-owner stamp bound to a variable instead of passed on", t.check_guards,
-              mutate(files, "server.cpp", stamp,
-                     "std::string(yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess))) +"
-                     " (void(auto k = yuzu::server::execution_owner_key(sess)), \"\")"),
+              mutate(files, "execution_scope_rules.hpp", stamp,
+                     "std::string(record_owner_of(execution_owner_key(sess))) +"
+                     " (void(auto k = execution_owner_key(sess)), \"\")"),
               "CHECK 6")
+    must_fail("a record-owner stamp reappearing in the server.cpp derivation", t.check_guards,
+              mutate(files, "server.cpp", "yuzu::server::stamp_record_owner(caller, sess);\n        return caller;\n    }\n\n    /// #9163/#9703",
+                     "(void)yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess));\n"
+                     "        return caller;\n    }\n\n    /// #9163/#9703"), "CHECK 6")
 
     # #9163: the ONE owner-admits closure the poll surfaces share is built once in server.cpp.
     admits = "return yuzu::server::execution_owner_key(sess).owns(rec);"

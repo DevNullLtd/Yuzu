@@ -38,7 +38,7 @@
 
 #include <linux_thread_caps.hpp>
 #include <macos_dataless_off.hpp>
-#include <macos_network_mounts.hpp>
+#include <macos_name_fold.hpp>
 #include <posix_secure_read.hpp>
 
 #include <algorithm>
@@ -59,10 +59,10 @@
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#include <yuzu/agent/macos_firmlinks_read.hpp>
 #include <yuzu/agent/scoped_cfref.hpp>
 
 #include <CoreFoundation/CoreFoundation.h>
-#include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/resource.h>
 #elif defined(__linux__)
@@ -87,57 +87,50 @@ const std::string_view kExceptionProvenance = "linux:file_search:exception";
 
 namespace {
 
-/// The mounts one search reads: those at or under the root and those that contain it.
+/// The mounts one search reads (fsr::kept_for_plan): those in scope of the root, every mount for the all-volumes
+/// root, every network-type mount and, on macOS, those the Data tree reaches under their Data spelling.
 [[nodiscard]] fsw::MountKeep keep_for(const std::string& root) {
-    return [&root](const yuzu::shared::MountEntry& e) { return under(e.mount_point, root) || under(root, e.mount_point); };
+    return [&root](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, kOs); };
 }
+
+#if defined(__APPLE__)
+/// The verified firmlinks of the host, in ONE bounded agent-core call (yuzu::agent::read_macos_firmlinks), asked for
+/// only when a search of `/`, of every volume or of a root on the Data volume sees that volume in its table
+/// (fsr::plan_reads_firmlinks): a search of any other root never walks the Data tree. Only a Completed answer
+/// with a parsed list gives one; a timeout, a busy or abandoned slot, an unreadable list and a rejected admission all
+/// leave it absent, and the plan then reads the Data volume as firmlinks_only.
+[[nodiscard]] std::optional<std::vector<yuzu::shared::Firmlink>>
+verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& table) {
+    if (!yuzu::shared::file_search::plan_reads_firmlinks(root))
+        return std::nullopt;
+    const std::string data_volume = yuzu::shared::macos_mount_fold(yuzu::shared::kMacosDataVolume);
+    if (std::ranges::none_of(table.entries, [&](const yuzu::shared::MountEntry& e) {
+            return yuzu::shared::macos_mount_fold(e.mount_point) == data_volume;
+        }))
+        return std::nullopt;
+    auto answer = yuzu::agent::read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),
+                                                    yuzu::agent::kFirmlinksReadDeadline);
+    if (answer.status != yuzu::agent::BoundedStatus::Completed)
+        return std::nullopt;
+    return std::move(answer.verified);
+}
+#endif
 
 } // namespace
 
-#if defined(__linux__)
-
-/// /proc/<pid>/mountinfo, reached hop by hop from "/" with no link followed (/proc/self is itself a link),
-/// streamed through the keep rule: the table is never held whole. nullopt when it cannot be had in full.
-std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
-    namespace sh = yuzu::shared;
-    const sh::DirOpen top = sh::open_dir_no_follow("/");
-    if (!top.opened())
-        return std::nullopt;
-    const sh::DirOpen proc = sh::open_dir_no_follow_at(top.dir.fd(), "proc");
-    if (!proc.opened())
-        return std::nullopt;
-    const std::string pid = std::to_string(::getpid());
-    const sh::DirOpen mine = sh::open_dir_no_follow_at(proc.dir.fd(), pid.c_str());
-    if (!mine.opened())
-        return std::nullopt;
-    const sh::FileOpen table = sh::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
-    if (!table.opened())
-        return std::nullopt;
-    return fsw::read_mount_entries_stream([fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); },
-                                         keep_for(root));
-}
-
-#else // __APPLE__
-
-/// getmntinfo_r_np(MNT_NOWAIT): the kernel's cache, answered without a call into any server. The same keep
-/// rule as the Linux read; the plan itself lets a later entry for a mount point cover an earlier one. A
-/// table of zero entries is a failed read (the root mount is always listed), as is one with more kept
-/// mounts than fsw::kMaxKeptMounts.
-std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
-    struct statfs* raw = nullptr;
-    const int n = ::getmntinfo_r_np(&raw, MNT_NOWAIT);
-    const std::unique_ptr<struct statfs, decltype(&::free)> listed{raw, &::free};
-    if (n <= 0 || raw == nullptr)
-        return std::nullopt;
-    yuzu::shared::MountTable table = yuzu::shared::macos_mount_entries(raw, n);
-    const fsw::MountKeep keep = keep_for(root);
-    std::erase_if(table.entries, [&keep](const yuzu::shared::MountEntry& e) { return !keep(e); });
-    if (table.entries.size() > fsw::kMaxKeptMounts)
-        return std::nullopt;
+/// The host's mount table (fsw::read_mount_table: /proc/<pid>/mountinfo on Linux, getmntinfo_r_np on macOS), streamed
+/// through the keep rule: the table is never held whole. nullopt when it cannot be had in full. On macOS, a table
+/// for `/`, for every volume or for a root on the Data volume also carries the verified firmlinks when the bounded read
+/// answered them.
+std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root,
+                                                       const std::function<bool()>& /*stop*/) {
+    auto table = fsw::read_mount_table(keep_for(root));
+#if defined(__APPLE__)
+    if (table)
+        table->firmlinks = verified_firmlinks_of(root, *table);
+#endif
     return table;
 }
-
-#endif
 
 // ---- the leg of one unit ----
 
@@ -161,7 +154,7 @@ UnitLeg os_make_leg(const Unit& unit) {
     fsw::SearchHooks hooks;
     hooks.around_lookup = around_lookup_hook();
     hooks.read_extents = [cell](int fd, const struct stat& st) { *cell = read_file_extents(fd, st); };
-    fsw::SearchLeg leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks));
+    fsw::SearchLeg leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks), {}, unit.network, unit.respelled);
 
     UnitLeg out;
     out.ops = std::move(leg.ops);
@@ -353,35 +346,7 @@ void os_in_worker_environment(const std::function<void()>& body) {
 #if defined(__APPLE__)
 
 std::string macos_canonical_name(std::string_view name) {
-    // The common case needs no CoreFoundation.
-    if (std::ranges::all_of(name, [](unsigned char c) { return c < 0x80; })) {
-        std::string out(name);
-        for (auto& c : out)
-            if (c >= 'A' && c <= 'Z')
-                c = static_cast<char>(c - 'A' + 'a');
-        return out;
-    }
-    using yuzu::agent::ScopedCFRef;
-    // Not well-formed UTF-8: CoreFoundation refuses it, and the name compares as the bytes it is.
-    // char to unsigned char: the aliasing every byte API permits; `name` outlives the call and CoreFoundation
-    // copies the bytes.
-    const ScopedCFRef<CFStringRef> text(CFStringCreateWithBytes(
-        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(name.data()), static_cast<CFIndex>(name.size()),
-        kCFStringEncodingUTF8, false));
-    if (!text)
-        return std::string(name);
-    ScopedCFRef<CFMutableStringRef> work(CFStringCreateMutableCopy(kCFAllocatorDefault, 0, text.get()));
-    if (!work)
-        return std::string(name);
-    CFStringNormalize(work.get(), kCFStringNormalizationFormC);
-    CFStringFold(work.get(), kCFCompareCaseInsensitive, nullptr);
-    CFStringNormalize(work.get(), kCFStringNormalizationFormC); // folding can leave a sequence unnormalised
-    const CFIndex room = CFStringGetMaximumSizeForEncoding(CFStringGetLength(work.get()), kCFStringEncodingUTF8) + 1;
-    std::string out(static_cast<std::size_t>(room), '\0');
-    if (CFStringGetCString(work.get(), out.data(), room, kCFStringEncodingUTF8) == 0)
-        return std::string(name);
-    out.resize(std::char_traits<char>::length(out.c_str()));
-    return out;
+    return yuzu::shared::macos_canonical_name(name);
 }
 
 fsr::NameSemantics os_name_semantics() {

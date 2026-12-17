@@ -225,7 +225,8 @@ TEST_CASE("poll record degrade vocabulary: `other` is last and the surface label
     CHECK(live::kPollRecordDegradeSurfaces.back() == "other");
     for (const auto s : live::kPollRecordDegradeSurfaces)
         CHECK(live::poll_record_degrade_surface_label(s) == s);
-    CHECK(live::poll_record_degrade_surface_label("dex") == "other"); // not a surface until PR 2
+    CHECK(live::poll_record_degrade_surface_label("dex_perf") == "dex_perf");
+    CHECK(live::poll_record_degrade_surface_label("dex") == "other"); // only the exact label counts
     CHECK(live::poll_record_degrade_surface_label("dashboard") == "other");
     // The reason set is the first counter's, not a copy.
     CHECK(live::record_lookup_degrade_label("query_failed") == "query_failed");

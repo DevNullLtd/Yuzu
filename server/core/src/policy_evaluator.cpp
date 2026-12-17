@@ -8,6 +8,7 @@
 #include "management_group_store.hpp"
 #include "on_behalf_guard.hpp" // onbehalf::sanitize_for_log (CWE-117: exception text can embed agent bytes)
 #include "mcp_jsonrpc.hpp" // json_exceeds_depth / kMcpMaxJsonDepth (#2437-class depth guard)
+#include "policy_restricted_verdict.hpp" // #9402
 #include "policy_store.hpp"
 #include "response_store.hpp"
 #include "response_tier_filter.hpp" // #4990
@@ -310,6 +311,12 @@ compute_delivered(const std::vector<std::string>& claimed,
         if (!not_delivered.count(a))
             delivered.push_back(a);
     return delivered;
+}
+
+/// The text a log line may carry for an exception raised while evaluating a check. For a restricted
+/// row the exception can embed the answer, so only a closed token is logged (#9402).
+std::string exception_text_for_log(bool restricted, const std::exception& e) {
+    return restricted ? std::string{"restricted_answer"} : onbehalf::sanitize_for_log(e.what(), 256);
 }
 
 } // namespace
@@ -1697,6 +1704,7 @@ void PolicyEvaluator::collect_ready() {
         // also abort every later ready item. Log + count + move on (the item is NOT retried;
         // its policy re-evaluates at its next interval). Fail-closed: nothing is recorded as
         // compliant here.
+        bool item_restricted = false;
         try {
         if (d_.before_item_hook)
             d_.before_item_hook(f.policy_id);
@@ -1704,23 +1712,32 @@ void PolicyEvaluator::collect_ready() {
         // reads as "no terminal response yet", the same as a genuinely slow
         // agent — verdict_for() below already treats an unmatched target as
         // "unknown", never a fabricated compliant/drifted verdict.
-        // #4990: the verdict and the first bytes of a check's output (`make_check_result`) are
-        // served by the compliance routes and MCP to readers below the Forensics tier. So this
-        // read EXCLUDES the Forensics plugins outright (`deny_all()`), so a Forensics row never
-        // yields a verdict or a stored copy of its output, whichever way it got here. A check of a
-        // plugin on the Forensics securable is not dispatched at all: every such action carries an
-        // execute gate, so `dispatch_instruction` refuses it and the targets show `blocked`. A check
-        // of a `certificates` read action (`list`, `details`, `discover` or `protocols`), flagged by
-        // the stored-row tier but ungated, IS dispatched; its answer is withheld by this exclusion
-        // and every target reads `unknown`. `certificates.scan` carries an execute gate, so a
-        // check of it is refused like a Forensics action and shows `blocked`.
-        const auto tier = d_.forensics_plugins
+        // #4990, #9402: the verdict and the first bytes of a check's output (`make_check_result`)
+        // are served by the compliance routes and MCP to readers below the Forensics tier.
+        // The Check phase reads the answer through `policy_verdict_read` and reduces a
+        // Forensics-tier row to its verdict: `policy_status.check_result` holds the fixed
+        // `kRestrictedCheckResult`, never the output, and no log line, audit row or metric label
+        // carries any of it (`policy_restricted_verdict.hpp`). That is the ONE call of the factory
+        // (tests/test_response_store_read_tripwire.py, CHECK 2c). A check of a plugin on the
+        // Forensics securable is not dispatched at all: every such action carries an execute gate,
+        // so `dispatch_instruction` refuses it and the targets show `blocked`; the same holds for
+        // `certificates.scan`, `certificates.walk` and `certificates.delete`. A check of an
+        // ungated Forensics-tier action (the `certificates` read actions `list`, `details`,
+        // `discover` and `protocols`, and `interaction.survey_result`) is dispatched and scored;
+        // `interaction.survey_cancel` is refused as destructive. The FixWait phase reads no
+        // verdict from an answer: its read excludes the Forensics plugins outright.
+        const auto tier = f.phase == Phase::Check
+                              ? ResponseTierFilter::policy_verdict_read(d_.forensics_plugins)
+                          : d_.forensics_plugins
                               ? ResponseTierFilter::exclude(*d_.forensics_plugins, authz::deny_all())
                               : ResponseTierFilter::refuse_unwired();
         auto rows = d_.response_store
                         ? d_.response_store->query_by_execution(f.execution_id, tier)
                               .value_or(std::vector<StoredResponse>{})
                         : std::vector<StoredResponse>{};
+        item_restricted = std::ranges::any_of(rows, [&](const StoredResponse& r) {
+            return stored_row_is_restricted(d_.forensics_plugins, r.plugin);
+        });
         auto best = latest_per_agent(rows);
 
         if (f.phase == Phase::Check) {
@@ -1729,8 +1746,11 @@ void PolicyEvaluator::collect_ready() {
                 // body would silently drop every LATER target (their verdict never recorded,
                 // never retried). Each target is therefore its own failure domain: whatever
                 // throws (a hostile response, a throwing store write) skips THAT target only.
+                bool restricted = item_restricted;
                 try {
                     auto it = best.find(tgt);
+                    restricted = it != best.end() &&
+                                 stored_row_is_restricted(d_.forensics_plugins, it->second.plugin);
                     std::string status, cr;
                     if (it == best.end() || it->second.status == kStatusRunning) {
                         status = "unknown"; // no terminal response within the grace window
@@ -1747,18 +1767,20 @@ void PolicyEvaluator::collect_ready() {
                                 d_.before_evaluate_hook(tgt);
                             status = verdict_for(it->second, f.policy_id, f.instruction_id,
                                                  f.compliance_expr, d_.instruction_store, &why);
-                            cr = make_check_result(it->second);
+                            cr = restricted ? std::string(kRestrictedCheckResult)
+                                            : make_check_result(it->second);
                         } catch (const std::bad_alloc&) {
                             throw;
                         } catch (const std::exception& e) {
                             spdlog::warn("policy_evaluator: policy {} check {} response from "
                                          "agent {} could not be evaluated ({}); verdict=error",
                                          f.policy_id, f.instruction_id, onbehalf::sanitize_for_log(tgt, 128),
-                                         onbehalf::sanitize_for_log(e.what(), 256));
+                                         exception_text_for_log(restricted, e));
                             status = "error";
                             // Evidence for the operator, without echoing the response that
                             // could not be evaluated.
-                            cr = R"({"reason":"unevaluable_response"})";
+                            cr = restricted ? std::string(kRestrictedCheckResult)
+                                            : std::string(R"({"reason":"unevaluable_response"})");
                             why = "exception";
                         }
                         if (!why.empty() && d_.metrics)
@@ -1797,7 +1819,7 @@ void PolicyEvaluator::collect_ready() {
                     spdlog::error("policy_evaluator: policy {} target {} skipped, check-phase "
                                   "evaluation threw: {}",
                                   f.policy_id, onbehalf::sanitize_for_log(tgt, 128),
-                                  onbehalf::sanitize_for_log(e.what(), 256));
+                                  exception_text_for_log(restricted, e));
                     if (d_.metrics)
                         d_.metrics
                             ->counter("yuzu_server_policy_eval_errors_total",
@@ -1920,7 +1942,7 @@ void PolicyEvaluator::collect_ready() {
         }
         } catch (const std::exception& e) {
             spdlog::error("policy_evaluator: collect_ready item for policy {} skipped: {}",
-                          f.policy_id, onbehalf::sanitize_for_log(e.what(), 256));
+                          f.policy_id, exception_text_for_log(item_restricted, e));
             if (d_.metrics)
                 d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", "collect_item"}})
                     .increment();

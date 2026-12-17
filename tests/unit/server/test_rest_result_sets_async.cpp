@@ -16,6 +16,9 @@
  * row, the no-agents / no-dispatch error paths, and the re-eval sibling rule.
  */
 
+#include "agent_registry.hpp"
+#include "command_capability.hpp"
+#include "event_bus.hpp"
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
 #include "inventory_store.hpp"
@@ -28,6 +31,7 @@
 #include "rest_api_v1.hpp"
 #include "result_set_members.hpp"
 #include "result_set_store.hpp"
+#include "scope_engine.hpp"
 #include "test_forensics_tier_fixture.hpp"
 #include "test_route_sink.hpp"
 
@@ -39,6 +43,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <expected>
 #include <format>
 #include <fstream>
 #include <memory>
@@ -50,6 +55,7 @@
 #include <vector>
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 using namespace yuzu::server;
 using yuzu::server::pg::PgConn;
@@ -79,6 +85,35 @@ yuzu::test::PgTestTemplate result_set_tpl{
         if (!store.is_open())
             throw std::runtime_error("resultset template: store failed to migrate");
     }};
+
+// A catalogue row with no secret parameter: what the fake dry run answers by default.
+constexpr CommandCapability kPlainRow{
+    .plugin = "filehash",
+    .action = "check",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Infrastructure",
+    .operation = yuzu::server::authz::Operation::Read,
+    .risk_tier = yuzu::server::authz::RiskTier::Low,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::None,
+};
+// A row that takes a delivered secret by reference (ADR-3011), shaped as `secret_row_well_formed`
+// requires.
+constexpr CommandCapability kSecretRefRow{
+    .plugin = "filehash",
+    .action = "check",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Infrastructure",
+    .operation = yuzu::server::authz::Operation::Read,
+    .risk_tier = yuzu::server::authz::RiskTier::Medium,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::AdminOrApproval,
+    .param_escalation_key = "secret_ref",
+    .param_escalation_securable = "PluginSecret",
+    .secret_param = "secret_ref",
+};
 
 struct DispatchCall {
     std::string plugin, action, scope_expr;
@@ -191,11 +226,19 @@ struct AsyncHarness {
     bool wire_fleet_read_fn{true};
     bool wire_all_agent_ids_fn{true};
 
+    /// The dispatch dry run the producers consult before any record is written (ADR-3011).
+    /// Default: every pair is admitted and carries no secret parameter. A test sets `authorize_row`
+    /// to the catalogue row the dry run answers (static storage: its names are string_views).
+    const CommandCapability* authorize_row{nullptr};
+    int authorize_calls{0};
+    bool wire_authorize{true}; ///< false: left unwired at registration (constructor argument)
+
     explicit AsyncHarness(pg::PgPool& pool, bool with_dispatch = true,
                           InventoryStore* inv = nullptr, bool with_exec_visible = true,
                           bool with_fleet_read_fn = true, bool with_all_agent_ids_fn = true,
-                          bool with_forensics_set = false, bool with_instruction_store = true)
-        : inventory(inv), wire_dispatch(with_dispatch), wire_exec_visible(with_exec_visible),
+                          bool with_forensics_set = false, bool with_instruction_store = true,
+                          bool with_authorize = true)
+        : inventory(inv), wire_authorize(with_authorize), wire_dispatch(with_dispatch), wire_exec_visible(with_exec_visible),
           wire_fleet_read_fn(with_fleet_read_fn), wire_all_agent_ids_fn(with_all_agent_ids_fn) {
         permit_exec = true; // each harness starts permissive
 
@@ -271,6 +314,16 @@ struct AsyncHarness {
             };
         }
 
+        RestApiV1::AuthorizeDispatchFn authorize_fn;
+        if (wire_authorize) {
+            authorize_fn = [this](const yuzu::server::DispatchCaller&, std::string_view,
+                                  std::string_view)
+                -> std::expected<CommandCapability, yuzu::server::detail::DispatchDenial> {
+                ++authorize_calls;
+                return authorize_row ? *authorize_row : kPlainRow;
+            };
+        }
+
         RestApiV1::ExecVisibleFn exec_visible_fn;
         if (wire_exec_visible) {
             exec_visible_fn = [this](const auth::Session&) -> yuzu::server::authz::VisibleSet {
@@ -314,7 +367,10 @@ struct AsyncHarness {
                             /*engine_principal_store=*/nullptr, /*access_review_store=*/nullptr,
                             /*auth_db=*/nullptr, /*directory_sync=*/nullptr,
                             /*stream_budget=*/nullptr, exec_visible_fn,
-                            /*list_read_fn=*/{}, fleet_read_fn);
+                            /*list_read_fn=*/{}, fleet_read_fn, /*agents_fn=*/{},
+                            /*response_visible_set_fn=*/{}, /*verify_api=*/nullptr,
+                            /*device_api=*/nullptr, /*dex_api=*/nullptr, /*dex_perf_api=*/nullptr,
+                            /*guardian_api=*/nullptr, /*tier_policy_fn=*/{}, authorize_fn);
     }
 
     /// Header value from the most recent `post`, "" if absent. Kept so a test
@@ -737,11 +793,13 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
         REQUIRE(inventory.is_open());
         auto lease = pool.acquire();
         REQUIRE(lease);
+        // Nine devices, each under the per-device limit, together over the 8 MiB budget.
         auto seeded = yuzu::server::pg::exec_params(
             lease.get(),
             "INSERT INTO inventory_store.inventory_data "
             "(agent_id, plugin, data_json, collected_at) "
-            "VALUES ('byte-agent', 'custom_large', repeat('x', 8388609), 1)",
+            "SELECT 'byte-' || g, 'custom_large', repeat('x', 1000000), 1 "
+            "FROM generate_series(1, 9) AS g",
             std::vector<std::string>{});
         REQUIRE(seeded.status() == PGRES_COMMAND_OK);
         lease.reset();
@@ -752,13 +810,35 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
         REQUIRE(status == 200);
         CHECK(query["result_truncated_by_cap"] == true);
         REQUIRE(query["data"].is_array());
-        CHECK(query["data"].empty());
+        CHECK(query["data"].size() == 8);
 
-        h.post("/api/v1/result-sets/from-inventory-query", R"({"name":"must-not-exist"})",
-               status);
+        auto refused = h.post("/api/v1/result-sets/from-inventory-query",
+                              R"({"name":"must-not-exist"})", status);
         REQUIRE(status == 503);
+        // UP-9: the refusal names WHICH cap cut the read, and a retry will not change it.
+        const auto message = refused["error"]["message"].get<std::string>();
+        CHECK(message.starts_with("INVENTORY_QUERY_TRUNCATED: byte_cap."));
+        CHECK(message.find("row cap") == std::string::npos);
+        CHECK(refused["error"]["retry_after_ms"].is_null());
+        const auto remediation = refused["error"]["remediation"].get<std::string>();
+        CHECK(remediation.starts_with("no change to this request"));
+        CHECK(remediation.find("POST /api/v1/result-sets (device_ids)") != std::string::npos);
+        REQUIRE_FALSE(h.audits.empty());
+        CHECK(h.audits.back().result == "failure");
+        CHECK(h.audits.back().detail ==
+              "reason=query_truncated source_kind=inventory_query cap=byte_cap");
         std::string next;
         CHECK(h.store->list_by_owner("operator-1", "", 50, next).empty());
+
+        // evaluate over the same read says byte_cap, not row_cap, and is not an empty "all clear".
+        auto evaluated = h.post(
+            "/api/v1/inventory/evaluate",
+            R"({"conditions":[{"plugin":"custom_large","field":"f","op":"exists","value":""}]})",
+            status);
+        REQUIRE(status == 200);
+        CHECK(evaluated["truncated"] == true);
+        CHECK(evaluated["truncated_reason"] == "byte_cap");
+        CHECK(evaluated["result_truncated_by_cap"] == true);
     }
     SECTION("from-inventory-query rejects an oversized conditions[] array before "
             "evaluating it, never creates a set") {
@@ -2593,6 +2673,9 @@ TEST_CASE("from-inventory-query: an oversized name is refused with 400, never "
 // real InventoryStore far enough to exercise the narrowing loop at all.
 // Mirrors the equivalent test already added for preview_scope_targets
 // (test_rest_scope_v1_routes.cpp).
+// Kills: the store call's scope argument replaced by nullopt (applied alone to production: the
+// store then returns both seeded devices and device_count reads 2, not 1). The scope reaching the
+// store is asserted through the produced membership, not a count of rows read.
 TEST_CASE("from-inventory-query: matched membership is confined to the caller's "
           "fleet_read_fn scope, never the whole fleet",
           "[pg][result_set][async][inventory][security]") {
@@ -2827,6 +2910,47 @@ TEST_CASE("from-inventory-query: a poisoned stored data_json refuses the request
             a.detail.find("poison_excluded") != std::string::npos)
             saw_poison_failure = true;
     CHECK(saw_poison_failure);
+}
+
+TEST_CASE("POST /api/v1/inventory/evaluate: a body that is not a JSON object is 400, not an exception",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    for (const char* bad : {"[]", "null", "5", R"("x")", "true"}) {
+        INFO(bad);
+        int status = 0;
+        h.post("/api/v1/inventory/evaluate", bad, status);
+        CHECK(status == 400);
+    }
+}
+
+TEST_CASE("from-inventory-query: a degraded inventory store is a 503 carrying the retry hint",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    // A size-1 inventory pool whose only connection the test holds: the store is open but every
+    // read times out, which is the store's degrade answer.
+    PgPool tiny{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(tiny.valid());
+    InventoryStore degraded{tiny};
+    REQUIRE(degraded.is_open());
+    AsyncHarness h(pool, /*with_dispatch=*/true, &degraded);
+    auto held = tiny.acquire();
+    REQUIRE(held);
+
+    int status = 0;
+    auto j = h.post("/api/v1/result-sets/from-inventory-query", R"({"name":"x"})", status);
+    REQUIRE(status == 503);
+    REQUIRE(j.contains("error"));
+    CHECK(j["error"]["message"].get<std::string>().find("inventory store degraded") !=
+          std::string::npos);
+    REQUIRE(j["error"]["retry_after_ms"].is_number());
+    CHECK(j["error"]["retry_after_ms"].get<std::int64_t>() == mcp::kMcpStoreFaultRetryMs);
 }
 
 // #4496: the healthy-only sibling of the test above - proves the refusal is
@@ -3092,6 +3216,156 @@ TEST_CASE("POST /api/v1/inventory/evaluate: a poisoned record is flagged via "
     REQUIRE(body["data"].size() == 1);
     CHECK(body["data"][0]["agent_id"] == "agent-healthy");
     CHECK(body["results_excluded_by_poison"] == 1);
+}
+
+// UP-9 / CH-9: an evaluation over a read that hit its 5000-row cap says so. The matches it returns
+// are then those of the newest 5000 records only, and the flag is the only signal that devices
+// beyond them were not read, so a caller must never see a cap-limited answer without it. Every
+// response carries `truncated` and `truncated_reason`, EXACT: a read of exactly 5000 rows is
+// complete (the read asks for one row more than the cap to tell the two apart).
+// Kills: the evaluate route dropping the verdict (or the page info it passes to the store), and the
+// read dropping its +1 probe (limit 5000, so a cut read looks whole): the 5001-row case goes red;
+// raising the flag on a read that was not cut: the 4999 and the exactly-5000 cases go red.
+TEST_CASE("POST /api/v1/inventory/evaluate: truncated and truncated_reason are exact at the "
+          "5000-row cap",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    const auto seed = [&](int first, int last) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "SELECT 'agent-' || g, 'custom', '{\"field1\":\"match\"}', g "
+            "FROM generate_series($1::int, $2::int) AS g",
+            std::vector<std::string>{std::to_string(first), std::to_string(last)});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    };
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    const std::string body =
+        R"({"conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]})";
+
+    seed(1, 4999);
+    int status = 0;
+    auto under = h.post("/api/v1/inventory/evaluate", body, status);
+    REQUIRE(status == 200);
+    CHECK(under["data"].size() == 4999);
+    CHECK(under["truncated"] == false);
+    REQUIRE(under.contains("truncated_reason"));
+    CHECK(under["truncated_reason"].is_null());
+    CHECK_FALSE(under.contains("result_truncated_by_cap"));
+
+    seed(5000, 5000); // exactly 5000 rows: the cap itself, nothing lost
+    auto exact = h.post("/api/v1/inventory/evaluate", body, status);
+    REQUIRE(status == 200);
+    CHECK(exact["data"].size() == 5000);
+    CHECK(exact["truncated"] == false);
+    CHECK(exact["truncated_reason"].is_null());
+    CHECK_FALSE(exact.contains("result_truncated_by_cap"));
+
+    seed(5001, 5001); // 5001 rows now: one more than the cap
+    auto over = h.post("/api/v1/inventory/evaluate", body, status);
+    REQUIRE(status == 200);
+    CHECK(over["data"].size() == 5000); // the newest 5000 only, the probe row is not evaluated
+    CHECK(over["truncated"] == true);
+    CHECK(over["truncated_reason"] == "row_cap");
+    REQUIRE(over.contains("result_truncated_by_cap"));
+    CHECK(over["result_truncated_by_cap"] == true);
+    // The newest 5000 are 2..5001: the oldest row (agent-1) is the one not read.
+    bool saw_oldest = false;
+    for (const auto& r : over["data"])
+        saw_oldest = saw_oldest || r["agent_id"] == "agent-1";
+    CHECK_FALSE(saw_oldest);
+}
+
+// UP-9: from-inventory-query materialises a TARGETING set, so a read cut by either cap is refused
+// (never a partial set), and the refusal names which cap. A read of exactly 5000 rows is whole and
+// is materialised. Kills: the +1 probe being dropped (the 5001-row read is then materialised as if
+// whole) and the refusal text losing its token or cause.
+TEST_CASE("POST /api/v1/result-sets/from-inventory-query: refuses a read cut at the row cap and "
+          "names it, materialises a read of exactly the cap",
+          "[pg][result_set][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    const auto seed = [&](int first, int last, const char* value) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "SELECT 'agent-' || g, 'custom', '{\"field1\":\"' || $3 || '\"}', g "
+            "FROM generate_series($1::int, $2::int) AS g",
+            std::vector<std::string>{std::to_string(first), std::to_string(last), value});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    };
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    // Only the newest rows carry the value the condition selects: the set stays small.
+    const std::string body =
+        R"({"name":"cap-probe","conditions":[{"plugin":"custom","field":"field1","op":"==","value":"hit"}]})";
+
+    seed(1, 4990, "miss");
+    seed(4991, 5000, "hit"); // exactly 5000 rows
+    int status = 0;
+    auto ok = h.post("/api/v1/result-sets/from-inventory-query", body, status);
+    REQUIRE(status == 201);
+    CHECK(ok["data"]["device_count"] == 10);
+
+    seed(5001, 5001, "hit"); // 5001 rows: the cap cut the read
+    auto refused = h.post("/api/v1/result-sets/from-inventory-query", body, status);
+    REQUIRE(status == 503);
+    const auto message = refused["error"]["message"].get<std::string>();
+    CHECK(message.starts_with("INVENTORY_QUERY_TRUNCATED: row_cap."));
+    CHECK(message.find("byte cap") == std::string::npos);
+    CHECK(refused["error"]["retry_after_ms"].is_null()); // a retry reads the same rows again
+    REQUIRE_FALSE(h.audits.empty());
+    CHECK(h.audits.back().detail ==
+          "reason=query_truncated source_kind=inventory_query cap=row_cap");
+    std::string next;
+    CHECK(h.store->list_by_owner("operator-1", "", 50, next).size() == 1); // only the first set
+}
+
+// Kills: the cap verdict preferring row_cap when the read was cut by both caps (the evaluate
+// route and the refusal token would then name the lesser cut: the byte budget returned fewer rows
+// than the row cap alone would have).
+TEST_CASE("POST /api/v1/inventory/evaluate and from-inventory-query: a read cut by both caps says "
+          "byte_cap",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        // 5001 rows of 2000 bytes: over the 5000-row cap and over the 8 MiB budget.
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "SELECT 'agent-' || g, 'custom', '{\"field1\":\"' || repeat('x', 2000) || '\"}', g "
+            "FROM generate_series(1, 5001) AS g",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    int status = 0;
+    auto evaluated = h.post(
+        "/api/v1/inventory/evaluate",
+        R"({"conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]})", status);
+    REQUIRE(status == 200);
+    CHECK(evaluated["truncated"] == true);
+    CHECK(evaluated["truncated_reason"] == "byte_cap");
+    auto refused = h.post("/api/v1/result-sets/from-inventory-query", R"({"name":"both"})", status);
+    REQUIRE(status == 503);
+    CHECK(refused["error"]["message"].get<std::string>().starts_with(
+        "INVENTORY_QUERY_TRUNCATED: byte_cap."));
 }
 
 // #4496: the healthy-only sibling of the test above - proves the field is
@@ -5883,4 +6157,371 @@ TEST_CASE("instruction-result sets: a stale-source refusal writes one denied row
         const auto id = seed_instruction_result(h, iid, nlohmann::json::object());
         refused("/api/v1/result-sets/" + id + "/re-eval", "", id);
     }
+}
+
+// Kills: either REST bulk read not asking the store for the per-device limit (the heavy device is
+// judged and joins the set), the response not naming it, the list ignoring the caller's scope, or
+// the audit row losing the count. The paged read must keep returning the device.
+TEST_CASE("REST inventory evaluate and from-inventory-query leave out a device over the per-device "
+          "limit and name it",
+          "[pg][result_set][inventory][inventory_bulk_limit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    inventory.upsert("dev-ok", "custom", R"({"field1":"hit"})", 100);
+    // Over the byte limit and, alone, over the 8 MiB budget of the whole read.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto seeded = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) VALUES ('dev-heavy', 'blob', repeat('x', 8388609), 900), "
+            "('dev-heavy', 'custom', '{\"field1\":\"hit\"}', 900)",
+            std::vector<std::string>{});
+        REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+    }
+    const std::string conditions =
+        R"("conditions":[{"plugin":"custom","field":"field1","op":"==","value":"hit"}])";
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    int status = 0;
+    const auto matched = [](const nlohmann::json& j) {
+        std::vector<std::string> out;
+        for (const auto& r : j.at("data"))
+            if (r.at("match").get<bool>())
+                out.push_back(r.at("agent_id").get<std::string>());
+        return out;
+    };
+
+    auto evaluated = h.post("/api/v1/inventory/evaluate", "{" + conditions + "}", status);
+    REQUIRE(status == 200);
+    CHECK(matched(evaluated) == std::vector<std::string>{"dev-ok"});
+    CHECK(evaluated["excluded_agents"] == nlohmann::json::array({"dev-heavy"}));
+    CHECK(evaluated["excluded_agent_count"] == 1);
+    CHECK(evaluated["truncated"] == false);
+
+    auto created = h.post("/api/v1/result-sets/from-inventory-query",
+                          R"({"name":"limited",)" + conditions + "}", status);
+    REQUIRE(status == 201);
+    CHECK(created["data"]["excluded_agents"] == nlohmann::json::array({"dev-heavy"}));
+    CHECK(created["data"]["excluded_agent_count"] == 1);
+    CHECK(created["data"]["device_count"] == 1);
+    std::string next_member;
+    CHECK(h.store->members(created["data"]["id"].get<std::string>(), "", 100, next_member) ==
+          std::vector<std::string>{"dev-ok"});
+    REQUIRE_FALSE(h.audits.empty());
+    CHECK(h.audits.back().result == "success");
+    CHECK(h.audits.back().detail == "inventory_query excluded_agent_count=1");
+    // The stored set counts the device it could not judge, so it is partial.
+    CHECK(created["data"]["agents_unanswered"] == 1);
+    CHECK(created["data"]["agents_failed"] == 0);
+    CHECK(created["data"]["partial"] == true);
+    const auto limited_id = created["data"]["id"].get<std::string>();
+    const auto owner = created["data"]["owner_principal"].get<std::string>();
+
+    // A scope that needs the set to be complete aborts; a plain reference still resolves.
+    {
+        yuzu::server::detail::EventBus bus;
+        yuzu::MetricsRegistry registry_metrics;
+        yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+        for (const char* id : {"dev-ok", "dev-heavy"}) {
+            yuzu::agent::v1::AgentInfo info;
+            info.set_agent_id(id);
+            (void)registry.register_agent(info);
+        }
+        const auto evaluate = [&](const std::string& expression) {
+            auto parsed = yuzu::scope::parse(expression);
+            REQUIRE(parsed.has_value());
+            return registry.evaluate_scope(*parsed, nullptr, nullptr, h.store.get(), owner);
+        };
+        const auto negated = evaluate("NOT from_result_set:" + limited_id);
+        REQUIRE_FALSE(negated.has_value());
+        CHECK(negated.error().kind == ScopeEvalError::Kind::ResultSetUnusablePermanent);
+        const auto plain = evaluate("from_result_set:" + limited_id);
+        REQUIRE(plain.has_value());
+        CHECK(*plain == std::vector<std::string>{"dev-ok"});
+    }
+
+    // The paged read still serves the device (its oversized row is stepped past).
+    auto paged = h.post("/api/v1/inventory/query", R"({"agent_id":"dev-heavy"})", status);
+    REQUIRE(status == 200);
+    auto next = h.post(
+        "/api/v1/inventory/query",
+        nlohmann::json{{"agent_id", "dev-heavy"}, {"cursor", paged["next_cursor"]}}.dump(), status);
+    REQUIRE(status == 200);
+    REQUIRE(next["data"].size() == 1);
+    CHECK(next["data"][0]["plugin"] == "custom");
+
+    // A caller whose scope does not hold the heavy device is not told about it.
+    h.fleet_read_scope_override = std::unordered_set<std::string>{"dev-ok"};
+    evaluated = h.post("/api/v1/inventory/evaluate", "{" + conditions + "}", status);
+    REQUIRE(status == 200);
+    CHECK(matched(evaluated) == std::vector<std::string>{"dev-ok"});
+    CHECK(evaluated["excluded_agents"] == nlohmann::json::array());
+    CHECK(evaluated["excluded_agent_count"] == 0);
+    created = h.post("/api/v1/result-sets/from-inventory-query",
+                     R"({"name":"confined",)" + conditions + "}", status);
+    REQUIRE(status == 201);
+    CHECK(created["data"]["excluded_agents"] == nlohmann::json::array());
+    CHECK(created["data"]["excluded_agent_count"] == 0);
+    CHECK(created["data"]["agents_unanswered"] == 0);
+    CHECK(created["data"]["partial"] == false);
+
+    // With a parent, a device the read left out counts only when the parent holds it. The
+    // response and the audit row still report every device the read left out, and the parent's
+    // counts still add.
+    h.fleet_read_scope_override.reset();
+    const auto parent_of = [&](const std::vector<std::string>& ids, std::int64_t unanswered) {
+        CreateRequest cr;
+        cr.owner_principal = owner;
+        cr.source_kind = std::string(source_kind::kManualCurate);
+        cr.agents_unanswered = unanswered;
+        auto set = h.store->create_materialized(cr, ids);
+        REQUIRE(set.has_value());
+        return set->id;
+    };
+    const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+        auto j = h.post("/api/v1/result-sets/from-inventory-query",
+                        R"({"name":")" + name + R"(","parent_id":")" + parent_id + R"(",)" +
+                            conditions + "}",
+                        status);
+        REQUIRE(status == 201);
+        return j["data"];
+    };
+    const auto outside = child_of(parent_of({"dev-ok"}, 0), "outside");
+    CHECK(outside["excluded_agents"] == nlohmann::json::array({"dev-heavy"}));
+    CHECK(outside["excluded_agent_count"] == 1);
+    CHECK(outside["agents_unanswered"] == 0);
+    CHECK(outside["partial"] == false);
+    CHECK(h.audits.back().detail == "inventory_query excluded_agent_count=1");
+    const auto inside = child_of(parent_of({"dev-ok", "dev-heavy"}, 0), "inside");
+    CHECK(inside["agents_unanswered"] == 1);
+    CHECK(inside["partial"] == true);
+    CHECK(child_of(parent_of({"dev-ok", "dev-heavy"}, 3), "sum")["agents_unanswered"] == 4);
+    CHECK(child_of(parent_of({"dev-ok"}, 3), "inherited")["agents_unanswered"] == 3);
+
+    // More than 100 left out: the id list is cut and cannot be intersected, so the full count
+    // stands even though the parent holds none of them.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto seeded = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) SELECT 'many-' || a, 'p-' || g, '{}', 100 "
+            "FROM generate_series(1, 100) AS a, generate_series(1, 33) AS g",
+            std::vector<std::string>{});
+        REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+    }
+    const auto cut = child_of(parent_of({"dev-ok"}, 0), "cut");
+    CHECK(cut["excluded_agent_count"] == 101);
+    CHECK(cut["agents_unanswered"] == 101);
+    CHECK(cut["partial"] == true);
+}
+
+// Kills: a producer that materialises a set from version_gte without counting a device whose
+// version could not be compared, so the set reads complete and a NOT over it reaches that device.
+TEST_CASE("REST from-inventory-query: a device with a non-comparable version makes the set partial "
+          "and a NOT over it is refused",
+          "[pg][result_set][inventory][version][unjudged]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    inventory.upsert("dev-ok", "software", R"({"version":"1.0.0"})", 100);
+    inventory.upsert("dev-build", "software", R"({"version":"1.0.0+build5"})", 100);
+    inventory.upsert("dev-old", "software", R"({"version":"0.5.0"})", 100);
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    int status = 0;
+    const std::string conditions =
+        R"("conditions":[{"plugin":"software","field":"version","op":"version_gte","value":"1.0.0"}])";
+    auto created = h.post("/api/v1/result-sets/from-inventory-query",
+                          R"({"name":"gte",)" + conditions + "}", status);
+    REQUIRE(status == 201);
+    CHECK(created["data"]["device_count"] == 1);
+    CHECK(created["data"]["agents_unanswered"] == 1);
+    CHECK(created["data"]["agents_failed"] == 0);
+    CHECK(created["data"]["partial"] == true);
+    std::string next_member;
+    CHECK(h.store->members(created["data"]["id"].get<std::string>(), "", 100, next_member) ==
+          std::vector<std::string>{"dev-ok"});
+
+    yuzu::server::detail::EventBus bus;
+    yuzu::MetricsRegistry registry_metrics;
+    yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+    for (const char* id : {"dev-ok", "dev-build", "dev-old"}) {
+        yuzu::agent::v1::AgentInfo info;
+        info.set_agent_id(id);
+        (void)registry.register_agent(info);
+    }
+    const auto owner = created["data"]["owner_principal"].get<std::string>();
+    const auto set_id = created["data"]["id"].get<std::string>();
+    auto parsed = yuzu::scope::parse("NOT from_result_set:" + set_id);
+    REQUIRE(parsed.has_value());
+    const auto negated = registry.evaluate_scope(*parsed, nullptr, nullptr, h.store.get(), owner);
+    REQUIRE_FALSE(negated.has_value());
+    CHECK(negated.error().kind == ScopeEvalError::Kind::ResultSetUnusablePermanent);
+    // Positive control: a plain reference to the same set still resolves.
+    auto plain_parsed = yuzu::scope::parse("from_result_set:" + set_id);
+    REQUIRE(plain_parsed.has_value());
+    const auto plain =
+        registry.evaluate_scope(*plain_parsed, nullptr, nullptr, h.store.get(), owner);
+    REQUIRE(plain.has_value());
+    CHECK(*plain == std::vector<std::string>{"dev-ok"});
+
+    // The read route says the device was not judged.
+    auto evaluated = h.post("/api/v1/inventory/evaluate", "{" + conditions + "}", status);
+    REQUIRE(status == 200);
+    CHECK(evaluated["data"].size() == 1);
+    CHECK(evaluated["results_unjudged_by_version"] == 1);
+
+    // With a parent, the device counts only when the parent holds it.
+    const auto parent_of = [&](const std::vector<std::string>& ids) {
+        CreateRequest cr;
+        cr.owner_principal = owner;
+        cr.source_kind = std::string(source_kind::kManualCurate);
+        auto set = h.store->create_materialized(cr, ids);
+        REQUIRE(set.has_value());
+        return set->id;
+    };
+    const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+        auto j = h.post("/api/v1/result-sets/from-inventory-query",
+                        R"({"name":")" + name + R"(","parent_id":")" + parent_id + R"(",)" +
+                            conditions + "}",
+                        status);
+        REQUIRE(status == 201);
+        return j["data"];
+    };
+    const auto without = child_of(parent_of({"dev-ok", "dev-old"}), "without");
+    CHECK(without["agents_unanswered"] == 0);
+    CHECK(without["partial"] == false);
+    const auto with = child_of(parent_of({"dev-ok", "dev-build"}), "with");
+    CHECK(with["agents_unanswered"] == 1);
+    CHECK(with["partial"] == true);
+
+    SECTION("a definitive match on another condition keeps the set complete") {
+        auto only = h.post("/api/v1/result-sets/from-inventory-query",
+                           R"({"name":"lte",)"
+                           R"("conditions":[{"plugin":"software","field":"version","op":"version_lte","value":"0.9.0"},)"
+                           R"({"plugin":"software","field":"version","op":"==","value":"1.0.0+build5"}],"combine":"any"})",
+                           status);
+        REQUIRE(status == 201);
+        CHECK(only["data"]["agents_unanswered"] == 0);
+        CHECK(only["data"]["partial"] == false);
+    }
+
+    SECTION("version_lte also leaves dev-build unjudged; an == set is complete and usable under NOT") {
+        auto clean = h.post("/api/v1/result-sets/from-inventory-query",
+                            R"({"name":"clean","conditions":[{"plugin":"software","field":"version",)"
+                            R"("op":"version_lte","value":"0.9.0"}]})",
+                            status);
+        // dev-build is non-comparable under version_lte too, so this set is partial as well.
+        REQUIRE(status == 201);
+        CHECK(clean["data"]["agents_unanswered"] == 1);
+        auto exact = h.post("/api/v1/result-sets/from-inventory-query",
+                            R"({"name":"exact","conditions":[{"plugin":"software","field":"version",)"
+                            R"("op":"==","value":"0.5.0"}]})",
+                            status);
+        REQUIRE(status == 201);
+        CHECK(exact["data"]["agents_unanswered"] == 0);
+        CHECK(exact["data"]["partial"] == false);
+        std::string exact_next;
+        CHECK(h.store->members(exact["data"]["id"].get<std::string>(), "", 100, exact_next) ==
+              std::vector<std::string>{"dev-old"});
+        auto exact_parsed =
+            yuzu::scope::parse("NOT from_result_set:" + exact["data"]["id"].get<std::string>());
+        REQUIRE(exact_parsed.has_value());
+        CHECK(registry.evaluate_scope(*exact_parsed, nullptr, nullptr, h.store.get(), owner)
+                  .has_value());
+    }
+}
+
+TEST_CASE("from-instruction-result: a malformed secret reference is refused before the execution row, "
+          "the result-set row and the dispatch, and the literal is stored nowhere",
+          "[pg][result_set][async][security][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    h.authorize_row = &kSecretRefRow;
+    const auto instruction_id = make_instruction(*h.instr);
+    const std::string literal = "Hunter2 Sentinel-LITERAL";
+    const nlohmann::json body = {{"instruction_id", instruction_id},
+                                 {"name", "s"},
+                                 {"params", {{"secret_ref", literal}}}};
+    int status = 0;
+    yuzu::test::LogCapture cap;
+    auto j = h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+    cap.stop();
+    CHECK(status == 400);
+    CHECK(j["error"]["reason"] == "secret_not_configured");
+    // Counted and logged like a chokepoint denial; the line never carries the value.
+    CHECK(h.metrics.counter("yuzu_server_dispatch_denied_total", {{"reason", "secret_not_configured"}})
+              .value() == 1.0);
+    CHECK(cap.text().find("dispatch denied: filehash:check reason=secret_not_configured") !=
+          std::string::npos);
+    CHECK(cap.text().find("Hunter2") == std::string::npos);
+    CHECK(cap.text().find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(h.authorize_calls == 1);
+    CHECK(h.calls.empty());                          // the dispatch closure was never called
+    CHECK(h.tracker->query_executions({}).empty());  // no execution row
+    CHECK(h.store->count_for_owner("operator-1") == 0); // no result-set row
+    CHECK(j.dump().find("Hunter2") == std::string::npos);
+    CHECK(j.dump().find("Sentinel-LITERAL") == std::string::npos);
+    REQUIRE_FALSE(h.audits.empty());
+    for (const auto& a : h.audits) {
+        CHECK(a.detail.find("Hunter2") == std::string::npos);
+        CHECK(a.detail.find("Sentinel-LITERAL") == std::string::npos);
+    }
+    CHECK(h.audits.back().result == "denied");
+    CHECK(h.audits.back().detail == "reason=secret_not_configured source_kind=instruction_result");
+}
+
+TEST_CASE("from-instruction-result: a well-formed secret reference still creates the row before dispatch",
+          "[pg][result_set][async][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    h.authorize_row = &kSecretRefRow;
+    const auto instruction_id = make_instruction(*h.instr);
+    const nlohmann::json body = {{"instruction_id", instruction_id},
+                                 {"name", "s"},
+                                 {"params", {{"secret_ref", "it_ks"}}}};
+    int status = 0;
+    (void)h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+    CHECK(status == 202);
+    CHECK(h.calls.size() == 1);
+    CHECK(h.tracker->query_executions({}).size() == 1);
+}
+
+TEST_CASE("result-set producers: an unwired dispatch authorizer fails closed and writes nothing",
+          "[pg][result_set][async][security][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    // One rule for both producers: the dry run is consulted whatever the request carries, so a
+    // request with parameters and one with none are refused alike when it is unwired.
+    AsyncHarness h(pool, true, nullptr, true, true, true, false, true, /*with_authorize=*/false);
+    const auto instruction_id = make_instruction(*h.instr);
+    const std::vector<std::pair<std::string, nlohmann::json>> requests = {
+        {"/api/v1/result-sets/from-instruction-result",
+         {{"instruction_id", instruction_id}, {"name", "s"}}},
+        {"/api/v1/result-sets/from-instruction-result",
+         {{"instruction_id", instruction_id}, {"name", "s"}, {"params", {{"secret_ref", "it_ks"}}}}},
+        {"/api/v1/result-sets/from-echo-query", {{"name", "s"}, {"sql", "SELECT 1"}}},
+    };
+    for (const auto& [path, body] : requests) {
+        CAPTURE(path, body.dump());
+        int status = 0;
+        (void)h.post(path, body.dump(), status);
+        CHECK(status == 500);
+    }
+    CHECK(h.authorize_calls == 0);
+    CHECK(h.calls.empty());
+    CHECK(h.tracker->query_executions({}).empty());
+    CHECK(h.store->count_for_owner("operator-1") == 0);
 }

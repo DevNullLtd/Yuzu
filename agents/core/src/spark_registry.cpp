@@ -48,10 +48,10 @@
  *   - unwatch(): mark inactive, disarm the wait, hand the whole RegWatch to a
  *     detached drain worker (`drain_lane_`) that performs the blocking callback
  *     drain and closes the handles. O(microseconds) on the control path.
- *   - on_fire(): records the observation gap and launches the re-arm probe
- *     (launch-and-poll, never a bounded wait on the pool thread - amendment
- *     8), then emits the known-good fire with mu_ released; a timed retry
- *     backstop replaces the old code's deaf-forever failure.
+ *   - on_fire(): records the observation gap, emits the known-good fire with
+ *     mu_ released, then launches the re-arm probe (launch-and-poll, never a
+ *     bounded wait on the pool thread - amendment 8); a timed retry backstop
+ *     replaces the old code's deaf-forever failure.
  *   - a joined `sweeper_` thread polls outstanding probes/drains, commits late
  *     results, retries on a schedule, and is the SINGLE producer of fault()
  *     edges and synthetic fires (dispatched with mu_ released).
@@ -84,7 +84,7 @@
  *     the agent can no longer open; it faults the watch like the Ancestor verdict
  *     and recovers on the same backend retry. An undecided result (open refused,
  *     probe threw, a name that could not be read) leaves the live handle in place: it
- *     is counted (test-only counters until #7658), warned once per watch per blind
+ *     is counted (exported as stats().registry_verify, #7658), warned once per watch per blind
  *     episode in the agent log, which says the watch is not protected until a check
  *     decides, and, since R2 item 32, is a strike: the third consecutive one faults the
  *     watch (see resolve_verify_locked). A name past the buffer (the 4096-byte stack buffer
@@ -392,7 +392,17 @@ constexpr std::size_t kDrainLaneCap = 8;  ///< concurrent detached drain workers
 /// retiring_ (#1979); teardown itself is never gated.
 constexpr std::size_t kRetiringCap = 256;
 /// Per-sweep budget under mu_: items visited / wall time before the sweeper
-/// yields and re-nudges itself (not N x D per pass - Astra correction).
+/// yields (not N x D per pass - Astra correction). A yielding pass that made
+/// progress (visited at least one watch) re-nudges itself only while the visits
+/// counted since the wake's first pass are fewer than the watches present
+/// (#10013). The count is of visits against the live watch count, so for a
+/// stable watch set every watch is visited at least once per wake. A watch
+/// erased between passes can end a rotation early (the count includes visits to
+/// watches since erased); an owed watch is then picked up by the next wake from
+/// next_wake_locked(), and an inserted watch starts Pending and wakes within one
+/// sweep cadence. The pass loop wraps, so a watch can be visited twice in one
+/// wake (at N=300 the second pass can run 256 visits). It used to re-nudge
+/// unconditionally, which never slept above 256 watches.
 constexpr std::size_t kSweepMaxItems = 256;
 constexpr std::chrono::milliseconds kSweepTimeBudget{5};
 /// Consecutive failed sweeper passes after which the mechanism reports itself
@@ -1725,7 +1735,8 @@ public:
     ///
     /// `path_verify` seeds the periodic path verification interval (zero = OFF, the
     /// default every factory passes unless the operator opted in). Stored in the body,
-    /// not the initializer list: path_verify_ms_ is declared last among the members.
+    /// not the initializer list: path_verify_ms_ is declared after the lanes (registry_engaged_
+    /// and chain_enabled_ follow it), so it is not among the initialisers.
     WindowsRegistryMechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
                              std::chrono::milliseconds path_verify)
         : probe_lane_(f3_counter, kProbeLaneCap),
@@ -1795,6 +1806,8 @@ public:
         stopping_ = false;
         sweeper_stop_ = false;
         nudged_ = false;
+        sweep_rotation_visited_ = 0;
+        sweep_rotation_pending_ = false;
         drain_refusals_ = 0;
         drain_retry_at_ = {};
         try {
@@ -2144,6 +2157,8 @@ public:
         sweeper_stop_ = false;
         nudged_ = false;
         sweep_cursor_.clear();
+        sweep_rotation_visited_ = 0;
+        sweep_rotation_pending_ = false;
     }
 
     /// Each atomic read exactly ONCE into a local here (#4685 / governance Gate-8
@@ -2154,6 +2169,31 @@ public:
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = boot_inert_.load(std::memory_order_acquire);
         const bool degraded = degraded_.load(std::memory_order_acquire);
+        // #7658: engaged when the path check is configured (an interval above 0) AND a watch
+        // registration has committed (registry_engaged_); nullopt means "not measured", never
+        // zero. Eight more loads (seven relaxed, one acquire inside active_workers()), not one
+        // coherent snapshot. Lock-free like every other line here: no mu_, no allocation, no OS
+        // call, no debug_counters() (which takes mu_). SparkEngine::stats_by_type() holds the
+        // engine's mu_ across this call, so a lock here would close an ABBA cycle. This body is
+        // LIVE on every Windows agent (the engine runs its mechanisms whether or not
+        // prefer_spark_ is set); it returns nullopt there while the interval is 0.
+        std::optional<SparkRegistryVerifyStats> rv;
+        if (path_verify_ms_.load(std::memory_order_relaxed) > 0 &&
+            registry_engaged_.load(std::memory_order_relaxed)) {
+            rv = SparkRegistryVerifyStats{
+                .verify_launched_total = verify_launched_.load(std::memory_order_relaxed),
+                .verify_admission_rejected_total =
+                    verify_admission_rejected_.load(std::memory_order_relaxed),
+                .verify_lost_total = verify_lost_.load(std::memory_order_relaxed),
+                .verify_undecided_total = verify_undecided_.load(std::memory_order_relaxed),
+                .verify_name_undecided_total =
+                    verify_name_undecided_.load(std::memory_order_relaxed),
+                .commit_name_missing_total = commit_name_missing_.load(std::memory_order_relaxed),
+                .verify_strike_faults_total = verify_strike_faults_.load(std::memory_order_relaxed),
+                .verify_workers_active =
+                    static_cast<std::uint64_t>(verify_lane_.active_workers()),
+            };
+        }
         return {
             .retiring = retiring_gauge_.load(std::memory_order_relaxed),
             .retiring_cap = retiring_cap(),
@@ -2162,6 +2202,7 @@ public:
             .slow_op_total = slow_op_.load(std::memory_order_relaxed),
             .inert = boot || degraded,
             .boot_inert = boot,
+            .registry_verify = rv,
         };
     }
 
@@ -2486,28 +2527,8 @@ public:
                 nudge_locked();
             }
         }
-        std::optional<DetachedCall<ProbeResult>> stale;
-        if (job) {
-            // Launch-and-poll (amendment 8): never park one of the four pool
-            // threads waiting on a probe. The sweeper commits the result.
-            auto lr = probe_lane_.launch(std::move(*job));
-            std::lock_guard lk(mu_);
-            if (w.active && !stopping_ && w.probe == ProbeState::Pending && w.probe_gen == gen &&
-                !w.call) {
-                if (lr.status == DetachedLaunch::Launched) {
-                    probe_launched_.fetch_add(1, std::memory_order_relaxed);
-                    w.call = std::move(lr.call);
-                } else {
-                    defer_admission_locked(w, lr.status);
-                }
-                nudge_locked();
-            } else if (lr.call) {
-                stale = std::move(lr.call); // reservation cancelled (retired) - abandon off-lock
-                probe_discarded_.fetch_add(1, std::memory_order_relaxed);
-                if (stopping_ && !stale->done())
-                    quarantined_.fetch_add(1, std::memory_order_relaxed); // sg-6: parked across stop
-            }
-        }
+        // Fire before the re-arm is launched: a consumer may be fixing this change, and
+        // the launch starts a thread. Every debt the re-arm carries is already recorded.
         // Fire with mu_ RELEASED: emit re-enters the engine under its own lock, and
         // an inline consumer re-arming would take our mu_ -> deadlock if held.
         // GUARDED: this runs inside a TP_WAIT callback, where an escaping exception
@@ -2529,6 +2550,28 @@ public:
                                  ::yuzu::log_key_token(w.spark_key));
                 } catch (...) {
                 }
+            }
+        }
+        std::optional<DetachedCall<ProbeResult>> stale;
+        if (job) {
+            // Launch-and-poll (amendment 8): never park one of the four pool
+            // threads waiting on a probe. The sweeper commits the result.
+            auto lr = probe_lane_.launch(std::move(*job));
+            std::lock_guard lk(mu_);
+            if (w.active && !stopping_ && w.probe == ProbeState::Pending && w.probe_gen == gen &&
+                !w.call) {
+                if (lr.status == DetachedLaunch::Launched) {
+                    probe_launched_.fetch_add(1, std::memory_order_relaxed);
+                    w.call = std::move(lr.call);
+                } else {
+                    defer_admission_locked(w, lr.status);
+                }
+                nudge_locked();
+            } else if (lr.call) {
+                stale = std::move(lr.call); // reservation cancelled (retired) - abandon off-lock
+                probe_discarded_.fetch_add(1, std::memory_order_relaxed);
+                if (stopping_ && !stale->done())
+                    quarantined_.fetch_add(1, std::memory_order_relaxed); // sg-6: parked across stop
             }
         }
         // `stale` (if any) destroyed here: an abandon, the worker self-disposes.
@@ -3035,6 +3078,16 @@ private:
             fail_backend_locked(w, "no TP_WAIT to arm");
             return;
         }
+        // #7658: a watch has now COMMITTED (the one commit chokepoint: watch(), the sweeper's
+        // retry, the sweeper's re-arm and the ancestor re-commit on the verification path all
+        // reach it), so stats().registry_verify engages once the path check is also configured.
+        // Under mu_, one relaxed atomic store: no OS call, no emit(), no fault(), no allocation.
+        // commit_locked runs on whichever thread holds mu_: watch()'s caller, or the sweeper
+        // thread for its retry, its re-arm and the ancestor re-commit on the verification path
+        // (resolve_ancestor_verify_locked). A fresh establishment that failed returned above and
+        // never reaches this line. Never reset: not by the last unwatch(), not by stop() (which
+        // is sticky).
+        registry_engaged_.store(true, std::memory_order_relaxed);
         // Retire the superseded key/event (closing a real key signals the OLD event, which is
         // exactly why each probe brings its own) - off-lock. A superseded or retired
         // predefined root is never closed (RegKeyHandle::reset, guard 1): that close would
@@ -4392,6 +4445,9 @@ private:
             }
         }
 
+        // Per-pass output (#10013): only the truncation site below may set it again. Cleared
+        // BEFORE the empty-map return so a pass over no watches never leaves a continuation.
+        sweep_rotation_pending_ = false;
         if (watches_.empty())
             return;
         auto it = sweep_cursor_.empty() ? watches_.begin() : watches_.upper_bound(sweep_cursor_);
@@ -4402,14 +4458,41 @@ private:
             // Budget check BEFORE the cursor moves past this entry, so a truncated
             // pass resumes AT the unprocessed watch, never one past it (ce-2).
             if (++visited > kSweepMaxItems || Clock::now() - t_start > kSweepTimeBudget) {
-                // Resume from the cursor without sleeping. NOTE (#8848, plan D12): nothing here or
-                // in the wait below rate-limits commits or re-arms; the only enforced bounds are
-                // the admission backoff (a refused launch, or a commit whose confirming read failed
-                // to confirm; an accepted commit takes none) and, for event verifications, one per
-                // watch per kRegChainFloor. A commit's own cost is a probe round trip. Adding a
-                // scheduling limit is a decision for the owner (it widens the gap between a fire
-                // and its re-arm).
-                nudged_ = true;
+                // Resume from the cursor without sleeping ONLY while this wake's rotation is
+                // incomplete (#10013; before, the nudge was unconditional and the sweeper never
+                // slept above 256 watches). One wake earns one rotation: sweeper_main() starts a
+                // new rotation on any wake that is not a continuation, and this site continues
+                // it until the visits counted since the wake began reach the watches present.
+                // For a stable watch set that visits every watch at least once per wake (a
+                // single pass does exactly that at 256 watches or fewer, unless the 5 ms budget
+                // truncates it). A watch erased between passes (under mu_, which the sweeper
+                // releases around run_off_lock) can end the rotation early, because the count
+                // includes visits to watches since erased; owed work is not lost, since the
+                // next wake comes from next_wake_locked() (a Pending watch, including a new
+                // one, wakes within a sweep cadence). The loop above wraps, so above 256
+                // watches a watch can be visited twice in one wake (at N=300 the second pass
+                // runs 256 visits, 212 of them repeats), and a wake takes at least ceil(N/256)
+                // back-to-back passes. NOTE (#8848, plan D12): nothing here
+                // or in the wait below rate-limits commits or re-arms; the only enforced bounds
+                // are the admission backoff (a refused launch, or a commit whose confirming read
+                // failed to confirm; an accepted commit takes none) and, for event verifications,
+                // one per watch per kRegChainFloor. A commit's own cost is a probe round trip.
+                // Adding a scheduling limit is a decision for the owner (it widens the gap
+                // between a fire and its re-arm). Decided for #10013: no scheduling limit was
+                // added; the rotation applies the 256-watch cadence per wake.
+                //
+                // `visited` counted the unprocessed entry, so `visited - 1` were processed. Zero
+                // progress (the budget was spent before the first visit, for example by the
+                // reserves or a slow sweep_hook above) must not re-nudge: that is an
+                // N-independent spin, and the next wake is next_wake_locked()'s. Never CLEAR
+                // nudged_ here: chain_due_locked() and the periodic staging set it for a Deferred
+                // probe that is due now. Scalar writes under mu_, nothing here can throw.
+                const std::size_t processed = visited - 1;
+                sweep_rotation_visited_ += processed;
+                if (processed > 0 && sweep_rotation_visited_ < watches_.size()) {
+                    sweep_rotation_pending_ = true;
+                    nudged_ = true;
+                }
                 break;
             }
             RegWatch& w = *it->second;
@@ -4437,7 +4520,8 @@ private:
             // the window, not from before it. A watch parked Deferred because the saturated
             // verification lane refused its launch also ends the episode here, so the starvation
             // line cannot report a refusal loop; that is visible only through
-            // chain_verify_refused and verify_admission_rejected (test-only until #7658).
+            // chain_verify_refused (test-only) and verify_admission_rejected (exported as
+            // stats().registry_verify, #7658).
             if (w.probe != ProbeState::Idle)
                 clear_chain_starvation_locked(w);
             switch (w.probe) {
@@ -4989,6 +5073,9 @@ private:
             }
         }
         nudged_ = false; // the backoff wait below decides when the next pass runs
+        // A thrown pass never continues a rotation across its backoff (#10013).
+        sweep_rotation_pending_ = false;
+        sweep_rotation_visited_ = 0;
     }
 
     /// What sweeper_main() logs once mu_ is released (#4704). Before #4704 the
@@ -5043,6 +5130,11 @@ private:
             if (sweeper_stop_)
                 return;
             nudged_ = false;
+            // One wake earns one rotation (#10013): a wake that is not the continuation of a
+            // truncated pass starts a new rotation. A nudge landing mid-rotation does not
+            // restart it.
+            if (!sweep_rotation_pending_)
+                sweep_rotation_visited_ = 0;
             SweepWork work;
             bool ok = true;
             try {
@@ -5229,6 +5321,16 @@ private:
     /// Mechanism-global: bumped whenever an observation gap is recorded.
     std::uint64_t resync_epoch_{0};
     std::string sweep_cursor_;
+    /// #10013: one wake earns one rotation. `sweep_rotation_visited_` counts the watch visits
+    /// since this rotation began (visits, not distinct watches: the pass loop wraps);
+    /// `sweep_rotation_pending_` is set by a truncated pass that made progress with the rotation
+    /// still incomplete, and is the ONLY reason the truncation site in sweep_locked() nudges.
+    /// Both are written under mu_ by the sweeper thread (sweeper_main, sweep_locked,
+    /// unwind_pass_locked), plus the start() and stop-side resets, which run when no sweeper
+    /// does. Allocation-free scalars, so the RESERVE-BEFORE-MUTATE rule of
+    /// sweep_locked() is untouched.
+    std::size_t sweep_rotation_visited_{0};
+    bool sweep_rotation_pending_{false};
     std::vector<std::pair<DetachedLaunch, std::variant<DetachedCall<std::monostate>, DrainJob>>>
         drain_outcomes_; ///< sweeper-thread private scratch between run_off_lock and publish_locked
     std::shared_ptr<const ProbeHook> probe_hook_;                ///< test seam
@@ -5282,13 +5384,18 @@ private:
     std::atomic<std::uint64_t> established_failed_{0}; ///< an established() call threw
     std::atomic<std::uint64_t> fault_failed_{0};     ///< a fault() submit threw (sweeper path)
     std::atomic<std::uint64_t> sweep_pass_failed_{0}; ///< sweeper passes that threw (sg-7/sre6-1)
-    std::atomic<std::uint64_t> verify_launched_{0};  ///< verification probes actually launched
-    std::atomic<std::uint64_t> verify_admission_rejected_{0}; ///< verification launches refused (lane cap or launch failure)
-    std::atomic<std::uint64_t> verify_lost_{0};      ///< path verifications that found the path lost
-    std::atomic<std::uint64_t> verify_undecided_{0}; ///< path verifications that could not decide
-    // #7877 item 31, R1 (test-only): name verdicts (moved, re-pointed, hive unloaded), a name
-    // query attempted without a comparable pair, commits that recorded a canonical name,
-    // Target commits of a non-root watch that recorded none, DuplicateHandle failures.
+    // #7658: verify_launched_, verify_admission_rejected_, verify_lost_, verify_undecided_,
+    // verify_name_undecided_, commit_name_missing_ and verify_strike_faults_ are exported on
+    // stats().registry_verify (with verify_lane_.active_workers()); the rest stay test-only.
+    std::atomic<std::uint64_t> verify_launched_{0};  ///< periodic verification probes actually launched (exported, #7658)
+    std::atomic<std::uint64_t> verify_admission_rejected_{0}; ///< verification launches refused, lane cap or launch failure (exported, #7658)
+    std::atomic<std::uint64_t> verify_lost_{0};      ///< path verifications (periodic or event) that found the path lost (exported, #7658)
+    std::atomic<std::uint64_t> verify_undecided_{0}; ///< path verifications (periodic or event) that could not decide (exported, #7658)
+    // #7877 item 31, R1: name verdicts (moved, re-pointed, hive unloaded), a name
+    // query attempted without a comparable pair (verify_name_undecided_, exported, #7658),
+    // commits that recorded a canonical name, Target commits of a non-root watch that recorded
+    // none (commit_name_missing_, exported, #7658), DuplicateHandle failures. The others are
+    // test-only.
     std::atomic<std::uint64_t> verify_name_lost_{0};
     std::atomic<std::uint64_t> verify_name_undecided_{0};
     std::atomic<std::uint64_t> commit_name_recorded_{0};
@@ -5302,8 +5409,9 @@ private:
     std::atomic<std::uint64_t> warns_claimed_undecided_{0};
     std::atomic<std::uint64_t> warns_claimed_dup_failed_{0};
     std::atomic<std::uint64_t> warns_claimed_commit_unconfirmed_{0};
-    // #7877 item 32, Registry R2 (test-only): threshold-triggered strike faults, deleted-key
-    // results excused once, and fire callbacks that consumed a notification.
+    // #7877 item 32, Registry R2: threshold-triggered strike faults (verify_strike_faults_,
+    // exported, #7658), deleted-key results excused once (test-only), and fire callbacks that
+    // consumed a notification (test-only).
     std::atomic<std::uint64_t> verify_strike_faults_{0};
     std::atomic<std::uint64_t> verify_deleted_excused_{0};
     std::atomic<std::uint64_t> notifications_consumed_{0};
@@ -5353,6 +5461,11 @@ private:
     /// OFF (0) until the constructor seeds it from the factory argument or a test
     /// control sets a non-zero value; every use is guarded by `count() > 0`.
     std::atomic<std::int64_t> path_verify_ms_{0};
+    /// A watch registration has been COMMITTED (#7658). Stored (true, idempotent) under mu_ at
+    /// every commit_locked that gets past the no-wait refusal; never reset, so it outlives the
+    /// last unwatch() and stop(). With a configured path check (path_verify_ms_ > 0) it gates
+    /// stats().registry_verify only. Read lock-free.
+    std::atomic<bool> registry_engaged_{false};
     /// The SEED of the chain switch (#7877 R3 PR-A), read by chain_enabled(). TRUE (A-6c): a
     /// watch with a positive verification interval arms the ancestor event chain, so it is live
     /// for any Spark-enabled agent that sets an interval; the factory default interval stays 0,

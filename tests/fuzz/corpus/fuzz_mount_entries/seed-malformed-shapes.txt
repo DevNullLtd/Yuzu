@@ -1,0 +1,12 @@
+22 1 8:2 / / rw,relatime ext4 /dev/sda2 rw
+22 1 8:2 / - ext4 /dev/sda2 rw
+22 1 8:x / / rw - nfs4 srv:/e rw
+22 1 8 / / rw - ext4 /dev/sda2 rw
+22 1 :2 / / rw - ext4 /dev/sda2 rw
+22 1 8:2 / / rw - 
+22 1 8:2  / /mnt rw - ext4 /dev/sda2 rw
+22 1 8:2 / / rw - ext4 /dev/sda2 relatime
+22 1 8:2 / / rw - ext4 /dev/sda2 noatime,rw
+22 1 8:2 / / rw - ext4 /dev/sda2 rwx
+
+1 0 8:1 / /a rw - ext4 /dev/a ro,sync

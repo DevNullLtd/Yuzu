@@ -6,7 +6,7 @@
  */
 
 #include "echo_fold.hpp"
-#include "echo_sqlite_progress.hpp"
+#include <sqlite_progress.hpp>
 
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
@@ -549,7 +549,7 @@ std::expected<GcResult, std::string> EchoFold::gc_dictionary(EchoDatabase& db,
         int64_t rows = 0;
         bool hit = false;
         const auto r = db.checked_transaction([&](TransactionHandle& h) -> std::expected<void, std::string> {
-            ScopedProgressHandler guard(h.raw(), expired);
+            yuzu::shared::ScopedProgressHandler guard(h.raw(), expired);
             for (const auto& sql : sqls) {
                 // A prepare can be interrupted too (it may re-load the schema after a VACUUM).
                 const StmtPtr st = prep(h, sql);

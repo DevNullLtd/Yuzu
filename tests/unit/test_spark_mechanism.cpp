@@ -30,6 +30,7 @@
 #include <cstdio> // std::fputs - the T6 child process reports its own deadlock detection
 #include <deque>  // ScriptedNameHook (Registry R2): the per-subkey answer FIFO
 #include <functional>
+#include <future>
 #include <iterator> // std::istreambuf_iterator - the T6 parent reads its child's captured output
 #include <limits>   // numeric_limits - the clamp helper bounds (#7836)
 #include <map>
@@ -7862,6 +7863,45 @@ bool stable_for(Read read, std::chrono::milliseconds quiet, std::chrono::millise
 }
 
 } // namespace
+
+TEST_CASE("Registry spark (real mechanism): a change is emitted before the re-arm is launched",
+          "[spark][mechanism][windows]") {
+    const std::string sub =
+        "Software\\Yuzu\\SparkOrder_" + std::to_string(::GetCurrentProcessId());
+    HKEY h = nullptr;
+    REQUIRE(::RegCreateKeyExA(HKEY_CURRENT_USER, sub.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                              &h, nullptr) == ERROR_SUCCESS);
+
+    std::atomic<std::int64_t> at_emit{-1}; // before `mech`, whose threads write it
+    auto mech = make_registry_mechanism();
+    ISparkMechanism* raw = mech.get();
+    const auto launched = [raw] {
+        return static_cast<std::int64_t>(registry_debug_counters_for_test(*raw)->probe_launched);
+    };
+    mech->start(
+        [&](const std::string&, SparkData) {
+            std::int64_t unset = -1;
+            at_emit.compare_exchange_strong(unset, launched());
+        },
+        [](const std::string&, bool, std::string_view) {});
+    const auto spec = registry_spec("HKCU", sub);
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(eventually(
+        [&] { return registry_debug_counters_for_test(*raw)->probe_workers_active == 0; },
+        5000ms));
+    REQUIRE(stable_for(launched, 100ms, 5000ms));
+    const std::int64_t before = launched();
+    at_emit.store(-1); // only the change's own emit counts
+    const DWORD val = 1;
+    ::RegSetValueExA(h, "v", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+
+    CHECK(eventually([&] { return at_emit.load() >= 0; }, 8000ms));
+    CHECK(at_emit.load() == before);
+    CHECK(eventually([&] { return launched() > before; }, 8000ms)); // then it is re-armed
+    mech->stop();
+    ::RegCloseKey(h);
+    ::RegDeleteKeyA(HKEY_CURRENT_USER, sub.c_str());
+}
 
 // ── #4340 (rung 9c PR-6 item 1): Registry establishment-signal ───────────────
 //
@@ -16084,6 +16124,9 @@ TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by 
 
     // The test thread may call only stats() while mu_ is held elsewhere.
     CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+    // #7658: watch A committed its registration earlier, so the File verification set is engaged
+    // in this window too (a read that needed mu_ would block here).
+    CHECK(mech->stats().file_verify.has_value());
 
     reg_gate.release();
     REQUIRE(eventually([&] { return second_result.load(std::memory_order_acquire) != -1; },
@@ -18294,10 +18337,16 @@ TEST_CASE("File mechanism (direct): a throw during a brand-new watch()'s registr
     const auto spec = file_spec(a.file.string());
     const std::string key = spark_key(spec);
 
+    // #7658: nothing has committed a registration yet, so the File verification set is "not
+    // measured" (nullopt), never a measured zero.
+    CHECK_FALSE(mech->stats().file_verify.has_value());
+
     // Direct mechanism call (no SparkEngine/watch_guarded in front of it
     // here) - the injected throw propagates straight to the caller.
     CHECK_THROWS_AS(mech->watch(key, spec.params), std::runtime_error);
     CHECK(hook_hits.load(std::memory_order_acquire) == 1);
+    // #7658: a registration that threw and rolled back did not engage the set.
+    CHECK_FALSE(mech->stats().file_verify.has_value());
     {
         // Falsifier part 1: before the fix, dirs_[dirkey] was already
         // committed (fully or partially) by the time the throw could land,
@@ -18318,6 +18367,33 @@ TEST_CASE("File mechanism (direct): a throw during a brand-new watch()'s registr
             return d.has_value() && d->probe_launched >= 1;
         },
         3000ms));
+    {
+        // #7658: the later, committed registration engages the set (and it stays engaged).
+        // Verification has not been asked for here, so the launch witness is still 0 and the
+        // set is measured, not absent. The launch-failed count has no driver in any test, so
+        // it reads 0 wherever it is read.
+        const auto fv = mech->stats().file_verify;
+        REQUIRE(fv.has_value());
+        CHECK(fv->verify_launch_failed_total == 0);
+    }
+    // #7658: a mechanism that was never started refuses the watch and does not engage; neither
+    // does a started one handed parameters of another type.
+    {
+        auto idle = make_file_mechanism();
+        REQUIRE(idle != nullptr);
+        CHECK_FALSE(idle->watch(key, spec.params).has_value());
+        CHECK_FALSE(idle->stats().file_verify.has_value());
+    }
+    {
+        auto wrong = make_file_mechanism();
+        REQUIRE(wrong != nullptr);
+        wrong->start([](const std::string&, SparkData) {},
+                     [](const std::string&, bool, std::string_view) {});
+        const auto reg = registry_spec("HKLM", "SOFTWARE\\Yuzu\\yuzu_test_7658");
+        CHECK_FALSE(wrong->watch(spark_key(reg), reg.params).has_value());
+        CHECK_FALSE(wrong->stats().file_verify.has_value());
+        wrong->stop();
+    }
     mech->stop();
 }
 
@@ -19268,6 +19344,48 @@ std::uint64_t verify_counter(ISparkMechanism& mech, std::uint64_t FileMechanismD
     const auto d = file_debug_counters_for_test(mech);
     REQUIRE(d.has_value());
     return (*d).*field;
+}
+/// #7658: the surfaced File verification set, read ONCE from stats(). Requires it engaged. Every
+/// counter only grows, so a value read from here AFTER a debug-counter read is at least that
+/// debug-counter value; never assert equality between the two while a counter can still move.
+SparkFileVerifyStats file_verify_stats(ISparkMechanism& mech) {
+    const auto fv = mech.stats().file_verify;
+    REQUIRE(fv.has_value());
+    return *fv;
+}
+
+/// #7658 PR 3: the surfaced Registry verification set, read ONCE from stats(). Requires it engaged
+/// (the path check configured AND a watch committed).
+SparkRegistryVerifyStats registry_verify_stats(ISparkMechanism& mech) {
+    const auto rv = mech.stats().registry_verify;
+    REQUIRE(rv.has_value());
+    return *rv;
+}
+
+/// One surfaced read SANDWICHED between two debug-counter reads of the same Registry mechanism.
+/// The seven cumulative fields only grow, so a correctly wired surfaced value satisfies
+/// `lo <= surfaced <= hi` whatever the mechanism does between the three reads. NEVER assert
+/// equality between the surfaced value and a debug value while the counter can still move. The
+/// debug reads take the mechanism lock; the surfaced read takes none (that is what is under test),
+/// so the three are taken in this order and never nested.
+struct RegistryVerifySample {
+    RegistryMechanismDebugCounters lo;
+    SparkRegistryVerifyStats surfaced;
+    RegistryMechanismDebugCounters hi;
+};
+RegistryVerifySample registry_verify_sample(ISparkMechanism& mech) {
+    const auto lo = registry_debug_counters_for_test(mech);
+    REQUIRE(lo.has_value());
+    const auto surfaced = registry_verify_stats(mech);
+    const auto hi = registry_debug_counters_for_test(mech);
+    REQUIRE(hi.has_value());
+    return RegistryVerifySample{*lo, surfaced, *hi};
+}
+/// True when the surfaced cumulative field lies between the two debug reads of ITS OWN twin field.
+[[nodiscard]] bool registry_twin_between(const RegistryVerifySample& s,
+                                         std::uint64_t RegistryMechanismDebugCounters::*debug,
+                                         std::uint64_t SparkRegistryVerifyStats::*surfaced) {
+    return (s.lo.*debug) <= (s.surfaced.*surfaced) && (s.surfaced.*surfaced) <= (s.hi.*debug);
 }
 
 /// After the watched path is repaired: wait for the watch to be healthy with Notification
@@ -20450,6 +20568,7 @@ TEST_CASE("File spark (real mechanism): a replacement directory the agent may no
     CHECK(first_detail(got, key, SparkEventKind::Faulted) == kReasonUndecidable);
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_unverifiable) >=
           kUnverifiableStreak);
+    CHECK(file_verify_stats(*raw).verify_unverifiable_total >= kUnverifiableStreak); // #7658
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_lost) == 0);
     // The re-attach cannot open the path either (identity_controls' 1.5 s retry base): wait
     // for that refusal to be counted as a second backend deferral, bounded, no fixed sleep,
@@ -20511,6 +20630,7 @@ TEST_CASE("File spark (real mechanism): a lost path whose cancelled read never d
         kDeafBound));
     std::this_thread::sleep_for(900ms); // three more deadlines: the observation is made ONCE
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::path_lost_stuck) == 1);
+    CHECK(file_verify_stats(*raw).path_lost_stuck_total == 1); // #7658: the surfaced twin
     CHECK(count_kind(got, key, SparkEventKind::Recovered) == 0);
     CHECK(deaf_coverage(engine, *sub) == SparkCoverage::None);
 
@@ -20588,6 +20708,414 @@ TEST_CASE("File spark (real mechanism): stop() with a lost path whose completion
     // Both assertions are model-limited (see the comment at the top of this case): they hold
     // because nothing is outstanding to wait for, not because a stuck read was reaped.
     CHECK(took < 2500ms * yuzu::test::kSpinScale);
+    CHECK(raw->stats().quarantined_total == 0);
+}
+
+// ── #7875: a lost path whose cancelled read never drains is set aside ─────────────────────
+//
+// These cases hold a REAL read outstanding: cancel_block_hook skips the mechanism's CancelIoEx
+// for the watched directory, so the ReadDirectoryChangesW on the old handle stays pending in
+// the kernel, as on a redirector that does not complete a cancelled read. (The swallow cases
+// above cannot: run() clears io_pending before the swallow, so nothing stays outstanding.)
+// The read is real, so a change inside the renamed directory still completes it: that is how
+// a case delivers the late completion. Releasing the block lets the sweep's re-cancel through.
+namespace {
+struct CancelBlockState {
+    std::wstring tag;                ///< lower-case fragment of the blocked directory's path
+    std::atomic<bool> block{true};
+};
+
+std::function<bool(std::wstring_view)> cancel_block_hook(std::shared_ptr<CancelBlockState> st) {
+    return [st = std::move(st)](std::wstring_view dir) -> bool {
+        if (!st->block.load(std::memory_order_acquire))
+            return false;
+        std::wstring d(dir);
+        for (auto& ch : d)
+            ch = static_cast<wchar_t>(::towlower(ch));
+        // Only the watched directory itself (".../<tag>.../watched"), never its shelter.
+        return d.find(st->tag) != std::wstring::npos && d.size() >= 7 &&
+               d.compare(d.size() - 7, 7, L"watched") == 0;
+    };
+}
+
+std::shared_ptr<CancelBlockState> block_for(const DeafWatchTree& tree) {
+    auto st = std::make_shared<CancelBlockState>();
+    st->tag = tree.root.filename().wstring();
+    for (auto& ch : st->tag)
+        ch = static_cast<wchar_t>(::towlower(ch));
+    return st;
+}
+
+std::uint64_t stuck_counter(ISparkMechanism& mech, std::uint64_t FileMechanismDebugCounters::*field) {
+    return verify_counter(mech, field);
+}
+std::size_t stuck_gauge(ISparkMechanism& mech) {
+    const auto d = file_debug_counters_for_test(mech);
+    REQUIRE(d.has_value());
+    return d->stuck_reads;
+}
+
+/// The #7875 cases' waits, scaled for the sanitizer legs like the stash cases' bound.
+constexpr auto kStuckBound = kDeafBound * yuzu::test::kSpinScale;
+
+FileMechanismTestControls stuck_controls(std::shared_ptr<CancelBlockState> st,
+                                         std::chrono::milliseconds deadline) {
+    auto ctl = identity_controls(50ms);
+    ctl.path_lost_stuck_deadline = deadline;
+    ctl.cancel_block_hook = cancel_block_hook(std::move(st));
+    return ctl;
+}
+} // namespace
+
+TEST_CASE("File spark (real mechanism): a lost path whose cancelled read never drains is set "
+          "aside after the stuck deadline, the watch recovers while that read is still "
+          "outstanding, and its late completion is discarded (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    DeafWatchTree tree("stuck_escalate");
+    const auto renamed = tree.root / "renamed";
+    auto blk = block_for(tree);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, stuck_controls(blk, 300ms)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    const std::string key = spark_key(spec);
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
+
+    std::error_code ec;
+    std::filesystem::rename(tree.parent, renamed, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return count_kind(got, key, SparkEventKind::Faulted) >= 1; },
+                       kStuckBound));
+    REQUIRE(eventually(
+        [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1; },
+        kStuckBound));
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_stuck) == 1);
+    CHECK(stuck_gauge(*raw) == 1);
+    // The fresh object re-establishes (the path is gone, so it shelters on the root) and the
+    // fault clears, while the old read is still outstanding in the kernel.
+    REQUIRE(eventually([&] { return count_kind(got, key, SparkEventKind::Recovered) >= 1; },
+                       kStuckBound));
+    CHECK(stuck_gauge(*raw) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) == 0);
+    CHECK(raw->stats().retiring == 0); // the parked read holds no retiring slot
+
+    // The late completion: a change to the watched leaf's own name inside the renamed
+    // directory completes the old read WITH data that would match the watch's key. It lands on
+    // the parked object and is discarded unread (no Fired); the object is freed.
+    const auto fired_before = count_kind(got, key, SparkEventKind::Fired);
+    { std::ofstream(renamed / tree.file.filename(), std::ios::app) << "late"; }
+    REQUIRE(eventually(
+        [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) == 1; },
+        kStuckBound));
+    CHECK(stuck_gauge(*raw) == 0);
+    std::this_thread::sleep_for(200ms);
+    CHECK(count_kind(got, key, SparkEventKind::Fired) == fired_before);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1);
+
+    std::filesystem::create_directories(tree.parent, ec);
+    { std::ofstream(tree.file) << "recreated"; }
+    expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+    engine.disarm(*sub);
+    engine.stop();
+    CHECK(raw->stats().quarantined_total == 0);
+}
+
+TEST_CASE("File spark (real mechanism): escalation of a stuck read is bounded, one parked read "
+          "per directory and the parked-set cap (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    DeafWatchTree a("stuck_bound_a");
+    DeafWatchTree b("stuck_bound_b");
+    auto blk_a = block_for(a);
+    auto blk_b = block_for(b);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    {
+        auto ctl = identity_controls(50ms);
+        ctl.path_lost_stuck_deadline = 300ms;
+        ctl.stuck_read_cap = 1;
+        ctl.cancel_block_hook = [ha = cancel_block_hook(blk_a), hb = cancel_block_hook(blk_b)](
+                                    std::wstring_view d) { return ha(d) || hb(d); };
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec_a = file_spec(a.file.string());
+    const auto spec_b = file_spec(b.file.string());
+    auto sub_a = engine.arm(*c, spec_a);
+    auto sub_b = engine.arm(*c, spec_b);
+    REQUIRE(sub_a.has_value());
+    REQUIRE(sub_b.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                   deaf_coverage(engine, *sub_b) == SparkCoverage::Notification;
+        },
+        kStuckBound));
+
+    // Same directory, second episode: A is lost and set aside, re-established on a recreated
+    // directory, then lost again while its first read is still parked. The second escalation
+    // is refused (one per directory key) and counted once, however many sweeps see it.
+    std::error_code ec;
+    std::filesystem::rename(a.parent, a.root / "renamed1", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1; },
+        kStuckBound));
+    std::filesystem::create_directories(a.parent, ec);
+    { std::ofstream(a.file) << "recreated"; }
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                   engine.stats().armed_faulted == 0;
+        },
+        kStuckBound));
+    std::filesystem::rename(a.parent, a.root / "renamed2", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_refused) == 1; },
+        kStuckBound));
+    std::this_thread::sleep_for(600ms); // two more deadlines: refused once per episode
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_refused) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1);
+    CHECK(stuck_gauge(*raw) == 1);
+    CHECK(engine.stats().armed_faulted == 1); // A stays faulted while refused
+
+    // Cap: B is lost too; the parked set is full (cap 1), so B is refused as well.
+    std::filesystem::rename(b.parent, b.root / "renamed", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_refused) == 2; },
+        kStuckBound));
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1);
+    CHECK(stuck_gauge(*raw) == 1);
+
+    // Release: the sweep's re-cancels go through, every read drains, both watches recover.
+    // (A lost watch whose released cancel has not been dequeued yet may still be set aside
+    // once the first parked read is gone; it then drains at once, hence ">=".)
+    blk_a->block.store(false, std::memory_order_release);
+    blk_b->block.store(false, std::memory_order_release);
+    REQUIRE(eventually(
+        [&] {
+            return stuck_gauge(*raw) == 0 &&
+                   stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) >= 1;
+        },
+        kStuckBound));
+    REQUIRE(eventually([&] { return engine.stats().armed_faulted == 0; }, kStuckBound));
+    engine.disarm(*sub_a);
+    engine.disarm(*sub_b);
+    engine.stop();
+    CHECK(raw->stats().quarantined_total == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a retired watch whose cancelled read never drains is "
+          "moved out of retiring_ after the stuck deadline (#7875, #8187 item 17)",
+          "[spark][mechanism][windows][7875]") {
+    // An IDLE worker: path verification and the parent watch are off, so nothing but the
+    // retired read's own stuck deadline schedules a pass. The unwatch runs on this thread,
+    // after the worker computed its wait; it must be nudged to recompute it (found on the
+    // rig, where a Samba share has no directory identity and so no verification).
+    DeafWatchTree tree("stuck_retired");
+    auto blk = block_for(tree);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    {
+        FileMechanismTestControls ctl;
+        ctl.health_grace = 100ms;
+        ctl.backend_retry_base = 1500ms;
+        ctl.sweep_cadence = 20ms;
+        ctl.parent_sentinel_off = true;
+        ctl.path_lost_stuck_deadline = 1000ms;
+        ctl.cancel_block_hook = cancel_block_hook(blk);
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
+    std::this_thread::sleep_for(300ms); // let the worker settle into its idle wait
+    // Disarm while the read is held: the unwatch's own cancel is blocked, so the watch goes to
+    // retiring_ with its read still outstanding.
+    engine.disarm(*sub);
+    REQUIRE(eventually([&] { return raw->stats().retiring == 1; }, kStuckBound));
+    REQUIRE(eventually(
+        [&] {
+            return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_from_retiring) == 1;
+        },
+        kStuckBound));
+    CHECK(raw->stats().retiring == 0);
+    CHECK(stuck_gauge(*raw) == 1);
+    // Nothing else is watched, so no pass runs to re-cancel it: a real change in the directory
+    // completes the parked read instead.
+    blk->block.store(false, std::memory_order_release);
+    { std::ofstream(tree.parent / "late.txt") << "late"; }
+    REQUIRE(eventually(
+        [&] {
+            return stuck_gauge(*raw) == 0 &&
+                   stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) == 1;
+        },
+        kStuckBound));
+    engine.stop();
+    CHECK(raw->stats().quarantined_total == 0);
+}
+
+TEST_CASE("File spark (real mechanism): stop() with a parked stuck read outstanding cancels it, "
+          "waits for it, and quarantines nothing (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    DeafWatchTree tree("stuck_stop");
+    auto blk = block_for(tree);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, stuck_controls(blk, 300ms)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    auto sub = engine.arm(*c, file_spec(tree.file.string()));
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
+    std::error_code ec;
+    std::filesystem::rename(tree.parent, tree.root / "renamed", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return stuck_gauge(*raw) == 1; }, kStuckBound));
+    const auto t0 = std::chrono::steady_clock::now();
+    engine.stop(); // stop()'s own cancel is not blocked here
+    const auto took = std::chrono::steady_clock::now() - t0;
+    INFO("stop() took " << std::chrono::duration_cast<std::chrono::milliseconds>(took).count()
+                        << " ms");
+    CHECK(took < 1500ms * yuzu::test::kSpinScale);
+    CHECK(raw->stats().quarantined_total == 0);
+    // The parked read was cancelled and counted in stop()'s reap (an uncounted one would let
+    // the reap end early and free it with its read outstanding), and was not quarantined.
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_reaped_in_stop) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_quarantined) == 0);
+}
+
+TEST_CASE("File spark (real mechanism): stop() with a parked stuck read whose cancel never "
+          "completes quarantines it instead of freeing it (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    DeafWatchTree tree("stuck_stop_quarantine");
+    auto blk = block_for(tree);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    {
+        auto ctl = stuck_controls(blk, 300ms);
+        ctl.cancel_block_in_stop = true;
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    auto sub = engine.arm(*c, file_spec(tree.file.string()));
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
+    std::error_code ec;
+    std::filesystem::rename(tree.parent, tree.root / "renamed", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return stuck_gauge(*raw) == 1; }, kStuckBound));
+    engine.stop(); // the parked read is counted, never drains, and stop() takes its 2 s route
+    // The parked object is quarantined to process lifetime, never freed with its read
+    // outstanding (a free would be a use-after-free on the windows-asan leg). The fresh watch's
+    // read (in shelter mode, on the root) is cancelled normally, so it may or may not be among
+    // the quarantined: at least one.
+    CHECK(raw->stats().quarantined_total >= 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_reaped_in_stop) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_quarantined) == 1);
+}
+
+TEST_CASE("File spark (real mechanism): a retired watch that cannot be parked stays in "
+          "retiring_ and does not spin the worker (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    // Parked-set cap 1 and an idle worker (no verification, no parent watch). Tree a's retired
+    // read is parked; tree b's then cannot be (cap), so it stays in retiring_, and the wait
+    // excludes it (a wake for an entry the sweep refuses would be a zero-timeout loop).
+    DeafWatchTree a("stuck_capret_a");
+    DeafWatchTree b("stuck_capret_b");
+    auto blk_a = block_for(a);
+    auto blk_b = block_for(b);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    {
+        FileMechanismTestControls ctl;
+        ctl.health_grace = 100ms;
+        ctl.backend_retry_base = 1500ms;
+        ctl.sweep_cadence = 20ms;
+        ctl.parent_sentinel_off = true;
+        ctl.path_lost_stuck_deadline = 500ms;
+        ctl.stuck_read_cap = 1;
+        ctl.cancel_block_hook = [ha = cancel_block_hook(blk_a),
+                                 hb = cancel_block_hook(blk_b)](std::wstring_view d) {
+            return ha(d) || hb(d);
+        };
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    auto sub_a = engine.arm(*c, file_spec(a.file.string()));
+    auto sub_b = engine.arm(*c, file_spec(b.file.string()));
+    REQUIRE(sub_a.has_value());
+    REQUIRE(sub_b.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                   deaf_coverage(engine, *sub_b) == SparkCoverage::Notification;
+        },
+        kStuckBound));
+    engine.disarm(*sub_a);
+    REQUIRE(eventually(
+        [&] {
+            return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_from_retiring) == 1;
+        },
+        kStuckBound));
+    engine.disarm(*sub_b);
+    REQUIRE(eventually([&] { return raw->stats().retiring == 1; }, kStuckBound));
+    std::this_thread::sleep_for(800ms); // b's read is now past its deadline
+    const auto passes0 = verify_counter(*raw, &FileMechanismDebugCounters::sweep_passes);
+    std::this_thread::sleep_for(1000ms);
+    const auto passes = verify_counter(*raw, &FileMechanismDebugCounters::sweep_passes) - passes0;
+    INFO("sweep passes in 1 s with an unparkable retired read: " << passes);
+    CHECK(passes < 20);
+    CHECK(raw->stats().retiring == 1);
+    CHECK(stuck_gauge(*raw) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_from_retiring) == 1);
+    // Release both: real changes complete the parked read and the retired one.
+    blk_a->block.store(false, std::memory_order_release);
+    blk_b->block.store(false, std::memory_order_release);
+    { std::ofstream(a.parent / "late.txt") << "late"; }
+    { std::ofstream(b.parent / "late.txt") << "late"; }
+    REQUIRE(eventually(
+        [&] { return stuck_gauge(*raw) == 0 && raw->stats().retiring == 0; }, kStuckBound));
+    engine.stop();
     CHECK(raw->stats().quarantined_total == 0);
 }
 
@@ -21536,7 +22064,7 @@ std::wstring lower_ws(std::wstring_view v) {
 } // namespace
 
 TEST_CASE("File spark (real mechanism): a saturated verification lane serves watches "
-          "least-recently-verified first, never refuses, and signals starvation (#5719 item 5)",
+          "least-recently-attempted first, never refuses, and signals starvation (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {
     constexpr std::size_t kDirs = 10;
     constexpr std::size_t kLane = 4; // kVerifyLaneCap
@@ -21597,7 +22125,7 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
         std::set<int> first;
         for (const auto& d : st->order)
             first.insert(index_of(d));
-        // The first four ARE the four least recently verified (their order within the four is a
+        // The first four ARE the four least recently attempted (their order within the four is a
         // thread race, so a set).
         CHECK(first == std::set<int>{0, 1, 2, 3});
     }
@@ -21618,6 +22146,13 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
     CHECK(passes <= 100);
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_starved) == kDirs - kLane);
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_refused) == 0);
+    {
+        // #7658: the surfaced twins. Starved is a settled count here (the same value the line
+        // above pins), refused is still 0.
+        const auto fv = file_verify_stats(*raw);
+        CHECK(fv.verify_starved_total == kDirs - kLane);
+        CHECK(fv.verify_refused_total == 0);
+    }
     // max_inside only pins the lane cap constant (the lane's own CAS caps its workers at four, so
     // it cannot exceed kLane whatever the admission order does). The real admission oracles are
     // verify_refused == 0, the arrival order checked below and inside == kLane above.
@@ -21641,14 +22176,118 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
     engine.stop();
 }
 
+namespace {
+/// #8187 item 13. Directories whose leaf contains `healthy` verify at once; every other one
+/// fails slowly: the hook holds it for `slow` (or until release_all) and returns a network
+/// error, which reads as undecidable. By value in the hook, never by reference (VerifyHookState).
+struct SlowFailHookState {
+    std::wstring healthy; ///< lower-case leaf fragment of the one healthy directory
+    std::chrono::milliseconds slow{0};
+    std::atomic<bool> release_all{false};
+    std::atomic<int> inside{0};
+    std::atomic<int> arrived{0};
+    std::atomic<int> healthy_first_arrival{-1}; ///< 0-based arrival index, -1 = not yet
+};
+
+std::function<unsigned long(std::wstring_view)> slow_fail_hook(std::shared_ptr<SlowFailHookState> st) {
+    return [st = std::move(st)](std::wstring_view dir) -> unsigned long {
+        st->inside.fetch_add(1, std::memory_order_acq_rel);
+        const int idx = st->arrived.fetch_add(1, std::memory_order_acq_rel);
+        std::wstring d(dir);
+        for (auto& ch : d)
+            ch = static_cast<wchar_t>(::towlower(ch));
+        unsigned long rc = 0;
+        if (d.find(st->healthy) != std::wstring::npos) {
+            int none = -1;
+            st->healthy_first_arrival.compare_exchange_strong(none, idx, std::memory_order_acq_rel);
+        } else {
+            const auto until = std::chrono::steady_clock::now() + st->slow;
+            while (!st->release_all.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(1ms);
+            rc = ERROR_NETWORK_UNREACHABLE; // undecidable, never lost
+        }
+        st->inside.fetch_sub(1, std::memory_order_acq_rel);
+        return rc;
+    };
+}
+
+struct SlowFailParkGuard {
+    std::shared_ptr<SlowFailHookState> st;
+    ~SlowFailParkGuard() {
+        st->release_all.store(true, std::memory_order_release);
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (st->inside.load(std::memory_order_acquire) != 0 &&
+               std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(1ms);
+    }
+};
+} // namespace
+
+TEST_CASE("File spark (real mechanism): watches whose checks keep failing slowly do not hold the "
+          "verification lane ahead of a healthy watch (#8187 item 13)",
+          "[spark][mechanism][windows][8187]") {
+    // Eight failing watches (twice the lane) armed first, the healthy one last, so on arm time
+    // alone the healthy watch is the youngest. Each failing check takes 300 ms, three times the
+    // 100 ms interval, so whenever a slot frees some failing watch is due again. Keyed on the
+    // last DECIDED check (verified_at), the failing watches keep their arm-time stamps and win
+    // every pick until each has failed kVerifyUnverifiableFaultStreak (3) times and faulted:
+    // about 8 x 3 = 24 failing arrivals before the healthy one. Keyed on the last ATTEMPT, a
+    // watch that just failed goes behind the healthy one: it is admitted in the third round
+    // (arrival 8 to 11) at the latest.
+    constexpr std::size_t kFailing = 8;
+    constexpr std::size_t kLane = 4; // kVerifyLaneCap
+    constexpr int kHealthyBy = static_cast<int>(3 * kLane); // arrival index bound, 0-based, exclusive
+    std::vector<std::unique_ptr<DeafWatchTree>> trees; // outlive the engine
+    for (std::size_t i = 0; i < kFailing; ++i)
+        trees.push_back(std::make_unique<DeafWatchTree>(("slowfail" + std::to_string(i)).c_str()));
+    trees.push_back(std::make_unique<DeafWatchTree>("healthy8187"));
+    auto st = std::make_shared<SlowFailHookState>();
+    st->healthy = L"healthy8187";
+    st->slow = 300ms;
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto make_ctl = [&](std::chrono::milliseconds interval, bool hook) {
+        auto ctl = identity_controls(interval);
+        ctl.parent_sentinel_off = true; // the periodic order only, as in the lane case above
+        if (hook)
+            ctl.verify_hook = slow_fail_hook(st);
+        return ctl;
+    };
+    REQUIRE(set_file_test_controls_for_test(*raw, make_ctl(3'600'000ms, false)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    SlowFailParkGuard park_guard{st}; // after the state; runs before the engine unwinds
+    engine.start();
+    for (auto& t : trees) {
+        auto sub = engine.arm(*c, file_spec(t->file.string()));
+        REQUIRE(sub.has_value());
+        REQUIRE(eventually(
+            [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    }
+    std::this_thread::sleep_for(150ms); // every watch is older than the interval set next
+    REQUIRE(set_file_test_controls_for_test(*raw, make_ctl(100ms, true)));
+
+    REQUIRE(eventually([&] { return st->healthy_first_arrival.load() >= 0; }, 20'000ms));
+    const int first = st->healthy_first_arrival.load();
+    INFO("healthy watch first admitted at arrival " << first << " (0-based)");
+    CHECK(first >= static_cast<int>(kLane)); // it was the youngest: never in the first round
+    CHECK(first < kHealthyBy);
+    st->release_all.store(true, std::memory_order_release);
+    engine.stop();
+}
+
 // What the round-4 File cases above (network error, damping A and B, saturated lane) do NOT pin.
 // None is a defect; each is a stated residual, and a later change that depends on one of them
 // must add its own case.
 //  - Flaps whose verdict is Unverifiable rather than Lost (damping is verdict-agnostic, but only
 //    the Lost route is driven here).
 //  - The kMaxLostFlaps ceiling and the 300 s retry cap: reaching them takes minutes of real time.
-//  - verified_at versus last_verify_at ordering: the lane case arms watches serially, so the
-//    two stamps are equal there and cannot tell the admission key apart from the retry clock.
+//  - verified_at versus last_verify_at ordering is pinned by the #8187 item 13 case (failing
+//    watches go behind a healthy one); the lane case alone could not tell them apart.
 //  - verify_wait_since being reset at launch, and verify_starved being cleared at a decided Same
 //    (the lane case counts one warn per watch and never revisits the same watch afterwards).
 //  - The more-due-than-slots zero-timeout branch of wait_timeout_locked beyond the sweep_passes
@@ -22389,6 +23028,9 @@ TEST_CASE("File spark (real mechanism): the confirming check after an arm stages
         CHECK(d.sentinel_verify_same == 1);
         CHECK(d.verify_launched == 0); // the periodic counters keep meaning "periodic"
         CHECK(d.verify_same == 0);
+        // #7658: the surfaced witness counts PERIODIC launches only. The set is engaged (a watch
+        // committed) and the confirming check above did not move the witness.
+        CHECK(file_verify_stats(*rig.raw).verify_launched_total == 0);
         // Mutation M14: the Establish debt treated as resync-worthy -> every establishment
         // fires. (Not synthetic_fires: an establishment that outran the caller budget owes one.)
         CHECK(d.sentinel_same_resync == 0);
@@ -22399,11 +23041,77 @@ TEST_CASE("File spark (real mechanism): the confirming check after an arm stages
     ctl.path_verify_interval = 20ms;
     REQUIRE(set_file_test_controls_for_test(*rig.raw, std::move(ctl)));
     REQUIRE(eventually([&] { return rig.d().verify_same >= 5; }, kDeafBound));
+    // #7658: five periodic Same results were decided, so at least five periodic checks launched.
+    CHECK(file_verify_stats(*rig.raw).verify_launched_total >= 5);
     const auto d = rig.d();
     CHECK(d.sentinel_same_resync == 0);
     CHECK(rig.fired() == fired0); // no change from the settled baseline
     CHECK(d.sentinel_verify_launched == 1);
     CHECK(rig.faulted() == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a verification launch that fails to start is counted as "
+          "launch_failed and not as refused (#7658)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Rig rig("launch_failed", f2_controls());
+    rig.settle();
+    const auto before = file_verify_stats(*rig.raw);
+    REQUIRE(before.verify_launch_failed_total == 0);
+    // The verification lane now answers every launch LaunchFailed (a worker thread that could
+    // not start), and the periodic check is due every 20 ms, so a launch is attempted at once.
+    auto ctl = f2_controls();
+    ctl.path_verify_interval = 20ms;
+    ctl.verify_lane_fail_launch = true;
+    REQUIRE(set_file_test_controls_for_test(*rig.raw, std::move(ctl)));
+    REQUIRE(eventually([&] { return rig.d().verify_launch_failed >= 1; }, kDeafBound));
+    const auto after = file_verify_stats(*rig.raw);
+    CHECK(after.verify_launch_failed_total >= 1);
+    // The failed launch is not the lane's cap refusal, and no launch started, so the periodic
+    // witness did not move either.
+    CHECK(after.verify_refused_total == before.verify_refused_total);
+    CHECK(after.verify_launched_total == before.verify_launched_total);
+    // A later control call clears the sticky failure, so the rig tears down on a healthy lane.
+    auto clear = f2_controls();
+    REQUIRE(set_file_test_controls_for_test(*rig.raw, std::move(clear)));
+}
+
+TEST_CASE("File spark (real mechanism): a confirming check whose watch is removed before its "
+          "reconcile is still counted in the class it was staged for (#7658)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // The launch returns, then the watch is removed while the pass is held off-lock, then the
+    // pass reconciles. The class counted is the one recorded at staging (a sentinel-debt check),
+    // so the periodic witness stays 0. Counting by the live watch would see no watch and book
+    // the launch as periodic.
+    F2Tree tree("stale_class");
+    Collector got;
+    SparkEngine engine;
+    auto gate = std::make_shared<F2Gate>();
+    gate->park.store(true, std::memory_order_release);
+    F2GateRelease release_at_exit{gate};
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto ctl = f2_controls();
+    ctl.verify_launch_hook = [gate] { gate->wait_if_parking(); };
+    REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    auto consumer = engine.register_consumer("c", got.handler());
+    REQUIRE(consumer.has_value());
+    auto sub = engine.arm(*consumer, file_spec(tree.file.string()));
+    REQUIRE(sub.has_value());
+    engine.start();
+    // The establishment's confirming check launched and the pass is held before it reconciles.
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    // Remove the watch from another thread (the run thread is parked off-lock), bounded so a
+    // blocked disarm fails the case instead of hanging it.
+    auto removed = std::async(std::launch::async, [&] { engine.disarm(*sub); });
+    const bool disarmed = removed.wait_for(kDeafBound) == std::future_status::ready;
+    gate->release();
+    REQUIRE(disarmed);
+    REQUIRE(eventually(
+        [&] { return f2_counters(*raw).sentinel_verify_launched >= 1; }, kDeafBound));
+    CHECK(f2_counters(*raw).verify_launched == 0);
+    CHECK(file_verify_stats(*raw).verify_launched_total == 0);
+    engine.stop();
 }
 
 TEST_CASE("File spark (real mechanism): with the periodic check off an armed parent watch runs "
@@ -22434,6 +23142,8 @@ TEST_CASE("File spark (real mechanism): with the periodic check off an armed par
     CHECK(d.verify_launched == 0);
     CHECK(d.path_verify_ms == 0);
     CHECK(d.pass_failed == 0);
+    // #7658: periodic check off -> the witness stays 0 although the set is engaged.
+    CHECK(file_verify_stats(*rig.raw).verify_launched_total == 0);
 }
 
 TEST_CASE("File spark (real mechanism): with the periodic check off a finished confirming check "
@@ -22694,6 +23404,7 @@ TEST_CASE("File spark (real mechanism): debt survives a refused launch and a thr
         REQUIRE(other_sub.has_value());
         REQUIRE(eventually(
             [&] { return rig.d().verify_refused >= d0.verify_refused + 1; }, kDeafBound));
+        CHECK(file_verify_stats(*rig.raw).verify_refused_total >= 1); // #7658
         // Mutation M6: debt cleared on a refused launch -> after the release nothing is owed
         // for the second watch, so its check never runs.
         const auto same_before = rig.d().sentinel_verify_same;
@@ -25678,6 +26389,9 @@ TEST_CASE("Registry spark (real mechanism): the production factory default opens
     const auto c1 = h.counters();
     CHECK(c1.path_verify_ms == 0); // the effective interval itself, not only its silence
     CHECK(c1.verify_launched == 0);
+    // #7658 PR 3: three watches have committed, but the periodic check is configured off (the
+    // factory default), so the verification set is "not measured": nullopt, never a measured zero.
+    CHECK_FALSE(h.raw->stats().registry_verify.has_value());
     CHECK(c1.probe_launched == c0.probe_launched); // no probe of any kind after establishment
     for (std::size_t i = 0; i < keys.size(); ++i) {
         INFO("key " << keys[i]);
@@ -25689,6 +26403,14 @@ TEST_CASE("Registry spark (real mechanism): the production factory default opens
     // the opens happen, so the zero above was not a harness that cannot see them.
     h.apply(ctl(20ms));
     REQUIRE(eventually([&] { return h.counters().verify_launched >= keys.size(); }, kDeafBound));
+    {
+        // #7658 PR 3: with the interval on the set is engaged (the commits above already latched
+        // it), and its witness counter lies between two reads of its own debug twin.
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_launched,
+                                    &SparkRegistryVerifyStats::verify_launched_total));
+        CHECK(smp.surfaced.verify_launched_total >= keys.size());
+    }
 
     // Rate bound: over a window W each key is opened at most W/I times, plus the
     // verification already due when the control was applied and one in flight (slack).
@@ -25721,10 +26443,33 @@ TEST_CASE("Registry spark (real mechanism): an operator-enabled interval detects
           "[spark][mechanism][windows][5719]") {
     RegRenameRig rig("deaf5719_optin");
     REQUIRE(rig.ok);
+    {
+        // #7658 PR 3: with the opt-in interval ON, the verification set is still "not measured"
+        // until a watch registration COMMITS: a mechanism never started, one started but holding no
+        // watch, a started one handed another type's parameters, and a refused hive all stay
+        // nullopt (none of them reaches commit_locked).
+        auto idle = make_registry_mechanism(nullptr, clamp_registry_path_verify(1));
+        REQUIRE(idle != nullptr);
+        CHECK_FALSE(idle->stats().registry_verify.has_value());
+        const auto reg = registry_spec("HKCU", "Software\\Yuzu\\yuzu_test_7658_unstarted");
+        CHECK_FALSE(idle->watch(spark_key(reg), reg.params).has_value()); // not started: refused
+        CHECK_FALSE(idle->stats().registry_verify.has_value());
+        idle->start([](const std::string&, SparkData) {},
+                    [](const std::string&, bool, std::string_view) {});
+        CHECK_FALSE(idle->stats().registry_verify.has_value()); // started, nothing watched
+        const auto other = file_spec("yuzu_test_7658_not_a_registry_watch");
+        CHECK_FALSE(idle->watch(spark_key(other), other.params).has_value()); // wrong parameters
+        const auto bad_hive = registry_spec("NOT_A_HIVE", "yuzu_test_7658");
+        CHECK_FALSE(idle->watch(spark_key(bad_hive), bad_hive.params).has_value());
+        CHECK_FALSE(idle->stats().registry_verify.has_value());
+        idle->stop();
+    }
     auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
     RegVerifyHarness h({rig.child}, pre_chain(rename_controls(0ms)), [&] {
         return make_registry_mechanism(f3, clamp_registry_path_verify(1));
     });
+    // #7658 PR 3: the watch committed and the opt-in interval is on, so the set is engaged.
+    CHECK(h.raw->stats().registry_verify.has_value());
     const auto rsyn_pre = h.counters().synthetic_fires;
     REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
     REQUIRE(rig.original_path_gone());
@@ -25734,10 +26479,27 @@ TEST_CASE("Registry spark (real mechanism): an operator-enabled interval detects
     std::this_thread::sleep_for(1500ms);
     CHECK(h.counters().verify_launched == 0);
     CHECK(h.engine.stats().armed_faulted == 0);
+    {
+        // #7658 PR 3: no periodic launch yet, so the surfaced witness counter lies between two
+        // reads of a debug twin that is still 0 (a sandwich, not an equality of two live samples).
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_launched,
+                                    &SparkRegistryVerifyStats::verify_launched_total));
+    }
 
     CHECK(eventually([&] { return h.engine.stats().armed_faulted == 1; }, kDeafBound * 2));
     CHECK(h.counters().verify_launched >= 1);
     CHECK(h.counters().verify_lost >= 1);
+    {
+        // #7658 PR 3: the surfaced twins of the two counters just read, each on its own row.
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_launched,
+                                    &SparkRegistryVerifyStats::verify_launched_total));
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_lost,
+                                    &SparkRegistryVerifyStats::verify_lost_total));
+        CHECK(smp.surfaced.verify_launched_total >= 1);
+        CHECK(smp.surfaced.verify_lost_total >= 1);
+    }
     CHECK(eventually([&] { return h.counters().synthetic_fires > rsyn_pre; }, kDeafBound));
     h.engine.stop();
 }
@@ -25897,6 +26659,19 @@ TEST_CASE("Registry spark (real mechanism): three consecutive undecidable verifi
     CHECK(h.counters().verify_strike_faults == 1);
     CHECK(h.counters().verify_lost == 0);
     CHECK(h.counters().verify_name_lost == 0);
+    {
+        // #7658 PR 3: the surfaced twins, each on its own row. The three results are settled here
+        // (the watch is Deferred until its retry), and the sandwich is exact either way.
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_undecided,
+                                    &SparkRegistryVerifyStats::verify_undecided_total));
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_strike_faults,
+                                    &SparkRegistryVerifyStats::verify_strike_faults_total));
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_lost,
+                                    &SparkRegistryVerifyStats::verify_lost_total));
+        CHECK(smp.surfaced.verify_undecided_total >= 3);
+        CHECK(smp.surfaced.verify_strike_faults_total >= 1);
+    }
 
     // The old 300 ms steady-state window, inverted: no verification can run while the watch is
     // Deferred, so it stays visibly faulted until the retry (2 s here) and the counter holds.
@@ -26281,6 +27056,10 @@ TEST_CASE("Registry spark (real mechanism): a name capture that fails never fail
     CHECK(c.verify_launched == 0);
     CHECK(c.commit_name_recorded == 0);
     CHECK(c.commit_name_missing >= 1);
+    // #7658 PR 3: the counter above is above 0 and a watch committed, but the periodic check is
+    // configured off, so the surfaced verification set is "not measured" (nullopt), never a
+    // measured zero and never the counter's value.
+    CHECK_FALSE(h.raw->stats().registry_verify.has_value());
     const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
     REQUIRE(recorded.has_value()); // the watch exists ...
     CHECK(recorded->empty());      // ... and recorded no name
@@ -27111,8 +27890,15 @@ TEST_CASE("Registry spark (real mechanism): a name past the 64 KiB cap is a prov
         return c;
     };
     RegVerifyHarness h({rig.child}, ctl(60s));
-    if (mode == 2)
+    if (mode == 2) {
         REQUIRE(h.counters().commit_name_missing >= 1);
+        // #7658 PR 3: the surfaced twin of the commit that recorded no name (the interval is on and
+        // the watch committed, so the set is engaged).
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::commit_name_missing,
+                                    &SparkRegistryVerifyStats::commit_name_missing_total));
+        CHECK(smp.surfaced.commit_name_missing_total >= 1);
+    }
     if (mode == 1) {
         names.set_default(rig.child, /*held=*/false, overflow);
     } else {
@@ -27138,6 +27924,20 @@ TEST_CASE("Registry spark (real mechanism): a name past the 64 KiB cap is a prov
         CHECK(h.counters().verify_name_undecided == 5);
         CHECK(h.counters().verify_strike_faults == 1);
         CHECK(h.counters().verify_name_lost == 0);
+        {
+            // #7658 PR 3: the surfaced twins. The path decided at every result, so the path-level
+            // undecided count is its own row and stays 0 beside the name-level one.
+            const auto smp = registry_verify_sample(*h.raw);
+            CHECK(registry_twin_between(
+                smp, &RegistryMechanismDebugCounters::verify_name_undecided,
+                &SparkRegistryVerifyStats::verify_name_undecided_total));
+            CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_strike_faults,
+                                        &SparkRegistryVerifyStats::verify_strike_faults_total));
+            CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_undecided,
+                                        &SparkRegistryVerifyStats::verify_undecided_total));
+            CHECK(smp.surfaced.verify_name_undecided_total >= 5);
+            CHECK(smp.surfaced.verify_strike_faults_total >= 1);
+        }
     } else {
         h.apply(ctl(20ms));
         CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
@@ -31559,6 +32359,15 @@ TEST_CASE("Registry mechanism (Windows): verifications run on their own lane: 16
         CHECK(c.probe_admission_rejected == base.probe_admission_rejected);
         CHECK(c.probe_launch_failed == base.probe_launch_failed);
     }
+    {
+        // #7658 PR 3: the surfaced refusal count. Deferred watches keep retrying, so the debug
+        // twin can still grow: a sandwich, never an equality of two live samples.
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp,
+                                    &RegistryMechanismDebugCounters::verify_admission_rejected,
+                                    &SparkRegistryVerifyStats::verify_admission_rejected_total));
+        CHECK(smp.surfaced.verify_admission_rejected_total >= kWatches - kVerifyCap);
+    }
 
     // The probe lane is free, so a new watch arms while the four verification slots stay taken.
     auto consumer = h.engine.register_consumer("w25_late", h.got.handler());
@@ -31572,6 +32381,9 @@ TEST_CASE("Registry mechanism (Windows): verifications run on their own lane: 16
     {
         const auto c = h.counters();
         CHECK(c.verify_workers_active == kVerifyCap); // the four are still parked
+        // #7658 PR 3: the surfaced lane gauge reads the same lane. This state is held (the four
+        // workers are parked behind the gate until it is released below), so the value is exact.
+        CHECK(registry_verify_stats(*h.raw).verify_workers_active == kVerifyCap);
         CHECK(c.probe_admission_rejected == base.probe_admission_rejected); // the arm was admitted
         CHECK(c.probe_launch_failed == base.probe_launch_failed);
     }
@@ -32604,7 +33416,9 @@ TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws
 //     ClassKeyRig); nothing renames or deletes HKCU\Software or HKCU\Software\Yuzu;
 //   - the chain registers HKCU\Software (node 1), which every other watch of the host shares: an
 //     exact count is asserted only where a shared node cannot feed it (the per-watch node count
-//     and cause, the hook invocation counts, the install counts); `chain_signals` and
+//     and cause); the hook invocation counts, the open counts and the install counts are ARM
+//     counts, which a shared signal feeds by earning a re-arm, so they are exact only through
+//     `chain_exact_if_quiet` or a `chain_signals` guard (#9972); `chain_signals` and
 //     `chain_callbacks_entered` are lower bounds, or exact zero only for a watch with no node;
 //   - the per-site open counters are CUT (plan ruling 1): the tests count INVOCATIONS of
 //     `chain_hook` (open(level), notify(level)) and of `name_hook`. A hook count is an ATTEMPT
@@ -32827,8 +33641,10 @@ void check_establishment_stands(RegVerifyHarness& h) {
 /// negative that never ran its check must not read as a pass. The tally is process-wide and relaxed
 /// and is reported by the "tally" case below, which reports the count SO FAR: Catch2 3.16 runs the
 /// cases in a random order by default (the shards pass no `--order`, so each run prints a fresh
-/// "Randomness seeded to" line), so that case is not last. The complete figure is Catch2's own
-/// skipped total in the run summary.
+/// "Randomness seeded to" line), so that case is not last. Catch2's skipped total counts only the
+/// SKIP outcomes (`chain_inconclusive_skip`); an exact-count gap (`chain_exact_counts_skipped`, and
+/// every `chain_exact_if_quiet` skip) is a WARN (a FAIL_CHECK under YUZU_R3_REQUIRE_QUIET) that
+/// this tally counts but the summary's skipped total does not.
 std::atomic<int> g_chain_inconclusive{0};
 
 /// True when YUZU_R3_REQUIRE_QUIET is set to a non-empty value other than "0". The rig scripts set
@@ -32851,11 +33667,12 @@ void chain_inconclusive_skip(const std::string& why) {
 }
 
 /// Waits one quiet window of `window` and answers whether the chain saw no signal since `since`
-/// (the signal count read BEFORE the case's mutation: a signal that lands between the mutation and
-/// the window earns an event verification that detects it, so it ends the premise just as one
-/// inside the window does, and there is no retry). The window is a proof only on a box where
-/// nothing else writes under HKCU\Software (node 1 of every chain): a SERIAL run; a concurrent
-/// whole-suite run reports the inconclusive tally instead.
+/// (the signal count read BEFORE the case's mutation, or 0 for "since the mechanism was created"
+/// when the case's own mutation signals no chain node). #9972: a signal counted before the mutation
+/// earns an event verification that lands inside the window and detects it, so it ends the premise
+/// just as one inside the window does, and there is no retry. The window is a proof only on a box
+/// where nothing else writes under HKCU\Software (node 1 of every chain): a SERIAL run; a
+/// concurrent whole-suite run reports the inconclusive tally instead.
 template <typename Harness>
 [[nodiscard]] bool quiet_window(Harness& h, std::chrono::milliseconds window, std::uint64_t since) {
     std::this_thread::sleep_for(window);
@@ -32886,6 +33703,84 @@ void chain_exact_counts_skipped(const char* what) {
         FAIL_CHECK("inconclusive run (" << n << " so far): exact counts skipped: " << what
                                         << " (YUZU_R3_REQUIRE_QUIET is set)");
     WARN("INCONCLUSIVE (exact counts skipped, " << n << " so far): " << what);
+}
+
+/// #9972: the ONE shape for "these counts are exact only when no shared-node signal was counted".
+/// Take every count the checks need (counters, hook counts) into locals BEFORE calling, then pass
+/// the checks as `exact`. The signal count is read here, AFTER those reads, so a late signal can
+/// only turn the checks into a skip, never fail them. A mechanism that saw no chain signal since it
+/// was created runs `exact` (a quiet run keeps the exact assertions, and so does a
+/// YUZU_R3_REQUIRE_QUIET run that stays quiet). Otherwise the gap is recorded
+/// (`chain_exact_counts_skipped`: a WARN, or a failure under YUZU_R3_REQUIRE_QUIET) and `noisy`
+/// runs: put the bounds a shared signal cannot break there (lower bounds, upper bounds from
+/// `chain_signals`), or leave it out. Both callables run synchronously and are never stored. Use it
+/// wherever the case has a harness and the checks are counts; a mechanism-only case (no
+/// `h.counters()`), or a failing wait, uses `chain_exact_counts_skipped` /
+/// `chain_inconclusive_skip` directly. NEVER use it where the case's OWN change signals the chain
+/// (a rename, create or delete under a chain node): the helper would always skip there; take a
+/// baseline before that change instead (see W6 forced).
+template <typename Harness, typename Exact, typename Noisy>
+void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact, Noisy&& noisy) {
+    if (h.counters().chain_signals != 0) {
+        chain_exact_counts_skipped(what);
+        noisy();
+        return;
+    }
+    exact();
+}
+template <typename Harness, typename Exact>
+void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact) {
+    chain_exact_if_quiet(h, what, std::forward<Exact>(exact), [] {});
+}
+
+/// #9972: the record sequence of N installs is N pairs `[first, retire]` (a first or restoring
+/// install `repoint, retire`; a degraded install `disarm, retire`). True when `seq` is a run of
+/// such pairs, allowing ONE trailing unpaired `first` (an install in flight records its repoint or
+/// disarm before its retire). It holds for any number of installs of one kind, so it is the order
+/// check a noisy W34 branch can keep when the exact sequence is skipped.
+[[nodiscard]] inline bool record_pairs_are(const std::vector<RegistryChainStage>& seq,
+                                           RegistryChainStage first) {
+    for (std::size_t i = 0; i < seq.size(); i += 2) {
+        if (seq[i] != first)
+            return false;
+        if (i + 1 < seq.size() && seq[i + 1] != RegistryChainStage::retire)
+            return false;
+    }
+    return true;
+}
+
+/// #9972: how many EXTRA arms (re-arms beyond the establishment) a noisy run can legitimately show.
+/// A shared-node signal earns one (`chain_signals`), but so does every other path that re-arms with
+/// NO new signal: a prompt-repair pull (`chain_repair_pulls`), and a debt that stays owed after a
+/// verification that was lost, undecided or unverifiable, or whose install failed (the snapshot is
+/// voided, so the next floor stages another arm). An upper bound on arms/installs/opens built from
+/// this stays sound while a re-arm storm (a real regression) still exceeds it. Known limits: a
+/// real fault that voids a verification without moving these counters (an ancestor recommit, a
+/// refused launch, a backend-failure retry) can still exceed the bound, and a void-and-restage
+/// loop moves them one for one, so only the floor and strike cases catch that class.
+[[nodiscard]] inline std::uint64_t
+chain_extra_arms_allowed(const RegistryMechanismDebugCounters& c) {
+    return c.chain_signals + c.chain_repair_pulls + c.chain_verify_lost +
+           c.chain_verify_unverifiable +
+           chain_partial_of(c, registry_chain::ChainCause::install_failed);
+}
+
+/// #9972: the setup wait "the case's own change reached the one-shot chain wait and staged its
+/// resync" of the E4-2 cases. On timeout: skip when more chain signals were counted than the
+/// case's own (`own_signals`, since creation), else FAIL (the same shape as row 10 and E2-12). The
+/// known limit: a foreign signal that takes the one-shot wait first LOSES the case's own signal,
+/// which is then never counted, so the total reads `own_signals` and this FAILs; it cannot tell
+/// that from a real miss on a quiet box. It is rare, because the foreign verification's own
+/// harvest usually stages the resync the wait needs.
+template <typename Harness>
+void chain_await_resync(Harness& h, std::uint64_t resync0, std::uint64_t own_signals) {
+    if (eventually([&] { return h.counters().chain_same_resync > resync0; }, kDeafBound))
+        return;
+    const auto signals_seen = h.counters().chain_signals;
+    h.engine.stop();
+    if (signals_seen > own_signals)
+        chain_inconclusive_skip("setup wait: a shared-node signal took the one-shot chain wait");
+    FAIL("the case's own signal staged no resync (chain_signals " << signals_seen << ")");
 }
 
 } // namespace
@@ -33052,8 +33947,18 @@ TEST_CASE("Registry chain (real mechanism): a literal WOW6432Node component is a
     auto st2 = std::make_shared<ChainHookState>();
     RegVerifyHarness h2({tree.full("B\\T")}, chain_controls(60s, st2));
     c = h2.counters();
+    const auto opens2 = st2->count(RegistryChainStage::open);
     CHECK(c.chain_nodes_live == 3);
-    CHECK(st2->count(RegistryChainStage::open) == 3);
+    // #9972: the open count is an ARM count; a signal on the shared node 1 earns a re-arm (three
+    // more opens).
+    chain_exact_if_quiet(
+        h2, "W8 control: a shared-node signal arrived at establishment",
+        [&] { CHECK(opens2 == 3); },
+        [&] {
+            CHECK(opens2 >= 3);
+            // An arm needs no new signal when a pull or a voided verification re-stages it.
+            CHECK(opens2 <= 3 * (1 + chain_extra_arms_allowed(h2.counters())));
+        });
     h2.engine.stop();
 }
 
@@ -33105,8 +34010,20 @@ TEST_CASE("Registry chain (real mechanism): an empty-subkey root-key watch holds
         const auto armed = mech->watch(spark_key(spec), spec.params);
         REQUIRE(armed.has_value());
         const auto c = counters();
+        const auto opens = st->count(RegistryChainStage::open);
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
-        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        // #9972: the open count is an ARM count; a signal on the shared node 1 earns a re-arm
+        // (kNodes more opens). The signal count is read AFTER the hook count, so a late signal
+        // only skips.
+        if (const auto sig = counters().chain_signals; sig != 0) {
+            chain_exact_counts_skipped(
+                "W13 control: a shared-node signal arrived at establishment");
+            CHECK(opens >= ChainRig::kNodes);
+            // An arm needs no new signal when a pull or a voided verification re-stages it.
+            CHECK(opens <= ChainRig::kNodes * (1 + chain_extra_arms_allowed(counters())));
+        } else {
+            CHECK(opens == ChainRig::kNodes);
+        }
         mech->stop();
     }
 }
@@ -33138,7 +34055,16 @@ TEST_CASE("Registry chain (real mechanism): a partial chain leaks nothing on unw
         REQUIRE(armed.has_value());
         const auto c = registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
         CHECK(c.chain_nodes_live == ChainRig::kNodes - 1); // the partial chain really existed
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == 1);
+        // #9972: every install counts its cause, so a re-arm earned by a shared-node signal
+        // installs a second denied chain. The signal count is in the same snapshot as the cause.
+        if (c.chain_signals != 0) {
+            chain_exact_counts_skipped("W14: a shared-node signal arrived at establishment");
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >= 1);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) <=
+                  1 + chain_extra_arms_allowed(c));
+        } else {
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == 1);
+        }
         if (explicit_unwatch)
             mech->unwatch(key);
         mech->stop();
@@ -33385,8 +34311,17 @@ TEST_CASE("Registry chain (real mechanism): the chain's traversal budget is inde
         RegVerifyHarness h({rig.path}, ctl);
         const auto c = h.counters();
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
-        CHECK(chain_partial_sum(c) == 1);
+        // #9972: installs by cause are exact only while no shared-node signal earned a re-arm.
+        chain_exact_if_quiet(
+            h, "W10g generous budget: a shared-node signal arrived at establishment",
+            [&] {
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+                CHECK(chain_partial_sum(c) == 1);
+            },
+            [&] {
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 1);
+                CHECK(chain_partial_sum(c) <= 1 + chain_extra_arms_allowed(c));
+            });
         check_establishment_stands(h);
         h.engine.stop();
     }
@@ -33399,8 +34334,17 @@ TEST_CASE("Registry chain (real mechanism): the chain's traversal budget is inde
         RegVerifyHarness h({rig.path}, ctl);
         const auto c = h.counters();
         CHECK(c.chain_nodes_live == 1); // the first node, then the budget
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::budget) == 1);
-        CHECK(chain_partial_sum(c) == 1);
+        // #9972: installs by cause are exact only while no shared-node signal earned a re-arm.
+        chain_exact_if_quiet(
+            h, "W10g 5 ms budget: a shared-node signal arrived at establishment",
+            [&] {
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::budget) == 1);
+                CHECK(chain_partial_sum(c) == 1);
+            },
+            [&] {
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::budget) >= 1);
+                CHECK(chain_partial_sum(c) <= 1 + chain_extra_arms_allowed(c));
+            });
         check_establishment_stands(h); // the probe itself is untouched
         h.engine.stop();
     }
@@ -33489,7 +34433,12 @@ TEST_CASE("Registry chain (real mechanism): a rename landing in a re-arm's confi
     REQUIRE(original.has_value());
     REQUIRE(name_names_key(*original, rig.target));
     CHECK(h.counters().chain_nodes_live == 4);
-    CHECK(h.counters().chain_installed_total == 1);
+    const auto installed0 = h.counters().chain_installed_total;
+    // #9972: a signal on the shared node 1 before this read earns an event verification and a
+    // second install.
+    chain_exact_if_quiet(
+        h, "W16: a shared-node signal arrived at establishment", [&] { CHECK(installed0 == 1); },
+        [&] { CHECK(installed0 >= 1); });
     const auto retry0 = h.counters().commit_capture_retry;
     CHECK(retry0 == 0);
 
@@ -33549,45 +34498,101 @@ TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms t
     REQUIRE(quiesced(h));
     {
         const auto c = h.counters();
+        const auto seq = st->record_sequence();
+        const std::vector<RegistryChainStage> establishment_seq{RegistryChainStage::repoint,
+                                                                RegistryChainStage::retire};
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
-        CHECK(c.chain_installed_total == 1);
-        CHECK(st->record_sequence() ==
-              std::vector<RegistryChainStage>{RegistryChainStage::repoint,
-                                              RegistryChainStage::retire});
+        // #9972: install counts and the record sequence are exact only while no shared-node signal
+        // earned a re-arm (each adds one install and a repoint, retire pair).
+        chain_exact_if_quiet(
+            h, "W34: a shared-node signal arrived at establishment",
+            [&] {
+                CHECK(c.chain_installed_total == 1);
+                CHECK(seq == establishment_seq);
+            },
+            [&] {
+                CHECK(c.chain_installed_total >= 1);
+                CHECK(seq.size() >= 2);
+                CHECK(record_pairs_are(seq, RegistryChainStage::repoint));
+            });
     }
     st->clear_calls();
     st->inject_code(RegistryChainStage::reserve, 0, ERROR_NOT_ENOUGH_MEMORY);
     REQUIRE(rig.write_target(1));
-    REQUIRE(eventually([&] { return h.counters().chain_installed_total >= 2; }, kDeafBound));
+    // #9972: also wait for the degraded chain itself: an extra install a shared signal earned
+    // during establishment can satisfy `>= 2` before this re-arm ran (identical on a quiet box).
+    REQUIRE(eventually(
+        [&] {
+            const auto d = h.counters();
+            return d.chain_installed_total >= 2 && d.chain_nodes_live == 0;
+        },
+        kDeafBound));
     REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
     REQUIRE(quiesced(h));
     {
         const auto c = h.counters();
-        CHECK(c.chain_installed_total == 2);
-        CHECK(c.chain_installed_partial == 1);
+        const auto seq = st->record_sequence();
+        const std::vector<RegistryChainStage> degrade_seq{RegistryChainStage::disarm,
+                                                          RegistryChainStage::retire};
+        // The gauges hold for any number of degraded re-arms: the injection stays in place.
         CHECK(c.chain_nodes_live == 0);
         CHECK(c.chain_partial_now == 1);
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) == 1);
-        CHECK(c.chain_repair_pulls == 1); // a transient degrade of a complete chain pulls the repair in
-        CHECK(st->record_sequence() ==
-              std::vector<RegistryChainStage>{RegistryChainStage::disarm,
-                                              RegistryChainStage::retire});
+        // #9972: install counts, repair pulls and the record sequence are exact only while no
+        // shared-node signal earned an extra (equally degraded) re-arm.
+        chain_exact_if_quiet(
+            h, "W34 degrade: a shared-node signal arrived before the re-arm",
+            [&] {
+                CHECK(c.chain_installed_total == 2);
+                CHECK(c.chain_installed_partial == 1);
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) == 1);
+                // a transient degrade of a complete chain pulls the repair in
+                CHECK(c.chain_repair_pulls == 1);
+                CHECK(seq == degrade_seq);
+            },
+            [&] {
+                CHECK(c.chain_installed_total >= 2);
+                CHECK(c.chain_installed_partial >= 1);
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) >= 1);
+                CHECK(c.chain_repair_pulls >= 1);
+                CHECK(seq.size() >= 2);
+                CHECK(record_pairs_are(seq, RegistryChainStage::disarm));
+            });
         check_establishment_stands(h);
     }
     // The positive control: the injection lifted, the next re-arm restores the chain.
     st->clear_injections();
     st->clear_calls();
     REQUIRE(rig.write_target(2));
-    REQUIRE(eventually([&] { return h.counters().chain_installed_total >= 3; }, kDeafBound));
+    // #9972: also wait for the restored chain itself (identical on a quiet box; see above).
+    REQUIRE(eventually(
+        [&] {
+            const auto d = h.counters();
+            return d.chain_installed_total >= 3 && d.chain_nodes_live == ChainRig::kNodes;
+        },
+        kDeafBound));
     REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
     REQUIRE(quiesced(h));
     const auto c = h.counters();
-    CHECK(c.chain_installed_total == 3);
+    const auto seq = st->record_sequence();
+    const std::vector<RegistryChainStage> restore_seq{RegistryChainStage::repoint,
+                                                      RegistryChainStage::retire};
     CHECK(c.chain_nodes_live == ChainRig::kNodes);
     CHECK(c.chain_partial_now == 0);
-    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
-    CHECK(st->record_sequence() ==
-          std::vector<RegistryChainStage>{RegistryChainStage::repoint, RegistryChainStage::retire});
+    // #9972: install counts and the record sequence are exact only while no shared-node signal
+    // earned an extra re-arm (each adds an install and a repoint, retire pair).
+    chain_exact_if_quiet(
+        h, "W34 restore: a shared-node signal arrived before the restoring re-arm",
+        [&] {
+            CHECK(c.chain_installed_total == 3);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
+            CHECK(seq == restore_seq);
+        },
+        [&] {
+            CHECK(c.chain_installed_total >= 3);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 2);
+            CHECK(seq.size() >= 2);
+            CHECK(record_pairs_are(seq, RegistryChainStage::repoint));
+        });
     h.engine.stop();
 }
 
@@ -33618,7 +34623,22 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
         RegVerifyHarness h({rig.path}, chain_controls(60s, st));
         REQUIRE(quiesced(h));
         CHECK(h.counters().chain_nodes_live == ChainRig::kNodes);
-        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        {
+            // #9972: a signal on a SHARED chain node (HKCU\Software, node 1) that landed during
+            // set-up earns an event verification that arms again, so the establishment's open
+            // count is exact only on a mechanism that saw no signal. The hook count is taken
+            // BEFORE the helper reads the signal count: a late signal can only skip, never fail.
+            const std::size_t opens_est = st->count(RegistryChainStage::open);
+            chain_exact_if_quiet(
+                h, "W35 leg 1 establishment: a shared-node signal arrived",
+                [&] { CHECK(opens_est == ChainRig::kNodes); },
+                [&] {
+                    // An extra arm needs a counted signal OR a re-stage of a voided verification.
+                    CHECK(opens_est >= ChainRig::kNodes);
+                    CHECK(opens_est <=
+                          ChainRig::kNodes * (1 + chain_extra_arms_allowed(h.counters())));
+                });
+        }
         h.apply(chain_controls(20ms, st));
         REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
         h.apply(chain_controls(60s, st));
@@ -33661,7 +34681,7 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
             if (c_est.chain_signals != 0) {
                 chain_exact_counts_skipped("W35 leg 2 establishment: a shared-node signal arrived");
                 CHECK(opens0 >= 3);
-                CHECK(opens0 <= 3 * (1 + c_est.chain_signals));
+                CHECK(opens0 <= 3 * (1 + chain_extra_arms_allowed(c_est)));
                 CHECK(chain_partial_of(c_est, registry_chain::ChainCause::complete) >= 1);
             } else {
                 CHECK(opens0 == 3);
@@ -33687,14 +34707,14 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
             std::array<std::size_t, 3> per_level{};
             for (std::size_t level = 1; level <= 3; ++level)
                 per_level[level - 1] = st->count(RegistryChainStage::open, level);
-            const auto signals_after = h.counters().chain_signals;
-            if (signals_after != 0) {
+            const auto after = h.counters();
+            if (after.chain_signals != 0) {
                 chain_exact_counts_skipped("W35 leg 2: a shared-node signal arrived");
-                // Every event verification needs an earlier counted signal, so the extra jobs are
-                // at most `chain_signals` and the opens stay bounded above as well as below: a
-                // re-arm storm still fails on a noisy box.
+                // Extra jobs are bounded by the signals plus the re-stages of voided verifications
+                // (`chain_extra_arms_allowed`), so the opens stay bounded above as well as below:
+                // a re-arm storm still fails on a noisy box.
                 CHECK(opens >= 3 * jobs);
-                CHECK(opens <= 3 * (jobs + signals_after));
+                CHECK(opens <= 3 * (jobs + chain_extra_arms_allowed(after)));
             } else {
                 CHECK(opens == 3 * jobs);
                 for (std::size_t level = 1; level <= 3; ++level)
@@ -34590,7 +35610,11 @@ TEST_CASE("Registry chain (real mechanism): sibling churn under a chain node res
     CHECK(c.chain_same_resync >= 1);
     CHECK((h.fired() - fired_base) == (c.chain_same_resync - c0.chain_same_resync));
     CHECK(c.chain_verify_launched >= 3); // the floor lets them repeat
-    CHECK(c.chain_verify_launched <= static_cast<std::uint64_t>(churn_ms / 200) + 6);
+    // #9972: a delta from c0, so a verification a shared signal earned during set-up (before c0)
+    // is not charged to the churn window; the floor spacing bounds the rest. Never tighter than the
+    // absolute bound.
+    CHECK(c.chain_verify_launched - c0.chain_verify_launched <=
+          static_cast<std::uint64_t>(churn_ms / 200) + 6);
     CHECK(c.probe_launched - c.chain_verify_launched ==
           c0.probe_launched - c0.chain_verify_launched); // every launch was an event verification
     CHECK(c.probe_admission_rejected == c0.probe_admission_rejected);
@@ -34917,8 +35941,7 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
         st->throw_at(RegistryChainStage::reserve);
         st->clear_calls();
         REQUIRE(rig.add_sibling("Sib")); // ONE chain signal of this case's own (node A)
-        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
-                           kDeafBound));
+        chain_await_resync(h, c0.chain_same_resync, 1);
         REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound)); // settled
         REQUIRE(quiesced(h));
         {
@@ -34971,9 +35994,9 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
         REQUIRE(quiesced(h));
         const auto c0 = h.counters();
         st->throw_at(RegistryChainStage::install);
-        REQUIRE(rig.add_sibling("Sib"));
-        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
-                           kDeafBound)); // the resync is staged whatever the install did
+        REQUIRE(rig.add_sibling("Sib")); // ONE chain signal of this case's own (node A)
+        // the resync is staged whatever the install did
+        chain_await_resync(h, c0.chain_same_resync, 1);
         const auto t0 = std::chrono::steady_clock::now();
         const auto launched0 = h.counters().chain_verify_launched;
         std::this_thread::sleep_for(1200ms);
@@ -35285,10 +36308,12 @@ TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verif
 
 // W35, the install counts (the arm counts are A-5's): a root-sheltered Ancestor watch arms no node,
 // but each of its periodic verifications installs a fresh zero-node chain (one chain event per
-// interval, cause root, no open), so the installs grow by exactly one per verification while no
-// worker stage ever runs. Positive control: after the establishment the install count is exactly
-// one.
-// Mutation pinned: a periodic harvest that disposes its chain (the install count stays at one).
+// interval, cause root, no open), so the installs grow by one per verification while no worker
+// stage ever runs. Positive control: the establishment installs a chain. The watch sits on the
+// HKCU root, so a new top-level key made by anything else on the box fires it and re-arms with one
+// more install: each count is exact with no root notification, and bounded by them otherwise.
+// Mutation pinned: a periodic harvest that disposes its chain (the install count stays at one; a
+// run with enough root notifications can mask it).
 TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a zero-node chain at every "
           "periodic verification (#7877 R3 A-6b, W35 install counts)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
@@ -35304,13 +36329,19 @@ TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a ze
     RegVerifyHarness h(rig.targets(), ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
     RootStopGuard stop_on_exit(h);
     establish_root_sheltered(h, 1);
-    CHECK(h.counters().chain_installed_total == 1);
+    const auto e = h.counters();
+    const auto e_later = h.counters(); // read second, so its fires cover e's installs
+    CHECK(e.chain_installed_total >= 1);
+    CHECK(e.chain_installed_total <= 1 + e_later.notifications_consumed);
     h.apply(ctl(20ms));
     REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
     h.apply(ctl(60s));
     REQUIRE(quiesced(h));
     const auto c = h.counters();
-    CHECK(c.chain_installed_total == 1 + c.verify_launched); // one install per verification
+    const auto later = h.counters(); // read second, so its counts cover c's installs
+    CHECK(c.chain_installed_total >= 1 + c.verify_launched); // one install per verification
+    CHECK(c.chain_installed_total <=
+          1 + later.verify_launched + later.notifications_consumed); // plus one per root fire
     CHECK(chain_partial_of(c, registry_chain::ChainCause::root) == c.chain_installed_total);
     CHECK(st->worker_stage_calls() == 0);
     CHECK(c.chain_nodes_live == 0);
@@ -35387,6 +36418,10 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
         gate.close();
         h.apply(ctl(50ms)); // a periodic verification launches and parks on its worker
         REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        // #9972: the signal count AT THE PARK, before this case's own change (which signals the
+        // chain by design, so a count taken afterwards is never 0): a signal counted before the
+        // park is what can make the parked job an event verification.
+        const auto signals_at_park = h.counters().chain_signals;
         h.apply(ctl(86400s)); // no further one while the case settles
         if (change) {
             if (forced_rename)
@@ -35416,10 +36451,25 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
         REQUIRE(quiesced(h));
         const auto c = h.counters();
         INFO("chain_kept_stale " << c.chain_kept_stale - c0.chain_kept_stale);
-        if (change)
-            CHECK(c.chain_kept_stale - c0.chain_kept_stale == 1);
-        else
+        if (change) {
+            // #9972: the exact count of 1 needs the parked job to be the PERIODIC verification (it
+            // carries no chain, so its commit keeps the old one). A shared-node signal
+            // (HKCU\Software, node 1) counted before the park can make the parked job an EVENT
+            // verification (it re-arms the chain, so nothing is kept) and absorb the periodic one.
+            // The baseline is the count AT THE PARK: this case's own change signals the chain by
+            // design.
+            const auto kept_stale = c.chain_kept_stale - c0.chain_kept_stale;
+            if (signals_at_park != 0) {
+                chain_exact_counts_skipped(
+                    "W6 forced: a shared-node signal arrived before the park");
+                // The keep check counts once per episode and nothing here admits a second periodic
+                // verification, so a double count is a regression on any run.
+                CHECK(kept_stale <= 1);
+            } else
+                CHECK(kept_stale == 1);
+        } else {
             CHECK(c.chain_kept_stale == c0.chain_kept_stale); // the positive control: untouched
+        }
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
         h.engine.stop();
     }
@@ -35815,7 +36865,9 @@ TEST_CASE("Registry chain (real mechanism): two refused adjacent nodes leave a r
             [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
             kDeafBound));
     } else {
-        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
+        // #9972: since creation, not since c0: a signal counted before c0 earns an event
+        // verification up to one floor later, inside this window, which would detect the mutation.
+        const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
             h.engine.stop();
@@ -35860,7 +36912,9 @@ TEST_CASE("Registry chain (real mechanism): a rename no registration covers is c
             [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
             kDeafBound));
     } else {
-        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
+        // #9972: since creation, not since c0: a signal counted before c0 earns an event
+        // verification up to one floor later, inside this window, which would detect the mutation.
+        const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
             h.engine.stop();
@@ -35901,7 +36955,9 @@ TEST_CASE("Registry chain (real mechanism): a re-pointed registry link is caught
         REQUIRE(eventually([&] { return recovered_events(h) >= 1 && h.all_notification(); },
                            kDeafBound * 2));
     } else {
-        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
+        // #9972: since creation, not since c0: a signal counted before c0 earns an event
+        // verification up to one floor later, inside this window, which would detect the mutation.
+        const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
             h.engine.stop();
@@ -36453,7 +37509,19 @@ TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge d
     REQUIRE(eventually([&] { return counters().chain_verify_launched >= 1; }, kDeafBound));
     const auto t0 = std::chrono::steady_clock::now();
     const auto launched0 = counters().chain_verify_launched;
-    REQUIRE(eventually([&] { return counters().chain_debt_owed_now == 0; }, kDeafBound));
+    if (!eventually([&] { return counters().chain_debt_owed_now == 0; }, kDeafBound)) {
+        // The anchor made ONE signal of this case's own. A second one is another job's write on a
+        // shared chain node that re-owed the debt after the anchoring launch: the 4 s floor keeps
+        // it owed for about half of this 8 s wait. With fewer than two signals the debt really did
+        // not settle: a failure (#9972).
+        const auto signals_seen = counters().chain_signals;
+        mech->stop();
+        if (signals_seen >= 2)
+            chain_inconclusive_skip(
+                "E2-12: a shared-node signal re-owed the debt after the anchor");
+        FAIL("E2-12: the anchoring event verification never settled the chain debt (chain_signals "
+             << signals_seen << ")");
+    }
     // Park the re-arm, so the grace trips and a Fault edge is delivered (the sink accepts it).
     {
         std::lock_guard lk(gate.mu);
@@ -36717,10 +37785,28 @@ TEST_CASE("Registry chain (real mechanism): twenty re-arm cycles retire every su
             REQUIRE(eventually([&] { return h.counters().chain_installed_total > installs; }, kDeafBound));
         }
         REQUIRE(quiesced(h));
+        // #9972: a shared-node signal earns an event verification whose install adds one retire,
+        // one repoint and one install; the two reads below are not atomic, so an install between
+        // them breaks the equality. Hook tallies first, then the counters, then the signal read.
+        const auto retired = st->count(RegistryChainStage::retire);
+        const auto repointed = st->count(RegistryChainStage::repoint);
         const auto c = h.counters();
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
-        CHECK(st->count(RegistryChainStage::retire) == c.chain_installed_total);
-        CHECK(st->count(RegistryChainStage::repoint) == c.chain_installed_total);
+        chain_exact_if_quiet(
+            h, "handle cycles: a shared-node signal could add an install between the reads",
+            [&] {
+                CHECK(retired == c.chain_installed_total);
+                CHECK(repointed == c.chain_installed_total);
+            },
+            [&] { // a record is made just BEFORE its install is counted: at most one install in
+                  // flight
+                CHECK(retired <= c.chain_installed_total + 1);
+                CHECK(repointed <= c.chain_installed_total + 1);
+                // The case's own cycles each waited for an install, so each has its records: the
+                // "retire not recorded" mutation (retired stays 0) still fails on a noisy run.
+                CHECK(retired >= static_cast<std::size_t>(cycles));
+                CHECK(repointed >= static_cast<std::size_t>(cycles));
+            });
         h.engine.stop();
     };
     cycle_run(3); // warm up lazily created process-wide state
@@ -37046,7 +38132,10 @@ TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike la
     // A signal on a SHARED chain node (another job's write under HKCU\Software) adds an event
     // verification this case does not drive: a wait that then fails is inconclusive, not wrong.
     // The case's own signal is the one `add_sibling` makes.
-    const auto sig_base = h.counters().chain_signals;
+    // #9972: counted SINCE CREATION, not since this read: a signal counted before a later baseline
+    // still earns an event verification inside the case (an extra strike, an extra resync). The
+    // case's own signal is the one `add_sibling` makes, so more than 1 in total is another job's.
+    constexpr std::uint64_t sig_base = 0;
     const auto require_or_inconclusive = [&](const auto& pred, std::chrono::milliseconds bound,
                                              const char* what) {
         if (eventually(pred, bound))
@@ -37082,7 +38171,7 @@ TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike la
     fail_fresh.store(false, std::memory_order_release); // the verifications' reads succeed
     if (variant == 1)
         h.apply(controls(60ms, floor)); // several periodic verifications land inside every floor
-    const auto signals0 = h.counters().chain_signals;
+    constexpr std::uint64_t signals0 = 0; // since creation (#9972), see sig_base above
     REQUIRE(rig.add_sibling("S1")); // ONE signal: the only one this case makes
     if (variant == 2) {
         // The third verification must fail its fresh read too: a genuine undecided strike.
@@ -37167,11 +38256,11 @@ TEST_CASE("Registry chain (real mechanism): a one-component key arms no event an
         // Counts first, then the signal count: a late signal can only skip, never fail.
         const std::size_t events = st->count(RegistryChainStage::event);
         CHECK(st->count(RegistryChainStage::wait) == 1);
-        const auto signals_after = h.counters().chain_signals;
-        if (signals_after != 0) {
+        const auto after = h.counters();
+        if (after.chain_signals != 0) {
             chain_exact_counts_skipped("depth-1 control: a shared-node signal arrived");
             CHECK(events >= 1);
-            CHECK(events <= 1 + signals_after); // each extra arm needs an earlier counted signal
+            CHECK(events <= 1 + chain_extra_arms_allowed(after)); // see chain_extra_arms_allowed
         } else {
             CHECK(events == 1);
         }
@@ -37298,9 +38387,9 @@ TEST_CASE("Registry chain (real mechanism): stop() with a chain callback blocked
 // Reports how many chain runs of this process were inconclusive SO FAR (a shared-node signal in a
 // quiet window, a premise the box did not meet, a slow box). It is not the last case: Catch2 3.16
 // orders the cases randomly by default and the shards pass no `--order`, so a run that executes it
-// early reports a smaller count. The complete figure is Catch2's own skipped total in the run
-// summary, since every inconclusive run is a SKIP. With YUZU_R3_REQUIRE_QUIET set those runs
-// already failed where they happened.
+// early reports a smaller count. Catch2's skipped total in the run summary counts only the SKIP
+// outcomes; the exact-count gaps are WARNs that only this tally and the log carry. With
+// YUZU_R3_REQUIRE_QUIET set those runs already failed where they happened.
 TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this process (report)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     const int n = g_chain_inconclusive.load(std::memory_order_relaxed);
@@ -37309,6 +38398,393 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
         WARN("chain runs that were inconclusive so far in this process: " << n
              << " (the complete figure is the run's skipped total)");
     SUCCEED("tally reported");
+}
+
+// ── #10013: the Registry sweeper sleeps above 256 watches ────────────────────
+//
+// Before the fix a pass that stopped at kSweepMaxItems (256) watches re-nudged itself whether or
+// not any watch was due, so with 257 or more watches the sweeper never slept (about 56,000 passes
+// a second on an idle agent). The fix: one wake earns one rotation (the visits counted since the
+// wake are compared with the live watch count, so for a stable watch set every watch is visited
+// at least once per wake; a watch erased between passes can end a rotation early, and owed work
+// is then picked up by the next wake from next_wake_locked(); the pass loop wraps, so above 256
+// watches a watch can be visited twice in one wake), then the sweeper sleeps on
+// next_wake_locked(); a pass that made no progress does not continue. The cases below use a
+// stable watch set.
+//
+// These cases are hidden (`[.]`) and run only through the dedicated Windows-only entry
+// 'agent spark registry sweeper scale (#10013)' in tests/meson.build, selected by [10013]: arming
+// up to 500 real keys costs seconds, and the agent shards B and D have almost no headroom.
+//
+// Status (author-reported, one Windows rig, release build; the evidence is local to the author
+// and uncommitted). On 2026-12-09 the first three cases were built under MSVC and run against the
+// fixed Registry mechanism, and all three passed in 3 of 3 runs (about 1.6 s each and about 5 s
+// together); that run predates the RAII change to ScratchRegTree, the zero-progress guard, the
+// quiet-window bound constant, the 60 s meson timeout, the removal of is_parallel: false and the
+// fourth case. On 2026-12-10 the final code was built at merged tip 3eb0b9925a (the merge with
+// origin/dev compiled) and all four cases passed in 3 of 3 runs: 257 idle 1.63 s, the 256 control
+// 1.63 s, zero-progress 1.67 s, rotation at 500 watches 2.27 s, 7.3 s wall for the four. They have
+// still never run on a CI Windows leg. Against the unfixed spark_registry.cpp (the b6c1622572 file,
+// identical to origin/dev's) the 257, zero-progress and rotation-at-500 cases FAILED at their
+// stable_for settle checks and the 256 control passed, as designed (28.5 s wall, not killed by the
+// meson timeout). Mutants run once each: M-a and M-e (named in the fourth case) fail case 4 alone,
+// the other three cases pass. The other mutants named in this block were not run.
+//
+// Why each fails on the unfixed code (the failure was observed on the rig as stated above; the
+// mechanism given here is reasoned from the code): the unfixed sweeper re-nudges on every
+// pass that reaches the 256-item cap, so at N=257 the pass counter never stops moving and the
+// stable_for() below cannot settle (and the arming loop contends with a sweeper that holds mu_
+// for most of every pass); in the zero-progress case the unfixed truncation site nudges
+// unconditionally, so a pass that spent its 5 ms budget before its first visit repeats at once.
+// The N=256 case is a CONTROL: it passes on the unfixed code, because the cap is never reached.
+// The fourth case (a rotation's pass count) is the only one that fails a sweeper that sleeps but
+// never continues a rotation; its mutant analysis is in the case. It measures each of two nudges
+// once and requires [2, 4] passes from each. It can false-red on a scheduler stall of more than
+// 5 ms before the first visit of the first pass (delta 1 on correct code): a known LOW flake that
+// a rerun clears, accepted by the owner (not observed in the 3 rig runs of 2026-12-10). There is
+// no retry, because a retry would let a defect that suppresses exactly one nudge pass (gap (d) of
+// docs/spark-flip-gate.md).
+// The quiet-window bound is kQuietWindowSlackPasses (10 passes in one second), not 2: at N=257 one
+// stray wake is already two passes. The unfixed sweeper exceeds it by at least 6 times in
+// every case that discriminates (the derivation is at each use).
+namespace {
+
+/// Passes tolerated in a one second quiet window. Nothing is due, so the fixed sweeper adds none;
+/// the slack absorbs stray wakes (one wake is two passes at N=257, one pass otherwise). Each use
+/// documents why 10 still discriminates: the unfixed sweeper adds tens of thousands of passes
+/// (N=257) or about 64 to 83 (the zero-progress case) in the same window.
+constexpr std::size_t kQuietWindowSlackPasses = 10;
+
+/// A scratch parent key with zero-padded children `k0000`, `k0001`, ... under HKCU. The name salt
+/// is ScratchRegKey's (pid plus a process salt). Declare it BEFORE the engine so a fatal REQUIRE
+/// destroys the engine (joining its threads) before the keys go away. Every key has an RAII
+/// owner: each child is an OwnedRegKey (closes its handle, then deletes the key by name), and the
+/// owners are declared AFTER `base`, so they are destroyed first and the parent is deleted
+/// (ScratchRegKey's destructor, by name) only once it has no children. There is no explicit
+/// destructor and no manual close. Both vectors are reserved before the first key is created, and
+/// each owner is recorded in `children` (the one step that can allocate) before it is moved into
+/// the reserved `owners`, so nothing throws between a create and its owner.
+struct ScratchRegTree {
+    ScratchRegKey base;
+    std::vector<std::unique_ptr<OwnedRegKey>> owners; ///< declared after `base`: destroyed first
+    std::vector<std::string> children; ///< full subkey paths under HKCU, in map (lexical) order
+    ScratchRegTree(const char* tag, std::size_t n) : base(tag) {
+        owners.reserve(n);
+        children.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            std::string idx = std::to_string(i);
+            idx.insert(0, idx.size() < 4 ? 4 - idx.size() : 0, '0');
+            auto key = std::make_unique<OwnedRegKey>(base.sub + "\\k" + idx, KEY_SET_VALUE);
+            if (key->h == nullptr)
+                break; // children.size() != n: the case REQUIREs the count
+            children.push_back(key->sub);
+            owners.push_back(std::move(key)); // within the reserved capacity: cannot throw
+        }
+    }
+    ScratchRegTree(const ScratchRegTree&) = delete;
+    ScratchRegTree& operator=(const ScratchRegTree&) = delete;
+};
+
+/// Arms `n` registry watches through one consumer, waits until every one reports Notification,
+/// then requires the sweeper to go quiet: the pass counter settles, and a further one second
+/// window adds at most kQuietWindowSlackPasses passes (nothing is due: verification is off,
+/// nothing fired).
+void require_idle_sweeper_sleeps(const char* tag, std::size_t n) {
+    ScratchRegTree tree(tag, n);
+    REQUIRE(tree.children.size() == n);
+    // Declared BEFORE `engine` (locals unwind in reverse): a fatal REQUIRE then destroys the
+    // engine, joining its threads, before this state their callbacks capture.
+    Collector got;
+    std::atomic<std::size_t> passes{0}; // sweeper passes so far (sweep_hook below)
+    SparkEngine engine;
+    auto mech = make_registry_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::Registry, std::move(mech)).has_value());
+    {
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes] { passes.fetch_add(1, std::memory_order_relaxed); };
+        REQUIRE(set_registry_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    engine.start();
+
+    std::vector<SparkEngine::SubscriptionId> subs;
+    subs.reserve(n);
+    for (const auto& sub : tree.children) {
+        auto id = engine.arm(*c, registry_spec("HKCU", sub));
+        REQUIRE(id.has_value());
+        subs.push_back(*id);
+    }
+    REQUIRE(eventually(
+        [&] {
+            for (const auto& id : subs) {
+                auto est = engine.subscription_establishment(id);
+                if (!est.has_value() || est->coverage != SparkCoverage::Notification)
+                    return false;
+            }
+            return true;
+        },
+        30000ms));
+
+    // The pass counter settles: a sweeper that never sleeps fails HERE (unfixed, N > 256).
+    REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 500ms, 10000ms));
+    // And stays quiet: nothing is due, so the expected delta over the window is 0. The slack
+    // covers stray wakes: at N=257 one wake is two passes (the first makes 256 visits, the second
+    // also makes 256: one new watch and 255 repeats, because the loop wraps), so a bound of two
+    // would fail on a single stray wake. Discrimination: the unfixed sweeper made 61,000 to
+    // 66,000 passes a second at N=257 and 300 (author-reported bisect, one Windows rig, no test
+    // hook installed; the record is in docs/spark-flip-gate.md, #10013), so the window sees tens
+    // of thousands of passes against a bound of 10, a margin of more than 5,000 times (and the
+    // stable_for above fails first on unfixed code).
+    const auto before = passes.load(std::memory_order_relaxed);
+    std::this_thread::sleep_for(1000ms);
+    const auto after = passes.load(std::memory_order_relaxed);
+    INFO("watches: " << n << ", passes in the 1 s idle window: " << (after - before));
+    CHECK(after - before <= kQuietWindowSlackPasses);
+
+    for (const auto& id : subs)
+        engine.disarm(id);
+    engine.stop();
+}
+
+} // namespace
+
+TEST_CASE("Registry sweeper (real mechanism): 257 idle watches let the sweeper sleep and it does "
+          "not spin on the item cap (#10013)",
+          "[spark][mechanism][windows][.][10013]") {
+    require_idle_sweeper_sleeps("s10013_257", 257);
+}
+
+TEST_CASE("Registry sweeper (real mechanism): CONTROL: 256 idle watches stay quiet as before "
+          "(#10013; passes on the unfixed code too)",
+          "[spark][mechanism][windows][.][10013]") {
+    require_idle_sweeper_sleeps("s10013_256", 256);
+}
+
+TEST_CASE("Registry sweeper (real mechanism): a pass that spends its 5 ms budget before its first "
+          "visit does not re-nudge itself (#10013)",
+          "[spark][mechanism][windows][.][10013]") {
+    // N <= 256 on purpose: this spin does not depend on the watch count. Nothing is due: every
+    // watch is Idle and Notification, verification is off, no probe is parked and an established
+    // watch has already counted its grace. (With work due the retry is immediate under every
+    // option, so the case would then say nothing.)
+    ScratchRegTree tree("s10013_zero", 3);
+    REQUIRE(tree.children.size() == 3);
+    // Declared BEFORE `engine` (locals unwind in reverse): a fatal REQUIRE then destroys the
+    // engine, joining its threads, before this state their callbacks capture.
+    Collector got;
+    std::atomic<std::size_t> passes{0};
+    std::atomic<bool> slow{false}; // the hook below sleeps only once this is set
+    SparkEngine engine;
+    auto mech = make_registry_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::Registry, std::move(mech)).has_value());
+    // set_registry_test_controls_for_test REPLACES every hook on each call, so the one hook that
+    // counts also sleeps on demand and is installed once, before start().
+    {
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes, &slow] {
+            passes.fetch_add(1, std::memory_order_relaxed);
+            if (slow.load(std::memory_order_relaxed))
+                std::this_thread::sleep_for(12ms); // over kSweepTimeBudget (5 ms)
+        };
+        REQUIRE(set_registry_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    engine.start();
+
+    std::vector<SparkEngine::SubscriptionId> subs;
+    for (const auto& sub : tree.children) {
+        auto id = engine.arm(*c, registry_spec("HKCU", sub));
+        REQUIRE(id.has_value());
+        subs.push_back(*id);
+    }
+    REQUIRE(eventually(
+        [&] {
+            for (const auto& id : subs) {
+                auto est = engine.subscription_establishment(id);
+                if (!est.has_value() || est->coverage != SparkCoverage::Notification)
+                    return false;
+            }
+            return true;
+        },
+        10000ms));
+    REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 300ms, 5000ms));
+
+    // From here every pass spends more than the budget before its first visit. One more pass may
+    // still run for a nudge already in flight; then the sweeper must sleep (fixed) rather than
+    // repeat about 80 times a second (unfixed: zero progress still set nudged_).
+    slow.store(true, std::memory_order_relaxed);
+    const auto pre = passes.load(std::memory_order_relaxed);
+    {
+        // Wake the sweeper once so a slow pass actually runs; the control call nudges it. The
+        // re-applied hook is the same one (a control call replaces every hook).
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes, &slow] {
+            passes.fetch_add(1, std::memory_order_relaxed);
+            if (slow.load(std::memory_order_relaxed))
+                std::this_thread::sleep_for(12ms);
+        };
+        REQUIRE(set_registry_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    // The slow pass must have run: without this, a dropped nudge in the control call would leave
+    // the counter flat and the quiet-window checks below would pass without exercising anything.
+    REQUIRE(eventually([&] { return passes.load(std::memory_order_relaxed) > pre; }, 5000ms));
+    REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 300ms, 5000ms));
+    const auto before = passes.load(std::memory_order_relaxed);
+    std::this_thread::sleep_for(1000ms);
+    const auto after = passes.load(std::memory_order_relaxed);
+    INFO("passes in the 1 s window with a 12 ms sweep_hook: " << (after - before));
+    // Slack as above (a stray wake here is one pass, since a zero-progress pass never continues).
+    // Discrimination, reasoned from the code and not measured: each unfixed pass sleeps 12 ms in
+    // the hook and then re-nudges at once, so a 1 s window holds about 64 passes (a 15.6 ms
+    // timer tick) to 83 passes (an exact 12 ms): at least 6 times the bound of 10.
+    CHECK(after - before <= kQuietWindowSlackPasses);
+
+    slow.store(false, std::memory_order_relaxed);
+    for (const auto& id : subs)
+        engine.disarm(id);
+    engine.stop();
+}
+
+TEST_CASE("Registry sweeper (real mechanism): one nudge earns a full rotation above 256 watches "
+          "and the next nudge earns another (#10013)",
+          "[spark][mechanism][windows][.][10013]") {
+    // What it pins: a wake above the 256-item cap is a ROTATION, not one pass. At N=500 a
+    // truncated pass that made progress continues while the visits counted since the wake began
+    // are fewer than the watches present (sweep_rotation_visited_ < watches_.size() at the
+    // truncation site of sweep_locked()), and sweeper_main() zeroes the count on a wake that is not
+    // a continuation. Expected passes per nudge at N=500: pass 1 makes 256 visits (256 < 500, so
+    // it continues), pass 2 makes 256 more (512 >= 500, so it stops): exactly 2. The bound is
+    // [2, 4]: one stray wake is a full rotation of its own (two more passes), and a loaded
+    // runner that spends the 5 ms budget early can add a pass when the pass had made progress;
+    // a third stray wake is not tolerated. The second nudge guards the shape where state sticks
+    // after one rotation: a defect that suppresses exactly one nudge (a hysteresis reset or an
+    // alternating flag) gives delta 1 on that nudge, and each nudge is measured once, so delta
+    // 1 on either nudge fails.
+    //
+    // KNOWN FLAKE (LOW, owner decision: accepted, no retry). The pass clock t_start is taken in
+    // sweep_locked() (spark_registry.cpp, about line 4347) before the reserves and the test
+    // hook, so a scheduler stall of more than 5 ms between t_start and the first visit of the
+    // FIRST pass spends the budget with nothing processed. That pass makes no progress and does
+    // not continue, so the nudge earns one pass: delta 1 on correct code, a false red. A rerun
+    // clears it. No retry is used on purpose: a retry would let a defect that suppresses
+    // exactly one nudge pass, which is a worse failure than a rare rerun. The residual of M-a
+    // plus a stray wake (below) is therefore back to its single-chance form.
+    //
+    // Mutants. M-a and M-e were RUN on the Windows rig (2026-12-10, author-reported, one run each):
+    // case 4 alone failed under each, and the other three cases passed. Every other mutant below
+    // is REASONED FROM THE CODE and NOT RUN:
+    //   M-a  the body of the `processed > 0 && visited < size` branch deleted (never continues):
+    //        one pass per nudge, delta 1, fails the lower bound. Cases 1 and 2 and the
+    //        zero-progress case all still pass (the sweeper sleeps), which is why this case
+    //        exists. The same delta of 1 kills a continuation that sets
+    //        sweep_rotation_pending_ but not nudged_ (the sweeper sleeps after pass 1).
+    //   M-e  the zeroing in sweeper_main() removed: the count is raised only at truncation sites
+    //        and only grows. Arming past 256 watches runs truncated passes (256 visits each), so
+    //        it is already 256 or more before the first nudge; one more truncated pass takes it
+    //        past 500 and the rotation stops. The FIRST nudge earns one pass: delta 1, fails.
+    //        (Arming usually pushes the count past 512 by itself.)
+    //   M-f  the `!sweep_rotation_pending_` guard removed in sweeper_main() (zero on every wake,
+    //        continuations included): each pass counts 256 from zero, so 256 < 500 holds forever,
+    //        the rotation never ends and the first settle below fails. The 257 case fails the
+    //        same way (256 < 257 on every pass).
+    //   M-c  the `< watches_.size()` test removed: every truncated pass with progress continues,
+    //        so the sweeper never sleeps above 256 watches. Killed by the 257 case and by the
+    //        first settle below. It survives the zero-progress case (no progress, no nudge).
+    //   M-b  `processed > 0` removed: killed by the zero-progress case ONLY (progress 0 keeps the
+    //        count under the watch count and the pass re-nudges at once). It survives this case
+    //        and the 257 case: a pass at N=257 or N=500 always has visits.
+    //   Survivors (residuals, not killed here):
+    //   M-d  `<` changed to `<=`: EXPECTED TO SURVIVE. At N=500 the count after pass 2 is 512
+    //        and 512 <= 500 is false, so the mutant behaves exactly like the original. The two
+    //        differ only where the count lands exactly on the watch count (N = 512, 768, ...,
+    //        or an exact landing after a budget truncation), where the mutant runs one extra
+    //        pass of 256 visits: a near-equivalent mutant (one wasted pass, no wrong result).
+    //        Killing it would need N=512 and a delta of exactly 2 against a 3, which a stray
+    //        wake (two more passes) makes unreliable, so no bound here tries.
+    //   M-h  a continuation threshold of `2 * watches_.size()`: four passes at N=500 (256, 512,
+    //        768 and 1024 visits; stops at 1024 >= 1000), which is the upper bound. An
+    //        over-rotation, wasteful and not wrong, and not killed.
+    //   M-a plus one stray single-pass wake gives delta 2 and passes. It needs a stray wake
+    //        in the window of each of the two nudges (unlikely, not excluded).
+    // Unfixed code (observed on the rig, 2026-12-10): the sweeper never sleeps at N=500, so the
+    // first settle below fails.
+    constexpr std::size_t kWatches = 500;
+    ScratchRegTree tree("s10013_rot", kWatches);
+    REQUIRE(tree.children.size() == kWatches);
+    // Declared BEFORE `engine` (locals unwind in reverse): a fatal REQUIRE then destroys the
+    // engine, joining its threads, before this state their callbacks capture.
+    Collector got;
+    std::atomic<std::size_t> passes{0}; // sweeper passes so far (sweep_hook below)
+    SparkEngine engine;
+    auto mech = make_registry_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::Registry, std::move(mech)).has_value());
+    // set_registry_test_controls_for_test REPLACES every hook on each call and ends in a nudge, so
+    // the call that installs the counting hook is also the one that wakes the sweeper later.
+    const auto apply_counting_controls = [&] {
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes] { passes.fetch_add(1, std::memory_order_relaxed); };
+        return set_registry_test_controls_for_test(*raw, std::move(ctl));
+    };
+    REQUIRE(apply_counting_controls());
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    engine.start();
+
+    std::vector<SparkEngine::SubscriptionId> subs;
+    subs.reserve(kWatches);
+    for (const auto& sub : tree.children) {
+        auto id = engine.arm(*c, registry_spec("HKCU", sub));
+        REQUIRE(id.has_value());
+        subs.push_back(*id);
+    }
+    REQUIRE(eventually(
+        [&] {
+            for (const auto& id : subs) {
+                auto est = engine.subscription_establishment(id);
+                if (!est.has_value() || est->coverage != SparkCoverage::Notification)
+                    return false;
+            }
+            return true;
+        },
+        30000ms));
+
+    // One settled-nudge-settled round: returns the passes the nudge earned.
+    const auto passes_for_one_nudge = [&] {
+        // Settled first: a sweeper that never sleeps fails HERE (unfixed code).
+        REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 500ms, 10000ms));
+        const auto before = passes.load(std::memory_order_relaxed);
+        REQUIRE(apply_counting_controls()); // the nudge
+        // The nudge must have run a pass: without this a dropped nudge would leave the counter
+        // flat and the settle below would return at once with a delta of 0 (reported by the
+        // lower bound, but as a different failure).
+        REQUIRE(eventually([&] { return passes.load(std::memory_order_relaxed) > before; },
+                           5000ms));
+        // The rest of the rotation follows back to back; quiet again means it is over.
+        REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 500ms, 10000ms));
+        return passes.load(std::memory_order_relaxed) - before;
+    };
+
+    constexpr std::size_t kMinPasses = 2; // exactly the expected count (see above)
+    constexpr std::size_t kMaxPasses = 4; // one stray wake of slack
+
+    // Each nudge is measured once (no retry; see KNOWN FLAKE above).
+    const auto first = passes_for_one_nudge();
+    INFO("watches: " << kWatches << ", passes earned by the first nudge: " << first);
+    CHECK(first >= kMinPasses);
+    CHECK(first <= kMaxPasses);
+    const auto second = passes_for_one_nudge();
+    INFO("passes earned by the second nudge: " << second);
+    CHECK(second >= kMinPasses);
+    CHECK(second <= kMaxPasses);
+
+    for (const auto& id : subs)
+        engine.disarm(id);
+    engine.stop();
 }
 
 #endif // _WIN32

@@ -183,6 +183,15 @@ struct RuntimeFs {
     std::vector<std::uint32_t> groups; ///< effective + supplementary groups
 };
 
+/// Fills the facts of the data-root guard from the shell's one read of the network mounts. `mounts` is the shared reader's
+/// whole answer (agents/shared/mount_table_read.hpp, whole_mounts): nullopt for a table that could not be had in full or has a
+/// row the parser cannot take, which sets `mountinfo_unreadable` and leaves no mount, so the posture carries the
+/// `mountinfo:unreadable` token and the data roots are stat'd anyway. The shell and the unit test both call it.
+inline void set_network_mounts(RuntimeFs& fs, std::optional<std::vector<std::string>> mounts) {
+    fs.mountinfo_unreadable = !mounts;
+    fs.network_mounts = std::move(mounts).value_or(std::vector<std::string>{});
+}
+
 /// `status|runtime_posture|constrained|...busy` and nothing else, or the result of `body`. A
 /// process-wide flag held for the whole run: the agent's dispatch pool has no per-action
 /// serialisation, so repeated dispatch against a trickling peer would otherwise pin the pool.

@@ -142,8 +142,9 @@ inline constexpr std::size_t kPerPrincipalMcpPost = 4;
 inline constexpr std::size_t kPerPrincipalWorkflowRun = 2;
 
 /// Max concurrent per-device live reads one principal may hold (`POST
-/// /api/v1/dex/devices/{id}/live`, MCP `get_device_live`, and the quarantine release-confirm
-/// wait). A live read holds its worker for up to the poll budget (about 20 s, never past the
+/// /api/v1/dex/devices/{id}/live`, MCP `get_device_live`, the quarantine release-confirm wait,
+/// and the two DEX device reads on each surface: `POST .../perf-live` and `.../procperf-live`,
+/// MCP `get_dex_device_perf_live` and `get_dex_device_procperf_live`). A live read holds its worker for up to the poll budget (about 20 s, never past the
 /// 25 s poll deadline plus one interval and one read) while the device
 /// does real work, so the per-principal share is small: two lets a client overlap one read
 /// behind another while one principal cannot take a meaningful share of the pool.
@@ -179,8 +180,9 @@ enum class SseSurface {
                       ///< chunked response pins a worker for up to 900 s (software_export::kExportMaxSeconds).
                       ///< Counted under kSoftwareExportSurfaceKey, not a principal.
     kLiveRead,        ///< a SYNCHRONOUS per-device live read (REST v1 `POST /api/v1/dex/devices/{id}/live`, MCP
-                      ///< `get_device_live`, the quarantine release-confirm wait): not an SSE stream, but
-                      ///< the response is held open and a worker pinned for up to the poll budget.
+                      ///< `get_device_live`, the quarantine release-confirm wait, and the DEX device reads
+                      ///< `POST .../perf-live` and `.../procperf-live` with their MCP twins): not an SSE
+                      ///< stream, but the response is held open and a worker pinned for up to the poll budget.
                       ///< Counted per principal with a SURFACE cap (`kLiveReadSurfaceCap`).
 };
 

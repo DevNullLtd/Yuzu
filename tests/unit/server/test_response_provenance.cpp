@@ -218,7 +218,7 @@ TEST_CASE("poll bind: every fail-closed branch refuses and reports a degrade onl
         // bound
         {"NoOwnerCheck, plugin only", "c", kBindRec, "", "echo", std::nullopt, None, true, "", true,
          false},
-        {"NoOwnerCheck, plugin and action (the device cards)", "c", kBindRec, "", "echo", "tree",
+        {"NoOwnerCheck, plugin and action", "c", kBindRec, "", "echo", "tree",
          None, true, "", true, false},
         {"NoOwnerCheck binds a record with no owner", "c", no_owner, "", "echo", "tree", None, true,
          "", true, false},

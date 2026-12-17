@@ -471,7 +471,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
             "rate_limited / no_visible_agents / no_connected_agents / denied, or the "
             "chokepoint's refusal reason when the dispatch itself was refused: unclassified / "
             "ambiguous / anonymous_operator / forbidden / approval_required / kill_switched / "
-            "secret_not_configured / secret_unavailable).",
+            "secret_not_configured / secret_unavailable / secret_not_utf8).",
             "counter");
         // yuzu_echo_source_reenable_total / yuzu_echo_source_purge_total: described and every
         // {result, surface} series created at 0 by the shared Echo action rules. This one call
@@ -3916,12 +3916,22 @@ std::string DashboardRoutes::render_scope_list(const std::string& selected,
 
     // Groups section
     if (mgmt_group_store_) {
-        auto groups = mgmt_group_store_->list_groups();
-        if (!groups.empty()) {
+        // Checked reads: a degraded store must not drop the Groups section as if there were
+        // none, nor show "0 agents" for a group whose count could not be read. One GROUP BY read
+        // replaces a get_members() round trip per group.
+        const auto groups_read = mgmt_group_store_->list_groups_checked();
+        const auto counts_read =
+            groups_read ? mgmt_group_store_->count_members_by_group_checked() : std::nullopt;
+        if (!groups_read || !counts_read) {
+            html += "<div class=\"scope-section-header\">Groups</div>"
+                    "<div class=\"scope-item-meta\">Groups could not be read just now. Reload to "
+                    "try again.</div>";
+        } else if (!groups_read->empty()) {
             html += "<div class=\"scope-section-header\">Groups</div>";
-            for (const auto& g : groups) {
-                auto members = mgmt_group_store_->get_members(g.id);
-                auto member_count = members.size();
+            for (const auto& g : *groups_read) {
+                const auto count_it = counts_read->find(g.id);
+                const std::size_t member_count =
+                    count_it == counts_read->end() ? 0 : count_it->second;
                 std::string scope_key = "group:" + g.id;
 
                 html += "<div class=\"scope-item";

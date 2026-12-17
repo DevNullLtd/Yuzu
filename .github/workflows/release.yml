@@ -281,6 +281,8 @@ jobs:
           # at build time — no content/ directory shipped).
           cp build-linux/server/core/yuzu-server "${STAGING}/bin/"
           cp build-linux/agents/core/yuzu-agent "${STAGING}/bin/"
+          # The user-session helper a user's own systemd manager runs (docs/user-session-bridge.md, "Linux")
+          cp build-linux/agents/core/yuzu-session-helper "${STAGING}/bin/"
 
           # Agent core shared library
           find build-linux -name 'libyuzu_agent_core.so*' -exec cp {} "${STAGING}/bin/" \;
@@ -394,7 +396,7 @@ jobs:
       # records its SHA-256; the release job checks both.
       - name: Install syft (pinned)
         id: syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.57.2
 
@@ -622,7 +624,7 @@ jobs:
       # component. See the Linux job for the script and its naming.
       - name: Install syft (pinned)
         id: syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.57.2
 
@@ -841,6 +843,7 @@ jobs:
           # Collect all EXE and DLL files to sign
           $filesToSign = @()
           $filesToSign += Get-ChildItem build-windows -Filter "yuzu-agent.exe" -Recurse
+          $filesToSign += Get-ChildItem build-windows -Filter "yuzu-session-helper.exe" -Recurse
           $filesToSign += Get-ChildItem build-windows -Filter "yuzu_agent_core.dll" -Recurse
           $filesToSign += Get-ChildItem build-windows/agents/plugins -Filter "*.dll" -Recurse
 
@@ -876,6 +879,10 @@ jobs:
 
           # Agent only (ADR-0035): no yuzu-server.exe.
           Copy-Item "build-windows/agents/core/yuzu-agent.exe" "${staging}/bin/"
+
+          # The user-session helper the installer's scheduled task starts in a signed-in user's
+          # session (docs/user-session-bridge.md); it loads yuzu_agent_core.dll from this bin/.
+          Copy-Item "build-windows/agents/core/yuzu-session-helper.exe" "${staging}/bin/"
 
           # Agent core DLL
           Get-ChildItem -Path build-windows -Filter "yuzu_agent_core.dll" -Recurse | Copy-Item -Destination "${staging}/bin/"
@@ -1085,7 +1092,7 @@ jobs:
       # it is kept for 90 days as the windows-installer-manifest artifact.
       - name: Install syft (pinned)
         id: syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.57.2
 
@@ -1291,6 +1298,10 @@ jobs:
           # release Configure step above — the brew `pkg-config` install is inert
           # without this, and the earlier comment referenced a var no step set.
           PKG_CONFIG_PATH: ${{ github.workspace }}/vcpkg_installed/arm64-osx/lib/pkgconfig
+          # The agent compiles this Team ID into the code-signing requirement it
+          # holds the per-user session helper to (agents/core/src/session_bridge_mac_rules.hpp).
+          # Unset, the option is empty and the agent refuses every helper.
+          MACOS_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
         run: |
           # -Dbackend_max_links=1 serialises the link steps. `-j` bounds ninja's
           # job COUNT, not the per-process RSS of a monolithic full-LTO link of
@@ -1308,7 +1319,8 @@ jobs:
             -Dbuild_tests=false \
             -Dserver=disabled \
             -Db_lto=true \
-            -Dbackend_max_links=1
+            -Dbackend_max_links=1 \
+            -Dmacos_session_peer_identity="${MACOS_TEAM_ID}"
 
       - name: Build
         # -j pinned to YUZU_BUILD_JOBS = "6", set at JOB scope above (overriding the
@@ -1332,6 +1344,7 @@ jobs:
           MACOS_SIGNING_CERT: ${{ secrets.MACOS_SIGNING_CERT }}
           MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
         run: |
           # Create a temporary keychain for signing
           KEYCHAIN_PATH="${RUNNER_TEMP}/signing.keychain-db"
@@ -1371,6 +1384,30 @@ jobs:
             codesign --verify --verbose "${binary}"
           done
 
+          # The per-user session helper. The linker signs a binary with its file
+          # name as the identifier and does not bind the embedded Info.plist, so
+          # the identifier is set explicitly: the agent holds the helper to
+          # `identifier "com.yuzu.session-helper"`.
+          HELPER=build-macos/agents/core/yuzu-session-helper
+          echo "Signing: ${HELPER}"
+          codesign --force --options runtime \
+            --sign "${IDENTITY}" \
+            --timestamp \
+            --identifier com.yuzu.session-helper \
+            "${HELPER}"
+          codesign --verify --verbose "${HELPER}"
+          # The requirement the agent compiled in for this Team ID
+          # (agents/core/src/session_bridge_mac_rules.hpp, pinned equal by
+          # tests/test_session_route_wiring_lexical.py). A signature that fails it
+          # is refused by every agent built from this run.
+          if [ -n "${MACOS_TEAM_ID}" ]; then
+            REQUIREMENT="anchor apple generic and identifier \"com.yuzu.session-helper\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"${MACOS_TEAM_ID}\""
+            codesign --verify -R="${REQUIREMENT}" "${HELPER}"
+          else
+            echo "::error::MACOS_NOTARIZATION_TEAM_ID is not set while a signing certificate is: the agent built here refuses every session helper, so interaction actions answer not_reachable on macOS. Set the secret to the Team ID of the signing certificate."
+            exit 1
+          fi
+
           # Sign dylibs
           find build-macos -name '*.dylib' -print0 | while IFS= read -r -d '' dylib; do
             echo "Signing: ${dylib}"
@@ -1395,6 +1432,7 @@ jobs:
           NOTARIZE_ZIP="${RUNNER_TEMP}/yuzu-notarize.zip"
           zip -j "${NOTARIZE_ZIP}" \
             build-macos/agents/core/yuzu-agent
+          zip -j "${NOTARIZE_ZIP}" build-macos/agents/core/yuzu-session-helper
 
           # Add dylibs to the notarization payload
           find build-macos -name '*.dylib' -exec zip -j "${NOTARIZE_ZIP}" {} \;
@@ -1439,6 +1477,7 @@ jobs:
 
           # Agent only (ADR-0035): no yuzu-server.
           cp build-macos/agents/core/yuzu-agent "${STAGING}/bin/"
+          cp build-macos/agents/core/yuzu-session-helper "${STAGING}/bin/"
 
           # Agent core dylib
           find build-macos -name 'libyuzu_agent_core.dylib*' -exec cp {} "${STAGING}/bin/" \;
@@ -1501,7 +1540,7 @@ jobs:
       # each SBOM records is the shipped file's.
       - name: Install syft (pinned)
         id: syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.57.2
 
@@ -3132,8 +3171,10 @@ jobs:
   # that is not a legal prefix, or one beside a gate report that does not
   # record `gate: pass`, is refused before anything is uploaded. The
   # published image is the highest attempt whose journal ends `tagged`; when a
-  # higher attempt stopped at `tagging` (a tag may name either digest) the
-  # files are attached and then the job fails. It adds new assets only (their
+  # higher attempt stopped at `tagging` (a tag may name either digest), or when
+  # the bundle job succeeded but its latest attempt does not end `tagged` (its
+  # Tag step skipped or its failure hidden, #9727), the files are attached and
+  # then the job fails. It adds new assets only (their
   # names are in no SHA256SUMS) and NEVER replaces a completed one: every name
   # carries the attempt (trivy-yuzu-agent-bundle-chisel.attempt-N.*, the
   # journal, and yuzu-agent-bundle-chisel-image-vuln-gate.attempt-N.SHA256SUMS).
@@ -3194,9 +3235,17 @@ jobs:
           SIGN_REPOSITORY: ${{ github.repository }}
           SIGN_REF: ${{ github.ref }}
           PUBLISH: ${{ github.workspace }}/src/scripts/ci/image-publish.sh
+          # success, failure or cancelled (the job-level `if:` excludes
+          # skipped). A green bundle job whose latest attempt did not end
+          # `tagged` fails this job after the record is attached (#9727).
+          BUNDLE_RESULT: ${{ needs.docker-publish-agent-bundle.result }}
         run: |
           set -euo pipefail
           err() { echo "::error::$*"; }
+          case "${BUNDLE_RESULT:-}" in
+            success|failure|cancelled) ;;
+            *) err "unexpected docker-publish-agent-bundle result '${BUNDLE_RESULT:-}'; not attaching anything"; exit 1 ;;
+          esac
           name=yuzu-agent-bundle-chisel
           scratch="$(mktemp -d "$RUNNER_TEMP/yuzu-attach.XXXXXX")"
           trap 'rm -rf "$scratch"' EXIT
@@ -3356,6 +3405,29 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "${upload[@]}"
           fi
           echo "Attached ${#upload[@]} file(s) for attempt(s) ${attempts[*]} to ${GITHUB_REF_NAME} (${#replace[@]} incomplete upload(s) replaced; no completed asset replaced)"
+          # A green bundle job's attempt is the highest one here: its gate
+          # report upload has no continue-on-error, so a green attempt always
+          # uploaded one (assuming the download listed it: a listing that
+          # misses it is a residual, docs/ci-architecture.md). That attempt
+          # not ending `tagged` means its Tag step was skipped or its failure
+          # hidden, and the release would go green without the bundle image
+          # of that attempt (#9727). Decided before the exit-3 branch below:
+          # its remedy, re-running the bundle job, is forbidden once that job
+          # has succeeded.
+          latest="${attempts[${#attempts[@]}-1]}"
+          if [ "$BUNDLE_RESULT" = success ] && [ "$published" != "$latest" ]; then
+            if [ "$prc" = 3 ] && [ "$published" = none ]; then
+              now="an attempt stopped while moving the bundle's tag (above), so the tag may name the image of an attempt that ends 'tagging', or none"
+            elif [ "$prc" = 3 ]; then
+              now="an attempt above attempt $published stopped while moving the bundle's tag (above), so the tag may name attempt $published's image or that of an attempt that ends 'tagging'"
+            elif [ "$published" = none ]; then
+              now="no attempt published $name, so $GITHUB_REF_NAME has no bundle image"
+            else
+              now="the bundle's tag still names attempt $published's image"
+            fi
+            err "the record is attached, but docker-publish-agent-bundle succeeded while its latest attempt ($latest) did not end 'tagged': $now. Either its Tag step did not run or its failure was hidden (a workflow defect that a re-run repeats), or this job's download missed the green attempt's record. Do not re-run the bundle job. Re-run this job once (it adds missing assets and replaces only incomplete uploads); if it refuses the same way, this is terminal for the release (.claude/skills/release/SKILL.md, the row \"The agent bundle's record and :X.Y.Z cannot be reconciled by a re-run\")"
+            exit 1
+          fi
           if [ "$prc" = 3 ]; then
             err "the record is attached, but a higher attempt stopped while moving the bundle's tag (above): re-run docker-publish-agent-bundle so a new attempt completes 'tagged', then this job"
             exit 1

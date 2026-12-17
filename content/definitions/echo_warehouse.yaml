@@ -37,7 +37,7 @@ spec:
           $Process_Hourly, $Process_Daily, $Process_Monthly,
           $TCP_Hourly, $TCP_Daily, $TCP_Monthly,
           $Service_Hourly, $User_Hourly, $User_Daily, and
-          $ARP_Hourly and $DNS_Hourly (ADR-0015; need
+          $ARP_Hourly and $DNS_Hourly (ADR-3016; need
           arp_enabled / dns_enabled left on; $ARP_* is collected on Windows, Linux and
           macOS (constrained), $DNS_* on Windows only today — empty elsewhere).
     required: [sql]
@@ -832,7 +832,7 @@ metadata:
   displayName: "Echo: ARP table (recent)"
   version: 1.0.0
   description: >
-    Recent ARP / neighbour-table activity (ADR-0015) — IP<->MAC bindings per
+    Recent ARP / neighbour-table activity (ADR-3016) — IP<->MAC bindings per
     interface with their appeared and removed counts per hour, from the hourly
     roll-up. Requires the `arp` capture source to be enabled on the device
     (the default).
@@ -895,7 +895,7 @@ metadata:
   displayName: "Echo: DNS cache (recent)"
   version: 1.0.0
   description: >
-    Recent DNS resolver-cache state (ADR-0015) — name/record_type/data with
+    Recent DNS resolver-cache state (ADR-3016) — name/record_type/data with
     their appeared and removed counts per hour, from the hourly roll-up.
     Device-level (no per-process attribution). Requires the `dns` capture
     source to be enabled on the device (the default).

@@ -7,6 +7,11 @@
 %% so this is the upper end of the core set; no per-plugin yuzu.plugin.* tags.
 %% Five Guardian keys were added for #7658 (the three Spark runtime catch counters and
 %% yuzu.guardian_rules_skipped / yuzu.guardian_rules_rebuilt_unhealthy), in sorted position.
+%% yuzu.guardian_fix_writes_stalled was added for #10159, in sorted position.
+%% yuzu.guardian_fix_disabled and yuzu.guardian_fix_reports_dropped likewise.
+%% Six File verification keys were added for #7658 (yuzu.spark_file_*), in sorted position.
+%% Eight Registry verification keys were added for #7658 (yuzu.spark_registry_verify_* and
+%% yuzu.spark_registry_commit_name_missing), in sorted position.
 {tags, [
     {<<"yuzu.agent_version">>, <<"0.14.0">>},
     {<<"yuzu.arch">>, <<"x86_64">>},
@@ -37,6 +42,9 @@
     {<<"yuzu.guardian_disarm_deadline_elapsed">>, <<"0">>},
     {<<"yuzu.guardian_disarm_pending_age_seconds">>, <<"0">>},
     {<<"yuzu.guardian_drain_exceptions">>, <<"0">>},
+    {<<"yuzu.guardian_fix_disabled">>, <<"0">>},
+    {<<"yuzu.guardian_fix_reports_dropped">>, <<"0">>},
+    {<<"yuzu.guardian_fix_writes_stalled">>, <<"0">>},
     {<<"yuzu.guardian_generation">>, <<"3">>},
     {<<"yuzu.guardian_health_probe_failures">>, <<"0">>},
     {<<"yuzu.guardian_io_arm_disarm_rejected_ceiling">>, <<"0">>},
@@ -105,8 +113,22 @@
     {<<"yuzu.spark_consumer_errors">>, <<"0">>},
     {<<"yuzu.spark_disabled">>, <<"0">>},
     {<<"yuzu.spark_disarm_unwatch_failures">>, <<"0">>},
+    {<<"yuzu.spark_file_path_lost_stuck">>, <<"0">>},
+    {<<"yuzu.spark_file_verify_launch_failed">>, <<"0">>},
+    {<<"yuzu.spark_file_verify_launched">>, <<"0">>},
+    {<<"yuzu.spark_file_verify_refused">>, <<"0">>},
+    {<<"yuzu.spark_file_verify_starved">>, <<"0">>},
+    {<<"yuzu.spark_file_verify_unverifiable">>, <<"0">>},
     {<<"yuzu.spark_mechs">>, <<"file,process,registry">>},
     {<<"yuzu.spark_queued_dropped">>, <<"0">>},
+    {<<"yuzu.spark_registry_commit_name_missing">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_admission_rejected">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_launched">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_lost">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_name_undecided">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_strike_faults">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_undecided">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_workers_active">>, <<"0">>},
     {<<"yuzu.spark_running">>, <<"1">>},
     {<<"yuzu.spark_watch_faults">>, <<"0">>},
     {<<"yuzu.uptime_s">>, <<"86412">>}

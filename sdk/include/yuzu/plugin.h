@@ -25,7 +25,7 @@ extern "C" {
 
 /* ── Version ────────────────────────────────────────────────────────────────── */
 
-#define YUZU_PLUGIN_ABI_VERSION 4
+#define YUZU_PLUGIN_ABI_VERSION 5
 
 /**
  * Compile-time SDK version string embedded in every plugin descriptor.
@@ -54,6 +54,8 @@ extern "C" {
 
 typedef struct YuzuPluginContext YuzuPluginContext;
 typedef struct YuzuCommandContext YuzuCommandContext;
+/** One run of a session collector (ABI v5+). Valid only until the collector returns. */
+typedef struct YuzuStreamContext YuzuStreamContext;
 
 /* ── Key/value parameter bag ─────────────────────────────────────────────────── */
 
@@ -135,6 +137,66 @@ typedef struct {
     YuzuOsLeg windows_leg;
 } YuzuActionDescriptor;
 
+/* ── Session bridge declarations (ABI v5+) ────────────────────────────────────── */
+
+/* os_mask bits of YuzuSessionAction and YuzuSessionCollector. */
+#define YUZU_SESSION_OS_LINUX 0x1u
+#define YUZU_SESSION_OS_MACOS 0x2u
+#define YUZU_SESSION_OS_WINDOWS 0x4u
+
+/**
+ * A collector gathers an answer that may arrive after the command has finished. The host runs it in
+ * the signed-in user's session; it reports rows with yuzu_stream_emit() and ends with one of the
+ * YUZU_COLLECT_* codes.
+ *
+ * @param plugin      The context the plugin's init() received in that process (for storage reads).
+ * @param stream      This run's context. Never kept after the return.
+ * @param params      The parameters of the command that asked; may be NULL.
+ * @param param_count Length of the params array.
+ */
+typedef int (*YuzuSessionCollectorFn)(YuzuPluginContext* plugin, YuzuStreamContext* stream,
+                                      const YuzuParam* params, size_t param_count);
+
+/**
+ * One action that must run in a signed-in user's session. On an OS named in os_mask the agent
+ * daemon never executes it in its own process. The parameter names "session_user" and
+ * "answer_window_minutes" are the host's on such an action and are not passed to the plugin.
+ */
+typedef struct {
+    /** Action name; must be one of YuzuPluginDescriptor.actions. */
+    const char* action;
+    /** YUZU_SESSION_OS_* bits. Two entries for one action may not share a bit. */
+    uint32_t os_mask;
+    /** Longest one call may take, at most 3600; 0 means 120. */
+    uint32_t deadline_seconds;
+    /** Name of the collector that serves an answer-later call, or NULL for none. Its os_mask must
+     *  cover this entry's. */
+    const char* deferred_collector;
+} YuzuSessionAction;
+
+/** One collector, with the actions that read and cancel what it collected. Names are unique, and on
+ *  any one OS no action is a result or cancel action of two collectors. */
+typedef struct {
+    const char* name;
+    uint32_t os_mask;
+    YuzuSessionCollectorFn run;
+    /** Action that reads the collected answers; in actions[], and not a session action. */
+    const char* result_action;
+    /** Action that withdraws a pending collection, or NULL; same rules, and never result_action. */
+    const char* cancel_action;
+} YuzuSessionCollector;
+
+/* What a collector returns. Every value not listed here means YUZU_COLLECT_RETRY. */
+#define YUZU_COLLECT_DONE 0       /* the emitted rows are final: the user answered */
+#define YUZU_COLLECT_RETRY 1      /* discard the rows and run again later, until the window ends */
+#define YUZU_COLLECT_SUPPRESSED 2 /* nothing was shown; final */
+#define YUZU_COLLECT_DECLINED 3   /* the user dismissed it; final */
+
+/* The budget of one collector run; yuzu_stream_emit() refuses a row that would pass it. */
+#define YUZU_STREAM_MAX_ROWS 64
+#define YUZU_STREAM_MAX_ROW_BYTES 4096
+#define YUZU_STREAM_MAX_BYTES 32768
+
 /* ── Plugin descriptor ────────────────────────────────────────────────────────── */
 
 /**
@@ -193,18 +255,36 @@ typedef struct {
      * reports YUZU_SUPPORT_UNDECLARED for that plugin, which is honest: the
      * data simply doesn't exist at that ABI version. Never NULL-terminated;
      * length is action_descriptor_count.
-     *
-     * APPEND-ONLY CONVENTION: this is the last field of YuzuPluginDescriptor
-     * today. Any future addition (e.g. mac-parity's ES-broker fields on ABI4,
-     * or a subsequent ABI5) must APPEND further fields after this one and
-     * bump YUZU_PLUGIN_ABI_VERSION again — never reorder or repurpose an
-     * existing field, and never #ifdef this declaration on target OS (see
-     * YUZU_PLUGIN_ABI_VERSION_MIN's comment above).
      */
     const YuzuActionDescriptor* action_descriptors;
 
     /** Number of entries in action_descriptors. 0 when the array is NULL. */
     size_t action_descriptor_count;
+
+    /**
+     * ABI v5+: the actions that run in a user session. The host reads this field and the four
+     * below only when abi_version >= 5. The tables are never #ifdef'd on target OS: os_mask says
+     * where each entry applies. At most 32 entries; NULL with a count of 0 when there are none.
+     */
+    const YuzuSessionAction* session_actions;
+    size_t session_action_count;
+
+    /** ABI v5+: the collectors session_actions may name. At most 8 entries. */
+    const YuzuSessionCollector* session_collectors;
+    size_t session_collector_count;
+
+    /**
+     * ABI v5+: NULL-terminated list of at most 16 storage keys (identifiers) whose current values
+     * the plugin can read while it runs in a user session; NULL for none. A value over 4096 bytes,
+     * or one the host cannot read, fails the call rather than being left out.
+     *
+     * APPEND-ONLY CONVENTION: this is the last field of YuzuPluginDescriptor
+     * today. Any future addition must APPEND further fields after this one and
+     * bump YUZU_PLUGIN_ABI_VERSION again — never reorder or repurpose an
+     * existing field, and never #ifdef this declaration on target OS (see
+     * YUZU_PLUGIN_ABI_VERSION_MIN's comment above).
+     */
+    const char* const* session_storage_keys;
 
 } YuzuPluginDescriptor;
 
@@ -311,6 +391,35 @@ YUZU_EXPORT void yuzu_ctx_report_progress(YuzuCommandContext* ctx, int percent);
 YUZU_EXPORT void yuzu_ctx_set_result_status(YuzuCommandContext* ctx, YuzuResultStatus status,
                                             YuzuResultCompleteness completeness,
                                             const char* provenance);
+
+/**
+ * Milliseconds left before the host stops waiting for this command (ABI v5+): never negative, or -1
+ * when the host set no deadline (every command the agent daemon dispatches itself; a session helper
+ * sets one).
+ */
+YUZU_EXPORT int64_t yuzu_ctx_time_left_ms(YuzuCommandContext* ctx);
+
+/* ── Session collector stream (ABI v5+; implemented by the agent host) ───────── */
+
+/**
+ * Report one result row of a collector run.
+ * @return 0 on success; non-zero when the run is cancelled, a YUZU_STREAM_MAX_* budget would be
+ *         passed, the host has stopped listening, or the host could not send the row.
+ */
+YUZU_EXPORT int yuzu_stream_emit(YuzuStreamContext* stream, const char* row);
+
+/** When the answer window ends, in seconds since the Unix epoch. */
+YUZU_EXPORT int64_t yuzu_stream_expires_at(YuzuStreamContext* stream);
+
+/**
+ * Set the function that is told this run is cancelled. fn is called at most once, from another
+ * thread, when the run is cancelled, or at once if it already was. Passing NULL clears it and does
+ * not return while a call of fn is in progress. fn must not block and must not call a yuzu_stream_*
+ * function.
+ * @return 0 on success, non-zero on error.
+ */
+YUZU_EXPORT int yuzu_stream_on_cancel(YuzuStreamContext* stream, void (*fn)(void* user),
+                                      void* user);
 
 /**
  * Retrieve a named configuration value set by the server for this plugin.

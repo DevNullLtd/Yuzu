@@ -7,6 +7,7 @@
  */
 
 #include "engine_store_error_class.hpp"
+#include "token_issuance_caller.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -208,6 +209,7 @@ TEST_CASE("classify_engine_store_error: round-trip over every error string "
         {"token is not a human-owned credential", E::ClientValidation},
         {"credential is not currently active — nothing to rotate", E::ClientValidation},
         {"failed to acquire rotation lock", E::Transient},
+        {"failed to set rotation lock isolation level", E::Transient},
         {"no active credential to rotate — mint one first", E::Transient},
         {"overlap window would exceed the predecessor credential's expiry", E::ClientValidation},
         {"overlap window would exceed the successor credential's expiry", E::ClientValidation},
@@ -275,7 +277,9 @@ TEST_CASE("classify_engine_store_error: round-trip over every error string "
 
     // See the TEST_CASE-level comment: this pins accidental drift in THIS
     // table, not drift between this table and the source.
-    REQUIRE(cases.size() == 41); // 39 -> 41: #3015 secret-required + secret-mismatch strings
+    // 39 -> 41: #3015 secret-required + secret-mismatch strings; 41 -> 42: the rotation lock
+    // isolation-pin text.
+    REQUIRE(cases.size() == 42);
 
     for (const auto& c : cases) {
         CAPTURE(c.message);
@@ -296,4 +300,59 @@ TEST_CASE("confirm_result_label maps every class to a pre-seeded metric label",
     // server.cpp's kApiTokenConfirmTotalMetric/yuzu_engine_principal_confirm_total
     // pre-seed loops.
     CHECK(std::string_view(confirm_result_label(E::SecretMismatch)) == "secret_mismatch");
+}
+
+TEST_CASE("classify_engine_store_error: token issuance hardening strings", "[engine_store_error]") {
+    using E = EngineStoreErrorClass;
+
+    // The store's own constants, never a retyped literal: a change to a constant's wording is a
+    // change to its class, and this is where that is caught.
+    // A refusal is a definitive, terminal answer (REST 403 / MCP permission denied), never the
+    // retryable default.
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceRefusedMsg) == E::IssuanceRefused);
+    CHECK(confirm_result_label(E::IssuanceRefused) == std::string_view{"client_error"});
+
+    // The undecidable and store-fault states are retryable: a gate, lock or store that could not
+    // answer is never read as a refusal, and a refusal is never read as retryable.
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceGateUnavailableMsg) == E::Transient);
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceLockUnavailableMsg) == E::Transient);
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceStoreFailedMsg) == E::Transient);
+
+    // The refusal text must keep the substring the classifier keys on, and carry no
+    // "unavailable" that could pull it into the retryable class.
+    CHECK(std::string_view{yuzu::server::kIssuanceRefusedMsg}.find("token issuance refused") !=
+          std::string_view::npos);
+    CHECK(std::string_view{yuzu::server::kIssuanceRefusedMsg}.find("unavailable") ==
+          std::string_view::npos);
+
+    // The old create-failure shape (PG text appended) now has no producer, but a stray
+    // "failed to create token: ..." still lands on the fail-safe Transient default.
+    CHECK(classify_engine_store_error("failed to create token: connection reset by peer") ==
+          E::Transient);
+
+    // The bearer lifetime refusal's folded wording is a client error (400), not retryable.
+    CHECK(classify_engine_store_error("no such token to rotate") == E::ClientValidation);
+}
+
+TEST_CASE("classify_engine_store_error: a permanent SQLSTATE rejection is non-retryable",
+          "[engine_store_error]") {
+    using E = EngineStoreErrorClass;
+    using yuzu::server::detail::is_permanent_store_sqlstate;
+
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceStoreRejectedMsg) ==
+          E::PermanentStoreFault);
+    // It must not carry a retryable key, and the retryable store text must not be permanent.
+    CHECK(std::string_view{yuzu::server::kIssuanceStoreRejectedMsg}.find("unavailable") ==
+          std::string_view::npos);
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceStoreFailedMsg) == E::Transient);
+    CHECK(confirm_result_label(E::PermanentStoreFault) == std::string_view{"client_error"});
+
+    // Permanent: data (22), integrity (23), syntax / access rule (42).
+    for (const char* s : {"22021", "22001", "23505", "23514", "23502", "42P01", "42501", "42703"})
+        CHECK(is_permanent_store_sqlstate(s));
+    // Not permanent: connection (08), serialization / deadlock (40), resource (53), lock not
+    // available (55P03), operator intervention (57), internal (XX), and anything malformed.
+    for (const char* s : {"08006", "08001", "40001", "40P01", "53300", "55P03", "57014", "57P01",
+                          "XX000", "00000", "", "2202", "220211", "23"})
+        CHECK_FALSE(is_permanent_store_sqlstate(s));
 }

@@ -104,8 +104,17 @@ struct Config {
                                    // co-determination-relevant — this is the control for
                                    // jurisdictions/agreements that require it off.
 
+    // Endpoint clock-offset measurement on the heartbeat (clock_offset.hpp).
+    bool clock_offset_disable{false}; // --clock-offset-disable /
+                                      // YUZU_AGENT_CLOCK_OFFSET_DISABLE: deploy-time opt-out;
+                                      // when set, no offset is computed and no yuzu.clock_*
+                                      // heartbeat tag is sent.
+
     // SparkEngine (ADR-0021 Stage-2, rung 1) — next-gen event-driven detection engine,
     // instantiated observe-only alongside the enforcing legacy IGuard path.
+    // --spark-fix-disable / YUZU_AGENT_SPARK_FIX_DISABLE: enforce rules detected on
+    // the Spark path are reported and never fixed. The legacy guards are unaffected.
+    bool spark_fix_disable{false};
     bool spark_disable{false}; // --spark-disable / YUZU_AGENT_SPARK_DISABLE: boot-time
                                // deploy opt-out. SparkEngine is never instantiated, watches
                                // nothing, and reports no capability or health counters — but
@@ -164,7 +173,7 @@ struct Config {
     // Operator text: docs/user-manual/guaranteed-state.md.
     int spark_registry_path_verify_interval_s{0};
 
-    // Software Licensing & Entitlements (SLE, ADR-0024) — the per-user `user_ref`
+    // Software Licensing & Entitlements (SLE, ADR-3018) — the per-user `user_ref`
     // knob for the `software_licensing` daily-sync source (Decision 11). One of
     // "collect" | "hash" | "omit"; default "hash" (a per-agent keyed pseudonym).
     // --license-scan-user-ref / YUZU_AGENT_LICENSE_SCAN_USER_REF. Validated to

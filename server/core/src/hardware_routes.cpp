@@ -1,7 +1,8 @@
 /// @file hardware_routes.cpp
 /// /hardware route registration — the page shells + the read-only HTMX fragments +
-/// the REST v1 twins (`GET /api/v1/hardware`, `GET /api/v1/hardware/{id}`, and the bulk
-/// `GET /api/v1/hardware-ci` keyset page of stored CI rows), all
+/// the REST v1 twins (`GET /api/v1/hardware`, `GET /api/v1/hardware/{id}`,
+/// `GET /api/v1/hardware/{id}/actions`, and the bulk `GET /api/v1/hardware-ci` keyset page of
+/// stored CI rows), all
 /// self-registered on the shared `HttpRouteSink` (the preflight_routes.cpp pattern)
 /// so this module owns its own REST surface without growing rest_api_v1.cpp's
 /// register_routes argument list. Renderers live in hardware_ui.cpp; query/sort/
@@ -24,7 +25,6 @@
 #include "rest_audit.hpp"            // detail::emit_behavioral_audit, try_persist_audit
 #include "body_cap_policy.hpp"        // resolve_body_cap (the pre-routing twin of kBodyMaxBytes)
 
-#include <yuzu/protective_actions.hpp> // protective::is_firewall_control_plugin
 #include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
 
 #include <nlohmann/json.hpp>
@@ -93,22 +93,6 @@ std::string url_encode_id(const std::string& s) {
         }
     }
     return out;
-}
-
-// Same accepted-character set + length cap as command_routes.cpp's bad_ident
-// (that copy is anonymous-namespace/internal linkage, so this file defines its
-// own rather than exporting a shared one) — a plugin/action string outside this
-// set is refused by POST /api/command before it would ever dispatch, so an
-// action row built from one is never offered a Run control (hardware_ui side)
-// and a result poll naming one is rejected here too.
-bool bad_hw_ident(std::string_view v) {
-    constexpr std::size_t kIdentMax = 128;
-    if (v.empty() || v.size() > kIdentMax)
-        return true;
-    return std::any_of(v.begin(), v.end(), [](unsigned char c) {
-        return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                 c == '_' || c == '.' || c == '-');
-    });
 }
 
 std::string hw_lens_or_overview(const std::string& raw, bool containment_ui) {
@@ -197,6 +181,26 @@ bool HardwareRoutes::poll_binds_(const auth::Session& session, const std::string
     if (!verdict.degrade_reason.empty() && deps_.poll_record_degrade_fn)
         deps_.poll_record_degrade_fn("hardware_ci", verdict.degrade_reason);
     return verdict.bound;
+}
+
+HwAgentOsFn HardwareRoutes::agent_os_from_ci(CiDetailFn ci_detail_fn) {
+    if (!ci_detail_fn)
+        return {};
+    return [ci_detail_fn = std::move(ci_detail_fn)](const std::string& id) {
+        const auto ident = ci_detail_fn(id, CiRead::RecordOnly).identity; // identity only
+        return ident ? ident->os : std::string{};
+    };
+}
+
+HwActionSources HardwareRoutes::action_sources() const {
+    HwActionSources src;
+    src.actions_fn = deps_.actions_fn;
+    src.agent_os_fn = agent_os_from_ci(deps_.ci_detail_fn);
+    src.classify_fn = deps_.classify_fn;
+    src.schema_fn = deps_.schema_fn;
+    src.manifest_fn = deps_.manifest_fn;
+    src.action_descriptions = deps_.action_descriptions;
+    return src;
 }
 
 void HardwareRoutes::register_routes(httplib::Server& svr, Deps deps) {
@@ -385,8 +389,24 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
         }
 
-        // No sections: the fragment (and its sync-now poll) never renders them.
-        const HardwareCiDetail detail = deps_.ci_detail_fn(id, CiRead::RecordOnly);
+        // Only the overview lens renders the stored sections, so only it reads them (one snapshot
+        // with the record, the same read and verdict as the REST record). A sync-now poll tick reads
+        // the record alone; when that record proves newer the page is rendered, so the sections are
+        // read once, here, before the affordances and the audit row are taken from the detail that
+        // is rendered. Every other lens stays record-only.
+        const bool overview_lens = lens == "overview" || lens.empty();
+        HardwareCiDetail detail =
+            deps_.ci_detail_fn(id, overview_lens && !await_since ? CiRead::WithSections : CiRead::RecordOnly);
+        bool newer = true;
+        if (await_since) {
+            if (overview_lens)
+                newer = detail.ci.has_value() && detail.ci->has_value() &&
+                        (**detail.ci).last_seen > *await_since;
+            else if (lens == "software")
+                newer = detail.software_last_seen && *detail.software_last_seen > *await_since;
+            if (newer && overview_lens)
+                detail = deps_.ci_detail_fn(id, CiRead::WithSections);
+        }
         HwCiAffordances aff = affordances_for(req, id, detail);
         if (lens == "tags")
             aff.can_delete_tags = deps_.scoped_probe_fn && deps_.scoped_probe_fn(req, "Tag", "Delete", id);
@@ -399,19 +419,19 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             state = "roster unreadable";
         else if (detail.identity_degraded)
             state += " identity=roster unreadable";
+        // A failed read of the stored sections is a failed audit row, as on REST and MCP; the record
+        // is still rendered, with the banner in place of the section tables.
+        const bool sections_unreadable = detail.ci_sections && !*detail.ci_sections;
+        if (sections_unreadable)
+            state += " sections=unreadable";
         if (lens == "software") verb = "inventory.device.software";
         (void)detail::emit_behavioral_audit(
-            deps_.audit_fn, req, res, verb, detail.identity_degraded ? "failure" : "success", "Agent", id,
+            deps_.audit_fn, req, res, verb,
+            detail.identity_degraded || sections_unreadable ? "failure" : "success", "Agent", id,
             "hardware CI lens=" + lens + " state=" + state +
                 (await_since ? " await=" + std::to_string(attempt) : ""));
 
         if (await_since) {
-            bool newer = true;
-            if (lens == "overview" || lens.empty())
-                newer = detail.ci.has_value() && detail.ci->has_value() &&
-                        (**detail.ci).last_seen > *await_since;
-            else if (lens == "software")
-                newer = detail.software_last_seen && *detail.software_last_seen > *await_since;
             if (!newer) {
                 // Early exit on an explicit refusal from the agent (e.g. a release 0.13.0
                 // agent answering "plugin not found", or --inventory-disable).
@@ -1305,6 +1325,59 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                         "application/json");
     });
 
+    // -- REST v1: GET /api/v1/hardware/{id}/actions: the Actions lens as data --
+    // The lens's two gates, in its order, both scoped to the device: Inventory:Read, then
+    // Execution:Execute. Where the lens probes the second and renders a note, this answers the
+    // gate's own refusal; for a supervised-tier MCP token that is the approval refusal the scoped
+    // gate gives the pair on any path but /mcp/v1/. Read only: nothing is dispatched. It lists the
+    // containment actions even when the lens hides them (that is a choice about the page).
+    sink.Get(R"(/api/v1/hardware/([^/]+)/actions)", [this](const httplib::Request& req,
+                                                           httplib::Response& res) {
+        detail::ensure_correlation_id(res);
+        const std::string id = req.matches[1].str();
+        if (!auth::agent_id_is_audit_safe(id)) {
+            res.status = 400;
+            res.set_content(detail::a4_error(res, "invalid device id"), "application/json");
+            return;
+        }
+        const auto unavailable = [&res] {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "hardware actions are unavailable on this server"),
+                            "application/json");
+        };
+        if (!deps_.scoped_perm_fn || !deps_.auth_fn) {
+            unavailable();
+            return;
+        }
+        if (!deps_.scoped_perm_fn(req, res, "Inventory", "Read", id)) return;
+        if (!deps_.scoped_perm_fn(req, res, "Execution", "Execute", id)) return;
+        const auto session = deps_.auth_fn(req, res);
+        if (!session) return;
+
+        const HwActionQuery query{
+            .plugin = req.has_param("plugin") ? req.get_param_value("plugin") : std::string{},
+            .include_definition_parameters =
+                deps_.definition_read_fn && deps_.definition_read_fn(*session)};
+        const auto catalogue = read_hw_action_catalogue(id, action_sources(), query);
+        if (!catalogue) {
+            unavailable();
+            return;
+        }
+        // Set-and-proceed (machine metadata, not behavioural data): a failed write flags
+        // Sec-Audit-Failed and the list is served. An offline answer serves no list and, like the
+        // lens, writes no row.
+        if (catalogue->rows)
+            (void)detail::emit_behavioral_audit(
+                deps_.audit_fn, req, res, "hardware.actions.view", "success", "Agent", id,
+                hw_action_audit_detail(catalogue->rows->size()) + " (REST)");
+        const nlohmann::json out = {{"data", hw_action_catalogue_json(id, *catalogue)},
+                                    {"meta", {{"api_version", "v1"}}}};
+        // Plugin names and versions are agent-supplied bytes: a byte that is not valid UTF-8 must
+        // not throw out of dump() after the access audit row persisted.
+        res.set_content(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                        "application/json");
+    });
+
     // -- Fragment: Actions lens (the generic action runner catalogue) --
     // Dispatch itself is NOT a route here — the `hwRunAction` JS helper
     // (guardian_page_ui.cpp) posts straight to the EXISTING `POST /api/command`
@@ -1346,52 +1419,24 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
         }
 
-        std::vector<HwActionRow> rows;
-        for (const auto& plugin : *plugins) {
-            std::unordered_map<std::string, std::string> schemas =
-                deps_.schema_fn ? deps_.schema_fn(plugin.name)
-                                : std::unordered_map<std::string, std::string>{};
-            const std::optional<std::string> manifest =
-                deps_.manifest_fn ? deps_.manifest_fn(plugin.name) : std::nullopt;
-            for (const auto& action : plugin.actions) {
-                // Hidden with the rest of the containment UI: a Run button on the four
-                // firewall containment actions (quarantine, release, quarantine_status,
-                // quarantine_allow) is a quarantine control; firewall.state and firewall.rules
-                // stay listed. REST, MCP and the Instructions page are unchanged.
-                if (!deps_.containment_ui &&
-                    yuzu::protective::is_firewall_control_plugin(plugin.name, action))
-                    continue;
-                HwActionRow row;
-                row.plugin = plugin.name;
-                row.action = action;
-                row.bad_ident = bad_hw_ident(plugin.name) || bad_hw_ident(action);
-                if (deps_.action_descriptions) {
-                    auto it = deps_.action_descriptions->find(plugin.name + "." + action);
-                    if (it != deps_.action_descriptions->end())
-                        row.description = it->second;
-                }
-                if (!row.bad_ident && deps_.classify_fn) {
-                    auto cap = deps_.classify_fn(plugin.name, action);
-                    if (cap) row.cap = *cap;
-                    else row.ambiguous = cap.error() == ClassificationError::Ambiguous;
-                }
-                if (row.cap) {
-                    auto s_it = schemas.find(action);
-                    if (s_it != schemas.end())
-                        row.form = parse_action_form_spec(s_it->second);
-                    // Parameter hints (round 2): the plugin-docs manifest's inputs[] +
-                    // captured example. Also supplies typed fields when this deployment's
-                    // store has no enabled definition for the action.
-                    if (manifest)
-                        apply_manifest_hints(row.form, *manifest, action, agent_os);
-                }
-                rows.push_back(std::move(row));
-            }
+        // The twins' definition-read rule. Refused or unwired: no definition is read and the
+        // forms come from the manifest. The tab says why only for a refusal.
+        std::optional<bool> definition_read; // nullopt = the rule is not wired
+        if (deps_.definition_read_fn && deps_.auth_fn) {
+            const auto session = deps_.auth_fn(req, res);
+            if (!session) return;
+            definition_read = deps_.definition_read_fn(*session);
         }
+        HwActionSources sources = action_sources();
+        if (!definition_read.value_or(false))
+            sources.schema_fn = nullptr;
+        const std::vector<HwActionRow> rows =
+            build_hw_action_rows(*plugins, agent_os, sources, deps_.containment_ui);
         (void)detail::try_persist_audit(deps_.audit_fn, req, "hardware.actions.view", "success",
-                                        "Agent", id,
-                                        "actions catalogue: " + std::to_string(rows.size()) + " rows");
-        send_html(res, render_hardware_actions_lens(id, hostname, rows, HwActionsState::Ready));
+                                        "Agent", id, hw_action_audit_detail(rows.size()));
+        send_html(res, render_hardware_actions_lens(
+                           id, hostname, rows, HwActionsState::Ready,
+                           /*definitions_refused=*/definition_read == false));
     });
 
     // -- Fragment: dispatch-result poll for the Actions lens --

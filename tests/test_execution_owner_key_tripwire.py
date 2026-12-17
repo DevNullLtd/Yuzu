@@ -27,8 +27,8 @@ CHECK 2 (scope construction). Every `.owner` / `->owner` member access under ser
   `execution_scope_rules.hpp`; an `ExecutionScope` variable outside those files is declared
   uninitialised and assigned only from `confined_list_scope(`, never from `std::in_place`,
   `emplace`, a literal or a member write.
-CHECK 3 (scope argument). Every call of `query_executions_checked(` / `get_children_checked(`
-  passes the scope argument explicitly. The (file, callee, scope-argument spelling, what that
+CHECK 3 (scope argument). Every call of `query_executions_checked(` / `get_children_checked(` /
+  `get_targets_checked(` passes the scope argument explicitly (always the last, with no default). The (file, callee, scope-argument spelling, what that
   variable was initialised from) tuples are FROZEN, so MCP `list_executions` keeps its two sanctioned
   forms (`confined_list_scope(owner, ...)` plus the owner-only filter assignment pinned by CHECK 1),
   and a literal `std::nullopt` is allowed at three frozen sites only (the tracker's own unchecked
@@ -36,15 +36,15 @@ CHECK 3 (scope argument). Every call of `query_executions_checked(` / `get_child
   too, and the declarations carry no `= ...` default. MCP `list_executions` also keeps its local
   fail-closed (`if (service_scoped && !gate.scope)` returns an internal error before the read) and the
   uninitialised `const authz::VisibleSet unrestricted;` it passes for every other caller (a lexical pin).
-CHECK 4 (visibility predicates). `execution_visible(` and `admit_confined_mutation(` are called with
-  four arguments whose last is an owner key (a variable typed `ExecutionOwnerKey`, `req.owner`, or
+CHECK 4 (visibility predicates). `execution_visible(`, `admit_confined_mutation(` (four arguments) and
+  `execution_targets_visible(` (five) are called with arguments whose last is an owner key (a variable typed `ExecutionOwnerKey`, `req.owner`, or
   `execution_owner_key(...)`), and each is DECLARED exactly once with an `ExecutionOwnerKey`
   parameter and no `std::string` one (no string overload).
 CHECK 5 (mutation request). Every `ExecutionMutationRequest` constructed under server/ sets `.owner`
   from `execution_owner_key(` in the same handler, and a `.username` is never assigned from an owner.
 CHECK 6 (raw-username guards). Every handler (the innermost lambda, or an MCP `if (tool_name == ...)`
   block) that BINDS an owner key to a variable or ternary also carries a `username.empty()` guard on
-  the RAW username, never replaced by a check on the key. The twelve such handlers are frozen by route
+  the RAW username, never replaced by a check on the key. The fourteen such handlers are frozen by route
   path or tool name. The eleven handlers that only use the key inertly (`.owns(`, a predicate argument,
   `.owner =`) need no guard by design (an empty key owns nothing) and are frozen as a second set.
 CHECK 7 (the key type). `execution_owner_key` is DEFINED exactly once under server/, its body tests
@@ -237,11 +237,15 @@ SCOPE_CALLS: dict[tuple[str, str, str, tuple[str, ...]], tuple[int, str]] = {
         (1, "REST v1 execution list"),
     (_SRC + "rest_api_v1.cpp", "get_children_checked", "scope_arg", (_CONF,)):
         (1, "REST v1 execution children"),
+    (_SRC + "rest_api_v1.cpp", "get_targets_checked", "scope_arg", (_CONF,)):
+        (1, "REST v1 execution targets (GET /api/v1/executions/{id}/targets)"),
     (_SRC + "workflow_routes.cpp", "query_executions_checked", "scope_arg", (_CONF,)):
         (1, "dashboard execution list fragment"),
     (_SRC + "mcp_server.cpp", "get_children_checked", "scope_arg",
      (_CONF,)):
         (1, "MCP get_execution_children"),
+    (_SRC + "mcp_server.cpp", "get_targets_checked", "scope_arg", (_CONF,)):
+        (1, "MCP get_execution_targets"),
     (_SRC + "mcp_server.cpp", "query_executions_checked", "query_scope",
      ("confined_list_scope(owner,service_scoped?gate.scope:unrestricted)",)):
         (1, "MCP list_executions: the sanctioned scope form (service-scoped sessions engage the "
@@ -281,7 +285,9 @@ BOUND_OWNER_KEYS = {
 BOUND_OWNER_KEYS.update({
     (_SRC + "rest_api_v1.cpp", "/api/v1/executions"): 1,
     (_SRC + "rest_api_v1.cpp", "/api/v1/executions/([A-Za-z0-9_-]{1,128})/children"): 1,
+    (_SRC + "rest_api_v1.cpp", "/api/v1/executions/([A-Za-z0-9_-]{1,128})/targets"): 1,
     (_SRC + "mcp_server.cpp", "get_execution_children"): 1,
+    (_SRC + "mcp_server.cpp", "get_execution_targets"): 1,
     (_SRC + "mcp_server.cpp", "list_executions"): 1,
     (_SRC + "workflow_routes.cpp", "/fragments/executions"): 1,
 })
@@ -303,18 +309,25 @@ INERT_OWNER_KEY_HANDLERS = {
     (_SRC + "hardware_routes.cpp", "/api/v1/hardware/sync/([A-Za-z0-9_-]{1,128})"): 1,
     (_SRC + "workflow_routes.cpp", "/fragments/executions/([A-Za-z0-9_-]{1,128})/detail"): 1,
     (_SRC + "workflow_routes.cpp", "/sse/executions/([A-Za-z0-9_-]{1,128})"): 1,
-    # #9163: `derive_dispatch_caller`'s record-owner stamp, `record_owner_of(execution_owner_key(sess))`.
-    # The handler id is `<anonymous>` (the function has no string literal in its header).
-    # Also (#9163) the ONE owner-admits closure `record_owner_admits_fn`, `execution_owner_key(sess).owns(rec)`,
+    # #9163: the ONE owner-admits closure `record_owner_admits_fn`, `execution_owner_key(sess).owns(rec)`,
     # built once beside `command_dispatch_caller_fn` and injected into every poll surface that binds an
-    # owner (the Echo tree and hardware CI): a second inline copy is a second derivation of the
-    # polling side's key, so the count is frozen at two (the stamp + the closure).
-    (_SRC + "server.cpp", "<anonymous>"): 2,
+    # owner (the Echo tree, hardware CI, DEX perf and the device cards): a second inline copy is a second derivation of the
+    # polling side's key, so the count is frozen at one. The handler id is `<anonymous>` (the lambda
+    # has no string literal in its header).
+    (_SRC + "server.cpp", "<anonymous>"): 1,
+    # #9163/#9703: the record-owner stamp, `record_owner_of(execution_owner_key(sess))`, now lives in
+    # `stamp_record_owner` (execution_scope_rules.hpp), the ONE call both sanctioned derivations in
+    # server.cpp (`derive_dispatch_caller`, `derive_live_dispatch_caller`) go through. Frozen at one;
+    # tests/test_record_owner_read_site_lexical.py pins that it is called from nowhere else.
+    (_SRC + "execution_scope_rules.hpp", "<anonymous>"): 1,
 }
 KEY_FRIENDS = frozenset({"execution_owner_key", "confined_list_scope", "owner_only_filter",
                          "record_owner_of"})
 
-_PRED_NAMES = ("execution_visible", "admit_confined_mutation")
+# name -> argument count; the owner key is always the LAST argument. `execution_targets_visible` is
+# `execution_visible` plus a `visible_target_exists` flag (the per-target list's admission rule).
+_PRED_ARITY = {"execution_visible": 4, "admit_confined_mutation": 4, "execution_targets_visible": 5}
+_PRED_NAMES = tuple(_PRED_ARITY)
 # The calls whose direct argument an `execution_owner_key(` may be and still count as INERT (CHECK 6):
 # the two predicates, plus `record_owner_of` (#9163, the record-owner stamp). An empty key yields the
 # empty owner string, which `ExecutionOwnerKey::owns(CommandRecord)` never matches, so the stamp is
@@ -756,7 +769,8 @@ def check_scope_construction(files: dict[str, str]) -> list[str]:
 
 # --- CHECK 3 ------------------------------------------------------------------------------------
 
-_CHECKED = ("query_executions_checked", "get_children_checked")
+# name -> argument count; the scope is always the LAST argument and has no default.
+_CHECKED = {"query_executions_checked": 2, "get_children_checked": 2, "get_targets_checked": 3}
 
 
 def _resolve_scope_inits(sc: Scanned, call_idx: int, name: str) -> tuple[str, ...] | str:
@@ -797,11 +811,11 @@ def scope_calls(files: dict[str, str]):
                     continue  # declaration/definition; the signature is pinned in check_scope_args
                 op = m.end() - 1
                 args = _split_args(sc.masked, sc.code, op, _balanced(sc.masked, op))
-                if len(args) != 2:
+                if len(args) != _CHECKED[callee]:
                     problems.append(f"CHECK 3: {callee}( in {rel} passes {len(args)} argument(s); the "
                                     f"scope argument must be explicit: `{_norm(sc.code[m.start():_stmt_span(sc.masked, m.start())[1]])}`")
                     continue
-                a2 = _canon(args[1])
+                a2 = _canon(args[-1])
                 if re.fullmatch(r"[A-Za-z_]\w*", a2):
                     inits = _resolve_scope_inits(sc, m.start(), a2)
                     if isinstance(inits, str):
@@ -893,9 +907,9 @@ def check_scope_args(files: dict[str, str]) -> list[str]:
         if not decls:
             errs.append(f"CHECK 3: no declaration of {name} found (renamed? update the tripwire)")
         for rel, params in decls:
-            if len(params) != 2 or any("=" in p for p in params):
-                errs.append(f"CHECK 3: declaration of {name} in {rel} must take exactly two parameters "
-                            f"with no default value: {params}")
+            if len(params) != _CHECKED[name] or any("=" in p for p in params):
+                errs.append(f"CHECK 3: declaration of {name} in {rel} must take exactly "
+                            f"{_CHECKED[name]} parameters with no default value: {params}")
     return errs
 
 
@@ -903,8 +917,10 @@ def check_scope_args(files: dict[str, str]) -> list[str]:
 
 def _typed_as_owner_key(sc: Scanned, idx: int, name: str) -> bool:
     lo, _hi = _handler_span(sc.masked, idx)
+    # The enclosing function's own parameter list counts as a declaration: a free inline function
+    # (`execution_targets_visible`) takes its owner key as a parameter, not a local.
     decls = list(re.finditer(r"\b((?:const\s+)?[\w:]+)\s*&?\s+" + re.escape(name) + r"\b\s*(?=[;={(,)])",
-                             sc.masked[lo:idx]))
+                             _header(sc.masked, lo) + sc.masked[lo:idx]))
     if not decls:
         return False
     last = decls[-1].group(1).split()[-1].split("::")[-1]
@@ -919,7 +935,8 @@ def check_predicate_calls(files: dict[str, str]) -> list[str]:
             errs.append(f"CHECK 4: {pred} must be declared exactly once (no string overload); found "
                         f"{len(decls)}: {[d[0] for d in decls]}")
         for rel, params in decls:
-            if len(params) != 4 or "ExecutionOwnerKey" not in params[-1] or any("string" in p for p in params):
+            if len(params) != _PRED_ARITY[pred] or "ExecutionOwnerKey" not in params[-1] \
+                    or any("string" in p for p in params):
                 errs.append(f"CHECK 4: {pred} in {rel} must end in an ExecutionOwnerKey parameter and "
                             f"take no string-typed one: {params}")
     for rel, sc in _each(files, *_PRED_NAMES):
@@ -929,10 +946,11 @@ def check_predicate_calls(files: dict[str, str]) -> list[str]:
                     continue
                 op = m.end() - 1
                 args = _split_args(sc.masked, sc.code, op, _balanced(sc.masked, op))
-                if len(args) != 4:
-                    errs.append(f"CHECK 4: {pred}( in {rel} takes {len(args)} arguments, not 4")
+                if len(args) != _PRED_ARITY[pred]:
+                    errs.append(f"CHECK 4: {pred}( in {rel} takes {len(args)} arguments, not "
+                                f"{_PRED_ARITY[pred]}")
                     continue
-                last = args[3]
+                last = args[-1]
                 if last in OWNER_ARG_VARS:
                     if not _typed_as_owner_key(sc, m.start(), last):
                         errs.append(f"CHECK 4: {pred}( in {rel}: `{last}` is not declared as an "

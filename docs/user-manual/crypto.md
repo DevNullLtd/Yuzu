@@ -785,12 +785,16 @@ never the libpq message (which can quote the username-keyed row). See
 A saved layout is keyed by the operator's username (personal data, ADR-0071). When an operator
 is deprovisioned (SCIM `active:false`, SCIM `DELETE`, a SCIM create with `active:false`, or a
 local user deleted from the dashboard), the server erases the layout row of the username and of
-every linked `oidc:` / `saml:` identity, after the deprovision itself has committed. A SCIM
+every linked `oidc:` / `saml:` identity, after the deprovision itself has committed. The erasure also runs when the account is already removed but a later step failed: a failed SCIM mirror write on a `PATCH`/`PUT`, a `POST` with `active:false` or a `DELETE` of an active user, and a non-persisted second sweep (the request answers `500` and the account stays removed). It does not run after a failed durable session wipe or a lost commit acknowledgement, nor when a `DELETE` is refused with `409` because a concurrent reactivation made the user active again, nor on three `DELETE` outcomes that leave the work to someone else: a failed mapping delete behind a persisted mirror write (`500`; the retry converges and runs the erasure then), a conditional delete that matched no row while the mirror reads inactive again (`500`, `mapping_delete_raced=true`; the retry converges and runs the erasure then), and an unreadable mirror re-read after a conditional delete that matched no row (`500`; the retry answers `404` when the row is gone, and the request that removed the row owns the erasure). A SCIM
 `DELETE` of an already-inactive user, and an `active:false` replay that finds the user already
 inactive, run the same erasure again (it is idempotent), resolving the linked identities even
-though the user is inactive; no credential is revoked again on that path. If those linked
-identities cannot be read, that erasure removes the username's row alone and counts the case as
-`link_read_failed` (below): a linked identity's row may remain, and the check below removes it.
+though the user is inactive. Both first sweep the principal's credentials again, over the same
+linked identities. If that read of the linked identities fails, the request answers `500`
+(`failed to resolve linked identities`) and no erasure runs until a retry finds the read
+recovered. For an `active:false` replay, if a second read made for the erasure fails after the
+sweep's own read succeeded, the erasure covers the identities the sweep resolved and the case is
+counted as `link_read_failed` (below): an identity linked since may keep its row, and the check
+below removes it.
 
 The erasure is **best-effort**: it never changes the deprovision's answer. A failure is a `warn`
 log line naming only the reason (never the username, a hash or a token) and an increment of

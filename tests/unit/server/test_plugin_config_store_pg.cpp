@@ -719,7 +719,7 @@ std::map<std::string, bool> component_killed(PluginConfigStore& store) {
         });
     REQUIRE(killed.has_value());
     std::erase_if(*killed,
-                  [](const auto& kv) { return !kv.first.starts_with("component_inventory"); });
+                  [](const auto& kv) { return !kv.first.starts_with("components"); });
     return *killed;
 }
 
@@ -736,19 +736,19 @@ TEST_CASE("component kill switches: precedence of the plugin row and the action 
     }
 
     SECTION("a plugin-wide off beside an operator's enabled native row") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "", false, "off", "bob").has_value());
-        REQUIRE(w.store.set_kill_switch("component_inventory", "native", true, "on", "bob")
+        REQUIRE(w.store.set_kill_switch("components", "", false, "off", "bob").has_value());
+        REQUIRE(w.store.set_kill_switch("components", "native", true, "on", "bob")
                     .has_value());
         const auto killed = component_killed(w.store);
-        CHECK(killed.at("component_inventory"));
-        CHECK(killed.at("component_inventory_scan"));
-        CHECK(killed.at("component_inventory_python"));
-        CHECK(killed.at("component_inventory_node"));
-        CHECK_FALSE(killed.at("component_inventory_native"));
+        CHECK(killed.at("components"));
+        CHECK(killed.at("components_java"));
+        CHECK(killed.at("components_python"));
+        CHECK(killed.at("components_node"));
+        CHECK_FALSE(killed.at("components_native"));
     }
 
     SECTION("a plugin-wide off with no action row: all five read off") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "", false, "off", "bob").has_value());
+        REQUIRE(w.store.set_kill_switch("components", "", false, "off", "bob").has_value());
         const auto killed = component_killed(w.store);
         CHECK(killed.size() == 5);
         for (const auto& [key, off] : killed)
@@ -756,35 +756,35 @@ TEST_CASE("component kill switches: precedence of the plugin row and the action 
     }
 
     SECTION("an action=native off row alone reads only native off") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "native", false, "off", "bob")
+        REQUIRE(w.store.set_kill_switch("components", "native", false, "off", "bob")
                     .has_value());
         for (const auto& [key, off] : component_killed(w.store))
-            CHECK(off == (key == "component_inventory_native"));
+            CHECK(off == (key == "components_native"));
     }
 
     SECTION("an action=sweep off row alone reads the collector off and every kind on") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "sweep", false, "off", "bob")
+        REQUIRE(w.store.set_kill_switch("components", "sweep", false, "off", "bob")
                     .has_value());
         for (const auto& [key, off] : component_killed(w.store))
-            CHECK(off == (key == "component_inventory"));
+            CHECK(off == (key == "components"));
     }
 
     SECTION("a plugin-wide off beside an enabled sweep row still reads the collector off") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "", false, "off", "bob").has_value());
-        REQUIRE(w.store.set_kill_switch("component_inventory", "sweep", true, "on", "bob")
+        REQUIRE(w.store.set_kill_switch("components", "", false, "off", "bob").has_value());
+        REQUIRE(w.store.set_kill_switch("components", "sweep", true, "on", "bob")
                     .has_value());
-        CHECK(component_killed(w.store).at("component_inventory"));
+        CHECK(component_killed(w.store).at("components"));
     }
 
     SECTION("an enabled sweep row alone changes nothing") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "sweep", true, "on", "bob")
+        REQUIRE(w.store.set_kill_switch("components", "sweep", true, "on", "bob")
                     .has_value());
         for (const auto& [key, off] : component_killed(w.store))
             CHECK_FALSE(off);
     }
 }
 
-TEST_CASE("ServerImpl's boot sequence seeds no component_inventory kill switch, at either level "
+TEST_CASE("ServerImpl's boot sequence seeds no components kill switch, at either level "
           "— source tripwire against server.cpp, since a full ServerImpl construction is not "
           "practical at the unit level",
           "[server][killswitch][source_tripwire]") {
@@ -794,7 +794,7 @@ TEST_CASE("ServerImpl's boot sequence seeds no component_inventory kill switch, 
                              std::istreambuf_iterator<char>()};
 
     CHECK(source.find(std::string{"seed_action_kill_"} + "switch_default_off") == std::string::npos);
-    CHECK(source.find("seed_kill_switch_default_off(\n                    \"component_inventory\"") ==
+    CHECK(source.find("seed_kill_switch_default_off(\n                    \"components\"") ==
           std::string::npos);
 }
 
@@ -1213,6 +1213,10 @@ TEST_CASE("PluginConfigStore: a per-OS ON row never widens an OFF plugin row, an
     REQUIRE(w.store.set_kill_switch("p", "", true, "R1", "ops", "windows").has_value());
 
     CHECK_FALSE(w.store.kill_switch_decision("p", "a").has_value());
+    // Off for every OS by a row that was read: a value, holding nullopt.
+    const auto checked = w.store.kill_switch_decision_checked("p", "a");
+    REQUIRE(checked.has_value());
+    CHECK_FALSE(checked->has_value());
     auto e = w.store.get_kill_switch("p", "", "windows");
     REQUIRE(e.has_value());
     CHECK_FALSE(e->enabled);
@@ -1247,8 +1251,14 @@ TEST_CASE("PluginConfigStore: with no per-OS rows no OS is withheld; an action@o
     REQUIRE(w.store.set_kill_switch("p", "a", true, "x", "ops").has_value());
     CHECK(w.store.kill_switch_decision("p", "a")->empty());
     CHECK(w.store.kill_switch_decision("p", "b")->empty());
+    const auto allowed = w.store.kill_switch_decision_checked("p", "b");
+    REQUIRE(allowed.has_value());
+    REQUIRE(allowed->has_value());
+    CHECK((*allowed)->empty());
 
     REQUIRE(w.store.seed_kill_switch_default_off("p", "off", "darwin"));
+    CHECK(w.store.kill_switch_decision_checked("p", "b").value() ==
+          std::unordered_set<std::string>{"darwin"});
     CHECK(*w.store.kill_switch_decision("p", "b") == std::unordered_set<std::string>{"darwin"});
     REQUIRE(w.store.set_kill_switch("p", "b", true, "act", "ops", "darwin").has_value());
     CHECK(w.store.kill_switch_decision("p", "b")->empty());
@@ -1280,6 +1290,9 @@ TEST_CASE("PluginConfigStore: a degraded store yields no kill-switch decision (f
     REQUIRE_FALSE(store.is_open());
     CHECK_FALSE(store.kill_switch_decision("firewall", "block").has_value());
     CHECK_FALSE(store.action_allowed("firewall", "block"));
+    const auto checked = store.kill_switch_decision_checked("firewall", "block");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::Unavailable);
 }
 
 // An OPEN store whose read fails must collapse to "no decision" too, never to an
@@ -1301,8 +1314,11 @@ TEST_CASE("PluginConfigStore: an exhausted lease yields no kill-switch decision 
     }
     REQUIRE(w.store.is_open());
     // action_allowed is kill_switch_decision(...).has_value(): not re-asserted
-    // here, it would cost a second deterministic 300 ms wait.
+    // here, it would cost a further deterministic 300 ms wait.
     CHECK_FALSE(w.store.kill_switch_decision("p", "a").has_value());
+    const auto checked = w.store.kill_switch_decision_checked("p", "a");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::Unavailable);
 }
 
 TEST_CASE("PluginConfigStore: a failed kill-switch query yields no decision (fail closed)",
@@ -1313,4 +1329,17 @@ TEST_CASE("PluginConfigStore: a failed kill-switch query yields no decision (fai
     REQUIRE(w.store.is_open());
     CHECK_FALSE(w.store.kill_switch_decision("p", "a").has_value());
     CHECK_FALSE(w.store.action_allowed("p", "a"));
+    const auto checked = w.store.kill_switch_decision_checked("p", "a");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::Unavailable);
+}
+
+TEST_CASE("PluginConfigStore: an unparseable kill-switch scope is InvalidInput, never allowed",
+          "[pg][store][plugin_config][killswitch]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    const auto checked = w.store.kill_switch_decision_checked("Not A Plugin", "a");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::InvalidInput);
+    CHECK_FALSE(w.store.kill_switch_decision("Not A Plugin", "a").has_value());
 }

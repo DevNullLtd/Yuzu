@@ -1,8 +1,12 @@
 /**
- * test_capability_descriptor.cpp — PR1.1 / #2204 ABI 3→4 descriptor tests.
+ * test_capability_descriptor.cpp — PR1.1 / #2204 ABI 3→4 descriptor tests, and
+ * the ABI 5 append: ABI 1-4 layouts load with no session tables.
  *
  * Covers:
- *   - The ABI version macros widen to [1,4] (never narrow, never reorder).
+ *   - The ABI version macros widen to [1,5] (never narrow, never reorder).
+ *   - A frozen ABI4-layout plugin (tests/fixtures/abi4/plugin_abi4.h) loads and
+ *     carries no session tables; a current-SDK plugin that declares none carries
+ *     null tables.
  *   - YuzuActionDescriptor / YuzuOsLeg / YuzuSupportLevel shape and the
  *     append-only ordering of the support enum.
  *   - The CC-07 result-status enums' zero values really are the honest
@@ -24,6 +28,8 @@
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/agent/updater.hpp> // current_executable_path() — exe-relative fixture lookup (BR-007)
 #include <yuzu/plugin.h>
+
+#include "session_bridge_route.hpp" // session_declarations (ABI 5)
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -84,19 +90,14 @@ constexpr const char* kPluginExt = ".so";
 #endif
 
 /**
- * Locate the ABI3 fixture plugin built from tests/fixtures/abi3/
- * abi3_fixture_plugin.cpp. Mirrors test_plugin_loader.cpp's
- * find_fixture_plugin() search paths exactly (same build-output convention:
- * a tests/meson.build shared_module/shared_library named
- * "abi3_fixture_plugin" with name_prefix: '' lands at
- * <builddir>/tests/abi3_fixture_plugin<ext>), but — unlike that helper —
- * this one is for a fixture whose ABSENCE must FAIL the test, not skip it:
- * the whole point of this fixture is proving ABI3 backward compatibility
- * against a real old-layout binary, and a "not found -> skip" result would
- * silently stop proving anything.
+ * Locate a compiled fixture plugin by its meson target name: a tests/meson.build
+ * shared_library with name_prefix: '' lands at <builddir>/tests/<name><ext>.
+ * These fixtures' ABSENCE must FAIL the test, not skip it: their whole point is
+ * proving that a real ABI 4-layout binary loads, and a "not
+ * found -> skip" result would silently stop proving anything.
  */
-fs::path find_abi3_fixture() {
-    const std::string lib_name = std::string{"abi3_fixture_plugin"} + kPluginExt;
+fs::path find_fixture(std::string_view base_name) {
+    const std::string lib_name = std::string{base_name} + kPluginExt;
 
     std::vector<fs::path> candidates;
     // BR-007: the fixture is built into the SAME directory as this test exe
@@ -125,6 +126,8 @@ fs::path find_abi3_fixture() {
     return {};
 }
 
+fs::path find_abi3_fixture() { return find_fixture("abi3_fixture_plugin"); }
+
 struct RawHandle {
     void* handle{nullptr};
     ~RawHandle() {
@@ -142,8 +145,8 @@ struct RawHandle {
 
 // ── ABI version widening (append-only, never narrow) ────────────────────────
 
-TEST_CASE("ABI version widens to [1,4], MIN unchanged", "[capability][abi4]") {
-    STATIC_REQUIRE(YUZU_PLUGIN_ABI_VERSION == 4);
+TEST_CASE("ABI version widens to [1,5], MIN unchanged", "[capability][abi4]") {
+    STATIC_REQUIRE(YUZU_PLUGIN_ABI_VERSION == 5);
     STATIC_REQUIRE(YUZU_PLUGIN_ABI_VERSION_MIN == 1);
 }
 
@@ -252,7 +255,7 @@ TEST_CASE("yuzu_ctx_set_result_status: out-of-range status clamps to UNDECLARED 
 TEST_CASE("ABI3 fixture: real old-layout plugin loads and its int-only execute() works",
          "[capability][abi3][loader]") {
     auto fixture_path = find_abi3_fixture();
-    // MUST FAIL, not skip — see find_abi3_fixture()'s comment. An absent
+    // MUST FAIL, not skip — see find_fixture()'s comment. An absent
     // fixture is exactly the silent-regression case this test exists to
     // catch (a future ABI append that isn't actually backward compatible,
     // or a broken fixture build), so it must turn the suite red.
@@ -397,4 +400,42 @@ TEST_CASE("plugin B2: gated_action_descriptor_count ignores a populated count wh
     d.action_descriptor_count = 42; // nonzero, fully in-bounds — never UB to read
 
     CHECK(yuzu::agent::gated_action_descriptor_count(&d) == 0);
+}
+
+// ── ABI 5 append: ABI 1-4 layouts and undeclared plugins ───────────────────
+
+TEST_CASE("ABI4 fixture: a real old-layout plugin loads and has no session tables",
+          "[capability][abi5][loader]") {
+    const auto fixture_path = find_fixture("abi4_frozen_fixture_plugin");
+    REQUIRE_FALSE(fixture_path.empty()); // a missing fixture fails, never skips
+
+    auto plugin = yuzu::agent::PluginHandle::load(fixture_path);
+    REQUIRE(plugin.has_value());
+    const auto* d = plugin->descriptor();
+    REQUIRE(d != nullptr);
+    CHECK(d->abi_version == 4);
+    CHECK(yuzu::agent::gated_action_descriptor_count(d) == 1);
+    CHECK(d->execute(nullptr, "ping", nullptr, 0) == 0);
+    // Reading past action_descriptor_count would read past this descriptor's allocation.
+    const auto declared = yuzu::agent::session_declarations(d);
+    CHECK(declared.actions.empty());
+    CHECK(declared.collectors.empty());
+    CHECK(declared.storage_keys.empty());
+    CHECK_FALSE(yuzu::agent::validate_session_declarations(d).has_value());
+}
+
+TEST_CASE("a current-SDK plugin that declares no session work carries null tables",
+          "[capability][abi5][loader]") {
+    const auto fixture_path = find_fixture("reserved_name_fixture_plugin"); // overrides nothing
+    REQUIRE_FALSE(fixture_path.empty());
+
+    auto plugin = yuzu::agent::PluginHandle::load(fixture_path);
+    REQUIRE(plugin.has_value());
+    const auto* d = plugin->descriptor();
+    REQUIRE(d->abi_version == YUZU_PLUGIN_ABI_VERSION);
+    CHECK(d->session_actions == nullptr);
+    CHECK(d->session_action_count == 0);
+    CHECK(d->session_collectors == nullptr);
+    CHECK(d->session_collector_count == 0);
+    CHECK(d->session_storage_keys == nullptr);
 }

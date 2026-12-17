@@ -46,6 +46,16 @@ enum class LiveSurface {
 inline constexpr char kLiveRequestsMetric[] = "yuzu_server_live_requests_total";
 inline constexpr char kLiveInFlightMetric[] = "yuzu_server_live_in_flight";
 
+/// The request counter of the two per-device DEX Echo reads (the canned performance and
+/// per-application queries), `kDexEchoReadRequestsMetric{surface, read, outcome}`. It is a counter
+/// of its own, not a kind of `kLiveRequestsMetric`, so the 22-kind vocabulary of that counter and
+/// its series count do not move. `surface` is a `LiveSurface` token, `outcome` a `LiveOutcome`
+/// token and `read` one entry of `kAllDexEchoReads`. The reads lease the same held-open
+/// `kLiveRead` budget as the live reads, so `kLiveInFlightMetric` counts them too.
+inline constexpr char kDexEchoReadRequestsMetric[] = "yuzu_server_dex_device_read_requests_total";
+/// Every value of the `read` label of `kDexEchoReadRequestsMetric`, for the boot-time pre-seeding.
+inline constexpr std::array<std::string_view, 2> kAllDexEchoReads = {"perf", "procperf"};
+
 /// Two bounded observability counters of the dashboard live card and its sibling surfaces. Neither
 /// carries a command id, device id or session label, and neither moves on a genuine miss.
 ///   `kLiveCeilingNoVerdictMetric{surface}`: the service-token ceiling reached NO verdict
@@ -81,7 +91,7 @@ record_lookup_degrade_label(std::string_view reason) noexcept {
 }
 
 /// The SECOND degraded-record-read counter, for the poll surfaces other than the device card (the
-/// Echo tree and hardware CI polls now, the DEX perf polls later): `kPollRecordLookupDegradedMetric
+/// Echo tree, hardware CI and DEX perf/procperf polls): `kPollRecordLookupDegradedMetric
 /// {surface, reason}`. Same rule as the first: it moves only on a real lookup degrade (the
 /// `PollBindVerdict::degrade_reason` of `decide_poll_record_bind`), never on a miss, a mismatch or
 /// an owner refusal, so it signals nothing about which command ids exist. It is a SEPARATE series
@@ -92,8 +102,8 @@ inline constexpr char kPollRecordLookupDegradedMetric[] =
 
 /// The closed `surface` label set of `kPollRecordLookupDegradedMetric`; `other` is last. Adding a
 /// surface means inserting it before `other` and nothing else here changes.
-inline constexpr std::array<std::string_view, 3> kPollRecordDegradeSurfaces = {
-    "echo_tree", "hardware_ci", "other"};
+inline constexpr std::array<std::string_view, 4> kPollRecordDegradeSurfaces = {
+    "echo_tree", "hardware_ci", "dex_perf", "other"};
 static_assert(kPollRecordDegradeSurfaces.back() == std::string_view("other"),
               "`other` must be the last entry: poll_record_degrade_surface_label() stops one short");
 

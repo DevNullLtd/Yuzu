@@ -55,7 +55,7 @@ Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
     b.list_dir = [ops, no_mounts](const std::string& dir, std::size_t max) {
         return list_config_dir(*ops, walk_form(dir), max, no_mounts, read_chunk_call);
     };
-    b.read_cert_file = [read = make_cert_file_reader(no_mounts, deadline)](const std::string& path, std::string& out) {
+    b.read_cert_file = [read = make_cert_file_reader(no_mounts, deadline)](const std::string& path, yuzu::shared::SecretBytes& out) {
         return read(walk_form(path), out);
     };
     b.find_cert = [](const std::string& store, const std::array<std::uint8_t, 20>& sha1) {

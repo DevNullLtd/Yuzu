@@ -3,8 +3,10 @@
 //
 // Token = "fs1:" + padded base64 of a fixed-layout body (all integers little-endian):
 //   version u8 = 1 | query_hash 16 bytes | sequence u64 | generation u32 | prior_gaps u32 |
-//   root_dev u64 | root_file_id u64 | ndirs u8 | per dir: name_len u16, name, dev u64, file_id u64 |
-//   after_len u16, after
+//   root_dev u64 | root_file_id u64 | root_birth u56 | ndirs u8 |
+//   per dir: name_len u16, name, dev u64, file_id u64, birth u56 | after_len u16, after
+// A creation time (birth, microseconds, 0 = unknown) is 7 bytes: eight would put the deepest position at 65,440 bytes
+// against kMaxCursorTokenBytes, and 7 give 65,356 (the assert below).
 // The body has one spelling per Cursor (fixed-width fields, explicit lengths, no trailing bytes)
 // and the strict base64 decoder refuses every non-canonical base64 spelling, so decoding is
 // canonical by construction: encode_cursor(decode_cursor(t)) == t for every accepted token. The
@@ -33,8 +35,9 @@
 // sequence + 1 (no wrap) and a non-decreasing prior_gaps.
 //   ORDINARY: same generation, every root identity half the previous cursor knows unchanged (a half
 //             that is 0 is unknown and may become known on any slice, not only the first; a known half
-//             that changes or returns to 0 needs a generation step; the rule lives in
-//             file_search_position.hpp) and a walk_order strictly later position.
+//             that changes or returns to 0 needs a generation step; a creation time is compared only when both
+//             cursors know it; the rule lives in file_search_position.hpp) and a walk_order strictly later
+//             position.
 //   RESTART:  generation + 1 (no wrap). The position and the root identity are then
 //             unconstrained: the ordered walker restarts a replaced directory from its first entry
 //             and a replaced root from its start, which legitimately returns an EARLIER position or
@@ -75,10 +78,10 @@ inline constexpr std::string_view kCursorPrefix = "fs1:";
 // 65,408 + the 128-byte request allowance (kMaxRequestCursorBytes) is exactly the server's 64 KiB limit on
 // one instruction parameter.
 inline constexpr std::size_t kMaxCursorTokenBytes = 65'408;
-// The deepest position of the longest names must still fit: the body layout above is 50 fixed bytes, then
-// per directory 2 + name + 16, then 2 + the `after` name, and the token is the prefix plus padded base64
+// The deepest position of the longest names must still fit: the body layout above is 57 fixed bytes, then
+// per directory 2 + name + 23, then 2 + the `after` name, and the token is the prefix plus padded base64
 // (the trailing `+ 2` is the round-up of the base64 quantum: body bytes + 2, then / 3).
-static_assert(4 + 4 * ((50 + kMaxPositionDepth * (2 + kMaxNameBytes + 16) + 2 + kMaxNameBytes + 2) / 3) <=
+static_assert(4 + 4 * ((57 + kMaxPositionDepth * (2 + kMaxNameBytes + 23) + 2 + kMaxNameBytes + 2) / 3) <=
                   kMaxCursorTokenBytes,
               "the deepest position of kMaxNameBytes names must fit the token bound");
 
@@ -127,12 +130,14 @@ inline void put_le(std::string& out, std::uint64_t v, int bytes) {
     put_le(b, c.prior_gaps, 4);
     put_le(b, c.position.root_dev, 8);
     put_le(b, c.position.root_file_id, 8);
+    put_le(b, c.position.root_birth, 7);
     b += static_cast<char>(c.position.dirs.size() & 0xFF);
     for (const auto& f : c.position.dirs) {
         put_le(b, f.name.size(), 2);
         b += f.name;
         put_le(b, f.dev, 8);
         put_le(b, f.file_id, 8);
+        put_le(b, f.birth, 7);
     }
     put_le(b, c.position.after.size(), 2);
     b += c.position.after;
@@ -213,7 +218,7 @@ private:
     if (!r.uint(v, 4))
         return std::unexpected(E::truncated);
     c.prior_gaps = static_cast<std::uint32_t>(v);
-    if (!r.uint(c.position.root_dev, 8) || !r.uint(c.position.root_file_id, 8))
+    if (!r.uint(c.position.root_dev, 8) || !r.uint(c.position.root_file_id, 8) || !r.uint(c.position.root_birth, 7))
         return std::unexpected(E::truncated);
     std::uint64_t ndirs = 0;
     if (!r.uint(ndirs, 1))
@@ -222,7 +227,7 @@ private:
         Frame f;
         std::uint64_t len = 0;
         if (!r.uint(len, 2) || !r.text(f.name, static_cast<std::size_t>(len)) || !r.uint(f.dev, 8) ||
-            !r.uint(f.file_id, 8))
+            !r.uint(f.file_id, 8) || !r.uint(f.birth, 7))
             return std::unexpected(E::truncated);
         c.position.dirs.push_back(std::move(f));
     }
@@ -270,7 +275,7 @@ private:
         return false;
     const auto& p = previous.position;
     const auto& n = next.position;
-    if (identity_changed(p.root_dev, p.root_file_id, n.root_dev, n.root_file_id))
+    if (identity_changed(p.root_dev, p.root_file_id, n.root_dev, n.root_file_id, p.root_birth, n.root_birth))
         return false; // a known half changed or went back to unknown: that needs a generation step
     return walk_order(p, n) < 0;
 }

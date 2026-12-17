@@ -34,6 +34,9 @@ __declspec(allocate(".CRT$XCB")) [[maybe_unused]] static void(__cdecl* p_diag_in
 #include <csignal>
 #ifdef _WIN32
 #include <win_sc_handle.hpp> // shared yuzu::win SC_HANDLE RAII owner (#1822)
+#include <win_str.hpp>       // yuzu::win::from_wide (the session task's helper path)
+#include "session_bridge_win_rules.hpp" // service_sid
+#include "win_session_task.hpp"         // register_session_task / unregister_session_task
 #else
 #include <fcntl.h>  // O_CLOEXEC / O_NONBLOCK / FD_CLOEXEC on the shutdown self-pipe
 #include <unistd.h>
@@ -538,12 +541,24 @@ int main(int argc, char* argv[]) {
                  "telemetry). Deploy-time opt-out; not a server-side runtime toggle.")
         ->envname("YUZU_AGENT_DEX_DISABLE");
 
+    app.add_flag("--clock-offset-disable", cfg.clock_offset_disable,
+                 "Stop measuring this endpoint's clock offset against the heartbeat "
+                 "responder: compute nothing and send no yuzu.clock_* heartbeat tag. "
+                 "Deploy-time opt-out; not a server-side runtime toggle.")
+        ->envname("YUZU_AGENT_CLOCK_OFFSET_DISABLE");
+
     app.add_flag("--inventory-disable", cfg.inventory_disable,
                  "Disable the daily installed-software inventory sync (ADR-0016): collect "
                  "and push no installed-software inventory. Deploy-time opt-out for "
                  "jurisdictions / works-council agreements that require it off; not a "
                  "server-side runtime toggle.")
         ->envname("YUZU_AGENT_INVENTORY_DISABLE");
+
+    app.add_flag("--spark-fix-disable", cfg.spark_fix_disable,
+                 "Stop the Guardian Spark detection path from fixing: an enforce rule it "
+                 "detects is reported as drift and nothing is written. Rules run by the "
+                 "legacy guards are not affected. Boot-time only.")
+        ->envname("YUZU_AGENT_SPARK_FIX_DISABLE");
 
     app.add_flag("--spark-disable", cfg.spark_disable,
                  "Disable the SparkEngine detection engine (ADR-0021 Stage-2): it is never "
@@ -619,7 +634,7 @@ int main(int argc, char* argv[]) {
         // fails them, so an out-of-range env setting would be ignored without a word.
         ->envname("YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL");
 
-    // SLE (ADR-0024 Decision 11): how the software_licensing source records a
+    // SLE (ADR-3018 Decision 11): how the software_licensing source records a
     // detected per-user licence's local profile name. hash (default) = a
     // per-agent keyed pseudonym HMAC-SHA256(k_agent, profile)/16-hex; collect =
     // the raw profile name (opt-in); omit = no identifier (user_scope still marks
@@ -638,6 +653,16 @@ int main(int argc, char* argv[]) {
     bool service_mode = false;
     app.add_flag("--install-service", install_service, "Install as Windows service and exit");
     app.add_flag("--remove-service", remove_service, "Remove Windows service and exit");
+    // The scheduled task the agent starts in a signed-in user's session to run the user-session
+    // helper (yuzu-session-helper.exe, next to this program). The installer runs these beside
+    // --install-service / --remove-service.
+    bool register_session_task = false;
+    bool unregister_session_task = false;
+    app.add_flag("--register-session-task", register_session_task,
+                 "Register the scheduled task that starts the user-session helper (Windows) and "
+                 "exit");
+    app.add_flag("--unregister-session-task", unregister_session_task,
+                 "Remove the user-session helper's scheduled task (Windows) and exit");
     // Internal marker set by --install-service on the service binPath (and by the
     // installer) so the process knows to run under the SCM instead of as a console
     // program. Hidden from --help via the empty group; not meant for interactive use.
@@ -707,6 +732,54 @@ int main(int argc, char* argv[]) {
     }
 
 #ifdef _WIN32
+    if (register_session_task || unregister_session_task) {
+        namespace session_task = yuzu::agent::win;
+        if (register_session_task && unregister_session_task) {
+            std::cerr << "--register-session-task and --unregister-session-task cannot be used "
+                         "together\n";
+            return EXIT_FAILURE;
+        }
+        session_task::SessionTaskResult result;
+        if (register_session_task) {
+            wchar_t exe_path[MAX_PATH];
+            const DWORD exe_path_len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+            if (exe_path_len == 0 || exe_path_len == MAX_PATH) {
+                std::cerr << "Failed to resolve the agent's own executable path\n";
+                return EXIT_FAILURE;
+            }
+            const std::filesystem::path helper =
+                std::filesystem::path{exe_path}.parent_path() / L"yuzu-session-helper.exe";
+            std::error_code ec;
+            if (!std::filesystem::exists(helper, ec)) {
+                std::cerr << "yuzu-session-helper.exe not found next to the agent\n";
+                return EXIT_FAILURE;
+            }
+            const std::string sid = yuzu::agent::service_sid(
+                yuzu::win::from_wide(yuzu::agent::win::kServiceName));
+            if (sid.empty()) {
+                std::cerr << "Failed to derive the service's security identifier\n";
+                return EXIT_FAILURE;
+            }
+            result = session_task::register_session_task(
+                yuzu::win::from_wide(helper.c_str()), sid,
+                session_task::kSessionTaskRegisterDeadline);
+        } else {
+            result = session_task::unregister_session_task(
+                session_task::kSessionTaskRegisterDeadline);
+        }
+        if (result.status == yuzu::agent::BoundedStatus::Completed && result.hresult >= 0) {
+            std::cout << (register_session_task ? "Session helper task registered\n"
+                                                : "Session helper task removed\n");
+            return EXIT_SUCCESS;
+        }
+        std::cerr << "Failed to " << (register_session_task ? "register" : "remove")
+                  << " the session helper task ("
+                  << (result.status == yuzu::agent::BoundedStatus::Completed
+                          ? std::format("hresult 0x{:08x}", static_cast<std::uint32_t>(result.hresult))
+                          : std::string{yuzu::agent::bounded_cause(result.status)})
+                  << ")\n";
+        return EXIT_FAILURE;
+    }
     if (install_service || remove_service) {
         yuzu::win::ScHandle scm;
         scm.reset(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS));
@@ -914,7 +987,7 @@ int main(int argc, char* argv[]) {
                  "exec'd child processes do not inherit them",
                  *effective_caps);
 #endif
-    // SLE (ADR-0024 D11): echo the effective user_ref mode ONCE at startup — the
+    // SLE (ADR-3018 D11): echo the effective user_ref mode ONCE at startup — the
     // per-agent HMAC key (k_agent) is NEVER logged (roadmap R16), only the mode.
     spdlog::info("software_licensing user_ref mode: {}", cfg.license_scan_user_ref);
     spdlog::info("outbound destination guard: loopback destinations {}",

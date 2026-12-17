@@ -17,6 +17,7 @@
 #include <optional>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -59,36 +60,56 @@ std::optional<nlohmann::json> json_path(const nlohmann::json& root, std::string_
     return std::optional<nlohmann::json>{*current};
 }
 
-/// Split a version string on '.' and collect numeric segments.
-std::vector<int64_t> parse_version_segments(std::string_view ver) {
-    std::vector<int64_t> segments;
-    while (!ver.empty()) {
+/// Split a version string on '.' into segments. Segment text is agent-supplied, so a version is
+/// comparable only when every segment is a non-empty run of ASCII digits (no sign, no suffix).
+/// Decision: a value that is not comparable makes version_gte AND version_lte both false (fail
+/// closed); it is never read as 0 or as its numeric prefix. Digit segments of any length are
+/// compared as exact digit strings, so an oversized segment cannot wrap or collapse to 0.
+/// This comparator is deliberately strict (digits and '.' only; a hyphen or plus suffix is not
+/// comparable), unlike the agent-side comparators and nvd_db's, and it is a private comparator
+/// (ADR-0075 row 78).
+std::optional<std::vector<std::string_view>> parse_version_segments(std::string_view ver) {
+    std::vector<std::string_view> segments;
+    for (;;) {
         auto dot = ver.find('.');
         auto part = ver.substr(0, dot);
-        int64_t num = 0;
-        [[maybe_unused]] auto [ptr, ec] = std::from_chars(part.data(), part.data() + part.size(), num);
-        if (ec != std::errc{}) {
-            num = 0;
+        if (part.empty()) return std::nullopt;
+        for (char c : part) {
+            if (c < '0' || c > '9') return std::nullopt;
         }
-        segments.push_back(num);
-        ver = (dot == std::string_view::npos) ? std::string_view{} : ver.substr(dot + 1);
+        segments.push_back(part);
+        if (dot == std::string_view::npos) break;
+        ver = ver.substr(dot + 1);
     }
     return segments;
 }
 
-/// Compare two version strings lexicographically by numeric segments.
-/// Returns <0 if a < b, 0 if equal, >0 if a > b.
-int compare_versions(std::string_view a, std::string_view b) {
+/// Compare two all-digit segments as exact numbers: strip leading zeros, then length, then bytes.
+int compare_digit_segments(std::string_view a, std::string_view b) {
+    auto strip = [](std::string_view s) {
+        auto nz = s.find_first_not_of('0');
+        return nz == std::string_view::npos ? std::string_view{} : s.substr(nz);
+    };
+    a = strip(a);
+    b = strip(b);
+    if (a.size() != b.size()) return a.size() < b.size() ? -1 : 1;
+    int c = a.compare(b);
+    return c < 0 ? -1 : (c > 0 ? 1 : 0);
+}
+
+/// Compare two version strings by numeric segments (missing trailing segments read as 0).
+/// Returns nullopt when either side is not comparable; otherwise <0 if a < b, 0 if equal, >0 if a > b.
+std::optional<int> compare_versions(std::string_view a, std::string_view b) {
     auto segs_a = parse_version_segments(a);
     auto segs_b = parse_version_segments(b);
+    if (!segs_a || !segs_b) return std::nullopt;
 
-    auto max_len = std::max(segs_a.size(), segs_b.size());
-    segs_a.resize(max_len, 0);
-    segs_b.resize(max_len, 0);
+    auto max_len = std::max(segs_a->size(), segs_b->size());
+    segs_a->resize(max_len, std::string_view{});
+    segs_b->resize(max_len, std::string_view{});
 
     for (std::size_t i = 0; i < max_len; ++i) {
-        if (segs_a[i] < segs_b[i]) return -1;
-        if (segs_a[i] > segs_b[i]) return 1;
+        if (int c = compare_digit_segments((*segs_a)[i], (*segs_b)[i]); c != 0) return c;
     }
     return 0;
 }
@@ -509,7 +530,7 @@ bool plain_decimal_out_of_range(const std::string& s) {
 
 /// Evaluate a single condition against parsed JSON data.
 bool eval_condition(const nlohmann::json& data, const InventoryCondition& cond,
-                    std::string& matched_value_out) {
+                    std::string& matched_value_out, bool* version_not_comparable = nullptr) {
     // "exists" checks presence and non-null
     if (cond.op == "exists") {
         auto val = json_path(data, cond.field);
@@ -536,8 +557,16 @@ bool eval_condition(const nlohmann::json& data, const InventoryCondition& cond,
     if (cond.op == "contains") return val_str.find(cond.value) != std::string::npos;
 
     // Version comparisons
-    if (cond.op == "version_gte") return compare_versions(val_str, cond.value) >= 0;
-    if (cond.op == "version_lte") return compare_versions(val_str, cond.value) <= 0;
+    if (cond.op == "version_gte" || cond.op == "version_lte") {
+        const auto cmp = compare_versions(val_str, cond.value);
+        if (!cmp) {
+            // Not comparable: fail closed for both operators, and say so, so the caller can tell
+            // "judged not a match" from "could not be judged" (#10161 review).
+            if (version_not_comparable) *version_not_comparable = true;
+            return false;
+        }
+        return cond.op == "version_gte" ? *cmp >= 0 : *cmp <= 0;
+    }
 
     const bool ordering_op =
         cond.op == ">" || cond.op == ">=" || cond.op == "<" || cond.op == "<=";
@@ -709,8 +738,12 @@ std::vector<InventoryEvalResult> evaluate_inventory(
     const InventoryEvalRequest& req,
     const std::vector<std::pair<std::string, std::string>>& records,
     std::size_t* excluded_by_depth,
-    std::size_t* excluded_by_parse_error) {
+    std::size_t* excluded_by_parse_error,
+    std::vector<std::string>* unjudged_agents) {
 
+    if (unjudged_agents) {
+        unjudged_agents->clear();
+    }
     // #4496: zero the out-param up front (including on the early returns
     // below) so a caller can never read a garbage/stale count.
     if (excluded_by_depth) {
@@ -739,6 +772,7 @@ std::vector<InventoryEvalResult> evaluate_inventory(
     // once, after the loop.
     std::size_t depth_excluded_total = 0;
     std::size_t parse_error_excluded_total = 0;
+    std::unordered_set<std::string> unjudged_seen; // dedupes unjudged_agents in O(1)
 
     for (const auto& [key, data_json] : records) {
         // Parse the composite key: "agent_id|plugin"
@@ -809,6 +843,7 @@ std::vector<InventoryEvalResult> evaluate_inventory(
 
         bool overall_match = combine_all;  // true for AND, false for OR
         std::string last_matched_value;
+        bool version_not_comparable = false; // a version condition could not judge this record
 
         for (const auto& cond : req.conditions) {
             // If condition specifies a plugin, skip records from other plugins
@@ -821,7 +856,7 @@ std::vector<InventoryEvalResult> evaluate_inventory(
             }
 
             std::string matched_value;
-            bool cond_result = eval_condition(data, cond, matched_value);
+            bool cond_result = eval_condition(data, cond, matched_value, &version_not_comparable);
 
             if (cond_result) {
                 last_matched_value = matched_value;
@@ -839,6 +874,14 @@ std::vector<InventoryEvalResult> evaluate_inventory(
                 }
             }
         }
+
+        // A record no condition matched, on which a version condition could not be judged, is
+        // unjudged, not a definitive non-member: a caller that materialises a set must not let
+        // it read as complete (a NOT over the set would otherwise reach the device). A record
+        // another condition matched definitively is never counted.
+        if (!overall_match && version_not_comparable && unjudged_agents &&
+            unjudged_seen.insert(record_agent_id).second)
+            unjudged_agents->push_back(record_agent_id);
 
         if (overall_match) {
             int64_t collected_at = 0;
@@ -882,6 +925,24 @@ std::vector<InventoryEvalResult> evaluate_inventory(
     }
 
     return results;
+}
+
+std::size_t unjudged_by_version_count(const std::vector<std::string>& unjudged_agents,
+                                      const std::vector<InventoryEvalResult>& results,
+                                      const std::unordered_set<std::string>* parent_members) {
+    std::unordered_set<std::string> matched;
+    for (const auto& r : results)
+        if (r.match)
+            matched.insert(r.agent_id);
+    std::size_t n = 0;
+    for (const auto& a : unjudged_agents) {
+        if (matched.count(a))
+            continue; // another record of this device matched: it is a member
+        if (parent_members && !parent_members->count(a))
+            continue; // not in the parent: never in the set, so not missing from it
+        ++n;
+    }
+    return n;
 }
 
 } // namespace yuzu::server

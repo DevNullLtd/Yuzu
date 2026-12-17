@@ -170,6 +170,59 @@ TEST_CASE("record_owner_of: the stamp is the principal's username, empty for a k
     CHECK_FALSE(execution_owner_key(make_session("carol")).owns(record_owned_by(stamped)));
 }
 
+TEST_CASE("stamp_record_owner: writes the owner and nothing else, on the system caller too",
+          "[execution][owner_key][9163][9703]") {
+    // The shape `ServerImpl::derive_live_dispatch_caller` builds (the DEX perf panels and the device
+    // live cards): system-authorized, no principal. The stamp must add the owner and change no field
+    // that authorizes anything, so an operator session never becomes a principal on the caller.
+    DispatchCaller caller{.system = true};
+    stamp_record_owner(caller, make_session("mina"));
+    CHECK(caller.record_owner == "mina");
+    CHECK(caller.system);
+    CHECK(caller.principal.empty());
+    CHECK(caller.principal_role.empty());
+    CHECK_FALSE(caller.exec_visible.has_value());
+    CHECK_FALSE(caller.principal_is_admin);
+    CHECK_FALSE(caller.service_scoped);
+
+    // An elevated admin session still contributes only its username.
+    auto admin = make_session("root");
+    admin.role = auth::Role::admin;
+    DispatchCaller admin_caller{.system = true};
+    stamp_record_owner(admin_caller, admin);
+    CHECK(admin_caller.record_owner == "root");
+    CHECK(admin_caller.principal.empty());
+    CHECK_FALSE(admin_caller.principal_is_admin);
+
+    // A service-scoped session, an empty username and an unstorable name own nothing: ''.
+    auto svc = make_session("mina");
+    svc.token_scope_service = "A";
+    DispatchCaller svc_caller{.system = true};
+    stamp_record_owner(svc_caller, svc);
+    CHECK(svc_caller.record_owner.empty());
+    CHECK(svc_caller.system);
+    DispatchCaller anon_caller{.system = true};
+    stamp_record_owner(anon_caller, make_session(""));
+    CHECK(anon_caller.record_owner.empty());
+    DispatchCaller long_caller{.system = true};
+    stamp_record_owner(long_caller, make_session(std::string(256, 'a')));
+    CHECK(long_caller.record_owner.empty());
+
+    // It overwrites: a later stamp from an owner-less session clears a prior owner, so a reused
+    // caller object cannot carry the previous operator's key.
+    DispatchCaller reused{.system = true};
+    stamp_record_owner(reused, make_session("mina"));
+    stamp_record_owner(reused, make_session(""));
+    CHECK(reused.record_owner.empty());
+
+    // The stamp equals the adapter's own answer and round-trips through the read side.
+    DispatchCaller c2{};
+    stamp_record_owner(c2, make_session("mina"));
+    CHECK(c2.record_owner == record_owner_of(execution_owner_key(make_session("mina"))));
+    CHECK(execution_owner_key(make_session("mina")).owns(record_owned_by(c2.record_owner)));
+    CHECK_FALSE(execution_owner_key(make_session("carol")).owns(record_owned_by(c2.record_owner)));
+}
+
 TEST_CASE("record_owner_storable: strict UTF-8, no NUL, 1..255 bytes",
           "[execution][owner_key][9163]") {
     using namespace std::string_literals;
@@ -351,6 +404,35 @@ TEST_CASE("execution_visible (typed): an engaged scope admits on agent evidence 
     CHECK_FALSE(execution_visible(dispatched_by("mina"), {status_row("z1")}, scope, svc));
     // Engaged-empty scope with an empty key: visible to nobody.
     CHECK_FALSE(execution_visible(dispatched_by("mina"), {}, authz::deny_all(), svc));
+}
+
+TEST_CASE("execution_targets_visible: unrestricted, owner, status row, target row only, neither",
+          "[execution][owner_key][targets]") {
+    const auto bob = execution_owner_key(make_session("bob"));
+    const auto svc = execution_owner_key(service_scoped("mina", "A"));
+    const auto none_key = ExecutionOwnerKey{};
+    const auto scope = agents({"a1", "a2"});
+    const auto carol_run = dispatched_by("carol");
+
+    // Unrestricted: visible whatever the key and the target evidence say.
+    CHECK(execution_targets_visible(carol_run, {}, false, std::nullopt, none_key));
+    // Owner: a non-service caller sees its own run with no rows at all.
+    CHECK(execution_targets_visible(dispatched_by("bob"), {}, false, scope, bob));
+    // A visible status row admits.
+    CHECK(execution_targets_visible(carol_run, {status_row("a2")}, false, scope, svc));
+    // A visible target row alone admits: the never-reached device the route exists to list.
+    CHECK(execution_targets_visible(carol_run, {}, true, scope, bob));
+    CHECK(execution_targets_visible(carol_run, {}, true, scope, svc));
+    // Neither: refused, even with an out-of-scope status row.
+    CHECK_FALSE(execution_targets_visible(carol_run, {}, false, scope, bob));
+    CHECK_FALSE(execution_targets_visible(carol_run, {status_row("z1")}, false, scope, svc));
+    // A service-scoped key never admits through ownership of the minting account's own run.
+    CHECK_FALSE(execution_targets_visible(dispatched_by("mina"), {}, false, scope, svc));
+    // An empty key with nothing visible, over an engaged-empty scope: nobody.
+    CHECK_FALSE(execution_targets_visible(dispatched_by("mina"), {}, false, authz::deny_all(),
+                                          none_key));
+    // visible_target_exists is only meaningful under an engaged scope.
+    CHECK(execution_targets_visible(carol_run, {}, false, std::nullopt, svc));
 }
 
 TEST_CASE("admit_confined_mutation (typed): the zero-row window admits the dispatcher only, "

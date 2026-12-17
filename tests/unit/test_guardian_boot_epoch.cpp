@@ -41,6 +41,25 @@
 using namespace yuzu::agent;
 using Outcome = GuardianBootEpochClaim::Outcome;
 
+TEST_CASE("parse_guardian_decimal accepts only a whole unsigned decimal in uint64 range",
+          "[guardian][boot_epoch][parse]") {
+    using U = std::uint64_t;
+    CHECK(parse_guardian_decimal("5") == std::optional<U>{5});
+    CHECK(parse_guardian_decimal("007") == std::optional<U>{7});
+    CHECK(parse_guardian_decimal("18446744073709551615") ==
+          std::optional<U>{std::numeric_limits<U>::max()});
+    CHECK_FALSE(parse_guardian_decimal("18446744073709551616").has_value());
+    CHECK_FALSE(parse_guardian_decimal("").has_value());
+    CHECK_FALSE(parse_guardian_decimal("+5").has_value());
+    CHECK_FALSE(parse_guardian_decimal("-5").has_value());
+    CHECK_FALSE(parse_guardian_decimal(" 5").has_value());
+    CHECK_FALSE(parse_guardian_decimal("5 ").has_value());
+    CHECK_FALSE(parse_guardian_decimal("5abc").has_value());
+    CHECK_FALSE(parse_guardian_decimal(std::string("5\0", 2)).has_value());
+    CHECK_FALSE(parse_guardian_decimal(std::string("\0", 1)).has_value());
+    CHECK_FALSE(parse_guardian_decimal(std::string("\0005", 2)).has_value());
+}
+
 namespace {
 
 constexpr std::int64_t kNow = 1'790'000'000;

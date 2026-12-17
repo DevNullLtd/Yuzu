@@ -758,7 +758,7 @@ generated from the declaration.
 ## 8. Adding a capture source
 
 A **capture source** is a snapshot-and-diff observer (births/deaths of host
-state) — like `process`, `tcp`, `service`, `user`. ARP and DNS (ADR-0015) are the
+state) — like `process`, `tcp`, `service`, `user`. ARP and DNS (ADR-3016) are the
 worked example. Follow the **core capture-source pattern** below — do **not** copy
 the self-contained *tier* files (`echo_perf.*`, `echo_proc_perf.*`, `echo_netqual.*`),
 which are derived-metric samplers with their own headers and pure helpers, a

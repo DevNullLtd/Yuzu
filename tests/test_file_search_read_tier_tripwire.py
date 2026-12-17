@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tripwire: the stored rows of the file_search plugin stay in the EXISTING Forensics read tier.
+"""Tripwire: the stored rows of the file_search and interaction plugins stay in the EXISTING Forensics read tier.
 
 file_search is dispatched under FileRetrieval with AdminOrApproval (a Forensics row is single-target; a
 search must stay launchable at a group or the fleet), yet what it stores is withheld from every reader
@@ -9,13 +9,29 @@ failure-text sanitiser, the SQL exclusion, the tracker scrub, the result-set ref
 and the `response.forensics.read` audit row all apply with no edit: no second tier, no second permission
 check, no new audit verb. A unit test cannot see most of these rows go missing; this gate pins them.
 
+The interaction plugin is the second flagged plugin: it is dispatched under Infrastructure (a dialog or a
+survey must stay launchable at a group or the fleet), but every one of its seven rows carries the flag,
+because the tier is per plugin and what it stores (the text a user typed, the account that gave it) is
+personal data. Its fragment is pinned for the compile-time check that every row carries the flag, and for
+the two rows the owner ruled on: survey_result (a read) and survey_cancel (Infrastructure Write, no approval).
+
 Pinned over server/core/src (comments stripped): the enum and its ordinary default, the one derivation, the
 two catalogue defect rules and the four properties of EACH file_search row (the fragment holds exactly
-FILE_SEARCH_ROWS rows, and each states each property once); the tier flag named only in the
-enum, the derivation and the fragment; the plugin named by a string literal only in its fragment, the
+FILE_SEARCH_ROWS rows, and each states each property once), the row count and the two new rows of the
+interaction fragment; the tier flag named only in the enum, the derivation and the three
+fragments; the plugin named by a string literal only in its fragment, the
 enablement table and the action descriptions (a name-keyed special case, or a seed for the plugin in
 server.cpp, is a second path around the set); no second-tier or new-audit-verb spelling. The four
 `unrestricted_internal_consumer()` sites stay pinned, per site, by tests/test_response_store_read_tripwire.py.
+
+The job results reader (#9233) is pinned the same way: `job_match` is named by no server source but
+file_search_job_store.cpp, which holds exactly the four statements the file holds today (three of the answer
+writer, one the results SELECT); `read_results_page` is called at exactly one production site, an `->` call inside
+`FileSearchJobRunner::results`, and a `.` call anywhere fails; the runner's `results` is bound at exactly one
+site, `make_ports`; and the two functions keep their order of checks (the runner: audit sink, reader
+tri-state, lookup, store read, size trim, read row, the page returned only after its read row; the route:
+the wired check, gate, query, resolver once, port), so a refactor that reads a row before the Forensics
+answer, returns a page before its read row, or asks the resolver twice, fails here.
 
 GREP LIMIT: lexical; it cannot see a branch that never runs, a plugin name built at run time or one split
 across adjacent string literals (the unit tests assert the behaviour). `--selftest` deletes each required
@@ -37,11 +53,16 @@ SRC = os.path.join("server", "core", "src")
 CAP_HPP = os.path.join(SRC, "command_capability.hpp")
 SET_HPP = os.path.join(SRC, "forensics_plugin_set.hpp")
 FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_file_search.hpp")
+INTERACTION_FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_interaction.hpp")
 CERT_FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_certificates.hpp")
 FILTER_HPP = os.path.join(SRC, "response_tier_filter.hpp")
 ENABLEMENT = os.path.join(SRC, "enablement_units.hpp")
+STORE_CPP = os.path.join(SRC, "file_search_job_store.cpp")
+RUNNER_CPP = os.path.join(SRC, "file_search_job_runner.cpp")
+ROUTES_CPP = os.path.join(SRC, "file_search_job_routes.cpp")
+MCP_CPP = os.path.join(SRC, "mcp_file_search_job.cpp")
 DESCRIPTIONS = os.path.join(SRC, "agent_registry.cpp")
-HINT = (" (this gate pins where the file_search stored rows are read; if the rule was legitimately "
+HINT = (" (this gate pins where the file_search and interaction stored rows are read; if the rule was legitimately "
         "changed, update docs/authz-model.md section 4 and the routed-concerns Forensics-tier row first, "
         "then tests/test_file_search_read_tier_tripwire.py)")
 
@@ -77,12 +98,68 @@ REQUIRED: list[tuple[str, str, str, str]] = [
      "the dispatch securable stays FileRetrieval, so fleet and group targeting stay possible"),
     ("row-gate", FRAGMENT, ".execute_gate = ExecuteGate::AdminOrApproval,",
      "launching a search by a non-administrator needs an approval"),
+    ("interaction-rows", INTERACTION_FRAGMENT, "std::array<CommandCapability, 7> kPluginActionCatalogueInteraction",
+     "the interaction plugin has seven rows, all in this fragment: a new row is a deliberate change here"),
+    ("interaction-all-flagged", INTERACTION_FRAGMENT,
+     "static_assert(std::ranges::all_of(kPluginActionCatalogueInteraction, [](const CommandCapability& row) { "
+     "return row.stored_rows == StoredRowTier::ForensicsRead; }),",
+     "the tier is per plugin: one unflagged interaction row would put every other row's answers back at Response:Read"),
+    ("interaction-survey-result", INTERACTION_FRAGMENT,
+     '.action = "survey_result", .dispatch_class = DispatchClass::ReadOnly, .mutability = Mutability::None, '
+     '.securable = "Infrastructure", .operation = authz::Operation::Read, .risk_tier = authz::RiskTier::Medium, '
+     '.execute_gate = ExecuteGate::None, .stored_rows = StoredRowTier::ForensicsRead,',
+     "survey_result reads answers: a read on the dispatch securable, with the answers themselves behind Forensics:Read"),
+    ("interaction-survey-cancel", INTERACTION_FRAGMENT,
+     '.action = "survey_cancel", .dispatch_class = DispatchClass::Mutating, .mutability = Mutability::Irreversible, '
+     '.securable = "Infrastructure", .operation = authz::Operation::Write, .risk_tier = authz::RiskTier::Medium, '
+     '.execute_gate = ExecuteGate::None, .stored_rows = StoredRowTier::ForensicsRead,',
+     "owner ruling 2026-11-28: survey_cancel needs Infrastructure Write and no approval step"),
     ("cert-rule", CERT_FRAGMENT,
      "if (row.stored_rows != StoredRowTier::ForensicsRead) return false;",
      "the rule the assertion applies: every certificates row must carry the Forensics read flag"),
     ("cert-all-rows", CERT_FRAGMENT,
      "static_assert(all_rows_forensics_read(kPluginActionCatalogueCertificates),",
      "the tier is per plugin: one row without the flag would split the plugin across two tiers"),
+]
+
+# The job results reader: (id, file, snippet, expected count in that file, why). The count is over the
+# canonical text of that file, so a comment that mentions the snippet counts for nothing.
+COUNTS: list[tuple[str, str, str, int, str]] = [
+    ("job-match-statements", STORE_CPP, "file_search_job_store.job_match", 4,
+     "job_match is touched by the answer writer's three statements and the one results SELECT, and nothing else: "
+     "a new statement is a new reader or writer of Forensics-tier rows"),
+    ("job-match-results-select", STORE_CPP, "FROM dev LEFT JOIN file_search_job_store.job_match m ON m.job_id = $1", 1,
+     "the results SELECT reads job_match once, joined to the devices of one job"),
+]
+# Spellings counted across the whole tree: (id, snippet, the one file that holds it, why).
+ONE_SITE: list[tuple[str, str, str, str]] = [
+    ("results-reader-call", "->read_results_page(", RUNNER_CPP,
+     "FileSearchJobStore::read_results_page is called only by FileSearchJobRunner::results, after the Forensics answer"),
+    ("results-port-binding", "runner->results(", ROUTES_CPP,
+     "the runner's results is bound once, by make_ports: a second route or tool reaches it through that binding"),
+]
+# Statements that must keep this order inside one function: (id, file, start marker, end marker, snippets, why).
+ORDER: list[tuple[str, str, str, str, list[str], str]] = [
+    ("results-order-runner", RUNNER_CPP, "FileSearchJobRunner::results(", "FileSearchJobRunner::view(",
+     ["if (!d_.audit)", "if (!reader)", "reader->has_value()", "find_for(job_id, actor)", "->read_results_page(",
+      "results_fit(page.entries, job_id, request.page_bytes)", "d_.audit(row(kForensicsReadVerb", "return page;"],
+     "no row is read before the audit sink and the Forensics answer are judged, and no page is returned before its read row"),
+    ("results-order-route", ROUTES_CPP, "void handle_results(", "void handle_cancel(",
+     ["if (!wired(d) || !d.forensics_visibility_fn || !d.ports.results)", "admit(d, req, res, kResultsVerb",
+      "parse_results_query(", "d.forensics_visibility_fn(req)", "d.ports.results("],
+     "the unwired answer comes first, the gate runs before the query is read, the resolver is asked once and "
+     "after the query, and the port is last"),
+    ("results-order-mcp", MCP_CPP, "std::optional<Answer> results(", "std::optional<Answer> cancel(",
+     ["if (!wired(d, c) || !c.forensics || !d.ports.results)", "admit(c, rows, routes::kResultsVerb",
+      "parse_results_query(", "c.forensics()", "d.ports.results("],
+     "the same order on the MCP tool: unwired, gate, query, resolver, port"),
+]
+# Spellings counted inside one function (id, file, start marker, end marker, snippet, count, why).
+IN_FUNCTION: list[tuple[str, str, str, str, str, int, str]] = [
+    ("results-resolver-once", ROUTES_CPP, "void handle_results(", "void handle_cancel(",
+     "d.forensics_visibility_fn(req)", 1, "the resolver is asked once per request"),
+    ("results-mcp-resolver-once", MCP_CPP, "std::optional<Answer> results(", "std::optional<Answer> cancel(",
+     "c.forensics()", 1, "the resolver is asked once per tool call"),
 ]
 
 # A "row-" statement is required once in EACH catalogue row, not once in the fragment. A row is an
@@ -103,10 +180,12 @@ FORBIDDEN: list[tuple[str, str, str]] = [
      "stored file_search rows have no second read tier: they use the Forensics tier"),
     ("new-audit-verb", r"response\.restricted",
      "reads of stored file_search rows audit as response.forensics.read, never a verb of their own"),
+    ("results-reader-dot-call", r"\.read_results_page\(",
+     "read_results_page is called only by the runner's `->` call: a `.` call is a second reader of job_match"),
 ]
 
 # The files that may name the tier flag, and the files that may name the plugin by a string literal.
-TIER_FLAG_FILES = frozenset({CAP_HPP, SET_HPP, FRAGMENT, CERT_FRAGMENT})
+TIER_FLAG_FILES = frozenset({CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT})
 PLUGIN_NAME_FILES = frozenset({FRAGMENT, ENABLEMENT, DESCRIPTIONS})
 TIER_FLAG = re.compile(r"\bStoredRowTier\b|\bstored_rows\b")
 # A quote, or the raw-string opener `"(`, then the name, in any case: a SQL literal ('file_search' inside a
@@ -115,14 +194,15 @@ PLUGIN_NAME = re.compile(r'(?:["\']|"\()file_search\b', re.IGNORECASE)
 
 # A cheap raw-text prefilter: only a file that mentions one of these is canonicalised.
 _PREFILTER = re.compile(
-    r'file_search|StoredRowTier|stored_rows|response\.restricted|'
+    r'file_search|StoredRowTier|stored_rows|response\.restricted|job_match|read_results_page|->results\(|'
     r"TierVisibility|restricted_names|same_securable", re.IGNORECASE)
 _SRC_EXTS = (".cpp", ".hpp", ".h", ".cc")
 
 
 def load(root: str = REPO_ROOT) -> dict[str, str]:
     """{path relative to the repo: canonical text} for every file that matters to a check."""
-    wanted = {CAP_HPP, SET_HPP, FRAGMENT, CERT_FRAGMENT}
+    wanted = {CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT, STORE_CPP, RUNNER_CPP, ROUTES_CPP,
+              MCP_CPP}
     out: dict[str, str] = {}
     for dirpath, _dirs, files in os.walk(os.path.join(root, SRC)):
         for name in files:
@@ -135,6 +215,47 @@ def load(root: str = REPO_ROOT) -> dict[str, str]:
             if rel in wanted or _PREFILTER.search(raw):
                 out[rel] = canonical(raw)
     return out
+
+
+def _slice(text: str, start: str, end: str) -> str | None:
+    """The text from the first `start` to the next `end`, or None when either marker is missing."""
+    a = text.find(canonical(start).strip())
+    if a < 0:
+        return None
+    b = text.find(canonical(end).strip(), a)
+    return None if b < 0 else text[a:b]
+
+
+def reader_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
+    """The job results reader pins: where job_match is named, how many sites, in what order."""
+    found: list[tuple[str, str]] = []
+    for rid, path, snippet, n, why in COUNTS:
+        got = texts.get(path, "").count(canonical(snippet).strip())
+        if got != n:
+            found.append((rid, f"{path} holds `{snippet}` {got} time(s), expected {n}: {why}{HINT}"))
+    for path, text in sorted(texts.items()):
+        if path != STORE_CPP and re.search(r"\bjob_match\b", text):
+            found.append(("job-match-outside", f"{path} names job_match; only {STORE_CPP} may: its one reader is "
+                          f"FileSearchJobStore::read_results_page{HINT}"))
+    for rid, snippet, home, why in ONE_SITE:
+        needle = canonical(snippet).strip()
+        sites = {path: t.count(needle) for path, t in texts.items() if needle in t}
+        if sites != {home: 1}:
+            found.append((rid, f"`{snippet}` is spelled at {sites or 'no site'}, expected exactly once in {home}: "
+                          f"{why}{HINT}"))
+    for rid, path, start, end, snippet, n, why in IN_FUNCTION:
+        body = _slice(texts.get(path, ""), start, end)
+        got = -1 if body is None else body.count(canonical(snippet).strip())
+        if got != n:
+            found.append((rid, f"{path}: `{snippet}` appears {got} time(s) between `{start}` and `{end}`, "
+                          f"expected {n}: {why}{HINT}"))
+    for rid, path, start, end, snippets, why in ORDER:
+        body = _slice(texts.get(path, ""), start, end)
+        at = [-1 if body is None else body.find(canonical(x).strip()) for x in snippets]
+        if body is None or min(at) < 0 or at != sorted(at):
+            found.append((rid, f"{path}: the statements {snippets} are missing or out of order between "
+                          f"`{start}` and `{end}`: {why}{HINT}"))
+    return found
 
 
 def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
@@ -160,11 +281,11 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     for path, text in sorted(texts.items()):
         if path not in TIER_FLAG_FILES and TIER_FLAG.search(text):
             found.append(("tier-flag-outside", f"{path} names the stored-row tier flag; only the enum, the "
-                          f"derivation and the file_search and certificates fragments may{HINT}"))
+                          f"derivation and the file_search, interaction and certificates fragments may{HINT}"))
         if path not in PLUGIN_NAME_FILES and PLUGIN_NAME.search(text):
             found.append(("plugin-name-outside", f"{path} names the file_search plugin by a string literal; "
                           f"a name-keyed special case is a second path around the Forensics set{HINT}"))
-    return found
+    return found + reader_problems(texts)
 
 
 def selftest() -> int:
@@ -181,13 +302,13 @@ def selftest() -> int:
 
     base = load()
     expect(problems(base) == [], "the real tree must pass the gate: " + "; ".join(m for _, m in problems(base)))
-    expect(len(REQUIRED) >= 11, "the required-statement list must not shrink silently")
+    expect(len(REQUIRED) >= 15, "the required-statement list must not shrink silently")
 
     for rid, path, snippet, _why in REQUIRED:
         text = base.get(path, "")
         needle = canonical(snippet).strip()
         if needle not in text:
-            expect(False, f"{rid}: the statement no longer matches the real source (stale snippet)")
+            expect(False, f"{rid}: the statement does not match the real source (stale snippet)")
             continue
         if rid.startswith("row-"):
             for i, row in enumerate(catalogue_rows(text)):
@@ -214,7 +335,8 @@ def selftest() -> int:
            "row-*: an added row without the statements was NOT detected")
 
     for rid, pattern, _why in FORBIDDEN:
-        spelling = {"second-tier": "TierVisibility x;", "new-audit-verb": '"response.restricted.read"'}[rid]
+        spelling = {"second-tier": "TierVisibility x;", "new-audit-verb": '"response.restricted.read"',
+                    "results-reader-dot-call": "store.read_results_page(j, a, 1, 2);"}[rid]
         expect(rid in ids(dict(base, **{FILTER_HPP: base.get(FILTER_HPP, "") + canonical(spelling)})),
                f"{rid}: appending its spelling was NOT detected")
         expect(re.search(pattern, canonical("// " + spelling)) is None,
@@ -244,6 +366,56 @@ def selftest() -> int:
                f"plugin-name-outside: {what} in another file was NOT detected")
     expect("plugin-name-outside" not in ids(dict(base, **{outside: canonical("use(file_search);")})),
            "plugin-name-outside: a bare identifier must not count")
+
+    # The job results reader: a copy, a deletion and a reordering of each pinned statement.
+    outside_cpp = os.path.join(SRC, "file_search_job_api.hpp")
+    expect("job-match-outside" in ids(dict(base, **{outside_cpp: canonical('auto q = "SELECT * FROM job_match";')})),
+           "job-match-outside: job_match named in another file was NOT detected")
+    expect("job-match-outside" not in ids(dict(base, **{outside_cpp: canonical("// job_match in a comment\n")})),
+           "job-match-outside: a comment mention must not count")
+    expect("job-match-outside" not in ids(dict(base, **{outside_cpp: canonical('auto n = "job_match_row_bytes";')})),
+           "job-match-outside: a longer identifier must not count")
+    for rid, path, snippet, n, _why in COUNTS:
+        text = base.get(path, "")
+        needle = canonical(snippet).strip()
+        expect(text.count(needle) == n, f"{rid}: the statement does not match the real source (stale snippet)")
+        expect(rid in ids(dict(base, **{path: text + needle})), f"{rid}: an extra copy was NOT detected")
+        expect(rid in ids(dict(base, **{path: text.replace(needle, "", 1)})),
+               f"{rid}: deleting a copy was NOT detected")
+    stray = canonical('const auto s = "SELECT 1 FROM file_search_job_store.job_match";')
+    expect("job-match-statements" in ids(dict(base, **{STORE_CPP: base.get(STORE_CPP, "") + stray})),
+           "job-match-statements: a new statement in the store was NOT detected")
+    for rid, snippet, home, _why in ONE_SITE:
+        needle = canonical(snippet).strip()
+        expect(rid in ids(dict(base, **{outside_cpp: canonical(snippet + "x);")})),
+               f"{rid}: a second site was NOT detected")
+        expect(rid in ids(dict(base, **{home: base.get(home, "").replace(needle, "", 1)})),
+               f"{rid}: losing the one site was NOT detected")
+        expect(rid not in ids(dict(base, **{outside_cpp: canonical("// " + snippet + "x);\n")})),
+               f"{rid}: a comment mention must not count")
+    for rid, path, start, end, snippet, n, _why in IN_FUNCTION:
+        text = base.get(path, "")
+        body = _slice(text, start, end) or ""
+        needle = canonical(snippet).strip()
+        expect(body.count(needle) == n, f"{rid}: the statement does not match the real source (stale snippet)")
+        at = text.find(body)
+        expect(rid in ids(dict(base, **{path: text[:at] + body + needle + text[at + len(body):]})),
+               f"{rid}: a second ask was NOT detected")
+        expect(rid in ids(dict(base, **{path: text.replace(body, body.replace(needle, "", 1), 1)})),
+               f"{rid}: losing the ask was NOT detected")
+    for rid, path, start, end, snippets, _why in ORDER:
+        text = base.get(path, "")
+        body = _slice(text, start, end) or ""
+        at = text.find(body)
+        for x in snippets:
+            needle = canonical(x).strip()
+            expect(needle in body, f"{rid}: `{x}` does not match the real source (stale snippet)")
+            moved = body.replace(needle, "", 1) + needle  # the statement runs last instead of in its place
+            if x != snippets[-1]:
+                expect(rid in ids(dict(base, **{path: text[:at] + moved + text[at + len(body):]})),
+                       f"{rid}: moving `{x}` to the end was NOT detected")
+            expect(rid in ids(dict(base, **{path: text.replace(body, body.replace(needle, "", 1), 1)})),
+                   f"{rid}: deleting `{x}` was NOT detected")
 
     print(f"selftest: {len(failures)} failure(s)")
     return 1 if failures else 0

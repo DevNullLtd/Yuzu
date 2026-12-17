@@ -44,7 +44,7 @@ inline constexpr const char* kForensicsReadVerb = "response.forensics.read";
 /// Which surface served the rows. A closed set, spelled by `to_string`; it is server-chosen (never
 /// derived from the request), so it can never carry caller-influenced text.
 enum class ForensicsSurface : std::uint8_t {
-    kRest,           ///< REST v1 reads (responses, execution-scoped responses, export, visualization)
+    kRest,           ///< REST v1 reads (responses, execution-scoped responses, export, visualization, job results)
     kLegacy,         ///< the legacy /api/responses reads
     kMcp,            ///< the MCP response tools
     kDashboard,      ///< the dashboard results fragment
@@ -52,6 +52,7 @@ enum class ForensicsSurface : std::uint8_t {
     kExecutionsPage, ///< the Operate Executions page detail (`view=page`)
     kHardware,       ///< the hardware result poll
     kBundle,         ///< bundle collation (REST GET /bundles/{id}, MCP get_bundle_result)
+    kJob,            ///< the file search job tick's read of a slice's stored rows (no caller)
 };
 
 [[nodiscard]] constexpr std::string_view to_string(ForensicsSurface s) noexcept {
@@ -72,6 +73,8 @@ enum class ForensicsSurface : std::uint8_t {
         return "hardware";
     case ForensicsSurface::kBundle:
         return "bundle";
+    case ForensicsSurface::kJob:
+        return "job";
     }
     return "unknown"; // out-of-range value: a fixed token, never an unbounded one
 }

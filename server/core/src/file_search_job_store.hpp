@@ -20,9 +20,10 @@
 /// terminal job holds no admission capacity. Job status changes only in
 /// `advance_job` and `finish_job`.
 ///
-/// `job_match` holds Forensics-tier rows and has NO reader here: a read needs its
-/// own Forensics:Read gate. Failures are logged as SQLSTATE only, because a
-/// Postgres message can quote a row.
+/// `job_match` holds Forensics-tier rows. Its ONE reader is `read_results_page`, whose one caller
+/// is `FileSearchJobRunner::results` behind the read-time Forensics:Read gate; the store itself
+/// decides no authority. Failures are logged as SQLSTATE only, because a Postgres message can
+/// quote a row.
 ///
 /// Substrate contract (ADR-0008/0012): holds a `PgPool&`, runs its migration at
 /// construction on a pinned lease, schema-qualifies every runtime statement (the
@@ -99,6 +100,14 @@ public:
         std::optional<std::int64_t> canary_deadline_ms;
         std::int64_t deadline_at_ms{0};
         std::int64_t completed_at_ms{0}; ///< ignored at creation; set by `finish_job`
+        /// The approval ticket the job runs under, or empty for a job its administrator creator
+        /// runs on that role. An empty id means no approval: it is not a legal id. At most one job
+        /// holds a given non-empty id (`jobs_approval_idx`).
+        std::string approval_id;
+        /// SHA-256 (64 lowercase hex) of the job's sorted target ids, each followed by a newline
+        /// (`file_search_job::targets_digest_input`), kept so a fleet-sized id list need not be
+        /// stored twice or compared per tick. Empty only for a row written without one.
+        std::string targets_sha256;
     };
 
     struct DeviceRow {
@@ -117,6 +126,22 @@ public:
         std::int64_t dispatched_at_ms{0};
         std::int64_t updated_at_ms{0};
         int busy{0}; ///< consecutive `busy` answers
+    };
+
+    /// A job's device rows counted by state (the six values of the `job_device.state` CHECK).
+    struct DeviceCounts {
+        int pending{0};
+        int in_flight{0};
+        int done{0};
+        int capped{0};
+        int unknown{0};
+        int failed{0};
+    };
+
+    /// A job row and its device counts, read in one statement so both come from one snapshot.
+    struct JobView {
+        JobRow job;
+        DeviceCounts devices;
     };
 
     /// What one slice's answer does to its device.
@@ -140,6 +165,35 @@ public:
         bool failed{false};
     };
 
+    /// Where a page of `read_results_page` resumes: strictly after the match row `after_seq` of the
+    /// device `agent_id`, and after the device's own entry when `after_seq` is -1 (a device that
+    /// has no match row has one entry, and rows it gains later come after it).
+    struct ResultsCursor {
+        std::string agent_id;
+        int after_seq{-1};
+    };
+
+    /// One entry of a results page: a match row with its device's verdict, or a device that holds
+    /// no match row (`seq` -1, `row` empty). `reason` is cut to
+    /// `file_search_job::kResultsReasonChars` characters in SQL.
+    struct ResultsEntry {
+        std::string agent_id;
+        std::string state;
+        std::string reason;
+        std::string coverage;
+        int matches{0};
+        bool row_capped{false};
+        int seq{-1};
+        std::string row;
+    };
+
+    /// `entries` are in (agent_id, seq) order, at most the requested limit. `more` is true when an
+    /// entry after the last one exists, or the byte cap cut the page short.
+    struct ResultsPage {
+        std::vector<ResultsEntry> entries;
+        bool more{false};
+    };
+
     /// The leader epoch a claim is fenced on (`LeaderElector::epoch_fence_sql`).
     /// The default fences everything out. Tick-only: do not claim on an
     /// operator-synchronous path.
@@ -148,7 +202,9 @@ public:
         std::int64_t epoch{0};
     };
 
-    enum class CreateJobResult { created, confirmation_required, error };
+    /// `approval_used`: another job already holds `job.approval_id`. A guarded refusal, never a
+    /// degrade: nothing was written.
+    enum class CreateJobResult { created, confirmation_required, approval_used, error };
 
     /// Why an authoritative read, or a claim, could not answer. It is a distinct type from "no
     /// rows" so a caller that skips on an empty result cannot skip on a failure (ADR-0036,
@@ -170,7 +226,8 @@ public:
 
     /// Job + one `pending` device per id, in ONE transaction. `agent_ids` are
     /// non-empty and distinct, `canary_ids` a subset. More than
-    /// `file_search_job::kConfirmAbove` ids without `job.confirmed` writes nothing.
+    /// `file_search_job::kConfirmAbove` ids without `job.confirmed` writes nothing, and neither
+    /// does a non-empty `job.approval_id` that another job already holds (`approval_used`).
     [[nodiscard]] CreateJobResult create_job(const JobRow& job,
                                              const std::vector<std::string>& agent_ids,
                                              const std::vector<std::string>& canary_ids);
@@ -179,6 +236,42 @@ public:
     /// a store failure, not a miss.
     [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
     get_job_checked(const std::string& job_id, const std::string& created_by);
+
+    /// The job `created_by` made from the approval ticket `approval_id` (`jobs_approval_idx` makes
+    /// that at most one). Owner-scoped like `get_job_checked`: another creator's job reads as absent.
+    /// An empty `approval_id` is no approval and answers an engaged empty optional without a query:
+    /// the column holds '' for every job an administrator ran on that role. `std::unexpected` is a
+    /// store failure, not a miss.
+    [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
+    get_job_by_approval(const std::string& approval_id, const std::string& created_by);
+
+    /// Not scoped to an owner: for a caller that has already decided who may see any job (an
+    /// administrator). `std::unexpected` is a store failure; an engaged empty optional is no such
+    /// job.
+    [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
+    get_job(const std::string& job_id);
+
+    /// A job and its device counts by state, from ONE statement: `finish_job` moves the job and its
+    /// devices in one transaction, so a second read could pair an active status with the counts that
+    /// transaction wrote. Not scoped to an owner (the caller has decided who may read). A job with
+    /// no device rows reads all zero. `std::unexpected` is a store failure; an engaged empty
+    /// optional is no such job.
+    // ponytail: the count is O(devices of the job) per read; counters on the job row are the upgrade.
+    [[nodiscard]] std::expected<std::optional<JobView>, std::string>
+    get_job_view(const std::string& job_id);
+
+    /// The ONE reader of `job_match`: a keyset page of the job's devices joined to their match
+    /// rows, in (agent_id, seq) order, after `after` when it is set, at most `limit` entries
+    /// (clamped to 1..`file_search_job::kResultsMaxRows`), one statement so the page is one
+    /// snapshot. The stored row bytes of a page stop at `max_row_bytes`, so the server never loads
+    /// more than that; a cap below `file_search_job::kMaxMatchRowBytes` is raised to it, which the
+    /// row CHECK makes enough to keep the first entry. A cursor is a plain comparison: one naming a
+    /// device or row retention deleted still resumes. Not scoped to an owner and not gated: the
+    /// caller (`FileSearchJobRunner::results`) has decided who may read. `std::unexpected` is a
+    /// store failure counted on the read degrade metric, never an empty page.
+    [[nodiscard]] std::expected<ResultsPage, StoreReadError>
+    read_results_page(const std::string& job_id, const std::optional<ResultsCursor>& after,
+                      int limit, std::size_t max_row_bytes);
 
     /// Where a walk of the active jobs resumes: the last job it finished.
     struct ActiveCursor {
@@ -219,6 +312,10 @@ public:
 
     /// Devices in `in_flight` across all jobs; nullopt = the store could not be read.
     [[nodiscard]] std::optional<int> count_in_flight();
+
+    /// Jobs in `canary` or `running`: one count over the rows of `jobs_active_idx`. nullopt = the
+    /// store could not be read, which is NOT "no active jobs".
+    [[nodiscard]] std::optional<int> count_active();
 
     /// pending -> in_flight, once: only at `expected_slices`, while the job is
     /// active and the fence holds. Adds one to `slices` and returns the claimed
@@ -291,6 +388,12 @@ private:
     /// the store could not answer, and the degrade is counted.
     [[nodiscard]] std::optional<std::vector<DeviceRow>>
     read_devices(const char* op, const std::string& sql, const std::vector<std::string>& params);
+
+    /// The body of the single-job reads: one lease, one statement, the row mapping. `key_column` is a
+    /// literal column name of `jobs`, never caller text.
+    [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
+    read_one_job(const char* op, const char* key_column, const std::string& key,
+                 const std::string* created_by);
 
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};

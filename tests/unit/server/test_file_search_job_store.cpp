@@ -26,12 +26,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using yuzu::server::FileSearchJobStore;
@@ -227,6 +231,7 @@ TEST_CASE("FileSearchJobStore is not open on an unreachable database",
     CHECK_FALSE(store.is_open());
     CHECK(store.create_job(make_job("j"), {"a"}, {}) == CreateResult::error);
     CHECK_FALSE(store.get_job_checked("j", "alice").has_value()); // a fault, not a miss
+    CHECK_FALSE(store.get_job("j").has_value());
     const auto active = store.list_active();
     REQUIRE_FALSE(active.has_value()); // a fault, never "no jobs"
     CHECK(active.error() == FileSearchJobStore::StoreReadError::store_not_open);
@@ -235,6 +240,7 @@ TEST_CASE("FileSearchJobStore is not open on an unreachable database",
     CHECK_FALSE(store.list_trial_devices("j").has_value());
     CHECK_FALSE(store.all_devices_terminal("j").has_value()); // a fault, never "not terminal"
     CHECK_FALSE(store.count_in_flight().has_value());
+    CHECK_FALSE(store.count_active().has_value()); // a fault, never "no active jobs"
     const auto claimed = store.claim_for_dispatch("j", "a", 0, "e", 1, {});
     REQUIRE_FALSE(claimed.has_value()); // a fault, never "not claimed"
     CHECK(claimed.error() == FileSearchJobStore::StoreReadError::store_not_open);
@@ -267,8 +273,10 @@ TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason
     (void)store.list_trial_devices("j");
     (void)store.all_devices_terminal("j");
     (void)store.count_in_flight();
+    (void)store.count_active();
     (void)store.get_job_checked("j", "alice");
-    CHECK(reads("store_not_open") == 7.0);
+    (void)store.get_job("j");
+    CHECK(reads("store_not_open") == 9.0);
 
     (void)store.create_job(make_job("j"), {"a"}, {});
     (void)store.claim_for_dispatch("j", "a", 0, "e", 1, {});
@@ -387,7 +395,7 @@ TEST_CASE("FileSearchJobStore migration 2 adds the busy count and an unset trial
     JobPg fx;
     create(fx, "j1", {"a"});
     CHECK(fx.scalar("SELECT version FROM public.schema_meta "
-                    "WHERE store = 'file_search_job_store'") == "5");
+                    "WHERE store = 'file_search_job_store'") == "6");
     CHECK(fx.scalar("SELECT busy FROM file_search_job_store.job_device "
                     "WHERE job_id = 'j1'") == "0");
     CHECK(fx.scalar("SELECT is_nullable FROM information_schema.columns "
@@ -718,6 +726,214 @@ TEST_CASE("FileSearchJobStore: a device read that cannot run is nullopt and coun
     CHECK(all->size() == 2);
     CHECK(fx.store().count_in_flight() == 0);
     CHECK(query_errors() == 4.0);
+}
+
+TEST_CASE("FileSearchJobStore migration 6 keeps a job's approval id and target digest, and one "
+          "approval makes one job",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const std::string digest(64, 'a');
+    const auto approved = [&](const std::string& id, const std::string& approval) {
+        auto job = make_job(id);
+        job.status = "running";
+        job.approval_id = approval;
+        job.targets_sha256 = digest;
+        return job;
+    };
+    const auto degrades = [&] {
+        double n = 0;
+        for (const char* reason : {"store_not_open", "pool_acquire_timeout", "query_error"}) {
+            n += metrics
+                     .counter("yuzu_server_file_search_job_store_write_degrade_total",
+                              {{"reason", reason}})
+                     .value();
+            n += metrics
+                     .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                              {{"reason", reason}})
+                     .value();
+        }
+        return n;
+    };
+
+    // Both columns round-trip through create_job and every job read.
+    REQUIRE(fx.store().create_job(approved("j1", "ticket-1"), {"a", "b"}, {}) == CreateResult::created);
+    const auto scoped = fx.store().get_job_checked("j1", "alice");
+    REQUIRE(scoped.has_value());
+    REQUIRE(scoped->has_value());
+    CHECK((*scoped)->approval_id == "ticket-1");
+    CHECK((*scoped)->targets_sha256 == digest);
+    const auto any = fx.store().get_job("j1");
+    REQUIRE(any.has_value());
+    CHECK((*any)->approval_id == "ticket-1");
+    const auto active = fx.store().list_active();
+    REQUIRE(active.has_value());
+    REQUIRE(active->size() == 1);
+    CHECK(active->front().approval_id == "ticket-1");
+    CHECK(active->front().targets_sha256 == digest);
+
+    // The unique index exists, is unique and partial on a non-empty id.
+    const std::string index = fx.scalar(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'file_search_job_store' "
+        "AND indexname = 'jobs_approval_idx'");
+    CHECK(index.find("UNIQUE") != std::string::npos);
+    CHECK(index.find("(approval_id)") != std::string::npos);
+    CHECK(index.find("approval_id <> ''") != std::string::npos);
+
+    // A second job with the same approval id is refused by that index: nothing is written, and a
+    // guarded refusal is not a degrade.
+    const double before = degrades();
+    CHECK(fx.store().create_job(approved("j2", "ticket-1"), {"c"}, {}) == CreateResult::approval_used);
+    CHECK(job_rows(fx, "j2") == "0");
+    CHECK(device_rows(fx, "j2") == "0");
+    CHECK(count_of(fx, "jobs") == "1");
+    CHECK(degrades() == before);
+    // Another approval id stores; so does the same id nobody holds.
+    CHECK(fx.store().create_job(approved("j3", "ticket-3"), {"c"}, {}) == CreateResult::created);
+
+    // A repeated job id is still an error, never an approval refusal.
+    CHECK(fx.store().create_job(approved("j1", "ticket-9"), {"d"}, {}) == CreateResult::error);
+
+    // An empty approval id is no approval: any number of jobs hold it.
+    auto plain1 = make_job("p1");
+    auto plain2 = make_job("p2");
+    plain1.status = plain2.status = "running";
+    CHECK(fx.store().create_job(plain1, {"e"}, {}) == CreateResult::created);
+    CHECK(fx.store().create_job(plain2, {"f"}, {}) == CreateResult::created);
+    const auto read_plain = fx.store().get_job("p1");
+    REQUIRE(read_plain.has_value());
+    CHECK((*read_plain)->approval_id.empty());
+    CHECK((*read_plain)->targets_sha256.empty());
+}
+
+TEST_CASE("FileSearchJobStore: the unscoped job read sees any creator's job, an absent job is an "
+          "empty answer and a fault is unexpected",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    REQUIRE(fx.store().create_job(make_job("j1", "alice"), {"a"}, {}) == CreateResult::created);
+
+    // The owner-scoped read hides another creator's job; the unscoped read does not.
+    const auto scoped = fx.store().get_job_checked("j1", "bob");
+    REQUIRE(scoped.has_value());
+    CHECK_FALSE(scoped->has_value());
+    const auto any = fx.store().get_job("j1");
+    REQUIRE(any.has_value());
+    REQUIRE(any->has_value());
+    CHECK((*any)->created_by == "alice");
+    CHECK((*any)->job_id == "j1");
+    CHECK((*any)->status == "canary");
+
+    // No such job is an engaged empty answer, never a fault.
+    const auto absent = fx.store().get_job("nope");
+    REQUIRE(absent.has_value());
+    CHECK_FALSE(absent->has_value());
+
+    // A store that cannot answer is `unexpected` and counted, never "no such job".
+    const auto query_errors = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+    fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+    CHECK_FALSE(fx.store().get_job("j1").has_value());
+    CHECK(query_errors() == 1.0);
+    fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+    CHECK(fx.store().get_job("j1").has_value());
+    CHECK(query_errors() == 1.0);
+}
+
+TEST_CASE("FileSearchJobStore: count_active counts the canary and running jobs only, and a fault is "
+          "nullopt",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto query_errors = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+    CHECK(fx.store().count_active() == 0);
+
+    start_job(fx, "running-1", {"a"}, 1000);
+    start_job(fx, "running-2", {"a"}, 1001);
+    create(fx, "canary-1", {"a", "b", "c", "d", "e", "f"}); // make_job's default status is canary
+    REQUIRE(fx.scalar("SELECT status FROM file_search_job_store.jobs WHERE job_id = 'canary-1'") ==
+            "canary");
+    CHECK(fx.store().count_active() == 3);
+
+    end_job(fx, "running-2", 2000);
+    CHECK(fx.store().count_active() == 2);
+    REQUIRE(fx.store().finish_job("running-1", "running", "complete", "", 2001));
+    CHECK(fx.store().count_active() == 1);
+
+    fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+    CHECK_FALSE(fx.store().count_active().has_value());
+    CHECK(query_errors() == 1.0);
+    fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+    CHECK(fx.store().count_active() == 1);
+    CHECK(query_errors() == 1.0);
+}
+
+TEST_CASE("FileSearchJobStore: the job reads and count_active report a lease timeout as a "
+          "fault, each counted once",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto timeouts = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "pool_acquire_timeout"}})
+            .value();
+    };
+    // Waits on the pool's own saturated-acquire deadline, a bounded wait and not a poll.
+    auto lease1 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+    auto lease2 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+    auto lease3 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+    auto lease4 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+    REQUIRE((lease1 && lease2 && lease3 && lease4));
+
+    CHECK_FALSE(fx.store().get_job("j1").has_value());
+    CHECK(timeouts() == 1.0);
+    CHECK_FALSE(fx.store().count_active().has_value());
+    CHECK(timeouts() == 2.0);
+    // The two reads of the routes have a bounded acquire of their own. The approval id is not empty:
+    // an empty one answers before it asks for a lease.
+    CHECK_FALSE(fx.store().get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(timeouts() == 3.0);
+    CHECK_FALSE(fx.store().get_job_view("j1").has_value());
+    CHECK(timeouts() == 4.0);
+}
+
+TEST_CASE("FileSearchJobStore: the approval and view reads report a query the database cannot answer "
+          "as a fault, each counted once",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto query_errors = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+    create(fx, "j1", numbered("a", 3));
+
+    fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+    CHECK_FALSE(fx.store().get_job_view("j1").has_value());
+    CHECK(query_errors() == 1.0);
+    CHECK_FALSE(fx.store().get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(query_errors() == 2.0);
+    fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+    CHECK(fx.store().get_job_view("j1").has_value());
+    CHECK(fx.store().get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(query_errors() == 2.0);
 }
 
 TEST_CASE("FileSearchJobStore: the ready read is served by the pending index with no sort",
@@ -1182,4 +1398,514 @@ TEST_CASE("FileSearchJobStore: a finished job holds no admission capacity",
     for (const auto& agent : next)
         REQUIRE(claim(fx, "j2", agent, 0, "y-" + agent).has_value());
     CHECK(fx.store().count_in_flight() == 100);
+}
+
+TEST_CASE("FileSearchJobStore get_job_by_approval is owner-scoped and an empty id matches nothing",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto read_degrades = [&] {
+        double n = 0;
+        for (const char* reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
+            n += metrics
+                     .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                              {{"reason", reason}})
+                     .value();
+        return n;
+    };
+    auto approved = make_job("j1", "alice");
+    approved.status = "running";
+    approved.approval_id = "ticket-1";
+    REQUIRE(fx.store().create_job(approved, {"a"}, {}) == CreateResult::created);
+    // A job an administrator ran on that role stores no approval id.
+    auto plain = make_job("p1", "alice");
+    plain.status = "running";
+    REQUIRE(fx.store().create_job(plain, {"b"}, {}) == CreateResult::created);
+
+    const auto mine = fx.store().get_job_by_approval("ticket-1", "alice");
+    REQUIRE(mine.has_value());
+    REQUIRE(mine->has_value());
+    CHECK((*mine)->job_id == "j1");
+
+    const auto other = fx.store().get_job_by_approval("ticket-1", "bob");
+    REQUIRE(other.has_value());
+    CHECK_FALSE(other->has_value()); // another creator's job reads as absent
+    const auto unknown = fx.store().get_job_by_approval("ticket-2", "alice");
+    REQUIRE(unknown.has_value());
+    CHECK_FALSE(unknown->has_value());
+
+    // The empty id would match every plain job of the creator: it answers empty and asks nothing.
+    const auto none = fx.store().get_job_by_approval("", "alice");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(read_degrades() == 0.0); // a miss is never a degrade
+}
+
+TEST_CASE("FileSearchJobStore get_job_view reads the job and its six device counts together",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto agents = numbered("a", 6);
+    create(fx, "j1", agents);
+    const auto view = [&](const std::string& id) {
+        const auto v = fx.store().get_job_view(id);
+        REQUIRE(v.has_value());
+        REQUIRE(v->has_value());
+        return **v;
+    };
+    const auto sum = [](const FileSearchJobStore::DeviceCounts& d) {
+        return d.pending + d.in_flight + d.done + d.capped + d.unknown + d.failed;
+    };
+
+    const auto fresh = view("j1");
+    CHECK(fresh.job.job_id == "j1");
+    CHECK(fresh.job.status == "canary");
+    CHECK(fresh.devices.pending == 6);
+    CHECK(sum(fresh.devices) == 6);
+
+    // Five claims: one device stays pending, five are in flight.
+    for (std::size_t i = 0; i < 5; ++i)
+        REQUIRE(claim(fx, "j1", agents[i], 0, "x-" + agents[i]).has_value());
+    const auto claimed = view("j1");
+    CHECK(claimed.job.status == "canary");
+    CHECK(claimed.devices.pending == 1);
+    CHECK(claimed.devices.in_flight == 5);
+
+    // Four answers settle four of the six states; the fifth device stays in flight.
+    const auto settle_as = [&](std::size_t i, const std::string& state,
+                               const std::vector<std::string>& rows = {}) {
+        const auto& a = agents[i];
+        return fx.store().record_answer("j1", a, "x-" + a, answer(state), rows, 2000);
+    };
+    CHECK(settle_as(0, "done").applied);
+    CHECK(settle_as(1, "unknown").applied);
+    CHECK(settle_as(2, "failed").applied);
+    std::vector<std::string> too_many;
+    for (int i = 0; i <= FileSearchJobStore::kMaxMatchRows; ++i)
+        too_many.push_back("match|row" + std::to_string(i));
+    const auto capped = settle_as(3, "done", too_many);
+    REQUIRE(capped.applied);
+    REQUIRE(capped.state == "capped");
+
+    const auto settled = view("j1");
+    CHECK(settled.devices.pending == 1);
+    CHECK(settled.devices.in_flight == 1);
+    CHECK(settled.devices.done == 1);
+    CHECK(settled.devices.capped == 1);
+    CHECK(settled.devices.unknown == 1);
+    CHECK(settled.devices.failed == 1);
+    CHECK(sum(settled.devices) == 6);
+
+    // finish_job moves the job and its devices in one transaction, and the one statement sees
+    // either both before it or both after it: an ended status with nothing pending or in flight.
+    REQUIRE(fx.store().finish_job("j1", "canary", "cancelled", "r", 9000));
+    const auto ended = view("j1");
+    CHECK(ended.job.status == "cancelled");
+    CHECK(ended.job.completed_at_ms == 9000);
+    CHECK(ended.devices.pending == 0);
+    CHECK(ended.devices.in_flight == 0);
+    CHECK(ended.devices.unknown == 3); // the answered one and the two the end swept
+    CHECK(ended.devices.done == 1);
+    CHECK(ended.devices.capped == 1);
+    CHECK(ended.devices.failed == 1);
+    CHECK(sum(ended.devices) == 6);
+}
+
+TEST_CASE("FileSearchJobStore get_job_view: a job with no device rows reads all zero and an unknown id "
+          "reads no job",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"a"});
+    REQUIRE(fx.store().finish_job("j1", "canary", "cancelled", "r", 5000));
+    fx.exec("DELETE FROM file_search_job_store.job_device WHERE job_id = 'j1'");
+
+    const auto empty = fx.store().get_job_view("j1");
+    REQUIRE(empty.has_value());
+    REQUIRE(empty->has_value());
+    const auto& d = (*empty)->devices;
+    CHECK(d.pending == 0);
+    CHECK(d.in_flight == 0);
+    CHECK(d.done == 0);
+    CHECK(d.capped == 0);
+    CHECK(d.unknown == 0);
+    CHECK(d.failed == 0);
+
+    const auto missing = fx.store().get_job_view("nope");
+    REQUIRE(missing.has_value());
+    CHECK_FALSE(missing->has_value());
+}
+
+TEST_CASE("FileSearchJobStore: the approval and view reads of a closed store fail and count "
+          "store_not_open",
+          "[pg][store][file_search_job]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nowhere connect_timeout=1", .size = 1}};
+    FileSearchJobStore store{pool};
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto not_open = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "store_not_open"}})
+            .value();
+    };
+    CHECK_FALSE(store.get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(not_open() == 1.0);
+    CHECK_FALSE(store.get_job_view("j").has_value());
+    CHECK(not_open() == 2.0);
+    // The empty id asks nothing, so a closed store has nothing to count for it.
+    const auto none = store.get_job_by_approval("", "alice");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(not_open() == 2.0);
+}
+
+// ---- read_results_page: the one reader of job_match ----
+
+namespace {
+
+using ResultsPage = FileSearchJobStore::ResultsPage;
+using ResultsCursor = FileSearchJobStore::ResultsCursor;
+/// (agent_id, seq) of each entry: -1 is a device with no match row.
+using EntryKeys = std::vector<std::pair<std::string, int>>;
+
+constexpr std::size_t kCapBytes = 4'194'304;
+
+/// `rows` distinct match rows of `size` bytes each, spelled from the agent and the index.
+std::vector<std::string> match_rows(const std::string& agent, int rows, std::size_t size = 0) {
+    std::vector<std::string> out;
+    for (int i = 0; i < rows; ++i) {
+        std::string row = "match|" + agent + "|" + std::to_string(i);
+        if (row.size() < size)
+            row.append(size - row.size(), 'x');
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+/// A running job over `agents`; the agent at index i holds `rows[i]` stored matches (0 = none, and
+/// the device stays pending). Returns the agents' (agent, seq) entry list in the order a read
+/// serves it.
+EntryKeys seed_results(JobPg& fx, const std::string& job_id, const std::vector<std::string>& agents,
+                       const std::vector<int>& rows, std::size_t row_size = 0) {
+    start_job(fx, job_id, agents, 1000);
+    EntryKeys expected;
+    for (std::size_t i = 0; i < agents.size(); ++i) {
+        if (rows[i] == 0) {
+            expected.emplace_back(agents[i], -1);
+            continue;
+        }
+        settle(fx, job_id, agents[i], 2000, match_rows(agents[i], rows[i], row_size));
+        for (int s = 0; s < rows[i]; ++s)
+            expected.emplace_back(agents[i], s);
+    }
+    return expected;
+}
+
+EntryKeys keys_of(const ResultsPage& page) {
+    EntryKeys out;
+    for (const auto& e : page.entries)
+        out.emplace_back(e.agent_id, e.seq);
+    return out;
+}
+
+/// Reads a job page by page, each page resumed after the last entry of the one before, to the page
+/// that says `more` is false. `pages` gets each page's size and `more`.
+EntryKeys walk_results(JobPg& fx, const std::string& job_id, int limit, std::size_t cap,
+                       std::vector<std::pair<std::size_t, bool>>* pages = nullptr) {
+    EntryKeys all;
+    std::optional<ResultsCursor> after;
+    for (int guard = 0; guard < 5000; ++guard) {
+        const auto page = fx.store().read_results_page(job_id, after, limit, cap);
+        REQUIRE(page.has_value());
+        const EntryKeys got = keys_of(*page);
+        all.insert(all.end(), got.begin(), got.end());
+        if (pages != nullptr)
+            pages->emplace_back(page->entries.size(), page->more);
+        if (!page->more)
+            return all;
+        REQUIRE_FALSE(page->entries.empty());
+        after = ResultsCursor{page->entries.back().agent_id, page->entries.back().seq};
+    }
+    FAIL("a results walk did not end");
+    return all;
+}
+
+} // namespace
+
+TEST_CASE("FileSearchJobStore read_results_page: a default page of 200 and a page of 1000, then the rest",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto small = numbered("a", 201);
+    seed_results(fx, "j200", small, std::vector<int>(small.size(), 0));
+    const auto first = fx.store().read_results_page("j200", std::nullopt, 200, kCapBytes);
+    REQUIRE(first.has_value());
+    CHECK(first->entries.size() == 200);
+    CHECK(first->more);
+    const auto second = fx.store().read_results_page(
+        "j200", ResultsCursor{first->entries.back().agent_id, first->entries.back().seq}, 200,
+        kCapBytes);
+    REQUIRE(second.has_value());
+    CHECK(second->entries.size() == 1);
+    CHECK_FALSE(second->more);
+
+    const auto large = numbered("b", 1001);
+    seed_results(fx, "j1000", large, std::vector<int>(large.size(), 0));
+    const auto big = fx.store().read_results_page("j1000", std::nullopt, 1000, kCapBytes);
+    REQUIRE(big.has_value());
+    CHECK(big->entries.size() == 1000);
+    CHECK(big->more);
+    const auto rest = fx.store().read_results_page(
+        "j1000", ResultsCursor{big->entries.back().agent_id, big->entries.back().seq}, 1000,
+        kCapBytes);
+    REQUIRE(rest.has_value());
+    CHECK(rest->entries.size() == 1);
+    CHECK_FALSE(rest->more);
+}
+
+TEST_CASE("FileSearchJobStore read_results_page: a resume after an exhausted device loses nothing",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    SECTION("three devices with no match row, one entry a page") {
+        const auto agents = numbered("a", 3);
+        const EntryKeys expected = seed_results(fx, "j1", agents, {0, 0, 0});
+        std::vector<std::pair<std::size_t, bool>> pages;
+        CHECK(walk_results(fx, "j1", 1, kCapBytes, &pages) == expected);
+        REQUIRE(pages.size() == 3);
+        CHECK(pages[0] == std::make_pair(std::size_t{1}, true));
+        CHECK(pages[1] == std::make_pair(std::size_t{1}, true));
+        CHECK(pages[2] == std::make_pair(std::size_t{1}, false));
+    }
+    SECTION("three devices with one match row each, one entry a page") {
+        const auto agents = numbered("a", 3);
+        const EntryKeys expected = seed_results(fx, "j1", agents, {1, 1, 1});
+        std::vector<std::pair<std::size_t, bool>> pages;
+        CHECK(walk_results(fx, "j1", 1, kCapBytes, &pages) == expected);
+        REQUIRE(pages.size() == 3);
+        CHECK(pages[0].second);
+        CHECK(pages[1].second);
+        CHECK_FALSE(pages[2].second);
+    }
+}
+
+TEST_CASE("FileSearchJobStore read_results_page: a walk to the end at every limit serves each entry once",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto agents = numbered("a", 7);
+    const EntryKeys expected = seed_results(fx, "j1", agents, {0, 1, 3, 0, 2, 0, 1});
+    REQUIRE(expected.size() == 10);
+    for (const int limit : {1, 2, 3, 200}) {
+        INFO("limit " << limit);
+        std::vector<std::pair<std::size_t, bool>> pages;
+        CHECK(walk_results(fx, "j1", limit, kCapBytes, &pages) == expected);
+        for (std::size_t i = 0; i + 1 < pages.size(); ++i)
+            CHECK(pages[i].second);
+        CHECK_FALSE(pages.back().second);
+    }
+}
+
+TEST_CASE("FileSearchJobStore read_results_page: the byte cap cuts a page and loses nothing",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto agents = numbered("a", 3);
+    const EntryKeys expected = seed_results(fx, "j1", agents, {10, 10, 10}, 190'000);
+    const auto first = fx.store().read_results_page("j1", std::nullopt, 1000, kCapBytes);
+    REQUIRE(first.has_value());
+    CHECK(first->entries.size() == 22);
+    CHECK(first->more);
+    const auto second = fx.store().read_results_page(
+        "j1", ResultsCursor{first->entries.back().agent_id, first->entries.back().seq}, 1000,
+        kCapBytes);
+    REQUIRE(second.has_value());
+    CHECK(second->entries.size() == 8);
+    CHECK_FALSE(second->more);
+    CHECK(walk_results(fx, "j1", 1000, kCapBytes) == expected);
+}
+
+TEST_CASE("FileSearchJobStore read_results_page: a byte cap below one row still serves the first entry",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto agents = numbered("a", 3);
+    // One 190,000-byte row each: with a cap of 1 the raised cap (one row's bound) fits the first
+    // row and not the second, so a page of any limit serves one entry and says there is more.
+    const EntryKeys expected = seed_results(fx, "j1", agents, {1, 1, 1}, 190'000);
+    const auto first = fx.store().read_results_page("j1", std::nullopt, 1000, 1);
+    REQUIRE(first.has_value());
+    CHECK(first->entries.size() == 1);
+    CHECK(first->more);
+    std::vector<std::pair<std::size_t, bool>> pages;
+    CHECK(walk_results(fx, "j1", 1000, 1, &pages) == expected);
+    REQUIRE(pages.size() == 3);
+    CHECK(pages[0] == std::make_pair(std::size_t{1}, true));
+    CHECK(pages[1] == std::make_pair(std::size_t{1}, true));
+    CHECK(pages[2] == std::make_pair(std::size_t{1}, false));
+}
+
+TEST_CASE("FileSearchJobStore read_results_page: an entry carries its device's verdict, once for a device "
+          "with no match row",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    start_job(fx, "j1", {"a", "b"}, 1000);
+    REQUIRE(claim(fx, "j1", "a", 0, "x-a").has_value());
+    REQUIRE(fx.store()
+                .record_answer("j1", "a", "x-a", {"failed", "", 0, 0, "partial", "root_not_found", 0},
+                               {}, 2000)
+                .applied);
+    settle(fx, "j1", "b", 2000, match_rows("b", 2));
+
+    const auto page = fx.store().read_results_page("j1", std::nullopt, 200, kCapBytes);
+    REQUIRE(page.has_value());
+    REQUIRE(page->entries.size() == 3);
+    CHECK(page->entries[0].agent_id == "a");
+    CHECK(page->entries[0].state == "failed");
+    CHECK(page->entries[0].reason == "root_not_found");
+    CHECK(page->entries[0].coverage == "partial");
+    CHECK(page->entries[0].seq == -1);
+    CHECK(page->entries[0].row.empty());
+    CHECK(page->entries[1].agent_id == "b");
+    CHECK(page->entries[1].state == "done");
+    CHECK(page->entries[1].matches == 2);
+    CHECK(page->entries[1].seq == 0);
+    CHECK(page->entries[1].row == "match|b|0");
+    CHECK(page->entries[2].seq == 1);
+    CHECK(page->entries[2].state == "done");
+}
+
+TEST_CASE("FileSearchJobStore read_results_page: a cursor resumes inside a device and past a deleted one",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto agents = numbered("a", 3);
+    seed_results(fx, "j1", agents, {8, 2, 2});
+
+    SECTION("mid-device resume returns the rows after the cursor with the same verdict") {
+        const auto page =
+            fx.store().read_results_page("j1", ResultsCursor{agents[0], 4}, 200, kCapBytes);
+        REQUIRE(page.has_value());
+        REQUIRE(page->entries.size() == 3 + 4);
+        for (int i = 0; i < 3; ++i) {
+            CHECK(page->entries[static_cast<std::size_t>(i)].agent_id == agents[0]);
+            CHECK(page->entries[static_cast<std::size_t>(i)].seq == 5 + i);
+            CHECK(page->entries[static_cast<std::size_t>(i)].state == "done");
+            CHECK(page->entries[static_cast<std::size_t>(i)].matches == 8);
+        }
+        CHECK(page->entries[3].agent_id == agents[1]);
+        CHECK(page->entries[3].seq == 0);
+    }
+    SECTION("a cursor naming a device deleted since resumes at the next agent id") {
+        fx.exec("DELETE FROM file_search_job_store.job_device WHERE job_id = 'j1' AND agent_id = '" +
+                agents[1] + "'");
+        const auto page =
+            fx.store().read_results_page("j1", ResultsCursor{agents[1], 0}, 200, kCapBytes);
+        REQUIRE(page.has_value());
+        REQUIRE(page->entries.size() == 2);
+        CHECK(page->entries[0].agent_id == agents[2]);
+        CHECK(page->entries[0].seq == 0);
+        CHECK_FALSE(page->more);
+    }
+    SECTION("a cursor at the last row of the last device is an empty page, not a fault") {
+        const auto page =
+            fx.store().read_results_page("j1", ResultsCursor{agents[2], 1}, 200, kCapBytes);
+        REQUIRE(page.has_value());
+        CHECK(page->entries.empty());
+        CHECK_FALSE(page->more);
+    }
+}
+
+TEST_CASE("FileSearchJobStore read_results_page: a long device reason is cut to 256 characters, and an "
+          "unknown job reads an empty page",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    REQUIRE(fx.scalar("SHOW server_encoding") == "UTF8");
+    start_job(fx, "j1", {"a"}, 1000);
+    REQUIRE(claim(fx, "j1", "a", 0, "x-a").has_value());
+    std::string reason;
+    for (int i = 0; i < 300; ++i)
+        reason += "\xC3\xA9"; // e acute: two bytes, one character
+    REQUIRE(fx.store()
+                .record_answer("j1", "a", "x-a", {"failed", "", 0, 0, "", reason, 0}, {}, 2000)
+                .applied);
+    const auto page = fx.store().read_results_page("j1", std::nullopt, 200, kCapBytes);
+    REQUIRE(page.has_value());
+    REQUIRE(page->entries.size() == 1);
+    CHECK(page->entries[0].reason.size() == 512);
+    CHECK(page->entries[0].reason.substr(0, 4) == "\xC3\xA9\xC3\xA9");
+
+    const auto none = fx.store().read_results_page("nope", std::nullopt, 200, kCapBytes);
+    REQUIRE(none.has_value());
+    CHECK(none->entries.empty());
+    CHECK_FALSE(none->more);
+}
+
+TEST_CASE("FileSearchJobStore read_results_page: a read that could not answer is a counted fault, never an "
+          "empty page",
+          "[pg][store][file_search_job]") {
+    SECTION("a closed store") {
+        PgPool pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nowhere connect_timeout=1", .size = 1}};
+        FileSearchJobStore store{pool};
+        yuzu::MetricsRegistry metrics;
+        store.set_metrics(&metrics);
+        const auto page = store.read_results_page("j", std::nullopt, 10, kCapBytes);
+        REQUIRE_FALSE(page.has_value());
+        CHECK(page.error() == FileSearchJobStore::StoreReadError::store_not_open);
+        CHECK(metrics
+                  .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                           {{"reason", "store_not_open"}})
+                  .value() == 1.0);
+    }
+    SECTION("an open store") {
+        JobPg fx;
+        yuzu::MetricsRegistry metrics;
+        fx.store().set_metrics(&metrics);
+        const auto reads = [&](const char* reason) {
+            return metrics
+                .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                         {{"reason", reason}})
+                .value();
+        };
+        const auto empty = fx.store().read_results_page("j", std::nullopt, 10, kCapBytes);
+        REQUIRE(empty.has_value());
+        CHECK(reads("store_not_open") + reads("pool_acquire_timeout") + reads("query_error") == 0.0);
+
+        {
+            auto lease1 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+            auto lease2 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+            auto lease3 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+            auto lease4 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+            REQUIRE((lease1 && lease2 && lease3 && lease4));
+            const auto held = fx.store().read_results_page("j", std::nullopt, 10, kCapBytes);
+            REQUIRE_FALSE(held.has_value());
+            CHECK(held.error() == FileSearchJobStore::StoreReadError::pool_acquire_timeout);
+            CHECK(reads("pool_acquire_timeout") == 1.0);
+        }
+
+        fx.exec("ALTER TABLE file_search_job_store.job_match RENAME TO job_match_moved");
+        const auto broken = fx.store().read_results_page("j", std::nullopt, 10, kCapBytes);
+        REQUIRE_FALSE(broken.has_value());
+        CHECK(broken.error() == FileSearchJobStore::StoreReadError::query_error);
+        CHECK(reads("query_error") == 1.0);
+    }
+}
+
+TEST_CASE("FileSearchJobStore read_results_page is one statement with the pinned candidate and entry limits",
+          "[file_search_job][store]") {
+#ifndef YUZU_SERVER_SRC_DIR
+#error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
+#endif
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "file_search_job_store.cpp",
+                     std::ios::binary);
+    REQUIRE(in.is_open());
+    const std::string source{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const std::string head = "FileSearchJobStore::read_results_page(";
+    const auto start = source.find(head);
+    REQUIRE(start != std::string::npos);
+    REQUIRE(source.find(head, start + head.size()) == std::string::npos); // one definition
+    const auto end = source.find("\n}\n", start); // a function ends at the first column-0 brace
+    REQUIRE(end != std::string::npos);
+    const std::string body = source.substr(start, end - start);
+    std::size_t statements = 0;
+    for (auto at = body.find("pg::exec_params("); at != std::string::npos;
+         at = body.find("pg::exec_params(", at + 1))
+        ++statements;
+    CHECK(statements == 1);
+    CHECK(body.find("LIMIT $4::int + 2") != std::string::npos); // device candidates
+    CHECK(body.find("LIMIT $4::int + 1") != std::string::npos); // entries
 }

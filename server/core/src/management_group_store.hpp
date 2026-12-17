@@ -146,7 +146,17 @@ public:
     /// lease timeout (`kReadTimeout`).
     [[nodiscard]] std::optional<std::vector<ManagementGroup>> list_groups_checked() const;
     std::vector<ManagementGroup> get_children(const std::string& parent_id) const;
-    std::expected<void, std::string> update_group(const ManagementGroup& group);
+    /// Write `group` over the stored row of the same id.
+    ///
+    /// `expected`, when given, is the row the caller read and built `group` from: the UPDATE then
+    /// lands only if the stored name, description, parent, membership type and scope expression
+    /// still equal it, and otherwise answers `kMgmtGroupModifiedSinceRead` with nothing written
+    /// (a missing row is still "group not found"). Without it the write is last-writer-wins. The
+    /// REST PUT and the MCP `update_management_group` tool read, merge and write, so a concurrent
+    /// partial update of the same group silently reverted the other change (#8952 B-up-2); both
+    /// pass `expected`. `updated_at` is not compared: it has one-second resolution.
+    std::expected<void, std::string> update_group(const ManagementGroup& group,
+                                                  const ManagementGroup* expected = nullptr);
     std::expected<void, std::string> delete_group(const std::string& id);
 
     /// Most passes the delete's subtree lock statement may take before the delete is refused.
@@ -493,30 +503,57 @@ public:
     // ── Group-scoped role assignments ────────────────────────────────────
     /// Refuses, in this order and before any database access: a closed store; an
     /// `engine` principal (scoped engine grants are not shipped); a role on the
-    /// store's one-entry deny-list (`ITServiceOwner`, matched EXACTLY, byte for
-    /// byte: a differently-cased or padded name is an ordinary custom role); then
+    /// store's deny-list (every seeded built-in role except `Operator` and `Viewer`:
+    /// `Administrator`, `PlatformEngineer`, `ApiTokenManager`, `ITServiceOwner`,
+    /// `Reviewer`, `ForensicsAnalyst`; matched on the name EXACTLY, byte for byte: a
+    /// differently-cased or padded name is an ordinary custom role); then
     /// `RbacStore::validate_assignment`. The deny-list refusal is a fixed message
     /// that never echoes the caller's value and is not a store fault. Every other
     /// role name is stored: this is not the delegation allowlist, so a caller
     /// that restricts which roles it hands out applies its own check first. Rows
     /// already stored are untouched by the refusal and stay removable through
-    /// `unassign_role`, which is deliberately unrestricted.
+    /// `unassign_role`, which is deliberately unrestricted. They also grant nothing, but a deny
+    /// on their role still applies (#7858): see `role_refused_at_group_scope`.
     std::expected<void, std::string> assign_role(const GroupRoleAssignment& assignment);
+    /// True when `role_name` is on the deny-list `assign_role` refuses from (exact bytes). A
+    /// stored row of such a role GRANTS nothing, but a deny on its role still applies: a caller
+    /// that turns `get_assignments_for_principal` rows into permissions asks this before it
+    /// counts an allow, and never uses it to drop a deny. Needs no open store.
+    [[nodiscard]] static bool role_refused_at_group_scope(std::string_view role_name) noexcept;
     /// Idempotent: a grant that is not held is a success. The value is true when a row was
     /// removed and false when none matched, so a caller can tell a removal from a no-op.
     std::expected<bool, std::string> unassign_role(const std::string& group_id,
                                                    const std::string& principal_type,
                                                    const std::string& principal_id,
                                                    const std::string& role_name);
+    /// LISTING read: every row of the group, INCLUDING a row of a role `assign_role` refuses (one
+    /// written straight to the database). It is never filtered, so such a row stays
+    /// visible to the role routes, the access review export and the group delete's audit rows, and
+    /// stays removable. A row listed here is not therefore a live grant: such a row grants
+    /// nothing, though a deny on its role still applies. Do NOT add the authority filter to this
+    /// read.
+    /// FAIL-SOFT: a closed store, a pool timeout or a query error all read as an empty list. For
+    /// test fixtures only: a production caller outside the store is refused by the lexical test
+    /// (`tests/test_group_role_authority_filter_lexical.py`); call `get_group_roles_checked`.
     std::vector<GroupRoleAssignment> get_group_roles(const std::string& group_id) const;
+    /// The same LISTING read, FAIL-CLOSED: `unexpected(msg)` on a closed store, a pool-acquire
+    /// timeout or a query error, so a degraded store is never presented as "this group has no
+    /// roles". A value (possibly empty) is a genuine, fully-read result. Never filtered.
+    [[nodiscard]] std::expected<std::vector<GroupRoleAssignment>, std::string>
+    get_group_roles_checked(const std::string& group_id) const;
 
     /// Batched (ADR-0017 INV-10) role assignments applicable to a principal:
     /// every `GroupRoleAssignment` whose principal is the user directly
     /// (`principal_type='user' AND principal_id=user`) OR one of the user's
     /// RBAC groups (`principal_type='group' AND principal_id IN rbac_groups`).
-    /// Fail-closed (ADR-0017 INV-1/INV-5): `unexpected(msg)` on a closed store,
-    /// pool-acquire timeout, or a query error, so a read failure denies rather
-    /// than silently narrowing to nothing — which, for a principal carrying a
+    /// NOT filtered (#7858): a row whose role `assign_role` refuses at group scope (a built-in
+    /// role other than `Operator` and `Viewer`) IS returned, because a deny on its role still
+    /// applies. The row grants nothing: it is the one input of the scoped resolver
+    /// (`RbacStore::resolve_perm_groups`), which skips its allow by asking
+    /// `role_refused_at_group_scope`. A new caller must do the same before it treats a row as an
+    /// allow (the lexical test refuses an unclassified caller). Fail-closed (ADR-0017 INV-1/INV-5):
+    /// `unexpected(msg)` on a closed store, pool-acquire timeout, or a query error, so a read
+    /// failure denies rather than silently narrowing to nothing — which, for a principal carrying a
     /// DENY assignment, would fail OPEN (an unseen deny → an un-suppressed
     /// agent). A value (possibly empty) is a genuine, fully-read result.
     [[nodiscard]] std::expected<std::vector<GroupRoleAssignment>, std::string>
@@ -537,6 +574,11 @@ public:
     /// Which agents can a user see based on group-scoped role assignments?
     /// CONFINEMENT read (ADR-0042): `nullopt` on degrade → the caller shows no
     /// agents (fail-closed).
+    ///
+    /// AUTHORITY read (#7858): a row whose role `assign_role` refuses at group scope (a built-in
+    /// role other than `Operator` and `Viewer`) gives its holder NO visibility here; only rows of
+    /// other roles count. This read is allow-only, so filtering it drops no deny. An
+    /// engaged-and-empty answer is a genuine "sees nothing", distinct from `nullopt`.
     ///
     /// PRECONDITION: the caller must have already authenticated the session.
     /// When RBAC enforcement is globally DISABLED (probe reports off), returns

@@ -8,6 +8,7 @@
 #include <functional>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -356,6 +357,31 @@ build_operator_push(const std::vector<GuaranteedStateRuleRow>& rules, std::strin
                     const std::function<bool(const std::string& scope_expr)>& in_scope,
                     bool full_sync, std::uint64_t generation, bool emit_verdicts,
                     ::yuzu::MetricsRegistry* metrics);
+
+/// Bucket bounds of `yuzu_guardian_push_bytes` (16 KiB to the 4 MiB transport edge, with the
+/// 3.5 MiB send limit and its 3 MiB approach in between). One definition: the serializer observes
+/// into it and `server.cpp` creates the family with it at boot, so the series exists from the
+/// first scrape.
+inline const std::vector<double>& push_bytes_buckets() {
+    static const std::vector<double> kBuckets{16384,   65536,   262144,  524288,  1048576,
+                                              2097152, 3145728, 3670016, 4194304};
+    return kBuckets;
+}
+
+// Serialize a built push for the wire, or refuse to: nullopt when the serialized message is larger
+// than `max_bytes` (production: `kGuardianPushMaxBytes`, guardian_types.hpp), in which case NOTHING
+// is sent. Never truncates: a full_sync push means "a rule not listed is removed", so a narrowed
+// one would disarm the rules it dropped; the agent instead keeps the rules it already has until the
+// rule set fits again (docs/user-manual/guaranteed-state.md, "Push size"). Every call observes the
+// real size in `yuzu_guardian_push_bytes`; a refusal also counts
+// `yuzu_guardian_push_refused_total{reason="too_large"}`. Every production send of a
+// `GuaranteedStatePush` goes through this one function, so no writer can skip the check. Pinned
+// (best effort, lexical) by the two tripwire cases in
+// tests/unit/server/test_guaranteed_state_store.cpp: both send sites call it, and no other source
+// file that handles a push serializes one directly.
+[[nodiscard]] std::optional<std::string>
+serialize_push_bounded(const ::yuzu::guardian::v1::GuaranteedStatePush& push,
+                       std::size_t max_bytes, ::yuzu::MetricsRegistry* metrics);
 
 // The closed value set of the `reason` label on yuzu_server_guardian_pushes_dispatched_total.
 // A new value is added here (and so pre-seeded to 0 at boot), never as an ad-hoc literal.

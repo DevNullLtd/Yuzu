@@ -22,6 +22,8 @@
 #include "policy_admin_routes.hpp"
 #include "policy_evaluator.hpp"
 #include "policy_store.hpp"
+#include "instruction_authority.hpp"
+#include "test_forensics_tier_fixture.hpp"
 #include "test_mgmt_group_pg_helper.hpp"
 #include "test_route_sink.hpp"
 
@@ -93,6 +95,11 @@ struct PolicyAdminHarness {
                 a.plugin = "test";
                 a.action = "pair";
                 return a;
+            });
+        // #9402: the default admits every principal to bind a fragment; the binding tests replace it.
+        routes.set_policy_binding_refusal_fn(
+            [](const httplib::Request&, const std::string&) -> std::optional<InstructionAuthority> {
+                return std::nullopt;
             });
     }
 };
@@ -634,6 +641,10 @@ struct RefusalRoutes {
                 a.plugin = (*def)->plugin;
                 a.action = (*def)->action;
                 return a;
+            });
+        routes.set_policy_binding_refusal_fn(
+            [](const httplib::Request&, const std::string&) -> std::optional<InstructionAuthority> {
+                return std::nullopt;
             });
         // The operator of these tests sees every device (an admin with RBAC off); a test of
         // visibility replaces this.
@@ -1895,6 +1906,272 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (D4): a caller the authorise
     CHECK(stored_snapshot(r, fid).empty());
 }
 
+// ── #9402: a check on a Forensics-tier action needs the global Forensics:Read permission. The
+// authoriser here is the PRODUCTION decision over a fake resolver, so the refusal each route sees is
+// the one the real closure returns.
+namespace {
+
+InstructionAuthority forensics_authority(ForensicsVisibility answer) {
+    const auto refusal = restricted_verdict_refusal(&yuzu::server::test::forensics_plugin_set(),
+                                                    "certificates", "discover",
+                                                    [&] { return answer; });
+    if (refusal)
+        return *refusal;
+    InstructionAuthority a;
+    a.ok = true;
+    a.status = 200;
+    a.plugin = "certificates";
+    a.action = "discover";
+    return a;
+}
+
+const ForensicsVisibility kForensicsDenied{authz::deny_all()};
+const ForensicsVisibility kForensicsUnavailable{std::unexpected(ForensicsUnknown::RbacUnavailable)};
+
+} // namespace
+
+TEST_CASE("POST /api/policy-fragments (#9402): a caller without Forensics:Read is refused 403, audited with "
+          "the reason, and nothing is stored",
+          "[compliance][admin][pg][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return forensics_authority(kForensicsDenied);
+    });
+
+    auto res = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.audit_calls.back().result == "denied");
+    CHECK(last_audit_has(h, "reason=instruction_not_authorized"));
+    CHECK(last_audit_has(h, "dispatch_reason=forensics_read_required"));
+    CHECK(stored_fragment_count(store) == 0);
+}
+
+TEST_CASE("POST /api/policy-fragments (#9402): a Forensics:Read answer that could not be had is a retryable "
+          "503, audited as an error",
+          "[compliance][admin][pg][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return forensics_authority(kForensicsUnavailable);
+    });
+
+    auto res = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("retry_after_ms") != std::string::npos);
+    CHECK(h.audit_calls.back().result == "error");
+    CHECK(last_audit_has(h, "reason=authorization_unavailable"));
+    CHECK(stored_fragment_count(store) == 0);
+}
+
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (#9402): the same Forensics:Read refusals, nothing stored",
+          "[pg][policy][admin][snapshot][reapprove]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("i.status", "echo", "status");
+    const auto [fid, pid] = legacy_fragment_and_policy(r, db.dsn(), check);
+
+    r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return forensics_authority(kForensicsDenied);
+    });
+    CHECK(reapprove_status(r, fid) == 403);
+    {
+        const auto* audit = reapprove_audit(r);
+        REQUIRE(audit != nullptr);
+        CHECK(audit->result == "denied");
+        CHECK(audit->detail.find("dispatch_reason=forensics_read_required") != std::string::npos);
+    }
+    CHECK(stored_snapshot(r, fid).empty());
+
+    r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return forensics_authority(kForensicsUnavailable);
+    });
+    CHECK(reapprove_status(r, fid) == 503);
+    {
+        const auto* audit = reapprove_audit(r);
+        REQUIRE(audit != nullptr);
+        CHECK(audit->result == "error");
+        CHECK(audit->detail.find("reason=authorization_unavailable") != std::string::npos);
+    }
+    CHECK(stored_snapshot(r, fid).empty());
+}
+
+// ── #9402: creating a policy on a fragment that checks a restricted action ─────────────────────────
+namespace {
+
+constexpr const char* kRestrictedSnapshot =
+    R"({"get_service_status":{"plugin":"certificates","action":"discover"}})";
+constexpr const char* kOrdinarySnapshot =
+    R"({"get_service_status":{"plugin":"shellexec","action":"run"}})";
+
+// A policy document that uses `fragment_id`.
+std::string policy_on(const std::string& fragment_id) {
+    return "apiVersion: yuzu.io/v1alpha1\nkind: Policy\ndisplayName: Binding Policy\n"
+           "fragment: " +
+           fragment_id + "\nscope:\n  selector:\n    platform: LiNuX\n";
+}
+
+size_t stored_policy_count(PolicyStore& store) {
+    auto pols = store.query_policies();
+    REQUIRE(pols.has_value());
+    return pols->size();
+}
+
+} // namespace
+
+TEST_CASE("POST /api/policies (#9402): a 403 binding refusal stores no policy and audits the reason",
+          "[compliance][admin][pg][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    auto frag = store.create_fragment(kFragmentYaml, kRestrictedSnapshot, "test-approver");
+    REQUIRE(frag.has_value());
+    PolicyAdminHarness h{&store};
+    std::string seen_snapshot;
+    h.routes.set_policy_binding_refusal_fn(
+        [&](const httplib::Request&, const std::string& pairs) -> std::optional<InstructionAuthority> {
+            seen_snapshot = pairs;
+            return forensics_authority(kForensicsDenied);
+        });
+
+    auto res = h.sink.Post("/api/policies", policy_on(*frag), "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(seen_snapshot == kRestrictedSnapshot); // the stored snapshot, verbatim
+    CHECK(stored_policy_count(store) == 0);
+    CHECK(h.audit_calls.back().action == "policy.create");
+    CHECK(h.audit_calls.back().result == "denied");
+    CHECK(last_audit_has(h, "reason=instruction_not_authorized"));
+    CHECK(last_audit_has(h, "dispatch_reason=forensics_read_required"));
+}
+
+TEST_CASE("POST /api/policies (#9402): a 503 binding refusal is a retryable error, audited, nothing stored",
+          "[compliance][admin][pg][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    auto frag = store.create_fragment(kFragmentYaml, kRestrictedSnapshot, "test-approver");
+    REQUIRE(frag.has_value());
+    PolicyAdminHarness h{&store};
+    h.routes.set_policy_binding_refusal_fn(
+        [](const httplib::Request&, const std::string&) -> std::optional<InstructionAuthority> {
+            return forensics_authority(kForensicsUnavailable);
+        });
+
+    auto res = h.sink.Post("/api/policies", policy_on(*frag), "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("retry_after_ms") != std::string::npos);
+    CHECK(h.audit_calls.back().result == "error");
+    CHECK(last_audit_has(h, "reason=authorization_unavailable"));
+    CHECK(stored_policy_count(store) == 0);
+}
+
+TEST_CASE("POST /api/policies (#9402): an unwired binding function refuses a fragment with a snapshot, "
+          "and a fragment with none is not asked",
+          "[compliance][admin][pg][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    auto with_snapshot = store.create_fragment(kFragmentYaml, kOrdinarySnapshot, "test-approver");
+    REQUIRE(with_snapshot.has_value());
+    PolicyAdminHarness h{&store};
+    h.routes.set_policy_binding_refusal_fn({});
+
+    auto res = h.sink.Post("/api/policies", policy_on(*with_snapshot), "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(h.audit_calls.back().result == "error");
+    CHECK(last_audit_has(h, "reason=authorize_unwired"));
+    CHECK(stored_policy_count(store) == 0);
+
+    // A fragment that names no instruction has no snapshot and nothing to ask.
+    auto no_snapshot = store.create_fragment("apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\n"
+                                             "displayName: No Instruction\n",
+                                             "", "test-approver");
+    REQUIRE(no_snapshot.has_value());
+    bool asked = false;
+    h.routes.set_policy_binding_refusal_fn(
+        [&](const httplib::Request&, const std::string&) -> std::optional<InstructionAuthority> {
+            asked = true;
+            return std::nullopt;
+        });
+    auto ok = h.sink.Post("/api/policies", policy_on(*no_snapshot), "text/plain");
+    REQUIRE(ok);
+    CHECK(ok->status == 201);
+    CHECK_FALSE(asked);
+}
+
+TEST_CASE("POST /api/policies (#9402): an unknown fragment is a 400 as the store words it, nothing is "
+          "stored and the binding function is not asked",
+          "[compliance][admin][pg][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    bool asked = false;
+    h.routes.set_policy_binding_refusal_fn(
+        [&](const httplib::Request&, const std::string&) -> std::optional<InstructionAuthority> {
+            asked = true;
+            return std::nullopt;
+        });
+
+    auto res = h.sink.Post("/api/policies", policy_on("no-such-fragment"), "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(nlohmann::json::parse(res->body)["error"] == "fragment 'no-such-fragment' not found");
+    CHECK_FALSE(asked);
+    CHECK(stored_policy_count(store) == 0);
+    CHECK(h.audit_calls.empty()); // a validation failure leaves no audit row
+}
+
+TEST_CASE("POST /api/policies (#9402): through the production decision, Denied is 403, Unknown is 503, the "
+          "global grant is 201, and an ordinary fragment is 201 under a Denied answer",
+          "[compliance][admin][pg][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    std::string other_name = kFragmentYaml; // fragment names are unique
+    other_name.replace(other_name.find("Admin Route Fragment"), 20, "Admin Route Fragment Two");
+    auto restricted = store.create_fragment(kFragmentYaml, kRestrictedSnapshot, "test-approver");
+    auto ordinary = store.create_fragment(other_name, kOrdinarySnapshot, "test-approver");
+    REQUIRE(restricted.has_value());
+    REQUIRE(ordinary.has_value());
+    PolicyAdminHarness h{&store};
+    ForensicsVisibility answer = kForensicsDenied;
+    h.routes.set_policy_binding_refusal_fn(
+        [&](const httplib::Request&, const std::string& pairs) {
+            return restricted_binding_refusal(&yuzu::server::test::forensics_plugin_set(), pairs,
+                                              [&] { return answer; });
+        });
+
+    const auto status_for = [&](const std::string& fragment_id) {
+        auto res = h.sink.Post("/api/policies", policy_on(fragment_id), "text/plain");
+        REQUIRE(res);
+        return res->status;
+    };
+    CHECK(status_for(*restricted) == 403);
+    answer = kForensicsUnavailable;
+    CHECK(status_for(*restricted) == 503);
+    answer = ForensicsVisibility{std::nullopt};
+    CHECK(status_for(*restricted) == 201);
+    answer = kForensicsDenied;
+    CHECK(status_for(*ordinary) == 201);
+}
+
 TEST_CASE("POST /api/policy-fragments/:id/reapprove (D4): the permission is Policy:Write, and a "
           "refusal by the gate stops everything",
           "[pg][policy][admin][snapshot][d4][reapprove]") {
@@ -2248,7 +2525,7 @@ TEST_CASE("classify_authority_refusal and dispatch_denial_is_outage: one mapping
     CHECK(dispatch_denial_is_outage(R::KillSwitched, false, true));
     CHECK_FALSE(dispatch_denial_is_outage(R::KillSwitched, true, false));
     for (const auto reason : {R::Unclassified, R::Ambiguous, R::AnonymousOperator, R::ApprovalRequired,
-                              R::SecretNotConfigured, R::SecretUnavailable})
+                              R::SecretNotConfigured, R::SecretUnavailable, R::SecretNotUtf8})
         CHECK_FALSE(dispatch_denial_is_outage(reason, true, true));
 }
 

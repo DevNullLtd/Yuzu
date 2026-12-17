@@ -9,8 +9,37 @@ The default package remains the loose-binary lane:
 bash deploy/packaging/macos/build-pkg.sh --bin-dir build-macos --version <version> --output dist
 ```
 
-The build fails unless `--bin-dir` holds both `yuzu-agent` and
-`libyuzu_agent_core.dylib`, because the agent links the shared core library.
+The build fails unless `--bin-dir` holds `yuzu-agent`, `libyuzu_agent_core.dylib`
+and `yuzu-session-helper`, because the agent links the shared core library and
+starts the helper for every call that needs the signed-in user.
+
+## The user-session helper
+
+The loose lane also delivers the per-user session helper and the LaunchAgent that
+defines its job (`docs/user-session-bridge.md` section 3.2):
+
+| File | Owner and mode | What it is |
+|---|---|---|
+| `/usr/local/bin/yuzu-session-helper` | root:wheel, 755 | The program launchd starts in a signed-in user's session. It takes no argument. |
+| `/Library/LaunchAgents/com.yuzu.session-helper.plist` | root:wheel, 644 | The job: `Label`, `ProgramArguments` (the helper), `LimitLoadToSessionType` `Aqua`, `ThrottleInterval` `1`. It has no `RunAtLoad` and no `KeepAlive`: launchd loads it in each graphical session and only the agent starts it. |
+
+`/Library/LaunchDaemons/com.yuzu.agent.plist` declares the Mach service
+`com.yuzu.agent.session-bridge`, which the helper dials. The helper's bytes are
+hash-checked with the agent's before the service is touched, both files are
+snapshotted, restored and removed with the agent's, and `/Library/LaunchAgents`
+is held to the same root-owned, not group- or world-writable bar as
+`/usr/local/bin` in the loose lane. The package does not load the job: the agent
+loads it on demand with `launchctl bootstrap`, and a restart of the agent ends
+every running helper. The bundle lane delivers no helper.
+
+**The peer identity.** The agent accepts a helper only when its code meets a
+code-signing requirement compiled into the build from the meson option
+`macos_session_peer_identity`. `release.yml` sets it to the notarization Team ID,
+signs the helper under the identifier `com.yuzu.session-helper` and proves the
+signature against the same requirement. A build with the option empty (the
+default) refuses every helper, so the four interaction actions answer
+`status|not_reachable` on macOS. A package built from such a build still
+installs; it reaches no user until the agent is built with the identity.
 
 Both lanes run root code from below `/usr/local`, a tree the package shares
 with other tools and never re-owns: plugins from `/usr/local/lib/yuzu`, and in
@@ -30,8 +59,8 @@ installation exactly as it was. Hosts this can stop:
 
 Making the directories root-owned does not undo what another account already
 wrote into them. The installer also refuses when any `yuzu-agent*`,
-`libyuzu_agent_core*`, `.yuzu-*` or `.libyuzu_agent_core*` entry in
-`/usr/local/bin`, or anything at any depth below `/usr/local/lib/yuzu/plugins`
+`libyuzu_agent_core*`, `yuzu-session-helper`, `.yuzu-*` or `.libyuzu_agent_core*` entry in
+`/usr/local/bin`, or the helper's LaunchAgent plist or its incoming name in `/Library/LaunchAgents`, or anything at any depth below `/usr/local/lib/yuzu/plugins`
 (the agent loads plugins recursively), is a symlink, is not root-owned, is
 group- or world-writable, or has an access control list (`ls -le`) that lets
 anyone modify it. The `/usr/local` directories are checked for such ACLs too.
@@ -334,8 +363,13 @@ sudo /usr/local/lib/yuzu/uninstall.sh
 ```
 
 It removes Yuzu's manifest-listed plugin files (except ones an operator
-changed), both package-owned code lanes, the updater's rollback file and the
-service definition, `/Library/LaunchDaemons/com.yuzu.agent.plist`. It retains
+changed), both package-owned code lanes, the updater's `yuzu-agent.old`
+copy of the agent binary, the session helper and its LaunchAgent plist, and the service definition,
+`/Library/LaunchDaemons/com.yuzu.agent.plist`. After the agent has stopped it
+boots the helper's job out of the graphical session of every account that owns
+a `loginwindow` process (read from the process table, so a directory account is
+covered as a local account is; best effort, because an account that is not
+signed in has no job loaded). It retains
 operational data, logs, `/etc/yuzu-agent`, trust anchors, and third-party
 plugins. The server address and any other setting kept only in the service
 definition is removed with it: keep a copy if you will reinstall, or pre-stage

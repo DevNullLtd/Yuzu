@@ -591,16 +591,37 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
             note(res, "Live device query unavailable on this server.");
             return;
         }
+        // #9703: the dispatches carry the operator so each record can name its owner.
+        const auto session = auth_fn_(req, res);
+        if (!session)
+            return; // auth_fn_ already wrote the response (live_ceiling above authenticated it)
+        // #9163: a service-scoped token shares its minter's username but owns nothing the result
+        // poll binds (`execution_owner_key` is empty for it), so work it dispatched here could
+        // never be read back. Refused BEFORE any dispatch, so nothing runs for nobody. The ceiling
+        // above still decides first (a pair it denies keeps its own note and audit row); this is
+        // the one audit row of the refusal, under the kind's existing verb, no request text.
+        // Set-and-proceed: a row that cannot be stored flags `Sec-Audit-Failed` and the refusal
+        // stands, since nothing was going to be sent.
+        if (!session->token_scope_service.empty()) {
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res, lk->audit_action, "failure",
+                                                "Agent", id, "service_scoped_refused");
+            note(res, "Service-scoped API tokens cannot run this tool, because its results can "
+                      "only be read by the operator who ran it and a service-scoped token has no "
+                      "such identity. Use an operator session.");
+            return;
+        }
         const auto dispatch_outcome =
-            dispatch_fn_(lk->plugin, lk->action, {id}, "", {});
+            dispatch_fn_(*session, lk->plugin, lk->action, {id}, "", {});
         const auto& command_id = dispatch_outcome.command_id;
         const auto sent = dispatch_outcome.sent;
         // Optional SECONDARY dispatch joined at render (process_tree -> connections).
-        // Dispatched to the SAME device; the result route polls it best-effort. A service-scoped
-        // session whose ceiling lacks the second pair gets the tree alone, as REST and MCP serve it.
+        // Dispatched to the SAME device; the result route polls it best-effort. The omit branch
+        // below is unreachable while a service-scoped session is refused above (#9163, Decision
+        // A); it stays as defence in depth because REST and MCP share the ceiling helper and
+        // serve a service-scoped caller the tree alone.
         std::string command_id2;
         if (!lk->plugin2.empty() && sent > 0 && ceiling.secondary_omit.empty()) {
-            const auto outcome2 = dispatch_fn_(lk->plugin2, lk->action2, {id}, "", {});
+            const auto outcome2 = dispatch_fn_(*session, lk->plugin2, lk->action2, {id}, "", {});
             if (outcome2.sent > 0)
                 command_id2 = outcome2.command_id;
         }
@@ -674,6 +695,10 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // admitted unchanged.
         yuzu::server::live::LiveCeilingDecision ceiling;
         if (!live_ceiling(req, res, kind, ceiling)) return;
+        // The polling session, for the owner bind below (#9163). The ceiling authenticated it
+        // already; auth_fn_ wrote the response itself if the session has gone since.
+        const auto session = auth_fn_(req, res);
+        if (!session) return;
         // A kind's SECOND pair (process_tree's connections) is held to the ceiling too: a service-
         // scoped session whose ceiling lacks it was never dispatched it by the run arm, and a
         // command id it supplies here is not read (the tree renders without it, as the run arm
@@ -683,23 +708,31 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
             note(res, "Live device query unavailable on this server.");
             return;
         }
-        // The server's own dispatch record of a command id must bind BOTH the plugin and the action
-        // of this kind before any stored row of that id is read. The id prefix above is a string
-        // the caller supplied, and a stored row carries only its plugin, so on their own they let
-        // a session whose ceiling holds one kind of a plugin read another command of the same
-        // plugin (echo/status holds, echo/sql output read) if it knew the id. Fail CLOSED: a miss,
-        // a degraded read, a record with no action (written before the action was recorded) and
-        // any mismatch all read no row, and the caller sees the same pending/timeout card as for a
-        // command with no rows yet, so the answer is no oracle for which ids exist.
-        // The verdict is the ONE shared `decide_poll_record_bind` (response_provenance.hpp); this
-        // surface passes `NoOwnerCheck{}` (it binds the plugin and the action only; the owner
-        // bind is a later PR).
-        const auto record_binds = [this](const std::string& cid, const std::string& plugin,
-                                         const std::string& action) -> bool {
+        // The server's own dispatch record of a command id must bind the plugin AND the action of
+        // this kind AND be owned by the polling session before any stored row of that id is read.
+        // The id prefix above is a string the caller supplied, and a stored row carries only its
+        // plugin, so on their own they let a session whose ceiling holds one kind of a plugin read
+        // another command of the same plugin (echo/status holds, echo/sql output read), or another
+        // operator's command, if it knew the id. Fail CLOSED: a miss, a degraded read, a record
+        // with no action (written before the action was recorded), a record with no owner or
+        // another operator's, and any mismatch all read no row, and the caller sees the same
+        // pending/timeout card as for a command with no rows yet, so the answer is no oracle for
+        // which ids exist.
+        // The verdict is the ONE shared `decide_poll_record_bind` (response_provenance.hpp), with
+        // the owner decided by the closure server.cpp injects (`set_record_owner_admits_fn`); an
+        // unwired closure is an empty `RequireOwner::fn`, which the helper refuses.
+        const auto record_binds = [this, &session](const std::string& cid, const std::string& plugin,
+                                                   const std::string& action) -> bool {
+            yuzu::server::RecordOwnerAdmitsFn admits;
+            if (record_owner_admits_fn_)
+                admits = [this, &session](const yuzu::server::CommandRecord& rec) {
+                    return record_owner_admits_fn_(*session, rec);
+                };
             const auto verdict = yuzu::server::decide_poll_record_bind(
-                command_record_fn_, cid, plugin, action, yuzu::server::NoOwnerCheck{});
-            // Only a degraded read is counted: a miss or a mismatch would signal which command
-            // ids exist. The reason is mapped onto the closed label set.
+                command_record_fn_, cid, plugin, action,
+                yuzu::server::RequireOwner{std::move(admits)});
+            // Only a degraded read is counted: a miss, a mismatch or an owner refusal would signal
+            // which command ids exist. The reason is mapped onto the closed label set.
             if (!verdict.degrade_reason.empty())
                 count_live_signal(metrics_, yuzu::server::live::kLiveRecordLookupDegradedMetric,
                                   "reason",
@@ -809,8 +842,8 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
             return;
         }
         if (attempt >= kMaxAttempts) {
-            note(res, "No response from the device (timed out) &mdash; it may have gone offline. "
-                      "Reload to retry.");
+            note(res, "No result is shown for this command. It may belong to another operator, "
+                      "or the device may not have answered. Reload to retry.");
             return;
         }
         res.set_content(live_pending(command_id, command_id2, id, kind, attempt + 1),

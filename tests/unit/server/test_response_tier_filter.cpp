@@ -321,13 +321,14 @@ TEST_CASE("the Forensics plugin set is derived from the catalogue, not a hand-ke
     // test_capability_catalogue.cpp, and confirm its stored rows are Forensics-tier on purpose.
     // `~unverified` (kUnverifiedProvenanceLabel, #4990) sorts last: the stored label of a
     // response whose command id has no server dispatch record is Forensics-tier by construction.
-    // `file_search` and `certificates` are the members that are Forensics-tier through the
-    // catalogue's stored-row flag (their dispatch securables are FileRetrieval and Security, not
-    // Forensics).
+    // `file_search`, `interaction` and `certificates` are the members that are Forensics-tier through
+    // the catalogue's stored-row flag (their dispatch securables are FileRetrieval, Infrastructure and
+    // Security, not Forensics).
     CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
                                                    "execution_artifacts", "file_search",
-                                                   "privacy_permissions", "process_introspect",
-                                                   "remote_access_audit", "~unverified"});
+                                                   "interaction", "privacy_permissions",
+                                                   "process_introspect", "remote_access_audit",
+                                                   "~unverified"});
 }
 
 TEST_CASE("an empty derivation is refused, never an empty exclusion set",
@@ -566,6 +567,7 @@ TEST_CASE("response.forensics.read detail: rows, plugins and a closed surface to
         {ForensicsSurface::kExecutionsPage, "executions_page"},
         {ForensicsSurface::kHardware, "hardware"},
         {ForensicsSurface::kBundle, "bundle"},
+        {ForensicsSurface::kJob, "job"},
     };
     for (const auto& [surface, spelling] : all) {
         INFO(spelling);
@@ -643,4 +645,20 @@ TEST_CASE("ResponseTierFilter::refuse_unwired and for_fixed_plugin_poll",
     const auto unwired = ResponseTierFilter::for_fixed_plugin_poll(nullptr);
     CHECK(unwired.restricts());
     CHECK(unwired.refuses_every_row());
+}
+
+TEST_CASE("ResponseTierFilter::policy_verdict_read admits every row when the set is wired (#9402)",
+          "[server][responses][security][forensics]") {
+    const auto set = make_set({"app_usage"});
+    const auto f = ResponseTierFilter::policy_verdict_read(&set);
+    CHECK_FALSE(f.restricts());
+    CHECK(f.admits("app_usage"));
+    CHECK(f.admits("shellexec"));
+}
+
+TEST_CASE("ResponseTierFilter::policy_verdict_read with no set refuses every row (#9402)",
+          "[server][responses][security][forensics]") {
+    const auto f = ResponseTierFilter::policy_verdict_read(nullptr);
+    CHECK(f.refuses_every_row());
+    CHECK_FALSE(f.admits("shellexec"));
 }
