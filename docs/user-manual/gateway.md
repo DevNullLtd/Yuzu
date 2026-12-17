@@ -2682,11 +2682,14 @@ read "What can still be lost" below before you rely on it.
   The gateway does not ask whether the agent has a session at that moment: between an agent's
   session process dying and its replacement registering the registry has none, although the stream
   is alive and the agent will not send again by itself. A report of an older session of the agent
-  that is given up after the agent reconnected leaves the row alone. A report of the session the
-  registry names, or of one when the registry names none (the owner is restarting), that is given up
-  over an OLDER session's row takes the row for its own session (a swap of exactly the row that was
-  read, repeated up to three times if the row changed meanwhile), so the older session's late hold
-  cannot delete it with nothing owed; a registry that names a different live session leaves the row. A signal or a session that
+  that is given up after the agent reconnected leaves the row alone while the registry names a live
+  session that is not that entry's. A report of the session the registry names that is given up over
+  an OLDER session's row takes the row for its own session (a swap of exactly the row that was read,
+  read again up to three times if the row changed meanwhile), so the older session's late hold
+  cannot delete it with nothing owed. When the registry names NO session (the owner is restarting, or
+  the registry itself is down) it cannot say which of the two sessions is the older, so the row,
+  whichever session it names, is kept owed for whichever session returns: it takes no session (one
+  more report is counted on it, as for any give-up) and no signal for either session deletes it. A signal or a session that
   finds a row naming another session deletes it, counted in
   `yuzu_gw_guardian_owed_dropped_total{reason="stale_session"}`. A report that cannot be sent again
   (`lost`) marks nobody. The row also holds the backoff for asking the agent to replay: an agent
@@ -2860,9 +2863,10 @@ read "What can still be lost" below before you rely on it.
     to 120 MB (the design's own figure, measured with 48-byte agent ids; the per-agent return counts have
     the same bound and are not in it). The per-REPORT return counts are sized for reports, not agents:
     4 times that bound (`invalid_returns_tracked_factor`), 1,000,000 reports at the default, at about
-    150 bytes an entry (a tuple of the agent id and a 32 bit fingerprint, the id shared; 200 bytes with an
-    id of its own), so about 150 to 200 MB when full, and 4 times that at the largest hold cap. They are empty while the
-    brake is OFF. When it is full a new agent's answer evicts only an entry of its
+    150 bytes an entry (measured with 46-byte agent ids), so about 150 MB when full, and 4 times that
+    (about 600 MB) at the largest hold cap. A fault across 20,000 agents with full 384-report tails would need
+    7.7 million entries (about 1.1 GB), which is not held; what happens at the bound is stated below.
+    They are empty while the brake is OFF. When the window is full a new agent's answer evicts only an entry of its
     own kind (the older half first): a `rejected` answer a `rejected` entry, a `delivered` answer a
     `delivered` one. Evicting the other kind would let a flood of new identities move the rule: delivered
     ones evicting `rejected` entries would turn the brake OFF during a real fault, rejected ones evicting

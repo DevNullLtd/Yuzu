@@ -182,9 +182,12 @@ invalid_tracked_max() -> 250000.
 %% the loss bound: when the map is full a report of an agent still below its own cap
 %% (invalid_returns_per_agent/0, 1152 an hour, held per agent) is returned all the same and only
 %% loses its own per-report count, so the loop is still bounded by the agent cap and the memory by
-%% this constant. Measured at about 150 bytes per entry (a tuple of the agent id and a 32-bit
-%% fingerprint, the id shared), so about 150 MB when full at the default; 200 bytes with an id of its
-%% own, 200 MB; at the hold's most (1000000 agents) 4000000 entries, about 0.8 GB, which only a fault
-%% that returns a million agents' reports in an hour reaches. The map is empty until the brake is ON.
+%% this constant. 20000 agents with full tails would need 7.7 million entries, 31 times the agent
+%% bound and about 1.1 GB, which is not held: that is what the fallback is for. Measured at about 150
+%% bytes per entry (1000000 entries of a 46-byte agent id and an integer fingerprint, each with its own
+%% id), so about 150 MB when full at the default; the cap scales with the bound the upstream process
+%% passes (the hold's own entry cap when that is larger), so 4000000 entries, about 600 MB, at the most
+%% (a hold cap of 1000000), which only a fault that returns reports of a million agents in an hour
+%% reaches. The map is empty until the brake is ON.
 -spec invalid_returns_tracked_factor() -> pos_integer().
 invalid_returns_tracked_factor() -> 4.

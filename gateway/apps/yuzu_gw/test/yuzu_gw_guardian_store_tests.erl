@@ -1610,6 +1610,39 @@ a_stale_row_is_replaced_only_while_it_is_the_row_that_was_read_test() ->
         ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count())
     end).
 
+%% R3 (the registry names no session): adopt_row/3 keeps the row another session's mark found for
+%% whichever session returns: the same count of one more report as a mark of its own session (an
+%% `owed' row's Gen + 1; a `settled' one back to `owed' with the caller's hold), the session
+%% `undefined' (it matches any), the rest as it was; a compare-and-swap on the exact row that was
+%% read (`stale' when changed or gone); a row that keeps no custody is left as it is.
+adopting_a_row_keeps_it_owed_for_any_session_test() ->
+    with_store([], fun() ->
+        Up = fun(S) -> #{session => S, peer => <<"p">>, from => upstream} end,
+        {ok, created, _} = yuzu_gw_guardian_store:mark(a, Up(<<"s-1">>), 100, undefined),
+        {ok, other_session, Row} = yuzu_gw_guardian_store:mark(a, Up(<<"s-2">>), 200, undefined),
+        {ok, raised, New} = yuzu_gw_guardian_store:adopt_row(Row, 300, <<"h">>),
+        ?assertMatch(#{session := undefined, state := owed, gen := 2, peer := <<"p">>, since_ms := 100}, New),
+        ?assertEqual(New, yuzu_gw_guardian_store:owed(a)),
+        %% the row it read has gone: nothing is written
+        ?assertEqual(stale, yuzu_gw_guardian_store:adopt_row(Row, 400, <<"i">>)),
+        ?assertEqual(New, yuzu_gw_guardian_store:owed(a)),
+        %% a settled row goes back to owed with the hold, like any mark
+        true = yuzu_gw_guardian_store:delete_owed(New),
+        {ok, created, _} = yuzu_gw_guardian_store:mark(b, Up(<<"s-1">>), 100, <<"h0">>),
+        {ok, _} = yuzu_gw_guardian_store:ask(b, <<"gwg-ask">>, 150),
+        Asked = yuzu_gw_guardian_store:owed(b),
+        {ok, raised, AskedNew} = yuzu_gw_guardian_store:adopt_row(Asked, 160, <<"h1">>),
+        ?assertMatch(#{session := undefined, state := asked, gen := 2, ask_id := <<"gwg-ask">>}, AskedNew),
+        %% no custody: left as it is, nothing counted
+        true = yuzu_gw_guardian_store:delete_owed(AskedNew),
+        {ok, created, _} = yuzu_gw_guardian_store:mark(c, Up(<<"s-1">>), 100, undefined),
+        true = ets:update_element(yuzu_gw_guardian_hold, {owed, c}, {2, no_custody}),
+        NoCopy = yuzu_gw_guardian_store:owed(c),
+        ?assertEqual(no_custody, yuzu_gw_guardian_store:adopt_row(NoCopy, 500, <<"j">>)),
+        ?assertEqual(NoCopy, yuzu_gw_guardian_store:owed(c)),
+        ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count())
+    end).
+
 %% A row that keeps no custody is not touched by an upstream give-up of its own session, and is
 %% replaced by a live session's own refusal of another one (the new session may hold custody).
 a_no_custody_row_is_replaced_only_by_a_newer_session_test() ->

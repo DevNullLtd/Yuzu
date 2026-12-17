@@ -121,7 +121,9 @@ agent_test_() ->
        fun the_rebind_never_overwrites_a_row_written_after_it_was_read/0},
       {"R3 (sec3-2): a row the older session raised while the rebind was reading the registry is read again and still replaced, so the live session's report is owed",
        fun a_row_changed_while_the_rebind_reads_is_read_again/0},
-      {"R3 (G8-4 A): a give-up of an entry whose session the registry does not name (its owner is mid-restart) still takes an older session's row, so the older session's stale clause cannot delete it with nothing owed",
+      {"R3 (mirror of G8-4 A): while the registry is silent (owner mid-restart, or the registry down) an OLDER session's entry given up over the LIVE session's row does not turn that row into the older session's: the returning owner still holds it",
+       fun a_silent_registry_does_not_let_an_older_entry_take_the_live_row/0},
+      {"R3 (G8-4 A): a give-up of an entry whose session the registry does not name (its owner is mid-restart) keeps an older session's row owed for whichever session returns (the row takes no session), so the older session's stale clause cannot delete it with nothing owed",
        fun a_give_up_while_the_owner_restarts_keeps_the_row_owed/0},
       {"plan 3.2: a new session clears the owed row an earlier one of the agent left (a reconnect resends the agent's copy)",
        fun new_session_clears_the_owed_row/0},
@@ -1003,8 +1005,9 @@ a_row_changed_while_the_rebind_reads_is_read_again() ->
 %% give-up (its owner is mid-restart: the process and its stream are alive, the registry row is gone).
 %% An older session's row is on the table. The rebind used to leave it on a registry read that said
 %% nothing, and the older session's stale clause then deleted it when the owner came back: nothing
-%% owed for good. Now the row is taken for the entry's session, and the owner that comes back under
-%% that session holds it.
+%% owed for good. A silent registry cannot say which session is older, so the row is kept owed for
+%% whichever returns (it takes no session, one report more is counted on it), and the owner that
+%% comes back holds it.
 a_give_up_while_the_owner_restarts_keeps_the_row_owed() ->
     with_store(fun() ->
         meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
@@ -1016,18 +1019,58 @@ a_give_up_while_the_owner_restarts_keeps_the_row_owed() ->
         ok = wait_for_registry_gone(AgentId),
         {ok, created, _} = yuzu_gw_guardian_store:mark(AgentId, Up(S1), 0, undefined),
         ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(S2)),
-        ?assertMatch(#{session := S2, state := owed, gen := 1}, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertMatch(#{session := undefined, state := owed, gen := 2}, yuzu_gw_guardian_store:owed(AgentId)),
         %% the owner is back (the registry names the session again), and the older session's late
-        %% hold cast is handled by it: the row is S2's now, so nothing is deleted
+        %% hold cast is handled by it: the row is no session's now, so nothing is deleted
         ok = yuzu_gw_registry:register_agent(AgentId, Pid, S2, [], <<>>),
         ok = yuzu_gw_agent:guardian_signal(AgentId, hold, yuzu_gw_guardian_signal:new_id(), false, S1),
         {ok, _} = yuzu_gw_agent:get_info(Pid),
-        ?assertMatch(#{session := S2, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
-        %% and the session that took it holds it: its own hold goes to the stream
+        ?assertMatch(#{session := undefined, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        %% and the session that came back holds it: its hold goes to the stream
         HoldId = yuzu_gw_guardian_signal:new_id(),
-        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, HoldId, false, S2),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, HoldId, false, undefined),
         receive {send_command, #{command_id := HoldId, action := <<"hold">>}} -> ok
         after 1000 -> ?assert(false, no_hold_for_the_returned_owner) end,
+        stop_agent(Pid)
+    end).
+
+%% The mirror of the test above, which the registry's silence cannot tell apart from it: the row is
+%% the LIVE session's (made by its own give-up) and the entry given up is an OLDER session's (its TTL
+%% ran out now), while the registry names nobody (the owner is mid-restart) or is itself down. The
+%% row must not become the older session's: the owner that comes back under the live session would
+%% delete it as stale with nothing owed. In silence the row is therefore taken by NO session (it
+%% matches any), kept owed, and the returning owner holds it. (Against the first form of the fix,
+%% which took the row for the entry's session in silence, this is the test that failed: the live
+%% session's row came out as the older session's.)
+a_silent_registry_does_not_let_an_older_entry_take_the_live_row() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"r3-8">>, self()),
+        SLive = <<"sess-r3-8">>,
+        SOld = <<"sess-r3-old">>,
+        Up = fun(S) -> #{session => S, peer => <<"10.0.0.1">>, from => upstream} end,
+        [begin
+             {ok, created, _} = yuzu_gw_guardian_store:mark(AgentId, Up(SLive), 0, undefined),
+             Silent(),
+             ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(SOld)),
+             %% still owed, and no session's to delete: the live owner's signal finds it
+             ?assertMatch(#{session := undefined, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+             %% the registry answers again, and the live session's own hold (cast before the
+             %% silence, for the row as it was) is handled by the live owner: nothing deleted, a hold written
+             Back(),
+             HoldId = yuzu_gw_guardian_signal:new_id(),
+             ok = yuzu_gw_agent:guardian_signal(AgentId, hold, HoldId, false, SLive),
+             receive {send_command, #{command_id := HoldId, action := <<"hold">>}} -> ok
+             after 1000 -> ?assert(false, no_hold_for_the_live_session) end,
+             ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+             true = yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(AgentId))
+         end || {Silent, Back} <- [{fun() -> ok = yuzu_gw_registry:deregister_agent(AgentId),
+                                            ok = wait_for_registry_gone(AgentId) end,
+                                    fun() -> ok = yuzu_gw_registry:register_agent(AgentId, Pid, SLive, [], <<>>) end},
+                                   {fun() -> meck:new(yuzu_gw_registry, [passthrough, no_link]),
+                                            meck:expect(yuzu_gw_registry, lookup_local_session,
+                                                        fun(_) -> {error, unavailable} end) end,
+                                    fun() -> meck:unload(yuzu_gw_registry) end}]],
         stop_agent(Pid)
     end).
 

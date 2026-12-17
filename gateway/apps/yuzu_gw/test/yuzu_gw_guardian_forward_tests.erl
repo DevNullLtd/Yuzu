@@ -2088,8 +2088,8 @@ no_custody_ttl_end_balances() ->
 %% entry of ANOTHER session, given up by the upstream process while the registry names a live
 %% session that is not the entry's, leaves the row (it is counted returned all the same: the newer
 %% session's reconnect resent it); the session's own refusal replaces the row of an older session by
-%% one of its own. Where the registry names NO session (an owner mid-restart, UP-15) the entry's
-%% session takes the older session's row instead, so that the older session's stale clause cannot
+%% one of its own. Where the registry names NO session (an owner mid-restart, UP-15) the row is kept
+%% owed for whichever session returns (it takes no session), so that no session's stale clause can
 %% delete it with nothing owed (yuzu_gw_agent_tests, R3).
 give_up_names_the_session_of_the_entry() ->
     ok = yuzu_gw_test_registry:ensure(),
@@ -2115,9 +2115,10 @@ give_up_names_the_session_of_the_entry() ->
         ok = yuzu_gw_registry:deregister_agent(agent(1)),
         Live ! stop
     end,
-    %% the registry names no session: the entry of another session takes the row
+    %% the registry names no session: it cannot say which session is the older, so the row is kept
+    %% owed for whichever returns (no session, one report more on it)
     ok = yuzu_gw_guardian:give_up(agent(1), ttl, 1, Up(<<"s-C">>)),
-    ?assertMatch(#{session := <<"s-C">>, gen := 1, state := owed}, owed(agent(1))).
+    ?assertMatch(#{session := undefined, gen := 3, state := owed}, owed(agent(1))).
 
 %% The entry carries the session and peer its session stamped at admission, and the upstream
 %% process's give-up of it (here a TTL at dequeue) marks the row with them.

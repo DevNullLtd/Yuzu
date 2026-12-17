@@ -140,7 +140,7 @@
 
 -export([note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, frame_fingerprint/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
-         ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, replace_row/4, owed/1,
+         ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, replace_row/4, adopt_row/3, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, no_custody_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
@@ -525,8 +525,9 @@ mark_owed(AgentId, NowMs) when is_integer(NowMs) ->
 
 %% @doc mark_owed/2 for a give-up that comes from Origin (see origin()). A row of ANOTHER
 %% session than Origin's (both known and different) is not the give-up's to raise: from the
-%% upstream process the row is left as it is (the entry belonged to an older session, and the
-%% newer one resent it by reconnecting); from the agent's own session, which is by
+%% upstream process this call leaves the row as it is (the entry belonged to an older session, and the
+%% newer one resent it by reconnecting; the marker yuzu_gw_guardian reads the registry and may then
+%% replace or keep it, replace_row/4 and adopt_row/3); from the agent's own session, which is by
 %% definition the live one, the old row is replaced by a fresh row of this session. A row or
 %% an origin without a session id matches any.
 -spec mark_owed(term(), origin(), integer()) -> ok.
@@ -588,6 +589,32 @@ replace_row(#{agent := AgentId} = Stale, Origin, NowMs, HoldId) when is_binary(H
         false -> stale
     catch
         error:badarg -> stale
+    end.
+
+%% @doc The agent has no session the registry can name, so nobody can say which of two sessions is
+%% the older: the row Stale, another session's as mark/4 read it, is kept owed for whichever
+%% session comes back, by taking it for NO session (the session is `undefined', which every
+%% session fence treats as matching any) and counting one more report on it exactly as a mark of
+%% its own session would (marked/3: an `owed' or `asked' row's Gen + 1, a `settled' one back to `owed'
+%% with HoldId). Like replace_row/4 it is a compare-and-swap on the exact row that was read: `stale'
+%% when it has changed. `no_custody' for a row that keeps no custody (left as it is). Without it the
+%% returning owner's stale-session clause would delete a live session's row that an older session's
+%% late give-up had renamed, or an older session's row that the live session's give-up had left,
+%% with nothing owed.
+-spec adopt_row(owed_row(), integer(), binary()) ->
+    {ok, raised | returned, owed_row()} | no_custody | stale.
+adopt_row(#{} = Stale, NowMs, HoldId) when is_binary(HoldId) ->
+    case marked(Stale, NowMs, HoldId) of
+        no_custody ->
+            no_custody;
+        {New0, Event} ->
+            New = New0#{session := undefined},
+            try cas_owed(map_row(Stale), map_row(New)) of
+                true  -> {ok, Event, New};
+                false -> stale
+            catch
+                error:badarg -> stale
+            end
     end.
 
 %% A new row, `owed' and ready now, for the session and peer of Origin; a hold sent now by its

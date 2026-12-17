@@ -1129,8 +1129,8 @@ exception). For a `hold` it sends no reply and the 60 s renewal covers it; for a
 `busy` or sends no reply (the gateway times a replay out after 60 s with no reply and no admitted
 frame of the agent, 180 s at most, returns the row to owed and asks again later: nothing is deleted
 for silence). The gateway reads a FAILURE as "this agent keeps no copy, stop asking" only when ALL of
-these hold: the reply names the row's CURRENT hold id or ask id; the row is the replying session's;
-and the output starts with one of the two texts in
+these hold: the reply names the row's CURRENT hold id or ask id; the row is the replying session's
+(a row or a reply whose session is unknown matches any session of that agent); and the output starts with one of the two texts in
 `yuzu_gw_guardian_constants:no_copy_failure_prefixes/0`: `unknown __guard__ action` (an agent that
 does not know the action; `guardian_engine.cpp`, exit code 4) or `guardian engine not initialised`
 (an agent with no guardian engine; `agent.cpp`, exit code 1; the gateway does not read the exit
@@ -3282,7 +3282,7 @@ Guardian ladder must check these.
   gave it up. Two rules of the gateway side are standing invariants: an owed row of a live session is
   never deleted because of time or silence (only an answer, the session's end, or 120 s without any
   session end a row), and a FAILURE reply proves "no copy" only as section 7.3 states (the current id,
-  the two exact texts). The two sides are two code bases, so each writes the same numbers out as
+  the row's session, and an output that starts with one of the two texts). The two sides are two code bases, so each writes the same numbers out as
   literals in its own test (`yuzu_gw_guardian_constants_tests` here, the agent's twin when the agent half
   lands): a change to one side fails its own test. The gateway's replay gate and per-agent reservation
   bound what comes back (the hold plus the reservations stays under half of its limits), so signals
