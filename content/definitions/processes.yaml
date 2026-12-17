@@ -1,6 +1,6 @@
 ## Process Listing Definitions
 ## Enumerates and queries running processes on any platform.
-## Plugin: processes | Actions: list, query
+## Plugin: processes | Actions: list, query, detail
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -8,7 +8,7 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.process.list
   displayName: List Running Processes
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Enumerates all running processes on the endpoint, returning each
     process's PID and executable name. Uses native in-process APIs on
@@ -28,7 +28,24 @@ spec:
 
   parameters:
     type: object
-    properties: {}
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Only the process with this numeric identifier, e.g. 1936. Unset
+          lists every process.
+        validation:
+          minimum: 0
+          maximum: 4294967295
+      name:
+        type: string
+        displayName: Process Name Filter
+        description: >
+          Only processes whose name contains this text, compared without
+          regard to ASCII case, e.g. "svchost". Unset lists every process.
+        validation:
+          maxLength: 256
 
   result:
     columns:
@@ -148,6 +165,268 @@ spec:
 
   compatibility:
     minAgentVersion: 0.1.0
+    requiredPlugins: [processes]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.process.detail
+  displayName: Process Detail
+  version: 1.0.0
+  description: >
+    Returns one row per running process with its owner, start time, state,
+    CPU time, memory, threads, handles and I/O, then one summary row that
+    says whether the answer is whole. Optional filters narrow it by pid,
+    name, owning account or minimum age. An agent without privilege is
+    refused fields of other accounts' processes on most hosts, so its
+    unfiltered answer is usually partial, with the cause in the summary row.
+    Account ids, account names and the elevation flag are personal data.
+  tags: [processes, inventory, diagnostics]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: processes
+    action: detail
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Only the process with this numeric identifier, e.g. 1936.
+        validation:
+          minimum: 0
+          maximum: 4294967295
+      name:
+        type: string
+        displayName: Process Name Filter
+        description: >
+          Only processes whose name contains this text, compared without
+          regard to ASCII case, e.g. "sshd".
+        validation:
+          maxLength: 256
+      user:
+        type: string
+        displayName: Owning Account
+        description: >
+          Only processes owned by this account: a decimal uid or an account
+          name on Linux and macOS, a SID, DOMAIN\name or name on Windows.
+          Names are compared exactly on Linux and macOS and without regard
+          to case on Windows.
+        validation:
+          maxLength: 512
+      min_age:
+        type: int64
+        displayName: Minimum Age in Seconds
+        description: >
+          Only processes that started at least this many seconds ago, e.g. 3600.
+        validation:
+          minimum: 0
+
+  result:
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: process (one per process that passed the filters), summary (exactly one, always last). Both kinds have every column: a process row leaves the summary columns empty and the summary row leaves the process columns empty, so the summary row is a data row to column matchers, with empty process columns.'
+        values: [process, summary]
+        example: "process"
+        platforms: [windows, linux, darwin]
+      - name: pid
+        type: int64
+        description: 'process rows: the process identifier. Values: integer; empty on the summary row.'
+        example: "1936"
+        platforms: [windows, linux, darwin]
+      - name: ppid
+        type: string
+        description: 'process rows: the parent process identifier. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1"
+        platforms: [windows, linux, darwin]
+      - name: name
+        type: string
+        description: 'process rows: the process''s short name (Linux: the kernel''s comm, at most 15 bytes; macOS: the kernel''s process name; Windows: the image file name); empty when the process could not be identified. Values: free text.'
+        example: "sshd"
+        platforms: [windows, linux, darwin]
+      - name: owner_id
+        type: string
+        description: 'process rows: the id of the account the process runs as: the effective uid on Linux and macOS, the SID of the process tokens user on Windows. Values: a decimal uid or an S-1-... SID, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1000"
+        platforms: [windows, linux, darwin]
+      - name: owner_name
+        type: string
+        description: 'process rows: the account name behind owner_id (Windows: DOMAIN\name); empty unless owner_name_status is ok. Values: free text.'
+        example: "www-data"
+        platforms: [windows, linux, darwin]
+      - name: owner_name_status
+        type: string
+        description: 'process rows: why owner_name has or lacks a value. Values: ok, not_found (no account has the id), lookup_failed, oversized, invalid_id, not_attempted (no lookup was made: no owner id, past the id limit or past the time budget), or the name reads own cause when it did not complete: deadline_exceeded, call_in_progress, abandoned_call_pending.'
+        example: "ok"
+        platforms: [windows, linux, darwin]
+      - name: real_uid
+        type: string
+        description: 'process rows: the real uid; unsupported on Windows. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1000"
+        platforms: [linux, darwin]
+      - name: start_unix_ms
+        type: string
+        description: 'process rows: when the process started, in milliseconds since the Unix epoch. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1765900000000"
+        platforms: [windows, linux, darwin]
+      - name: age_seconds
+        type: string
+        description: 'process rows: whole seconds from the start time to the moment the answer was built, 0 for a start time later than that. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "3600"
+        platforms: [windows, linux, darwin]
+      - name: state
+        type: string
+        description: 'process rows: the scheduler state. Values: running, sleeping, uninterruptible, idle, stopped, traced, zombie, dead, unknown, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. Windows answers running, sleeping or stopped, from the states of the processs threads.'
+        example: "sleeping"
+        platforms: [windows, linux, darwin]
+      - name: cpu_time_100ns
+        type: string
+        description: 'process rows: user plus system CPU time so far, in 100 ns units; unsupported in a macOS agent running translated. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "125000000"
+        platforms: [windows, linux, darwin]
+      - name: resident_bytes
+        type: string
+        description: 'process rows: resident memory in bytes (Windows: the working set). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "10485760"
+        platforms: [windows, linux, darwin]
+      - name: private_bytes
+        type: string
+        description: 'process rows: private memory in bytes (Linux: RssAnon; macOS: the physical footprint; Windows: private commit). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "4194304"
+        platforms: [windows, linux, darwin]
+      - name: threads
+        type: string
+        description: 'process rows: the number of threads. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "4"
+        platforms: [windows, linux, darwin]
+      - name: handles
+        type: string
+        description: 'process rows: open descriptors on Linux and macOS, open handles on Windows. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "32"
+        platforms: [windows, linux, darwin]
+      - name: io_read_bytes
+        type: string
+        description: 'process rows: bytes read (Linux: block I/O; macOS: disk I/O; Windows: every read transfer). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1048576"
+        platforms: [windows, linux, darwin]
+      - name: io_write_bytes
+        type: string
+        description: 'process rows: bytes written (Linux: block I/O; macOS: disk I/O; Windows: every write transfer). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "524288"
+        platforms: [windows, linux, darwin]
+      - name: session_id
+        type: string
+        description: 'process rows: the session id (Linux and macOS: the POSIX session; Windows: the logon session number). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1"
+        platforms: [windows, linux, darwin]
+      - name: controlling_tty
+        type: string
+        description: 'process rows: the device number of the controlling terminal, 0 when there is none; unsupported on Windows. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "34816"
+        platforms: [linux, darwin]
+      - name: integrity_rid
+        type: string
+        description: 'process rows: the integrity level of the process token as its RID, e.g. 8192 medium, 12288 high; Windows only, unsupported elsewhere. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "8192"
+        platforms: [windows]
+      - name: elevated
+        type: string
+        description: 'process rows: whether the process token is elevated; Windows only, unsupported elsewhere. Values: true, false, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "false"
+        platforms: [windows]
+      - name: arch
+        type: string
+        description: 'process rows: the architecture the process runs as; unsupported on Linux. Values: x86, x64, arm, arm64, unknown, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "arm64"
+        platforms: [windows, darwin]
+      - name: start_token
+        type: string
+        description: 'process rows: an identity stamp for the process in platform-relative units; compare it only with another stamp of the same pid on the same device. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "133456789012345678"
+        platforms: [windows, linux, darwin]
+      - name: list_verdict
+        type: string
+        description: 'summary row: whether the answer is whole. Values: complete, partial (see list_causes), not_listed (no process could be listed). Empty on process rows.'
+        example: "complete"
+        platforms: [windows, linux, darwin]
+      - name: list_causes
+        type: string
+        description: 'summary row: why the answer is partial or not listed, comma-joined; empty when complete and on process rows. Values: row_cap, cut_time_budget, byte_budget, filter_unevaluated, permission_denied, unidentified, owner_names_capped, owner_names_cut_time_budget, owner_names_unread, owner_names:<cause>, and for not_listed os_error_<code>, empty, malformed, over_ceiling, exception, deadline_exceeded, call_in_progress, abandoned_call_pending.'
+        example: "permission_denied"
+        platforms: [windows, linux, darwin]
+      - name: rows_read
+        type: int64
+        description: 'summary row: processes the listing returned, before filters. Values: integer; empty on process rows.'
+        example: "612"
+        platforms: [windows, linux, darwin]
+      - name: rows_matched
+        type: int64
+        description: 'summary row: processes that passed every filter. Values: integer; empty on process rows.'
+        example: "3"
+        platforms: [windows, linux, darwin]
+      - name: rows_written
+        type: int64
+        description: 'summary row: process rows written; less than rows_matched only when the byte budget stopped the answer. Values: integer; empty on process rows.'
+        example: "3"
+        platforms: [windows, linux, darwin]
+      - name: exited
+        type: int64
+        description: 'summary row: listed pids that were gone when they were read. Values: integer; empty on process rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: torn
+        type: int64
+        description: 'summary row: pids that changed hands during the read and have no row. Values: integer; empty on process rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: refused
+        type: int64
+        description: 'summary row: matched processes with at least one field the OS refused. Values: integer; empty on process rows.'
+        example: "2"
+        platforms: [windows, linux, darwin]
+      - name: unidentified
+        type: int64
+        description: 'summary row: matched processes whose identity could not be read: a pid and one cause. Values: integer; empty on process rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: names_unread
+        type: int64
+        description: 'summary row: processes whose owner name could not be read and that no filter ruled out. Values: integer; empty on process rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: filter_unevaluated
+        type: int64
+        description: 'summary row: processes a set filter could not be checked against; they have no row. Values: integer; empty on process rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Show running processes with their detail"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.17.0
     requiredPlugins: [processes]
 
 status:

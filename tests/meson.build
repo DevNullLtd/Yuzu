@@ -4818,6 +4818,16 @@ test('filesystem definition columns',
   timeout: 30,
 )
 
+# processes.detail's definition-column contract (content/definitions/processes.yaml): the columns
+# are kDetailColumns from the plugin's rows header in order, row_kind first with the discriminator,
+# and the server matcher test's literal schema has the same names.
+test('processes definition columns',
+  _python3_test,
+  args: [files('test_processes_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # browser_policy's definition-column contract (content/definitions/browser_policy.yaml):
 # row_kind first and the column order match the wire row browser_policy_parsers.hpp emits;
 # parses the YAML directly -- catches a reordered or renamed column the C++ test's
