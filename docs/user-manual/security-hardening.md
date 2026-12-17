@@ -723,6 +723,12 @@ further containment command to any device in it (a release, a changed exception,
 for at most 225 s with 1,000 devices. These are synthetic agents that do not change a real
 firewall; on a real device, add the time of the firewall change itself.
 
+**Containment needs the database.** While the server cannot reach PostgreSQL it refuses a containment
+command, because it cannot check who may send it. In a test with the network to the database cut,
+`POST /api/command` answered after 21 s with `404` `destructive_no_visible_target` ("no reachable
+in-scope agent"). If you get that answer for devices that are connected, check the database first. Devices
+that are contained already are not released by an outage.
+
 ### The whitelist (read this before quarantining a dual-stack host)
 
 The whitelist is a comma-separated list of **bare IPv4 or IPv6 addresses, at most 32 and at most 512
