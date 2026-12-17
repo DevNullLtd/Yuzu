@@ -101,7 +101,7 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.process.query
   displayName: Query Processes by Name
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Searches running processes by case-insensitive partial name match.
     Returns a found/not-found indicator followed by matching process
@@ -130,16 +130,28 @@ spec:
           1-256 characters, e.g. "svchost" or "launchd". All processes
           whose name contains this string are returned; an empty
           string is rejected by the plugin as a missing parameter.
+          On Linux and macOS the kernel cuts a long name (on Linux to 15
+          bytes). A process whose name may have been cut, and ends with the
+          start of this text ("systemd-resolve" for "systemd-resolved"),
+          cannot be judged: beside a match the answer is partial, and with
+          no match it is the one row error|filter_unevaluated|name. So on
+          Linux a value longer than 15 bytes is answered that way while the
+          process it names runs. Text that lies wholly after the cut is not
+          matched.
         validation:
           minLength: 1
           maxLength: 256
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. It could not rule a process out.
+    partialWhenConstrained: true
     columns:
       - name: found
         type: bool
         description: >-
-          One leading row: true if at least one process name contains the filter (case-insensitive substring), false otherwise. Values: true, false.
+          One leading row: true if at least one process name contains the filter (case-insensitive substring), false if none does and every process could be judged. When none does and a process could not be judged, there is no found row: the answer is the one row error|filter_unevaluated|name and the command fails. Values: true, false.
         example: "true"
         platforms: [windows, linux, darwin]
       - name: pid
