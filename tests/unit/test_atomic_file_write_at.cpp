@@ -336,6 +336,9 @@ TEST_CASE("WriteAt: an exclusive create takes only a free name and leaves nothin
           WriteOutcome::not_found);
     CHECK_FALSE(fs::exists(held.td.path / "elsewhere"));
     CHECK(held.entries() == 2);
+    REQUIRE(::mkfifo((held.td.path / "pipe").c_str(), 0600) == 0); // a taken name, and never waited on
+    CHECK(create_file_exclusive_at(held.dir.fd(), "pipe", "NEW").outcome == WriteOutcome::exists);
+    REQUIRE(fs::remove(held.td.path / "pipe"));
 
     PosixFdOps ops;
     SECTION("write") {

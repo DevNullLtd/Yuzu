@@ -2274,6 +2274,27 @@ TEST_CASE("file_search driver: a request's regex and max_depth steer the walk; n
     CHECK(rig.digest_calls == Strs{"/r/a/yuzu-fs-control-1.bin"});
 }
 
+TEST_CASE("file_search driver: a name past the regex's bound is a name_too_long gap",
+          "[file_search][file_search_driver]") {
+    // every letter five times: a long name's canonical form is past the matcher's bound
+    const fsr::NameSemantics expand{"expand5", [](std::string_view s) {
+                                        std::string out;
+                                        for (const char c : s)
+                                            out.append(c >= 'a' && c <= 'z' ? 5 : 1, c);
+                                        return out;
+                                    }};
+    Rig rig;
+    rig.fs.add_file("/r/" + std::string(255, 'z'), "");
+    const WalkOptions options{.regex = "true"};
+    const auto req = parse_request("/r", ".*", "files", "", expand, &normalise_root, {}, {}, false, std::nullopt,
+                                   options);
+    REQUIRE(req.has_value());
+    const SliceResult res = checked_slice(*req, rig.b);
+    CHECK(row_of(res, "match|").empty());
+    CHECK(row_of(res, "gap|").find("name_too_long") != std::string::npos);
+    CHECK(row_of(res, "coverage|").find("partial") != std::string::npos);
+}
+
 TEST_CASE("file_search driver: a folder whose name is not valid UTF-8 is matched and carried percent-encoded",
           "[file_search][file_search_driver]") {
     Rig rig;
