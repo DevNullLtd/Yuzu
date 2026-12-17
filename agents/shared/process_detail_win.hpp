@@ -8,11 +8,12 @@
  * One snapshot entry gives name, pid, parent, session, create time, kernel and user time, working
  * set, private bytes (PrivatePageCount), thread and handle counts and all-transfer I/O bytes. Only
  * integrity, elevation, the owner and architecture need a handle, and they are attached only when
- * that handle's creation time equals the entry's. The owner is the SID of the process token's user,
+ * that handle's creation time equals the entry's. State comes from the entry's thread records (see
+ * `windows_proc_state`). The owner is the SID of the process token's user,
  * as text; no account name is looked up. These four read `exited` when the open answers 87 or the
  * handle's creation time differs from the listed one; any other failed call reports that call's own
  * cause, except a missing or failed `GetProcessInformation` machine-type query, which reads arch `unknown`.
- * Process state, controlling terminal and uids are `unsupported`.
+ * Controlling terminal and uids are `unsupported`.
  * The offsets are the x64 layout. The snapshot is bounded at 64 MiB (`kMaxSystemProcessSnapshotBytes`,
  * less 64 KiB of headroom for processes that start meanwhile): a table the system reports as larger
  * is refused, never read in part.
@@ -371,6 +372,16 @@ inline Field<std::int64_t> filetime_to_unix_ms(std::int64_t filetime) {
     return out;
 }
 
+/// The state of a process from its threads: running when one is ready or on a processor, stopped
+/// when every one waits suspended, otherwise sleeping. An entry with no thread records has none.
+inline Field<ProcState> windows_proc_state(const SysProcRow& entry) {
+    if (entry.threads == 0)
+        return std::unexpected(FieldCause::unsupported);
+    if (entry.runnable_threads != 0)
+        return ProcState::running;
+    return entry.suspended_threads == entry.threads ? ProcState::stopped : ProcState::sleeping;
+}
+
 /// One row from a snapshot entry and its handle facts (`facts` is null when none were read).
 inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* facts,
                                ProcessDetail& row, ProcAccessTally& tally) {
@@ -390,7 +401,7 @@ inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* fa
     row.io_read_bytes = entry.io_read_bytes;
     row.io_write_bytes = entry.io_write_bytes;
     row.session_id = entry.session;
-    row.state = std::unexpected(FieldCause::unsupported);
+    row.state = windows_proc_state(entry);
     row.controlling_tty = std::unexpected(FieldCause::unsupported);
     row.real_uid = std::unexpected(FieldCause::unsupported);
     row.effective_uid = std::unexpected(FieldCause::unsupported);

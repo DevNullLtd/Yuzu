@@ -36,7 +36,8 @@
  *
  * Windows sources are in process_detail_win.hpp: one system snapshot (io = every transfer) and
  * limited handle reads for integrity, elevation, owner_sid (the SID of the process token's user; no
- * account name is looked up) and arch. state, controlling_tty and the uids are `unsupported`.
+ * account name is looked up) and arch. state comes from the snapshot's thread records.
+ * controlling_tty and the uids are `unsupported`.
  *
  * Identity: Linux reads stat first and again last and compares the start times and the names (an
  * execve keeps pid and start time); macOS puts its reads between two rusage calls and compares the

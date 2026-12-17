@@ -246,6 +246,28 @@ TEST_CASE("walk: each thread's state and wait reason are counted", "[process_det
     CHECK(w.rows[1].runnable_threads == 0u);
 }
 
+TEST_CASE("settle: the state follows the entry's threads", "[process_detail][agent]") {
+    using yuzu::shared::ProcState;
+    const Thread running{st::kRunning, 0}, ready{st::kReady, 0}, standby{st::kStandby, 0};
+    const Thread suspended{st::kWaiting, st::kSuspended}, wr_suspended{st::kWaiting, st::kWrSuspended};
+    const Thread waiting{};
+    const auto state_of = [](std::vector<Thread> threads) {
+        const auto w = walk(snapshot({{.pid = 900, .threads = std::move(threads)}}));
+        REQUIRE(w.rows.size() == 1);
+        ProcessDetail row;
+        ProcAccessTally tally;
+        yuzu::shared::settle_windows_row(w.rows[0], nullptr, row, tally);
+        return row.state;
+    };
+    CHECK(got(state_of({waiting, suspended, running})) == ProcState::running);
+    CHECK(got(state_of({ready})) == ProcState::running);
+    CHECK(got(state_of({standby, waiting})) == ProcState::running);
+    CHECK(got(state_of({suspended, wr_suspended})) == ProcState::stopped);
+    CHECK(got(state_of({suspended, waiting})) == ProcState::sleeping);
+    CHECK(got(state_of({waiting})) == ProcState::sleeping);
+    CHECK(cause(state_of({})) == FieldCause::unsupported);
+}
+
 TEST_CASE("walk: a thread array that does not fit its entry is malformed",
           "[process_detail][agent]") {
     // The first entry claims one more thread than lies before the next entry.

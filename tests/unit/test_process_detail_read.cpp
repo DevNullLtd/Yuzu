@@ -209,6 +209,9 @@ TEST_CASE("the real listing holds this process",
     CHECK(self.cpu_time_100ns.has_value());
     CHECK(self.handles.has_value());
 #ifdef _WIN32
+    // The thread that asks for the snapshot is on a processor when it is taken.
+    REQUIRE(self.state.has_value());
+    CHECK(*self.state == sh::ProcState::running);
     CHECK(self.integrity_rid.has_value());
     CHECK(self.elevated.has_value());
     REQUIRE(self.owner_sid.has_value());
