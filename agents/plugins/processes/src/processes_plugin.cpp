@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -433,6 +434,19 @@ void report_unevaluated(yuzu::CommandContext& ctx, const yuzu::shared::ProcAcces
                           yuzu::processes::listing_provenance(tally.constrained(), unevaluated));
 }
 
+// The filters in the parameters, or nothing after the one row that refuses them was written.
+std::optional<yuzu::processes::Filters> filters_or_refuse(yuzu::CommandContext& ctx,
+                                                          const yuzu::Params& params,
+                                                          std::span<const std::string_view> taken) {
+    auto filters = yuzu::processes::parse_filters(
+        [&params](std::string_view key) { return params.get(key); }, taken);
+    if (!filters) {
+        ctx.write_output(filters.error());
+        return std::nullopt;
+    }
+    return *std::move(filters);
+}
+
 // ABI4 capability declarations (#2204). All four actions call the same
 // enumerate_processes() (and, for the hashed/tree variants, resolve_exe_path
 // + sha256_file) — Linux (/proc), Windows (CreateToolhelp32Snapshot +
@@ -549,13 +563,9 @@ public:
 
 private:
     int do_list(yuzu::CommandContext& ctx, yuzu::Params params) {
-        const auto filters = yuzu::processes::parse_filters(
-            [&params](std::string_view key) { return params.get(key); },
-            yuzu::processes::kListFilters);
-        if (!filters) {
-            ctx.write_output(filters.error());
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kListFilters);
+        if (!filters)
             return 1;
-        }
         auto procs = enumerate_processes();
         std::size_t unevaluated = 0;
         for (const auto& p : procs) {
@@ -603,13 +613,9 @@ private:
     }
 
     int do_list_tree(yuzu::CommandContext& ctx, yuzu::Params params) {
-        const auto filters = yuzu::processes::parse_filters(
-            [&params](std::string_view key) { return params.get(key); },
-            yuzu::processes::kHashedFilters);
-        if (!filters) {
-            ctx.write_output(filters.error());
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
+        if (!filters)
             return 1;
-        }
         auto procs = enumerate_processes();
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
@@ -644,13 +650,9 @@ private:
     // threads, access-denied) or the file is gone; an image over the cap reads
     // `hash_unavailable:too_large` on Linux and is empty on Windows and macOS.
     int do_list_hashed(yuzu::CommandContext& ctx, yuzu::Params params) {
-        const auto filters = yuzu::processes::parse_filters(
-            [&params](std::string_view key) { return params.get(key); },
-            yuzu::processes::kHashedFilters);
-        if (!filters) {
-            ctx.write_output(filters.error());
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
+        if (!filters)
             return 1;
-        }
         auto procs = enumerate_processes();
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
@@ -681,13 +683,9 @@ private:
     // Two bounded agent-core reads, the listing and then the names behind its owner ids. What is
     // written and what the answer says about itself is processes_detail_answer.hpp.
     int do_detail(yuzu::CommandContext& ctx, yuzu::Params params) {
-        const auto filters = yuzu::processes::parse_filters(
-            [&params](std::string_view key) { return params.get(key); },
-            yuzu::processes::kDetailFilters);
-        if (!filters) {
-            ctx.write_output(filters.error());
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kDetailFilters);
+        if (!filters)
             return 1;
-        }
         const auto read = yuzu::agent::read_process_details(yuzu::agent::kProcessDetailDeadline);
         const std::int64_t now_unix_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -709,13 +707,8 @@ private:
     }
 
     int do_query(yuzu::CommandContext& ctx, yuzu::Params params) {
-        if (const auto filters = yuzu::processes::parse_filters(
-                [&params](std::string_view key) { return params.get(key); },
-                yuzu::processes::kQueryFilters);
-            !filters) {
-            ctx.write_output(filters.error());
+        if (!filters_or_refuse(ctx, params, yuzu::processes::kQueryFilters))
             return 1;
-        }
         auto name_filter = params.get("name");
         if (name_filter.empty()) {
             ctx.write_output("error|missing required parameter: name");
