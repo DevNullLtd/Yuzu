@@ -1,8 +1,9 @@
 #pragma once
 
 /**
- * account_names.hpp -- the answer of an account-name lookup by id, and the parser of a decimal uid
- * text. No OS call.
+ * account_names.hpp -- the answer of an account-name lookup by id, and the parsers of the two id
+ * texts a lookup takes: a decimal uid (Linux, macOS) and an `S-1-...` SID (Windows). No OS call; the
+ * lookup itself is agent core's `read_account_names`.
  */
 
 #include <charconv>
@@ -66,6 +67,49 @@ inline std::optional<std::uint32_t> parse_uid_text(std::string_view text) {
     if (text.empty() || error != std::errc{} || end != last)
         return std::nullopt;
     return uid;
+}
+
+/// A SID from its `S-1-...` text, in the binary layout of MS-DTYP 2.4.2.2: the inverse of
+/// `format_sid`. The authority is decimal below 2^32 and `0x` with 12 hex digits from there, and at
+/// most 15 sub-authorities follow. Nothing when the text is anything else.
+inline std::optional<std::vector<unsigned char>> parse_sid_text(std::string_view text) {
+    if (!text.starts_with("S-1-"))
+        return std::nullopt;
+    text.remove_prefix(4);
+    const auto number = [&text](auto& value, int base) {
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, base);
+        const auto digits = static_cast<std::size_t>(end - text.data());
+        if (error != std::errc{} || digits == 0)
+            return std::size_t{0};
+        text.remove_prefix(digits);
+        return digits;
+    };
+    std::uint64_t authority = 0;
+    if (text.starts_with("0x")) {
+        text.remove_prefix(2);
+        if (number(authority, 16) != 12 || authority < (std::uint64_t{1} << 32))
+            return std::nullopt;
+    } else {
+        std::uint32_t decimal = 0;
+        if (number(decimal, 10) == 0)
+            return std::nullopt;
+        authority = decimal;
+    }
+    std::vector<unsigned char> sid{1, 0};
+    for (int shift = 40; shift >= 0; shift -= 8)
+        sid.push_back(static_cast<unsigned char>(authority >> shift));
+    while (!text.empty()) {
+        if (text.front() != '-' || sid[1] == 15)
+            return std::nullopt;
+        text.remove_prefix(1);
+        std::uint32_t sub = 0;
+        if (number(sub, 10) == 0)
+            return std::nullopt;
+        for (int shift = 0; shift < 32; shift += 8)
+            sid.push_back(static_cast<unsigned char>(sub >> shift));
+        ++sid[1];
+    }
+    return sid;
 }
 
 } // namespace yuzu::shared

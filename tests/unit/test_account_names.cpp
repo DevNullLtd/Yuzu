@@ -1,11 +1,12 @@
 /**
- * test_account_names.cpp -- the uid parser of the account-name lookup and its closed cause tokens.
- * Pure: no OS call, so it runs on every host.
+ * test_account_names.cpp -- the two id parsers of the account-name lookup and its closed cause
+ * tokens. Pure: no OS call, so it runs on every host.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <account_names.hpp>
+#include <process_detail_win.hpp> // format_sid
 
 #include <set>
 #include <string>
@@ -13,7 +14,54 @@
 #include <vector>
 
 using yuzu::shared::AccountNameCause;
+using yuzu::shared::parse_sid_text;
 using yuzu::shared::parse_uid_text;
+
+TEST_CASE("parse_sid_text is the inverse of format_sid", "[account_names][agent]") {
+    for (const std::string_view text :
+         {"S-1-5", "S-1-5-18", "S-1-1-0", "S-1-16-8192", "S-1-5-21-1-2-3-1001",
+          "S-1-5-21-1111111111-2222222222-3333333333-500", "S-1-4294967295-1", "S-1-0x000100000000-7",
+          "S-1-0xffffffffffff-1"}) {
+        const auto sid = parse_sid_text(text);
+        REQUIRE(sid.has_value());
+        const auto back = yuzu::shared::format_sid(*sid);
+        REQUIRE(back.has_value());
+        CHECK(*back == text);
+    }
+    CHECK(parse_sid_text("S-1-5-18") ==
+          std::vector<unsigned char>{1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0});
+}
+
+TEST_CASE("parse_sid_text: the authority is decimal below 2^32 and hex from there",
+          "[account_names][agent]") {
+    CHECK(parse_sid_text("S-1-4294967295").has_value());
+    CHECK_FALSE(parse_sid_text("S-1-4294967296").has_value());
+    CHECK(parse_sid_text("S-1-0x000100000000").has_value());
+    CHECK_FALSE(parse_sid_text("S-1-0x0000ffffffff").has_value()); // below 2^32
+    CHECK_FALSE(parse_sid_text("S-1-0x100000000").has_value());    // not 12 digits
+    CHECK_FALSE(parse_sid_text("S-1-0x0001000000000").has_value());
+}
+
+TEST_CASE("parse_sid_text: 15 sub-authorities are accepted and 16 refused",
+          "[account_names][agent]") {
+    std::string text = "S-1-5";
+    for (int i = 0; i < 15; ++i)
+        text += "-1";
+    const auto fifteen = parse_sid_text(text);
+    REQUIRE(fifteen.has_value());
+    CHECK(fifteen->size() == 68);
+    CHECK_FALSE(parse_sid_text(text + "-1").has_value());
+}
+
+TEST_CASE("parse_sid_text: anything that is not one SID is refused", "[account_names][agent]") {
+    for (const std::string_view text :
+         {"", "S", "S-1", "S-1-", "S-2-5-18", "s-1-5-18", "S-1-x-18", "S-1-5-", "S-1-5--18",
+          "S-1-5-18-", "S-1-5-18 ", " S-1-5-18", "S-1-5-18x", "S-1-5-4294967296", "S-1-5-+18",
+          "S-1-0x-18", "1001", "root"}) {
+        CAPTURE(text);
+        CHECK_FALSE(parse_sid_text(text).has_value());
+    }
+}
 
 TEST_CASE("parse_uid_text: decimal digits from 0 to 2^32-1 only", "[account_names][agent]") {
     CHECK(parse_uid_text("0") == 0u);
