@@ -46,7 +46,7 @@ def read_ids(path):
 def mint(opener, url, token, count, label, ttl_hours):
     """Returns (tokens, error). The server can mint some tokens and then fail: it returns those."""
     req = urllib.request.Request(
-        url.rstrip("/") + "/api/settings/enrollment-tokens/batch",
+        url + "/api/settings/enrollment-tokens/batch",
         data=json.dumps({"label": label, "count": count, "max_uses": 1,
                          "ttl_hours": ttl_hours}).encode(),
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
@@ -87,16 +87,25 @@ def main(argv=None):
     u = urllib.parse.urlsplit(a.url)
     if u.scheme != "https" and not (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1")):
         raise SystemExit("--url must be https:// (http:// only to this machine): the token is sent to it")
+    if not u.hostname or u.username is not None or u.path not in ("", "/") or u.query or u.fragment:
+        raise SystemExit("--url must be only scheme, host and port, such as https://yuzu.example:8443")
+    # Connect to exactly what was checked above, never to another reading of the same text.
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    base = f"{u.scheme}://{host}" + (f":{u.port}" if u.port else "")
     ids = read_ids(a.ids)
-    opener = urllib.request.build_opener(
-        NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=a.ca)))
+    handlers = [NoRedirect,
+                urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=a.ca))]
+    if u.scheme == "http":
+        # http_proxy would send the token in clear text to another machine (https uses CONNECT).
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     # O_EXCL: never overwrite tokens that were minted before, never follow a planted link.
     fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     done = 0
     with os.fdopen(fd, "w", encoding="utf-8") as out:
         while done < len(ids):
             part = ids[done:done + BATCH]
-            tokens, error = mint(opener, a.url, token, len(part), a.label, a.ttl_hours)
+            tokens, error = mint(opener, base, token, len(part), a.label, a.ttl_hours)
             for agent, t in zip(part, tokens):
                 out.write(f"{agent}\t{t}\n")
             out.flush()

@@ -101,10 +101,36 @@ class MintTest(unittest.TestCase):
 
     def test_refuses_before_any_request(self):
         for ids, more, url in ((["a b"], (), None), ([""], (), None), (["a"], ("--ttl-hours", "0"), None),
-                               (["a"], (), "http://yuzu.example")):
+                               (["a"], (), "http://yuzu.example"),
+                               (["a"], (), "http://evil@localhost"), (["a"], (), "https://"),
+                               (["a"], (), self.url + "/x")):
             with self.assertRaises(SystemExit):
                 self.run_it(ids, *more, url=url)
         self.assertEqual(Route.calls, [])
+
+    def test_http_proxy_never_sees_the_token(self):
+        seen = []
+
+        class Proxy(Route):
+            def do_POST(self):
+                seen.append(self.path)
+                self.send_error(502)
+
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        names = ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY")
+        old = {k: os.environ.pop(k, None) for k in names}
+        os.environ["http_proxy"] = f"http://127.0.0.1:{proxy.server_address[1]}"
+        try:
+            rc, _ = self.run_it(["a"])
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+            proxy.shutdown()
+            proxy.server_close()
+        self.assertEqual((rc, seen, len(Route.calls)), (0, [], 1))
 
     def test_a_redirect_is_not_followed(self):
         Route.redirect = self.url + "/elsewhere"
