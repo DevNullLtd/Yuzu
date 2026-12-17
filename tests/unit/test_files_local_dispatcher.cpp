@@ -112,6 +112,18 @@ yuzu::shared::fs_read::Chunk busy_chunk(const std::string&, std::uint64_t, std::
     return c;
 }
 
+// A chunk call that blocks until its gate opens.
+std::shared_future<void> g_read_gate;
+
+yuzu::shared::fs_read::Chunk stuck_chunk(const std::string&, std::uint64_t, std::size_t) {
+    ++g_chunk_calls;
+    g_read_gate.wait();
+    yuzu::shared::fs_read::Chunk c;
+    c.status = yuzu::shared::fs_read::ReadStatus::ok;
+    c.eof = true;
+    return c;
+}
+
 // A file of g_fed_size bytes of 'a' with a '\n' ending every MiB, served by the chunk seam.
 std::atomic<std::uint64_t> g_fed_size{0};
 
@@ -289,6 +301,57 @@ TEST_CASE("files plugin: read takes a file of exactly 100 MB and refuses one byt
     CHECK(over.captured.find("error|file too large") != std::string::npos);
 }
 
+TEST_CASE("files plugin: a read behind an abandoned chunk call names that cause and is constrained",
+          "[agent][filesystem_plugin][read]") {
+    const auto plugin_path = find_filesystem_plugin();
+    if (plugin_path.empty()) {
+        require_plugin_or_skip();
+        return;
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    REQUIRE(handle.has_value());
+
+    yuzu::test::TempDir dir{"yuzu_test_fs_abandoned_"};
+    fs::create_directories(dir.path);
+    const std::string path = (fs::canonical(dir.path) / "f").generic_string(); // never opened: the seam answers
+    const auto chunk = [&path](std::chrono::milliseconds deadline) {
+        return yuzu::agent::read_file_content_chunk(path, {}, 0, 16, deadline).status;
+    };
+
+    std::promise<void> gate;
+    g_read_gate = gate.get_future().share();
+    g_chunk_calls = 0;
+    bool open = false;
+    const auto release = [&] {
+        if (!std::exchange(open, true))
+            gate.set_value();
+    };
+    // A failing REQUIRE must not leave a worker wedged: it holds the process-wide slot.
+    yuzu::test::ScopeExit restore{[&] {
+        release();
+        static_cast<void>(yuzu::test::spin_until(
+            [&] { return chunk(std::chrono::seconds{30}) == yuzu::agent::BoundedStatus::Completed; }));
+        yuzu::agent::detail::set_file_content_for_test(nullptr, false);
+    }};
+    yuzu::agent::detail::set_file_content_for_test(&stuck_chunk, true);
+
+    using namespace std::chrono_literals;
+    // The 1 ms deadline passes with the worker blocked, so the call is left behind and the slot reads abandoned.
+    REQUIRE(yuzu::test::spin_until([&] {
+        return chunk(1ms) == yuzu::agent::BoundedStatus::Abandoned && g_chunk_calls.load() > 0;
+    }));
+
+    for (const char* action : {"file_hash", "read", "search_content", "replace", "delete_lines"}) {
+        INFO(action);
+        const auto r = run_on(handle->descriptor(), action, path, {});
+        CHECK(r.rc == 1);
+        CHECK(r.captured.find("error|abandoned_call_pending") != std::string::npos);
+        CHECK(r.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(r.result_provenance == std::string{"files:"} + action + ":abandoned_call_pending");
+    }
+    CHECK(g_chunk_calls.load() == 1);
+}
+
 TEST_CASE("files plugin: file_hash reads through the bounded chunk reads",
           "[agent][filesystem_plugin][file_hash]") {
     const auto plugin_path = find_filesystem_plugin();
@@ -323,9 +386,10 @@ TEST_CASE("files plugin: file_hash reads through the bounded chunk reads",
     g_chunk_calls = 0;
     yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_file_content_for_test(nullptr, false); }};
     yuzu::agent::detail::set_file_content_for_test(&busy_chunk, true);
-    const auto busy = hash();
+    const auto busy = hash(); // answered: the file cannot be read now, and no call is pending
     CHECK(busy.rc == 1);
-    CHECK(busy.captured.find("error|call_in_progress") != std::string::npos);
+    CHECK(busy.captured.find("error|busy") != std::string::npos);
+    CHECK(busy.result_status == YUZU_RESULT_STATUS_UNDECLARED);
     CHECK(g_chunk_calls == 1);
 
     // Refused before any read: a second algorithm, and a path outside base_dir.

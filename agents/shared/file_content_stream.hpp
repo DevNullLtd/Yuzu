@@ -57,6 +57,9 @@ struct StreamResult {
     StreamEnd end{StreamEnd::unreadable};
     ReadStatus cause{
         ReadStatus::ok};    ///< the refusing chunk's status (`unreadable`, `busy`, `changed`)
+    /// The chunk call's own status: not Completed when the call was not answered, which a caller
+    /// reports with that status's cause (ADR-3008 D4).
+    yuzu::agent::BoundedStatus call{yuzu::agent::BoundedStatus::Completed};
     std::uint64_t bytes{0}; ///< delivered to the consumer
     std::optional<FileStamp> stamp; ///< of the file read, once a chunk was delivered
 };
@@ -96,6 +99,7 @@ stream_content(const ContentChunkFn& read, const StreamLimits& limits,
             return ended(StreamEnd::timed_out);
         if (slice.stop == ReadStop::failed) {
             out.cause = slice.status;
+            out.call = answered;
             if (answered == BoundedStatus::TimedOut)
                 return ended(StreamEnd::timed_out);
             if (answered != BoundedStatus::Completed || slice.status == ReadStatus::busy)

@@ -154,6 +154,7 @@ TEST_CASE("file content stream: a chunk that did not answer or was refused close
         Source s{.data = "abc", .status = status, .chunk_status = chunk};
         const auto d = s.digest({.max_bytes = 100});
         CHECK(hex(d.sha256) == std::string(64, '0'));
+        CHECK(d.read.call == status); // what a caller names the cause from
         return std::pair{d.read.end, d.read.cause};
     };
     for (const BoundedStatus s :

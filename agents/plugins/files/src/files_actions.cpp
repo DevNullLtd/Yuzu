@@ -35,6 +35,7 @@
  *   path|/tmp/yuzu-XXXXXX.tmp, persist|true/false
  */
 
+#include <yuzu/agent/bounded_status.hpp> // bounded_cause, forward_bounded_failure
 #include <yuzu/agent/file_content_read.hpp> // read_file_content_chunk (ADR-3008)
 #include <yuzu/agent/file_content_write.hpp> // write_file_content (ADR-3008)
 #include <yuzu/agent/subprocess_runner.hpp> // run_bounded_subprocess, subprocess_cancel_requested
@@ -879,9 +880,12 @@ inline constexpr std::chrono::seconds kContentReadLimit{120};
 inline constexpr std::uint64_t kFileHashMaxBytes = std::uint64_t{10} << 30;
 inline constexpr std::chrono::seconds kFileHashLimit{300};
 
-// The refusal text of a streamed read that did not deliver the whole file.
+// The refusal text of a streamed read that did not deliver the whole file: a chunk call that was not answered
+// names its cause in ADR-3008 D4's words.
 [[nodiscard]] std::string_view stream_failure(const yuzu::shared::fs_read::StreamResult& r) {
     using End = yuzu::shared::fs_read::StreamEnd;
+    if (r.call != yuzu::agent::BoundedStatus::Completed)
+        return yuzu::agent::bounded_cause(r.call);
     switch (r.end) {
     case End::changed:
         return "changed";
@@ -889,13 +893,20 @@ inline constexpr std::chrono::seconds kFileHashLimit{300};
         return "file too large";
     case End::timed_out:
         return "timed_out";
-    case End::busy:
-        return "call_in_progress";
     case End::stopped:
         return "cancelled";
     default:
         return yuzu::shared::fs_read::to_token(r.cause);
     }
+}
+
+// The answer of a streamed read that did not deliver the whole file: the refusal row and, when a chunk call was not
+// answered, the result status of a read that did not complete (ADR-3008 D4). `source` is `files:<action>`.
+int report_stream_failure(yuzu::CommandContext& ctx, const yuzu::shared::fs_read::StreamResult& r,
+                          std::string_view source) {
+    ctx.write_output(std::format("error|{}", stream_failure(r)));
+    static_cast<void>(yuzu::agent::forward_bounded_failure(ctx, r.call, source));
+    return 1;
 }
 
 // One whole read of a file an action reads in full or line by line: up to kContentMaxBytes, within
@@ -917,7 +928,8 @@ struct Original {
 };
 
 // Nothing once the refusal row is written: the same bounded read as `read`, up to the same size.
-[[nodiscard]] std::optional<Original> read_original(yuzu::CommandContext& ctx, const std::string& target) {
+[[nodiscard]] std::optional<Original> read_original(yuzu::CommandContext& ctx, const std::string& target,
+                                                    std::string_view source) {
     namespace fr = yuzu::shared::fs_read;
     auto refused = admit_target(ctx, target);
     if (!refused)
@@ -928,7 +940,7 @@ struct Original {
         return true;
     });
     if (result.end != fr::StreamEnd::ok || !result.stamp) {
-        ctx.write_output(std::format("error|{}", stream_failure(result)));
+        report_stream_failure(ctx, result, source);
         return std::nullopt;
     }
     out.stamp = *result.stamp;
@@ -1338,10 +1350,8 @@ struct FileActions {
         const auto hashed = fr::digest_content(
             *chunks, {.max_bytes = kFileHashMaxBytes, .deadline = now() + kFileHashLimit}, now,
             [] { return yuzu::agent::subprocess_cancel_requested(); });
-        if (hashed.read.end != fr::StreamEnd::ok) {
-            ctx.write_output(std::format("error|{}", stream_failure(hashed.read)));
-            return 1;
-        }
+        if (hashed.read.end != fr::StreamEnd::ok)
+            return report_stream_failure(ctx, hashed.read, "files:file_hash");
         std::string hex;
         for (const unsigned char byte : hashed.sha256)
             std::format_to(std::back_inserter(hex), "{:02x}", byte);
@@ -1452,10 +1462,8 @@ struct FileActions {
             ctx.write_output("error|file appears to be binary");
             return 1;
         }
-        if (result.end != fr::StreamEnd::ok) {
-            ctx.write_output(std::format("error|{}", stream_failure(result)));
-            return 1;
-        }
+        if (result.end != fr::StreamEnd::ok)
+            return report_stream_failure(ctx, result, "files:read");
         if (!carry.empty())
             take(carry);
 
@@ -2233,10 +2241,8 @@ struct FileActions {
             return match_count < max_matches; // enough matches: the rest of the file is not read
         });
         const bool enough = result.end == fr::StreamEnd::stopped && match_count >= max_matches;
-        if (result.end != fr::StreamEnd::ok && !enough) {
-            ctx.write_output(std::format("error|{}", stream_failure(result)));
-            return 1;
-        }
+        if (result.end != fr::StreamEnd::ok && !enough)
+            return report_stream_failure(ctx, result, "files:search_content");
         if (!carry.empty())
             take(carry);
 
@@ -2268,7 +2274,7 @@ struct FileActions {
         auto mr_str = params.get("max_replacements", "0");
         try { max_replacements = std::stoi(std::string{mr_str}); } catch (...) {}
 
-        auto original = read_original(ctx, *target);
+        auto original = read_original(ctx, *target, "files:replace");
         if (!original)
             return 1;
         std::string content = std::move(original->bytes);
@@ -2487,7 +2493,7 @@ struct FileActions {
         const auto target = front_door(ctx, path, params.get("base_dir"));
         if (!target)
             return 1;
-        auto original = read_original(ctx, *target);
+        auto original = read_original(ctx, *target, "files:delete_lines");
         if (!original)
             return 1;
 
