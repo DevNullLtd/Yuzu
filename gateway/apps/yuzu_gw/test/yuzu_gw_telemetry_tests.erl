@@ -298,9 +298,9 @@ guardian_hold_series_test_() ->
             end || Ans <- [done, unclean, busy]],
            %% an answer outside the closed set folds into the unknown series
            telemetry:execute([yuzu, gw, guardian, replay_answered], #{count => 1}, #{answer => <<"x">>}),
-           N0 = C(yuzu_gw_guardian_no_custody_total, []),
+           NC0 = C(yuzu_gw_guardian_no_custody_total, []),
            telemetry:execute([yuzu, gw, guardian, no_custody], #{count => 1}, #{}),
-           ?assertEqual(N0 + 1, C(yuzu_gw_guardian_no_custody_total, []))
+           ?assertEqual(NC0 + 1, C(yuzu_gw_guardian_no_custody_total, []))
        end},
       {"the unanswered counter and the reserved gauge exist at 0 after setup and their events move them",
        fun() ->
