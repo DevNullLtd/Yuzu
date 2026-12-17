@@ -168,6 +168,20 @@ inline std::vector<std::string> split_all_pipes(const std::string& line) {
     return parts;
 }
 
+/// `files` emits two row families: the path actions' key|value rows, and the rows of its search
+/// actions, whose fields are positional. A `match` row is in both: search_content's carries a line
+/// number second, a search's an absolute path.
+inline bool is_files_search_row(std::string_view line) {
+    for (const std::string_view kind :
+         {"extents|", "version|", "volume|", "gap|", "gaps_dropped|", "volumes_dropped|", "coverage|", "cursor|",
+          "search|", "package|", "files|"}) {
+        if (line.starts_with(kind)) return true;
+    }
+    if (!line.starts_with("match|")) return false;
+    const auto second = line.substr(6, line.find('|', 6) - 6);
+    return second.empty() || second.find_first_not_of("0123456789") != std::string_view::npos;
+}
+
 /// Split a pipe-delimited output line into fields according to the plugin schema.
 /// The first column ("Agent") is NOT included — the caller prepends the agent name.
 inline std::vector<std::string> split_fields(const std::string& plugin,
@@ -188,6 +202,7 @@ inline std::vector<std::string> split_fields(const std::string& plugin,
         parts.push_back(unescape_pipes(line.substr(pos))); // remainder = detail
         return parts;
     }
+    if (plugin == "files" && is_files_search_row(line)) return split_all_pipes(line);
     // key|value plugins: split into exactly 2 (key, rest)
     auto& cols = columns_for_plugin(plugin);
     if (cols.size() == 3) { // Agent + Key + Value
