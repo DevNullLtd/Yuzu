@@ -38,6 +38,7 @@
 #include "response_templates_engine.hpp"
 #include "visualization_engine.hpp"
 #include "result_parsing.hpp"
+#include "result_set_matcher.hpp" // result_schema_has_row_discriminator
 #include "tag_store.hpp"
 #include "web_utils.hpp"
 
@@ -3352,6 +3353,16 @@ std::string DashboardRoutes::render_results(
     for (const auto& f : filters)
         filter_stored_values.push_back(facet_filter_stored_form(f.value));
 
+    // A definition that declares a row discriminator is shown by its declared columns. The column
+    // filters and the Search term stay on the plugin's split, the one the facet index is built
+    // with at ingest, so a filter selects the same rows in both.
+    bool row_discriminator = false;
+    if (!definition_id.empty() && instruction_store_ && instruction_store_->is_open()) {
+        if (auto def = instruction_store_->get_definition(definition_id); def && *def)
+            row_discriminator =
+                rs_matcher::result_schema_has_row_discriminator((*def)->result_schema);
+    }
+
     for (std::size_t resp_idx = 0; resp_idx < responses.size(); ++resp_idx) {
         const auto& resp = responses[resp_idx];
         auto agent_name = registry_ ? registry_->display_name(resp.agent_id)
@@ -3365,7 +3376,7 @@ std::string DashboardRoutes::render_results(
 
             ResultLine rl;
             rl.agent_name = agent_name;
-            rl.fields = std::move(fields);
+            rl.fields = row_discriminator ? split_all_pipes(line) : std::move(fields);
             rl.response_idx = resp_idx;
             all_lines.push_back(std::move(rl));
         }

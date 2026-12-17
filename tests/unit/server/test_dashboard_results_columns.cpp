@@ -280,6 +280,63 @@ TEST_CASE("render_results: a schema-only definition (no visualization) resolves 
     CHECK(count_occurrences(html, "<td ") == 6);
 }
 
+TEST_CASE("render_results: a files search row shows its declared columns and a search_content "
+          "row stays key and value",
+          "[pg][server][dashboard][render_results]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_instr, dashboard_cols_instr_tpl);
+    PgPool instr_pool{{.conninfo = db_instr.dsn(), .size = 2}};
+    InstructionStore is{instr_pool};
+    REQUIRE(is.is_open());
+    // One plugin, both row families: only the definition says which one a row belongs to. Both
+    // outputs start with `match`.
+    InstructionDefinition search;
+    search.name = "Search files";
+    search.version = "1.0.0";
+    search.plugin = "files";
+    search.action = "search";
+    search.type = "question";
+    search.description = "Search the device for files.";
+    search.enabled = true;
+    search.result_schema =
+        R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+        R"({"name":"field_1","type":"string"},{"name":"field_2","type":"string"}]})";
+    InstructionDefinition content = search;
+    content.name = "Search file content";
+    content.action = "search_content";
+    content.result_schema =
+        R"({"columns":[{"name":"key","type":"string"},{"name":"value","type":"string"}]})";
+    const auto search_id = is.create_definition(search);
+    const auto content_id = is.create_definition(content);
+    REQUIRE(search_id.has_value());
+    REQUIRE(content_id.has_value());
+
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    StoredResponse r;
+    r.agent_id = "agent-1";
+    r.received_at_ms = 1000;
+    r.status = 0;
+    r.plugin = "files";
+    r.instruction_id = "cmd-files-search";
+    r.output = "match|/srv/a.pdf|file";
+    rs.store(r);
+    r.instruction_id = "cmd-files-search-content";
+    r.output = "match|12|alpha";
+    rs.store(r);
+
+    DashboardResultsColumnsTestAccess acc;
+    acc.set_stores(&is, &rs);
+    const std::string searched = acc.render("cmd-files-search", "files", *search_id);
+    CHECK(contains(searched, "<td title=\"match\">match</td>"));
+    CHECK(contains(searched, "<td title=\"/srv/a.pdf\">/srv/a.pdf</td>"));
+    CHECK(contains(searched, "<td title=\"file\">file</td>"));
+
+    const std::string contents = acc.render("cmd-files-search-content", "files", *content_id);
+    CHECK(contains(contents, "<td title=\"match\">match</td>"));
+    CHECK(contains(contents, "<td title=\"12|alpha\">12|alpha</td>"));
+}
+
 TEST_CASE("render_results: no definition_id falls back to columns_for_plugin "
           "unchanged (regression pin for every other plugin/action)",
           "[pg][server][dashboard][render_results]") {

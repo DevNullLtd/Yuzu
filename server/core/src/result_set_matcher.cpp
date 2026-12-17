@@ -288,6 +288,10 @@ bool flag_is_true(const nlohmann::json& j, const char* key) {
 
 } // namespace
 
+bool result_schema_has_row_discriminator(const std::string& result_schema_json) {
+    return declares_row_discriminator(result_schema_json);
+}
+
 std::optional<std::string> validate_matcher(std::string_view matcher_json) {
     if (matcher_json.empty())
         return std::nullopt;

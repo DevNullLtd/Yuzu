@@ -864,6 +864,32 @@ TEST_CASE("matcher: files search_dir and find_by_hash match rows bind by declare
     }
 }
 
+TEST_CASE("matcher: files search and package_files rows bind by declared position only with the "
+          "discriminator",
+          "[result_set][matcher]") {
+    // search declares row_kind and six fields, package_files row_kind and eight.
+    struct Case {
+        int fields;
+        const char* kind;
+        const char* row;
+    };
+    for (const Case& c :
+         {Case{6, "match", "match|/srv/a.pdf|file|00fd:00a1|48213|1763251200|system"},
+          Case{8, "files",
+               "files|checked=2|found=2|dirs=0|links=0|missing=0|listed=2|list=0011223344556677|"
+               "next_offset=-"}}) {
+        CAPTURE(c.kind);
+        std::string rest;
+        for (int i = 1; i <= c.fields; ++i)
+            rest += R"(,{"name":"field_)" + std::to_string(i) + R"(","type":"string"})";
+        const std::string opted =
+            R"({"columns":[{"name":"row_kind","type":"string","discriminator":true})" + rest + "]}";
+        const std::string plain = R"({"columns":[{"name":"row_kind","type":"string"})" + rest + "]}";
+        CHECK(matches(opted.c_str(), "row_kind", "eq", c.kind, c.row));
+        CHECK_FALSE(matches(plain.c_str(), "row_kind", "eq", c.kind, c.row));
+    }
+}
+
 TEST_CASE("matcher: a two-column definition over a key/value plugin is unchanged",
           "[result_set][matcher]") {
     nlohmann::json m{{"column", "value"}, {"op", "eq"}, {"value", "ok"}};
