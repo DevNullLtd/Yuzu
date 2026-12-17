@@ -91,6 +91,8 @@ agent_test_() ->
        fun signal_for_no_session_and_only_two_signals/0},
       {"plan 3.10: an old agent's answer to a signal is dropped and counted, never forwarded upstream; a real command with such an id still completes",
        fun signal_reply_is_dropped_not_forwarded/0},
+      {"qe2-3: an unsolicited Guardian frame is forwarded with the session's own id and peer address as its origin, and the agent id it is bound to, never a field of the frame",
+       fun a_guardian_frame_is_forwarded_with_the_sessions_origin/0},
       {"plan v3 row 4: held for the row's current hold id acknowledges it; another word, a stale id or a foreign id changes nothing and is counted; both key shapes read",
        fun held_acknowledges_the_current_hold/0},
       {"plan v3 row 5: done for the round's id settles it when no report was given up meanwhile, and is unclean (owed again, a hold at once, a backoff) when one was; an old or foreign id changes nothing",
@@ -444,6 +446,32 @@ signal_reply_is_dropped_not_forwarded() ->
     ?assertEqual([], [x || {_, {telemetry, execute,
                                 [[yuzu, gw, guardian, signal_reply_dropped], _, _]}, _}
                                <- meck:history(telemetry)]),
+    meck:delete(yuzu_gw_upstream, forward_guardian_message, 3),
+    stop_agent(Pid).
+
+%% qe2-3 (g3-qe): the origin stamped at the intercept site decides which session a later give-up of
+%% the held entry belongs to (plan v3 2.1), and nothing pinned it: dropping it, swapping the two
+%% or reading them from the frame all passed. The session id and the peer address here are
+%% distinct from each other and from every field of the frame.
+a_guardian_frame_is_forwarded_with_the_sessions_origin() ->
+    meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+    AgentId = <<"orig-1">>,
+    Args = #{agent_id   => AgentId,
+             session_id => <<"sess-orig-1">>,
+             stream_pid => self(),
+             agent_info => #{plugins => [#{name => <<"svc">>}]},
+             peer_addr  => <<"203.0.113.7">>},
+    {ok, Pid} = yuzu_gw_agent:start_link(Args),
+    unlink(Pid),
+    Frame = #{plugin => <<"__guard__">>, action => <<"event">>, payload => <<"p">>,
+              agent_id => <<"someone-else">>, session => <<"sess-from-the-frame">>,
+              peer => <<"198.51.100.9">>},
+    Pid ! {stream_data, Frame},
+    {ok, _} = yuzu_gw_agent:get_info(Pid),
+    ?assertEqual([[AgentId, Frame, #{session => <<"sess-orig-1">>, peer => <<"203.0.113.7">>}]],
+                 [A || {_, {yuzu_gw_upstream, forward_guardian_message, A}, _}
+                           <- meck:history(yuzu_gw_upstream)]),
+    meck:reset(yuzu_gw_upstream),
     meck:delete(yuzu_gw_upstream, forward_guardian_message, 3),
     stop_agent(Pid).
 
