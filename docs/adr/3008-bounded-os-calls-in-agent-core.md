@@ -136,7 +136,7 @@ covers the wait for the slot and the call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
-  `process_detail_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
   `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
@@ -289,12 +289,45 @@ returns, and every call in between answers `Abandoned`.
 
 `yuzu::agent::read_process_details` (`agents/core/include/yuzu/agent/process_detail_read.hpp`,
 `kProcessDetailDeadline` 10000 ms, `g_process_detail_slot`) bounds one listing of every process on every OS, up to
-16,384 rows. One deadline covers, on Linux, the `/proc` walk and for each process the directory open, the two `stat`
-reads, `status`, `io` and the descriptor count; on macOS, the one pid listing and for each process the bracketing
-resource-usage reads, the task and BSD info, the descriptor list and the architecture; on Windows, the one system
-snapshot and for each process one limited open, its times, its token queries and its machine query. A listing that
-stops at the row cap is `Completed` with `truncated` set and its rows; a listing whose OS enumeration did not finish
-is `Completed` with `listed` false and no rows. The measured worst healthy time is reported in the pull request.
+16,384 rows. One deadline covers the wait for the slot and, on Linux, the `/proc` walk and for each process the
+directory open, the two `stat` reads, `status`, `io` and the descriptor count (taken through a thread that still runs
+where the first thread is a zombie); on macOS, the one pid listing and for each process the bracketing resource-usage
+reads, the task info, the descriptor list, the architecture and the session id (`getsid`), and the BSD info record
+(`PROC_PIDTBSDINFO`) where the task read or the first resource-usage read is refused or finds no process, with one
+`sysctlbyname("sysctl.proc_translated")` that makes CPU time `unsupported` in a translated agent; on Windows, the one
+system snapshot and for each process one limited open, its times, its token queries and its machine query. The worker
+takes no new process after three quarters of the deadline, so a listing the budget cut is `Completed` with
+`cut_time_budget` and the rows read before the cut. A listing that stops at the row cap is `Completed` with `truncated`
+set and its rows. A listing whose OS enumeration did not finish, or held no process, is `Completed` with `listed`
+false, no rows and a `fault` that says why (`os_error` with its code, `empty`, `malformed`, `over_ceiling` or
+`exception`). One plugin file may name the function, the `processes` plugin's for its `detail` action; that, the
+`getsid` call and the one `sysctl` name are pinned by `tests/test_process_detail_read_lexical.py`.
+
+`yuzu::agent::read_account_names` bounds the lookups of the account names behind process owner ids: `getpwuid_r` and
+`LookupAccountSidW` can reach a directory service and have no timeout of their own.
+
+| Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `read_account_names` | `account_name_read.hpp` | `kAccountNameDeadline` | 5000 ms | `g_account_name_slot` | the wait for the slot and one batch of up to 1,024 ids, one OS lookup per id: a decimal uid on Linux and macOS, an `S-1-...` SID on Windows |
+
+The worker takes no new id after three quarters of the deadline: an id it did not reach, and an id past the cap, is
+`not_attempted`, and `cut_time_budget` says that the budget stopped it. Only `not_found` says that no account has the
+id: a failed lookup is `lookup_failed` with its OS code and a name over 256 bytes is `oversized`. Text that is not an id
+of this OS is `invalid_id` and reaches no OS call. A call that did not complete returns no names; a lookup that never
+returns holds the slot until it does, and the calls in between answer `Abandoned`. Its test seam is declared in
+`agents/core/src/account_name_read_seam.hpp`. The `processes` plugin's `detail` action is its consumer;
+`tests/test_account_name_read_lexical.py` fails on an account lookup or a seam name in that plugin and on a new
+lookup by id in agent-core outside the files it lists.
+
+Measurement for `read_process_details` and `read_account_names` (2026-12-17, one macOS 27.2.1 arm64 host, a debug
+build of agent-core, a non-root account, 932 processes; a throwaway program with the same calls, not committed): 40
+pairs of calls, each `Completed` with no time-budget cut. A listing took 3.7 ms at the fastest, 4.1 ms at the median
+and 9.1 ms at the slowest, so `kProcessDetailDeadline` is about 1,100 times the slowest. The name read for the owner
+ids of each listing took 0.020 ms at the fastest, 0.029 ms at the median and 1.6 ms at the slowest, the first call, so
+`kAccountNameDeadline` is about 3,000 times the slowest; one distinct owner id was readable by that account, so this is
+the time of one local lookup. Not covered by these figures: root and service accounts, Linux, Windows, a
+directory-joined host and a batch of many ids. A host that measures a healthy listing over 2,500 ms or a healthy batch
+over 1,250 ms raises the constant.
 
 `yuzu::agent::read_open_descriptors` (`agents/core/include/yuzu/agent/open_descriptor_read.hpp`,
 `kOpenDescriptorsDeadline` 30000 ms, `g_open_descriptor_slot`) bounds one listing of what one process, or every
@@ -347,6 +380,9 @@ Measurement for `read_tag_ea_bounded` and `write_tag_ea_bounded` (2026-12-15, on
 - The `disk_actions` `smart` action's `DeviceIoControl` reads.
 - Blocking plugin calls not in the D6 table, for example the firewall plugin's own
   `GetAdaptersAddresses` and Echo's outbound mapped-drive (`WNet*`) enumeration.
+- The account-name lookups of agent-core's process enumerator (`agents/core/src/process_enum.cpp`:
+  `LookupAccountSidW` on Windows, `getpwuid_r` on Linux and macOS). `enumerate_processes()` runs them on its
+  caller's thread with no deadline; `read_account_names` does not bound them.
 - `device_identity.ou` (`GetComputerObjectNameA`), which the daily sync runs right after the
   bounded `domain` read.
 - The frozen plugin-local `bounded_call` sites (the gate's table; a wrapper definition counts):
