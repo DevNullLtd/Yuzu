@@ -786,7 +786,7 @@ The gap cause `private_namespace` is reserved for a search, which never writes i
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-14 · interactive user (elevated) · leg-hash pending
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-14 · interactive user (elevated) for the search and package_files blocks; every other block is from a capture of 2026-10-04 on Windows 10.0.26200 as LocalSystem · leg-hash pending
 
 ```
 == action=search root=C:\yuzu-dev\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both

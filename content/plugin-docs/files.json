@@ -4270,7 +4270,7 @@
         "leg_hash": "pending",
         "os": "windows",
         "os_version": "Windows 10.0.26300 x86_64",
-        "privilege": "interactive user (elevated)"
+        "privilege": "interactive user (elevated) for the search and package_files blocks; every other block is from a capture of 2026-10-04 on Windows 10.0.26200 as LocalSystem"
       }
     }
   },
