@@ -500,7 +500,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: path
         type: string
-        description: "Canonicalized path that was written."
+        description: "The path that was written, as the caller spelled it."
         example: "C:\\Windows\\Temp\\yuzu_capture_bs7ucomo\\yuzu_capture_tmp.txt"
         platforms: [windows, linux, darwin]
 
