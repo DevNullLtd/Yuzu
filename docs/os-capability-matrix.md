@@ -776,8 +776,8 @@ implementation is.
 | processes | list_tree | linux | supported | 1 | /proc enumeration + readlink(/proc/<pid>/exe) + SHA-256 | CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a process: processes:filter_unevaluated |
 | processes | list_tree | macos | supported | 1 | sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256 | CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated |
 | processes | list_tree | windows | supported | 1 | CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256 | CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated |
-| processes | query | linux | supported | 1 | /proc enumeration | - |
-| processes | query | macos | supported | 1 | sysctl(KERN_PROC_ALL) | - |
+| processes | query | linux | supported | 1 | /proc enumeration | when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error\|filter_unevaluated\|name with none: processes:filter_unevaluated |
+| processes | query | macos | supported | 1 | sysctl(KERN_PROC_ALL) | when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error\|filter_unevaluated\|name with none: processes:filter_unevaluated |
 | processes | query | windows | supported | 1 | CreateToolhelp32Snapshot | - |
 | processes | detail | linux | supported | 1 | /proc/<pid>/stat, status, io and fd + getpwuid_r | arch, integrity_rid and elevated are unsupported; io and handles of another user's process need CAP_SYS_PTRACE; CONSTRAINED/PARTIAL when a field is refused: processes:detail:permission_denied |
 | processes | detail | macos | supported | 1 | libproc + getsid + getpwuid_r | integrity_rid and elevated are unsupported; a non-root agent is refused fields of other users' processes: processes:detail:permission_denied; cpu_time_100ns is unsupported in a translated agent |
