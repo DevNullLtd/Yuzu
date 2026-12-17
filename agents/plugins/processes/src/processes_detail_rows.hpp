@@ -203,4 +203,66 @@ owner_id_of(const yuzu::shared::ProcessDetail& row, NameRule rule = kHostNameRul
     return out;
 }
 
+[[nodiscard]] constexpr std::string_view list_fault_token(yuzu::shared::ListFault fault) noexcept {
+    using enum yuzu::shared::ListFault;
+    switch (fault) {
+    case none:
+        return "";
+    case os_error:
+        return "os_error";
+    case empty:
+        return "empty";
+    case malformed:
+        return "malformed";
+    case over_ceiling:
+        return "over_ceiling";
+    case exception:
+        return "exception";
+    }
+    return "exception";
+}
+
+/// The tokens `list_causes` carries besides a list_fault_token and a read's bounded cause.
+namespace detail_cause {
+inline constexpr std::string_view kRowCap = "row_cap";
+inline constexpr std::string_view kTimeBudget = "cut_time_budget";
+inline constexpr std::string_view kByteBudget = "byte_budget";
+inline constexpr std::string_view kFilterUnevaluated = "filter_unevaluated";
+inline constexpr std::string_view kRefused = "permission_denied";
+inline constexpr std::string_view kUnidentified = "unidentified";
+inline constexpr std::string_view kNamesCapped = "owner_names_capped";
+inline constexpr std::string_view kNamesTimeBudget = "owner_names_cut_time_budget";
+inline constexpr std::string_view kNamesUnread = "owner_names_unread";
+inline constexpr std::string_view kNamesCall = "owner_names:"; ///< then the read's bounded cause
+} // namespace detail_cause
+
+/// The closing row of a `detail` answer. The counts are of processes.
+struct DetailSummary {
+    std::string_view verdict{"complete"}; ///< complete, partial or not_listed
+    std::string causes;                   ///< comma-joined closed tokens; empty when complete
+    std::size_t rows_read{0}, rows_matched{0}, rows_written{0}, exited{0}, torn{0}, refused{0},
+        unidentified{0}, names_unread{0}, filter_unevaluated{0};
+};
+
+/// Bytes held back from an answer's budget for its summary row and the row's newline. The longest
+/// summary row there is fits (pinned by a test).
+inline constexpr std::size_t kSummaryReserveBytes = 1024;
+
+[[nodiscard]] inline std::string detail_summary_row(const DetailSummary& summary) {
+    std::string out{"summary"};
+    out.append(kProcessColumns - 1, '|');
+    const auto text = [&out](std::string_view value) {
+        out += '|';
+        out += yuzu::shared::row_field(value);
+    };
+    text(summary.verdict);
+    text(summary.causes);
+    for (const std::size_t count :
+         {summary.rows_read, summary.rows_matched, summary.rows_written, summary.exited,
+          summary.torn, summary.refused, summary.unidentified, summary.names_unread,
+          summary.filter_unevaluated})
+        text(std::to_string(count));
+    return out;
+}
+
 } // namespace yuzu::processes

@@ -7,6 +7,8 @@
 
 #include <processes_detail_rows.hpp>
 
+#include <yuzu/agent/bounded_status.hpp>
+
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -195,4 +197,56 @@ TEST_CASE("processes detail row: the owner columns keep a name and its status ap
     CHECK(columns({"", "call_in_progress"}) == "33||call_in_progress");
     // An account that happens to be called like a cause stays a name.
     CHECK(columns({"not_found", "ok"}) == "33|not_found|ok");
+}
+
+TEST_CASE("processes detail summary row leaves the process columns empty", "[processes]") {
+    pd::DetailSummary summary;
+    summary.verdict = "partial";
+    summary.causes = "row_cap,permission_denied";
+    summary.rows_read = 9;
+    summary.rows_matched = 8;
+    summary.rows_written = 7;
+    summary.exited = 6;
+    summary.torn = 5;
+    summary.refused = 4;
+    summary.unidentified = 3;
+    summary.names_unread = 2;
+    summary.filter_unevaluated = 1;
+    const auto fields = fields_of(pd::detail_summary_row(summary));
+    REQUIRE(fields.size() == pd::kDetailColumns.size());
+    CHECK(fields[0] == "summary");
+    for (std::size_t i = 1; i < pd::kProcessColumns; ++i)
+        CHECK(fields[i].empty());
+    CHECK(std::vector<std::string>(fields.begin() + pd::kProcessColumns, fields.end()) ==
+          std::vector<std::string>{"partial", "row_cap,permission_denied", "9", "8", "7", "6", "5",
+                                   "4", "3", "2", "1"});
+}
+
+TEST_CASE("processes detail summary row fits its reserve with every cause and counter at once",
+          "[processes]") {
+    namespace cause = pd::detail_cause;
+    using yuzu::agent::BoundedStatus;
+    std::string causes;
+    const auto add = [&causes](std::string_view token) {
+        if (!causes.empty())
+            causes += ',';
+        causes += token;
+    };
+    for (const auto token :
+         {cause::kRowCap, cause::kTimeBudget, cause::kByteBudget, cause::kFilterUnevaluated,
+          cause::kRefused, cause::kUnidentified, cause::kNamesCapped, cause::kNamesTimeBudget,
+          cause::kNamesUnread})
+        add(token);
+    for (int i = 0; i <= static_cast<int>(yuzu::shared::ListFault::exception); ++i)
+        add(pd::list_fault_token(static_cast<yuzu::shared::ListFault>(i)));
+    add(std::to_string((std::numeric_limits<int>::min)())); // an os_error's code
+    for (const auto status : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
+                              BoundedStatus::Rejected}) {
+        add(yuzu::agent::bounded_cause(status));
+        add(std::string{cause::kNamesCall} + std::string{yuzu::agent::bounded_cause(status)});
+    }
+    constexpr auto kMost = (std::numeric_limits<std::size_t>::max)();
+    pd::DetailSummary summary{"not_listed", causes, kMost, kMost, kMost, kMost,
+                              kMost,        kMost,  kMost, kMost, kMost};
+    CHECK(pd::detail_summary_row(summary).size() + 1 <= pd::kSummaryReserveBytes);
 }
