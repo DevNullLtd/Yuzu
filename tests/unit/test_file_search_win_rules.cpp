@@ -983,3 +983,17 @@ TEST_CASE("windows user profile rule in both label forms", "[file_search][win_ru
     CHECK_FALSE(is_user_profile_path("/Users/alice", Os::windows)); // no volume component: not a label
     CHECK_FALSE(is_user_profile_path("/C:", Os::windows));
 }
+
+TEST_CASE("windows digest identity: a file that is not the listed one is changed", "[file_search][win_rules]") {
+    using yuzu::shared::fs_read::FileStamp;
+    using End = yuzu::shared::fs_read::StreamEnd;
+    FileStamp stamp;
+    stamp.id = 7;
+    CHECK(digest_end(End::ok, true, 7, stamp) == End::ok);
+    CHECK(digest_end(End::ok, true, 8, stamp) == End::changed);
+    CHECK(digest_end(End::ok, true, 0, stamp) == End::ok);  // the listing gave no id
+    CHECK(digest_end(End::ok, false, 8, stamp) == End::ok); // ids that are not stable compare nothing
+    CHECK(digest_end(End::ok, true, 8, std::nullopt) == End::ok);
+    CHECK(digest_end(End::too_large, true, 8, stamp) == End::too_large);
+    CHECK(digest_end(End::busy, true, 8, stamp) == End::busy);
+}

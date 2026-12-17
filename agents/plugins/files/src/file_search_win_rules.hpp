@@ -52,6 +52,7 @@
 #include "file_search_rows.hpp"
 #include "file_search_volumes.hpp"
 
+#include <file_content_stream.hpp> // StreamEnd, FileStamp
 #include <fs_walk.hpp>
 #include <fs_walk_win_rules.hpp>
 
@@ -316,6 +317,18 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
 // ---- what a listed entry is ----
 
 // ---- extents: the decision before any open, and the readings of the two ioctls ----
+
+/// How the digest read of a listed file ends: `changed` when the file that was read whole is not the listed
+/// one. File ids are compared only where they are stable and the listing gave one; the volume is not compared
+/// (the stamp's serial is 32 bits).
+[[nodiscard]] inline yuzu::shared::fs_read::StreamEnd
+digest_end(yuzu::shared::fs_read::StreamEnd end, bool stable_ids, std::uint64_t listed_file_id,
+           const std::optional<yuzu::shared::fs_read::FileStamp>& stamp) {
+    using yuzu::shared::fs_read::StreamEnd;
+    if (end == StreamEnd::ok && stable_ids && listed_file_id != 0 && stamp && stamp->id != listed_file_id)
+        return StreamEnd::changed;
+    return end;
+}
 
 /// The extents note of a file that CompactOS or another WOF provider backs: spelled once, read by the
 /// decision from a listed tag and by the shell when FSCTL_GET_EXTERNAL_BACKING answers (a CompactOS file

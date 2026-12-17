@@ -495,7 +495,6 @@ public:
     [[nodiscard]] DigestFacts digest(const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id,
                                      const std::vector<std::string>& network, const ReservedCheck& reserved,
                                      const std::function<bool()>& stop) const {
-        using yuzu::shared::fs_read::StreamEnd;
         const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
         const auto tag = static_cast<std::uint32_t>(entry.leg_hint & 0xFFFFFFFFu);
         DigestFacts out;
@@ -510,8 +509,7 @@ public:
                                                         yuzu::agent::kFileContentDeadline);
         });
         auto& read = out.digest.read;
-        if (stable_ && id.file_id != 0 && read.end == StreamEnd::ok && read.stamp && read.stamp->id != id.file_id)
-            read.end = StreamEnd::changed;
+        read.end = wr::digest_end(read.end, stable_, id.file_id, read.stamp);
         return out;
     }
 
