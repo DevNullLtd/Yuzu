@@ -30,7 +30,9 @@
  * asked: it gives name, parent, uids, state, terminal and start time, so a zombie is listed (its
  * task fields `exited`) and another account's process is named where the OS answers. A row neither
  * read answers carries the refusal in every field. An exit stamp on the first rusage read takes the
- * zombie route; one that appears only on the closing read drops the row as exited.
+ * zombie route; one that appears only on the closing read drops the row as exited. CPU time is
+ * `unsupported` when the agent itself runs translated: the kernel's ticks are then not in the
+ * timebase the agent is told.
  *
  * Windows sources are in process_detail_win.hpp: one system snapshot (io = every transfer) and
  * limited handle reads for integrity, elevation, owner_sid (the SID of the process token's user; no
@@ -799,6 +801,8 @@ struct MacProcSource {
 struct MacHostFacts {
     std::uint32_t timebase_numer{0};
     std::uint32_t timebase_denom{0};
+    /// The agent runs under translation: it is told a 1/1 timebase while the kernel counts in its own.
+    bool translated{false};
 };
 
 inline constexpr std::int32_t kMacCpuX86 = 7, kMacCpuArm = 12, kMacCpuX86_64 = 0x01000007,
@@ -963,7 +967,9 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
         }
     } else {
         detail::set_bsd_fields(task, row);
-        if (host.timebase_denom != 0)
+        if (host.translated)
+            row.cpu_time_100ns = std::unexpected(FieldCause::unsupported);
+        else if (host.timebase_denom != 0)
             row.cpu_time_100ns =
                 proc_perf::detail::sat_mul(
                     proc_perf::detail::sat_add(task.total_user, task.total_system),

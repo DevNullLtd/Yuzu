@@ -185,6 +185,18 @@ TEST_CASE("macos: CPU time goes through the timebase and saturates", "[process_d
           std::numeric_limits<std::uint64_t>::max() / 100);
 }
 
+TEST_CASE("macos: CPU time has a value natively and no source under translation",
+          "[process_detail][agent]") {
+    FakeMac fake;
+    fake.host = {125, 3, false};
+    CHECK(got(assemble(fake).row.cpu_time_100ns) == 3750u); // 9000 ticks * 125 / 3 = 375000 ns
+    fake.host = {125, 3, true};
+    const auto a = assemble(fake);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(cause(a.row.cpu_time_100ns) == FieldCause::unsupported);
+    CHECK(got(a.row.resident_bytes) == 8192u);
+}
+
 TEST_CASE("macos: process status, CPU type and no controlling terminal",
           "[process_detail][agent]") {
     const std::vector<std::pair<std::uint32_t, ProcState>> states{

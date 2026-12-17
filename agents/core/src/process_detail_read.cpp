@@ -34,6 +34,7 @@
 #include <mach/mach_time.h>
 #include <sys/proc_info.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
 #include <unistd.h> // getsid
 #else
 #include <cerrno>
@@ -312,7 +313,12 @@ sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
 
     mach_timebase_info_data_t timebase{};
     ::mach_timebase_info(&timebase);
-    const sh::MacHostFacts host{timebase.numer, timebase.denom};
+    // A name the kernel does not hold, or any other failure, means not translated.
+    int translated = 0;
+    std::size_t translated_size = sizeof translated;
+    if (::sysctlbyname("sysctl.proc_translated", &translated, &translated_size, nullptr, 0) != 0)
+        translated = 0;
+    const sh::MacHostFacts host{timebase.numer, timebase.denom, translated == 1};
 
     std::vector<proc_fdinfo> descriptors;
     const sh::MacProcSource source = bind_libproc(descriptors);

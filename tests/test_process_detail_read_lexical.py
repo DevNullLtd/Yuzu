@@ -12,8 +12,8 @@ The reader looks at EVERY process on the host, so what it may do is pinned in so
     read;
   * Linux: /proc is walked through enumerate_proc_pids and read through the no-follow, descriptor
     relative route; no exe, cmdline, environ, maps or mem;
-  * the core TU calls no Nt*/Zw* function and no sysctl, and makes one bounded read, on its own slot,
-    with the caller's deadline;
+  * the core TU calls no Nt*/Zw* function and reads one sysctl by name (whether the agent runs
+    translated), and makes one bounded read, on its own slot, with the caller's deadline;
   * the public header includes exactly the four headers named here and keeps std::function, default
     arguments and test seams out;
   * neither agent core nor the shared headers include a plugin header.
@@ -70,7 +70,10 @@ BANS = re.compile(
 RTL_NAME = re.compile(r"\bRtl[A-Z]\w*")
 RTL_ALLOWED = {"RtlNtStatusToDosError"}
 # The core TU only: the Windows header names the ntdll listing call by design.
-TU_BANS = re.compile(r"\b((?:Nt|Zw)[A-Z]\w*|sysctl|sysctlbyname|KERN_PROC\w*)\b")
+TU_BANS = re.compile(r"\b((?:Nt|Zw)[A-Z]\w*|sysctl(?!\.h)|KERN_PROC\w*)\b")
+# The one sysctl: whether the agent itself runs translated. Matched with strings kept.
+SYSCTL_NAME = re.compile(r"\bsysctlbyname\b")
+SYSCTL_CALL = re.compile(r'\bsysctlbyname\s*\(\s*"sysctl\.proc_translated"\s*,')
 MACH_INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"](mach/[^>\"]*)[>\"]")
 MACH_ALLOWED = {"mach/mach_time.h", "mach/machine.h"}
 PROC_PID = re.compile(r"\bPROC_PID\w*")
@@ -179,6 +182,9 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         out.append(f"{TU}: walks a directory itself ({m.group(1)})")
     for m in TU_BANS.finditer(ident):
         out.append(f"{TU}: names {m.group(1)}")
+    code = lexh.lex(tu)
+    if len(SYSCTL_NAME.findall(code)) != 1 or not SYSCTL_CALL.search(code):
+        out.append(f"{TU}: names sysctlbyname other than once for sysctl.proc_translated")
     if len(GETSID.findall(ident)) != 1 or not GETSID_CALL.search(ident):
         out.append(f"{TU}: the session id is not read by one getsid call on the row's pid")
     if len(BSD_CALL.findall(ident)) != 1:
@@ -255,6 +261,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a /mem literal", add('open("/proc/1/mem", 0);'), 'entry "mem"'),
         ("a /proc path to environ", add('open("/proc/1/environ", 0);'), 'entry "environ"'),
         ("a mach VM include", add("#include <mach/mach_vm.h>"), "mach/mach_vm.h"),
+        ("another sysctl name", swap('"sysctl.proc_translated"', '"kern.procargs2"'),
+         "names sysctlbyname other than once"),
         ("an Rtl name in the core TU", add('resolve("RtlNtStatusToDosError");'),
          "names RtlNtStatusToDosError"),
         ("a stream read", add('std::ifstream f("/proc/1/stat");'), "names ifstream"),
