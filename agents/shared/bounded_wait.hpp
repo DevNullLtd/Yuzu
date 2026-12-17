@@ -167,6 +167,7 @@ template <typename Fn>
 struct BoundedCallResult {
     std::optional<std::invoke_result_t<Fn>> value;
     BoundedCallStatus status{BoundedCallStatus::Rejected};
+    bool threw{false}; ///< with TimedOut: fn() ended in an exception, so no deadline was waited out
 };
 
 /// bounded_call() with the outcome distinguished. bounded_call() below is a
@@ -234,7 +235,7 @@ auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn) -> BoundedCallRes
     std::unique_lock<std::mutex> lock(state->mtx);
     if (state->cv.wait_for(lock, timeout, [&] { return state->done; })) {
         if (state->threw)
-            return {std::nullopt, BoundedCallStatus::TimedOut}; // threw: ended at once, no value
+            return {std::nullopt, BoundedCallStatus::TimedOut, true}; // ended at once, no value
         return {std::move(state->value), BoundedCallStatus::Completed};
     }
     return {std::nullopt, BoundedCallStatus::TimedOut}; // the detached thread finishes on its own time
