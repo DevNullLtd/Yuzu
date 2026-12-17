@@ -287,6 +287,27 @@ TEST_CASE("processes filters: a listing's provenance names what it could not rea
     CHECK(pf::listing_provenance(true, 3) == "processes:exe_unreadable,filter_unevaluated");
 }
 
+TEST_CASE("processes filters: query says not found only when every process was judged",
+          "[processes][agent]") {
+    struct Case {
+        std::size_t matched, unevaluated;
+        std::string_view row;
+        int rc;
+    };
+    const Case cases[] = {
+        {0, 0, "found|false", 0},
+        {1, 0, "found|true", 0},
+        {2, 3, "found|true", 0},
+        {0, 1, "error|filter_unevaluated|name", 1},
+    };
+    for (const Case& c : cases) {
+        INFO(c.matched << " matched, " << c.unevaluated << " unevaluated");
+        const auto answer = pf::query_answer(c.matched, c.unevaluated);
+        CHECK(answer.row == c.row);
+        CHECK(answer.rc == c.rc);
+    }
+}
+
 namespace {
 
 /// Three callables that record their calls and answer as told.

@@ -261,6 +261,22 @@ inline FilterVerdict owner_is(const std::string& user, const Subject& subject, N
                           : "processes:filter_unevaluated";
 }
 
+/// How `query` opens its answer and what it returns: true when a process matched, false when every
+/// process was judged and none did, and a failure when none matched and the name filter could not
+/// be checked against at least one.
+struct QueryAnswer {
+    std::string_view row;
+    int rc;
+};
+
+[[nodiscard]] constexpr QueryAnswer query_answer(std::size_t matched, std::size_t unevaluated) {
+    if (matched > 0)
+        return {"found|true", 0};
+    if (unevaluated == 0)
+        return {"found|false", 0};
+    return {"error|filter_unevaluated|name", 1};
+}
+
 /// One row of list_hashed or list_tree, judged: the image path and hash it is written with.
 struct HashedRow {
     FilterVerdict verdict{FilterVerdict::no};
