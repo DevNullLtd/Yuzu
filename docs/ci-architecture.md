@@ -5547,8 +5547,8 @@ the new names.
 `scripts/ci/`, or a file the canary's vcpkg cache key hashes (`vcpkg.json`,
 `vcpkg-configuration.json`, `triplets/x64-linux.cmake`). The named
 `ci-infrastructure` class in `scripts/ci/detect-code-change.sh` owns both the
-path rules and `git diff` error handling. If the diff cannot be established, it returns changed=true so
-the canary runs fail-closed. Canary mirrors the linux build on a fresh-disk
+path rules and `git diff` error handling. If the diff cannot be established, it
+returns changed=true so the canary runs fail-closed. Canary mirrors the linux build on a fresh-disk
 GHA-hosted `ubuntu-24.04` with `actions/cache` for vcpkg + ccache — catches
 workflow regressions before main.
 

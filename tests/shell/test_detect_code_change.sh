@@ -269,11 +269,12 @@ expect_caller() {
 if [ -f "$workflow" ]; then
   # The key's inputs must be the list the classifier cases above use: an input
   # added to the key needs the same path in the ci-infrastructure class. Reads
-  # every quoted path on the `key:` line of the step itself, so a commented-out
-  # copy of the key or a second hashFiles() cannot hide a difference. Parts of
-  # the key that are not paths (VCPKG_COMMIT) are unquoted and not compared.
-  key_inputs=$(awk '/^ *id: cache-vcpkg-canary$/ {s=1; next} /^ *- / {s=0} s && /^ *key:/' \
-    "$workflow" | { grep -o "'[^']*'" || true; } | tr -d "'" | sort)
+  # every quoted path in the step's own `key:` value, wrapped or not, so a
+  # commented-out copy of the key or a second hashFiles() does not hide a
+  # difference. Parts of the key that are not paths (VCPKG_COMMIT) are unquoted
+  # and not compared.
+  key_inputs=$(awk '/^ *#/ {next} /^ *id: cache-vcpkg-canary$/ {s=1; next} /^ *- / {s=0}
+      /^ *[a-z-]+:/ {k = /^ *key:/} s && k' "$workflow" | { grep -o "'[^']*'" || true; } | tr -d "'" | sort)
   want_inputs=$(printf '%s\n' "${canary_vcpkg_inputs[@]}" | sort)
   if [ "$key_inputs" = "$want_inputs" ]; then
     printf '  [pass] %s\n' "canary vcpkg key hashes exactly the classified inputs"; pass=$((pass + 1))
