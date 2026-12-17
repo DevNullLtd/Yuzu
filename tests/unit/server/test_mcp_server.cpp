@@ -74367,3 +74367,89 @@ TEST_CASE("MCP Guardian: status tools split online from offline errored rules an
         CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
     }
 }
+
+// Both stream pumps recheck with the attach credential pinned (mcp::revalidate_attached). The
+// recheck runs on the pump's first tick, so one provider call per case takes about one tick.
+TEST_CASE("MCP streams: a GET tail recheck runs pinned to the attach credential",
+          "[mcp][transport][2f][stream]") {
+    namespace smcp = yuzu::server::mcp;
+    namespace pin = yuzu::server::request_pin;
+
+    yuzu::MetricsRegistry metrics;
+    smcp::McpSessionRegistry sessions{smcp::McpSessionRegistry::Config{}, {}, &metrics};
+    yuzu::server::detail::StreamBudget budget{{.global_cap = 8}};
+
+    std::vector<std::string> pinned;
+    McpTestServer ts;
+    ts.session_registry_for_test = &sessions;
+    ts.metrics_for_test = &metrics;
+    ts.stream_budget_for_test = &budget;
+    ts.mock_api_token_id = "tok-attach";
+    ts.revalidate_fn_for_test = [&pinned](const httplib::Request&, const std::string&) {
+        const auto* first = pin::first_actor();
+        pinned.push_back(first ? first->api_token_id : std::string{"<unpinned>"});
+        return yuzu::server::auth::CredentialCheck::kRevoked;
+    };
+
+    ts.start();
+    const auto sid = mint_session(ts);
+    REQUIRE_FALSE(sid.empty());
+    auto res = ts.call_raw("GET", "", {{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}});
+    REQUIRE(res->content_provider_);
+    pin::end_request();
+    const auto run = yuzu::server::test::drive_chunked_provider_once(*res);
+    CHECK(run.body.find("credential_revoked") != std::string::npos);
+    CHECK(pinned == std::vector<std::string>{"tok-attach"});
+}
+
+TEST_CASE("MCP streams: a streamed POST recheck runs pinned to the attach credential",
+          "[pg][mcp][transport][2f][stream]") {
+    namespace smcp = yuzu::server::mcp;
+    namespace pin = yuzu::server::request_pin;
+
+    yuzu::MetricsRegistry metrics;
+    smcp::McpSessionRegistry sessions{smcp::McpSessionRegistry::Config{}, {}, &metrics};
+    yuzu::server::detail::StreamBudget budget{{.global_cap = 8}};
+
+    std::vector<std::string> pinned;
+    McpTestServer ts;
+    ts.session_registry_for_test = &sessions;
+    ts.metrics_for_test = &metrics;
+    ts.stream_budget_for_test = &budget;
+    ts.mock_api_token_id = "tok-attach";
+    ts.revalidate_fn_for_test = [&pinned](const httplib::Request&, const std::string&) {
+        const auto* first = pin::first_actor();
+        pinned.push_back(first ? first->api_token_id : std::string{"<unpinned>"});
+        return yuzu::server::auth::CredentialCheck::kRevoked;
+    };
+
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::server::ExecutionTracker& tracker = *tracker_bundle;
+    yuzu::server::ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+    smcp::McpStreamBridge bridge{&bus, &sessions, &metrics};
+    ts.execution_tracker_for_test = &tracker;
+    auto dispatch =
+        [](const std::string&, const std::string&, const std::vector<std::string>&,
+           const std::string&, const std::unordered_map<std::string, std::string>&,
+           const std::string&,
+           const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+        return {.sent = 1, .command_id = "cmd-pinned"};
+    };
+    ts.start_with_dispatch(dispatch, "operator");
+    ts.mcp.set_stream_bridge(&bridge);
+    const auto sid = mint_session(ts);
+    REQUIRE_FALSE(sid.empty());
+    const std::string body =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":"execute_instruction",)"
+        R"("arguments":{"plugin":"os_info","action":"version"},)"
+        R"("_meta":{"progressToken":"tok-pin"}}})";
+    auto res =
+        ts.call_raw("POST", body, {{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}});
+    INFO(res->body);
+    REQUIRE(res->content_provider_);
+    pin::end_request();
+    const auto run = yuzu::server::test::drive_chunked_provider_once(*res);
+    CHECK(run.body.find("credential_revoked") != std::string::npos);
+    CHECK(pinned == std::vector<std::string>{"tok-attach"});
+}

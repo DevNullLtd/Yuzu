@@ -1,5 +1,7 @@
 #include "mcp_stream.hpp"
 
+#include "request_credential_pin.hpp"
+
 #include "mcp_jsonrpc.hpp"
 #include "mcp_session.hpp"
 #include "mcp_transport.hpp"
@@ -1573,17 +1575,29 @@ bool McpPostPump::pump_once_impl(const WriteFn& write) {
     return true;
 }
 
+StreamRevalidate revalidate_attached(const StreamRevalidateFn& revalidate,
+                                     const auth::Session& admitted,
+                                     const httplib::Request& original_req,
+                                     const std::string& expected_principal) {
+    const request_pin::RequestScope scope;
+    // The first credential of a fresh scope is always admitted.
+    if (!request_pin::bind(admitted))
+        return StreamRevalidate::kRevoked;
+    return revalidate(original_req, expected_principal);
+}
+
 // ── GET tail ────────────────────────────────────────────────────────────────
 
 void handle_get_tail(const httplib::Request& req, httplib::Response& res,
-                     const McpSessionBinding& binding, McpSessionRegistry& sessions,
-                     sse_bus::StreamBudget* budget, const StreamRevalidateFn& revalidate,
-                     yuzu::MetricsRegistry* metrics, const StreamAuditFn& audit_fn,
-                     std::size_t per_principal_cap, StreamAuditPrincipal audit_principal,
+                     const McpSessionBinding& binding, const auth::Session& admitted,
+                     McpSessionRegistry& sessions, sse_bus::StreamBudget* budget,
+                     const StreamRevalidateFn& revalidate, yuzu::MetricsRegistry* metrics,
+                     const StreamAuditFn& audit_fn, std::size_t per_principal_cap,
+                     StreamAuditPrincipal audit_principal,
                      const StreamPrincipalAuditFn& principal_audit_fn) {
-    // Everything below that is per-principal (the StreamBudget lease, the per-tick
-    // revalidation) keys on the username alone; the credential class only gates the
-    // session lookups.
+    // The StreamBudget lease keys on the username alone and the credential class gates the
+    // session lookups. The per-tick revalidation is bound to `admitted`, the attach
+    // credential (`revalidate_attached`).
     const std::string& principal = binding.principal;
     const auto cid = yuzu::server::detail::make_correlation_id();
     const auto audit = [&](const char* action, const char* result, const std::string& target_id,
@@ -1766,11 +1780,11 @@ void handle_get_tail(const httplib::Request& req, httplib::Response& res,
     auto req_copy = std::make_shared<httplib::Request>(req);
     const std::string audit_sid = yuzu::server::detail::sanitize_detail_value(sid.substr(0, 8));
 
-    auto revalidate_fn = [req_copy, principal, revalidate]() -> StreamRevalidate {
+    auto revalidate_fn = [req_copy, principal, admitted, revalidate]() -> StreamRevalidate {
         if (!revalidate) {
             return StreamRevalidate::kValid;  // test seam; production always wires this
         }
-        return revalidate(*req_copy, principal);
+        return revalidate_attached(revalidate, admitted, *req_copy, principal);
     };
     // `sessions` is a ServerImpl member; stop() joins the web workers before any member
     // destructs, so no provider can outlive it.

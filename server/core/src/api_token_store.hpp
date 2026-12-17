@@ -357,6 +357,13 @@ public:
     /// every call is one read: a lease or query failure is `kUnavailable`, never `kInvalid`.
     CheckedToken validate_token_checked(const std::string& raw_token, TokenReadMode mode);
 
+    /// Length of a `token_id`: that many leading hex digits of the raw token's SHA-256.
+    static constexpr std::size_t kTokenIdLength = 24;
+
+    /// The `token_id` the row for `raw_token` carries, computed without a store read. It says
+    /// nothing about whether such a row exists or is live.
+    [[nodiscard]] std::string token_id_of(const std::string& raw_token) const;
+
     /// List all tokens (for admin UI). Raw token values are never returned.
     /// Authoritative read (ADR-0012 §1): `unexpected` on a runtime DB error, a
     /// value (possibly empty) on success — never an empty vector papering over
