@@ -4,6 +4,9 @@
  */
 #include "outbound_connection_routes.hpp"
 
+#include "auth_routes.hpp"
+#include "rbac_store.hpp"
+#include "test_api_token_pg_helper.hpp" // ApiTokenStorePg
 #include "outbound_connection_pg_support.hpp"
 #include "outbound_credential_injection.hpp" // detail::append_base64 (leak scan)
 #include "test_route_sink.hpp"
@@ -15,6 +18,8 @@
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <shared_mutex>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -62,6 +67,9 @@ struct Harness {
 
     bool wire_auth{true};
     bool wire_store{true};
+    /// When set, the routes' auth, permission and same-site session come from these real gates
+    /// instead of the fakes.
+    AuthRoutes* real_gates{nullptr};
     int pool_size{kHostLookupPoolSize};
 
     OutboundConnectionRoutes routes;
@@ -112,6 +120,18 @@ struct Harness {
         if (wire_store) {
             deps.store = pg.store.get();
             deps.catalogue = &yuzu::test::admin_catalogue();
+        }
+        if (real_gates != nullptr) {
+            deps.auth_fn = [this](const httplib::Request& req, httplib::Response& res) {
+                return real_gates->require_auth(req, res);
+            };
+            deps.perm_fn = [this](const httplib::Request& req, httplib::Response& res,
+                                  const std::string& type, const std::string& op) {
+                return real_gates->require_permission(req, res, type, op);
+            };
+            deps.write_gate.resolve_session = [this](const httplib::Request& req) {
+                return real_gates->resolve_session(req);
+            };
         }
         deps.lookup = [calls = lookups, this](const std::string&) {
             ++*calls;
@@ -236,6 +256,52 @@ void check_unchanged(Harness& h, std::int64_t id) {
     CHECK(c.revision == 1);
     CHECK_FALSE(c.paused);
 }
+
+yuzu::test::PgTestTemplate real_gates_rbac_tpl{
+    "rbacstore_outboundadmin", [](const std::string& dsn) {
+        pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+        RbacStore store{pool};
+        if (!store.is_open())
+            throw std::runtime_error("rbac (outbound admin) template: store failed to migrate");
+    }};
+
+/// The real `AuthRoutes` gates over a real RBAC store (enforced) and API token store, with one
+/// durable Administrator, "minter".
+struct RealGates {
+    Config cfg{};
+    yuzu::MetricsRegistry metrics;
+    auth::AuthManager auth_mgr{};
+    pg::PgPool pool;
+    RbacStore rbac;
+    yuzu::test::ApiTokenStorePg api_tokens;
+    std::shared_mutex oidc_mu;
+    std::unique_ptr<oidc::OidcProvider> oidc_provider;
+    std::unique_ptr<AuthRoutes> ar;
+
+    explicit RealGates(const std::string& dsn) : pool{{.conninfo = dsn, .size = 2}}, rbac{pool} {
+        REQUIRE(pool.valid());
+        REQUIRE(rbac.is_open());
+        rbac.set_rbac_enabled(true);
+        auth_mgr.set_metrics_registry(&metrics);
+        REQUIRE(auth_mgr.upsert_user("minter", "correct-horse-battery-staple", auth::Role::admin));
+        REQUIRE(rbac.assign_role({"user", "minter", "Administrator"}).has_value());
+        ar = std::make_unique<AuthRoutes>(cfg, auth_mgr, &rbac, api_tokens.get(),
+                                          /*audit_store=*/nullptr, /*mgmt_group_store=*/nullptr,
+                                          /*tag_store=*/nullptr, /*analytics_store=*/nullptr,
+                                          oidc_mu, oidc_provider);
+    }
+
+    /// The Authorization header of a token minted by "minter"; empty scope = not service-scoped.
+    std::string bearer(const std::string& scope_service) {
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+        const auto raw = api_tokens->create_token("outbound-admin-test", "minter", now + 3600,
+                                                  scope_service, "");
+        REQUIRE(raw.has_value());
+        return "Bearer " + *raw;
+    }
+};
 
 class LogCapture {
 public:
@@ -400,6 +466,44 @@ TEST_CASE("outbound connection routes[pg]: permission, step-up and operation per
     h.denied_op.reset();
     h.authenticated = false;
     CHECK(h.get()->status == 401);
+}
+
+TEST_CASE("outbound connection routes[pg]: the real gates refuse a service-scoped token on every "
+          "route",
+          "[pg][outbound_connection_routes][service_scope]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db, real_gates_rbac_tpl);
+    RealGates gates{rbac_db.dsn()};
+    // The service-scoped ceiling holds the grants, so what refuses is the default deny of a
+    // service-scoped token, not a missing permission.
+    for (const char* op : {"Read", "Write", "Delete"})
+        REQUIRE(gates.rbac.set_permission({"ITServiceOwner", "OutboundConnection", op, "allow"})
+                    .has_value());
+
+    Harness h;
+    h.real_gates = gates.ar.get();
+    h.start();
+    const std::string plain = gates.bearer("");
+    const std::string scoped = gates.bearer("printers");
+
+    // Control: the same minter's unscoped token is admitted by the same gates.
+    h.sink.default_headers = {{"Authorization", plain}};
+    const auto id = h.create(create_body());
+    CHECK(h.get()->status == 200);
+
+    h.sink.default_headers = {{"Authorization", scoped}};
+    const auto refused = [](const httplib::Response& res) {
+        INFO(res.body);
+        CHECK(res.status == 403);
+        CHECK(res.body.find("global-safe allow-list") != std::string::npos);
+    };
+    refused(*h.get());
+    refused(*h.get("/" + std::to_string(id)));
+    for (const auto& m : kMutations) {
+        INFO(m.label);
+        const auto [path, body] = request_for(h, m, id);
+        refused(*h.call(m.method, path, body));
+    }
+    check_unchanged(h, id);
 }
 
 TEST_CASE("outbound connection routes[pg]: a cross-site cookie write changes nothing",
