@@ -349,9 +349,8 @@ struct RawRead {
 
 /// The names under /proc/<pid>/fd, counted and never opened.
 struct FdCount {
-    int err{0};
+    int err{0}; ///< errno of the failed open or readdir: `count` is then short
     bool capped{false};
-    bool enumeration_error{false};
     bool cut{false}; ///< the time budget ended the walk: `count` is short
     std::uint64_t count{0};
 };
@@ -499,7 +498,7 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
         row.handles = std::unexpected(FieldCause::oversized);
     } else if (fds.cut) {
         row.handles = std::unexpected(FieldCause::budget_exhausted);
-    } else if (!fds.enumeration_error) { // a short count is never a value
+    } else {
         row.handles = fds.count;
     }
 
@@ -558,8 +557,9 @@ FdCount count_fd_names(DIR* fds, std::size_t cap, const std::function<bool()>& o
             return true;
         },
         readdir_fn);
+    if (walk.enumeration_error)
+        out.err = errno != 0 ? errno : EIO; // walk_dir_capped leaves the failing readdir()'s errno
     out.capped = walk.truncated;
-    out.enumeration_error = walk.enumeration_error;
     return out;
 }
 

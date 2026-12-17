@@ -476,8 +476,13 @@ TEST_CASE("assemble: the descriptor count, or the cause of not counting",
     fake.fds = {.capped = true, .count = yuzu::shared::kFdCountCap};
     CHECK(cause(assemble(fake).row.handles) == FieldCause::oversized);
 
-    fake.fds = {.enumeration_error = true, .count = 3};
+    // A walk that failed part-way: its errno is the cause, never the short count.
+    fake.fds = {.err = EIO, .count = 3};
     CHECK(cause(assemble(fake).row.handles) == FieldCause::unreadable);
+    fake.fds = {.err = EACCES, .count = 3};
+    const auto walk_refused = assemble(fake);
+    CHECK(cause(walk_refused.row.handles) == FieldCause::permission_denied);
+    CHECK(walk_refused.tally.refused == 1);
     fake.fds = {.cut = true, .count = 64}; // a short count is never a value
     CHECK(cause(assemble(fake).row.handles) == FieldCause::budget_exhausted);
 }
@@ -635,7 +640,7 @@ TEST_CASE("count_fd_names: the names, the cap and a failed readdir", "[process_d
     const FdCount all = count(10);
     CHECK(all.count == 3);
     CHECK_FALSE(all.capped);
-    CHECK_FALSE(all.enumeration_error);
+    CHECK(all.err == 0);
     const FdCount capped = count(2);
     CHECK(capped.count == 2);
     CHECK(capped.capped);
@@ -644,15 +649,17 @@ TEST_CASE("count_fd_names: the names, the cap and a failed readdir", "[process_d
     REQUIRE(dir.opened());
     dirent first{};
     std::snprintf(first.d_name, sizeof first.d_name, "0");
-    int calls = 0;
-    const FdCount failed =
-        yuzu::shared::count_fd_names(dir.dir.get(), 10, never, [&](DIR*) -> dirent* {
+    const auto failing = [&](int code) {
+        int calls = 0;
+        return yuzu::shared::count_fd_names(dir.dir.get(), 10, never, [&](DIR*) -> dirent* {
             if (calls++ == 0)
                 return &first;
-            errno = EIO;
+            errno = code;
             return nullptr;
         });
-    CHECK(failed.enumeration_error);
+    };
+    CHECK(failing(EIO).err == EIO);
+    CHECK(failing(EACCES).err == EACCES);
 }
 
 TEST_CASE("count_fd_names: the time budget is asked again before every 64 further names",
