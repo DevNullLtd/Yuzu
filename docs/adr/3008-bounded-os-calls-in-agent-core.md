@@ -48,8 +48,9 @@ Considered and rejected:
 
 ### D2. One shared driver
 
-`bounded_single_flight.hpp` is the driver. Each function has its own process-wide slot. The deadline
-covers the wait for the slot and the call together.
+`bounded_single_flight.hpp` is the driver. Each function has its own process-wide slot, except the walk's
+page, stamp and hash reads, which have one per volume (D6). The deadline covers the wait for the slot and the
+call together.
 
 | Status | Meaning |
 |---|---|
@@ -79,6 +80,15 @@ covers the wait for the slot and the call together.
   cannot be built) is `Rejected` in `hash_file_handle_bounded` and in `read_tag_ea_bounded` and
   `write_tag_ea_bounded`: no worker starts, and the duplicate of the handle closes on the calling thread.
   The tag attribute calls wait behind a healthy call inside their own deadline (`SlotWait::within_deadline`).
+- Update (2026-12-16, ADR-3012): `read_open_descriptors` on Windows also uses a probe lane, one thread
+  per listing that runs the queries on each duplicated handle. A query that does not answer inside its
+  stall wait parks that thread and the listing starts another; at most 32 threads are parked across
+  listings, each counted until its duplicate is closed. A parked thread is never joined, holds only its
+  own state and its duplicate, ends when the OS answers, and nothing waits for it at process exit. A
+  handle is duplicated only once a probe thread can take it, and that thread, not the slot's worker,
+  closes the duplicate (D3): closing one can block for as long as the query could. The listing's worker
+  releases the slot as usual. This is an exception to "at most one thread per function is ever
+  abandoned" for this function only.
 
 ### D3. The worker owns every resource
 
@@ -91,6 +101,10 @@ covers the wait for the slot and the call together.
   `Rejected`, a spent budget) closes its unused duplicate on the calling thread.
 - This covers COM (the VSS walk). It applies unchanged to a future `DeviceIoControl`, `ioctl` or
   IOKit call, each of which gets its own core function.
+- Update (2026-12-16, ADR-3012): the duplicates `read_open_descriptors` makes of another process's
+  handles on Windows are owned by the probe thread that queries each, never by the slot's worker or the
+  caller: every duplicate is closed on a probe thread, so a close that blocks holds that thread, counted
+  against the cap of D2, and not the slot.
 
 ### D4. Reporting
 
@@ -137,7 +151,7 @@ covers the wait for the slot and the call together.
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
-  `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
+  `file_content_read.hpp`, `efi_variable_read.hpp`, `walk_read.hpp` and the `win_*.hpp` headers only. It does not include
   `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
@@ -331,17 +345,27 @@ over 1,250 ms raises the constant.
 
 `yuzu::agent::read_open_descriptors` (`agents/core/include/yuzu/agent/open_descriptor_read.hpp`,
 `kOpenDescriptorsDeadline` 30000 ms, `g_open_descriptor_slot`) bounds one listing of what one process, or every
-process up to 16,384, has open, on Linux and macOS; on Windows it answers `Completed` with `unsupported` and starts
-no worker. One deadline covers the wait for the slot and, on Linux, the `/proc` walk, the agent's own four network
+process up to 16,384, has open, on Linux, macOS and Windows. One deadline covers the wait for the slot and, on Linux, the `/proc` walk, the agent's own four network
 tables once, for a named pid whose directory is absent one read of this process's own mount table (1 MiB at most),
 and for each process the two directory opens, two `stat` reads and, for each descriptor, one
 `readlinkat` and one `statx`; on macOS, the one pid listing and for each process the two resource-usage reads, the
-descriptor list and one libproc record per descriptor. The worker takes no new process or descriptor after three
-quarters of the deadline, so a listing the budget cut returns `Completed` with `cut_time_budget` and the rows it
+descriptor list and one libproc record per descriptor; on Windows, the one process snapshot, the four owner-pid
+tables, the one handle snapshot, for each process one open and two time samples, and for each File handle one
+duplicate and its queries on the probe lane (D2 update). The worker takes no new process or descriptor after three
+quarters of the deadline (on Windows one stall wait earlier), so a listing the budget cut returns `Completed` with `cut_time_budget` and the rows it
 has, while a call that did not complete returns an empty list with outcome `failed`. Its test seam is declared in
 `agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam or the reader, and
 `tests/test_open_descriptors_lexical.py` fails on any plugin text that does. The measured worst healthy
 time is reported in the pull request. What a listing proves, and what it does not, is ADR-3012.
+
+Measurement for the Windows leg of `read_open_descriptors` (2026-12-16, one Windows 11 x64 host, about 101,000
+handles of which 4,500 to 4,700 were File handles, an optimised MSVC build of a throwaway program that makes the
+same calls, not committed and not the shipped reader, the host not guaranteed idle and shared with another build for
+the LocalSystem runs): with a 250 ms stall wait the first listing of the whole host took 5,711 ms as an
+administrator with the debug privilege and 5,859 ms as LocalSystem, of which 5,591 and 5,620 ms were stall waits on
+22 stuck objects, and later listings by the administrator's process took 104 to 439 ms. The 30,000 ms deadline is
+5.1 times the worst first listing at that wait. With a 1,000 ms stall wait the first listing took 21,318 and
+22,358 ms. A host that measures a healthy listing over 7,500 ms raises the constant.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
@@ -370,6 +394,27 @@ Measurement for `hash_file_handle_bounded` (2026-12-13, one Windows host, native
 Measurement for `hash_file_handle_bounded`, cold and loaded (2026-12-14, the same Windows host and build, on a renamed copy of the test binary and a data directory that Defender's `Get-MpPreference` does not exclude; no exclusion setting was changed). Idle host, cold and warm passes, both I/O modes: the slowest 1 MiB call took 0.023 s (the base deadline is 87 times that), the slowest healthy rate was 34.3 MiB/s on a cold 4 GiB read (the floor of 4 MiB/s has an 8.6x margin) and the slowest 4 GiB call took 119 s (four times that is 8 minutes, under the 30-minute ceiling), so all three constants hold at the D6 margin on an idle host. Known limit: under a saturating load made by another process on the same volume, a cold 1 GiB read took about 910 s (1.13 MiB/s), which is below the floor, and four times that exceeds the ceiling, so a saturated disk times out. The call answers a retryable `TimedOut` at its deadline and never a wrong digest. The loaded figure comes from a run cut short and reconstructed from a two-second sampler; it is not repeated on a release build, a spinning disk, a network share, ReFS or a milder load. Owner ruling 2026-12-14: the idle result is the healthy time the constants are set from, and the loaded limit stays recorded here.
 
 Measurement for `read_tag_ea_bounded` and `write_tag_ea_bounded` (2026-12-15, one Windows 11 host, MSVC debug build, a local NTFS volume with volume flags `0x3e72eff`, an elevated administrator token; the hidden case `[win_file_ea_measure]` in `tests/unit/test_win_file_ea.cpp`, run by hand once, on a file the case had just made): 200 sequential reads and 200 sequential writes of the 50-byte tag on a held handle, every write a different value so every write set; every call answered `Completed` and every write `ok`. A read took 0.148 ms at the fastest, 0.162 ms at the median, 0.218 ms at the 99th percentile and 0.647 ms at the slowest; a write took 0.169, 0.184, 0.283 and 0.309 ms. `kFileEaDeadline` holds only if the worst healthy time is 1,250 ms or less (4x, D6): the slowest call is under a thousandth of that bar, and the 5000 ms deadline is more than 7,700 times the slowest read and more than 16,000 times the slowest write, so the constant stays at 5000 ms. Not measured: a pass under load, ReFS, a network share, a release build and a standard-user token (no standard account exists on the host); a host that measures a healthy call over 1,250 ms raises the constant. `[win_file_ea_volume]` reports each answer on one volume named by `YUZU_TEST_FILE_EA_DIR`: a volume that keeps no extended attributes answers `unsupported`, and a saturated volume times out and is a recorded limit, as for the handle hash.
+
+The walk reads of the Imprint baseline (`yuzu::agent`, `walk_read.hpp`, ADR-3019) run on the same driver on
+every OS. Each takes the caller's stop flag: once it is set, the wait ends within `kGiveUpGrace` (2000 ms) and
+the call reads `TimedOut`. The page, stamp and hash reads below have one slot per volume each, keyed by the volume's walk root, so a call that never returns holds its own volume's slot only; past 384 distinct (read, root) pairs the later roots share one slot per read.
+
+| Function (`yuzu::agent`) | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|
+| `read_walk_page` | `kWalkPageDeadline` | 60000 ms | one per volume | one directory acquired hop by hop (Windows: the volume root and each directory below it) and one page of at most the caller's cap of names |
+| `read_walk_stamp` | `kWalkStampDeadline` | 10000 ms | one per volume | the no-follow open of one entry and its stamp; no byte is read |
+| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline` | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | one per volume | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded`, whose own ceiling applies |
+| `read_walk_mounts` (Linux, macOS) | `kWalkMountsDeadline` | 10000 ms | `g_mounts_slot` | the whole mount table |
+| `read_free_space` | `kWalkSpaceDeadline` | 5000 ms | `g_space_slot` | one free-space query of the volume holding one directory |
+| `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |
+| `walk_hash_kind_of` (Windows) | none | none | none | maps a finished hash's answer; no OS call |
+
+Measurement for the walk reads (2026-12-15, one Mac, macOS 27.2.1, arm64, 10 cores, debug build, warm file
+cache, not guaranteed idle; a temporary test case, not committed): `read_walk_page` of a directory of 50,000
+files, worst of 10 calls, 211 ms; `read_walk_stamp`, worst of 50,000 calls, 3.4 ms; `read_walk_mounts`, worst of
+100 calls, 1.2 ms; `hash_walk_file` at duty 50, a 1 GiB file, worst of 3 calls, 36.4 s, and a 1-byte file, worst
+of 1,000 calls, 0.26 ms; `read_free_space` of the temporary directory, worst of 1,000 calls, 0.27 ms. Linux:
+not measured. Windows: not measured. A cold file and a spinning disk are not measured.
 
 ### D7. Not covered; stays in #3925
 
@@ -422,7 +467,7 @@ They are valid callers:
 | Criterion | Answer |
 |---|---|
 | A recorded decision on bounding OS calls, covering COM, `DeviceIoControl`, `ioctl` and IOKit, and in-flight resources | D1 and D3. The `disk_actions` `volumes` reads are `read_volumes`; its `smart` reads are not converted (D7, #3925). |
-| A shared primitive is safe against unload, and the `bounded_wait.hpp` limits are met or superseded | D1, D2 and D5. The worker runs agent-core code; at most one is abandoned per function; a refusal at the 64-call ceiling is `Rejected`, reported as `deadline_exceeded`; plugin use is superseded. |
+| A shared primitive is safe against unload, and the `bounded_wait.hpp` limits are met or superseded | D1, D2 and D5. The worker runs agent-core code; at most one is abandoned per function (the probe lane of D2's 2026-12-16 update excepted); a refusal at the 64-call ceiling is `Rejected`, reported as `deadline_exceeded`; plugin use is superseded. |
 | The `filesystem_posture` VSS read adopts the outcome and its hazard banner is removed or narrowed | It calls `read_vss_snapshots`; the banner is gone and the plugin README states the 15 s bound. |
 | A test or documented manual procedure shows a wedged provider no longer exhausts the dispatch pool | Test: `tests/unit/test_bounded_single_flight.cpp`, `a stalled slot does not wedge the thread pool`: with the call still blocked, all twelve tasks on a four-thread pool finish (one `TimedOut`, the rest `Abandoned` or `Busy`) and a later plain task runs. Per reader, for example `tests/unit/test_win_vss_snapshots.cpp`: a never-returning reader times out, the next call is `Abandoned` without starting a reader, then the slot recovers. Manual procedure below. |
 
@@ -450,7 +495,8 @@ the D7 list and stay there.
 ## Consequences
 
 - A hung service costs one blocked agent-core thread per function instead of a dispatch worker per
-  command. The blocked thread stays until the OS call returns or the process exits.
+  command (the probe lane of D2's 2026-12-16 update can hold up to its parked cap). The blocked thread
+  stays until the OS call returns or the process exits.
 - A new blocking call means a new core function, its own slot and constant, and a portable result
   type the plugin's decisions can be unit-tested on.
 - Capped reads report a partial list where an uncapped read would have streamed everything.

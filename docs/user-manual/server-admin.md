@@ -6958,14 +6958,20 @@ even if the first stop was progressing normally — so double-signalling stop
 tooling will force-kill healthy agents; send one signal and wait. You no longer
 need `SIGKILL` to recover a stuck agent. SQLite state is WAL crash-safe across
 the hard exit. Separately (#2233 item 3), a stuck teardown is now also caught
-automatically: `AgentImpl::stop()` and the agent's own `run()`-exit teardown
-each arm a 20-second internal watchdog, and self hard-exit (**code 4** — new,
+automatically: `AgentImpl::stop()`, the agent's final plugin shutdown (every
+plugin's `shutdown()`) and its `run()`-exit teardown each arm a
+20-second internal watchdog, and self hard-exit (**code 4** — new,
 distinct from this section's exit 1 and the crash-loop-backstop's exit 3
-below) if guardian/spark/DEX teardown or any other blocking step hasn't
-returned within it (on a Windows agent with Spark detection enabled, see
-*After an agent exit with code 4* below for what a code 4 can cost). Separately again
+below) if guardian/spark/DEX teardown, a plugin's `shutdown()` or any other
+blocking step inside them hasn't returned within it (on a Windows agent with
+Spark detection enabled, see *After an agent exit with code 4* below for what a
+code 4 can cost). A thread held in an uninterruptible disk wait inside the
+operating system can still delay the process exit after the watchdog fires. On
+Windows a watchdog exit triggers the service's recovery restart. The joins before
+the final plugin shutdown have no watchdog of their own: the command thread pool,
+and the update, heartbeat, keepalive and sync threads. Separately again
 (#4666 PR-2), once the rest of shutdown
-has already finished (after both watchdogs above have been cancelled and
+has already finished (after the watchdogs above have been cancelled and
 after the F3 orphan-exit check below has run), the agent tears down its own
 async log hand-off logger before the process exits: **code 5** (distinct from
 codes 1/3/4) fires from EITHER of two causes at that step — a 2-second

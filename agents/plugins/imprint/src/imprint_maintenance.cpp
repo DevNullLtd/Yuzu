@@ -60,17 +60,22 @@ void MaintenanceWorker::join() {
 }
 
 void MaintenanceWorker::run() {
-    const std::function<bool()> stop_requested = [this] {
-        std::lock_guard lock(mu_);
-        return stop_;
-    };
+    const TickEnv env{
+        [this] {
+            std::lock_guard lock(mu_);
+            return stop_;
+        },
+        [this](std::chrono::milliseconds time) {
+            std::unique_lock nap_lock(mu_);
+            return cv_.wait_for(nap_lock, time, [this] { return stop_; });
+        }};
     std::unique_lock lock(mu_);
     while (!stop_) {
         wake_ = false;
         lock.unlock();
         TickOutcome outcome = TickOutcome::store_error;
         try {
-            outcome = tick_(stop_requested);
+            outcome = tick_(env);
         } catch (const std::exception& e) {
             spdlog::warn("Imprint: a maintenance tick failed: {}", e.what());
         } catch (...) {

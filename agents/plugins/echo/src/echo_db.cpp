@@ -17,7 +17,7 @@
 #include "echo_fold.hpp"
 #include "echo_fold_schema.hpp"
 #include "echo_schema_registry.hpp"
-#include "echo_sqlite_progress.hpp"
+#include <sqlite_progress.hpp>
 #include "echo_status_format.hpp" // kV10MigrationFailedPrefix, kEarlierStepPrefix
 #include "echo_usage.hpp"
 
@@ -2242,7 +2242,8 @@ EchoDatabase::execute_user_query(const std::string& sql, int max_rows,
     // Per-call (not installed in open(): EchoDatabase is moved after open, so a context
     // pointer into the object would dangle). Covers prepare and every step.
     const auto until = std::chrono::steady_clock::now() + deadline;
-    ScopedProgressHandler guard(query_db_, [until] { return std::chrono::steady_clock::now() >= until; });
+    yuzu::shared::ScopedProgressHandler guard(query_db_,
+                                              [until] { return std::chrono::steady_clock::now() >= until; });
     // One answer for a deadline hit, whether it interrupted the prepare (a schema reload) or a step.
     const auto deadline_exceeded = [&deadline] {
         // The SQL text is deliberately not logged.

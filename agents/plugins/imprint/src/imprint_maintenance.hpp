@@ -5,8 +5,9 @@
  * outlives the plugin (ADR-3019 invariant 7). A tick is a bounded run of batches that checks the
  * stop request between batches, so a join returns within one batch of eviction or trim, or within
  * one coalesce of at most kMaxCoalesceNames names (the one step that deletes more than a batch).
- * In this build a tick reads the settings and enforces the byte budget; it walks nothing, hashes
- * nothing and reads no file outside the data directory.
+ * run_tick reads the settings and enforces the byte budget; it reads no file. The plugin's tick then
+ * runs one step of the baseline (imprint_baseline.hpp), which lists and hashes through the operating
+ * system's side (imprint_fs.hpp) and waits only through TickEnv::nap, so a stop request ends a wait.
  */
 #pragma once
 
@@ -74,11 +75,20 @@ int execute_contained(yuzu::CommandContext& ctx, std::string_view token, Leg&& l
     });
 }
 
+/// What the worker gives a tick: the stop request, and a wait that a stop request ends. A tick that
+/// has to wait (the baseline's governor naps between reads) waits through `nap`, so a join never
+/// sits out a nap.
+struct TickEnv {
+    std::function<bool()> stop_requested;
+    /// Waits up to the given time; answers true when a stop request arrived, false when the time ran out.
+    std::function<bool(std::chrono::milliseconds)> nap;
+};
+
 /// The plugin's one worker thread. Runs `tick` at once, then again after each `interval` or sooner
 /// when woken, and at once again while the tick answers `more`.
 class MaintenanceWorker {
 public:
-    using Tick = std::function<TickOutcome(const std::function<bool()>& stop_requested)>;
+    using Tick = std::function<TickOutcome(const TickEnv& env)>;
 
     MaintenanceWorker(Tick tick, std::chrono::milliseconds interval);
     /// Signals the thread and joins it.
