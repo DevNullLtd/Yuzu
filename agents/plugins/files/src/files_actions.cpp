@@ -1352,10 +1352,7 @@ struct FileActions {
             [] { return yuzu::agent::subprocess_cancel_requested(); });
         if (hashed.read.end != fr::StreamEnd::ok)
             return report_stream_failure(ctx, hashed.read, "files:file_hash");
-        std::string hex;
-        for (const unsigned char byte : hashed.sha256)
-            std::format_to(std::back_inserter(hex), "{:02x}", byte);
-        ctx.write_output(std::format("hash|{}", hex));
+        ctx.write_output(std::format("hash|{}", hashed.sha256));
         ctx.write_output("algorithm|sha256");
         ctx.write_output(std::format("size|{}", hashed.read.bytes));
         return 0;

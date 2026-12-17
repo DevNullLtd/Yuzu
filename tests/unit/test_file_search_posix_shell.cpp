@@ -828,7 +828,7 @@ TEST_CASE("file_search digest: the hook hashes agent core's chunks, holds them t
     REQUIRE(read.digest.read.end == StreamEnd::ok);
     yuzu::shared::Sha256 abc;
     abc.update("abc", 3);
-    CHECK(read.digest.sha256 == abc.raw_digest());
+    CHECK(read.digest.sha256 == abc.hex_digest());
     CHECK(leg.digest("/d", named("f"), {7, 10}, kNotReserved, {}).digest.read.end == StreamEnd::changed);
     CHECK(leg.digest("/d", named("f"), {7, 9}, kNotReserved, [] { return true; }).digest.read.end ==
           StreamEnd::stopped);

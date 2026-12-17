@@ -17,7 +17,6 @@
 #include <yuzu/agent/file_content_read.hpp>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -139,7 +138,7 @@ void feed_lines(std::string& carry, std::string_view piece, OnLine&& on_line) {
 
 struct DigestResult {
     StreamResult read;
-    std::array<unsigned char, 32> sha256{}; ///< set only when read.end is ok
+    std::string sha256; ///< lower-case hex, set only when read.end is ok
 };
 
 /// The SHA-256 of the whole content, or how the read ended without one.
@@ -154,7 +153,7 @@ digest_content(const ContentChunkFn& read, const StreamLimits& limits,
         return true;
     });
     if (out.read.end == StreamEnd::ok)
-        out.sha256 = sha.raw_digest();
+        out.sha256 = sha.hex_digest();
     return out;
 }
 

@@ -54,6 +54,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <format>
 #include <functional>
 #include <future>
 #include <map>
@@ -245,6 +246,7 @@ struct Rig {
             digest_calls.push_back(p);
             fr::DigestResult zeros;
             zeros.read.end = fr::StreamEnd::ok;
+            zeros.sha256.assign(64, '0');
             return DigestFacts{.reserved = false, .digest = digest_override ? digest_override(p) : zeros};
         };
         l.root_state = [this](const std::string& path) {
@@ -310,7 +312,8 @@ Request make_digest(const std::string& hex = std::string(64, 'a'), const std::st
 fr::DigestResult hashed(fr::StreamEnd end, unsigned char fill) {
     fr::DigestResult d;
     d.read.end = end;
-    d.sha256.fill(fill);
+    for (int i = 0; i < 32; ++i)
+        d.sha256 += std::format("{:02x}", fill);
     return d;
 }
 

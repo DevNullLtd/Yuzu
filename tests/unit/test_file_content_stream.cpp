@@ -67,15 +67,6 @@ struct Source {
     }
 };
 
-std::string hex(const std::array<unsigned char, 32>& d) {
-    std::string out;
-    for (const unsigned char b : d) {
-        out += "0123456789abcdef"[b >> 4];
-        out += "0123456789abcdef"[b & 15];
-    }
-    return out;
-}
-
 } // namespace
 
 TEST_CASE("file content stream: the digest of multi-chunk content", "[file_content_stream]") {
@@ -84,12 +75,12 @@ TEST_CASE("file content stream: the digest of multi-chunk content", "[file_conte
     CHECK(d.read.end == fr::StreamEnd::ok);
     CHECK(d.read.bytes == 3);
     CHECK(s.calls == 4); // three bytes and the end-of-file probe
-    CHECK(hex(d.sha256) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(d.sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 
     Source empty;
     const auto e = empty.digest({.max_bytes = 0});
     CHECK(e.read.end == fr::StreamEnd::ok);
-    CHECK(hex(e.sha256) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(e.sha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 }
 
 TEST_CASE("file content stream: the listed identity and the stamp", "[file_content_stream]") {
@@ -153,7 +144,7 @@ TEST_CASE("file content stream: a chunk that did not answer or was refused close
     const auto end_of = [](BoundedStatus status, fr::ReadStatus chunk) {
         Source s{.data = "abc", .status = status, .chunk_status = chunk};
         const auto d = s.digest({.max_bytes = 100});
-        CHECK(hex(d.sha256) == std::string(64, '0'));
+        CHECK(d.sha256.empty());
         CHECK(d.read.call == status); // what a caller names the cause from
         return std::pair{d.read.end, d.read.cause};
     };

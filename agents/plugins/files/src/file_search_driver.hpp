@@ -314,17 +314,6 @@ enum class VersionVerdict {
     return VersionVerdict::report;
 }
 
-/// Whether `digest` is the value of the lower-case hex digits `want`.
-[[nodiscard]] inline bool digest_equals(const std::array<unsigned char, 32>& digest, std::string_view want) {
-    constexpr std::string_view kHex = "0123456789abcdef";
-    if (want.size() != 2 * digest.size())
-        return false;
-    for (std::size_t i = 0; i < digest.size(); ++i)
-        if (want[2 * i] != kHex[digest[i] >> 4] || want[2 * i + 1] != kHex[digest[i] & 15])
-            return false;
-    return true;
-}
-
 /// What one file's digest means for a search that carries one: true is a match, false a clean mismatch (silent),
 /// and every other end is the gap it leaves, never a silent miss. A file that changed, or is not the listed one,
 /// is unreadable; a read the stop ended is too (the walk ends with it).
@@ -334,7 +323,7 @@ enum class VersionVerdict {
         return std::unexpected(fsr::GapCause::reserved);
     switch (d.digest.read.end) {
     case End::ok:
-        return digest_equals(d.digest.sha256, want);
+        return d.digest.sha256 == want; // both lower-case hex (the request folds its value)
     case End::too_large:
         return std::unexpected(fsr::GapCause::hash_too_large);
     case End::timed_out:
