@@ -113,6 +113,25 @@ TEST_CASE("processes filters: pid is exact, name and path are substrings without
     CHECK(pf::matches(filters({{"sha256", std::string(64, 'b')}}), shell()) == V::no);
 }
 
+TEST_CASE("processes filters: a name the kernel may have cut does not rule its process out",
+          "[processes][agent]") {
+    const auto judged = [](const char* wanted, const char* name, pf::NameRule rule) {
+        pf::Subject s = shell();
+        s.name = name;
+        return pf::matches(filters({{"name", wanted}}), s, rule);
+    };
+    constexpr auto posix = pf::NameRule::posix;
+    CHECK(judged("systemd-resolved", "systemd-resolve", posix) == V::unevaluated); // 15 bytes held
+    CHECK(judged("SYSTEMD-RESOLVED", "Systemd-Resolve", posix) == V::unevaluated);
+    CHECK(judged("systemd-resolve", "systemd-resolve", posix) == V::yes);
+    CHECK(judged("systemd-resolv", "systemd-resolv", posix) == V::yes);
+    CHECK(judged("systemd-resolved", "systemd-resolv", posix) == V::no); // 14 bytes are whole
+    CHECK(judged("systemd-resolved", "systemd-networ", posix) == V::no);
+    CHECK(judged("systemd-resolved", "systemd-network", posix) == V::no); // not a prefix
+    CHECK(judged("systemd-resolved", "systemd-resolve", pf::NameRule::windows) == V::no);
+    CHECK(judged("sshd", "nginx", posix) == V::no);
+}
+
 TEST_CASE("processes filters: user is the owner id or the account name", "[processes][agent]") {
     using R = pf::NameRule;
     const auto posix = [](const char* user, const pf::Subject& s) {

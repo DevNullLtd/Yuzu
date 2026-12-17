@@ -557,13 +557,18 @@ private:
             return 1;
         }
         auto procs = enumerate_processes();
+        std::size_t unevaluated = 0;
         for (const auto& p : procs) {
             yuzu::processes::Subject subject;
             subject.pid = static_cast<std::uint32_t>(p.pid);
             subject.name = p.name;
-            if (yuzu::processes::matches(*filters, subject) == yuzu::processes::FilterVerdict::yes)
+            const auto verdict = yuzu::processes::matches(*filters, subject);
+            if (verdict == yuzu::processes::FilterVerdict::unevaluated)
+                ++unevaluated;
+            else if (verdict == yuzu::processes::FilterVerdict::yes)
                 ctx.write_output(yuzu::processes::format_query_row(p.pid, p.name));
         }
+        report_unevaluated(ctx, {}, unevaluated); // `list` reads no image path
         return 0;
     }
 

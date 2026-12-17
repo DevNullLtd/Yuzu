@@ -128,6 +128,23 @@ inline FilterVerdict contains(const std::optional<std::string_view>& text,
     return verdict_of(ascii_lower(*text).find(needle_lower) != std::string::npos);
 }
 
+/// The `name` filter. On Linux and macOS a process name is kept in a fixed kernel field (15 bytes on
+/// Linux), so a name that long which the filter continues may be cut and cannot rule the process
+/// out.
+inline constexpr std::size_t kCutNameBytes = 15;
+
+inline FilterVerdict name_is(const std::optional<std::string_view>& name,
+                             const std::string& wanted_lower, NameRule rule) {
+    const FilterVerdict verdict = contains(name, wanted_lower);
+    if (verdict != FilterVerdict::no || rule != NameRule::posix)
+        return verdict;
+    const std::string held = ascii_lower(*name);
+    return held.size() >= kCutNameBytes && held.size() < wanted_lower.size() &&
+                   wanted_lower.starts_with(held)
+               ? FilterVerdict::unevaluated
+               : FilterVerdict::no;
+}
+
 inline FilterVerdict owner_is(const std::string& user, const Subject& subject, NameRule rule) {
     if (!subject.owner_id)
         return FilterVerdict::unevaluated;
@@ -166,7 +183,7 @@ inline FilterVerdict owner_is(const std::string& user, const Subject& subject, N
     if (filters.pid)
         add(detail::verdict_of(subject.pid == *filters.pid));
     if (filters.name)
-        add(detail::contains(subject.name, *filters.name));
+        add(detail::name_is(subject.name, *filters.name, rule));
     if (filters.path)
         add(detail::contains(subject.path, *filters.path));
     if (filters.sha256)
