@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "outbound_header_names.hpp"
 #include "outbound_sweep_support.hpp"
 
 using namespace yuzu::server::outbound;
@@ -216,8 +217,8 @@ TEST_CASE("T20 refusals leave the request unchanged: colon in user, header prese
 
     // A header name an ApiKeyHeader may not use: not a token, a `_`, reserved, empty.
     for (const char* bad :
-         {"X_Key", "Authorization", "authorization", "Host", "Cookie", "Content-Type", "X-Api-Key",
-          "x-api-key", "Proxy-Foo", "Bad Name", "", "X:Y", "x\r\ny", "X-K\xC3\xA9"}) {
+         {"X_Key", "X_Api_Key", "Authorization", "authorization", "Host", "Cookie", "Content-Type",
+          "Proxy-Foo", "Bad Name", "", "X:Y", "x\r\ny", "X-K\xC3\xA9"}) {
         INFO(bad);
         check_refused(AuthScheme::ApiKeyHeader, "", "secret", bad, Fault::BadHeaderName);
     }
@@ -302,6 +303,21 @@ TEST_CASE("T20 no fault carries a credential byte (EC 9 sentinel scan starts her
         CHECK(block[i] == '\0');
 }
 
+TEST_CASE("T20 override and hop names, and names with other bytes, are BadHeaderName",
+          "[outbound_injection]") {
+    for (const auto n : yuzu::test::kOverrideAndHopHeaders) {
+        for (const bool upper : {false, true}) {
+            const auto name = yuzu::test::header_in_case(n, upper);
+            INFO(name);
+            check_refused(AuthScheme::ApiKeyHeader, "", "secret", name, Fault::BadHeaderName);
+        }
+    }
+    for (const auto n : yuzu::test::kNonAlnumHeaderNames) {
+        INFO(n);
+        check_refused(AuthScheme::ApiKeyHeader, "", "secret", std::string{n}, Fault::BadHeaderName);
+    }
+}
+
 TEST_CASE("T-SWEEP auth scheme: every scheme injects", "[outbound_injection]") {
     struct Want {
         AuthScheme scheme;
@@ -363,4 +379,45 @@ TEST_CASE("contract rows: auth scheme table", "[outbound_injection]") {
         CHECK(r.positive_test == "T-SWEEP auth scheme: every scheme injects");
         CHECK(r.negative_test == "T-AUTH auth scheme: refusals per scheme");
     }
+}
+
+TEST_CASE("T-AUTH X-Api-Key is a key header a connection may use", "[outbound_injection]") {
+    for (const char* key : {"X-Api-Key", "x-api-key"}) {
+        INFO(key);
+        PreparedRequest r{"https://h.example/a",
+                          "GET",
+                          {},
+                          {},
+                          {},
+                          yuzu::server::DestinationPolicy::public_only()};
+        const std::string secret = "tok-1";
+        const CredentialView view{
+            {}, {reinterpret_cast<const std::uint8_t*>(secret.data()), secret.size()}};
+        REQUIRE(
+            inject_credential(r, AuthInjection{AuthScheme::ApiKeyHeader, key}, view).has_value());
+        REQUIRE(r.headers.size() == 1);
+        CHECK(r.headers[0].first == key);
+        CHECK(r.headers[0].second == secret);
+    }
+}
+
+TEST_CASE("T-AUTH a credential whose header value is over kMaxHeaderValueBytes is refused",
+          "[outbound_injection]") {
+    static_assert(kMaxHeaderValueBytes == 4096);
+    const auto a = [](std::size_t n) {
+        return std::string(n, 'a');
+    };
+    const auto accepted = [](AuthScheme scheme, const std::string& user, const std::string& secret,
+                             const std::string& header, std::size_t value_bytes) {
+        auto r = request();
+        REQUIRE(inject(r, scheme, user, secret, header).has_value());
+        CHECK(r.headers.back().second.size() == value_bytes);
+    };
+    accepted(AuthScheme::BearerStatic, "", a(4089), "", 4096);
+    check_refused(AuthScheme::BearerStatic, "", a(4090), "", Fault::BadCredentialBytes);
+    accepted(AuthScheme::ApiKeyHeader, "", a(4096), "X-Service-Key", 4096);
+    check_refused(AuthScheme::ApiKeyHeader, "", a(4097), "X-Service-Key",
+                  Fault::BadCredentialBytes);
+    accepted(AuthScheme::Basic, "", a(3065), "", 4094);
+    check_refused(AuthScheme::Basic, "", a(3066), "", Fault::BadCredentialBytes);
 }

@@ -124,6 +124,7 @@
 #include "step_up_wiring.hpp" // post-read body cap + MFA step-up chokepoint (the post-read stage body)
 #include "mfa_binding_gauge.hpp" // yuzu_auth_mfa_binding_enforcement_ok (#6079)
 #include "step_up_gate.hpp" // MFA step-up chokepoint (policy table: step_up_policy.hpp)
+#include "request_credential_pin.hpp" // one credential per request
 #include "same_site_write_gate.hpp" // cookie-session writes require a same-site Origin or Referer
 #include "rest_a4_envelope_http.hpp"
 #include "inventory_ingestion.hpp"
@@ -184,6 +185,7 @@
 #include "quarantine_containment_reconciler.hpp" // #3425: reconnect re-application
 #include "refusal_log_throttle.hpp"
 #include "outbound_destination_guard.hpp"
+#include "outbound_pack.hpp"
 #include "resolver_pool_metrics.hpp"
 #include "result_set_matcher.hpp"
 #include "result_set_members.hpp" // #4990
@@ -337,6 +339,7 @@
 #include "mcp_stream_bridge.hpp" // progress bridge core (2f PR 3a)
 #include "mfa_entropy_signal.hpp" // #6995 — the MFA CSPRNG-failure counter names (boot pre-seed)
 #include "stream_budget.hpp" // shared held-open-SSE admission budget (2f PR 2, Decision 15(h))
+#include "stream_authority_api.hpp" // #7815: the stream authority seam + its close counters
 #include "notification_routes.hpp"
 #include "integrations_sync_routes.hpp"
 #include "offload_routes.hpp"
@@ -360,6 +363,7 @@
 #include "delivery_pool_metrics.hpp"
 #include "webhook_store.hpp"
 #include "offload_target_store.hpp"
+#include "outbound_connection_store.hpp"
 #include "workflow_engine.hpp"
 #include "directory_sync.hpp"
 #include "patch_manager.hpp"
@@ -5690,6 +5694,10 @@ public:
                           "had already evicted events the client requested via ?since "
                           "or Last-Event-ID.",
                           "counter");
+        // #7815: server-initiated SSE stream closes (the authority recheck and the lifetime cap)
+        // and the close rows that could not be saved. Described and every (surface, reason)
+        // series created at zero here, so a rate() over them reads zero, not "no data".
+        yuzu::server::stream_revalidate::describe_and_seed_stream_close_metrics(metrics_);
         // Fleet visualization observability (PR 3 + PR 6 of feat/viz-engine).
         // gov R6 SRE OBS-1: every metric has a describe() so /metrics
         // includes # HELP and # TYPE lines for Prometheus / Grafana scrapers.
@@ -6205,6 +6213,30 @@ public:
                                                "Forensics securable, so the stored-response read "
                                                "tier would exclude nothing"});
             startup_failed_ = true;
+        }
+
+        // Outbound request packs (#9381): every shipped pack must parse and validate, or boot is
+        // refused. Needs no database. The loaded packs are kept as the definition catalogue of the
+        // connection store (built further down); their count is logged here.
+        // The log line names the file, the fault code, the place and the definition id; no other
+        // text from the pack.
+        auto packs = outbound::load_packs(kBundledOutboundPacks);
+        if (!packs) {
+            const auto& fault = packs.error().fault;
+            const std::string_view detail = fault.json ? outbound::json_fault_name(*fault.json)
+                                            : fault.definition
+                                                ? outbound::definition_fault_name(*fault.definition)
+                                                : std::string_view{"none"};
+            spdlog::error(
+                "[Outbound] Refusing to start: shipped outbound pack {} is invalid: {} at "
+                "{} (definition {}, detail {}) - fail-closed",
+                packs.error().file, outbound::pack_fault_name(fault.code), fault.where,
+                fault.definition_id, detail);
+            startup_failed_ = true;
+        } else {
+            spdlog::info("[Outbound] {} shipped outbound pack(s) validated", packs->size());
+            outbound_catalogue_ =
+                std::make_unique<const outbound::DefinitionCatalogue>(std::move(*packs));
         }
 
         // The plugin label of yuzu_fleet_plugin_init_failed is bounded to this server's own
@@ -9440,6 +9472,60 @@ public:
                                      // kek_version and the failure class
                                      // ONLY — never ciphertext, plaintext,
                                      // DEK or key bytes (secret_codec.hpp).
+                                     .detail = detail_json,
+                                     .result = failure ? "failure" : "success"});
+                            });
+                    }
+                }
+            }
+        }
+
+        // OutboundConnectionStore (#9381, ADR-0077): born on Postgres, authoritative, fail-closed.
+        // Same order as the block above: its own SecretCodec (constructed only), then the store
+        // (migrates `outbound_connection_store` and registers connection.credential), then
+        // SecretCodec::init(). Nothing sends a request yet.
+        if (pg_pool_ && !startup_failed_) {
+            outbound_secret_codec_ = std::make_unique<pg::SecretCodec>(*auth_key_provider_);
+            outbound_connection_store_ = std::make_unique<outbound::OutboundConnectionStore>(
+                *pg_pool_, *outbound_secret_codec_, *outbound_catalogue_);
+            if (!outbound_connection_store_->is_open()) {
+                spdlog::error(
+                    "[PG] Refusing to start: outbound connection store migration/open failed");
+                startup_failed_ = true;
+            } else {
+                auto lease = pg_pool_->acquire();
+                if (!lease) {
+                    spdlog::error("[PG] Refusing to start: could not acquire a connection to run "
+                                  "SecretCodec::init() for outbound_connection_store ({})",
+                                  pg_pool_->last_error());
+                    startup_failed_ = true;
+                } else {
+                    auto init_res = outbound_secret_codec_->init(lease.get());
+                    lease.reset();
+                    if (!init_res) {
+                        spdlog::error("[PG] Refusing to start: outbound_connection_store "
+                                      "SecretCodec::init() failed — {}: {}",
+                                      pg::SecretCodec::to_string(init_res.error().kind),
+                                      init_res.error().message);
+                        startup_failed_ = true;
+                    } else {
+                        outbound_connection_store_->set_metrics(&metrics_);
+                        // ADR-0010 §Decision 3: audit every decrypt failure, as the offload
+                        // hook above. The lambda reads `audit_store_` at call time; stop()
+                        // clears the hook before destroying the codec.
+                        outbound_secret_codec_->set_audit_hook(
+                            [this](std::string_view verb, const std::string& detail_json) {
+                                if (!audit_store_ || !audit_store_->is_open())
+                                    return;
+                                const bool failure = (verb == "secret.decrypt_failure");
+                                (void)audit_store_->log(
+                                    {.timestamp = std::time(nullptr),
+                                     .principal = "system:secret-codec",
+                                     .principal_role = "system",
+                                     .action = std::string(verb),
+                                     .target_type = "Secret",
+                                     .target_id = "outbound_connection_store",
+                                     // AAD coordinates, kek_version and failure class only.
                                      .detail = detail_json,
                                      .result = failure ? "failure" : "success"});
                             });
@@ -13905,6 +13991,12 @@ public:
         if (offload_secret_codec_)
             offload_secret_codec_->set_audit_hook({});
         offload_secret_codec_.reset();
+        // The outbound connection store borrows its codec and the codec borrows
+        // auth_key_provider_: store, hook, codec, before the provider below.
+        outbound_connection_store_.reset();
+        if (outbound_secret_codec_)
+            outbound_secret_codec_->set_audit_hook({});
+        outbound_secret_codec_.reset();
         // CrlPublisher (HA WS-6 CRL follow-ups) borrows auth_key_provider_, audit_store_
         // AND ca_store_ by raw pointer (its Deps struct) — reset it HERE, before any of
         // those three, per the exact ordering discipline the RuntimeConfigStore comment
@@ -15110,10 +15202,12 @@ private:
                                                            httplib::Response& res,
                                                            const std::string& securable_type,
                                                            const std::string& operation) {
-        auto result = auth_routes_->require_fleet_read(req, res, securable_type, operation);
+        std::optional<yuzu::server::auth::Session> session;
+        auto result =
+            auth_routes_->require_fleet_read(req, res, securable_type, operation, &session);
         if (!result)
             return {}; // admitted=false, res already written
-        return {true, result->visible_for_query()};
+        return {true, result->visible_for_query(), std::move(session)};
     }
 
     /// `require_fleet_read` for the Dashboard panel fragments: the same decision and scope, with
@@ -18190,6 +18284,9 @@ private:
             // slot above. A stash left by a prior request on this thread must never be seen by
             // this one.
             detail::clear_step_up_pass();
+            // One credential per request: the scope opens here and post-routing
+            // (finish_step_up_pass) ends it. request_credential_pin.hpp.
+            request_pin::begin_request();
 
             // principal_class metric (PR 4.5) — defensive reset at the TOP of
             // pre-routing, before all early returns, mirroring the quota
@@ -19115,11 +19212,10 @@ private:
             } engine_class_stash_clear;
 
             // Step-up chokepoint: a pass that the in-handler gate never spent, on a 2xx
-            // response, is counted as handler_skipped (report-only); always clears the stash,
-            // the per-request principal binding included. It is noexcept and runs before any
-            // later code in this lambda (the quota-slot release, the response headers), so the
-            // stash and the binding are cleared first. The lexical test in test_step_up_wiring.cpp
-            // pins this order.
+            // response, is counted as handler_skipped (report-only); always clears the stash
+            // and ends the request credential pin's scope. It is noexcept and runs before any
+            // later code in this lambda (the quota-slot release, the response headers), so both
+            // happen first. The lexical test in test_step_up_wiring.cpp pins this order.
             detail::finish_step_up_pass(req, res, &metrics_);
 
             // Per-principal quota (PR 4.4) — release the concurrency slot
@@ -19311,6 +19407,17 @@ private:
                                     const std::string& op) -> yuzu::server::authz::FleetReadGate {
             return require_fleet_read(req, res, type, op);
         };
+        // #7815: THE stream authority seam, shared by the three SSE execution surfaces (REST
+        // GET /api/v1/events, the dashboard GET /sse/executions/{id}, the legacy GET /events).
+        // The real AuthRoutes::stream_authority recheck and the real explicit-principal audit
+        // function, the fixed cadence constants (tick, grace, lifetime), the steady clock. Passed
+        // to all three sites below; a lexical gate pins that none is left on the null default,
+        // which every route answers with a 503.
+        const auto stream_authority_api =
+            yuzu::server::stream_revalidate::make_stream_authority_api(
+                yuzu::server::stream_revalidate::recheck_via_auth_routes(*auth_routes_),
+                yuzu::server::stream_revalidate::principal_audit_via_auth_routes(*auth_routes_),
+                &metrics_);
         // Groups and enrolment page (Phase 2 UI): GET /groups, its script and the read-only
         // management-group fragments. The enrolment panels are the existing
         // /fragments/settings/{tokens,pending,auto-approve}. Registered here, after
@@ -19870,6 +19977,7 @@ private:
                              .guaranteed_state_store = guaranteed_state_store_.get(),
                              .baseline_store = baseline_store_.get(),
                              .offload_target_store = offload_target_store_.get(),
+                             .outbound_connection_store = outbound_connection_store_.get(),
                              .webhook_store = webhook_store_.get(),
                              .ca_store = ca_store_.get(),
                              .update_registry = update_registry_.get(),
@@ -19977,7 +20085,7 @@ private:
             // else evaluate) lives in `detail::run_in_handler_step_up` (step_up_wiring.hpp) so a
             // test can drive it with a null store. Chokepoint PR 2 deletes the pass,
             // consume_step_up_pass and the handler_skipped outcome with the in-handler calls;
-            // the principal binding stays until resolve-once lands (#6200).
+            // the request credential pin (request_credential_pin.hpp) is separate and stays.
             const StepUpAuditFn audit = [this](const httplib::Request& r, const std::string& a,
                                                const std::string& rs, const std::string& tt,
                                                const std::string& ti, const std::string& d) {
@@ -20298,8 +20406,10 @@ private:
                              .fleet_read_fn = fleet_read_fn, // WP06 F11
                              .audit_fn = audit_fn,
                              .resolve_session_fn = resolve_session_fn,
+                             .audit_as_session_fn = auth_routes_->audit_as_session_fn(),
                              .event_bus = &event_bus_,
                              .stream_budget = stream_budget_.get(),
+                             .stream_authority_api = stream_authority_api, // #7815
                          });
 
         // #2542 PR-12: the 2-route Instructions HTMX fragment pair,
@@ -24954,6 +25064,7 @@ private:
         // a cookie session, a 503 told apart from a refusal), never the loud `perm_fn`.
         wf_deps.response_probe_fn = draw_fleet_read_fn;
         wf_deps.audit_fn = audit_fn;
+        wf_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn(); // #7815: SSE attach rows
         wf_deps.persist_audit_fn = audit_fn; // #4990: the drawer's response.forensics.read row
         wf_deps.emit_fn = [this](const std::string& event_type, const httplib::Request& req) {
             emit_event(event_type, req);
@@ -25145,6 +25256,7 @@ private:
         // subscribes per-connection.
         wf_deps.execution_event_bus = execution_event_bus_.get();
         wf_deps.stream_budget = stream_budget_.get(); // ADR-0034: one budget, every surface
+        wf_deps.stream_authority_api = stream_authority_api; // #7815: /sse/executions/{id} recheck seam
         wf_deps.draining = [this] {
             return draining_.load(std::memory_order_acquire) ||
                    stop_requested_.load(std::memory_order_acquire);
@@ -26767,7 +26879,10 @@ private:
             // #6065 PR-Q: POST and DELETE /api/v1/quarantine's dispatch-chokepoint pre-check --
             // a copy of the SAME closure MCP's set_authorize_dispatch_fn receives
             // below, never a route-local one. Unwired would make those routes answer 500.
-            authorize_dispatch);
+            authorize_dispatch,
+            // #7815: the SAME stream authority seam the dashboard and legacy streams hold.
+            // Unwired would make GET /api/v1/events answer 503.
+            stream_authority_api);
 
         // POST /api/v1/commands (#2146): the REST v1 twin of POST /api/command and of MCP
         // execute_instruction. Every closure below is the SAME one the sibling surfaces hold --
@@ -28638,6 +28753,9 @@ private:
             out.push_back(runtime_config_secret_codec_.get());
         if (offload_secret_codec_)
             out.push_back(offload_secret_codec_.get());
+        // OutboundConnectionStore's SecretCodec (ADR-0077): same reason as the two above.
+        if (outbound_secret_codec_)
+            out.push_back(outbound_secret_codec_.get());
         return out;
     }
 
@@ -28765,6 +28883,12 @@ private:
     // auth_key_provider_.reset() to after that quiesce for the same reason).
     std::unique_ptr<pg::SecretCodec> offload_secret_codec_;
     std::unique_ptr<OffloadTargetStore> offload_target_store_;
+
+    // Outbound connections (ADR-0077). Declared in this order, so destruction tears down the
+    // store first, then the codec it borrows, then the catalogue it reads.
+    std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
+    std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
+    std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
 
     // Phase 7: Inventory Store (Issue 7.17)
     std::unique_ptr<InventoryStore> inventory_store_;

@@ -7,9 +7,11 @@
  * spells them as it always has.
  *
  * THE FSV1 CURSOR wraps the unchanged fs1 cursor:  fsv1.<volume index>.<units hash>.<refused hash>.<fs1>.<mac>
- * The units hash covers the walk units only (mount point, label, root, fstype, in order); the refused hash
- * covers the refused rows (mount point, reason). A changed units hash ends the search. A changed refused
- * hash does not: refused mounts come and go (overlays, snaps, automounts) and are only re-reported.
+ * The units hash covers the trees of the walk units, in search order: each tree's mount point, label, root and
+ * fstype, the source of a tree that is not walked, and the verified firmlink prune of a tree that has one (a
+ * disk container's further trees are covered like the first); the refused hash covers the refused rows (mount
+ * point, reason). A changed units hash ends the search. A changed refused hash does not: refused mounts come
+ * and go (overlays, snaps, automounts) and are only re-reported.
  * Decoding is strict: every accepted token re-encodes to itself.
  *
  * THE MAC. The verdict is cumulative through the cursor (its prior_gaps, and the units and refused sets it
@@ -72,6 +74,7 @@ using yuzu::shared::file_search::Refused;
 using yuzu::shared::file_search::VolumePlan;
 using yuzu::shared::file_search::kNtfsEnumSource;
 using yuzu::shared::file_search::kWindowsRemoteDrive;
+using yuzu::shared::file_search::kUnreadableVolume;
 using yuzu::shared::file_search::other_source_hash;
 using yuzu::shared::file_search::refused_hash;
 using yuzu::shared::file_search::strictly_under;

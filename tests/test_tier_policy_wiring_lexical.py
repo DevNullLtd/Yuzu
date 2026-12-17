@@ -38,9 +38,10 @@ call site would pass every existing test. This gate closes that:
 
   5. (#6065 PR-Q) The dispatch-chokepoint pre-check closure is defined ONCE in server.cpp
      (`const mcp::McpServer::AuthorizeDispatchFn authorize_dispatch =`) and used EXACTLY twice,
-     both as ACTIVE lines: as REST's trailing `register_routes` argument (`authorize_dispatch);`)
+     both as ACTIVE lines: as REST's `register_routes` argument (the line `authorize_dispatch,`, which
+     the #7815 stream authority seam now follows as the LAST argument)
      and in `set_authorize_dispatch_fn(authorize_dispatch)`. The REST parameter is defaulted so
-     that unrelated callers still compile, which means dropping the trailing argument compiles
+     that unrelated callers still compile, which means dropping the argument compiles
      cleanly and every POST and DELETE /api/v1/quarantine then answers 500 -- and no unit test, whose rig
      wires its own closure, can see it. A second definition (a route-local copy) is the drift the
      closure exists to prevent. Same anchored-active-line requirement as clauses 1 and 2.
@@ -134,7 +135,7 @@ POSITIONAL = r"[ \t\r\f\v]*auth_routes_->gateless_tier_policy_fn\(\),"
 CRYPTO = r"[ \t\r\f\v]*\.tier_policy_fn = auth_routes_->gateless_tier_policy_fn\(\)\}\);"
 EXPECTED_TOTAL = 3
 CLOSURE_DEF = r"[ \t\r\f\v]*const mcp::McpServer::AuthorizeDispatchFn authorize_dispatch =.*"
-CLOSURE_REST = r"[ \t\r\f\v]*authorize_dispatch\);"
+CLOSURE_REST = r"[ \t\r\f\v]*authorize_dispatch,"
 CLOSURE_MCP = r"[ \t\r\f\v]*mcp_server_->set_authorize_dispatch_fn\(authorize_dispatch\);"
 AUDIT_SESSION = r"[ \t\r\f\v]*rest_api_v1_->set_audit_as_session_fn\(auth_routes_->audit_as_session_fn\(\)\);"
 REGISTER_ROUTES = r"[ \t\r\f\v]*rest_api_v1_->register_routes\("
@@ -273,7 +274,7 @@ def problems(src):
     if (closure_def, closure_rest, closure_mcp) != (1, 1, 1):
         out.append("expected the dispatch authorizer closure to be defined exactly once "
                    "('const mcp::McpServer::AuthorizeDispatchFn authorize_dispatch =') and used exactly once as "
-                   "REST's trailing register_routes argument ('authorize_dispatch);') and once as "
+                   "REST's register_routes argument (the line 'authorize_dispatch,') and once as "
                    "'mcp_server_->set_authorize_dispatch_fn(authorize_dispatch);'; found "
                    f"definition={closure_def}, rest-arg={closure_rest}, mcp-wiring={closure_mcp}. A dropped "
                    "REST argument compiles (the parameter is defaulted) and makes POST and DELETE /api/v1/quarantine "
@@ -317,7 +318,7 @@ def problems(src):
 DESIGNATED_LINE = "                            .tier_policy_fn = auth_routes_->gateless_tier_policy_fn(),\n"
 POSITIONAL_LINE = "            auth_routes_->gateless_tier_policy_fn(),\n"
 CRYPTO_LINE = "                               .tier_policy_fn = auth_routes_->gateless_tier_policy_fn()});\n"
-CLOSURE_REST_LINE = "            authorize_dispatch);\n"
+CLOSURE_REST_LINE = "            authorize_dispatch,\n"
 CLOSURE_MCP_LINE = "            mcp_server_->set_authorize_dispatch_fn(authorize_dispatch);\n"
 AUDIT_SESSION_LINE = "        rest_api_v1_->set_audit_as_session_fn(auth_routes_->audit_as_session_fn());\n"
 REVALIDATE_ASSIGN_LINE = "        wf_deps.revalidate = [this](const httplib::Request& req, const std::string& principal) {\n"
@@ -420,8 +421,8 @@ class TierPolicyWiringLexical(unittest.TestCase):
             ("T15 crypto layout site commented out (anchoring proof: clause 3 only)",
              src.replace(CRYPTO_LINE, "// " + CRYPTO_LINE, 1),
              ["crypto-layout"]),
-            ("T5 REST trailing authorize_dispatch argument dropped (compiles: the param is defaulted)",
-             src.replace(CLOSURE_REST_LINE, "            );\n", 1),
+            ("T5 REST authorize_dispatch argument dropped (compiles: the param is defaulted)",
+             src.replace(CLOSURE_REST_LINE, "            {},\n", 1),
              ["authorizer closure"]),
             ("T6 MCP wiring dropped",
              src.replace(CLOSURE_MCP_LINE, "", 1),
