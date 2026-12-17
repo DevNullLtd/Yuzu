@@ -457,8 +457,14 @@ std::optional<yuzu::processes::Filters> filters_or_refuse(yuzu::CommandContext& 
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "list",
-        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration", nullptr},
-        /* .macos_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)", nullptr},
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration",
+         "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)",
+         "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "CreateToolhelp32Snapshot", nullptr},
     },
@@ -467,24 +473,34 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration + readlink(/proc/<pid>/exe) + SHA-256",
          "CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no "
-         "CAP_SYS_PTRACE): processes:exe_unreadable"},
+         "CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a "
+         "process: processes:filter_unevaluated"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256",
+         "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256", nullptr},
+         "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256",
+         "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
     },
     {
         /* .action      = */ "list_tree",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration + readlink(/proc/<pid>/exe) + SHA-256",
          "CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no "
-         "CAP_SYS_PTRACE): processes:exe_unreadable"},
+         "CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a "
+         "process: processes:filter_unevaluated"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256",
+         "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256", nullptr},
+         "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256",
+         "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
     },
     {
         /* .action      = */ "query",
