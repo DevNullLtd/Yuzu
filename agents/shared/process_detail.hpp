@@ -29,7 +29,8 @@
  * rusage read or the task read answers "no such process" or is refused, the BSD info record is
  * asked: it gives name, parent, uids, state, terminal and start time, so a zombie is listed (its
  * task fields `exited`) and another account's process is named where the OS answers. A row neither
- * read answers carries the refusal in every field.
+ * read answers carries the refusal in every field. An exit stamp on the first rusage read takes the
+ * zombie route; one that appears only on the closing read drops the row as exited.
  *
  * Windows sources are in process_detail_win.hpp: one system snapshot (io = every transfer) and
  * limited handle reads for integrity, elevation, owner_sid (the SID of the process token's user; no
@@ -739,6 +740,7 @@ PidEnumeration enumerate_proc_pids(DIR* proc, std::size_t max_rows,
 struct MacRusage {
     int err{0};
     std::uint64_t start_abstime{0}, phys_footprint{0}, diskio_read{0}, diskio_written{0};
+    std::uint64_t exit_abstime{0}; ///< non-zero once the process has exited
 };
 
 /// The BSD info record. No member holds the descriptor table's size: it is the allocated size of
@@ -871,7 +873,11 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
     std::optional<MacBsd> bsd;
     MacTaskAll task;
     if (first.err == 0) {
-        task = source.taskall(pid);
+        // With an exit stamp the task has been torn down: the process is read as a zombie.
+        if (first.exit_abstime != 0)
+            task.err = ESRCH;
+        else
+            task = source.taskall(pid);
         if (task.err == ESRCH || task.err == EPERM) // a zombie, or another account's process
             if (MacBsd answer = source.bsd(pid); answer.err == 0)
                 bsd = std::move(answer);
@@ -906,6 +912,8 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
             return settle_unidentified(pid, classify_macos_errno(last.err), row, tally);
         if (last.start_abstime != first.start_abstime)
             return RowOutcome::torn;
+        if (last.exit_abstime != 0 && first.exit_abstime == 0)
+            return RowOutcome::exited; // it exited while the row was read
     } else {
         const MacBsd last = source.bsd(pid);
         if (last.err != 0)

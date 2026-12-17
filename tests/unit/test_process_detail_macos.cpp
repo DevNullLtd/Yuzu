@@ -383,6 +383,29 @@ TEST_CASE("macos: the session id is read inside the bracket and pid 0 has none",
     CHECK(kernel.order == Order{"rusage", "task", "fds", "arch", "rusage"});
 }
 
+TEST_CASE("macos: an exit stamp at the first read is a zombie, at the closing read exited",
+          "[process_detail][agent]") {
+    MacRusage stamped = kRusage;
+    stamped.exit_abstime = 2000;
+
+    FakeMac zombie;
+    zombie.rusage = {stamped};
+    zombie.bsd = {bsd_info(5)};
+    const auto a = assemble(zombie);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(zombie.order == Order{"rusage", "bsd", "fds", "arch", "session", "rusage"});
+    CHECK(got(a.row.state) == ProcState::zombie);
+    CHECK(cause(a.row.resident_bytes) == FieldCause::exited);
+
+    FakeMac unread;
+    unread.rusage = {stamped};
+    CHECK(assemble(unread).outcome == RowOutcome::exited);
+
+    FakeMac during;
+    during.rusage = {kRusage, stamped};
+    CHECK(assemble(during).outcome == RowOutcome::exited);
+}
+
 TEST_CASE("macos: a refused task read is filled from the BSD record and stays counted",
           "[process_detail][agent]") {
     FakeMac fake;

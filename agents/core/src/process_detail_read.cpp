@@ -220,6 +220,7 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
         out.phys_footprint = info.ri_phys_footprint;
         out.diskio_read = info.ri_diskio_bytesread;
         out.diskio_written = info.ri_diskio_byteswritten;
+        out.exit_abstime = info.ri_proc_exit_abstime;
         return out;
     };
     source.taskall = [](std::uint32_t pid) {
