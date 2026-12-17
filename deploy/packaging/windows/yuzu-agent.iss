@@ -332,6 +332,10 @@ Type: files; Name: "{app}\plugins\tar.dll"
 ; The same rule applies: a stale quarantine.dll left in the plugin directory would be loaded by
 ; the glob beside firewall.dll and register the retired actions again.
 Type: files; Name: "{app}\plugins\quarantine.dll"
+; files.dll carries every file and disk-search action. The loader globs the plugin directory, so
+; a file_search.dll or filesystem.dll found beside it would load and register file actions too.
+Type: files; Name: "{app}\plugins\file_search.dll"
+Type: files; Name: "{app}\plugins\filesystem.dll"
 ; Agent self-update leftovers (agents/core/src/updater.cpp): the previous executable and the
 ; marker the new one writes when it registers. Deleted so that no older executable is left beside the
 ; one this installer lays down. The agent writes the marker when it registers, before its one
