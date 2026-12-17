@@ -438,12 +438,13 @@ handle_event([yuzu, gw, guardian, owed],
                          maps:get(no_custody, Measurements, 0)),
     prometheus_gauge:set(yuzu_gw_guardian_owed_oldest_age_seconds, [], Oldest);
 
-%% The signals (plan v2 3.3, 3.9). `signal_sent' counts a command written to an agent's
+%% The signals. `signal_sent' counts a command written to an agent's
 %% stream, by signal (hold, replay), and counts it again in signal_resent when the
 %% gateway had sent that signal before; `signal_not_sent' a signal that was not written
 %% (no live session for the agent, or the session was not streaming), by reason;
-%% `signal_reply_dropped' an agent's answer to a signal (an old agent's "unknown
-%% __guard__ action"), dropped in the session and never forwarded. The label values are
+%% `signal_reply_dropped' an agent's answer to a signal that changed nothing (an answer to a
+%% signal the row has replaced, a success with another word, a failure that does not say
+%% the agent keeps no copy); such an answer is never forwarded. The label values are
 %% closed sets: anything else folds to "unknown".
 handle_event([yuzu, gw, guardian, signal_sent], #{count := N}, Meta, _Config) ->
     Signal = closed(maps:get(signal, Meta, unknown), guardian_signals()),
