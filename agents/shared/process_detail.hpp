@@ -13,7 +13,8 @@
  * (read_bytes and write_bytes: block I/O), and the number of names in fd/ (handles). Elevation is the
  * uid pair. arch, integrity_rid, elevated and owner_sid are `unsupported`. When either stat read
  * shows the first thread exiting or exited (state Z or the exiting flag) while others run, resident
- * and private bytes and handles are `unsupported`; an exit of a single-threaded process gives
+ * and private bytes and handles are `unsupported` (a first thread that was a zombie already at the
+ * first read is answered through a thread that still runs); an exit of a single-threaded process gives
  * `exited` for those three unless it was a zombie already at the first read, whose zeroes are
  * values. A zero handle count is `unsupported` unless the first stat read shows no resident
  * memory. So are the io fields of a live process that has no io file (a kernel without task I/O
@@ -365,9 +366,15 @@ struct FdCount {
     std::uint64_t count{0};
 };
 
-struct LinuxProcSource {
+/// The reads of one /proc directory: a process's, or one thread's under its task/.
+struct LinuxThreadSource {
     std::function<RawRead(const char* name, std::size_t cap)> read;
     std::function<FdCount()> count_fds;
+};
+
+struct LinuxProcSource : LinuxThreadSource {
+    /// Optional: a thread of this process that is neither Z nor X, or nothing when none was found.
+    std::function<std::optional<LinuxThreadSource>()> live_thread;
 };
 
 struct LinuxHostFacts {
@@ -421,6 +428,44 @@ inline ProcState linux_proc_state(char c) {
 
 /// PF_EXITING (<linux/sched.h>) in the stat flags word: the thread has started to exit.
 inline constexpr std::uint64_t kPfExitingFlag = 0x00000004;
+
+/// The thread this stat describes is exiting or has exited.
+inline bool linux_exiting(const proc_perf::LinuxPidStat& stat) {
+    return stat.state == 'Z' || (stat.flags && (*stat.flags & kPfExitingFlag) != 0);
+}
+
+/// What a process whose first thread has exited still holds: memory and descriptors belong to the
+/// threads that run.
+struct LinuxThreadFields {
+    Field<std::uint64_t> resident_bytes = std::unexpected(FieldCause::unsupported);
+    Field<std::uint64_t> private_bytes = std::unexpected(FieldCause::unsupported);
+    Field<std::uint64_t> handles = std::unexpected(FieldCause::unsupported);
+};
+
+/// Those three through `thread`. A read that fails, or that shows this thread going too, leaves its
+/// field `unsupported`.
+inline LinuxThreadFields read_live_thread(const LinuxThreadSource& thread, long page_size) {
+    LinuxThreadFields out;
+    const RawRead read = thread.read("stat", kStatCap);
+    if (read.error != RawRead::Err::none)
+        return out;
+    const auto stat = proc_perf::parse_linux_pid_stat_fields(read.data);
+    if (!stat || linux_exiting(*stat) || !(stat->rss_pages > 0))
+        return out;
+    if (page_size > 0)
+        out.resident_bytes = proc_perf::detail::sat_mul(static_cast<std::uint64_t>(*stat->rss_pages),
+                                                        static_cast<std::uint64_t>(page_size));
+    if (const RawRead status = thread.read("status", kStatusCap); status.error == RawRead::Err::none)
+        detail::set_if(out.private_bytes, parse_linux_status_fields(status.data).rss_anon_bytes);
+    const FdCount fds = thread.count_fds();
+    if (fds.cut)
+        out.handles = std::unexpected(FieldCause::budget_exhausted);
+    else if (fds.capped)
+        out.handles = std::unexpected(FieldCause::oversized);
+    else if (fds.err == 0 && fds.count != 0) // a 0 beside resident memory is a thread that went
+        out.handles = fds.count;
+    return out;
+}
 
 /// One /proc/<pid> row. Each failed read sets only its own fields to the cause of THAT call.
 inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& source,
@@ -514,6 +559,12 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
         row.handles = fds.count;
     }
 
+    // Inside the identity bracket, like every other read of the row.
+    std::optional<LinuxThreadFields> thread;
+    if (parsed->state == 'Z' && parsed->num_threads > 1u && source.live_thread)
+        if (const auto live = source.live_thread())
+            thread = read_live_thread(*live, host.page_size);
+
     const RawRead last = source.read("stat", kStatCap);
     if (last.error != RawRead::Err::none)
         return settle_unidentified(pid, cause_of(last), row, tally);
@@ -529,17 +580,18 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
     // only after. With other threads running, the leader's own files say nothing about the process,
     // so the three fields have no source. With one thread the reads raced the release, unless it
     // was a zombie before they began: then its zeroes are values.
-    const auto exiting = [](const proc_perf::LinuxPidStat& s) {
-        return s.state == 'Z' || (s.flags && (*s.flags & kPfExitingFlag) != 0);
-    };
     std::optional<FieldCause> withheld;
-    if ((exiting(*parsed) && parsed->num_threads > 1u) ||
-        (exiting(*closing) && closing->num_threads > 1u))
+    if ((linux_exiting(*parsed) && parsed->num_threads > 1u) ||
+        (linux_exiting(*closing) && closing->num_threads > 1u))
         withheld = FieldCause::unsupported;
-    else if ((exiting(*parsed) || exiting(*closing)) &&
+    else if ((linux_exiting(*parsed) || linux_exiting(*closing)) &&
              !(parsed->state == 'Z' && parsed->num_threads == 1u))
         withheld = FieldCause::exited;
-    if (withheld) {
+    if (thread && closing->num_threads > 1u) {
+        row.resident_bytes = thread->resident_bytes;
+        row.private_bytes = thread->private_bytes;
+        row.handles = thread->handles;
+    } else if (withheld) {
         row.resident_bytes = std::unexpected(*withheld);
         row.private_bytes = std::unexpected(*withheld);
         row.handles = std::unexpected(*withheld);

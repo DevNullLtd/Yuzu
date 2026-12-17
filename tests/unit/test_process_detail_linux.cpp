@@ -65,6 +65,8 @@ struct FakeProc {
         {"stat", {ok(kStat)}}, {"status", {ok(kStatus)}}, {"io", {ok(kIo)}}};
     FdCount fds{.count = 7};
     std::map<std::string, std::size_t> calls;
+    FakeProc* thread{nullptr}; ///< what live_thread() answers
+    int thread_asked{0};
 
     LinuxProcSource source() {
         LinuxProcSource s;
@@ -73,6 +75,12 @@ struct FakeProc {
             return answers[std::min(calls[name]++, answers.size() - 1)];
         };
         s.count_fds = [this] { return fds; };
+        s.live_thread = [this]() -> std::optional<yuzu::shared::LinuxThreadSource> {
+            ++thread_asked;
+            if (thread == nullptr)
+                return std::nullopt;
+            return static_cast<yuzu::shared::LinuxThreadSource>(thread->source());
+        };
         return s;
     }
 };
@@ -423,6 +431,67 @@ TEST_CASE("assemble: a zombie leader with live threads has no resident, private 
     CHECK(got(dead.row.resident_bytes) == 0u);
     CHECK(got(dead.row.private_bytes) == 0u);
     CHECK(got(dead.row.handles) == 0u);
+}
+
+TEST_CASE("assemble: a zombie leader's memory and descriptors come from a thread that runs",
+          "[process_detail][agent]") {
+    const std::string leader = replaced(replaced(kStat, ") S ", ") Z "), " 2048 ", " 0 ");
+    FakeProc thread;
+    thread.reads["stat"] = {ok(replaced(kStat, " 2048 ", " 4096 "))};
+    thread.reads["status"] = {ok("RssAnon:\t 1024 kB\n")};
+    thread.fds = {.count = 12};
+    FakeProc fake;
+    fake.reads["stat"] = {ok(leader)};
+    fake.fds = {.count = 0};
+    fake.thread = &thread;
+
+    const auto a = assemble(fake);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(got(a.row.resident_bytes) == 4096u * 4096u);
+    CHECK(got(a.row.private_bytes) == 1024u * 1024u);
+    CHECK(got(a.row.handles) == 12u);
+    CHECK(got(a.row.state) == ProcState::zombie);
+    CHECK(got(a.row.cpu_time_100ns) == 300u * 100'000u); // the process's own, not the thread's
+
+    thread.reads["status"] = {io_error(EIO)};
+    const auto no_status = assemble(fake);
+    CHECK(got(no_status.row.resident_bytes) == 4096u * 4096u);
+    CHECK(cause(no_status.row.private_bytes) == FieldCause::unsupported);
+
+    for (const FdCount fds : {FdCount{.err = EACCES}, FdCount{.count = 0}}) {
+        thread.fds = fds;
+        CHECK(cause(assemble(fake).row.handles) == FieldCause::unsupported);
+    }
+    thread.fds = {.cut = true, .count = 64};
+    CHECK(cause(assemble(fake).row.handles) == FieldCause::budget_exhausted);
+    thread.fds = {.capped = true, .count = 12};
+    CHECK(cause(assemble(fake).row.handles) == FieldCause::oversized);
+
+    // A thread that cannot be read, or that is going too, answers nothing.
+    for (const RawRead& answer : {io_error(ESRCH), ok("garbage"), ok(leader),
+                                  ok(replaced(kStat, " 4194304 ", " 4194308 "))}) {
+        thread.reads["stat"] = {answer};
+        const auto none = assemble(fake);
+        CHECK(cause(none.row.resident_bytes) == FieldCause::unsupported);
+        CHECK(cause(none.row.private_bytes) == FieldCause::unsupported);
+        CHECK(cause(none.row.handles) == FieldCause::unsupported);
+    }
+}
+
+TEST_CASE("assemble: only a leader that is a zombie at the first read asks for a thread",
+          "[process_detail][agent]") {
+    FakeProc thread;
+    FakeProc fake;
+    fake.thread = &thread;
+    assemble(fake); // a live leader
+    fake.reads["stat"] = {ok(kStat), ok(replaced(kStat, ") S ", ") Z "))};
+    fake.calls.clear();
+    const auto late = assemble(fake); // a zombie only at the closing read
+    CHECK(cause(late.row.resident_bytes) == FieldCause::unsupported);
+    fake.reads["stat"] = {ok(replaced(replaced(kStat, ") S ", ") Z "), " 3 0 987654 ", " 1 0 987654 "))};
+    fake.calls.clear();
+    assemble(fake); // a single-threaded zombie
+    CHECK(fake.thread_asked == 0);
 }
 
 TEST_CASE("assemble: a leader exiting in either stat read has no memory or handle source",
