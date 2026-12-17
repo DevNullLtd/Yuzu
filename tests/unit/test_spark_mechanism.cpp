@@ -36046,13 +36046,18 @@ TEST_CASE("Registry chain (real mechanism): an Ancestor watch's event verificati
 
 // #9604, an EVENT verification that finds the shelter moved: it stages an ordinary re-arm and
 // commits nothing, so the debt it was launched for must stay payable. The periodic interval is a
-// day, so only event verifications run. The one after the re-arm is held at its worker hook: the
-// new shelter is committed and the debt is still owed; only when that verification is released
-// and decides does the debt settle.
+// day, so only event verifications run. The first one started after the new shelter is committed
+// is held at its worker hook: the debt is still owed; a decided verification settles it only
+// after the release.
+// The chain includes HKCU\Software, which other tests and jobs change, so a signal can arrive at
+// any step and add an event verification: counters are compared with baselines, the probe to hold
+// is chosen by a flag and not by its ordinal, and the 2 s floor keeps the verification after the
+// re-arm from starting before the flag is set. A debt of zero is required only when no chain
+// signal arrived since the hold.
 // Mutations pinned, both on void_event_snapshot_locked(w) in the Recommit branch of
 // resolve_ancestor_verify_locked: replaced by a settle -> the debt reads 0 while the later
-// verification has not run; removed -> the snapshot stays set and no later event verification
-// is launched.
+// verification has not run (a stray signal in that window can hide this one); removed -> the
+// snapshot stays set and no later event verification is launched.
 TEST_CASE("Registry chain (real mechanism): an event verification that moves the shelter stages a "
           "re-arm and the debt still settles (#9604)",
           "[spark][mechanism][windows][5719][7877][9604][r3chain]") {
@@ -36060,31 +36065,43 @@ TEST_CASE("Registry chain (real mechanism): an event verification that moves the
     REQUIRE(rig.ok);
     ProbeGate gate; // before the harness: the hook runs on detached workers
     auto st = std::make_shared<ChainHookState>();
-    auto ctl = ev_controls(86400s, st, 200ms, true, /*strike=*/true);
+    auto ctl = ev_controls(86400s, st, 2000ms, true, /*strike=*/true);
     ctl.health_grace = 30000ms; // the staged re-arm must not trip the grace fault: not under test
-    // Probes of the target in order: 1 the establishment, 2 the event verification that finds the
-    // shelter moved, 3 the re-arm, 4 the event verification after it, which is held.
-    ctl.probe_hook = gate.hook_for_arrival(rig.target, 4);
+    // Parks the first target probe that starts after `hold` is set.
+    const auto hold = std::make_shared<std::atomic<bool>>(false);
+    ctl.probe_hook = [hold, park = gate.hook_for_arrival(rig.target, 1)](std::string_view sub) {
+        if (hold->load(std::memory_order_acquire))
+            park(sub);
+    };
     RegVerifyHarness h({rig.target}, ctl, nullptr, "HKCU", /*wait_healthy=*/false);
     REQUIRE(await_shelter(h, 0, rig.b));
     REQUIRE(quiesced(h));
-    REQUIRE(h.counters().chain_verify_launched == 0);
+    const auto c0 = h.counters();
     REQUIRE(rig.rename_a() == ERROR_SUCCESS); // above the shelter B: signals the chain
     REQUIRE(eventually([&] { return committed_names(h, 0, rig.s); }, kDeafBound));
+    hold->store(true, std::memory_order_release);
     REQUIRE(h.counters().chain_debt_owed_now == 1); // the re-arm's commit settles nothing
     REQUIRE(eventually([&] { return gate.arrival_parked_count() == 1; }, kDeafBound));
     const auto held = h.counters();
     CHECK(held.chain_debt_owed_now == 1);
-    CHECK(held.chain_verify_same == 0); // the moved verdict is not a decided Same
     gate.release_one();
-    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+    // The held verification (or one after it) decides, and the debt it leaves at zero stays
+    // there unless the chain was signalled again.
+    REQUIRE(eventually([&] { return h.counters().chain_verify_same > held.chain_verify_same; },
+                       kDeafBound));
+    REQUIRE(eventually(
+        [&] {
+            const auto now = h.counters();
+            return now.chain_debt_owed_now == 0 || now.chain_signals > held.chain_signals;
+        },
+        kDeafBound));
     REQUIRE(quiesced(h));
     CHECK_FALSE(gate.arrival_timed_out());
     const auto c = h.counters();
-    CHECK(c.chain_verify_same >= 1); // the later verification decided, and that settled the debt
-    CHECK(c.chain_verify_launched >= 2);
+    CHECK(c.chain_verify_launched >= c0.chain_verify_launched + 2); // the moved one and the held
+    CHECK(c.chain_verify_same > c0.chain_verify_same);
     CHECK(c.verify_launched == 0); // no periodic verification can have rescued it
-    CHECK(c.verify_ancestor_recommitted == 1);
+    CHECK(c.verify_ancestor_recommitted == c0.verify_ancestor_recommitted + 1);
     CHECK(faulted_events(h, 0) == 0);
 
     const auto fired0 = h.fired(0);
