@@ -129,3 +129,33 @@ TEST_CASE("decide_dns_flush: both candidates found but both fail -> attempted, n
     CHECK_FALSE(decision.ok);
     CHECK(decision.winning_index == 1);
 }
+
+// ── ping destination choice (#8277) ──────────────────────────────────────────
+
+TEST_CASE("network_actions: ping gets the first vetted address, never the name",
+          "[agent][network_actions][destination][8277]") {
+    using yuzu::network_actions::choose_ping_target;
+    const auto pick = choose_ping_target({{"1.1.1.1", false}, {"2001:db8::1", true}}, false);
+    CHECK(pick.ok);
+    CHECK(pick.address == "1.1.1.1");
+    // IPv6 first (a v6-only host) is passed as the numeric literal where the tool takes it.
+    const auto v6 = choose_ping_target({{"2001:db8::1", true}}, false);
+    CHECK(v6.ok);
+    CHECK(v6.address == "2001:db8::1");
+}
+
+TEST_CASE("network_actions: an IPv4-only ping tool takes the first IPv4 address or refuses",
+          "[agent][network_actions][destination][8277]") {
+    using yuzu::network_actions::choose_ping_target;
+    const auto mixed = choose_ping_target({{"2001:db8::1", true}, {"9.9.9.9", false}}, true);
+    CHECK(mixed.ok);
+    CHECK(mixed.address == "9.9.9.9");
+    // IPv6-only answer: an explicit unsupported token, never a fallback to the name.
+    const auto only6 = choose_ping_target({{"2001:db8::1", true}}, true);
+    CHECK_FALSE(only6.ok);
+    CHECK(std::string(only6.token) == "ping_ipv6_unsupported");
+    CHECK(only6.address.empty());
+    const auto none = choose_ping_target({}, false);
+    CHECK_FALSE(none.ok);
+    CHECK(std::string(none.token) == "destination_unresolved");
+}

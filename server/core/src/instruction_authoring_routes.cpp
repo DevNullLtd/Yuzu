@@ -153,11 +153,14 @@ std::optional<json> parse_object_body(const httplib::Request& req, httplib::Resp
     return body;
 }
 
-std::string caller_name(const RouteDeps& d, const httplib::Request& req) {
-    if (d.resolve_session_fn)
-        if (auto s = d.resolve_session_fn(req))
-            return s->username;
-    return {};
+/// The creator to stamp. Empty when no resolver is wired; nullopt when the gate's credential no
+/// longer resolves, in which case the caller writes nothing.
+std::optional<std::string> caller_name(const RouteDeps& d, const httplib::Request& req) {
+    if (!d.resolve_session_fn)
+        return std::string{};
+    if (auto s = d.resolve_session_fn(req))
+        return s->username;
+    return std::nullopt;
 }
 
 /// An id for an audit `target_id` column: bounded, and folded through `log_token` when it holds a
@@ -326,7 +329,10 @@ void register_instruction_authoring_routes(HttpRouteSink& sink, RouteDeps deps) 
             return;
         // created_by is the authenticated caller, never what the document claims (the signature
         // covers yaml_source only, so the field is unsigned and a document could name anyone).
-        (*document)["created_by"] = caller_name(deps, req);
+        const auto creator = caller_name(deps, req);
+        if (!creator)
+            return fail(res, 503, "unable to resolve caller identity", /*retry=*/true);
+        (*document)["created_by"] = *creator;
         const Auditor audit(deps, req, res, "instruction.import", "InstructionDefinition");
         // The attempted row names the document (its own id when it states one) and the request
         // body size (`body_bytes`; MCP's `document_bytes` is the document alone), so it is useful
@@ -388,7 +394,10 @@ void register_instruction_authoring_routes(HttpRouteSink& sink, RouteDeps deps) 
 
         const auto fields = instruction_yaml::parse_definition_yaml(yaml_source);
 
-        const std::string username = caller_name(deps, req);
+        const auto creator = caller_name(deps, req);
+        if (!creator)
+            return fail(res, 503, "unable to resolve caller identity", /*retry=*/true);
+        const std::string username = *creator;
 
         if (def_id.empty()) {
             // Create: a fresh definition from the YAML's own fields plus the create defaults.
@@ -444,7 +453,10 @@ void register_instruction_authoring_routes(HttpRouteSink& sink, RouteDeps deps) 
         auto body = parse_object_body(req, res);
         if (!body)
             return;
-        auto def = build_definition_from_create_body(*body, caller_name(deps, req));
+        const auto creator = caller_name(deps, req);
+        if (!creator)
+            return fail(res, 503, "unable to resolve caller identity", /*retry=*/true);
+        auto def = build_definition_from_create_body(*body, *creator);
         if (!def)
             return fail(res, 400, def.error());
         run_create(deps, req, res, std::move(*def), Shape::kPlain);
@@ -613,7 +625,10 @@ void register_instruction_authoring_routes(HttpRouteSink& sink, RouteDeps deps) 
         auto body = parse_object_body(req, res);
         if (!body)
             return;
-        auto set = build_instruction_set_from_body(*body, caller_name(deps, req));
+        const auto creator = caller_name(deps, req);
+        if (!creator)
+            return fail(res, 503, "unable to resolve caller identity", /*retry=*/true);
+        auto set = build_instruction_set_from_body(*body, *creator);
         if (!set)
             return fail(res, 400, set.error());
         const Auditor audit(deps, req, res, "instruction_set.create", "InstructionSet");

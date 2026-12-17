@@ -47,9 +47,10 @@ Three tables, one schema:
 
 - **`configs`** — `(plugin, key)` unique, plain `value` TEXT. Freely readable.
 - **`secrets`** — `(plugin, key)` unique, `sealed_value` BYTEA (a `SecretCodec` v1 envelope).
-  **Write-only**: no method on `PluginConfigStore`, anywhere, returns a secret's plaintext.
+  **Write-only on the REST and MCP surface**: no route or tool returns a secret. One store method,
+  `open_secret_for_dispatch`, returns plaintext, to the dispatch chokepoint only (ADR-3011).
   `set_secret`'s own return value (`SecretMeta`) has no `value` field — the write-only contract
-  is structural, not a discipline every call site has to remember.
+  of the REST and MCP plane is structural, not a discipline every call site has to remember.
 - **`kill_switches`** — one row per `<plugin>` (whole-plugin) or `<plugin>.<action>` switch that
   an operator has EXPLICITLY flipped at least once, keyed by a canonical `scope_key` TEXT column.
   Absence of a row means "enabled" (not killed) — the table only grows when something is thrown.
@@ -400,13 +401,16 @@ Every route gates on `PluginConfig` or `PluginSecret` with an operation drawn **
 | `GET /api/v1/plugin-config/:plugin/kill-switch` | `PluginConfig:Read` |
 | `PUT /api/v1/plugin-config/:plugin/kill-switch` | `PluginConfig:Write` |
 
-There is **deliberately no `Suspend` operation** and no `PluginSecret:Read` operation. A new
+There is **deliberately no `Suspend` operation**. A new
 `Operation` enumerator would force a change to `rbac_store.cpp`'s `ops[]` array and collide with
 the in-flight #2703 RbacStore-to-Postgres migration; the kill-switch flip is expressed as a
 `PluginConfig:Write` instead, which is both sufficient (an operator who can write plugin config
-can also throw its kill switch) and avoids the collision entirely. The secret plane exposes only
-`set`/`delete` (write operations) — **no GET or list route for secrets exists at all** — so no
-`PluginSecret:Read` is declared; a write-only plane needs no read operation to gate. `set_secret`'s
+can also throw its kill switch) and avoids the collision entirely. The secret plane's REST and MCP
+surface exposes only `set`/`delete` (write operations) — **no GET or list route for secrets exists
+at all**. `PluginSecret:Read` exists as an operation and is seeded for `PlatformEngineer`
+(`rbac_store.cpp`); it is not checked by any route here. Delivery of a secret to a plugin is
+authorised at dispatch by `PluginSecret:Read` through the parameter-escalation mechanism
+(ADR-3011). `set_secret`'s
 response body (`SecretMeta`) is the surface a caller uses to learn "was my secret accepted, and
 when" without ever exposing its value.
 
@@ -448,8 +452,9 @@ validation failure never first burns an audit row it turns out not to need; `plu
 and `plugin_secret.delete` additionally treat "target already absent" specially — the config route
 pre-checks existence via `get_config` (a read, not a mutation) so a double-delete/retry still
 answers 404 with no audit row at all, matching the pre-reorder behaviour for that case exactly; the
-secret route has no equivalent existence check available (the secret plane is write-only by
-design, with no GET route or store method to ask "does this exist"), so a delete of an
+secret route has no equivalent existence check available (the REST and MCP secret plane is
+write-only by design, with no GET route to ask "does this exist"; the dispatch reader of ADR-3011
+is not an existence check a route may use), so a delete of an
 already-absent secret key records an audit row for the attempt before discovering that. The
 residual gap this reordering does NOT close: a mutation can still rarely fail *after* a successful
 pre-mutation audit (a lease timeout, a concurrent-delete race, an encrypt failure) — that gap is
@@ -473,15 +478,12 @@ into the generalized `kek_ops_.{rotate,rewrap,status}` seam
 (`ServerImpl::kek_enrolled_codecs()`) alongside `auth_secret_codec_`. No residual gap remains on
 this item.
 
-**Agent-side secret delivery does not exist.** `yuzu_ctx_get_secret`
-(`agents/core/src/agent.cpp:463`) is a hard-coded `nullptr` stub. This package is **server-side
-only**: it stores and seals secret values and exposes a write-only REST surface, but nothing
-delivers a decrypted secret to a running plugin instance on an agent. Wiring that path needs a
-secret-delivery threat model — how a secret crosses the server/agent boundary, what proves the
-requesting agent/plugin is who it claims to be, and what the blast radius of a compromised agent
-is — that does not exist yet and is out of scope for this package. Any later PR wiring
-`yuzu_ctx_get_secret` must write that threat model first; it must not bridge this store's sealed
-values to an agent by simply calling `SecretCodec::decrypt` from a request handler without one.
+**Agent-side secret delivery — CLOSED by ADR-3011.** The threat model this item required (how a
+secret crosses the server and agent boundary, what proves the agent and the plugin, the blast
+radius of a compromised agent) is ADR-3011, which also defines the delivery path: a secret reaches
+`yuzu_ctx_get_secret` per command, over a direct, identity-bound agent stream, opened through
+`PluginConfigStore::open_secret_for_dispatch`. The REST and MCP surface of this store stays
+write-only.
 
 ## Consequences
 

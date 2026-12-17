@@ -36,13 +36,14 @@ OtaTransferWatchdog::OtaTransferWatchdog(std::chrono::milliseconds sweep_interva
                 sweep_once();
             } catch (...) {
                 // Observable, not silent. This watchdog is the ONLY enforcement of
-                // the OTA transfer deadline, so a repeatedly-throwing pass lapses
-                // that deadline with every alert reading zero — the fail-visibility
-                // rule this codebase already applies to its other sole-enforcement
-                // sweeps. Counting is the caller's job (no metrics sink here), so
-                // the log line is the signal.
-                spdlog::error("OtaTransferWatchdog: sweep threw; the OTA transfer "
-                              "deadline was NOT enforced for this pass");
+                // the deadlines registered on it (OTA transfers, or agent stream
+                // command writes), so a repeatedly-throwing pass lapses them
+                // with every alert reading zero — the fail-visibility rule this
+                // codebase already applies to its other sole-enforcement sweeps.
+                // Counting is the caller's job (no metrics sink here), so the
+                // log line is the signal.
+                spdlog::error("OtaTransferWatchdog: sweep threw; a registered deadline "
+                              "was NOT enforced for this pass");
             }
             lock.lock();
         }

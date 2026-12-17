@@ -27,7 +27,11 @@ of an `if (... && tick % kSoftwareLedgerPruneEveryNTicks == 1)`. Each cadence co
 `constexpr int <name> = 60;`, and the condition must end the `if` exactly (`== 10` and
 `== 1 || true` fail) in a head with no `||`, so a dead `(void)(cond);` ahead of an ungated call, or a
 call moved out of the block, fails too. The device removal feed prune is pinned the same way, with
-`device_inventory_store_->run_retention_prune_removals()` and `kDeviceRemovalPruneEveryNTicks`.
+`device_inventory_store_->run_retention_prune_removals()` and `kDeviceRemovalPruneEveryNTicks`; the
+file search job prune likewise, with `file_search_job_store_->run_retention_prune()` and
+`kFileSearchJobPruneEveryNTicks`, and its `if` head must also hold the kill switch
+`!cfg_.file_search_job_retention_disable` (the bare name also sits in the startup warning, so the
+check reads the head, not the file).
 
 Plus the plugin-absence confirmation wiring (#5685 follow-up): in server.cpp the registry's confirmation
 reader must be bound exactly once, to `make_route_session_confirmer(*gateway_route_store_)` behind a
@@ -104,7 +108,13 @@ PRUNES = (
     ("device_inventory_store_->run_retention_prune_removals()",
      "tick % kDeviceRemovalPruneEveryNTicks == 1", "device removal feed prune",
      "kDeviceRemovalPruneEveryNTicks"),
+    ("file_search_job_store_->run_retention_prune()",
+     "tick % kFileSearchJobPruneEveryNTicks == 1", "file search job prune",
+     "kFileSearchJobPruneEveryNTicks"),
 )
+# Terms the head of a prune's `if` must also hold, so dropping a kill switch fails the gate.
+KILL_SWITCH = "!cfg_.file_search_job_retention_disable"
+PRUNE_HEAD_TERMS = {"file_search_job_store_->run_retention_prune()": (KILL_SWITCH,)}
 PRUNE_START = "preflight_runner_thread_ = std::thread("
 PRUNE_END = '"Pre-flight runner thread stopped"'
 
@@ -179,8 +189,9 @@ def block_end(text, open_idx):
     return -1
 
 
-def gate_problems(body, call, cond, label):
-    """The call sits in the block of an `if (<no ||> && cond)` whose condition ends at `cond`."""
+def gate_problems(body, call, cond, label, terms=()):
+    """The call sits in the block of an `if (<no ||> && cond)` whose condition ends at `cond`
+    and whose head holds every one of `terms`."""
     gate = cond + "){"
     if body.count(gate) != 1:
         return [f"server.cpp: the {label} is not gated by an `if (... && {cond})` block"]
@@ -188,6 +199,8 @@ def gate_problems(body, call, cond, label):
     head = body[max(body.rfind(c, 0, end) for c in ";{}") + 1:end].lstrip()
     if not head.startswith("if(") or "||" in head:
         return [f"server.cpp: the {label} condition `{cond}` is not the tail of a plain `if (... && ...)`"]
+    if missing := [term for term in terms if term not in head]:
+        return [f"server.cpp: the {label} condition does not hold `{missing[0]}`"]
     opening = end + len(gate) - 1
     if not opening < body.index(call) < block_end(body, opening):
         return [f"server.cpp: the {label} is not inside the block gated by `{cond}`"]
@@ -212,7 +225,7 @@ def prune_problems(src):
         elif call not in body:
             out.append(f"server.cpp: the {label} is not inside the preflight_runner_thread_ lambda")
         else:
-            out.extend(gate_problems(body, call, cond, label))
+            out.extend(gate_problems(body, call, cond, label, PRUNE_HEAD_TERMS.get(raw_call, ())))
     return out
 
 
@@ -237,6 +250,7 @@ for _call, _cond, _, _const in PRUNES:
         (re.escape(_cond) + r"\) \{", _cond + ") {}\n{"),
     ]
 PRUNE_MUTATIONS.append((re.escape(PRUNE_START), "health_recompute_thread_ = std::thread("))
+PRUNE_MUTATIONS.append((re.escape(KILL_SWITCH) + r"\s*&&\s*", ""))  # the kill switch dropped
 
 # (file index into SITES, pattern, replacement, expected substring of the FIRST problem)
 MUTATIONS = [

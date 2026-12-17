@@ -7,6 +7,11 @@
 /// tested (tests/unit/server/test_guardian_reconcile_flow.cpp) instead of being guarded only by
 /// the lexical gate (tests/test_guardian_reconcile_wiring_lexical.py).
 ///
+/// ADMISSION BUDGET. An admitted reconcile is charged its wall time less two spans, which are
+/// excluded from the debit (`Scoped::exclude`): the wait on another thread's rule-set load, and
+/// the time inside the send to its agent (`GuardianPushSend::in_send`). Everything else is
+/// charged.
+///
 /// `run()` is the control flow of that lambda, extracted so it can be unit tested. Only the
 /// dependencies that are NOT header-only value collaborators are injected, as ten callables
 /// (`store_wired`, `list_rules`, `deployed_ids`, `session_os`, `session_id`, `eval_scope`,
@@ -40,7 +45,10 @@
 /// shutdown order (servers drained before any store is reset).
 ///
 /// Thread-safe to the extent its collaborators are: `run()` is called concurrently from every
-/// heartbeat thread and holds no state of its own except the two log-throttle atomics.
+/// heartbeat thread and holds no state of its own except the two log-throttle atomics and the
+/// per-replica map of agents already reported over the push size limit (`oversize_reported_`,
+/// guarded by `oversize_mu_`, bounded by `kOversizeReportedMax`; in memory only, so a restart or
+/// another replica reports an agent again).
 
 #include <atomic>
 #include <chrono>
@@ -48,6 +56,7 @@
 #include <expected>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -64,6 +73,7 @@
 #include "guardian_push_builder.hpp"
 #include "guardian_reconcile_budget.hpp"
 #include "guardian_reconcile_gate.hpp"
+#include "guardian_types.hpp"
 #include "guardian_rule_bundle.hpp"
 #include "scope_eval_error.hpp"
 
@@ -73,8 +83,16 @@ namespace yuzu::server {
 enum class GuardianPushOutcome {
     sent,              ///< accepted by this replica's registry (local session, or its gateway queue)
     sent_remote,       ///< queued through the route directory (local session cannot deliver)
-    undelivered,       ///< not classified, or no delivery path: nothing was queued
+    undelivered,       ///< not classified, no delivery path, or the session changed after the
+                       ///< flow's check: nothing was queued
     route_unreadable,  ///< the route directory read degraded: nothing was sent
+};
+
+/// What `send_push` reports: what it did with the push, and how long the call spent inside the
+/// send to the agent. That time is not charged to the admission budget.
+struct GuardianPushSend {
+    GuardianPushOutcome outcome{GuardianPushOutcome::undelivered};
+    std::chrono::nanoseconds in_send{0};
 };
 
 /// Everything the flow reads that is not constructed by it. The references are the
@@ -101,9 +119,10 @@ struct GuardianReconcileFlowDeps {
     /// The agent's session OS token; `nullopt` = no session. (`registry_.get_session`.)
     std::function<std::optional<std::string>(const std::string& agent_id)> session_os;
     /// The agent's current session id ("" = no session). (`registry_.session_id_of`.) Read at
-    /// the start of `run()` and again just before the send: a different value means the agent
-    /// re-registered while the push was being prepared, and the push (built for the old
-    /// session's OS and attributes) is withheld.
+    /// the start of `run()` and again before the send is prepared: a different value means the
+    /// agent re-registered while the push was being prepared, and the push (built for the old
+    /// session's OS and attributes) is withheld. The id read at the start is also handed to
+    /// `send_push`, whose route resolver compares it with the registry once more (see there).
     std::function<std::string(const std::string& agent_id)> session_id;
     /// Is `agent_id` a member of `expr`? Wraps `registry_.evaluate_scope_for_agent`.
     std::function<std::expected<bool, ScopeEvalError>(const std::string& agent_id,
@@ -114,8 +133,17 @@ struct GuardianReconcileFlowDeps {
     /// `sent_remote` = queued through the route directory for the cluster that owns the agent's
     /// session (the local session has no delivery path of its own: HA WS-5, #5685).
     /// `route_unreadable` = the directory read degraded, nothing was sent.
-    std::function<GuardianPushOutcome(const std::string& agent_id, const std::string& command_id,
-                                      const std::string& push_bytes)>
+    /// `in_send` is the time inside the send to the agent only. `session_id_at_start` is the
+    /// session id the flow read when the run started, the session the push was built for: the
+    /// resolver (`guardian_directory_route.hpp`) refuses an empty id, or one the registry no
+    /// longer holds, on every arm (this replica's registry only; on the not_needed arm a
+    /// re-registration served by another replica is not seen): the outcome is `undelivered` and
+    /// the reconcile is retried (the cross-replica case on the directory arm repeats the refusal
+    /// each slot, see that header). A re-registration after that compare and before the send is
+    /// not closed (see that header).
+    std::function<GuardianPushSend(const std::string& agent_id, const std::string& command_id,
+                                   const std::string& push_bytes,
+                                   const std::string& session_id_at_start)>
         send_push;
     /// Write one audit row. Empty = discard. The "store is open" check lives in the callable.
     std::function<void(const AuditEvent&)> audit;
@@ -123,6 +151,8 @@ struct GuardianReconcileFlowDeps {
     std::function<std::string()> random_suffix;
     /// Clock for the log throttles. Empty = `steady_clock::now`.
     std::function<std::chrono::steady_clock::time_point()> now;
+    /// Largest serialized push the flow will send (`kGuardianPushMaxBytes`); a test lowers it.
+    std::size_t push_max_bytes{kGuardianPushMaxBytes};
 };
 
 class GuardianReconcileFlow {
@@ -141,7 +171,8 @@ public:
           random_suffix_(std::move(deps.random_suffix)),
           now_(deps.now ? std::move(deps.now)
                         : std::function<std::chrono::steady_clock::time_point()>{
-                              [] { return std::chrono::steady_clock::now(); }}) {
+                              [] { return std::chrono::steady_clock::now(); }}),
+          push_max_bytes_(deps.push_max_bytes) {
         // An empty std::function would otherwise surface as std::bad_function_call on the
         // first heartbeat that reaches it, thrown from a heartbeat thread. Fail at
         // construction, naming the dependency. (`audit` and `now` keep their defaults.)
@@ -172,13 +203,15 @@ public:
     // stale (the cascade M6's monotonic counter is designed to avoid).
     //
     // Admission (#1209 hardening, then #5513): a claim in guardian_reconcile_gate_
-    // rate-limits an agent to one re-push per 25 s. The claim is written on Admit and
-    // kept while an agent that has meanwhile converged is still younger than the
-    // interval (so an agent alternating generation 0 / current cannot buy a push on
-    // every second heartbeat); a claim older than the interval is erased on
-    // convergence, and the maintenance sweep bounds the rest. Nothing releases a claim
-    // early: an agent whose push ends without sending (no session, or a failed send)
-    // is admitted at most once per interval, however often it heartbeats. The cached
+    // rate-limits an agent to one re-push per interval, 25 s doubling to 300 s while delivered
+    // pushes do not bring it up to date (#5612; only `record_delivered` advances it). The claim
+    // is written on Admit and kept while an agent that has meanwhile converged is still younger
+    // than the interval (so an agent alternating generation 0 / current cannot buy a push on
+    // every second heartbeat); an older claim with no push in flight is erased on convergence
+    // (after a delivered push, on the second converged report in a row), and the maintenance
+    // sweep bounds the rest. Nothing releases a claim early: an agent whose push ends without
+    // sending (no session, or a failed send) is admitted at most once per interval, however
+    // often it heartbeats. The cached
     // generation (about 2 s old while the entry is fresh; a caller that arrives while another
     // thread is refreshing an expired entry is served the old value, which is older still,
     // because the cache refreshes on demand and never on a timer) only drives that decision;
@@ -202,6 +235,7 @@ public:
                 .counter("yuzu_server_guardian_reconciles_total",
                          {{"result", "degraded"}})
                 .increment();
+            guardian_reconcile_gate_.keep_alive(std::string(agent_id_sv));
             return;
         }
         const std::uint64_t current = *current_res;
@@ -211,15 +245,21 @@ public:
         // budget, in ONE ordered decision under one mutex
         // (guardian_reconcile_gate.hpp; the order is the safety invariant). The
         // per-agent claim (#1209 hardening: sec-MED1/perf-S1/S2) is taken under
-        // the lock BEFORE any work so concurrent heartbeats from the same agent
+        // the lock BEFORE any store or scope work so concurrent heartbeats from the same agent
         // can't both reconcile, and a stuck/hostile agent can't turn every
         // heartbeat into a registry scan. Steady-clock based so it self-heals a
         // re-registered/wiped agent after the interval. A SHED never writes the
         // claim, so the agent earns no holdoff for a push that never happened.
+        // An agent whose earlier push has not finished is RateLimited as well (one push in
+        // flight per agent). For a gateway-routed agent the push ends when send_push_ has
+        // queued it and handed it to the forwarder; the forward is not in flight here.
         GuardianReconcileGate::ShedCause shed_cause =
             GuardianReconcileGate::ShedCause::None;
-        switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current,
-                                                &shed_cause)) {
+        // The session is read only for a behind agent: a changed one clears its back-off.
+        const std::string reported_session =
+            agent_gen < current ? session_id_(agent_id) : std::string{};
+        switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current, &shed_cause,
+                                                reported_session)) {
         case GuardianReconcileGate::Decision::Converged:
             // Converged: the agent is at or ahead of the current policy, so nothing is sent.
             // An agent AHEAD of the server is not a healthy converged state: it refuses full
@@ -253,8 +293,9 @@ public:
                 // Worded by cause: the two have different remedies (a budget or
                 // per-second-ceiling shed means raise the budget or the ceiling, or
                 // look at slow pushes; a cap shed means pushes are stuck inside a
-                // store call). try_admit() classifies BOTH the leaky-bucket budget
-                // and the per-second COUNT ceiling as ShedCause::Budget.
+                // store call or a slow send). try_admit() classifies BOTH the
+                // leaky-bucket budget and the per-second COUNT ceiling as
+                // ShedCause::Budget.
                 const auto shed_so_far =
                     guardian_reconcile_budget_.shed_total() +
                     guardian_reconcile_gate_.in_flight_shed_total();
@@ -280,9 +321,10 @@ public:
         case GuardianReconcileGate::Decision::Admit:
             break;
         }
-        // Admitted: from here EVERY exit debits the measured wall time into the
-        // budget (RAII) and records it in the duration histogram.
-        auto admitted = guardian_reconcile_gate_.begin_admitted();
+        // Admitted: from here EVERY exit debits the wall time, less the excluded
+        // spans, into the budget (RAII) and records the whole wall time in the
+        // duration histogram.
+        auto admitted = guardian_reconcile_gate_.begin_admitted(agent_id);
         struct DurationObserver {
             yuzu::Histogram* hist;
             std::chrono::steady_clock::time_point start;
@@ -361,7 +403,7 @@ public:
             // yuzu_server_system_reserved_push_total{result="undelivered"}.)
             // Releasing the claim would let a looping agent turn every heartbeat
             // into a fresh admission and drain the shared budget; kept, it is at
-            // most one admission per min_interval (25 s) per agent. No audit row
+            // most one admission per the claim's interval per agent. No audit row
             // is written on this path.
             return;
         }
@@ -417,12 +459,13 @@ public:
         // evaluation order (the filter must see the deployed set before it is
         // moved into the bundle).
         //
-        // Only the time THIS push spent BLOCKED waiting on another thread's
-        // in-flight load is excluded from the budget debit (Scoped::exclude): that
-        // wait is not this push's cost. The fresh generation read above and this
-        // push's own load, when it is the thread that runs the loader, are charged
-        // in full. A failed load is remembered for a short negative TTL by the
-        // cache, so a failing store is not re-probed by every admitted push.
+        // Two spans are excluded from the budget debit (Scoped::exclude): the time
+        // THIS push spent BLOCKED waiting on another thread's in-flight load (that
+        // wait is not this push's cost), and the time inside the send to its agent
+        // (below). The fresh generation read above and this push's own load, when it
+        // is the thread that runs the loader, are charged in full. A failed load is
+        // remembered for a short negative TTL by the cache, so a failing store is
+        // not re-probed by every admitted push.
         std::chrono::nanoseconds bundle_waited{0};
         const auto bundle_result = guardian_rule_bundle_cache_.get(
             fresh_generation,
@@ -538,7 +581,7 @@ public:
         // bundle may be a load that predates it, and `fresh_generation` may not have moved
         // (the edit's best-effort bump can fail). Labelling those rows with that generation
         // would leave the agent converged on them until the next bump, so send NOTHING: the
-        // claim is kept, the agent is admitted again after the young-claim window and then
+        // claim is kept, the agent is admitted again after its current interval and then
         // reconciles from a fresh load. It writes the same ABORTED audit row as the store
         // aborts but is counted on its own counter, not as result="degraded" (no store
         // failed). It is conservative: an invalidation that merely overlapped this
@@ -560,10 +603,13 @@ public:
         // scope checks read). `send_push_` delivers by agent id to whatever session exists NOW,
         // so a re-registration during the store reads would push rules filtered for the old
         // session to the new one under the fresh generation label. Withhold it; the claim is
-        // kept and the agent is reconciled again after the young-claim window. Counted as
+        // kept and the agent is reconciled again after its current interval. Counted as
         // no_session (the session this push was prepared for is gone); no audit row, as there.
-        // It does not close an invalidation or a re-registration that lands after this line and
-        // before the send.
+        // This check does not cover what follows it: the classified command is built (with a
+        // synchronous dispatch-record write) after this line, so `send_push_` is handed
+        // `session_id_at_start` and its resolver compares again, counting a change as
+        // `undelivered`. An invalidation after this line, or a re-registration after the
+        // resolver's compare and before the send, is not closed.
         if (session_id_(agent_id) != session_id_at_start) {
             metrics_
                 .counter("yuzu_server_guardian_reconciles_total",
@@ -575,16 +621,63 @@ public:
                          ::yuzu::log_id_token(agent_id));
             return;
         }
+        // The last gate before the wire: a push over the size limit is withheld WHOLE, never
+        // truncated (a narrowed full_sync would disarm the rules it dropped), and the agent keeps
+        // the rules it has. The claim stays, so the agent is looked at again once per slot; the
+        // counter moves every time, the log line and the ABORTED audit row once per generation.
+        const auto payload =
+            guardian::serialize_push_bounded(push, push_max_bytes_, &metrics_);
+        if (!payload) {
+            metrics_
+                .counter("yuzu_server_guardian_reconciles_total", {{"result", "push_too_large"}})
+                .increment();
+            bool first_at_generation = false;
+            {
+                std::lock_guard lk(oversize_mu_);
+                if (auto it = oversize_reported_.find(agent_id); it != oversize_reported_.end()) {
+                    first_at_generation = it->second != fresh_generation;
+                    it->second = fresh_generation;
+                } else {
+                    // At the cap, drop the entries recorded for an earlier generation (they can
+                    // never suppress anything again). Still full: this agent is counted but not
+                    // reported, so a fleet of over-limit agents past the cap cannot defeat the
+                    // once-per-generation rule by forcing a wholesale clear on every pass.
+                    if (oversize_reported_.size() >= kOversizeReportedMax)
+                        std::erase_if(oversize_reported_, [&](const auto& kv) {
+                            return kv.second != fresh_generation;
+                        });
+                    if (oversize_reported_.size() < kOversizeReportedMax) {
+                        oversize_reported_.emplace(agent_id, fresh_generation);
+                        first_at_generation = true;
+                    }
+                }
+            }
+            if (first_at_generation) {
+                spdlog::warn("Guardian heartbeat reconcile: the rule set for agent_id={} is "
+                             "over the push size limit ({} bytes) - withholding the push, the "
+                             "agent keeps the rules it has (generation {})",
+                             ::yuzu::log_id_token(agent_id), push_max_bytes_, fresh_generation);
+                audit_abort("push over the size limit",
+                            "the rules in scope for this agent serialize to more than " +
+                                std::to_string(push_max_bytes_) +
+                                " bytes; nothing was sent, the agent keeps its current rules");
+            }
+            return;  // send NOTHING: never a narrowed full_sync
+        }
         // Unique per re-push (random suffix) so a same-generation reconcile
         // can't collide with the agent's replay-dedup set (hp-F2/cons-S1).
         const auto command_id = "__guard__-reconcile-" + std::to_string(fresh_generation) + "-" +
                                 random_suffix_();
         // send_push_ classifies (system caller, PR1.9c), sends and, on success only,
-        // forwards the gateway queue (server.cpp). A degraded route-directory read sends
-        // nothing and is an ABORTED reconcile like any other post-admission store failure; an
-        // undelivered push is counted on its own series (it was invisible here before).
-        const GuardianPushOutcome push_outcome =
-            send_push_(agent_id, command_id, push.SerializeAsString());
+        // forwards the gateway queue (server.cpp). The time it reports inside the send to the
+        // agent is not charged to the budget, whatever the outcome; everything else it does is.
+        // A degraded route-directory read sends nothing and is an ABORTED reconcile like any
+        // other post-admission store failure; an undelivered push is counted on its own series
+        // (it was invisible here before).
+        const GuardianPushSend push_send =
+            send_push_(agent_id, command_id, *payload, session_id_at_start);
+        admitted.exclude(push_send.in_send);
+        const GuardianPushOutcome push_outcome = push_send.outcome;
         if (push_outcome == GuardianPushOutcome::route_unreadable) {
             spdlog::warn("Guardian heartbeat reconcile: route directory unreadable - "
                          "withholding the re-push for agent_id={} (retried on a later "
@@ -600,6 +693,10 @@ public:
                 .increment();
             return;
         }
+        // Only a delivered push advances this agent's back-off (#5612).
+        if (guardian_reconcile_gate_.record_delivered(agent_id, fresh_generation,
+                                                      session_id_at_start))
+            report_agent_stuck(agent_id, agent_gen, fresh_generation);
         {
             const bool remote = push_outcome == GuardianPushOutcome::sent_remote;
             metrics_
@@ -614,7 +711,7 @@ public:
                 .set(static_cast<double>(fresh_generation));
             // Durable audit of a system-initiated enforcement re-deploy
             // (SOC2 CC7.2/CC7.4 — comp-F1). Deduped above → at most one
-            // row per agent per interval, not per heartbeat.
+            // row per agent per claim interval, not per heartbeat.
             AuditEvent ev;
             ev.timestamp =
                 std::chrono::duration_cast<std::chrono::seconds>(
@@ -636,6 +733,26 @@ public:
     }
 
 private:
+    // The gauge names no agent, so name one when it is first marked stuck. At most one line a
+    // minute per replica: with several at once this is a sample, the audit rows are the list.
+    void report_agent_stuck(const std::string& agent_id, std::uint64_t agent_gen,
+                            std::uint64_t generation) {
+        const auto now_rep = now_().time_since_epoch().count();
+        const auto interval_rep = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                      std::chrono::seconds(60))
+                                      .count();
+        auto last_rep = guardian_stuck_log_last_.load(std::memory_order_relaxed);
+        if (!((last_rep == kGuardianShedLogNever || now_rep - last_rep >= interval_rep) &&
+              guardian_stuck_log_last_.compare_exchange_strong(last_rep, now_rep,
+                                                               std::memory_order_relaxed)))
+            return;
+        spdlog::warn("Guardian heartbeat reconcile: agent_id={} is persistently behind (reports "
+                     "policy generation {}, server {}); re-pushes are now at the longest wait "
+                     "({} stuck on this replica; this line is logged at most once a minute)",
+                     ::yuzu::log_id_token(agent_id), agent_gen, generation,
+                     guardian_reconcile_gate_.persistently_behind());
+    }
+
     // An agent reports a policy generation above the server's. The agent refuses a full push
     // labelled below the highest generation it has seen, so every full push to it is refused
     // until the server generation catches up, which the heartbeat reconcile can neither fix
@@ -701,12 +818,23 @@ private:
     const std::function<std::expected<bool, ScopeEvalError>(const std::string&,
                                                             const ::yuzu::scope::Expression&)>
         eval_scope_;
-    const std::function<GuardianPushOutcome(const std::string&, const std::string&,
-                                            const std::string&)>
+    const std::function<GuardianPushSend(const std::string&, const std::string&, const std::string&,
+                                         const std::string&)>
         send_push_;
     const std::function<void(const AuditEvent&)> audit_;
     const std::function<std::string()> random_suffix_;
     const std::function<std::chrono::steady_clock::time_point()> now_;
+    const std::size_t push_max_bytes_;
+
+    // The policy generation each agent's over-size push was last reported (log + audit row) at, so
+    // an agent that stays over the limit is reported once per generation, not on every slot.
+    // Bounded at kOversizeReportedMax agents: at the cap, entries recorded for an earlier
+    // generation are erased; if the map is still full, the agent is counted (the metrics) but gets
+    // no log line and no audit row, so a replica with more than that many over-limit agents has
+    // agents without a row.
+    static constexpr std::size_t kOversizeReportedMax = 10000;
+    std::mutex oversize_mu_;
+    std::unordered_map<std::string, std::uint64_t> oversize_reported_;
 
     // steady_clock tick count of the last shed warning, or kNever. Throttles the shed log to
     // one line per minute (the shed counter is the signal; the log is a pointer to it).
@@ -716,6 +844,8 @@ private:
     // The same throttle for the agent-ahead check (report_agent_ahead), independent of the shed
     // log.
     std::atomic<std::chrono::steady_clock::rep> guardian_ahead_log_last_{kGuardianShedLogNever};
+    // And for the stuck-agent warning (report_agent_stuck).
+    std::atomic<std::chrono::steady_clock::rep> guardian_stuck_log_last_{kGuardianShedLogNever};
 };
 
 }  // namespace yuzu::server

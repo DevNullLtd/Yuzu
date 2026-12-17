@@ -55,10 +55,8 @@ inline constexpr std::array<PermPair, 0> kServiceScopeGlobalSafe{};
 /// `derive_exec_visible`) and every tag-mutation guard key on this single
 /// definition — a second copy on THIS axis is the drift this seam exists to
 /// remove. Deliberately NOT extended to the separate RBAC/management-group
-/// confinement axis (`ensure_service_management_group` and its
-/// `key == "service"` triggers in server.cpp/rest_api_v1.cpp) — that axis is
-/// unrelated to token-scope confinement and reads the `service` tag for a
-/// different purpose (dynamic group membership, not admission).
+/// confinement axis: no server code derives management-group membership from
+/// the `service` tag (a `service` tag write creates no group on any route).
 inline constexpr std::string_view kServiceTagKey = "service";
 
 /// #3289: the denial message every tag-mutation guard emits, hoisted so the

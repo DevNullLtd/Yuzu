@@ -2,6 +2,7 @@
 
 #include "dispatch_denial_text.hpp"
 #include "dispatch_destructive_gate.hpp"
+#include "dispatch_secrets.hpp" // secret_reference_refusal
 #include "dispatch_send_progress.hpp"
 #include "dispatch_target_shape.hpp"
 #include "rest_a4_envelope.hpp" // detail::make_correlation_id
@@ -272,8 +273,7 @@ PrepareOutcome prepare_impl(Ctx& c) {
                                       "dispatch authorizer not configured",
                                       std::string(kMisconfiguredRemediation)));
     }
-    if (auto decision = ports.authorize(rq.caller, def.plugin, def.action); !decision) {
-        const auto& denial = decision.error();
+    const auto refuse_denial = [&](const detail::DispatchDenial& denial) {
         Refusal r = dispatch_denied_refusal(ports, def, denial);
         spdlog::warn("dispatch denied: {} reason={} securable={} caller={}", ident_pair(def),
                      r.reason, denial.securable.empty() ? "(none)" : denial.securable,
@@ -281,7 +281,10 @@ PrepareOutcome prepare_impl(Ctx& c) {
                                                  : ::yuzu::log_token(rq.caller.principal));
         c.audit("denied", "reason=" + r.reason + " definition=" + def_token);
         return refuse(c, std::move(r));
-    }
+    };
+    const auto decision = ports.authorize(rq.caller, def.plugin, def.action);
+    if (!decision)
+        return refuse_denial(decision.error());
 
     // 3. Body shape. `check_targeting_shape` requires an OBJECT: nlohmann's contains() is false
     //    for an array or scalar, so an array body would otherwise read as "named no target" and
@@ -445,6 +448,13 @@ PrepareOutcome prepare_impl(Ctx& c) {
         }
         }
     }
+
+    // 5b. A value typed into the row's secret-reference field is stored nowhere unless it is a
+    //     well-formed reference: judged BEFORE the approval ticket, the `requested` row and the
+    //     execution row, all of which carry the parameters. The refusal names the class, never the
+    //     value.
+    if (const auto refused = detail::secret_reference_refusal(*decision, plan.params))
+        return refuse_denial(*refused);
 
     // 6. The definition's OWN approval_mode. Nothing about the caller's MCP tier is read here.
     if (definition_needs_approval(def.approval_mode, rq.caller.principal_is_admin)) {
@@ -921,11 +931,25 @@ Outcome dispatch_stage(Ctx& c, Plan plan) {
         z.definition_id = rq.definition_id;
         z.plugin = def.plugin;
         z.action = def.action;
+        // A denial is worded by its class: a permission refusal keeps the text above; a caller
+        // mistake or a failed read (ADR-3011) takes the shared message and remediation.
+        if (o.denied) {
+            z.denial = o.denied;
+            if (zero_reach_denial(o.denied->reason).cls != DispatchDenialClass::kPermissionDenied) {
+                const auto text = describe_dispatch_denial(o.denied->reason, def.plugin, def.action,
+                                                           *o.denied, DenialSurface::kRest);
+                z.message = text.message;
+                z.remediation = text.remediation;
+            }
+        }
         z.agents_quarantined = o.denied_quarantined_count;
         z.agents_unknown_plugin = o.unknown_plugin_count;
         z.agents_kill_switched_os = o.kill_switched_os_count;
-        c.audit("failure", "reason=" + std::string(zero_reach_token(cause)) +
-                               " definition=" + def_token + " execution_id=" + execution_id);
+        c.audit("failure",
+                "reason=" +
+                    std::string(o.denied ? zero_reach_denial(o.denied->reason).token
+                                         : zero_reach_token(cause)) +
+                    " definition=" + def_token + " execution_id=" + execution_id);
         return Outcome{std::move(z), c.audit_dropped, {}};
     }
 

@@ -19,6 +19,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <spdlog/sinks/ostream_sink.h>
@@ -51,6 +52,7 @@
 using namespace std::chrono_literals;
 using yuzu::server::AuditEvent;
 using yuzu::server::GuardianGenerationCache;
+using yuzu::server::GuardianPushSend;
 using yuzu::server::GuardianReconcileBudget;
 using yuzu::server::GuardianReconcileFlow;
 using yuzu::server::GuardianReconcileFlowDeps;
@@ -110,6 +112,7 @@ struct SentPush {
     std::string agent_id;
     std::string command_id;
     std::string bytes;
+    std::string session;  // the 4th send_push argument: the session id the run started with
 };
 
 GuaranteedStateRuleRow rule(std::string id, std::string os = "", std::string scope = "",
@@ -270,15 +273,18 @@ public:
                 return false;
             },
             .send_push = [this](const std::string& agent_id, const std::string& command_id,
-                                const std::string& bytes) -> yuzu::server::GuardianPushOutcome {
+                                const std::string& bytes, const std::string& session)
+                -> GuardianPushSend {
                 if (send_hook)
                     send_hook();
                 std::lock_guard lk(fx_mu);
                 note("send_push");
-                sent.push_back({agent_id, command_id, bytes});
+                sent.push_back({agent_id, command_id, bytes, session});
                 if (send_override)
-                    return *send_override;
-                return send_result ? yuzu::server::GuardianPushOutcome::sent : yuzu::server::GuardianPushOutcome::undelivered;
+                    return {*send_override, send_in_send};
+                return {send_result ? yuzu::server::GuardianPushOutcome::sent
+                                    : yuzu::server::GuardianPushOutcome::undelivered,
+                        send_in_send};
             },
             .audit = [this](const AuditEvent& ev) {
                 if (audit_hook)
@@ -369,6 +375,7 @@ public:
     std::vector<std::string> session_id_agents;
     std::unordered_map<std::string, ScopeOutcome> scope_outcomes;
     bool send_result{true};
+    std::chrono::nanoseconds send_in_send{0};  // what the stub reports as spent inside the send
     // Wins over `send_result` when set: the directory-routed outcomes (HA WS-5, #5685).
     std::optional<yuzu::server::GuardianPushOutcome> send_override;
     std::function<void()> list_hook;
@@ -683,8 +690,8 @@ TEST_CASE("GuardianReconcileFlow: an agent that re-registers during the load get
     CHECK(rig.gate.claims_size() == 1);  // KEPT, like every other post-admission exit
     CHECK(rig.gate.in_flight() == 0);
     CHECK(rig.duration_count() == 1);
-    // One read at the start, one before the send, both for the agent under test.
-    REQUIRE(rig.session_id_agents.size() == 2);
+    // One read for the gate, one at the start, one before the send, all for this agent.
+    REQUIRE(rig.session_id_agents.size() == 3);
     for (const auto& id : rig.session_id_agents)
         CHECK(id == agent);
     // The log names both causes: a re-registration and a removed session look the same here.
@@ -697,9 +704,39 @@ TEST_CASE("GuardianReconcileFlow: an unchanged session still sends, and asks abo
     steady.run("agent-under-test", 3);
     CHECK(steady.sent.size() == 1);
     CHECK(steady.count("sent") == 1.0);
-    REQUIRE(steady.session_id_agents.size() == 2);
+    REQUIRE(steady.session_id_agents.size() == 3);
     for (const auto& id : steady.session_id_agents)
         CHECK(id == "agent-under-test");
+}
+
+TEST_CASE("GuardianReconcileFlow: the push carries the session id read at the start, for the right agent",
+          "[guardian][reconcile_flow]") {
+    // The 4th send_push argument is what the route resolver will compare against. Asserting the
+    // agent id beside it means a swapped argument order fails here.
+    // Regression pin, green by design at the C1 stub: it guards behaviour that must not change.
+    Rig rig;
+    rig.run("agent-under-test", 3);
+    REQUIRE(rig.sent.size() == 1);
+    CHECK(rig.sent[0].agent_id == "agent-under-test");
+    CHECK(rig.sent[0].session == "sess-1");
+    CHECK(rig.sent[0].session == rig.current_session);
+    CHECK(rig.sent[0].command_id != rig.sent[0].session);
+}
+
+TEST_CASE("GuardianReconcileFlow: a re-registration after the pre-send check still sends, with the OLD session id",
+          "[guardian][reconcile_flow]") {
+    // Documents the residual: the flow's own session check runs before the command id is built
+    // (random_suffix) and the send_push call, so a change landing between them is not seen by the
+    // flow. The push goes out carrying the session id the run STARTED with, which is what lets
+    // the receiving side compare it against the session it holds now.
+    Rig rig;
+    rig.suffix_hook = [&] { rig.set_session("sess-2"); };
+    rig.run("agent-under-test", 3);
+    REQUIRE(rig.sent.size() == 1);
+    CHECK(rig.count("sent") == 1.0);
+    CHECK(rig.count("no_session") == 0.0);
+    CHECK(rig.sent[0].agent_id == "agent-under-test");
+    CHECK(rig.sent[0].session == "sess-1");
 }
 
 TEST_CASE("GuardianReconcileFlow: an unreadable fresh generation aborts before the bundle load",
@@ -1163,6 +1200,76 @@ TEST_CASE("GuardianReconcileFlow: a directory-routed push counts sent_remote, no
     CHECK(rig.audits[0].result == "success");
     CHECK(rig.audits[0].detail.find("via the route directory") != std::string::npos);
     CHECK(rig.gate.in_flight() == 0);
+}
+
+// #8952 G8-ch-1 / D-up-6: a push over the size limit is withheld whole, never truncated.
+TEST_CASE("GuardianReconcileFlow: a push over the size limit sends nothing, counts push_too_large "
+          "every slot and audits and logs once per generation",
+          "[guardian][reconcile_flow][sg5]") {
+    Rig rig;
+    rig.set_rules({rule("r1"), rule("r2")});
+    {
+        auto deps = rig.make_deps();
+        deps.push_max_bytes = 16;  // every real push is larger
+        rig.flow = std::make_unique<GuardianReconcileFlow>(std::move(deps));
+    }
+    LogCapture log;
+    rig.run();
+    CHECK(rig.sent.empty());  // nothing reached the send seam, and no narrowed push either
+    CHECK(rig.count("push_too_large") == 1.0);
+    CHECK(rig.count("sent") == 0.0);
+    CHECK(rig.dispatched() == 0.0);
+    CHECK(rig.metrics.counter("yuzu_guardian_push_refused_total", {{"reason", "too_large"}})
+              .value() == 1.0);
+    REQUIRE(rig.audits.size() == 1);
+    CHECK(rig.audits[0].detail.find("ABORTED") != std::string::npos);
+    CHECK(rig.audits[0].detail.find("push over the size limit") != std::string::npos);
+    CHECK(log.count("over the push size limit") == 1);
+    CHECK(rig.gate.claims_size() == 1);  // the claim is kept: one look per slot
+    CHECK(rig.gate.in_flight() == 0);
+
+    // The next slot, same generation: counted again, but no second audit row or log line.
+    rig.clock.advance(26s);
+    rig.run();
+    CHECK(rig.sent.empty());
+    CHECK(rig.count("push_too_large") == 2.0);
+    CHECK(rig.audits.size() == 1);
+    CHECK(log.count("over the push size limit") == 1);
+
+    // A new generation is reported again.
+    rig.store_generation = rig.store_generation + 1;
+    rig.clock.advance(26s);
+    rig.run();
+    CHECK(rig.count("push_too_large") == 3.0);
+    CHECK(rig.audits.size() == 2);
+}
+
+TEST_CASE("GuardianReconcileFlow: a push exactly at the size limit is sent",
+          "[guardian][reconcile_flow][sg5]") {
+    Rig rig;
+    rig.run();
+    REQUIRE(rig.sent.size() == 1);
+    const std::size_t size = rig.sent[0].bytes.size();
+
+    Rig at_limit;
+    {
+        auto deps = at_limit.make_deps();
+        deps.push_max_bytes = size;
+        at_limit.flow = std::make_unique<GuardianReconcileFlow>(std::move(deps));
+    }
+    at_limit.run();
+    CHECK(at_limit.sent.size() == 1);
+    CHECK(at_limit.count("push_too_large") == 0.0);
+
+    Rig one_under;
+    {
+        auto deps = one_under.make_deps();
+        deps.push_max_bytes = size - 1;
+        one_under.flow = std::make_unique<GuardianReconcileFlow>(std::move(deps));
+    }
+    one_under.run();
+    CHECK(one_under.sent.empty());
+    CHECK(one_under.count("push_too_large") == 1.0);
 }
 
 TEST_CASE("GuardianReconcileFlow: a degraded route-directory read sends as nothing, counts degraded and audits ABORTED",
@@ -1675,6 +1782,71 @@ TEST_CASE("GuardianReconcileFlow: the wait is excluded from the debit when the a
     CHECK(rig.budget.balance_ms() == Catch::Approx(10'000.0 - 40.0).margin(0.01));
 }
 
+TEST_CASE("the time a push spends in the send to its agent is not charged to the budget",
+          "[guardian][reconcile_flow]") {
+    // Every outcome: the exclusion does not depend on what the send did with the push.
+    const auto outcome = GENERATE(yuzu::server::GuardianPushOutcome::sent,
+                                  yuzu::server::GuardianPushOutcome::sent_remote,
+                                  yuzu::server::GuardianPushOutcome::undelivered,
+                                  yuzu::server::GuardianPushOutcome::route_unreadable);
+    CAPTURE(static_cast<int>(outcome));
+    RigOptions o;
+    o.budget = {.budget_ms_per_s = 1.0, .burst_ms = 10'000.0, .max_per_s = 1000};
+    Rig rig(o);
+    rig.on_fetch = [&](int n) -> GuardianGenerationCache::Result {
+        if (n == 2)
+            rig.clock.advance(40ms);  // charged: the fresh generation read
+        return 7;
+    };
+    rig.send_hook = [&] { rig.clock.advance(60s); };
+    rig.send_in_send = 60s;
+    rig.send_override = outcome;
+    rig.run();
+
+    CHECK(rig.budget.balance_ms() == Catch::Approx(10'000.0 - 40.0).margin(0.01));
+    const auto send = std::find(rig.trace.begin(), rig.trace.end(), "send_push");
+    REQUIRE(send != rig.trace.end());
+    // The push is still in flight while it is inside the send.
+    CHECK(rig.inflight_at[static_cast<std::size_t>(send - rig.trace.begin())] == 1);
+}
+
+TEST_CASE("only the time the send reports is excluded", "[guardian][reconcile_flow]") {
+    RigOptions o;
+    o.budget = {.budget_ms_per_s = 1.0, .burst_ms = 10'000.0, .max_per_s = 1000};
+    Rig rig(o);
+    rig.on_fetch = [&](int n) -> GuardianGenerationCache::Result {
+        if (n == 2)
+            rig.clock.advance(40ms);  // the fresh generation read
+        return 7;
+    };
+    rig.send_hook = [&] { rig.clock.advance(500ms); };
+    rig.send_in_send = 300ms;
+    rig.run();
+    REQUIRE(rig.sent.size() == 1);
+    // 40 ms + 500 ms elapsed, 300 ms of it reported as inside the send.
+    CHECK(rig.budget.balance_ms() == Catch::Approx(10'000.0 - 240.0).margin(0.01));
+}
+
+TEST_CASE("the agent after a long send is admitted", "[guardian][reconcile_flow]") {
+    RigOptions o;
+    // The server defaults.
+    o.budget = {.budget_ms_per_s = 500.0, .burst_ms = 1000.0, .max_per_s = 1000};
+    Rig rig(o);
+    rig.send_hook = [&] { rig.clock.advance(60s); };
+    rig.send_in_send = 60s;
+    rig.send_result = false;
+    rig.run("agent-a");
+
+    rig.send_hook = {};
+    rig.send_in_send = 0ns;
+    rig.send_result = true;
+    rig.run("agent-b");
+
+    CHECK(rig.count("shed") == 0.0);
+    CHECK(rig.sent.size() == 2);
+    CHECK(rig.count("sent") == 1.0);
+}
+
 // ---------------------------------------------------------------------------------------
 // Properties over every exit path.
 // ---------------------------------------------------------------------------------------
@@ -1905,6 +2077,28 @@ TEST_CASE("GuardianReconcileFlow: a dependency that throws after admission still
     }
 }
 
+TEST_CASE("GuardianReconcileFlow: a heartbeat for an agent whose push is still in flight sends "
+          "nothing, and the next one after it is admitted",
+          "[guardian][reconcile_flow]") {
+    Rig rig;
+    bool first = true;
+    rig.send_hook = [&] {
+        if (!std::exchange(first, false))
+            return;
+        rig.clock.advance(30s);  // the claim is now older than the interval
+        rig.run();               // a heartbeat from the same agent
+    };
+    rig.run();
+    CHECK(rig.sent.size() == 1);
+    CHECK(rig.count("rate_limited") == 1.0);
+    CHECK(rig.count("sent") == 1.0);
+    CHECK(rig.gate.in_flight() == 0);
+
+    rig.send_hook = {};
+    rig.run();
+    CHECK(rig.sent.size() == 2);
+}
+
 // ---------------------------------------------------------------------------------------
 // Construction.
 // ---------------------------------------------------------------------------------------
@@ -1950,4 +2144,133 @@ TEST_CASE("GuardianReconcileFlow: audit and now are optional and default", "[gua
     flow.run("agent-1", 3);  // a full successful reconcile with the defaults
     CHECK(rig.sent.size() == 1);
     CHECK(rig.audits.empty());
+}
+
+TEST_CASE("GuardianReconcileFlow: only a delivered push backs the agent off, and a new session undoes it",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    rig.send_result = false;  // nothing reaches the agent: the 25 s slot stays 25 s
+    for (int i = 0; i < 3; ++i) {
+        rig.run();
+        rig.clock.advance(25s);
+    }
+    CHECK(rig.count("undelivered") == 3.0);
+
+    rig.send_result = true;
+    rig.run();  // first delivery
+    rig.clock.advance(25s);
+    rig.run();  // second delivery: now 50 s
+    rig.clock.advance(25s);
+    rig.run();
+    CHECK(rig.count("sent") == 2.0);
+    CHECK(rig.count("rate_limited") == 1.0);
+
+    rig.set_session("sess-2");  // the agent restarted; the claim is past the 25 s floor
+    rig.run();
+    CHECK(rig.count("sent") == 3.0);
+}
+
+TEST_CASE("GuardianReconcileFlow: a gateway-routed push backs off too, and a stuck agent is logged once",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    rig.send_override = yuzu::server::GuardianPushOutcome::sent_remote;
+    yuzu::test::LogCapture log{spdlog::level::warn};
+    const auto warnings = [&] {
+        const std::string text = log.text();
+        std::size_t n = 0;
+        for (auto at = text.find("is persistently behind"); at != std::string::npos;
+             at = text.find("is persistently behind", at + 1))
+            ++n;
+        return n;
+    };
+    for (const auto wait : {25s, 50s, 100s, 200s}) {
+        rig.run();
+        rig.clock.advance(wait);
+    }
+    CHECK(rig.count("sent_remote") == 4.0);
+    CHECK(warnings() == 0);
+    rig.run();  // the fifth delivery reaches the cap
+    CHECK(warnings() == 1);
+    rig.clock.advance(25s);
+    rig.run();
+    CHECK(rig.count("rate_limited") == 1.0);  // sent_remote advanced the back-off
+    rig.clock.advance(300s);
+    rig.run();
+    CHECK(warnings() == 1);  // already marked
+    CHECK(log.text().find("agent_id=agent-1 is persistently behind (reports policy generation 3, "
+                          "server 7)") != std::string::npos);
+}
+
+TEST_CASE("GuardianReconcileFlow: a push built under a newer generation than the cache showed "
+          "restarts the back-off",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    for (const auto wait : {25s, 50s, 100s}) {
+        rig.run();
+        rig.clock.advance(wait);
+    }
+    rig.run();  // fourth delivery under generation 7
+    rig.clock.advance(200s);
+    REQUIRE(rig.gen_cache.get().value() == 7);  // the replica's cache is warm
+    rig.store_generation = 8;                   // a commit the cache has not seen
+    rig.run();
+    REQUIRE(rig.count("sent") == 5.0);
+    REQUIRE(rig.audits.back().detail.find("3 -> 8") != std::string::npos);
+    CHECK(rig.gate.persistently_behind() == 0);
+    rig.clock.advance(25s);
+    rig.run();
+    CHECK(rig.count("sent") == 6.0);
+}
+
+TEST_CASE("GuardianReconcileFlow: a generation read outage does not drop a stuck agent from the "
+          "count",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    for (const auto wait : {25s, 50s, 100s, 200s}) {
+        rig.run();
+        rig.clock.advance(wait);
+    }
+    rig.run();
+    REQUIRE(rig.gate.persistently_behind() == 1);
+    rig.gen_error = "generation read outage";
+    for (int beat = 0; beat < 40; ++beat) {
+        rig.clock.advance(30s);
+        rig.run();
+        rig.gate.sweep();
+    }
+    CHECK(rig.count("degraded") > 0.0);
+    CHECK(rig.gate.persistently_behind() == 1);
+}
+
+TEST_CASE("GuardianReconcileFlow: the stuck-agent warning is logged at most once a minute",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    yuzu::test::LogCapture log{spdlog::level::warn};
+    const auto warnings = [&] {
+        const std::string text = log.text();
+        std::size_t n = 0;
+        for (auto at = text.find("is persistently behind"); at != std::string::npos;
+             at = text.find("is persistently behind", at + 1))
+            ++n;
+        return n;
+    };
+    const auto ramp = [&](const std::string& a, const std::string& b) {
+        for (const auto wait : {25s, 50s, 100s, 200s}) {
+            rig.run(a);
+            rig.run(b);
+            rig.clock.advance(wait);
+        }
+        rig.run(a);  // both reach the cap at the same instant
+        rig.run(b);
+    };
+    ramp("agent-1", "agent-2");
+    CHECK(warnings() == 1);
+    rig.shed_clock.advance(59s);  // the flow's log-throttle clock
+    ramp("agent-3", "agent-4");
+    CHECK(rig.gate.persistently_behind() == 4);
+    CHECK(warnings() == 1);  // inside the minute
+    rig.shed_clock.advance(1s);
+    ramp("agent-5", "agent-6");
+    CHECK(rig.gate.persistently_behind() == 6);
+    CHECK(warnings() == 2);
 }

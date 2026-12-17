@@ -77,8 +77,10 @@ class ManagementGroupStore; // forward declaration
 inline constexpr std::string_view kRbacErrStoreNotOpen = "rbac store not open";
 inline constexpr std::string_view kRbacErrPoolAcquireTimeout = "pool acquire timeout";
 inline constexpr std::string_view kRbacErrCircuitBreakerOpen = "circuit breaker open";
-/// `engine_grant_checked`: the enforcement state itself could not be confirmed (a stale
-/// cached-disabled view), so no grant read was attempted.
+/// The enforcement state itself could not be confirmed (a stale cached-disabled view). Two
+/// producers: `engine_grant_checked`, which then attempts no grant read, and
+/// `schedule_arming_permitted` (schedule_arming_check.hpp), which reads the grant and returns this
+/// when the principal holds none.
 inline constexpr std::string_view kRbacErrEnforcementUnconfirmed =
     "rbac enforcement state unconfirmed";
 /// `check_scoped_permission_checked` (#3739): the scoped decision needed the management-group
@@ -1142,6 +1144,18 @@ private:
 /// where consumers satisfying this test are tracked, not a hardcoded count
 /// in this comment.
 ///
+/// ONE EXCEPTION to that test and to the one-snapshot condition:
+/// `AuthRoutes::stream_authorities` (in its `read_stream_scope`), the recheck of an already open
+/// SSE stream (#7815). It samples the label before AND after the fleet-read gate, and if either
+/// sample is `kDegraded` it turns a `Forbidden` into `Degraded` and marks a narrowed admit as from
+/// a stale view
+/// (`authz::stale_view_unreliable`). So it DOES change what is acted on: a marked admit equal to
+/// the attach-time scope confirms the stream, and a different one is not acted on. It adds no admit
+/// at attach. Its effect on an open stream with a different answer is to CONTINUE it, with the
+/// scope it attached with (possibly wider than that narrowed answer), until the grace runs out:
+/// about 40 s from the last good refresh (the 5 s stale bound, then `kStreamRecheckGrace` 30 s
+/// and `kStreamRecheckGraceJitterMax` up to 5 s).
+///
 /// PRIMARY use: an AUDIT-FACING label for export/evidence surfaces
 /// (`access_review_model.cpp`, A3, the Periodic Access Review export, SOC 2
 /// CC6.2). An auditor reading an evidence export needs the distinction a
@@ -1201,9 +1215,12 @@ enum class RbacEnforcementLabel {
 /// asymmetry above, not covered here.) The engine arm of `require_scoped_permission` alone is
 /// deliberately plain deny-on-degrade (ADR-0041, #6437) and does not use this. The
 /// username-keyed visibility resolvers (`engine_aware_visibility.hpp`,
-/// `RbacStore::authorize_list_read`, `compose_exec_visible`, `schedule_arming_check.hpp`)
+/// `RbacStore::authorize_list_read`, `compose_exec_visible`)
 /// keep `rbac_enforcement_in_effect()` (#6204): they only narrow or decide dispatch
-/// permission, and they are not changed here.
+/// permission, and they are not changed here. The arming check (`schedule_arming_permitted`,
+/// schedule_arming_check.hpp) takes one `rbac_enforcement_label()` snapshot: on `kDegraded` it
+/// reads the grant, a `true` permits and a `false` is `kRbacErrEnforcementUnconfirmed`, so a
+/// missing grant is never recorded as a denial while RBAC may be off.
 ///
 /// One `rbac_enforcement_label()` snapshot decides: `kEnabled` returns
 /// `check_permission_checked()` (a failed read is the error); `kDisabled` returns `false`

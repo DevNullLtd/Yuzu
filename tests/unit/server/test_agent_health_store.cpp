@@ -30,9 +30,12 @@
 #include "capability_fragments.hpp" // the SHIPPED composed catalogue (plugin_init_failed label bound)
 #include "dedup_fleet_tags.hpp"   // #3663: the SHIPPED dedup tag table (no parallel repro)
 #include "guardian_health_fleet_tags.hpp" // #5403: the SHIPPED age-table row (no parallel repro)
+#include "guardian_fix_fleet_tags.hpp"   // #10159: the SHIPPED fix path rows
 #include "network_perf_rules.hpp" // SHIPPED net-fact validators (no parallel repro)
 #include "plugin_init_failed_labels.hpp" // SHIPPED catalogue bound + rejected-gauge names
 #include "spark_fleet_tags.hpp"   // SHIPPED spark helpers (no parallel repro)
+#include "spark_file_verify_fleet_tags.hpp" // #7658: the SHIPPED File verification table
+#include "spark_registry_verify_fleet_tags.hpp" // #7658 PR 3: the SHIPPED Registry verification table
 #include "echo_corruption_audit.hpp" // #1567 SHIPPED audit gate + tag keys
 #include "echo_storage_offline_tag.hpp" // #7290 SHIPPED storage-offline tag + parser
 
@@ -43,6 +46,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -4823,4 +4827,1258 @@ TEST_CASE("REAL AgentHealthStore: the disarmed gauge reads the same tag constant
     observer_beat(store, "z", "0");
     store.recompute_metrics(metrics, std::chrono::seconds{300});
     CHECK(metrics.serialize().find("yuzu_fleet_agents_dex_observer_disarmed 2") != std::string::npos);
+}
+
+// ── #7658: the Spark runtime catch-counter fault trio (REAL store) ─────────────────────────────
+//
+// A COUNT OF AGENTS per `os`, in the dedup shape: `_reporting{os}` (the denominator: agents whose
+// presence tag parsed) and `_tag_rejected{os}` publish for every os the sweep saw INCLUDING 0; a
+// count publishes (0 included) only where `_reporting{os}` is above 0, and is ABSENT elsewhere.
+// See server/core/src/guardian_health_fleet_tags.hpp (kGuardianSparkFaultMetrics).
+
+namespace {
+
+using FaultBeat = std::pair<std::string, std::vector<std::pair<std::string, std::string>>>;
+
+constexpr const char* kFaultProbe = "yuzu.guardian_health_probe_failures";
+constexpr const char* kFaultSnap = "yuzu.guardian_sweep_snapshot_failures";
+constexpr const char* kFaultQuery = "yuzu.guardian_sweep_health_query_failures";
+
+/// One heartbeat with an EXPLICIT os (an empty os omits yuzu.os, which buckets as "unknown").
+void fault_beat(yuzu::server::detail::AgentHealthStore& store, const std::string& id,
+                const std::string& os, const std::vector<std::pair<std::string, std::string>>& kv) {
+    google::protobuf::Map<std::string, std::string> tags;
+    if (!os.empty())
+        tags["yuzu.os"] = os;
+    for (const auto& [k, v] : kv)
+        tags[k] = v;
+    store.upsert(id, tags);
+}
+
+/// `name{os="<os>"} `: the exact series prefix, so a value read cannot match the HELP line.
+std::string fault_series(const std::string& gauge, const std::string& os) {
+    return gauge + "{os=\"" + os + "\"} ";
+}
+
+bool fault_has_series(const std::string& out, const std::string& gauge, const std::string& os) {
+    return out.find("\n" + fault_series(gauge, os)) != std::string::npos;
+}
+
+/// Every one of the five fault families' series names for one os, for an "all absent" check.
+std::vector<std::string> fault_all_gauges() {
+    std::vector<std::string> g{yuzu::server::detail::kGuardianSparkFaultReportingGauge,
+                               yuzu::server::detail::kGuardianSparkFaultTagRejectedGauge};
+    for (const auto& m : yuzu::server::detail::kGuardianSparkFaultMetrics)
+        g.emplace_back(m.gauge);
+    return g;
+}
+
+const std::string kRep = yuzu::server::detail::kGuardianSparkFaultReportingGauge;
+const std::string kRej = yuzu::server::detail::kGuardianSparkFaultTagRejectedGauge;
+const std::string kProbeG = "yuzu_fleet_agents_guardian_health_probe_failures";
+const std::string kSnapG = "yuzu_fleet_agents_guardian_sweep_snapshot_failures";
+const std::string kQueryG = "yuzu_fleet_agents_guardian_sweep_health_query_failures";
+
+} // namespace
+
+TEST_CASE("REAL AgentHealthStore: guardian spark fault counts publish 0 once an agent reports and "
+          "none has faulted",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // Two measured-clean Spark-path agents: all three tags present at 0.
+    fault_beat(store, "a", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(store, "b", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 2.0);
+    CHECK(series_val(out, fault_series(kRej, "linux")) == 0.0);
+    // A measured clean fleet is a published 0, not an absent series.
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kSnapG, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kQueryG, "linux")) == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian spark fault counts are ABSENT when nobody reports "
+          "(a build with no export is never a clean fleet)",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // Agents that predate the export or run the legacy path ship none of the three tags.
+    fault_beat(store, "old1", "linux", {});
+    fault_beat(store, "old2", "windows", {{"yuzu.guardian_unhealthy_suppressed", "3"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+
+    // The denominator and rejected meta publish 0 for each os the sweep saw ...
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kRep, "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kRej, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kRej, "windows")) == 0.0);
+    // ... and the counts do not exist anywhere: absent means "not measured".
+    for (const auto& os : {"linux", "windows", "darwin", "other", "unknown"})
+        for (const auto* g : {&kProbeG, &kSnapG, &kQueryG})
+            CHECK_FALSE(fault_has_series(out, *g, os));
+    // An empty fleet has no os to publish: nothing at all, no fabricated series.
+    yuzu::server::detail::AgentHealthStore empty;
+    yuzu::MetricsRegistry m2;
+    empty.recompute_metrics(m2, std::chrono::seconds{300});
+    const auto out2 = m2.serialize();
+    for (const auto& g : fault_all_gauges())
+        CHECK(out2.find("\n" + g + "{") == std::string::npos);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian spark fault counts count agents with a value above 0, "
+          "each tag on its own gauge",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // Distinct per-tag populations (3 / 2 / 1) so a swapped column in the accumulate shows.
+    fault_beat(store, "a", "linux", {{kFaultProbe, "5"}, {kFaultSnap, "1"}, {kFaultQuery, "9"}});
+    fault_beat(store, "b", "linux", {{kFaultProbe, "1"}, {kFaultSnap, "7"}, {kFaultQuery, "0"}});
+    fault_beat(store, "c", "linux", {{kFaultProbe, "2"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(store, "d", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 4.0);
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 3.0); // a, b, c; "5" is one agent
+    CHECK(series_val(out, fault_series(kSnapG, "linux")) == 2.0);  // a, b
+    CHECK(series_val(out, fault_series(kQueryG, "linux")) == 1.0); // a
+    CHECK(series_val(out, fault_series(kRej, "linux")) == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian spark fault forged values are counted in tag_rejected "
+          "and never summed or clamped",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "ok", "linux", {{kFaultProbe, "1"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    // A forged value on a NON-presence tag: the agent is still measured (presence parsed) and is
+    // counted ONCE in tag_rejected, however many of its tags are bad; the valid probe value counts.
+    fault_beat(store, "bad_query", "linux",
+               {{kFaultProbe, "1"}, {kFaultSnap, "-1"}, {kFaultQuery, "garbage"}});
+    // A forged PRESENCE tag: the agent is not measured and contributes to no count, even though
+    // its other tag is valid and above 0.
+    fault_beat(store, "bad_presence", "linux", {{kFaultProbe, "1000000001"}, {kFaultSnap, "5"}});
+    // Over-length, 2^64+1 (wraps to 1 without the digit cap) and present-but-empty are all refused.
+    // Each sends the FULL trio with the bad value on exactly ONE tag, so the classifier (not the
+    // partial-set rule) is what refuses it: "long" on the presence tag (not measured), "wrap" and
+    // "empty" on a sibling (measured, the refused row left out of its count).
+    fault_beat(store, "long", "linux",
+               {{kFaultProbe, "12345678901"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(store, "wrap", "linux",
+               {{kFaultProbe, "0"}, {kFaultSnap, "18446744073709551617"}, {kFaultQuery, "0"}});
+    fault_beat(store, "empty", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, ""}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+
+    CHECK(series_val(out, fault_series(kRej, "linux")) == 5.0); // everyone but "ok"
+    // ok, bad_query, wrap, empty: a refused SIBLING value stays measured; a refused presence tag
+    // ("long", "bad_presence") does not.
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 4.0);
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 2.0); // ok, bad_query: never 1e9+1
+    CHECK(series_val(out, fault_series(kSnapG, "linux")) ==
+          0.0); // "-1", wrap's 2^64+1 and bad_presence's 5 dropped
+    CHECK(series_val(out, fault_series(kQueryG, "linux")) == 0.0); // "garbage" dropped
+}
+
+TEST_CASE(
+    "REAL AgentHealthStore: guardian spark fault count drops on an agent restart and on age-out",
+    "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "linux", {{kFaultProbe, "4"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    CHECK(series_val(metrics.serialize(), fault_series(kProbeG, "linux")) == 1.0);
+
+    // Restart: the process counters are back at 0 on the next heartbeat, so the agent just stops
+    // being counted (still measured, so the series is a published 0, not absent).
+    fault_beat(store, "a", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 1.0);
+
+    // Age-out: an agent beyond the staleness window leaves the population. The os it was the only
+    // reporter for loses every series (the family is cleared just before the republish).
+    fault_beat(store, "a", "linux", {{kFaultProbe, "4"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    out = metrics.serialize();
+    for (const auto& g : fault_all_gauges())
+        CHECK_FALSE(fault_has_series(out, g, "linux"));
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian spark fault gauges are bucketed per normalized os",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "w", "windows", {{kFaultProbe, "2"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(store, "l1", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "1"}});
+    fault_beat(store, "l2", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(store, "d", "darwin", {{kFaultProbe, "0"}, {kFaultSnap, "3"}, {kFaultQuery, "0"}});
+    // An agent-controlled os string collapses to "other", a missing one to "unknown": the label
+    // value is never agent bytes, so a spray cannot mint series.
+    fault_beat(store, "o", "plan9\"} injected",
+               {{kFaultProbe, "1"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(store, "u", "", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+
+    CHECK(series_val(out, fault_series(kRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kProbeG, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 2.0);
+    CHECK(series_val(out, fault_series(kQueryG, "linux")) == 1.0);
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kRep, "darwin")) == 1.0);
+    CHECK(series_val(out, fault_series(kSnapG, "darwin")) == 1.0); // one agent, once
+    CHECK(series_val(out, fault_series(kRep, "other")) == 1.0);
+    CHECK(series_val(out, fault_series(kProbeG, "other")) == 1.0);
+    CHECK(series_val(out, fault_series(kRep, "unknown")) == 1.0);
+    CHECK(out.find("injected") == std::string::npos);
+    // A cross-os bucket never leaks: windows has no snapshot-failure agent.
+    CHECK(series_val(out, fault_series(kSnapG, "windows")) == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian spark fault count rows are absent for an os with no "
+          "measured agent even beside a measured os",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "w", "windows", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(store, "l", "linux", {}); // an old agent: seen, not measured
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kProbeG, "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 0.0);
+    for (const auto* g : {&kProbeG, &kSnapG, &kQueryG})
+        CHECK_FALSE(fault_has_series(out, *g, "linux"));
+}
+
+TEST_CASE("REAL AgentHealthStore: the two routine guardian counters sum, sparse and absent when "
+          "unreported",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(
+        store, "a", "linux",
+        {{"yuzu.guardian_rules_skipped", "10"}, {"yuzu.guardian_rules_rebuilt_unhealthy", "2"}});
+    fault_beat(store, "b", "linux", {{"yuzu.guardian_rules_skipped", "5"}});
+    fault_beat(store, "c", "linux", {});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_rules_skipped") == 15.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_rules_rebuilt_unhealthy") == 2.0);
+
+    yuzu::server::detail::AgentHealthStore none;
+    yuzu::MetricsRegistry m2;
+    fault_beat(none, "c", "linux", {});
+    none.recompute_metrics(m2, std::chrono::seconds{300});
+    out = m2.serialize();
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_rules_skipped"));
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_rules_rebuilt_unhealthy"));
+}
+
+// ── #7658 fix round: a PARTIAL fault tag set (CH-1 / UP-2) ─────────────────────────────────────
+//
+// An agent is measured only if the presence tag parsed AND both siblings are present (the agent
+// writes the presence tag LAST, so a half-written set is the signature of a failed emit or a
+// forged heartbeat). A partial set counts the agent once in `_tag_rejected` and in NO count and NOT
+// in `_reporting`: never a clean 0 for a counter nobody sent.
+
+TEST_CASE("REAL AgentHealthStore: guardian spark fault presence valid with a sibling ABSENT is "
+          "rejected, not reporting, not counted",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "full", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    // Presence tag above 0 but BOTH siblings missing, and a one-sibling-missing variant.
+    fault_beat(store, "no_sibs", "linux", {{kFaultProbe, "5"}});
+    fault_beat(store, "no_query", "linux", {{kFaultProbe, "5"}, {kFaultSnap, "2"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 1.0); // only "full"
+    CHECK(series_val(out, fault_series(kRej, "linux")) == 2.0); // each partial agent once
+    // The partial agents' above-0 values are in NO count.
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kSnapG, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kQueryG, "linux")) == 0.0);
+}
+
+TEST_CASE(
+    "REAL AgentHealthStore: guardian spark fault sibling present with the presence tag ABSENT "
+    "is rejected, not silently lost",
+    "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "full", "linux", {{kFaultProbe, "1"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(store, "snap_only", "linux", {{kFaultSnap, "5"}});
+    fault_beat(store, "query_only", "linux", {{kFaultQuery, "0"}});
+    fault_beat(store, "both_sibs", "linux", {{kFaultSnap, "1"}, {kFaultQuery, "1"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 1.0);
+    CHECK(series_val(out, fault_series(kRej, "linux")) == 3.0);
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 1.0);
+    CHECK(series_val(out, fault_series(kSnapG, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kQueryG, "linux")) == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian spark fault a fully absent trio is skipped, never "
+          "rejected",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "old", "linux", {{"yuzu.guardian_rules_skipped", "3"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kRej, "linux")) == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian spark fault counts never exceed reporting under any "
+          "partial or forged mix",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "linux", {{kFaultProbe, "3"}, {kFaultSnap, "3"}, {kFaultQuery, "3"}});
+    fault_beat(store, "b", "linux", {{kFaultProbe, "3"}, {kFaultSnap, "3"}});
+    fault_beat(store, "c", "linux", {{kFaultSnap, "3"}, {kFaultQuery, "3"}});
+    fault_beat(store, "d", "linux", {{kFaultProbe, "3"}, {kFaultSnap, "x"}, {kFaultQuery, "3"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kRep, "linux")) ==
+          2.0); // a, and d (presence valid, both siblings present, one malformed)
+    // Exact values, not a bound: only a and d are measured; d's malformed snap row is dropped.
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 2.0);
+    CHECK(series_val(out, fault_series(kSnapG, "linux")) == 1.0);
+    CHECK(series_val(out, fault_series(kQueryG, "linux")) == 2.0);
+    CHECK(series_val(out, fault_series(kRej, "linux")) == 3.0); // b, c, d once each
+}
+
+// ── #7658 fix round: the volume rows' own bound (CH-2 / UP-5) ──────────────────────────────────
+//
+// rules_skipped / rules_rebuilt_unhealthy are cumulative VOLUME, not faults: a long-lived Spark
+// agent legitimately passes the 1e9 fault plausibility ceiling. They get their own ceiling
+// (2^53-1, exact in a double gauge). Every other row keeps the 1e9 ceiling.
+
+namespace {
+constexpr const char* kVolSkipped = "yuzu.guardian_rules_skipped";
+constexpr const char* kVolRebuilt = "yuzu.guardian_rules_rebuilt_unhealthy";
+constexpr double kTwo53m1 = 9007199254740991.0;
+} // namespace
+
+TEST_CASE("REAL AgentHealthStore: guardian volume rows accept values past 1e9 up to 2^53-1",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "linux", {{kVolSkipped, "999999999"}});
+    fault_beat(store, "b", "linux", {{kVolSkipped, "1000000001"}});
+    fault_beat(store, "c", "linux", {{kVolSkipped, "2000000000"}, {kVolRebuilt, "1000000001"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_rules_skipped") == 4000000000.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_rules_rebuilt_unhealthy") == 1000000001.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_tag_rejected") == 0.0);
+
+    yuzu::server::detail::AgentHealthStore top;
+    yuzu::MetricsRegistry m2;
+    fault_beat(top, "max", "linux", {{kVolSkipped, "9007199254740991"}});
+    top.recompute_metrics(m2, std::chrono::seconds{300});
+    CHECK(unlabelled_series(m2.serialize(), "yuzu_fleet_guardian_rules_skipped") == kTwo53m1);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian volume rows reject 2^53 and above, counted in "
+          "tag_rejected, never clamped",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "ok", "linux", {{kVolSkipped, "7"}});
+    fault_beat(store, "two53", "linux", {{kVolSkipped, "9007199254740992"}});
+    fault_beat(store, "17dig", "linux", {{kVolRebuilt, "10000000000000000"}});
+    fault_beat(store, "wrap", "linux", {{kVolSkipped, "18446744073709551617"}});
+    fault_beat(store, "neg", "linux", {{kVolSkipped, "-1"}});
+    fault_beat(store, "junk", "linux", {{kVolRebuilt, "12abc"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_rules_skipped") == 7.0);
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_rules_rebuilt_unhealthy"));
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_tag_rejected") == 5.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian volume fleet sum saturates at 2^53-1 and is monotonic "
+          "in the agent set",
+          "[guardian][spark_fault][fleet][real]") {
+    auto sum_with = [](int agents, const std::string& each) {
+        yuzu::server::detail::AgentHealthStore store;
+        yuzu::MetricsRegistry metrics;
+        for (int i = 0; i < agents; ++i)
+            fault_beat(store, "v" + std::to_string(i), "linux", {{kVolSkipped, each}});
+        store.recompute_metrics(metrics, std::chrono::seconds{300});
+        return unlabelled_series(metrics.serialize(), "yuzu_fleet_guardian_rules_skipped");
+    };
+    double prev = 0.0;
+    for (int n = 1; n <= 6; ++n) {
+        const double s = sum_with(n, "9007199254740991");
+        CHECK(s >= prev); // adding an agent never lowers the fleet sum
+        CHECK(s <= kTwo53m1);
+        prev = s;
+    }
+    CHECK(sum_with(6, "9007199254740991") == kTwo53m1);
+    // Below the saturation point the sum stays exact.
+    CHECK(sum_with(3, "1000000001") == 3000000003.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian pre-existing rows keep the 1e9 ceiling byte-identically",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // A representative pre-existing SUM row, an AGE row and the fault trio all keep 1e9 / 10
+    // digits.
+    fault_beat(store, "ok_edge", "linux", {{"yuzu.guardian_unhealthy_suppressed", "1000000000"}});
+    fault_beat(store, "over", "linux", {{"yuzu.guardian_unhealthy_suppressed", "1000000001"}});
+    fault_beat(store, "eleven", "linux", {{"yuzu.guardian_priority_demoted", "12345678901"}});
+    fault_beat(store, "age_over", "linux",
+               {{"yuzu.guardian_disarm_pending_age_seconds", "1000000001"}});
+    fault_beat(store, "trio_over", "linux",
+               {{kFaultProbe, "1000000001"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_unhealthy_suppressed") == 1000000000.0);
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_priority_demoted"));
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_disarm_pending_age_seconds_max"));
+    // over + eleven + age_over (health_tag_rejected) ; trio_over counts in the spark_fault meta.
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_tag_rejected") == 3.0);
+    CHECK(series_val(out, fault_series(kRej, "linux")) == 1.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: the volume rows do not feed yuzu_fleet_guardian_health_reporting",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // An agent reporting ONLY the routine volume rows is not "an agent with a health counter".
+    fault_beat(store, "vol_only", "linux", {{kVolSkipped, "40"}, {kVolRebuilt, "3"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_reporting") == 0.0);
+    // The rows themselves still sum.
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_rules_skipped") == 40.0);
+
+    // An agent that ALSO reports a pre-existing counter does count, once.
+    fault_beat(store, "both", "linux",
+               {{kVolSkipped, "1"}, {"yuzu.guardian_unhealthy_suppressed", "2"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_reporting") == 1.0);
+}
+
+// ── #7658 fix round: meta-gauge continuity, the nullopt transition, a contained sweep throw ─────
+
+TEST_CASE("REAL AgentHealthStore: guardian spark fault meta gauges are republished every sweep "
+          "for an os seen on the previous sweep",
+          "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "w", "windows", {{kFaultProbe, "1"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(store, "l", "linux", {}); // seen, not measured
+    for (int sweep = 0; sweep < 5; ++sweep) {
+        store.recompute_metrics(metrics, std::chrono::seconds{300});
+        const auto out = metrics.serialize();
+        // Both labelled meta gauges are present (0 included) for every os the previous sweep saw.
+        for (const auto* os : {"windows", "linux"}) {
+            CHECK(fault_has_series(out, kRep, os));
+            CHECK(fault_has_series(out, kRej, os));
+        }
+        CHECK(series_val(out, fault_series(kRep, "windows")) == 1.0);
+        CHECK(series_val(out, fault_series(kRep, "linux")) == 0.0);
+    }
+    // An os that leaves the population does lose its series (no stale label), at the next sweep.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    const auto gone = metrics.serialize();
+    CHECK_FALSE(fault_has_series(gone, kRep, "windows"));
+    CHECK_FALSE(fault_has_series(gone, kRej, "linux"));
+}
+
+TEST_CASE(
+    "REAL AgentHealthStore: guardian spark fault an agent whose next heartbeat drops the tags "
+    "leaves reporting and the counts at the next sweep",
+    "[guardian][spark_fault][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "linux", {{kFaultProbe, "4"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(store, "b", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 2.0);
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 1.0);
+
+    // The agent's runtime went away (SparkFailed / stop): its next heartbeat carries NONE of the
+    // three tags. upsert replaces the whole tag map, so it is simply not measured any more.
+    fault_beat(store, "a", "linux", {});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 1.0);
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kRej, "linux")) ==
+          0.0); // not rejected: absent, not malformed
+
+    // The last measured agent goes too: reporting publishes 0 and every count is absent.
+    fault_beat(store, "b", "linux", {});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 0.0);
+    for (const auto* g : {&kProbeG, &kSnapG, &kQueryG})
+        CHECK_FALSE(fault_has_series(out, *g, "linux"));
+}
+
+TEST_CASE("REAL AgentHealthStore: run_health_sweep_contained contains a throw, counts every "
+          "caught failure and the next sweep runs",
+          "[guardian][spark_fault][fleet][real]") {
+    namespace d = yuzu::server::detail;
+    yuzu::MetricsRegistry metrics;
+    d::HealthSweepLogLimiter limiter;
+    const auto failures = [&] {
+        return series_val(metrics.serialize(), std::string(d::kHealthSweepFailuresCounter) + " ");
+    };
+    // A std::exception and a non-std throw are both contained (an uncontained one would terminate
+    // this test binary), each counted once, and reported as "did not complete".
+    CHECK_FALSE(d::run_health_sweep_contained([] { throw std::runtime_error("allocation failed"); },
+                                              metrics, limiter));
+    CHECK(failures() == 1.0);
+    CHECK_FALSE(d::run_health_sweep_contained([] { throw 42; }, metrics, limiter));
+    CHECK(failures() == 2.0);
+    // Past the log rate limit the counter keeps counting and the helper keeps containing.
+    for (int i = 0; i < 150; ++i)
+        CHECK_FALSE(d::run_health_sweep_contained([] { throw std::runtime_error("persistent"); },
+                                                  metrics, limiter));
+    CHECK(failures() == 152.0);
+    CHECK(limiter.total() == 152);
+
+    // The NEXT sweep is a normal one: it completes, publishes, and the failure counter is
+    // untouched.
+    d::AgentHealthStore store;
+    fault_beat(store, "a", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    CHECK(d::run_health_sweep_contained(
+        [&] { store.recompute_metrics(metrics, std::chrono::seconds{300}); }, metrics, limiter));
+    CHECK(failures() == 152.0);
+    CHECK(series_val(metrics.serialize(), fault_series(kRep, "linux")) == 1.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: the sweep log limiter logs the first failure, then at most once "
+          "per five minutes",
+          "[guardian][spark_fault][fleet][real]") {
+    namespace d = yuzu::server::detail;
+    using namespace std::chrono_literals;
+    d::HealthSweepLogLimiter limiter;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(limiter.should_log(t0));             // the first failure logs
+    CHECK_FALSE(limiter.should_log(t0 + 15s)); // the next ticks are suppressed ...
+    CHECK_FALSE(limiter.should_log(t0 + 150s));
+    CHECK_FALSE(limiter.should_log(t0 + 299s));
+    CHECK(limiter.should_log(t0 + 300s));       // ... until the interval has elapsed
+    CHECK_FALSE(limiter.should_log(t0 + 301s)); // and the window restarts from that line
+    CHECK(limiter.should_log(t0 + 600s));
+    CHECK(limiter.total() == 7); // every failure is counted, logged or not
+}
+
+TEST_CASE("REAL AgentHealthStore: the last-success gauge advances after a good sweep and not after "
+          "a throwing one",
+          "[guardian][spark_fault][fleet][real]") {
+    namespace d = yuzu::server::detail;
+    d::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    d::HealthSweepLogLimiter limiter;
+    // Absent until the first success: never a fabricated 0 for a sweep that has not completed.
+    const std::string last_success = std::string(d::kHealthSweepLastSuccessGauge) + " ";
+    CHECK(metrics.serialize().find("\n" + last_success) == std::string::npos);
+
+    const auto before = static_cast<double>(std::chrono::duration_cast<std::chrono::seconds>(
+                                                std::chrono::system_clock::now().time_since_epoch())
+                                                .count());
+    REQUIRE(d::run_health_sweep_contained(
+        [&] { store.recompute_metrics(metrics, std::chrono::seconds{300}); }, metrics, limiter));
+    const double first = series_val(metrics.serialize(), last_success);
+    CHECK(first >= before); // unix seconds, set at the end of the sweep
+    CHECK(first < before + 60.0);
+
+    // A throwing sweep does not touch it (and is not cleared): the value stays at the last success.
+    CHECK_FALSE(
+        d::run_health_sweep_contained([] { throw std::runtime_error("x"); }, metrics, limiter));
+    CHECK(series_val(metrics.serialize(), last_success) == first);
+
+    // A later good sweep advances it (second resolution, so wait past one tick).
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    REQUIRE(d::run_health_sweep_contained(
+        [&] { store.recompute_metrics(metrics, std::chrono::seconds{300}); }, metrics, limiter));
+    CHECK(series_val(metrics.serialize(), last_success) > first);
+}
+
+TEST_CASE("REAL AgentHealthStore: two stores publishing into one registry keep per-os meta gauges "
+          "last-writer-wins, never summed",
+          "[guardian][spark_fault][fleet][real]") {
+    // Per core replica (sum across replicas) is a Prometheus-side sum over per-replica series; one
+    // process has ONE store, so two stores into one registry is not a supported shape. This pins
+    // the documented behaviour: the later sweep's family replaces the earlier one (cleared, not
+    // added).
+    yuzu::server::detail::AgentHealthStore a, b;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(a, "x", "linux", {{kFaultProbe, "1"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(b, "y", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    fault_beat(b, "z", "linux", {{kFaultProbe, "0"}, {kFaultSnap, "0"}, {kFaultQuery, "0"}});
+    a.recompute_metrics(metrics, std::chrono::seconds{300});
+    b.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kRep, "linux")) == 2.0);
+    CHECK(series_val(out, fault_series(kProbeG, "linux")) == 0.0);
+}
+
+// ── #7658: the File verification closed set (kSparkFileVerifyRows) ──────────────────────────────
+// A COUNT OF AGENTS per normalized os through the REAL store, never the helper in isolation.
+// See server/core/src/spark_file_verify_fleet_tags.hpp and spark_count_set_fleet_tags.hpp.
+
+namespace {
+
+using FileVerifyKv = std::vector<std::pair<std::string, std::string>>;
+namespace sd = yuzu::server::detail;
+
+const std::string kSfvRep = sd::kSparkFileVerifyReportingGauge;
+const std::string kSfvRej = sd::kSparkFileVerifyTagRejectedGauge;
+
+std::string sfv_gauge(std::size_t row) {
+    return sd::kSparkFileVerifyRows[row].gauge;
+}
+
+/// The six tags, in table order, from six values.
+FileVerifyKv sfv_set(const std::array<std::string, sd::kNSparkFileVerifyRows>& v) {
+    FileVerifyKv kv;
+    for (std::size_t i = 0; i < sd::kNSparkFileVerifyRows; ++i)
+        kv.emplace_back(sd::kSparkFileVerifyRows[i].tag, v[i]);
+    return kv;
+}
+
+FileVerifyKv sfv_all(const std::string& v) {
+    return sfv_set({v, v, v, v, v, v});
+}
+
+std::vector<std::string> sfv_all_gauges() {
+    std::vector<std::string> g{sfv_gauge(0), sfv_gauge(1), sfv_gauge(2),
+                               sfv_gauge(3), sfv_gauge(4), sfv_gauge(5),
+                               kSfvRep,      kSfvRej};
+    return g;
+}
+
+} // namespace
+
+TEST_CASE("REAL AgentHealthStore: the Spark fix path tags roll up as counts of agents per os",
+          "[guardian][spark_fix][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    const auto beat = [&store](const char* id, const char* os, const char* disabled,
+                               const char* dropped) {
+        fault_beat(store, id, os,
+                   {{"yuzu.guardian_fix_disabled", disabled},
+                    {"yuzu.guardian_fix_reports_dropped", dropped}});
+    };
+    beat("a", "windows", "1", "0");
+    beat("b", "windows", "0", "12");
+    beat("c", "windows", "0", "0");
+    fault_beat(store, "half", "windows", {{"yuzu.guardian_fix_disabled", "1"}}); // partial
+    fault_beat(store, "old", "linux", {});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    const auto at = [&out](const char* gauge, const char* os) {
+        return series_val(out, fault_series(gauge, os));
+    };
+    CHECK(at(sd::kGuardianSparkFixReportingGauge, "windows") == 3.0);
+    CHECK(at(sd::kGuardianSparkFixTagRejectedGauge, "windows") == 1.0);
+    CHECK(at(sd::kGuardianSparkFixRows[0].gauge, "windows") == 1.0);
+    CHECK(at(sd::kGuardianSparkFixRows[1].gauge, "windows") == 1.0); // agents, not reports
+    CHECK(at(sd::kGuardianSparkFixReportingGauge, "linux") == 0.0);
+    CHECK_FALSE(fault_has_series(out, sd::kGuardianSparkFixRows[0].gauge, "linux"));
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify counts publish 0 once an agent reports and none "
+          "has anything to count",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "windows", sfv_all("0"));
+    fault_beat(store, "b", "windows", sfv_all("0"));
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "windows")) == 0.0);
+    for (std::size_t i = 0; i < sd::kNSparkFileVerifyRows; ++i)
+        CHECK(series_val(out, fault_series(sfv_gauge(i), "windows")) == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify counts are ABSENT when no agent sends the set (every "
+          "released agent today)",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "old1", "windows", {});
+    fault_beat(store, "old2", "linux", {{"yuzu.spark_running", "1"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    // The denominator and the rejected meta publish 0 for each os the sweep saw ...
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kSfvRep, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "linux")) == 0.0);
+    // ... and no count exists anywhere: absent means "not measured", never a clean 0.
+    for (std::size_t i = 0; i < sd::kNSparkFileVerifyRows; ++i)
+        for (const auto* os : {"windows", "linux", "darwin", "other", "unknown"})
+            CHECK_FALSE(fault_has_series(out, sfv_gauge(i), os));
+    // An empty fleet publishes nothing at all.
+    yuzu::server::detail::AgentHealthStore empty;
+    yuzu::MetricsRegistry m2;
+    empty.recompute_metrics(m2, std::chrono::seconds{300});
+    const auto out2 = m2.serialize();
+    for (const auto& g : sfv_all_gauges())
+        CHECK(out2.find("\n" + g + "{") == std::string::npos);
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify counts each row on its own gauge, as a count of "
+          "agents above 0",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // Distinct per-row populations (witness 5 agents ... starved 0) so a swapped column shows. A
+    // large value counts as ONE agent, never as its magnitude.
+    fault_beat(store, "a", "windows", sfv_set({"1", "9", "1", "1", "1", "0"}));
+    fault_beat(store, "b", "windows", sfv_set({"1", "1", "1", "1", "0", "0"}));
+    fault_beat(store, "c", "windows", sfv_set({"1", "1", "1", "0", "0", "0"}));
+    fault_beat(store, "d", "windows", sfv_set({"1", "1", "0", "0", "0", "0"}));
+    fault_beat(store, "e", "windows", sfv_set({"1", "0", "0", "0", "0", "0"}));
+    fault_beat(store, "f", "windows", sfv_set({"0", "0", "0", "0", "0", "0"}));
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 6.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(0), "windows")) == 5.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 4.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(2), "windows")) == 3.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(3), "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(4), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(5), "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "windows")) == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify out-of-contract and partial sets are rejected once, "
+          "never clamped, and a partial set is in no count",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "ok", "windows", sfv_set({"1", "0", "0", "0", "0", "0"}));
+    // A count above the ceiling on a sibling row: still measured (the presence row is valid), in
+    // `rejected` once however many rows are bad, and the refused row does not count.
+    fault_beat(store, "bad_count", "windows",
+               sfv_set({"1", "1000000001", "garbage", "1", "0", "0"}));
+    // The witness out of contract: the set is not measured and counts nowhere, even though its
+    // other rows are valid and above 0.
+    fault_beat(store, "bad_witness", "windows", sfv_set({"2", "5", "5", "5", "5", "5"}));
+    fault_beat(store, "bad_witness_big", "windows",
+               sfv_set({"1000000000", "5", "5", "5", "5", "5"}));
+    // The presence row missing and a sibling missing: partial sets.
+    {
+        auto kv = sfv_all("3");
+        kv.erase(kv.begin());
+        fault_beat(store, "no_presence", "windows", kv);
+    }
+    {
+        auto kv = sfv_all("1");
+        kv.pop_back();
+        fault_beat(store, "no_sibling", "windows", kv);
+    }
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    // Measured: ok and bad_count. Rejected: bad_count, bad_witness, bad_witness_big, no_presence,
+    // no_sibling.
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "windows")) == 5.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(0), "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 0.0); // refused, never clamped
+    CHECK(series_val(out, fault_series(sfv_gauge(2), "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(3), "windows")) == 1.0);
+    // A count never exceeds the denominator.
+    for (std::size_t i = 0; i < sd::kNSparkFileVerifyRows; ++i)
+        CHECK(series_val(out, fault_series(sfv_gauge(i), "windows")) <=
+              series_val(out, fault_series(kSfvRep, "windows")));
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify buckets per normalized os and drops with the last "
+          "fresh agent of an os",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "w", "windows", sfv_set({"1", "0", "0", "0", "0", "0"}));
+    fault_beat(store, "l", "linux", sfv_all("0"));
+    fault_beat(store, "x", "plan9", sfv_all("0")); // normalizes to "other"
+    fault_beat(store, "n", "", {});                // no yuzu.os: "unknown", no set
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(sfv_gauge(0), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(0), "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kSfvRep, "other")) == 1.0);
+    // "unknown" was seen but nobody there reports: meta published, no counts.
+    CHECK(series_val(out, fault_series(kSfvRep, "unknown")) == 0.0);
+    CHECK_FALSE(fault_has_series(out, sfv_gauge(0), "unknown"));
+    CHECK_FALSE(fault_has_series(out, kSfvRep, "plan9")); // never an agent-controlled label value
+
+    // Age-out: every series of every os leaves with its last fresh agent.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    out = metrics.serialize();
+    for (const auto& g : sfv_all_gauges())
+        for (const auto* os : {"windows", "linux", "other", "unknown"})
+            CHECK_FALSE(fault_has_series(out, g, os));
+}
+
+TEST_CASE("REAL AgentHealthStore: a File verification set does not disturb the Guardian fault trio "
+          "or the legacy per-mechanism family",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    auto kv = sfv_set({"1", "2", "0", "0", "0", "0"});
+    kv.emplace_back(kFaultProbe, "3");
+    kv.emplace_back(kFaultSnap, "0");
+    kv.emplace_back(kFaultQuery, "0");
+    fault_beat(store, "a", "windows", kv);
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kProbeG, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 1.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify a later beat without the set removes the agent from "
+          "the count, never merges with the old one",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "windows", sfv_set({"1", "3", "0", "0", "0", "0"}));
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 1.0);
+    // The SAME agent id sends its next beat without the set: the stored tags are replaced, not
+    // merged, so the agent leaves _reporting and the counts leave with it.
+    fault_beat(store, "a", "windows", {});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 0.0);
+    CHECK_FALSE(fault_has_series(out, sfv_gauge(1), "windows"));
+}
+
+// ── #7658 PR 3: the Registry verification closed set (kSparkRegistryVerifyRows + its MAX row) ───
+// Seven count rows published as a COUNT OF AGENTS per normalized os, plus the lane gauge published
+// as the fleet MAXIMUM per os (absent, never 0, where no measured agent sent a valid value). All
+// through the REAL store, never the helper in isolation. See
+// server/core/src/spark_registry_verify_fleet_tags.hpp and spark_count_set_fleet_tags.hpp.
+
+namespace {
+
+constexpr std::size_t kSrvN = sd::kNSparkRegistryVerifyRows;
+constexpr std::size_t kSrvAll = kSrvN + sd::kNSparkRegistryVerifyMaxRows;
+
+const std::string kSrvRep = sd::kSparkRegistryVerifyReportingGauge;
+const std::string kSrvRej = sd::kSparkRegistryVerifyTagRejectedGauge;
+const std::string kSrvLane = sd::kSparkRegistryVerifyMaxRows[0].gauge;
+
+std::string srv_gauge(std::size_t row) {
+    return sd::kSparkRegistryVerifyRows[row].gauge;
+}
+
+/// The eight tags in table order (seven count rows, then the lane MAX row) from eight values.
+FileVerifyKv srv_set(const std::array<std::string, kSrvAll>& v) {
+    FileVerifyKv kv;
+    for (std::size_t i = 0; i < kSrvN; ++i)
+        kv.emplace_back(sd::kSparkRegistryVerifyRows[i].tag, v[i]);
+    kv.emplace_back(sd::kSparkRegistryVerifyMaxRows[0].tag, v[kSrvN]);
+    return kv;
+}
+
+/// A complete set: witness, six counts and the lane value.
+FileVerifyKv srv_full(const std::string& witness, const std::string& count,
+                      const std::string& lane) {
+    return srv_set({witness, count, count, count, count, count, count, lane});
+}
+
+std::vector<std::string> srv_all_gauges() {
+    std::vector<std::string> g{kSrvRep, kSrvRej, kSrvLane};
+    for (std::size_t i = 0; i < kSrvN; ++i)
+        g.push_back(srv_gauge(i));
+    return g;
+}
+
+/// Publishes one sweep over `store` and returns the serialized text.
+std::string srv_sweep(yuzu::server::detail::AgentHealthStore& store, yuzu::MetricsRegistry& metrics,
+                      std::chrono::seconds staleness = std::chrono::seconds{300}) {
+    store.recompute_metrics(metrics, staleness);
+    return metrics.serialize();
+}
+
+} // namespace
+
+TEST_CASE("REAL AgentHealthStore: registry verify publishes 0 once an agent reports and none has "
+          "anything to count",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // A valid "0" witness is a MEASURED agent (it is in `reporting`): the zero reading is real.
+    fault_beat(store, "a", "windows", srv_full("0", "0", "0"));
+    fault_beat(store, "b", "windows", srv_full("0", "0", "0"));
+    const auto out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 0.0);
+    for (std::size_t i = 0; i < kSrvN; ++i)
+        CHECK(series_val(out, fault_series(srv_gauge(i), "windows")) == 0.0);
+    // A measured agent that sent a valid 0 lane value: the MAX series exists and reads 0.
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify is ABSENT when no agent sends the set (every "
+          "released agent today)",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "old1", "windows", {});
+    fault_beat(store, "old2", "linux", {{"yuzu.spark_running", "1"}});
+    const auto out = srv_sweep(store, metrics);
+    // The denominator and the rejected meta publish 0 for each os the sweep saw ...
+    for (const auto* os : {"windows", "linux"}) {
+        CHECK(series_val(out, fault_series(kSrvRep, os)) == 0.0);
+        CHECK(series_val(out, fault_series(kSrvRej, os)) == 0.0);
+    }
+    // ... and no count and no MAX exists anywhere: absent means "not measured", never a clean 0.
+    for (std::size_t i = 0; i < kSrvN; ++i)
+        for (const auto* os : {"windows", "linux", "darwin", "other", "unknown"})
+            CHECK_FALSE(fault_has_series(out, srv_gauge(i), os));
+    for (const auto* os : {"windows", "linux", "darwin", "other", "unknown"})
+        CHECK_FALSE(fault_has_series(out, kSrvLane, os));
+    // An empty fleet publishes nothing at all.
+    yuzu::server::detail::AgentHealthStore empty;
+    yuzu::MetricsRegistry m2;
+    const auto out2 = srv_sweep(empty, m2);
+    for (const auto& g : srv_all_gauges())
+        CHECK(out2.find("\n" + g + "{") == std::string::npos);
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify counts land on their own gauge, as a count of "
+          "agents above 0",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // Distinct per-row populations (witness 7 agents ... strike_faults 1) so a swapped column shows.
+    // A large value counts as ONE agent, never as its magnitude.
+    fault_beat(store, "a", "windows", srv_set({"1", "9", "1", "1", "1", "1", "1", "2"}));
+    fault_beat(store, "b", "windows", srv_set({"1", "1", "1", "1", "1", "1", "0", "1"}));
+    fault_beat(store, "c", "windows", srv_set({"1", "1", "1", "1", "1", "0", "0", "0"}));
+    fault_beat(store, "d", "windows", srv_set({"1", "1", "1", "1", "0", "0", "0", "4"}));
+    fault_beat(store, "e", "windows", srv_set({"1", "1", "1", "0", "0", "0", "0", "3"}));
+    fault_beat(store, "f", "windows", srv_set({"1", "1", "0", "0", "0", "0", "0", "0"}));
+    fault_beat(store, "g", "windows", srv_set({"1", "0", "0", "0", "0", "0", "0", "1"}));
+    fault_beat(store, "h", "windows", srv_set({"0", "0", "0", "0", "0", "0", "0", "0"}));
+    const auto out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 8.0);
+    CHECK(series_val(out, fault_series(srv_gauge(0), "windows")) == 7.0); // witness
+    CHECK(series_val(out, fault_series(srv_gauge(1), "windows")) == 6.0);
+    CHECK(series_val(out, fault_series(srv_gauge(2), "windows")) == 5.0);
+    CHECK(series_val(out, fault_series(srv_gauge(3), "windows")) == 4.0);
+    CHECK(series_val(out, fault_series(srv_gauge(4), "windows")) == 3.0);
+    CHECK(series_val(out, fault_series(srv_gauge(5), "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(srv_gauge(6), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 4.0); // the maximum, not the sum
+    CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 0.0);
+    // No count ever exceeds the denominator.
+    for (std::size_t i = 0; i < kSrvN; ++i)
+        CHECK(series_val(out, fault_series(srv_gauge(i), "windows")) <=
+              series_val(out, fault_series(kSrvRep, "windows")));
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify lane MAX keeps the largest valid value; a forged "
+          "17 is rejected, never clamped, and never owns the gauge",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "windows", srv_full("1", "0", "1"));
+    fault_beat(store, "b", "windows", srv_full("1", "0", "3"));
+    auto out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 3.0);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 0.0);
+
+    // A third agent forges 17 (above the ceiling 16): the maximum stays 3, the agent is still
+    // reporting (its witness and counts are valid) and is counted once as rejected.
+    fault_beat(store, "c", "windows", srv_full("1", "2", "17"));
+    out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 3.0);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 3.0);
+    CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 1.0);
+    // Its valid count rows still count (it is measured), its refused lane value is unused.
+    CHECK(series_val(out, fault_series(srv_gauge(1), "windows")) == 1.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify lane value domain: 0, 4, 16 accepted; 17, 99, "
+          "empty, signed, spaced, exponent and padded values rejected and counted",
+          "[spark][registry_verify][fleet][real]") {
+    for (const char* ok : {"0", "4", "16"}) {
+        INFO("accepted lane value: '" << ok << "'");
+        yuzu::server::detail::AgentHealthStore store;
+        yuzu::MetricsRegistry metrics;
+        fault_beat(store, "a", "windows", srv_full("1", "0", ok));
+        const auto out = srv_sweep(store, metrics);
+        CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 1.0);
+        CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 0.0);
+        CHECK(series_val(out, fault_series(kSrvLane, "windows")) == std::stod(ok));
+    }
+    for (const char* bad : {"17", "99", "100", "", "-1", "+4", " 4", "4 ", "1e1", "04", "4.0", "0x4",
+                            "abc", "4x"}) {
+        INFO("rejected lane value: '" << bad << "'");
+        yuzu::server::detail::AgentHealthStore store;
+        yuzu::MetricsRegistry metrics;
+        fault_beat(store, "a", "windows", srv_full("1", "5", bad));
+        const auto out = srv_sweep(store, metrics);
+        // Measured and rejected once: its valid count rows count, no MAX series is fabricated.
+        CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 1.0);
+        CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 1.0);
+        CHECK(series_val(out, fault_series(srv_gauge(1), "windows")) == 1.0);
+        CHECK_FALSE(fault_has_series(out, kSrvLane, "windows"));
+    }
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify partial sets are rejected once, are in no count "
+          "and no MAX, and are not reporting",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "ok", "windows", srv_full("1", "0", "2"));
+    {   // the witness (row 0) missing
+        auto kv = srv_full("1", "3", "9");
+        kv.erase(kv.begin());
+        fault_beat(store, "no_witness", "windows", kv);
+    }
+    {   // one count sibling missing
+        auto kv = srv_full("1", "3", "9");
+        kv.erase(kv.begin() + 4);
+        fault_beat(store, "no_count", "windows", kv);
+    }
+    {   // the MAX key missing
+        auto kv = srv_full("1", "3", "9");
+        kv.pop_back();
+        fault_beat(store, "no_lane", "windows", kv);
+    }
+    {   // only the witness
+        fault_beat(store, "only_witness", "windows", {{sd::kSparkRegistryVerifyRows[0].tag, "1"}});
+    }
+    const auto out = srv_sweep(store, metrics);
+    // Only `ok` is measured. The four partial sets are rejected once each, in no count, no MAX.
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 4.0);
+    CHECK(series_val(out, fault_series(srv_gauge(0), "windows")) == 1.0);
+    for (std::size_t i = 1; i < kSrvN; ++i)
+        CHECK(series_val(out, fault_series(srv_gauge(i), "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 2.0); // never the forged 9
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify a forged witness is rejected and the set counts "
+          "nowhere",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "ok", "windows", srv_full("1", "0", "1"));
+    // Every other row is valid and above 0: only the witness is out of contract.
+    int i = 0;
+    for (const char* bad : {"2", "x", "01", "", "1000000000", "-1", "1 ", "true"})
+        fault_beat(store, "forged" + std::to_string(i++), "windows", srv_full(bad, "5", "9"));
+    const auto out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSrvRej, "windows")) == static_cast<double>(i));
+    for (std::size_t r = 1; r < kSrvN; ++r)
+        CHECK(series_val(out, fault_series(srv_gauge(r), "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 1.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify count rows are strict, never clamped, and a "
+          "refused row does not count",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "ok", "windows", srv_set({"1", "1", "0", "0", "0", "0", "0", "1"}));
+    // A count above the ceiling, garbage and a signed value: measured (the witness is valid), in
+    // `rejected` once however many rows are bad, and the refused rows do not count.
+    fault_beat(store, "bad", "windows",
+               srv_set({"1", "1000000001", "garbage", "-3", "1", "0", "0", "2"}));
+    const auto out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(srv_gauge(0), "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(srv_gauge(1), "windows")) == 1.0); // only `ok`
+    CHECK(series_val(out, fault_series(srv_gauge(2), "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(srv_gauge(3), "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(srv_gauge(4), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 2.0); // `bad`'s lane value is valid
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify count rows refuse a sign, a space, an empty "
+          "value and 11 digits exactly as they refuse garbage",
+          "[spark][registry_verify][fleet][real]") {
+    // Each value is one that a lax parser (strtoull, from_chars after a trim, an empty-as-zero
+    // fallback, a length cap on the number rather than the token) could accept. The accounting
+    // must match the existing garbage row: the agent is measured (its witness is valid), counted
+    // in `rejected` once, and the refused row does not count while its siblings do.
+    const std::vector<std::string> refused{"+1", " 1", "1 ", "", "12345678901", "00000000001"};
+    for (const auto& bad : refused) {
+        INFO("refused count value: '" << bad << "'");
+        yuzu::server::detail::AgentHealthStore store;
+        yuzu::MetricsRegistry metrics;
+        fault_beat(store, "ok", "windows", srv_full("1", "1", "1"));
+        fault_beat(store, "bad", "windows", srv_set({"1", bad, "1", "1", "1", "1", "1", "1"}));
+        const auto out = srv_sweep(store, metrics);
+        CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 2.0);
+        CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 1.0);
+        CHECK(series_val(out, fault_series(srv_gauge(0), "windows")) == 2.0); // the witness row
+        CHECK(series_val(out, fault_series(srv_gauge(1), "windows")) == 1.0); // only `ok`
+        for (std::size_t row = 2; row < kSrvN; ++row)
+            CHECK(series_val(out, fault_series(srv_gauge(row), "windows")) == 2.0);
+        CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 1.0);
+    }
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify buckets per normalized os and drops with the "
+          "last fresh agent of an os",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "w", "windows", srv_set({"1", "0", "0", "0", "0", "0", "0", "4"}));
+    fault_beat(store, "l", "linux", srv_full("0", "0", "1"));
+    fault_beat(store, "x", "plan9", srv_full("0", "0", "2")); // normalizes to "other"
+    fault_beat(store, "n", "", {});                           // no yuzu.os: "unknown", no set
+    auto out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(srv_gauge(0), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(srv_gauge(0), "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kSrvRep, "other")) == 1.0);
+    // The MAX is per os: each os keeps ITS OWN maximum, never a blend.
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 4.0);
+    CHECK(series_val(out, fault_series(kSrvLane, "linux")) == 1.0);
+    CHECK(series_val(out, fault_series(kSrvLane, "other")) == 2.0);
+    // "unknown" was seen but nobody there reports: meta published, no counts, no MAX.
+    CHECK(series_val(out, fault_series(kSrvRep, "unknown")) == 0.0);
+    CHECK_FALSE(fault_has_series(out, srv_gauge(0), "unknown"));
+    CHECK_FALSE(fault_has_series(out, kSrvLane, "unknown"));
+    CHECK_FALSE(fault_has_series(out, kSrvRep, "plan9")); // never an agent-controlled label value
+
+    // Age-out through the store's staleness argument (the production sweep passes
+    // kAgentHealthStaleness, 90 s). A heartbeat younger than the window is kept ...
+    static_assert(yuzu::server::detail::kAgentHealthStaleness == std::chrono::seconds{90});
+    out = srv_sweep(store, metrics, yuzu::server::detail::kAgentHealthStaleness);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 1.0);
+    // ... and past the window every series of every os leaves with its last fresh agent.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    out = srv_sweep(store, metrics, std::chrono::seconds{0});
+    for (const auto& g : srv_all_gauges())
+        for (const auto* os : {"windows", "linux", "other", "unknown"})
+            CHECK_FALSE(fault_has_series(out, g, os));
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify a later beat without the set removes the agent "
+          "from the counts and the MAX, never merges with the old one",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "windows", srv_set({"1", "3", "0", "0", "0", "0", "0", "4"}));
+    auto out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(srv_gauge(1), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 4.0);
+    // The SAME agent id sends its next beat without the set: the stored tags are replaced, not
+    // merged, so the agent leaves _reporting and its counts and its MAX leave with it.
+    fault_beat(store, "a", "windows", {});
+    out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 0.0);
+    CHECK_FALSE(fault_has_series(out, srv_gauge(1), "windows"));
+    CHECK_FALSE(fault_has_series(out, kSrvLane, "windows"));
+    // A later beat with a LOWER lane value lowers the maximum (it is live, not a high-water mark).
+    fault_beat(store, "a", "windows", srv_set({"1", "0", "0", "0", "0", "0", "0", "1"}));
+    out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 1.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify version skew: File set only, Registry set only, "
+          "both",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // A File-only agent (an agent from before PR 3), a Registry-only agent, and one with both.
+    fault_beat(store, "file_only", "windows", sfv_set({"1", "1", "0", "0", "0", "0"}));
+    fault_beat(store, "reg_only", "windows", srv_set({"1", "0", "2", "0", "0", "0", "0", "3"}));
+    {
+        auto kv = sfv_set({"1", "0", "1", "0", "0", "0"});
+        for (auto& e : srv_set({"1", "0", "0", "5", "0", "0", "0", "2"}))
+            kv.push_back(e);
+        fault_beat(store, "both", "windows", kv);
+    }
+    const auto out = srv_sweep(store, metrics);
+    // File: two agents measured (file_only, both). Registry: two agents measured (reg_only, both).
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(srv_gauge(2), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(srv_gauge(3), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 3.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: registry verify an agent whose tag map is empty (the gateway's "
+          "oversize result) is in neither _reporting nor _tag_rejected",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "ok", "windows", srv_full("1", "0", "1"));
+    // No yuzu.os either: the whole tag map was dropped, so the agent buckets as "unknown".
+    fault_beat(store, "stripped", "", {});
+    const auto out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kSrvRep, "unknown")) == 0.0);
+    CHECK(series_val(out, fault_series(kSrvRej, "unknown")) == 0.0);
+    CHECK_FALSE(fault_has_series(out, kSrvLane, "unknown"));
+}
+
+TEST_CASE("REAL AgentHealthStore: a Registry verification set does not disturb the Guardian "
+          "fault trio, the legacy Spark families or the File set",
+          "[spark][registry_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    auto kv = srv_set({"1", "2", "0", "0", "0", "0", "0", "3"});
+    for (auto& e : sfv_set({"1", "4", "0", "0", "0", "0"}))
+        kv.push_back(e);
+    kv.emplace_back(kFaultProbe, "3");
+    kv.emplace_back(kFaultSnap, "0");
+    kv.emplace_back(kFaultQuery, "0");
+    kv.emplace_back("yuzu.spark_running", "1");
+    kv.emplace_back("yuzu.spark_mechs", "registry");
+    fault_beat(store, "a", "windows", kv);
+    const auto out = srv_sweep(store, metrics);
+    CHECK(series_val(out, fault_series(kRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kProbeG, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSnapG, "windows")) == 0.0);
+    CHECK(series_val(out, fault_series("yuzu_fleet_spark_reporting", "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(srv_gauge(1), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 3.0);
+    // The two sets share no gauge name: each is its own family.
+    for (const auto& g : srv_all_gauges())
+        for (const auto& f : sfv_all_gauges())
+            CHECK(g != f);
 }

@@ -40,7 +40,7 @@ enum class ParseError { io, truncated, not_this_format, malformed, limit_exceede
 }
 
 // nullopt = I/O error; fewer bytes than asked only at end of data. This is the contract of
-// FileView::read_at (component_walk.hpp), so a caller passes {fv.read_at, fv.size}, and checks
+// FileView::read_at (fs_walk.hpp), so a caller passes {fv.read_at, fv.size}, and checks
 // fv.unchanged() afterwards: a file rewritten between two reads parses torn and nothing says so.
 using ReadAt = std::function<std::optional<std::string>(std::uint64_t offset, std::size_t len)>;
 

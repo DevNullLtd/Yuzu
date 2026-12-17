@@ -260,8 +260,10 @@ std::string wp14a_sha256_hex(const std::string& bytes) {
 // blocked accept() (it does not on macOS).
 class BrotliLoopbackServer {
 public:
-    explicit BrotliLoopbackServer(std::string body, int max_requests = 1)
-        : body_(std::move(body)), max_requests_(max_requests) {
+    /// A non-empty `redirect_to` answers every request `302 Found` with that Location (#8277).
+    explicit BrotliLoopbackServer(std::string body, int max_requests = 1,
+                                  std::string redirect_to = {})
+        : body_(std::move(body)), max_requests_(max_requests), redirect_to_(std::move(redirect_to)) {
         listen_fd_.reset(::socket(AF_INET, SOCK_STREAM, 0));
         REQUIRE(listen_fd_.valid());
         sockaddr_in addr{};
@@ -331,7 +333,11 @@ private:
         const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
                                  "Content-Encoding: br\r\nContent-Length: " +
                                  std::to_string(body_.size()) + "\r\nConnection: close\r\n\r\n";
-        const std::string resp = head + body_;
+        const std::string resp =
+            redirect_to_.empty()
+                ? head + body_
+                : "HTTP/1.1 302 Found\r\nLocation: " + redirect_to_ +
+                      "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         std::size_t off = 0;
         while (off < resp.size()) {
             const auto n = ::send(fd, resp.data() + off, resp.size() - off, kFlags);
@@ -345,6 +351,7 @@ private:
 
     std::string body_;
     int max_requests_;
+    std::string redirect_to_;
     yuzu::agent::ScopedFd listen_fd_;
     int port_{0};
     std::atomic<bool> stop_{false};
@@ -389,6 +396,11 @@ TEST_CASE("content_dist plugin: stage hashes the RAW bytes on the wire, never a 
     fs::create_directories(tmp.path);
     yuzu::test::ScopedEnv scoped_tmpdir{"TMPDIR", tmp.path.string()};
     yuzu::agent::LocalDispatcher dispatcher;
+    // The fixture serves over LOOPBACK, which `stage` refuses unless the agent's operator set the
+    // endpoint-wide opt-in (#8277). init() with that config is the one sanctioned way to say so.
+    yuzu::agent::StandalonePluginContext loopback_ctx(
+        "content_dist", {{"agent.allow_loopback_destinations", "true"}});
+    REQUIRE(plugin->descriptor->init(loopback_ctx.get()) == 0);
 
     BrotliLoopbackServer server{wire, 2};
     const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/payload.bin";
@@ -419,6 +431,122 @@ TEST_CASE("content_dist plugin: stage hashes the RAW bytes on the wire, never a 
     for (int i = 0; i < 100 && server.served() < 2; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK(server.served() == 2);
+    plugin->descriptor->shutdown(loopback_ctx.get());
+}
+
+// ── #8277: the destination guard on `stage` ──────────────────────────────────
+
+TEST_CASE("content_dist plugin: stage refuses a loopback URL by default and never connects",
+          "[agent][content_dist][posix_actions][destination][security][8277]") {
+    auto plugin = load_content_dist_plugin();
+    REQUIRE(plugin.has_value());
+    yuzu::test::TempDir tmp{"yuzu_test_cd_dest_"};
+    fs::create_directories(tmp.path);
+    yuzu::test::ScopedEnv scoped_tmpdir{"TMPDIR", tmp.path.string()};
+    yuzu::agent::LocalDispatcher dispatcher;
+    yuzu::agent::StandalonePluginContext ctx("content_dist",
+                                             {{"agent.allow_loopback_destinations", "false"}});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+
+    BrotliLoopbackServer server{"x", 1};
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/p.bin";
+    const std::string zeros(64, '0');
+    std::vector<YuzuParam> params{{"url", url.c_str()}, {"filename", "dest-refused.bin"},
+                                  {"sha256", zeros.c_str()}};
+    auto result = dispatcher.run(plugin->descriptor, "stage", params);
+    CHECK(result.rc != 0);
+    CHECK(result.captured.find("error|destination_refused") != std::string::npos);
+    // The token carries no address text.
+    CHECK(result.captured.find("127.0.0.1") == std::string::npos);
+    CHECK_FALSE(fs::exists(tmp.path / "yuzu-staged" / "dest-refused.bin"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(server.served() == 0); // the refused destination was never connected to
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("content_dist plugin: stage refuses metadata, unspecified, multicast and reserved URLs "
+          "even under the loopback opt-in",
+          "[agent][content_dist][posix_actions][destination][security][8277]") {
+    auto plugin = load_content_dist_plugin();
+    REQUIRE(plugin.has_value());
+    yuzu::test::TempDir tmp{"yuzu_test_cd_dest2_"};
+    fs::create_directories(tmp.path);
+    yuzu::test::ScopedEnv scoped_tmpdir{"TMPDIR", tmp.path.string()};
+    yuzu::agent::LocalDispatcher dispatcher;
+    yuzu::agent::StandalonePluginContext ctx("content_dist",
+                                             {{"agent.allow_loopback_destinations", "true"}});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const std::string zeros(64, '0');
+    for (const char* url : {"http://169.254.169.254/latest/meta-data/", "http://0.0.0.0/x",
+                            "http://224.0.0.1/x", "http://240.0.0.1/x", "http://168.63.129.16/x",
+                            "http://100.100.100.200/x", "http://[::ffff:169.254.169.254]/x",
+                            "http://[fe80::1]/x"}) {
+        INFO(url);
+        std::vector<YuzuParam> params{{"url", url}, {"filename", "dest-md.bin"},
+                                      {"sha256", zeros.c_str()}};
+        auto result = dispatcher.run(plugin->descriptor, "stage", params);
+        CHECK(result.rc != 0);
+        CHECK(result.captured.find("error|destination_refused") != std::string::npos);
+    }
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("content_dist plugin: stage never follows a redirect and a 3xx is a failed stage",
+          "[agent][content_dist][posix_actions][destination][security][8277]") {
+    auto plugin = load_content_dist_plugin();
+    REQUIRE(plugin.has_value());
+    yuzu::test::TempDir tmp{"yuzu_test_cd_redir_"};
+    fs::create_directories(tmp.path);
+    yuzu::test::ScopedEnv scoped_tmpdir{"TMPDIR", tmp.path.string()};
+    yuzu::agent::LocalDispatcher dispatcher;
+    yuzu::agent::StandalonePluginContext ctx("content_dist",
+                                             {{"agent.allow_loopback_destinations", "true"}});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+
+    // The redirect target is a metadata address that was never judged: following it would hop past
+    // the guard. The empty 302 body hashes to the SHA-256 of the empty string, so a 3xx accepted as
+    // success would stage a "valid" empty artifact.
+    BrotliLoopbackServer server{"x", 1, "http://169.254.169.254/latest/meta-data/"};
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/p.bin";
+    const std::string empty_sha256 =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    std::vector<YuzuParam> params{{"url", url.c_str()}, {"filename", "dest-redirect.bin"},
+                                  {"sha256", empty_sha256.c_str()}};
+    auto result = dispatcher.run(plugin->descriptor, "stage", params);
+    CHECK(result.rc != 0);
+    CHECK(result.captured.find("HTTP 302") != std::string::npos);
+    CHECK_FALSE(fs::exists(tmp.path / "yuzu-staged" / "dest-redirect.bin"));
+    for (int i = 0; i < 100 && server.served() < 1; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(server.served() == 1); // only the named server was contacted
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("content_dist plugin: a refused re-stage leaves an earlier staged file of that name alone",
+          "[agent][content_dist][posix_actions][destination][security][8277]") {
+    auto plugin = load_content_dist_plugin();
+    REQUIRE(plugin.has_value());
+    yuzu::test::TempDir tmp{"yuzu_test_cd_keep_"};
+    fs::create_directories(tmp.path);
+    yuzu::test::ScopedEnv scoped_tmpdir{"TMPDIR", tmp.path.string()};
+    yuzu::agent::LocalDispatcher dispatcher;
+    yuzu::agent::StandalonePluginContext ctx("content_dist",
+                                             {{"agent.allow_loopback_destinations", "false"}});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto staged = tmp.path / "yuzu-staged" / "keep.bin";
+    fs::create_directories(staged.parent_path());
+    {
+        std::ofstream out(staged, std::ios::binary);
+        out << "verified earlier";
+    }
+    const std::string zeros(64, '0');
+    std::vector<YuzuParam> params{{"url", "http://127.0.0.1:9/p.bin"}, {"filename", "keep.bin"},
+                                  {"sha256", zeros.c_str()}};
+    auto result = dispatcher.run(plugin->descriptor, "stage", params);
+    CHECK(result.rc != 0);
+    CHECK(result.captured.find("error|destination_refused") != std::string::npos);
+    CHECK(fs::exists(staged)); // refused before anything was opened: the earlier file is untouched
+    plugin->descriptor->shutdown(ctx.get());
 }
 
 #endif // !_WIN32

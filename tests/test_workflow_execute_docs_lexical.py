@@ -36,7 +36,7 @@ DENIAL_CARRIED = re.compile(
 
 def statuses(hpp_text):
     m = re.search(r"kWorkflowZeroReachStatuses\{(.*?)\};", hpp_text, re.S)
-    return re.findall(r'"([a-z_]+)"', m.group(1)) if m else []
+    return re.findall(r'"([a-z0-9_]+)"', m.group(1)) if m else []
 
 
 def rest_block(text):

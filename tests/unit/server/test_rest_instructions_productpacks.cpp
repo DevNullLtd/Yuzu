@@ -139,7 +139,6 @@ struct IpHarness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             with_store ? product_pack_store.get() : nullptr);

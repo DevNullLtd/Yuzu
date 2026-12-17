@@ -171,7 +171,6 @@ struct ExecV1Harness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,

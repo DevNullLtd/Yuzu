@@ -20,13 +20,16 @@
  */
 
 #include "agent_decommission.hpp"
+#include "agent_registry.hpp" // classify_and_authorize_dispatch: the real chokepoint over the real registry
 #include "auth_routes.hpp"
 #include "baseline_store.hpp"
 #include "dex_app_perf_model.hpp" // the app-perf read types (slice-2)
+#include "dex_perf_model.hpp"     // kDexPerfSql: the canned SQL the perf-live read must send
 #include "dispatch_caller.hpp"    // the caller both dispatches of a two-command read must carry
 #include "dispatch_denial.hpp"    // #7114: the chokepoint refusal the live stub can return
 #include "guaranteed_state_store.hpp"
 #include "guardian_push_builder.hpp" // kKnownGuardPairs: the refusal remediation names every pair
+#include "guardian_rule_body_shape.hpp" // SG-5: the refusal texts the handlers answer with
 #include "management_group_store.hpp"
 #include "mfa_step_up.hpp"
 #include "oidc_provider.hpp"
@@ -43,12 +46,14 @@
 #include "live_outcome.hpp" // the closed outcome vocabulary the pre-seeding walks
 #include "live_model.hpp" // kMaxLiveRows: the parser bound the cap-hit test crosses
 #include "rest_api_v1.hpp"
+#include "request_credential_pin.hpp"
 #include "test_dex_perf_api_double.hpp"
 #include "test_events_table_lock.hpp"
 #include "test_forensics_tier_fixture.hpp" // #4990
 #include "test_guardian_api_double.hpp" // ADR-0031 WS-A4 (ninth family): FnGuardianApi
 #include "test_network_api_double.hpp"
 #include "test_principal_lock_gate.hpp" // yuzu::test::SqlFault: a REAL store fault for the live read degrade
+#include "test_real_capability_registry.hpp" // the production capability registry, for the echo/sql row
 #include "test_route_sink.hpp"
 #include "../test_log_capture.hpp" // LogCapture: the secondary-dispatch WARN line
 #include "live_service_ceiling.hpp" // CeilingWrite: the harness's service-ceiling seam
@@ -175,6 +180,10 @@ struct LiveOsApi final : yuzu::server::DeviceApi {
 };
 
 struct RestGsHarness {
+    // #7553: what the GuardianApi's online-agent provider answers. A test that expects an errored
+    // count names its online agents here; `presence_degraded` answers "could not read".
+    std::vector<std::string> online_agents;
+    bool presence_degraded{false};
     // The live route's device-OS lookup (see LiveOsApi): "linux" for every device unless a test says
     // otherwise.
     std::shared_ptr<LiveOsApi> live_os_api = std::make_shared<LiveOsApi>();
@@ -219,6 +228,7 @@ struct RestGsHarness {
         yuzu::server::ApprovalProvenance provenance{yuzu::server::ApprovalProvenance::None};
         yuzu::server::authz::VisibleSet exec_visible;
         int leases_held{0}; ///< the live-read leases held at the moment of the dispatch
+        std::vector<std::string> ids; ///< the exact send set the dispatch named
     };
     std::vector<LiveCall> live_calls;
     std::map<std::string, yuzu::server::detail::DispatchDenial> live_denied_by_plugin;
@@ -226,6 +236,8 @@ struct RestGsHarness {
         live_zero_reach_by_plugin;
     std::set<std::string> live_throw_plugins;
     std::string last_live_plugin, last_live_action;
+    /// The parameters of the last dispatch (the perf and procperf reads send `sql` and nothing else).
+    std::unordered_map<std::string, std::string> last_live_params;
     /// #1788: the confinement set the /live handler derived and threaded into
     /// dispatch. The per-device scoped_perm_fn gate remains this route's
     /// PRIMARY authorization; this is the second, independent check.
@@ -279,6 +291,8 @@ struct RestGsHarness {
     std::unique_ptr<AuthRoutes> auth_routes_;
 
     std::string session_user{"alice"};
+    /// The stub auth_fn holds the request to one credential, as `resolve_session` does.
+    bool pinned_auth{false};
     auth::Role session_role{auth::Role::admin};
     // Non-empty simulates a service-scoped API token session (SEC-3: the
     // fleet-wide /guaranteed-state/events branch denies these outright, since
@@ -379,6 +393,8 @@ struct RestGsHarness {
     // handed the scoped check (proves the route scopes by the right device).
     std::string scoped_deny_agent;
     std::string last_scoped_agent_id;
+    /// Every scoped-gate decision the stub made, in order, as `securable:operation:agent_id`.
+    std::vector<std::string> scoped_gate_log;
 
     // When true, a "GuaranteedState" scoped_perm_fn call delegates to the real
     // AuthRoutes::require_scoped_permission instead of the local stand-in above —
@@ -631,16 +647,17 @@ struct RestGsHarness {
         auto command_dispatch_fn =
             [this](const std::string& plugin, const std::string& action,
                    const std::vector<std::string>& ids, const std::string&,
-                   const std::unordered_map<std::string, std::string>&, const std::string&,
+                   const std::unordered_map<std::string, std::string>& params, const std::string&,
                    const yuzu::server::DispatchCaller& caller)
             -> yuzu::server::ConfinedDispatchOutcome {
             ++live_dispatches;
             last_live_plugin = plugin;
             last_live_action = action;
+            last_live_params = params;
             last_live_exec_visible = caller.exec_visible;
             live_calls.push_back({plugin, action, caller.principal, caller.principal_is_admin,
                                   caller.approval_provenance, caller.exec_visible,
-                                  static_cast<int>(live_budget.active())});
+                                  static_cast<int>(live_budget.active()), ids});
             if (live_throw_plugins.contains(plugin))
                 throw std::runtime_error("dispatch threw");
             if (const auto it = live_denied_by_plugin.find(plugin); it != live_denied_by_plugin.end())
@@ -678,7 +695,7 @@ struct RestGsHarness {
                            : RestApiV1::CommandDispatchFn{};
 
         auto auth_fn = [this](const httplib::Request&,
-                              httplib::Response&) -> std::optional<auth::Session> {
+                              httplib::Response& res) -> std::optional<auth::Session> {
             if (session_user.empty())
                 return std::nullopt;
             auth::Session s;
@@ -686,6 +703,12 @@ struct RestGsHarness {
             s.role = session_role;
             s.token_scope_service = session_token_scope_service;
             s.auth_source = session_auth_source;
+            if (pinned_auth && !yuzu::server::request_pin::admits(s)) {
+                res.status = 401;
+                res.set_content(R"({"error":{"code":401,"retry_after_ms":null}})",
+                                "application/json");
+                return std::nullopt;
+            }
             return s;
         };
 
@@ -733,6 +756,7 @@ struct RestGsHarness {
                                      const std::string& operation,
                                      const std::string& agent_id) -> bool {
             last_scoped_agent_id = agent_id;
+            scoped_gate_log.push_back(securable_type + ":" + operation + ":" + agent_id);
             if (wire_real_gs_scoped_perm_ && securable_type == "GuaranteedState")
                 return auth_routes_->require_scoped_permission(req, res, securable_type, operation,
                                                                 agent_id);
@@ -972,8 +996,13 @@ struct RestGsHarness {
         // constructor param's own doc comment (seam-bypass tripwire testing).
         std::shared_ptr<yuzu::server::GuardianApi> guardian_api_local =
             guardian_api_override ? guardian_api_override
-                                  : yuzu::server::make_local_guardian_api(store.get(),
-                                                                           baseline_store.get());
+                                  : yuzu::server::make_local_guardian_api(
+                                      store.get(), baseline_store.get(),
+                                      [this]() -> std::optional<std::vector<std::string>> {
+                                          if (presence_degraded)
+                                              return std::nullopt;
+                                          return online_agents;
+                                      });
 
         // A cookie session's write must name this site in Origin or Referer (POST /push
         // enforces it), so every request carries a same-site Host and Origin as a browser's
@@ -999,7 +1028,6 @@ struct RestGsHarness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,
@@ -1233,7 +1261,7 @@ struct RestGsHarness {
         j["enforcement_mode"] = "enforce";
         j["severity"] = "high";
         j["os_target"] = "windows";
-        j["scope_expr"] = "tag:env=prod";
+        j["scope_expr"] = "tag:env == \"prod\"";
         return j.dump();
     }
 };
@@ -1337,7 +1365,9 @@ TEST_CASE("REST gs.rules: duplicate name → 409 via kConflictPrefix",
     CHECK(res->body.find("dup-name") != std::string::npos);
 
     REQUIRE(h.audit_log.size() == 2);
-    CHECK(h.audit_log[1].result == "denied");
+    // A conflict is a refused write, not a refused input: a failure row with the fixed token.
+    CHECK(h.audit_log[1].result == "failure");
+    CHECK(h.audit_log[1].detail == "conflict");
 }
 
 TEST_CASE("REST gs.rules: create bounds version to 1..2147483647 with a denied audit",
@@ -1512,6 +1542,263 @@ TEST_CASE("REST gs.rules: PUT with malformed body → 400 + denied audit",
     CHECK(denied.target_type == "GuaranteedState");
     CHECK(denied.target_id == "r-001");
     CHECK(denied.detail.find("invalid JSON") != std::string::npos);
+}
+
+// ── SG-5: wrong-typed top-level rule fields, out-of-set values, unused fields ───────────────────
+//
+// `body.value("<k>", default)` THROWS on a present member of another JSON type. TestRouteSink calls
+// the handler directly and does not catch, so the red run of these cases is an uncaught exception
+// (in production httplib answers an empty 500); green is a 400 with exactly one `denied` row and no
+// rule written.
+
+namespace {
+
+nlohmann::json sg5_wrong_value(const std::string& field, int variant) {
+    const bool is_string = field != "enabled" && field != "spark" && field != "assertion" &&
+                           field != "remediation";
+    const bool is_bool = field == "enabled";
+    const nlohmann::json all[] = {nlohmann::json(5), nlohmann::json(nullptr), nlohmann::json(true),
+                                  nlohmann::json::array({"x"}), nlohmann::json("s"),
+                                  nlohmann::json::object({{"a", 1}})};
+    int seen = 0;
+    for (const auto& v : all) {
+        const bool right = (is_string && v.is_string()) || (is_bool && v.is_boolean()) ||
+                           (!is_string && !is_bool && v.is_object());
+        if (right)
+            continue;
+        if (seen++ == variant)
+            return v;
+    }
+    return nlohmann::json(nullptr);
+}
+
+const char* const kSg5Fields[] = {"rule_id",     "name",      "enforcement_mode", "severity",
+                                  "os_target",   "scope_expr", "scope",            "yaml_source",
+                                  "enabled",     "spark",     "assertion",        "remediation"};
+
+} // namespace
+
+TEST_CASE("REST gs.rules: create refuses every wrong-typed top-level field with a 400, one denied "
+          "row and nothing written",
+          "[pg][rest][guaranteed_state][create][sg5]") {
+    RestGsHarness h;
+    int n = 0;
+    for (const char* field : kSg5Fields) {
+        for (int variant = 0; variant < 5; ++variant) {
+            INFO(field << " variant " << variant);
+            auto body = nlohmann::json::parse(RestGsHarness::make_rule_body(
+                "r-t" + std::to_string(++n), "name-t" + std::to_string(n)));
+            body[field] = sg5_wrong_value(field, variant);
+            const auto rows_before = h.audit_log.size();
+            auto res = h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(res->body.find(std::string(field) + " must be a JSON") != std::string::npos);
+            REQUIRE(h.audit_log.size() == rows_before + 1);
+            CHECK(h.audit_log.back().action == "guaranteed_state.rule.create");
+            CHECK(h.audit_log.back().result == "denied");
+            CHECK(h.audit_log.back().detail == std::string("invalid ") + field + " type");
+        }
+    }
+    CHECK(h.store->rule_count() == 0);
+}
+
+TEST_CASE("REST gs.rules: create refuses a severity or os_target outside its set and a scope over "
+          "2048 bytes; the exact tokens and the scope alias are accepted",
+          "[pg][rest][guaranteed_state][create][sg5]") {
+    RestGsHarness h;
+    int n = 0;
+    // A parseable scope of exactly the 2048-byte bound: `tag:env == "<a...>"`.
+    const std::string edge_scope = "tag:env == \"" + std::string(2048 - 13, 'a') + "\"";
+    REQUIRE(edge_scope.size() == 2048);
+    const auto post = [&](const std::string& key, const nlohmann::json& value) {
+        auto body = nlohmann::json::parse(RestGsHarness::make_rule_body(
+            "r-v" + std::to_string(++n), "name-v" + std::to_string(n)));
+        if (key == "scope") // the alias: drop scope_expr so the alias is the effective scope
+            body.erase("scope_expr");
+        body[key] = value;
+        return h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+    };
+    for (const char* bad : {"Critical", "HIGH", "", "info", " low"}) {
+        INFO("severity=" << bad);
+        auto res = post("severity", bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("severity must be one of critical, high, medium, low") !=
+              std::string::npos);
+        CHECK(h.audit_log.back().detail == "invalid severity value");
+    }
+    for (const char* bad : {"Windows", "darwin", "all", "macOS"}) {
+        INFO("os_target=" << bad);
+        auto res = post("os_target", bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("os_target must be windows, linux, macos or empty") !=
+              std::string::npos);
+    }
+    {
+        auto res = post("scope_expr", std::string(2049, 'a'));
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("scope_expr must be at most 2048 bytes") != std::string::npos);
+        auto alias = post("scope", std::string(2049, 'a')); // the alias is bounded too
+        REQUIRE(alias);
+        CHECK(alias->status == 400);
+    }
+    CHECK(h.store->rule_count() == 0);
+    for (const char* sev : {"critical", "high", "medium", "low"}) {
+        auto res = post("severity", sev);
+        REQUIRE(res);
+        CHECK(res->status == 201);
+    }
+    for (const char* os : {"windows", "linux", "macos", ""}) {
+        auto res = post("os_target", os);
+        REQUIRE(res);
+        CHECK(res->status == 201);
+    }
+    auto edge = post("scope_expr", edge_scope);
+    REQUIRE(edge);
+    CHECK(edge->status == 201);
+    auto alias_ok = post("scope", "tag:env == \"prod\"");
+    REQUIRE(alias_ok);
+    CHECK(alias_ok->status == 201);
+}
+
+TEST_CASE("REST gs.rules: update refuses a wrong-typed field, an unused scope, a mismatched body "
+          "rule_id and an out-of-set value, each with one denied row; nothing is written",
+          "[pg][rest][guaranteed_state][update][sg5]") {
+    RestGsHarness h;
+    REQUIRE(h.sink
+                .Post("/api/v1/guaranteed-state/rules",
+                      RestGsHarness::make_rule_body("r-u", "rule-u"))
+                ->status == 201);
+    h.audit_log.clear();
+
+    const std::string edge_scope = "tag:env == \"" + std::string(2048 - 13, 'a') + "\"";
+    const auto put = [&](const nlohmann::json& body) {
+        const auto before = h.audit_log.size();
+        auto res = h.sink.Put("/api/v1/guaranteed-state/rules/r-u", body.dump());
+        REQUIRE(res);
+        const auto rows = h.audit_log.size() - before;
+        return std::pair{std::move(res), rows};
+    };
+
+    SECTION("every wrong-typed top-level field") {
+        for (const char* field : kSg5Fields) {
+            if (std::string(field) == "scope")
+                continue; // refused as an unused field below
+            for (int variant = 0; variant < 5; ++variant) {
+                INFO(field << " variant " << variant);
+                auto [res, rows] = put({{field, sg5_wrong_value(field, variant)}});
+                CHECK(res->status == 400);
+                CHECK(rows == 1);
+                CHECK(h.audit_log.back().action == "guaranteed_state.rule.update");
+                CHECK(h.audit_log.back().result == "denied");
+                CHECK(h.audit_log.back().target_id == "r-u");
+                CHECK(h.audit_log.back().detail == std::string("invalid ") + field + " type");
+            }
+        }
+    }
+    SECTION("a present scope of any type is refused; scope_expr is the field") {
+        for (const nlohmann::json& v :
+             {nlohmann::json("tag:x=y"), nlohmann::json(""), nlohmann::json(5)}) {
+            auto [res, rows] = put({{"scope", v}});
+            CHECK(res->status == 400);
+            CHECK(rows == 1);
+        }
+        auto [res, rows] = put({{"scope", "tag:x=y"}});
+        CHECK(res->body.find("scope is not accepted here; use scope_expr") != std::string::npos);
+    }
+    SECTION("a body rule_id that names another rule is refused; the same id or none is accepted") {
+        auto [bad, rows] = put({{"rule_id", "another-rule"}});
+        CHECK(bad->status == 400);
+        CHECK(rows == 1);
+        CHECK(bad->body.find("rule_id in the body must match the URL, or be omitted") !=
+              std::string::npos);
+        auto [same, r2] = put({{"rule_id", "r-u"}, {"severity", "low"}});
+        CHECK(same->status == 200);
+        auto [none, r3] = put({{"severity", "medium"}});
+        CHECK(none->status == 200);
+    }
+    SECTION("severity, os_target and scope_expr values") {
+        auto [s, r1] = put({{"severity", "Critical"}});
+        CHECK(s->status == 400);
+        auto [o, r2] = put({{"os_target", "darwin"}});
+        CHECK(o->status == 400);
+        auto [e, r3] = put({{"scope_expr", std::string(2049, 'a')}});
+        CHECK(e->status == 400);
+        CHECK(r1 == 1);
+        CHECK(r2 == 1);
+        CHECK(r3 == 1);
+        auto [ok, r4] = put({{"scope_expr", edge_scope}, {"os_target", "macos"}});
+        CHECK(ok->status == 200);
+    }
+    auto stored = h.store->get_rule("r-u");
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->has_value());
+    // The refusals wrote nothing: only the accepted calls of the sections that ran may have bumped it.
+    CHECK((*stored)->name == "rule-u");
+}
+
+TEST_CASE("REST gs.rules: a stored rule holding a legacy severity or os_target stays editable by an "
+          "update that omits the field",
+          "[pg][rest][guaranteed_state][update][sg5]") {
+    RestGsHarness h;
+    REQUIRE(h.sink
+                .Post("/api/v1/guaranteed-state/rules",
+                      RestGsHarness::make_rule_body("r-legacy", "rule-legacy"))
+                ->status == 201);
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.gs_db_pg->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        auto r = yuzu::server::pg::exec_params(
+            conn.get(),
+            "UPDATE guaranteed_state_store.guaranteed_state_rules SET severity = 'Critical', "
+            "os_target = 'Windows' WHERE rule_id = 'r-legacy'",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    auto res = h.sink.Put("/api/v1/guaranteed-state/rules/r-legacy", R"({"enabled":false})");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto stored = h.store->get_rule("r-legacy");
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->has_value());
+    CHECK((*stored)->severity == "Critical"); // the legacy value is kept
+    CHECK((*stored)->os_target == "Windows");
+    CHECK((*stored)->enabled == false);
+}
+
+TEST_CASE("REST gs.rules: a stored legacy severity sent back unchanged is accepted, a different bad "
+          "one is refused",
+          "[pg][rest][guaranteed_state][update][sg5]") {
+    RestGsHarness h;
+    REQUIRE(h.sink
+                .Post("/api/v1/guaranteed-state/rules",
+                      RestGsHarness::make_rule_body("r-echo", "rule-echo"))
+                ->status == 201);
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.gs_db_pg->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        auto r = yuzu::server::pg::exec_params(
+            conn.get(),
+            "UPDATE guaranteed_state_store.guaranteed_state_rules SET severity = 'Critical' "
+            "WHERE rule_id = 'r-echo'",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    auto same = h.sink.Put("/api/v1/guaranteed-state/rules/r-echo",
+                           R"({"severity":"Critical","enabled":false})");
+    REQUIRE(same);
+    CHECK(same->status == 200);
+    auto other = h.sink.Put("/api/v1/guaranteed-state/rules/r-echo", R"({"severity":"Urgent"})");
+    REQUIRE(other);
+    CHECK(other->status == 400);
+    CHECK(other->body.find("correct severity and re-send") != std::string::npos);
+    auto stored = h.store->get_rule("r-echo");
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->has_value());
+    CHECK((*stored)->severity == "Critical");
 }
 
 TEST_CASE("REST gs.rules: delete unknown id → 404 + denied audit",
@@ -3631,6 +3918,7 @@ TEST_CASE("REST gs.status: errored_rules is real, census-derived and DISTINCT-ru
     // stay the documented placeholder 0. Rules seeded first — errored_rules is
     // intersected against the live catalogue (adversarial-review finding).
     RestGsHarness h;
+    h.online_agents = {"WS-1", "WS-2"}; // #7553: errored_rules counts online agents
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
                 ->status == 201);
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r2", "rule-2"))
@@ -3660,6 +3948,7 @@ TEST_CASE("REST gs.status: an event for a rule that does not exist adds no censu
     // live rule only); the live-catalogue intersection in the route remains as
     // defense in depth.
     RestGsHarness h;
+    h.online_agents = {"WS-1"}; // #7553: errored_rules counts online agents
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r-live", "live"))
                 ->status == 201);
     h.seed_status("e1", "WS-1", "r-live", "guard.unhealthy", "2026-06-20T10:00:00Z");
@@ -3683,6 +3972,7 @@ TEST_CASE("REST gs.status: with the foreign key removed, an errored census row f
     // census row can be arranged and that intersection observed; with the key in place the
     // test above cannot reach it.
     RestGsHarness h;
+    h.online_agents = {"WS-1"}; // #7553: errored_rules counts online agents
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r-live", "live"))
                 ->status == 201);
     h.seed_status("e1", "WS-1", "r-live", "guard.unhealthy", "2026-06-20T10:00:00Z");
@@ -3771,6 +4061,7 @@ TEST_CASE("REST gs.status: an elevated session is admitted unfiltered without an
           "(SEC-7 regression pinned at the route surface where it shipped)",
           "[pg][rest][guaranteed_state][status][adr0017]") {
     RestGsHarness h;
+    h.online_agents = {"WS-1"}; // #7553: errored_rules counts online agents
     h.rbac_.set_rbac_enabled(true); // enforcement in effect; no roles/grants created
     h.session_user = "elevated_user";
 
@@ -3791,6 +4082,7 @@ TEST_CASE("REST gs.status: a global GuaranteedState:Read grant sees the unfilter
           "(AdmitAll)",
           "[pg][rest][guaranteed_state][status][adr0017]") {
     RestGsHarness h;
+    h.online_agents = {"WS-1", "WS-2"}; // #7553: errored_rules counts online agents
     h.rbac_.set_rbac_enabled(true);
     REQUIRE(h.rbac_.create_role({"GsReader", "", false, 0}).has_value());
     REQUIRE(h.rbac_.set_permission({"GsReader", "GuaranteedState", "Read", "allow"}).has_value());
@@ -3819,6 +4111,7 @@ TEST_CASE("REST gs.status: a management-group-confined grant scopes errored_rule
           "authorize_list_read was ever reached)",
           "[pg][rest][guaranteed_state][status][adr0017]") {
     RestGsHarness h;
+    h.online_agents = {"WS-1", "WS-2"}; // #7553: errored_rules counts online agents
     h.rbac_.set_rbac_enabled(true);
     REQUIRE(h.rbac_.create_role({"GsReader", "", false, 0}).has_value());
     REQUIRE(h.rbac_.set_permission({"GsReader", "GuaranteedState", "Read", "allow"}).has_value());
@@ -3870,6 +4163,7 @@ TEST_CASE("REST gs.status: AdmitScoped with zero visible agents contributes noth
     // no agents.
     REQUIRE(h.mgmt_.assign_role({*gid, "user", "dana", "GsReader"}).has_value());
     h.session_user = "dana";
+    h.online_agents = {"WS-1"}; // online, so only confinement can give 0
 
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
                 ->status == 201);
@@ -3882,6 +4176,7 @@ TEST_CASE("REST gs.status: AdmitScoped with zero visible agents contributes noth
     CHECK(res->status == 200);
     auto j = nlohmann::json::parse(res->body);
     CHECK(j["data"]["errored_rules"].get<int>() == 0);
+    CHECK(j["data"]["offline_errored_rules"].get<int>() == 0);
     CHECK(j["data"]["total_rules"].get<int>() == 1); // unaffected - global catalogue size
 }
 
@@ -3927,6 +4222,7 @@ TEST_CASE("REST gs.status: a guard.errored lifecycle event counts as an errored 
     // guard.errored (the #2818 spark subscription-death detach) must reach errored_rules
     // on both the fleet and the per-agent status routes, exactly like guard.unhealthy.
     RestGsHarness h;
+    h.online_agents = {"WS-1"}; // #7553: errored_rules counts online agents
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
                 ->status == 201);
     h.seed_status("e1", "WS-1", "r1", "guard.errored", "2026-06-20T10:00:00Z");
@@ -4188,6 +4484,51 @@ TEST_CASE("REST gs.rules: PUT re-authors structured spec (no silent drop)",
     CHECK(spec["remediation"]["params"]["mode"].get<std::string>() == "bounded");
     CHECK(spec["remediation"]["params"]["max_attempts"].get<std::string>() == "2");
     CHECK((*stored)->version == 2);
+}
+
+// #10159. A structured body re-authors the Guard, so it is re-checked; a metadata-only body keeps
+// the stored spec, so a rule stored by an older build can still be edited.
+TEST_CASE("REST gs.rules: unwritable DWORD expected is refused on create and re-authoring, a stored "
+          "one stays editable",
+          "[pg][rest][guaranteed_state][crud][validation]") {
+    RestGsHarness h;
+    auto body = [](const std::string& id, const std::string& expected) {
+        auto j = nlohmann::json::parse(make_structured_body(id, id + "-guard", "enforce", {{"mode", "persist"}}));
+        j["assertion"]["params"]["expected"] = expected;
+        return j.dump();
+    };
+
+    auto refused = h.sink.Post("/api/v1/guaranteed-state/rules", body("r-hex", "0x10"));
+    REQUIRE(refused);
+    CHECK(refused->status == 400);
+    CHECK(refused->body.find("assertion.params.expected") != std::string::npos);
+    auto none = h.store->get_rule("r-hex");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", body("r-dec", "16"))->status == 201);
+    auto upd = h.sink.Put("/api/v1/guaranteed-state/rules/r-dec", body("r-dec", "0x10"));
+    REQUIRE(upd);
+    CHECK(upd->status == 400);
+    auto kept = h.store->get_rule("r-dec");
+    REQUIRE(kept.has_value());
+    REQUIRE(kept->has_value());
+    CHECK((*kept)->version == 1);
+
+    GuaranteedStateRuleRow row;
+    row.rule_id = "r-old";
+    row.name = "old-guard";
+    row.yaml_source = "name: example\n";
+    row.enforcement_mode = "audit";
+    row.severity = "high";
+    row.spec_json =
+        R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equals",)"
+        R"("params":{"value_type":"REG_DWORD","expected":"0x10"}}})";
+    REQUIRE(h.store->create_rule(row).has_value());
+    auto meta = h.sink.Put("/api/v1/guaranteed-state/rules/r-old",
+                           nlohmann::json{{"name", "old-guard-renamed"}}.dump());
+    REQUIRE(meta);
+    CHECK(meta->status == 200);
 }
 
 TEST_CASE("REST gs.rules: PUT with an incomplete structured body → 400 (not silently dropped)",
@@ -5690,6 +6031,13 @@ double rest_live_count(RestGsHarness& h, const std::string& kind, const std::str
                  {{"surface", "rest"}, {"kind", kind}, {"outcome", outcome}})
         .value();
 }
+
+// #9221: the ceiling-no-verdict counter of one surface (the REST route counts under `rest`).
+double ceiling_no_verdict_count(RestGsHarness& h, const std::string& surface) {
+    return h.metrics
+        .counter("yuzu_server_live_ceiling_no_verdict_total", {{"surface", surface}})
+        .value();
+}
 } // namespace
 
 // ── #1788 per-device dispatch confinement on /live ───────────────────────
@@ -6577,6 +6925,32 @@ TEST_CASE("REST dex/devices/{id}/live: every {surface, kind, outcome} series and
             }
     CHECK(text.find("\nyuzu_server_live_in_flight 0") != std::string::npos);
     CHECK(text.find("yuzu_server_live_inflight") == std::string::npos); // the old name is gone
+    // #9221: the two live-card counters, every closed-set label value at 0 and nothing else.
+    const auto series_count = [&](const std::string& name) {
+        std::size_t n = 0;
+        for (std::size_t at = text.find("\n" + name + "{"); at != std::string::npos;
+             at = text.find("\n" + name + "{", at + 1))
+            ++n;
+        return n;
+    };
+    CHECK(series_count("yuzu_server_live_ceiling_no_verdict_total") == 3);
+    for (const char* surface : {"dashboard", "rest", "mcp"})
+        CHECK(text.find(std::string("yuzu_server_live_ceiling_no_verdict_total{surface=\"") +
+                        surface + "\"} 0\n") != std::string::npos);
+    CHECK(series_count("yuzu_server_live_result_record_lookup_degraded_total") == 4);
+    for (const char* reason : {"pool_exhausted", "query_failed", "tracker_unavailable", "other"})
+        CHECK(text.find(std::string("yuzu_server_live_result_record_lookup_degraded_total{reason=\"") +
+                        reason + "\"} 0\n") != std::string::npos);
+    // #9163: the second degraded-record counter (the Echo tree / hardware CI polls), every
+    // {surface, reason} of its closed sets at 0 and nothing else.
+    CHECK(series_count("yuzu_server_poll_record_lookup_degraded_total") ==
+          yuzu::server::live::kPollRecordDegradeSurfaces.size() *
+              yuzu::server::live::kRecordLookupDegradeReasons.size());
+    for (const auto surface : yuzu::server::live::kPollRecordDegradeSurfaces)
+        for (const auto reason : yuzu::server::live::kRecordLookupDegradeReasons)
+            CHECK(text.find("yuzu_server_poll_record_lookup_degraded_total{surface=\"" +
+                            std::string(surface) + "\",reason=\"" + std::string(reason) +
+                            "\"} 0\n") != std::string::npos);
 }
 
 // ── #1549 review hardening: audit-on-open fail-closed, A4 denials, headers ──
@@ -7327,10 +7701,14 @@ TEST_CASE("REST dex/devices/{id}/live: a credential that resolves to a different
     // (newline, `=`, space) is tokenised by `audit_token` so it cannot forge a field or a line.
     const std::vector<std::pair<std::string, std::string>> seconds = {
         {"mallory", "mallory"}, {"evil\nx=y z", "evil_x_y_z"}};
+    // Pinned: the second account is refused by the request pin instead of resolving.
+    const bool pinned = GENERATE(false, true);
+    INFO("request pin: " << pinned);
     for (const auto& [second, token] : seconds) {
     INFO("second principal: " << token);
     RestGsHarness h(true, true, true, true, &pool);
     h.session_user = "alice";
+    h.pinned_auth = pinned;
     h.on_audit = [&](const std::string& result) {
         if (result == "requested")
             h.session_user = second; // the next authentication yields someone else
@@ -7698,6 +8076,35 @@ TEST_CASE("REST dex/devices/{id}/live: a device text cut inside a multi-byte cha
         REQUIRE_FALSE(j.is_discarded());
         CHECK(j["error"]["message"].get<std::string>() ==
               "device reported an error: " + std::string(199, 'a'));
+    }
+    // The generic route cleans the device text exactly as the DEX twins do: C0 controls and the
+    // bidi override are dropped, not just made valid UTF-8.
+    SECTION("a failure row's error_detail carries no control or direction characters") {
+        RestGsHarness h(true, true, true, true, &pool);
+        StoredResponse r;
+        r.instruction_id = "os_info-live";
+        r.agent_id = "WS-1";
+        r.status = kStatusFatal;
+        r.error_detail = "bad\x1b[0m \xe2\x80\xae" "text";
+        h.resp_store->store(r);
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=uptime", "");
+        REQUIRE(res);
+        CHECK(res->status == 502);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"] == "device query failed: bad[0m text");
+    }
+    SECTION("an error| output line carries no control or direction characters") {
+        RestGsHarness h(true, true, true, true, &pool);
+        StoredResponse r;
+        r.instruction_id = "os_info-live";
+        r.agent_id = "WS-1";
+        r.status = kStatusSuccess;
+        r.output = "error|bad\x1b[0m \xe2\x80\xae" "text";
+        h.resp_store->store(r);
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=uptime", "");
+        REQUIRE(res);
+        CHECK(res->status == 502);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"] ==
+              "device reported an error: bad[0m text");
     }
 }
 
@@ -10507,7 +10914,7 @@ TEST_CASE("REST gs.device-compliance and all-guards: a pair that gains a census 
     REQUIRE(g["guards"].size() == 1);
 }
 
-TEST_CASE("REST gs.rules: a store fault on delete answers 404 but is audited as failure (#5690)",
+TEST_CASE("REST gs.rules: a store fault on delete answers 503 and is audited as failure (#5690, #8952)",
           "[pg][rest][guaranteed_state][ordering]") {
     RestGsHarness h;
     h.seed_rule("r1", "rule-1");
@@ -10528,7 +10935,8 @@ TEST_CASE("REST gs.rules: a store fault on delete answers 404 but is audited as 
     }
     auto del = h.sink.Delete("/api/v1/guaranteed-state/rules/r1");
     REQUIRE(del);
-    CHECK(del->status == 404); // documented: any delete failure answers 404
+    CHECK(del->status == 503); // a store fault is retryable, not "not found"
+    CHECK(del->body.find("retry_after_ms") != std::string::npos);
     REQUIRE(h.audit_log.size() == 1);
     CHECK(h.audit_log[0].result == "failure");
 }
@@ -10543,6 +10951,7 @@ TEST_CASE("REST gs.status: a decommission erases the device's census and pending
           "a re-registered device starts clean (#5675)",
           "[pg][rest][guaranteed_state][decommission]") {
     RestGsHarness h;
+    h.online_agents = {"WS-1", "WS-2"}; // #7553: errored_rules counts online agents
     h.seed_rule("r1", "rule-1");
     h.seed_rule("r2", "rule-2");
     h.seed_rule("r3", "rule-3");
@@ -11901,6 +12310,10 @@ TEST_CASE("REST dex/devices/{id}/live: an unwired ceiling function is a non-retr
         CHECK_FALSE(has_live_row(*h, "uptime")); // the refusal precedes the `requested` row
         CHECK(rest_live_count(*h, "uptime", "not_configured") == 1.0);
         CHECK(rest_live_count(*h, "uptime", "gate_unreadable") == 0.0);
+        // #9221: the same refusal is counted once as a ceiling no-verdict, on the REST surface only.
+        CHECK(ceiling_no_verdict_count(*h, "rest") == 1.0);
+        CHECK(ceiling_no_verdict_count(*h, "dashboard") == 0.0);
+        CHECK(ceiling_no_verdict_count(*h, "mcp") == 0.0);
         CHECK(lease_returned(*h));
     }
     SECTION("control: a session that is not service-scoped never reaches the ceiling, wired or not") {
@@ -11911,6 +12324,7 @@ TEST_CASE("REST dex/devices/{id}/live: an unwired ceiling function is a non-retr
         REQUIRE(res);
         CHECK(res->status == 200);
         CHECK(h->live_dispatches == 1);
+        CHECK(ceiling_no_verdict_count(*h, "rest") == 0.0);
     }
     SECTION("no authenticator: whether the caller is service-scoped cannot be known, so the read is refused, not run without the ceiling") {
         PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -11924,6 +12338,8 @@ TEST_CASE("REST dex/devices/{id}/live: an unwired ceiling function is a non-retr
         CHECK(h->audit_log.empty());
         CHECK(h->ceiling_calls.empty());
         CHECK(rest_live_count(*h, "uptime", "not_configured") == 1.0);
+        // An unwired authenticator is also `not_configured`, but it is not a ceiling no-verdict.
+        CHECK(ceiling_no_verdict_count(*h, "rest") == 0.0);
         CHECK(lease_returned(*h));
     }
 }
@@ -12023,4 +12439,2243 @@ TEST_CASE("REST dex/devices/{id}/live: with RBAC off a service-scoped token is r
         CHECK(h.ceiling_calls.empty()); // refused before the kind's pairs were ever asked about
         CHECK_FALSE(has_live_row(h, kind));
     }
+}
+
+// ── G8-ch-3: a Guardian rule write whose success row cannot be stored is surfaced, not hidden ──
+//
+// The rule is stored (or changed, or removed) before its success row is written, so the answer
+// keeps its 2xx; what changes is that the response says the row is missing: the
+// `Sec-Audit-Failed: true` header and `audit_persisted:false` in the body (the MCP twin's shape).
+// With the row stored, neither appears.
+TEST_CASE("REST gs.rules: create, update and delete surface a success row that cannot be stored",
+          "[pg][rest][guaranteed_state][audit][g8ch3]") {
+    RestGsHarness h;
+
+    // Control: the audit store works, so no header and no body field.
+    {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules",
+                               RestGsHarness::make_rule_body("g8ch3-ok", "ok"));
+        REQUIRE(res);
+        CHECK(res->status == 201);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+        CHECK_FALSE(nlohmann::json::parse(res->body)["data"].contains("audit_persisted"));
+    }
+
+    h.audit_succeeds = false; // every audit write now reports "not stored"
+
+    {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules",
+                               RestGsHarness::make_rule_body("g8ch3-a", "a"));
+        REQUIRE(res);
+        CHECK(res->status == 201); // the rule exists: the answer is not turned into an error
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["data"]["rule_id"] == "g8ch3-a");
+        CHECK(body["data"]["audit_persisted"] == false);
+        auto stored = h.store->get_rule("g8ch3-a");
+        REQUIRE(stored.has_value());
+        CHECK(stored->has_value());
+    }
+    {
+        auto res = h.sink.Put("/api/v1/guaranteed-state/rules/g8ch3-a",
+                              R"({"name": "a-renamed"})", "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["data"]["updated"] == true);
+        CHECK(body["data"]["audit_persisted"] == false);
+        auto stored = h.store->get_rule("g8ch3-a");
+        REQUIRE(stored.has_value());
+        REQUIRE(stored->has_value());
+        CHECK((*stored)->name == "a-renamed");
+    }
+    {
+        auto res = h.sink.Delete("/api/v1/guaranteed-state/rules/g8ch3-a");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["data"]["deleted"] == true);
+        CHECK(body["data"]["audit_persisted"] == false);
+        auto stored = h.store->get_rule("g8ch3-a");
+        REQUIRE(stored.has_value());
+        CHECK_FALSE(stored->has_value());
+    }
+}
+
+// G8-ch-3 follow-up (G8 governance, 2026-12-09): the same helper now covers the `denied` and
+// `failure` rows of the three routes, update and delete have their own control, and a throwing
+// audit hook is answered like a lost row instead of escaping after the change was made.
+TEST_CASE("REST gs.rules: a refusal row, and a throwing audit hook, are surfaced like a lost row",
+          "[pg][rest][guaranteed_state][audit][g8ch3]") {
+    RestGsHarness h;
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules",
+                        RestGsHarness::make_rule_body("g8ch3-b", "b"))
+                ->status == 201);
+
+    // Control for update: the audit store works, so no header and no field.
+    {
+        auto res = h.sink.Put("/api/v1/guaranteed-state/rules/g8ch3-b", R"({"name": "b1"})",
+                              "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+        CHECK_FALSE(nlohmann::json::parse(res->body)["data"].contains("audit_persisted"));
+    }
+
+    h.audit_succeeds = false;
+    {
+        // A duplicate create is refused (409); its refusal row cannot be stored either.
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules",
+                               RestGsHarness::make_rule_body("g8ch3-b", "dup"));
+        REQUIRE(res);
+        CHECK(res->status == 409);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    {
+        // A delete of an absent rule is refused (404); the same holds for its refusal row.
+        auto res = h.sink.Delete("/api/v1/guaranteed-state/rules/g8ch3-absent");
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+
+    // A throwing audit hook: the change stands and is answered with the lost-row shape.
+    h.audit_succeeds = true;
+    h.audit_throws = true;
+    {
+        auto res = h.sink.Delete("/api/v1/guaranteed-state/rules/g8ch3-b");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["data"]["deleted"] == true);
+        CHECK(body["data"]["audit_persisted"] == false);
+        auto stored = h.store->get_rule("g8ch3-b");
+        REQUIRE(stored.has_value());
+        CHECK_FALSE(stored->has_value());
+    }
+}
+
+TEST_CASE("REST gs.rules: the create body-check, version and rule-id refusals name the rule by an id "
+          "capped at 256 bytes",
+          "[pg][rest][guaranteed_state][create][validation][sg5]") {
+    RestGsHarness h;
+    const std::string huge(5000, 'x');
+    const std::size_t cap = 256;
+    // Three refusal sites of the create handler are reached here: the body-shape check
+    // (check_rule_body, rest_api_v1.cpp ~19404; reached twice, by a bad severity and by an
+    // unparseable scope_expr), the version bound (~19442) and the invalid-rule_id check (~19505;
+    // the last body is otherwise valid, so only its over-long id fails). The enforcement_mode
+    // site (~19463) and the derive_rule_spec site (~19481) are covered by the two cases after
+    // the sg5g helpers below.
+    auto body = [&](const char* key, nlohmann::json value) {
+        auto j = nlohmann::json::parse(RestGsHarness::make_rule_body(huge, "n"));
+        j[key] = std::move(value);
+        return j.dump();
+    };
+    for (const std::string& b : {body("severity", "nope"), body("version", "x"),
+                                 body("scope_expr", "(("), RestGsHarness::make_rule_body(huge, "n")}) {
+        const auto before = h.audit_log.size();
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", b);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        REQUIRE(h.audit_log.size() == before + 1);
+        CHECK(h.audit_log.back().result == "denied");
+        CHECK(h.audit_log.back().target_id.size() <= cap);
+        CHECK(h.audit_log.back().target_id.rfind("xxx", 0) == 0);
+    }
+    // Nothing was stored.
+    auto rules = h.store->list_rules();
+    REQUIRE(rules.has_value());
+    CHECK(rules->empty());
+}
+
+// ── SG-5: the new Guardian authoring refusals through the REST handlers ─────────────────────
+//
+// An unparseable or unresolvable scope_expr (and scope alias), a name over 256 bytes, a
+// yaml_source over 65536 bytes, an unpublished spark or assertion type, a pair that cannot be
+// armed together and a derived spec over 65536 bytes are each ONE 400 with the exact fixed text,
+// ONE `denied` row whose detail is the closed literal (the body check) or the refusal message
+// (derive_rule_spec), and nothing stored. One violation per case, plus accepted twins.
+
+namespace {
+
+nlohmann::json sg5g_structured_body(const std::string& rule_id, const std::string& name) {
+    // The body the resilience tests call good_body("file-exists"), in audit mode (a structured
+    // enforce body is held to the dangerous-key denylist, which is not what these cases exercise).
+    return {{"rule_id", rule_id},
+            {"name", name},
+            {"enforcement_mode", "audit"},
+            {"spark", {{"type", "file-change"}, {"params", nlohmann::json::object()}}},
+            {"assertion",
+             {{"type", "file-exists"}, {"params", {{"path", "/etc/x"}, {"expected", "present"}}}}},
+            {"remediation", {{"type", "alert-only"}, {"params", nlohmann::json::object()}}}};
+}
+
+struct Sg5gCase {
+    const char* label;
+    std::function<void(nlohmann::json&)> mutate;
+    std::string message; // the 400's error.message, exactly
+    std::string detail;  // the denied row's detail, exactly
+};
+
+const char* const kSg5gSpecTooBigText =
+    "the structured spark, assertion and remediation blocks are too large: the compact spec and its generated yaml_source may each be at most 65536 bytes";
+
+// Every refusal that applies to BOTH create and update (the scope alias is create-only).
+std::vector<Sg5gCase> sg5g_shared_cases() {
+    namespace g = yuzu::server::guardian;
+    return {
+        {"unparseable scope_expr", [](auto& b) { b["scope_expr"] = "(("; },
+         std::string(g::kRuleScopeExprInvalidText), "invalid scope_expr value"},
+        {"unresolvable scope_expr attribute",
+         [](auto& b) { b["scope_expr"] = "ostyp != \"windows\""; },
+         std::string(g::kRuleScopeExprInvalidText), "invalid scope_expr value"},
+        {"unresolvable ostype value", [](auto& b) { b["scope_expr"] = "ostype == \"plan9\""; },
+         std::string(g::kRuleScopeExprInvalidText), "invalid scope_expr value"},
+        {"scope_expr over 2048 bytes", [](auto& b) { b["scope_expr"] = std::string(2049, 'a'); },
+         std::string(g::kRuleScopeExprText), "invalid scope_expr value"},
+        {"name over 256 bytes", [](auto& b) { b["name"] = std::string(257, 'n'); },
+         std::string(g::kRuleNameText), "invalid name value"},
+        {"yaml_source over 65536 bytes",
+         [](auto& b) { b["yaml_source"] = std::string(65537, 'y'); },
+         std::string(g::kRuleYamlSourceText), "invalid yaml_source value"},
+        {"unpublished spark type", [](auto& b) { b["spark"]["type"] = "registry-changed"; },
+         "unsupported spark type", "unsupported spark type"},
+        {"unpublished assertion type", [](auto& b) { b["assertion"]["type"] = "file-existz"; },
+         "unsupported assertion type", "unsupported assertion type"},
+        {"a pair that cannot be armed together",
+         [](auto& b) { b["spark"]["type"] = "registry-change"; },
+         "this spark type and assertion type cannot be armed together",
+         "this spark type and assertion type cannot be armed together"},
+        {"derived spec over 65536 bytes",
+         [](auto& b) { b["spark"]["params"] = {{"note", std::string(65536, 'a')}}; },
+         kSg5gSpecTooBigText, kSg5gSpecTooBigText},
+    };
+}
+
+std::string sg5g_error_message(const std::string& body) {
+    const auto j = nlohmann::json::parse(body, nullptr, false);
+    if (j.is_discarded() || !j.contains("error") || !j["error"].contains("message"))
+        return {};
+    return j["error"]["message"].get<std::string>();
+}
+
+} // namespace
+
+TEST_CASE("REST gs.rules: create answers each new authoring refusal with its fixed text, one "
+          "denied row and nothing stored; the same body at the edge is accepted",
+          "[pg][rest][guaranteed_state][create][sg5]") {
+    RestGsHarness h;
+    int n = 0;
+    auto cases = sg5g_shared_cases();
+    // Create only: the `scope` alias is held to the same resolvability rule.
+    cases.push_back({"unparseable scope alias",
+                     [](auto& b) {
+                         b["scope"] = "((";
+                         b.erase("scope_expr");
+                     },
+                     std::string(yuzu::server::guardian::kRuleScopeExprInvalidText),
+                     "invalid scope_expr value"});
+
+    for (const auto& c : cases) {
+        INFO(c.label);
+        const std::string rid = "sg5g-c" + std::to_string(++n);
+        auto body = sg5g_structured_body(rid, "name-" + rid);
+        c.mutate(body);
+        const auto rows_before = h.audit_log.size();
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(sg5g_error_message(res->body) == c.message);
+        REQUIRE(h.audit_log.size() == rows_before + 1);
+        CHECK(h.audit_log.back().action == "guaranteed_state.rule.create");
+        CHECK(h.audit_log.back().result == "denied");
+        CHECK(h.audit_log.back().target_id == rid);
+        CHECK(h.audit_log.back().detail == c.detail);
+    }
+    const auto count = h.store->rule_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 0);
+
+    // Accepted twins: the unmodified body, each bound at its edge, a resolvable scope.
+    const auto accepted = [&](const char* label,
+                              const std::function<void(nlohmann::json&)>& mutate) {
+        INFO(label);
+        const std::string rid = "sg5g-ok" + std::to_string(++n);
+        auto body = sg5g_structured_body(rid, "name-" + rid);
+        mutate(body);
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 201);
+    };
+    accepted("unmodified", [](auto&) {});
+    accepted("name of 256 bytes", [](auto& b) { b["name"] = std::string(256, 'n'); });
+    accepted("resolvable scope_expr", [](auto& b) { b["scope_expr"] = "ostype != \"windows\""; });
+    accepted("resolvable scope alias", [](auto& b) { b["scope"] = "tag:env == \"prod\""; });
+    const auto after = h.store->rule_count_checked();
+    REQUIRE(after.has_value());
+    CHECK(*after == 4);
+}
+
+// The audit target of a create refusal is the caller's rule_id cut to its first 256 bytes
+// (rest_api_v1.cpp: `audit_rid`, built from guardian::kRuleAuditTargetMaxBytes before the
+// enforcement_mode check). The older case above reaches the body-check, version and rule-id sites;
+// these two reach the enforcement_mode refusal and the derive_rule_spec refusal, which it does not.
+TEST_CASE("REST gs.rules: the enforcement_mode and derive_rule_spec create refusals name a "
+          "5000-byte rule id by its first 256 bytes",
+          "[pg][rest][guaranteed_state][create][sg5]") {
+    RestGsHarness h;
+    const std::string huge(5000, 'x');
+    const std::string capped = std::string(255, 'x') + "~"; // capped_audit_target of a 5000-byte id
+    REQUIRE(huge.size() > capped.size());
+
+    SECTION("enforcement_mode outside enforce|audit") {
+        auto body = nlohmann::json::parse(RestGsHarness::make_rule_body(huge, "n-em"));
+        body["enforcement_mode"] = "bogus";
+        const auto rows_before = h.audit_log.size();
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(sg5g_error_message(res->body) == "enforcement_mode must be 'enforce' or 'audit'");
+        REQUIRE(h.audit_log.size() == rows_before + 1);
+        CHECK(h.audit_log.back().action == "guaranteed_state.rule.create");
+        CHECK(h.audit_log.back().result == "denied");
+        CHECK(h.audit_log.back().detail == "invalid enforcement_mode");
+        CHECK(h.audit_log.back().target_id == capped);
+        // Accepted twin: the one valid mode a step away, with an id inside the bound.
+        auto twin = nlohmann::json::parse(RestGsHarness::make_rule_body("sg5g-em-ok", "n-em-ok"));
+        twin["enforcement_mode"] = "audit";
+        auto ok = h.sink.Post("/api/v1/guaranteed-state/rules", twin.dump());
+        REQUIRE(ok);
+        CHECK(ok->status == 201);
+    }
+
+    SECTION("a spark and assertion type that cannot be armed together") {
+        auto body = sg5g_structured_body(huge, "n-pair");
+        body["spark"]["type"] = "registry-change"; // file-exists does not arm with it
+        const auto rows_before = h.audit_log.size();
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const std::string pair_text = "this spark type and assertion type cannot be armed together";
+        CHECK(sg5g_error_message(res->body) == pair_text);
+        REQUIRE(h.audit_log.size() == rows_before + 1);
+        CHECK(h.audit_log.back().action == "guaranteed_state.rule.create");
+        CHECK(h.audit_log.back().result == "denied");
+        CHECK(h.audit_log.back().detail == pair_text);
+        CHECK(h.audit_log.back().target_id == capped);
+        // Accepted twin of the pair: the same body with the pair restored passes derive_rule_spec,
+        // so the next refusal is the rule-id check (a 5000-byte id), with a different detail and
+        // the same capped target. That separates this site from the id-check site.
+        auto fixed = sg5g_structured_body(huge, "n-pair");
+        const auto rows_mid = h.audit_log.size();
+        auto res2 = h.sink.Post("/api/v1/guaranteed-state/rules", fixed.dump());
+        REQUIRE(res2);
+        CHECK(res2->status == 400);
+        REQUIRE(h.audit_log.size() == rows_mid + 1);
+        CHECK(h.audit_log.back().detail == "invalid rule_id, missing name, or missing yaml_source");
+        CHECK(h.audit_log.back().target_id == capped);
+        // And with an id inside the bound the whole body is accepted.
+        auto ok = h.sink.Post("/api/v1/guaranteed-state/rules",
+                              sg5g_structured_body("sg5g-pair-ok", "n-pair-ok").dump());
+        REQUIRE(ok);
+        CHECK(ok->status == 201);
+    }
+
+    // Neither refusal stored anything beyond the accepted twins.
+    const auto count = h.store->rule_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 1);
+}
+
+TEST_CASE("REST gs.rules: create accepts a legacy yaml_source of exactly 65536 bytes and "
+          "refuses one byte more",
+          "[pg][rest][guaranteed_state][create][sg5]") {
+    RestGsHarness h;
+    auto ok = h.sink.Post("/api/v1/guaranteed-state/rules",
+                          RestGsHarness::make_rule_body("sg5g-y1", "y1", std::string(65536, 'y')));
+    REQUIRE(ok);
+    CHECK(ok->status == 201);
+    auto big = h.sink.Post("/api/v1/guaranteed-state/rules",
+                           RestGsHarness::make_rule_body("sg5g-y2", "y2", std::string(65537, 'y')));
+    REQUIRE(big);
+    CHECK(big->status == 400);
+    CHECK(sg5g_error_message(big->body) ==
+          std::string(yuzu::server::guardian::kRuleYamlSourceText));
+    const auto count = h.store->rule_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 1);
+}
+
+TEST_CASE("REST gs.rules: update answers each new authoring refusal with its fixed text, one "
+          "denied row and the stored rule unchanged; a valid structured update is accepted",
+          "[pg][rest][guaranteed_state][update][sg5]") {
+    RestGsHarness h;
+    const std::string rid = "sg5g-u";
+    auto created = sg5g_structured_body(rid, "name-u");
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", created.dump())->status == 201);
+    const auto before = h.store->get_rule(rid);
+    REQUIRE(before.has_value());
+    REQUIRE(before->has_value());
+    const auto original = **before;
+    h.audit_log.clear();
+
+    for (const auto& c : sg5g_shared_cases()) {
+        INFO(c.label);
+        // The PUT body is the structured blocks plus the one field the case breaks. rule_id and
+        // enforcement_mode are left out: the first must match the URL and the second is immutable.
+        auto body = sg5g_structured_body(rid, "name-u");
+        body.erase("rule_id");
+        body.erase("enforcement_mode");
+        body.erase("name");
+        c.mutate(body);
+        const auto rows_before = h.audit_log.size();
+        auto res = h.sink.Put("/api/v1/guaranteed-state/rules/" + rid, body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(sg5g_error_message(res->body) == c.message);
+        REQUIRE(h.audit_log.size() == rows_before + 1);
+        CHECK(h.audit_log.back().action == "guaranteed_state.rule.update");
+        CHECK(h.audit_log.back().result == "denied");
+        CHECK(h.audit_log.back().target_id == rid);
+        CHECK(h.audit_log.back().detail == c.detail);
+    }
+    const auto after = h.store->get_rule(rid);
+    REQUIRE(after.has_value());
+    REQUIRE(after->has_value());
+    CHECK((*after)->version == original.version); // no refusal bumped it
+    CHECK((*after)->name == original.name);
+    CHECK((*after)->spec_json == original.spec_json);
+    CHECK((*after)->scope_expr == original.scope_expr);
+
+    // Accepted twin: the unmodified structured blocks plus a resolvable scope re-author the rule.
+    auto ok = sg5g_structured_body(rid, "name-u");
+    ok.erase("rule_id");
+    ok.erase("enforcement_mode");
+    ok.erase("name");
+    ok["scope_expr"] = "ostype != \"windows\"";
+    auto res = h.sink.Put("/api/v1/guaranteed-state/rules/" + rid, ok.dump());
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto updated = h.store->get_rule(rid);
+    REQUIRE(updated.has_value());
+    REQUIRE(updated->has_value());
+    CHECK((*updated)->version == original.version + 1);
+    CHECK((*updated)->scope_expr == "ostype != \"windows\"");
+}
+
+// A rule stored before the resolvability check existed may carry an unresolvable scope. An update
+// that does not send scope_expr must not be held to it: check_rule_body reads scope_expr only when
+// the member is present (guardian_rule_body_shape.hpp: `str("scope_expr")` is null when absent),
+// the handler keeps `updated.scope_expr` as stored (rest_api_v1.cpp ~19808) and update_rule
+// writes it back without validating it. Sending the same bad scope is still refused.
+TEST_CASE("REST gs.rules: update that omits scope_expr succeeds on a stored rule whose scope is "
+          "unresolvable; sending that scope back unchanged is accepted, a different bad one is refused",
+          "[pg][rest][guaranteed_state][update][sg5]") {
+    RestGsHarness h;
+    const std::string rid = "sg5g-stale-scope";
+    const std::string stale = "ostyp != \"windows\"";
+    REQUIRE_FALSE(yuzu::server::guardian::rule_scope_expr_resolvable(stale));
+    GuaranteedStateRuleRow row;
+    row.rule_id = rid;
+    row.name = "stale-scope";
+    row.yaml_source = "name: example\n";
+    row.enforcement_mode = "audit";
+    row.severity = "high";
+    row.scope_expr = stale;
+    REQUIRE(h.store->create_rule(row).has_value());
+    h.audit_log.clear();
+
+    // A DIFFERENT unresolvable scope is refused, and nothing changes.
+    auto refused = h.sink.Put("/api/v1/guaranteed-state/rules/" + rid,
+                              nlohmann::json{{"scope_expr", "ostyp != \"linux\""}}.dump());
+    REQUIRE(refused);
+    CHECK(refused->status == 400);
+    CHECK(sg5g_error_message(refused->body) ==
+          std::string(yuzu::server::guardian::kRuleScopeExprInvalidText));
+    {
+        const auto got = h.store->get_rule(rid);
+        REQUIRE(got.has_value());
+        REQUIRE(got->has_value());
+        CHECK((*got)->version == 1);
+        CHECK((*got)->name == "stale-scope");
+    }
+
+    // Omitting it, or sending it back unchanged: the update succeeds and the stored scope is
+    // carried through.
+    auto ok = h.sink.Put(
+        "/api/v1/guaranteed-state/rules/" + rid,
+        nlohmann::json{{"name", "stale-scope-renamed"}, {"scope_expr", stale}}.dump());
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    const auto after = h.store->get_rule(rid);
+    REQUIRE(after.has_value());
+    REQUIRE(after->has_value());
+    CHECK((*after)->name == "stale-scope-renamed");
+    CHECK((*after)->version == 2);
+    CHECK((*after)->scope_expr == stale);
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log.back().action == "guaranteed_state.rule.update");
+    CHECK(h.audit_log.back().result == "success");
+}
+
+// ── POST /api/v1/dex/devices/{id}/perf-live and /procperf-live ───────────────────────────────────
+// The REST twins of the dashboard device perf and per-application cards. Each runs one canned Echo
+// query (`echo`/`sql`, the SQL a server constant) through the live route's own order of checks,
+// and every case runs for BOTH reads, since the two share one registration helper.
+
+namespace {
+struct DexEchoRead {
+    const char* name;     // the `read` label and the JSON `read` field
+    const char* suffix;   // the path segment after the device id
+    const char* verb;     // the audit verb (the dashboard's own)
+    const char* array;    // the JSON array the rows are in
+    const char* good;     // an answer with two usable rows
+    const char* no_rows;  // a valid schema and no row
+    std::size_t row_count;
+};
+
+const std::vector<DexEchoRead>& dex_echo_reads() {
+    static const std::vector<DexEchoRead> reads = {
+        {"perf", "perf-live", "dex.device.perf.query", "points",
+         "__schema__|hour_ts|cpu_avg|mem_avg|read_lat_us_avg|write_lat_us_avg\n"
+         "7200|20|50|1000|500\n3600|10.5|40|2000|3000\n__total__|2",
+         "__schema__|hour_ts|cpu_avg|mem_avg|read_lat_us_avg|write_lat_us_avg\n", 2},
+        {"procperf", "procperf-live", "dex.device.procperf.query", "apps",
+         "__schema__|name|samples|instances_max|cpu_avg|cpu_max|ws_avg|ws_max|hours\n"
+         "chrome.exe|100|5|12.5|40|1000000|2000000|20\nsvc|10|1|1|2|100|200|3\n",
+         "__schema__|name|samples|instances_max|cpu_avg|cpu_max|ws_avg|ws_max|hours\n", 2},
+    };
+    return reads;
+}
+
+std::string dex_echo_path(const DexEchoRead& r, const std::string& id = "WS-1") {
+    return "/api/v1/dex/devices/" + id + "/" + r.suffix;
+}
+
+double dex_echo_count(RestGsHarness& h, const DexEchoRead& r, const std::string& outcome) {
+    return h.metrics
+        .counter("yuzu_server_dex_device_read_requests_total",
+                 {{"surface", "rest"}, {"read", r.name}, {"outcome", outcome}})
+        .value();
+}
+
+// The `requested` row of this read, the only row a served read writes.
+bool dex_echo_has_row(RestGsHarness& h, const DexEchoRead& r, const std::string& result) {
+    for (const auto& a : h.audit_log)
+        if (a.action == r.verb && a.result == result && a.target_id == "WS-1")
+            return true;
+    return false;
+}
+
+// Quick poll budget for a case that waits the poll out; restored on scope exit.
+struct QuickPoll {
+    AtomicSave mp{yuzu::server::detail::live_poll_max_polls()};
+    AtomicSave iv{yuzu::server::detail::live_poll_interval_ms()};
+    QuickPoll() {
+        yuzu::server::detail::live_poll_max_polls().store(2);
+        yuzu::server::detail::live_poll_interval_ms().store(1);
+    }
+};
+} // namespace
+
+TEST_CASE("REST dex perf-live and procperf-live: a served read dispatches echo/sql as the caller with the "
+          "canned SQL only, writes the requested row, and answers the typed JSON",
+          "[pg][rest][dex][device][live][perfread]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& r : dex_echo_reads()) {
+        DYNAMIC_SECTION(r.name) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.exec_visible_override = std::unordered_set<std::string>{"WS-1"};
+            const auto before = std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+            store_live_answer(h, "echo", {r.good}, /*terminal_wire_status=*/1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            const auto after = std::chrono::duration_cast<std::chrono::seconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count();
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
+            CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+            // Echo's `sql` action with the canned SQL as the ONLY parameter.
+            CHECK(h.last_live_plugin == "echo");
+            CHECK(h.last_live_action == "sql");
+            REQUIRE(h.last_live_params.size() == 1);
+            REQUIRE(h.last_live_params.contains("sql"));
+            const std::string& sent_sql = h.last_live_params.at("sql");
+            if (std::string_view(r.name) == "perf") {
+                CHECK(sent_sql == yuzu::server::kDexPerfSql);
+            } else {
+                // The exact canned text for the cutoff the server embedded: its clock reading is
+                // the only thing that varies, so recover it and compare the whole string.
+                const std::string key = "hour_ts >= ";
+                const auto at = sent_sql.find(key);
+                REQUIRE(at != std::string::npos);
+                const auto cutoff = std::stoll(sent_sql.substr(at + key.size()));
+                CHECK(cutoff >= before - 86400);
+                CHECK(cutoff <= after - 86400);
+                CHECK(sent_sql == yuzu::server::dex_procperf_sql_at(cutoff + 86400));
+            }
+            // The exact send set: this device and no other, never an empty or broadcast list.
+            REQUIRE(h.live_calls.size() == 1);
+            CHECK(h.live_calls[0].ids == std::vector<std::string>{"WS-1"});
+            // The scoped decisions, in order, over the one device: Read then Execute at the first
+            // decision, and the same two again at the re-decision after the requested row.
+            CHECK(h.scoped_gate_log ==
+                  std::vector<std::string>{"GuaranteedState:Read:WS-1", "Execution:Execute:WS-1",
+                                           "GuaranteedState:Read:WS-1", "Execution:Execute:WS-1"});
+            // AS THE CALLER: the caller's own name and confined set, never a system caller.
+            CHECK(h.live_calls[0].principal == "alice");
+            REQUIRE(h.live_calls[0].exec_visible.has_value());
+            CHECK(h.live_calls[0].exec_visible->count("WS-1") == 1);
+            CHECK(h.live_calls[0].leases_held == 1); // the held-open lease covers the dispatch
+            // The typed body.
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["meta"]["api_version"] == "v1");
+            const auto& d = j["data"];
+            CHECK(d["read"] == r.name);
+            CHECK(d["status"] == "ok");
+            CHECK(d["plugin_result_status"] == "ok");
+            CHECK(d["count"].get<std::size_t>() == r.row_count);
+            REQUIRE(d[r.array].size() == r.row_count);
+            CHECK(d["device_error"].is_null());
+            CHECK_FALSE(d.contains("window"));
+            if (std::string_view(r.name) == "perf") {
+                CHECK(d["query_limit"] == 48);
+                CHECK(d["row_cap"] == 200);
+                // Ascending by hour whatever order the device sent.
+                CHECK(d["points"][0]["hour_ts"] == 3600);
+                CHECK(d["points"][0]["cpu_avg_pct"] == Catch::Approx(10.5));
+                CHECK(d["points"][0]["disk_latency_ms"] == Catch::Approx(3.0));
+                CHECK(d["points"][1]["hour_ts"] == 7200);
+            } else {
+                CHECK(d["query_limit"] == 25);
+                CHECK(d["row_cap"] == 100);
+                CHECK(d["apps"][0]["name"] == "chrome.exe");
+                CHECK(d["apps"][0]["hours"] == 20);
+            }
+            // Audit-on-open: one `requested` row, nothing after it, written before the dispatch.
+            REQUIRE(h.audit_log.size() == 1);
+            CHECK(h.audit_log[0].action == r.verb);
+            CHECK(h.audit_log[0].result == "requested");
+            CHECK(h.audit_log[0].target_type == "Agent");
+            CHECK(h.audit_log[0].target_id == "WS-1");
+            CHECK(h.audit_log[0].detail.find(std::string("REST ") + r.suffix) == 0);
+            if (std::string_view(r.name) == "procperf")
+                CHECK(h.audit_log[0].detail.find("usage-class") != std::string::npos);
+            CHECK(dex_echo_count(h, r, "ok") == 1.0);
+            CHECK(lease_returned(h));
+            // The ceiling is a live-kind concept: never consulted by these reads.
+            CHECK(h.ceiling_calls.empty());
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: the typed plugin status rides the answer, and a "
+          "degraded status over no rows is unavailable, never no history",
+          "[pg][rest][dex][device][live][perfread][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Wire {
+        int wire;
+        const char* token;
+    };
+    for (const auto& r : dex_echo_reads()) {
+        for (const Wire w : {Wire{0, "undeclared"}, Wire{1, "ok"}, Wire{2, "unavailable"},
+                             Wire{3, "permission_denied"}, Wire{4, "constrained"}}) {
+            DYNAMIC_SECTION(r.name << " rows under " << w.token) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                store_live_answer(h, "echo", {r.good}, w.wire);
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                REQUIRE(res->status == 200);
+                const auto d = nlohmann::json::parse(res->body)["data"];
+                CHECK(d["plugin_result_status"] == w.token);
+                CHECK(d["status"] == "ok"); // rows were read, so the rows are reported
+            }
+            DYNAMIC_SECTION(r.name << " no rows under " << w.token) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                store_live_answer(h, "echo", {r.no_rows}, w.wire);
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                REQUIRE(res->status == 200);
+                const auto d = nlohmann::json::parse(res->body)["data"];
+                const bool degraded = w.wire >= 2;
+                CHECK(d["status"] == (degraded ? "unavailable" : "no_history"));
+                CHECK(d["count"] == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: a device error and an unreadable answer are a 502 "
+          "device_error, a no-history answer is a 200",
+          "[pg][rest][dex][device][live][perfread]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& r : dex_echo_reads()) {
+        DYNAMIC_SECTION(r.name << " device error") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {"error|no such table: $Perf_Hourly"}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            // The live route's own answer for an agent error line: a client that checks only the
+            // HTTP status must not read a failed read as a success.
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK_FALSE(j.contains("data"));
+            CHECK(j["error"]["reason"] == "device_error");
+            CHECK(j["error"]["message"] == "device reported an error: no such table: $Perf_Hourly");
+            CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
+            CHECK(dex_echo_count(h, r, "device_error") == 1.0);
+            CHECK(dex_echo_count(h, r, "ok") == 0.0);
+            REQUIRE(h.audit_log.size() == 1); // the requested row alone
+        }
+        for (const auto& shape : std::vector<std::pair<std::string, std::vector<std::string>>>{
+                 {"an error line behind other output", {"x\nerror|y"}},
+                 {"an error line behind blank lines", {"\n\nerror|y"}},
+                 {"an error line in a second chunk", {"x\n", "error|y"}},
+                 {"an error line after the schema", {std::string(r.no_rows) + "error|y"}},
+             }) {
+            DYNAMIC_SECTION(r.name << " device error: " << shape.first) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                store_live_answer(h, "echo", shape.second, 1);
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                // The poll catches an error line only at the head of the output; the rest is the
+                // builder's verdict, and it must be a 502 too, never a 200 carrying device_error.
+                CHECK(res->status == 502);
+                const auto j = nlohmann::json::parse(res->body);
+                CHECK_FALSE(j.contains("data"));
+                CHECK(j["error"]["reason"] == "device_error");
+                CHECK(j["error"]["message"] == "device reported an error: y");
+                CHECK(dex_echo_count(h, r, "device_error") == 1.0);
+                CHECK(dex_echo_count(h, r, "ok") == 0.0);
+                REQUIRE(h.audit_log.size() == 1); // the requested row alone
+                CHECK(h.audit_log[0].result == "requested");
+                CHECK(lease_returned(h));
+            }
+        }
+        // The shape the agent really sends: a RUNNING frame carrying `error|<text>` and a terminal
+        // FAILURE frame with NO error field (status 2, empty error_detail). The device's own text
+        // must reach the reason, so bad SQL and an offline store read differently.
+        DYNAMIC_SECTION(r.name << " a failure frame with no error text carries the device's error| line") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse chunk;
+            chunk.instruction_id = "echo-live";
+            chunk.agent_id = "WS-1";
+            chunk.status = 0;
+            chunk.output = "error|bad sql\n";
+            h.resp_store->store(chunk);
+            StoredResponse fin;
+            fin.instruction_id = "echo-live";
+            fin.agent_id = "WS-1";
+            fin.status = 2;
+            h.resp_store->store(fin);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK_FALSE(j.contains("data"));
+            CHECK(j["error"]["reason"] == "device_failed");
+            CHECK(j["error"]["message"] == "device query failed: bad sql");
+            CHECK(dex_echo_count(h, r, "device_failed") == 1.0);
+            CHECK(dex_echo_count(h, r, "ok") == 0.0);
+            REQUIRE(h.audit_log.size() == 1); // the requested row alone
+            CHECK(h.audit_log[0].result == "requested");
+            CHECK(lease_returned(h));
+        }
+        DYNAMIC_SECTION(r.name << " device failure text carries no control or direction characters") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse chunk;
+            chunk.instruction_id = "echo-live";
+            chunk.agent_id = "WS-1";
+            chunk.status = 0;
+            chunk.output = "error|bad\x1b[0m \xe2\x80\xae" "text\n";
+            h.resp_store->store(chunk);
+            StoredResponse fin;
+            fin.instruction_id = "echo-live";
+            fin.agent_id = "WS-1";
+            fin.status = 2;
+            h.resp_store->store(fin);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            REQUIRE(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "device_failed");
+            CHECK(j["error"]["message"] == "device query failed: bad[0m text");
+            REQUIRE(h.audit_log.size() == 1);
+            CHECK(h.audit_log[0].detail.find("bad") == std::string::npos); // device text never enters an audit row
+        }
+        DYNAMIC_SECTION(r.name << " device error text carries no control or direction characters") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {"x\nerror|bad\x1b[0m \xe2\x80\xae" "text"}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            REQUIRE(res->status == 502);
+            CHECK(nlohmann::json::parse(res->body)["error"]["message"] ==
+                  "device reported an error: bad[0m text");
+        }
+        DYNAMIC_SECTION(r.name << " a degraded plugin status with no output reads unavailable, a 200") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {}, /*terminal_wire_status=*/4); // constrained, no output
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            const auto d = nlohmann::json::parse(res->body)["data"];
+            CHECK(d["status"] == "unavailable");
+            CHECK(d["plugin_result_status"] == "constrained");
+            CHECK(dex_echo_count(h, r, "ok") == 1.0);
+        }
+        DYNAMIC_SECTION(r.name << " device error text cut inside a multi-byte character") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {"error|" + std::string(199, 'a') + "\xc3\xa9\xc3\xa9"}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            REQUIRE(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body, nullptr, /*allow_exceptions=*/false);
+            REQUIRE_FALSE(j.is_discarded());
+            // Cut at 200 bytes on a character boundary, never inside the two-byte letter.
+            CHECK(j["error"]["message"].get<std::string>() ==
+                  "device reported an error: " + std::string(199, 'a'));
+        }
+        DYNAMIC_SECTION(r.name << " valid schema, no row") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {r.no_rows}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            const auto d = nlohmann::json::parse(res->body)["data"];
+            CHECK(d["status"] == "no_history");
+            CHECK(d["device_error"].is_null());
+            CHECK(dex_echo_count(h, r, "ok") == 1.0); // an answered read
+            CHECK(dex_echo_count(h, r, "device_error") == 0.0);
+        }
+        DYNAMIC_SECTION(r.name << " output of the wrong shape") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {"__schema__|bogus|columns\n1|2\n"}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "device_error");
+            CHECK(j["error"]["message"] == "the device returned no usable live data");
+            CHECK(dex_echo_count(h, r, "device_error") == 1.0);
+            CHECK(dex_echo_count(h, r, "ok") == 0.0);
+        }
+        DYNAMIC_SECTION(r.name << " a finished answer with no output at all") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {}, 1); // a terminal row, no output
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 502); // never no_history
+            CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "device_error");
+        }
+        DYNAMIC_SECTION(r.name << " device-controlled bytes still render valid JSON") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            const std::string bad = std::string(r.name) == "procperf"
+                                        ? "__schema__|name|samples|instances_max|cpu_avg|cpu_max|ws_avg|"
+                                          "ws_max|hours\nbad\xff\xfe.exe|1|1|1|1|1|1|1\n"
+                                        : r.good;
+            store_live_answer(h, "echo", {bad}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            const auto j = nlohmann::json::parse(res->body, nullptr, /*allow_exceptions=*/false);
+            CHECK_FALSE(j.is_discarded());
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: refusals before any gate, and POST only",
+          "[pg][rest][dex][device][live][perfread]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& r : dex_echo_reads()) {
+        DYNAMIC_SECTION(r.name) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            // The control byte and the over-long id are refused by the audit floor; the literal
+            // `__all__` and a DEL byte by the one-device rule the MCP twins apply the same way.
+            for (const std::string& id : {std::string("dev\nA"), std::string(257, 'a'),
+                                          std::string("__all__"), std::string("dev\x7f" "A")}) {
+                auto res = h.sink.Post(dex_echo_path(r, id), "");
+                REQUIRE(res);
+                CHECK(res->status == 400);
+            }
+            CHECK(h.last_scoped_agent_id.empty()); // the scoped gate was never asked
+            CHECK(h.scoped_gate_log.empty());
+            CHECK(h.live_dispatches == 0);
+            CHECK(h.audit_log.empty());
+            CHECK(dex_echo_count(h, r, "bad_device_id") == 4.0);
+            CHECK(dex_echo_count(h, r, "internal") == 0.0);
+            // POST only: the read dispatches a command, so a GET is not routed.
+            CHECK(h.sink.Get(dex_echo_path(r)) == nullptr);
+            CHECK(h.live_dispatches == 0);
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: the scoped Read and Execute gates refuse before any "
+          "slot, row or dispatch",
+          "[pg][rest][dex][device][live][perfread][scope]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* name;
+        std::function<void(RestGsHarness&)> arm;
+    };
+    const Case cases[] = {
+        {"Execute denied, Read allowed", [](RestGsHarness& h) { h.deny_scoped_op = "Execute"; }},
+        {"Read denied", [](RestGsHarness& h) { h.deny_scoped_op = "Read"; }},
+        {"every grant denied", [](RestGsHarness& h) { h.grant_perms = false; }},
+        {"a device outside the caller's scope", [](RestGsHarness& h) { h.deny_scoped_agent = "WS-1"; }},
+    };
+    for (const auto& r : dex_echo_reads())
+        for (const auto& c : cases) {
+            DYNAMIC_SECTION(r.name << ": " << c.name) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                c.arm(h);
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                CHECK(res->status == 403);
+                CHECK(h.live_dispatches == 0);
+                CHECK(h.audit_log.empty());
+                CHECK(dex_echo_count(h, r, "gate_refused") == 1.0);
+                CHECK(lease_returned(h));
+            }
+        }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: an unwired substrate is refused up front, nothing sent",
+          "[pg][rest][dex][device][live][perfread]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& r : dex_echo_reads()) {
+        DYNAMIC_SECTION(r.name << " no dispatch or response store") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(/*live_deps=*/false, true, true, true, &pool);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(h.audit_log.empty());
+            CHECK(dex_echo_count(h, r, "not_configured") == 1.0);
+        }
+        DYNAMIC_SECTION(r.name << " no Forensics plugin set") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            QuickPoll quick;
+            RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {},
+                            /*wire_baseline_store_arg=*/true, /*closed_baseline_store_arg=*/false,
+                            yuzu::server::detail::kTargetHeldOpenStreamsDefault,
+                            /*wire_forensics_set=*/false);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 503); // not the 504 the whole poll budget would end in
+            CHECK(h.live_dispatches == 0);
+            CHECK(dex_echo_count(h, r, "not_configured") == 1.0);
+        }
+        DYNAMIC_SECTION(r.name << " no scoped permission gate") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, /*wire_scoped_perm=*/false, true, true, &pool);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 500); // fail CLOSED, never widened to the global gate
+            CHECK(h.live_dispatches == 0);
+            CHECK(dex_echo_count(h, r, "not_configured") == 1.0);
+        }
+        DYNAMIC_SECTION(r.name << " no authenticator") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool, true, nullptr, true,
+                            std::vector<std::string>{}, true, false,
+                            yuzu::server::detail::kTargetHeldOpenStreamsDefault, true, true, true,
+                            /*wire_auth_fn_arg=*/false);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 500);
+            CHECK(h.live_dispatches == 0);
+            CHECK(h.audit_log.empty());
+            CHECK(dex_echo_count(h, r, "not_configured") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: a service-scoped token is refused 403 with one failure "
+          "row, before the lease and the requested row, and the ceiling is never asked",
+          "[pg][rest][dex][device][live][perfread][ceiling]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& r : dex_echo_reads()) {
+        DYNAMIC_SECTION(r.name << " service-scoped") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.session_token_scope_service = "A";
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 403);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "service_scoped_refused");
+            CHECK(j["error"]["retry_after_ms"].is_null());
+            CHECK(res->body.find("\"permission\"") == std::string::npos); // no grant would admit it
+            CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
+            CHECK(h.live_dispatches == 0);
+            REQUIRE(h.audit_log.size() == 1);
+            CHECK(h.audit_log[0].action == r.verb);
+            CHECK(h.audit_log[0].result == "failure");
+            CHECK(h.audit_log[0].target_id == "WS-1");
+            CHECK(h.audit_log[0].detail.find("service_scoped_refused cid=") == 0);
+            CHECK_FALSE(dex_echo_has_row(h, r, "requested"));
+            CHECK(h.ceiling_calls.empty());
+            CHECK(dex_echo_count(h, r, "gate_refused") == 1.0);
+            CHECK(lease_returned(h));
+        }
+        DYNAMIC_SECTION(r.name << " service-scoped, refused before the lease even at a zero cap") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool, true, nullptr, true,
+                            std::vector<std::string>{}, true, false, /*live_global_cap=*/0);
+            h.session_token_scope_service = "A";
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 403); // not a 429
+            CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "service_scoped_refused");
+        }
+        DYNAMIC_SECTION(r.name << " a service-scoped token outside the device's scope is the plain 403") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.session_token_scope_service = "A";
+            h.deny_scoped_agent = "WS-1";
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 403);
+            CHECK(h.audit_log.empty()); // the scoped gate came first: no service-scope row
+        }
+        DYNAMIC_SECTION(r.name << " control: the same session without a service scope is served") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {r.good}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(h.live_dispatches == 1);
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: an audit row that cannot persist is 503 + "
+          "Sec-Audit-Failed, nothing dispatched, the lease returned",
+          "[pg][rest][dex][device][live][perfread][audit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& r : dex_echo_reads()) {
+        DYNAMIC_SECTION(r.name << " refuses to persist") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.audit_succeeds = false;
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+            CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
+            CHECK(h.live_dispatches == 0);
+            CHECK(dex_echo_count(h, r, "audit_failed") == 1.0);
+            CHECK(lease_returned(h));
+        }
+        DYNAMIC_SECTION(r.name << " throws") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.audit_throws = true;
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res); // a 503, not an unhandled 500
+            CHECK(res->status == 503);
+            CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+            CHECK(h.live_dispatches == 0);
+            CHECK(dex_echo_count(h, r, "audit_failed") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: a gate or the caller withdrawn inside the requested-row "
+          "write dispatches nothing and leaves a failure row",
+          "[pg][rest][dex][device][live][perfread][scope][7110]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Withdrawal {
+        const char* name;
+        std::function<void(RestGsHarness&)> mutate; // runs INSIDE the `requested` audit write
+        std::optional<int> status;
+        const char* detail;
+    };
+    const std::vector<Withdrawal> withdrawals = {
+        {"Execution:Execute withdrawn", [](RestGsHarness& h) { h.deny_scoped_op = "Execute"; }, 403,
+         "permission_revoked"},
+        {"GuaranteedState:Read withdrawn", [](RestGsHarness& h) { h.grant_perms = false; }, 403,
+         "permission_revoked"},
+        {"the session no longer resolves", [](RestGsHarness& h) { h.session_user.clear(); },
+         std::nullopt, "caller_unresolved"},
+    };
+    for (const auto& r : dex_echo_reads())
+        for (const auto& w : withdrawals) {
+            DYNAMIC_SECTION(r.name << ": " << w.name) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                h.on_audit = [&](const std::string& result) {
+                    if (result == "requested")
+                        w.mutate(h);
+                };
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                if (w.status)
+                    CHECK(res->status == *w.status);
+                CHECK(h.live_dispatches == 0);
+                REQUIRE(h.audit_log.size() == 2);
+                CHECK(h.audit_log[0].result == "requested");
+                CHECK(h.audit_log[1].action == r.verb);
+                CHECK(h.audit_log[1].result == "failure");
+                CHECK(h.audit_log[1].detail.find(w.detail) == 0);
+                REQUIRE(h.audit_principals.size() == 2);
+                CHECK(h.audit_principals[0] == "alice");
+                CHECK(h.audit_principals[1] == "alice"); // both rows name the original session
+                CHECK(lease_returned(h));
+            }
+        }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: an unreadable gate at the re-decision is gate_unreadable, "
+          "never permission_revoked; an unwired typed gate is the same; a lost failure row is flagged",
+          "[pg][rest][dex][device][live][perfread][scope][7110]") {
+    using yuzu::server::ScopedGateOutcome;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* name;
+        ScopedGateOutcome refusal;
+        int status;
+        const char* token;
+    };
+    const Case cases[] = {
+        {"the gate could not evaluate", ScopedGateOutcome::Unavailable, 503, "gate_unreadable"},
+        {"an RBAC read failed", ScopedGateOutcome::RbacReadDegraded, 503, "gate_unreadable"},
+        {"a definitive denial", ScopedGateOutcome::Denied, 403, "permission_revoked"},
+        {"the session lapsed", ScopedGateOutcome::Unauthenticated, 401, "caller_unresolved"},
+    };
+    for (const auto& r : dex_echo_reads()) {
+        for (const auto& c : cases) {
+            DYNAMIC_SECTION(r.name << ": " << c.name) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                h.on_audit = [&](const std::string& result) {
+                    if (result == "requested")
+                        h.typed_gate_refusal = c.refusal;
+                };
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                CHECK(res->status == c.status);
+                CHECK(h.live_dispatches == 0);
+                REQUIRE(h.audit_log.size() == 2);
+                CHECK(h.audit_log[1].result == "failure");
+                CHECK(h.audit_log[1].detail.find(c.token) == 0);
+                CHECK(dex_echo_count(h, r, c.token) == 1.0);
+                CHECK(lease_returned(h));
+            }
+        }
+        DYNAMIC_SECTION(r.name << " unwired typed gate") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {}, true, false,
+                            yuzu::server::detail::kTargetHeldOpenStreamsDefault, true,
+                            /*wire_typed_gate_arg=*/false);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "gate_unreadable");
+            CHECK(j["error"]["retry_after_ms"] == 5000);
+            CHECK(h.live_dispatches == 0);
+            REQUIRE(h.audit_log.size() == 2);
+            CHECK(h.audit_log[1].detail.find("gate_unreadable") == 0);
+        }
+        DYNAMIC_SECTION(r.name << " a lost failure row after a refusal is flagged") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.on_audit = [&](const std::string& result) {
+                if (result == "requested")
+                    h.deny_scoped_op = "Execute";
+                if (result == "failure")
+                    h.audit_succeeds = false;
+            };
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 403);
+            CHECK(h.live_dispatches == 0);
+            CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        }
+        for (const bool pinned : {false, true})
+            DYNAMIC_SECTION(r.name
+                            << " a credential that resolves to a different principal, pinned="
+                            << pinned) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                h.pinned_auth = pinned;
+                h.on_audit = [&](const std::string& result) {
+                    if (result == "requested")
+                        h.session_user = "evil\nx=y z";
+                };
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                CHECK(res->status == 401);
+                CHECK(h.live_dispatches == 0);
+                REQUIRE(h.audit_log.size() == 2);
+                CHECK(h.audit_log[1].detail.find("caller_unresolved now=evil_x_y_z") == 0);
+                CHECK(h.audit_log[1].detail.find('\n') == std::string::npos);
+                CHECK(h.audit_principals[1] == "alice");
+            }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: a chokepoint refusal is dispatch_denied, never an "
+          "offline device; a zero-reach cause is named in the answer, the audit row and the metric",
+          "[pg][rest][dex][device][live][perfread][7114]") {
+    using R = yuzu::server::detail::DispatchDenialReason;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Denied {
+        const char* name;
+        R reason;
+        int status;
+        const char* token;
+    };
+    const Denied denials[] = {
+        {"forbidden (the caller lacks Infrastructure:Read)", R::Forbidden, 403, "forbidden"},
+        {"approval_required", R::ApprovalRequired, 403, "approval_required"},
+        {"unclassified is a server fault", R::Unclassified, 500, "unclassified"},
+    };
+    struct Reach {
+        const char* name;
+        std::function<void(yuzu::server::ConfinedDispatchOutcome&)> shape;
+        int status;
+        const char* token;
+        bool retryable;
+    };
+    const Reach reaches[] = {
+        {"quarantined", [](auto& o) { o.denied_quarantined_count = 1; }, 409, "quarantined", false},
+        {"plugin_not_found", [](auto& o) { o.unknown_plugin_count = 1; }, 422, "plugin_not_found", false},
+        {"kill_switched_os", [](auto& o) { o.kill_switched_os_count = 1; }, 403, "kill_switched_os", false},
+        {"containment_unreadable", [](auto& o) { o.containment_unreadable = true; }, 503,
+         "containment_unreadable", true},
+        {"route_unreadable", [](auto& o) { o.route_unreadable = true; }, 503, "route_unreadable", true},
+        {"os_gate_unreadable", [](auto& o) { o.os_gate_unreadable = true; }, 503, "os_gate_unreadable", true},
+        {"no_targets", [](auto& o) { o.intended_count = 0; }, 422, "no_targets", false},
+        {"target_resolution_failed", [](auto& o) { o.resolution_failed = true; }, 503,
+         "target_resolution_failed", true},
+        {"offline: nothing reached and no cause", [](auto&) {}, 503, "no_agents_reached", true},
+    };
+    for (const auto& r : dex_echo_reads()) {
+        for (const auto& d : denials) {
+            DYNAMIC_SECTION(r.name << ": " << d.name) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                h.live_denied = yuzu::server::detail::DispatchDenial{
+                    d.reason, "Infrastructure", yuzu::server::authz::Operation::Read};
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                CHECK(res->status == d.status);
+                const auto j = nlohmann::json::parse(res->body);
+                CHECK(j["error"]["message"] == std::string("dispatch denied: reason=") + d.token);
+                CHECK(j["error"]["reason"] == d.token);
+                CHECK(res->body.find("offline") == std::string::npos);
+                CHECK(h.live_dispatches == 1);
+                REQUIRE(h.audit_log.size() == 2);
+                CHECK(h.audit_log[1].result == "failure");
+                CHECK(h.audit_log[1].detail.find(std::string("dispatch_denied reason=") + d.token) == 0);
+                CHECK(dex_echo_count(h, r, "dispatch_denied") == 1.0);
+            }
+        }
+        for (const auto& z : reaches) {
+            DYNAMIC_SECTION(r.name << ": " << z.name) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                h.live_zero_reach = z.shape;
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                CHECK(res->status == z.status);
+                const auto j = nlohmann::json::parse(res->body);
+                CHECK(j["error"]["reason"] == z.token);
+                if (z.retryable)
+                    CHECK(j["error"]["retry_after_ms"].get<int>() == 5000);
+                else
+                    CHECK(j["error"]["retry_after_ms"].is_null());
+                REQUIRE(h.audit_log.size() == 2);
+                CHECK(h.audit_log[1].result == "failure");
+                CHECK(h.audit_log[1].detail.find(std::string("reason=") + z.token + " cid=") == 0);
+                CHECK(dex_echo_count(h, r,
+                                     std::string_view(z.token) == "no_agents_reached" ? "unavailable"
+                                                                                       : z.token) == 1.0);
+                CHECK(lease_returned(h));
+            }
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: each held-open cap answers 429 with its reject reason, "
+          "no dispatch, no audit row; a draining server refuses as shutting_down",
+          "[pg][rest][dex][device][live][perfread][stream]") {
+    using yuzu::server::detail::SseSurface;
+    using yuzu::server::detail::StreamBudget;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* name;
+        const char* reason;
+        const char* outcome;
+    };
+    const Case cases[] = {
+        {"per principal", "per_principal_stream_cap", "over_budget_principal"},
+        {"across principals", "surface_stream_cap", "over_budget_surface"},
+        {"server-wide", "global_stream_cap", "over_budget_global"},
+    };
+    for (const auto& r : dex_echo_reads()) {
+        for (const auto& c : cases) {
+            DYNAMIC_SECTION(r.name << ": " << c.name) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                const bool global = std::string_view(c.reason) == "global_stream_cap";
+                RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {}, true, false,
+                                global ? std::size_t{0}
+                                       : yuzu::server::detail::kTargetHeldOpenStreamsDefault);
+                std::vector<StreamBudget::Lease> held;
+                if (std::string_view(c.reason) == "per_principal_stream_cap") {
+                    for (std::size_t i = 0; i < yuzu::server::detail::kPerPrincipalLiveRead; ++i)
+                        held.push_back(
+                            h.live_budget.try_acquire(SseSurface::kLiveRead, h.session_user, 0).lease);
+                } else if (std::string_view(c.reason) == "surface_stream_cap") {
+                    for (std::size_t i = 0; i < yuzu::server::detail::kLiveReadSurfaceCap; ++i)
+                        held.push_back(h.live_budget
+                                           .try_acquire(SseSurface::kLiveRead,
+                                                        "other-" + std::to_string(i), 0)
+                                           .lease);
+                }
+                for (const auto& l : held)
+                    REQUIRE(static_cast<bool>(l));
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                CHECK(res->status == 429);
+                CHECK(res->get_header_value("Retry-After") == "2");
+                const auto j = nlohmann::json::parse(res->body);
+                CHECK(j["error"]["retry_after_ms"] == 2000);
+                CHECK(j["error"]["reason"] == c.reason);
+                CHECK(h.live_dispatches == 0);
+                CHECK(h.audit_log.empty());
+                CHECK(dex_echo_count(h, r, c.outcome) == 1.0);
+                CHECK(h.live_budget.active_for_surface(SseSurface::kLiveRead) == held.size());
+            }
+        }
+        DYNAMIC_SECTION(r.name << ": draining") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.live_draining = true;
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "shutting_down");
+            CHECK(j["error"]["retry_after_ms"].is_null());
+            CHECK_FALSE(res->has_header("Retry-After"));
+            CHECK(h.live_dispatches == 0);
+            CHECK(h.audit_log.empty());
+            CHECK(dex_echo_count(h, r, "shutting_down") == 1.0);
+            CHECK(dex_echo_count(h, r, "over_budget_global") == 0.0);
+        }
+        DYNAMIC_SECTION(r.name << ": a read abandoned when the budget closes") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.live_budget.begin_closing();
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "shutting_down");
+            CHECK(h.live_dispatches == 1); // the command may have been sent: the remediation says so
+            REQUIRE(h.audit_log.size() == 1);
+            CHECK(lease_returned(h));
+        }
+        DYNAMIC_SECTION(r.name << ": the lease is held through the dispatch and the gauge reads 1") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            double gauge_during = -1;
+            h.on_audit = [&](const std::string& result) {
+                if (result == "requested")
+                    gauge_during = h.metrics.gauge("yuzu_server_live_in_flight").value();
+            };
+            store_live_answer(h, "echo", {r.good}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(gauge_during == 1.0);
+            CHECK(lease_returned(h));
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: the poll's outcomes are 502 / 503 / 504 with a closed "
+          "reason, a hint where a retry can help, and the lease back",
+          "[pg][rest][dex][device][live][perfread][poll]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& r : dex_echo_reads()) {
+        DYNAMIC_SECTION(r.name << " terminal failure wins over a partial row") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse part;
+            part.instruction_id = "echo-live";
+            part.agent_id = "WS-1";
+            part.status = 0;
+            part.output = r.good;
+            h.resp_store->store(part);
+            StoredResponse fail;
+            fail.instruction_id = "echo-live";
+            fail.agent_id = "WS-1";
+            fail.status = kStatusFailure;
+            fail.error_detail = "agent aborted";
+            h.resp_store->store(fail);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["message"] == "device query failed: agent aborted");
+            CHECK(j["error"]["reason"] == "device_failed");
+            CHECK(res->body.find("chrome.exe") == std::string::npos);
+            CHECK(dex_echo_count(h, r, "device_failed") == 1.0);
+            CHECK(lease_returned(h));
+        }
+        DYNAMIC_SECTION(r.name << " output with no terminal row is incomplete and never returned") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            QuickPoll quick;
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse part;
+            part.instruction_id = "echo-live";
+            part.agent_id = "WS-1";
+            part.status = 0;
+            part.output = std::string(r.good) + "PARTIAL_MARKER";
+            h.resp_store->store(part);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 504);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "incomplete");
+            CHECK(j["error"]["retry_after_ms"].get<std::int64_t>() ==
+                  yuzu::server::mcp::kLiveReadIncompleteRetryMs);
+            CHECK(res->body.find("PARTIAL_MARKER") == std::string::npos);
+            CHECK(dex_echo_count(h, r, "incomplete") == 1.0);
+            CHECK(lease_returned(h));
+        }
+        DYNAMIC_SECTION(r.name << " no row at all is a timeout with the quick hint") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            QuickPoll quick;
+            RestGsHarness h(true, true, true, true, &pool);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 504);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "timeout");
+            CHECK(j["error"]["retry_after_ms"].get<std::int64_t>() ==
+                  yuzu::server::mcp::kMcpLiveReadDeviceTimeoutRetryMs);
+            CHECK(dex_echo_count(h, r, "timeout") == 1.0);
+            CHECK(lease_returned(h));
+        }
+        DYNAMIC_SECTION(r.name << " a degraded response store is a retryable 503, not a timeout") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            QuickPoll quick;
+            RestGsHarness h(true, true, true, true, &pool);
+            yuzu::test::SqlFault fault(pool,
+                                       "ALTER TABLE response_store.responses RENAME TO responses_gone",
+                                       "ALTER TABLE response_store.responses_gone RENAME TO responses");
+            fault.arm();
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            fault.repair();
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "store_degraded");
+            CHECK(j["error"]["retry_after_ms"].get<std::int64_t>() ==
+                  yuzu::server::mcp::kMcpStoreFaultShortRetryMs);
+            CHECK(dex_echo_count(h, r, "store_degraded") == 1.0);
+            CHECK(lease_returned(h));
+        }
+        DYNAMIC_SECTION(r.name << " output past the 4 MiB cap is refused, never cut") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            {
+                yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+                REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+                yuzu::server::pg::PgResult ins = yuzu::server::pg::exec_params(
+                    conn.get(),
+                    "INSERT INTO response_store.responses (instruction_id, agent_id, timestamp, "
+                    "status, output) VALUES ($1,$2,$3::bigint,$4::integer,$5)",
+                    std::vector<std::string>{"echo-live", "WS-1", "1700000000",
+                                             std::to_string(kStatusSuccess),
+                                             std::string(5 * 1024 * 1024, 'x')});
+                REQUIRE(ins.status() == PGRES_COMMAND_OK);
+            }
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "output_too_large");
+            CHECK(dex_echo_count(h, r, "output_too_large") == 1.0);
+            CHECK(lease_returned(h));
+        }
+        DYNAMIC_SECTION(r.name << " another device's rows under the same command are never read") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            QuickPoll quick;
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse other;
+            other.instruction_id = "echo-live";
+            other.agent_id = "WS-OTHER";
+            other.status = 1;
+            other.output = r.good;
+            h.resp_store->store(other);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 504); // WS-1 never answered
+            CHECK(res->body.find("chrome.exe") == std::string::npos);
+        }
+        DYNAMIC_SECTION(r.name << " output spread over several rows is read whole, in order") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            const std::string whole = r.good;
+            const auto cut = whole.find('\n', whole.find('\n') + 1) + 1; // schema + first data row
+            store_live_answer(h, "echo", {whole.substr(0, cut), whole.substr(cut)}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            const auto d = nlohmann::json::parse(res->body)["data"];
+            CHECK(d["status"] == "ok");
+            CHECK(d["count"].get<std::size_t>() == r.row_count);
+        }
+        DYNAMIC_SECTION(r.name << " an exception out of the dispatch is a 500 with one failure row, "
+                                  "counted internal, and everything is released") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.live_zero_reach = [](yuzu::server::ConfinedDispatchOutcome&) {
+                throw std::runtime_error("dispatch failed (test)");
+            };
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res); // answered, not an unhandled throw
+            CHECK(res->status == 500);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "internal");
+            CHECK(j["error"]["message"] == "device read failed");
+            CHECK(j["error"]["retry_after_ms"].is_null()); // whether anything was sent is not known
+            CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
+            CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+            REQUIRE(h.audit_log.size() == 2); // the requested row, then exactly one failure row
+            CHECK(h.audit_log[0].result == "requested");
+            CHECK(h.audit_log[1].action == r.verb);
+            CHECK(h.audit_log[1].result == "failure");
+            CHECK(h.audit_log[1].target_id == "WS-1");
+            CHECK(h.audit_log[1].detail.find("reason=exception cid=") == 0);
+            CHECK(dex_echo_count(h, r, "internal") == 1.0);
+            CHECK(dex_echo_count(h, r, "ok") == 0.0);
+            CHECK(lease_returned(h));
+            CHECK(h.metrics.gauge("yuzu_server_live_in_flight").value() == 0.0);
+        }
+        DYNAMIC_SECTION(r.name << " a lost failure row after an exception is flagged on the answer") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.live_zero_reach = [](yuzu::server::ConfinedDispatchOutcome&) {
+                throw std::runtime_error("dispatch failed (test)");
+            };
+            h.on_audit = [&](const std::string& result) {
+                if (result == "failure")
+                    h.audit_succeeds = false;
+            };
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 500);
+            CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: a non-admin caller is dispatched as itself, never as an "
+          "administrator and never with approval provenance",
+          "[pg][rest][dex][device][live][perfread]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& r : dex_echo_reads()) {
+        DYNAMIC_SECTION(r.name) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.session_role = auth::Role::user;
+            h.exec_visible_override = std::unordered_set<std::string>{"WS-1"};
+            store_live_answer(h, "echo", {r.good}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            REQUIRE(h.live_calls.size() == 1);
+            CHECK(h.live_calls[0].principal == "alice");
+            CHECK_FALSE(h.live_calls[0].principal_is_admin);
+            CHECK(h.live_calls[0].provenance == yuzu::server::ApprovalProvenance::None);
+            REQUIRE(h.live_calls[0].exec_visible.has_value());
+            CHECK(h.live_calls[0].exec_visible->count("WS-1") == 1);
+            CHECK(h.live_calls[0].ids == std::vector<std::string>{"WS-1"});
+        }
+        DYNAMIC_SECTION(r.name << " control: an administrator session is dispatched as one") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {r.good}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            REQUIRE(h.live_calls.size() == 1);
+            CHECK(h.live_calls[0].principal_is_admin);
+            CHECK(h.live_calls[0].provenance == yuzu::server::ApprovalProvenance::None);
+        }
+    }
+}
+
+TEST_CASE("the echo/sql pair both device reads dispatch is classified Infrastructure Read with no gate, no "
+          "stored-row tier, and the real chokepoint refuses a caller without that grant",
+          "[rest][dex][device][live][perfread][capability]") {
+    using yuzu::server::DispatchCaller;
+    using yuzu::server::detail::DispatchDenialReason;
+    using yuzu::server::ExecuteGate;
+    using yuzu::server::StoredRowTier;
+    const auto& registry = yuzu::test::real_capability_registry();
+    const auto row = registry.classify("echo", "sql");
+    REQUIRE(row.has_value());
+    CHECK(row->securable == "Infrastructure");
+    CHECK(row->operation == yuzu::server::authz::Operation::Read);
+    CHECK(row->execute_gate == ExecuteGate::None);
+    CHECK(row->stored_rows == StoredRowTier::Ordinary); // not in the Forensics read tier
+    CHECK_FALSE(row->system_reserved);
+
+    DispatchCaller caller{.principal = "alice", .principal_role = "operator"};
+    std::vector<std::string> asked;
+    SECTION("a caller without Infrastructure:Read is refused Forbidden under that securable") {
+        const auto refused = yuzu::server::detail::classify_and_authorize_dispatch(
+            registry, caller, "echo", "sql",
+            [&](std::string_view principal, std::string_view securable, yuzu::server::authz::Operation op) {
+                asked.push_back(std::string(principal) + ":" + std::string(securable) + ":" +
+                                (op == yuzu::server::authz::Operation::Read ? "Read" : "other"));
+                return false;
+            },
+            nullptr);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().reason == DispatchDenialReason::Forbidden);
+        CHECK(refused.error().securable == "Infrastructure");
+        CHECK(asked == std::vector<std::string>{"alice:Infrastructure:Read"});
+    }
+    SECTION("a caller holding it is admitted with no approval step") {
+        const auto admitted = yuzu::server::detail::classify_and_authorize_dispatch(
+            registry, caller, "echo", "sql",
+            [](std::string_view, std::string_view securable, yuzu::server::authz::Operation) {
+                return securable == "Infrastructure";
+            },
+            nullptr);
+        REQUIRE(admitted.has_value());
+        CHECK(admitted->execute_gate == ExecuteGate::None);
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: every {surface, read, outcome} series exists at 0 from "
+          "registration, and the live kind counter is untouched",
+          "[pg][rest][dex][device][live][perfread][metrics]") {
+    RestGsHarness h;
+    const std::string text = h.metrics.serialize();
+    const auto count_series = [&](const std::string& name) {
+        std::size_t n = 0;
+        for (std::size_t at = text.find("\n" + name + "{"); at != std::string::npos;
+             at = text.find("\n" + name + "{", at + 1))
+            ++n;
+        return n;
+    };
+    constexpr std::size_t kExpected = yuzu::server::live::kAllLiveSurfaces.size() *
+                                      yuzu::server::live::kAllDexEchoReads.size() *
+                                      yuzu::server::live::kAllLiveOutcomes.size();
+    static_assert(kExpected == 2 * 2 * 34, "the closed set the docs state");
+    CHECK(count_series("yuzu_server_dex_device_read_requests_total") == kExpected);
+    for (const auto surface : yuzu::server::live::kAllLiveSurfaces)
+        for (const auto read : yuzu::server::live::kAllDexEchoReads)
+            for (const auto o : yuzu::server::live::kAllLiveOutcomes) {
+                const std::string line =
+                    std::string("yuzu_server_dex_device_read_requests_total{surface=\"") +
+                    std::string(yuzu::server::live::to_token(surface)) + "\",read=\"" +
+                    std::string(read) + "\",outcome=\"" +
+                    std::string(yuzu::server::live::to_token(o)) + "\"} 0\n";
+                INFO(line);
+                CHECK(text.find(line) != std::string::npos);
+            }
+    // The 22-kind counter keeps its own series count and gains no dex label.
+    CHECK(count_series("yuzu_server_live_requests_total") ==
+          yuzu::server::live::kAllLiveSurfaces.size() * yuzu::server::live::kAllKindLabels.size() *
+              yuzu::server::live::kAllLiveOutcomes.size());
+    CHECK(text.find("kind=\"perf\"") == std::string::npos);
+    CHECK(text.find("kind=\"procperf\"") == std::string::npos);
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// Guardian Baseline reads
+// (GET /api/v1/guaranteed-state/baselines and .../baselines/{baseline_id})
+// The real-gate authz cases (a group-confined caller, a real service-scoped token, RBAC off)
+// live in test_rest_guardian_baselines_real_gate_authz.cpp; this harness stands a stub gate.
+// ═════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+constexpr const char* kBlSpecMarker = "BL-SPEC-MARKER";
+constexpr const char* kBlEventMarker = "BL-EVENT-MARKER";
+
+// A deployed Baseline whose live members have drifted from its snapshot, an assignment, and a
+// raw census over two members. Returns the baseline id.
+std::string seed_drift_baseline(RestGsHarness& h) {
+    h.seed_rule("bl-r1", "guard-one", true,
+                std::string(R"({"spark":{"type":"registry-change","params":{"hive":"HKLM"}},)") +
+                    R"("assertion":{"type":"registry-value-equals","params":{"value_name":"Start",)" +
+                    R"("expected":")" + kBlSpecMarker + R"("}},"remediation":{"type":"alert-only"}})");
+    h.seed_rule("bl-r2", "guard-two");
+    // Snapshot = {bl-r1}; live members = {bl-r1, bl-r2}: drifted.
+    const auto bid = h.seed_deployed_baseline("Drifted Baseline", {"bl-r1"});
+    REQUIRE(h.baseline_store->set_members(bid, {"bl-r1", "bl-r2"}).has_value());
+    REQUIRE(h.baseline_store
+                ->set_assignment(bid, {{"g-prod", kAssignInclude}, {"g-jump", kAssignExclude}})
+                .has_value());
+    h.seed_status("bl-e1", "WS-1", "bl-r1", "drift.detected", "2026-06-20T10:00:00Z");
+    h.seed_status("bl-e2", "WS-2", "bl-r1", "guard.compliant", "2026-06-20T10:00:00Z");
+    h.seed_status("bl-e3", "WS-1", "bl-r2", "guard.unhealthy", "2026-06-20T10:00:00Z");
+    // An event whose text must never reach a Baseline read.
+    GuaranteedStateEventRow e;
+    e.event_id = "bl-ev";
+    e.rule_id = "bl-r1";
+    e.agent_id = "WS-3";
+    e.event_type = "guard.compliant";
+    e.severity = "info";
+    e.detail_json = std::string("{\"note\":\"") + kBlEventMarker + "\"}";
+    e.timestamp = "2026-06-21T10:00:00Z";
+    e.agent_ns = yuzu::test::iso8601_to_ns(e.timestamp);
+    REQUIRE(h.store->insert_event(e).has_value());
+    return bid;
+}
+
+} // namespace
+
+TEST_CASE("REST gs.baselines: the list returns configuration rows with the drift flag and group "
+          "counts, and writes no audit row",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    const auto drifted = seed_drift_baseline(h);
+    Baseline draft;
+    draft.name = "A Draft Baseline";
+    REQUIRE(h.baseline_store->create_baseline(draft).has_value());
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto j = nlohmann::json::parse(res->body);
+    REQUIRE(j["data"].is_array());
+    REQUIRE(j["data"].size() == 2);
+    // Ordered by name.
+    CHECK(j["data"][0]["name"] == "A Draft Baseline");
+    CHECK(j["data"][0]["lifecycle"] == "draft");
+    CHECK(j["data"][0]["drifted"] == false);
+    CHECK(j["data"][0]["member_count"] == 0);
+    CHECK(j["data"][1]["baseline_id"] == drifted);
+    CHECK(j["data"][1]["lifecycle"] == "deployed");
+    CHECK(j["data"][1]["drifted"] == true);
+    CHECK(j["data"][1]["snapshot_state"] == "ok");
+    CHECK(j["data"][0]["snapshot_state"] == "none");
+    CHECK(j["data"][1]["member_count"] == 2);
+    CHECK(j["data"][1]["include_group_count"] == 1);
+    CHECK(j["data"][1]["exclude_group_count"] == 1);
+    CHECK(j["pagination"]["total"] == 2);
+    CHECK(j["pagination"]["page_size"] == 2);
+    CHECK(j["pagination"]["truncated"] == false);
+    CHECK(j["meta"]["api_version"] == "v1");
+    // Configuration only: no census, no rule spec, no event text.
+    for (const char* leak : {"census", kBlSpecMarker, kBlEventMarker, "spec_json", "WS-1"})
+        CHECK(res->body.find(leak) == std::string::npos);
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("REST gs.baselines: an empty catalogue is a 200 with an empty list",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto j = nlohmann::json::parse(res->body);
+    REQUIRE(j["data"].is_array());
+    CHECK(j["data"].empty());
+    CHECK(j["pagination"]["total"] == 0);
+    CHECK(j["pagination"]["truncated"] == false);
+}
+
+TEST_CASE("REST gs.baselines: a list cut at the cap reports the true total and truncated",
+          "[pg][rest][guaranteed_state][baselines]") {
+    auto seam_api = std::make_shared<yuzu::server::test::FnGuardianApi>(
+        yuzu::server::test::FnGuardianApi::ListRulesFn{},
+        yuzu::server::test::FnGuardianApi::GetRuleFn{},
+        yuzu::server::test::FnGuardianApi::StatusFn{},
+        yuzu::server::test::FnGuardianApi::AgentStatusFn{},
+        yuzu::server::test::FnGuardianApi::RuleStatusFn{},
+        yuzu::server::test::FnGuardianApi::DeviceGuardsFn{},
+        yuzu::server::test::FnGuardianApi::DeviceComplianceFn{},
+        yuzu::server::test::FnGuardianApi::ListEventsFn{},
+        []() -> std::expected<yuzu::server::BaselineList, std::string> {
+            yuzu::server::BaselineList l;
+            for (int i = 0; i < 3; ++i) {
+                yuzu::server::BaselineSummary s;
+                s.baseline_id = "00000000000" + std::to_string(i);
+                s.name = "seam-" + std::to_string(i);
+                l.items.push_back(s);
+            }
+            l.total = 501;
+            l.truncated = true;
+            return l;
+        });
+    RestGsHarness h(true, true, true, true, nullptr, true, seam_api);
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto j = nlohmann::json::parse(res->body);
+    CHECK(j["data"].size() == 3);
+    CHECK(j["pagination"]["total"] == 501);
+    CHECK(j["pagination"]["page_size"] == 3);
+    CHECK(j["pagination"]["truncated"] == true);
+    CHECK(j["data"][0]["name"] == "seam-0");
+}
+
+TEST_CASE("REST gs.baselines: a degraded list read is a retryable 503, never an empty list",
+          "[pg][rest][guaranteed_state][baselines]") {
+    // The double's list is unwired, which it reports as a degrade.
+    auto seam_api = std::make_shared<yuzu::server::test::FnGuardianApi>();
+    RestGsHarness h(true, true, true, true, nullptr, true, seam_api);
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    auto j = nlohmann::json::parse(res->body);
+    CHECK(j["error"]["retry_after_ms"] == 5000);
+    CHECK_FALSE(j.contains("data"));
+    CHECK(res->body.find("FnGuardianApi") == std::string::npos); // the internal error text
+}
+
+TEST_CASE("REST gs.baselines: a real store fault under the list is a 503",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    seed_drift_baseline(h);
+    yuzu::server::pg::PgConn conn{PQconnectdb(h.bl_db_pg->dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult drop{PQexec(conn.get(), "DROP SCHEMA baseline_store CASCADE")};
+    REQUIRE(drop.ok());
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK_FALSE(nlohmann::json::parse(res->body).contains("data"));
+    auto detail_res = h.sink.Get("/api/v1/guaranteed-state/baselines/abcdefabcdef");
+    REQUIRE(detail_res);
+    CHECK(detail_res->status == 503); // a degrade is never a 404
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("REST gs.baselines/{id}: the detail carries the live members, the enforced snapshot, "
+          "the drift flag, the assignment and a raw per-member census",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    const auto bid = seed_drift_baseline(h);
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto j = nlohmann::json::parse(res->body);
+    const auto& d = j["data"];
+    CHECK(d["baseline_id"] == bid);
+    CHECK(d["name"] == "Drifted Baseline");
+    CHECK(d["lifecycle"] == "deployed");
+    CHECK(d["drifted"] == true);
+    CHECK(d["member_count"] == 2);
+    CHECK(d["census_basis"] == "raw");
+    CHECK(d["census_member_set"] == "live");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1"}));
+    CHECK(d["assignment"]["include_groups"] == nlohmann::json::array({"g-prod"}));
+    CHECK(d["assignment"]["exclude_groups"] == nlohmann::json::array({"g-jump"}));
+    REQUIRE(d["members"].size() == 2);
+    CHECK(d["members"][0]["rule_id"] == "bl-r1");
+    CHECK(d["members"][0]["name"] == "guard-one");
+    CHECK(d["members"][0]["rule_resolved"] == true);
+    CHECK(d["members"][0]["census"]["compliant"] == 2); // WS-2 and WS-3 reported compliant
+    CHECK(d["members"][0]["census"]["drifted"] == 1);
+    CHECK(d["members"][0]["census"]["total"] == 3);
+    CHECK(d["members"][1]["rule_id"] == "bl-r2");
+    CHECK(d["members"][1]["census"]["errored"] == 1);
+    CHECK(d["census"]["total"] == 4);
+    CHECK(d["census"]["compliant"] == 2);
+    CHECK(d["census"]["drifted"] == 1);
+    CHECK(d["census"]["errored"] == 1);
+    // No rule definition and no event text.
+    for (const char* leak : {kBlSpecMarker, kBlEventMarker, "spec_json", "yaml_source",
+                             "detail_json"})
+        CHECK(res->body.find(leak) == std::string::npos);
+    // The device ids behind the census are not named.
+    CHECK(res->body.find("WS-1") == std::string::npos);
+
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == "guaranteed_state.baseline.view");
+    CHECK(h.audit_log[0].result == "success");
+    CHECK(h.audit_log[0].target_type == "GuaranteedState");
+    CHECK(h.audit_log[0].target_id == bid);
+}
+
+TEST_CASE("REST gs.baselines/{id}: a deployed Baseline in sync with its snapshot is not drifted",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    h.seed_rule("bl-r2", "guard-two");
+    const auto bid = h.seed_deployed_baseline("In Sync Baseline", {"bl-r1", "bl-r2"});
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["lifecycle"] == "deployed");
+    CHECK(d["drifted"] == false);
+    CHECK(d["snapshot_state"] == "ok");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1", "bl-r2"}));
+    CHECK(d["members"].size() == 2);
+    CHECK(d["member_count"] == 2);
+}
+
+TEST_CASE("REST gs.baselines/{id}: a draft Baseline has an empty snapshot, snapshot_state none and "
+          "an empty assignment",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    Baseline draft;
+    draft.name = "Draft Baseline";
+    auto bid = h.baseline_store->create_baseline(draft);
+    REQUIRE(bid.has_value());
+    REQUIRE(h.baseline_store->set_members(*bid, {"bl-r1"}).has_value());
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + *bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["lifecycle"] == "draft");
+    CHECK(d["drifted"] == false);
+    CHECK(d["snapshot_state"] == "none");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array());
+    CHECK(d["assignment"]["include_groups"] == nlohmann::json::array());
+    CHECK(d["assignment"]["exclude_groups"] == nlohmann::json::array());
+    CHECK(d["members"].size() == 1);
+}
+
+TEST_CASE("REST gs.baselines/{id}: an unreadable deployed snapshot is drifted with snapshot_state "
+          "unreadable, never a quiet in-sync empty",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    const auto bid = h.seed_deployed_baseline("Unreadable Baseline", {"bl-r1"});
+    // Empty snapshot text is unreadable too: enforcement reads it as zero guards.
+    for (const char* bad : {"this is not json", ""}) {
+        INFO("snapshot text: '" << bad << "'");
+        Baseline b = *h.baseline_store->get_baseline(bid);
+        b.deployed_snapshot = bad;
+        REQUIRE(h.baseline_store->update_baseline(b).has_value());
+
+        auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const auto d = nlohmann::json::parse(res->body)["data"];
+        CHECK(d["lifecycle"] == "deployed");
+        CHECK(d["drifted"] == true);
+        CHECK(d["snapshot_state"] == "unreadable");
+        CHECK(d["deployed_snapshot_members"] == nlohmann::json::array());
+
+        // The list row agrees.
+        auto list = h.sink.Get("/api/v1/guaranteed-state/baselines");
+        REQUIRE(list);
+        const auto lj = nlohmann::json::parse(list->body);
+        REQUIRE(lj["data"].size() == 1);
+        CHECK(lj["data"][0]["snapshot_state"] == "unreadable");
+        CHECK(lj["data"][0]["drifted"] == true);
+    }
+}
+
+TEST_CASE("REST gs.baselines/{id}: an order-uncertain pair and an unrecognised state reach the "
+          "census as uncertain and unknown, and uncertain stays out of the total",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    const auto bid = h.seed_deployed_baseline("Census Baseline", {"bl-r1"});
+    // A verdict first seen at 10:00:10, then an EARLIER-stamped one: the row keeps the verdict
+    // and is flagged order_uncertain.
+    h.seed_status("cu-1", "WS-9", "bl-r1", "guard.compliant", "2026-06-20T10:00:10Z");
+    h.seed_status("cu-2", "WS-9", "bl-r1", "drift.detected", "2026-06-20T10:00:00Z");
+    // A stored state the census does not recognise.
+    h.seed_raw_status("WS-8", "bl-r1", "weird-state", "t");
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    REQUIRE(d["members"].size() == 1);
+    const auto& m = d["members"][0]["census"];
+    CHECK(m["compliant"] == 1);
+    CHECK(m["unknown"] == 1);
+    CHECK(m["uncertain"] == 1);
+    CHECK(m["total"] == 2); // uncertain is not a bucket
+    CHECK(d["census"]["compliant"] == 1);
+    CHECK(d["census"]["unknown"] == 1);
+    CHECK(d["census"]["uncertain"] == 1);
+    CHECK(d["census"]["total"] == 2);
+}
+
+TEST_CASE("REST gs.baselines/{id}: a member whose rule left the catalogue is flagged unresolved",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-live", "live-guard");
+    const auto bid = h.seed_deployed_baseline("Orphan Baseline", {"bl-live"});
+    // A member id with no catalogue row (deleted behind the Baseline).
+    REQUIRE(h.baseline_store->set_members(bid, {"bl-live", "bl-gone"}).has_value());
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    REQUIRE(d["members"].size() == 2);
+    CHECK(d["members"][0]["rule_id"] == "bl-gone");
+    CHECK(d["members"][0]["rule_resolved"] == false);
+    CHECK(d["members"][0]["name"] == "bl-gone");
+    CHECK(d["members"][1]["rule_resolved"] == true);
+}
+
+TEST_CASE("REST gs.baselines/{id}: an unknown id is a 404 and the audit row exists",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/ffffffffffff");
+    REQUIRE(res);
+    CHECK(res->status == 404);
+    CHECK(nlohmann::json::parse(res->body)["error"]["message"] == "baseline not found");
+    // Audited BEFORE the 404: existence is never revealed without a durable row.
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == "guaranteed_state.baseline.view");
+    CHECK(h.audit_log[0].result == "not_found");
+    CHECK(h.audit_log[0].target_id == "ffffffffffff");
+}
+
+TEST_CASE("REST gs.baselines/{id}: a malformed id is a 400 with no audit row",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    for (const char* bad : {"short", "A1B2C3D4E5F6", "a1b2c3d4e5f6a", "a1b2c3d4e5fg", "bl-s3"}) {
+        INFO(bad);
+        auto res = h.sink.Get(std::string("/api/v1/guaranteed-state/baselines/") + bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(nlohmann::json::parse(res->body)["error"]["code"] == 400);
+    }
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("REST gs.baselines/{id}: a degraded detail read is a 503, never a 404, and writes no "
+          "audit row",
+          "[pg][rest][guaranteed_state][baselines]") {
+    // The double's detail read is unwired, which it reports as a degrade.
+    auto seam_api = std::make_shared<yuzu::server::test::FnGuardianApi>();
+    RestGsHarness h(true, true, true, true, nullptr, true, seam_api);
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/abcdefabcdef");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("REST gs.baselines/{id}: an audit write failure is a 503 with Sec-Audit-Failed and no "
+          "body data",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    const auto bid = seed_drift_baseline(h);
+    h.audit_succeeds = false;
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->has_header("Sec-Audit-Failed"));
+    CHECK(res->body.find("Drifted Baseline") == std::string::npos);
+    CHECK_FALSE(nlohmann::json::parse(res->body).contains("data"));
+
+    // An unknown id fails the same way, so an outage never reveals existence.
+    auto miss = h.sink.Get("/api/v1/guaranteed-state/baselines/ffffffffffff");
+    REQUIRE(miss);
+    CHECK(miss->status == 503);
+    CHECK(miss->has_header("Sec-Audit-Failed"));
+
+    // The list writes no audit row, so the outage does not touch it.
+    auto list = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(list);
+    CHECK(list->status == 200);
+    CHECK_FALSE(list->has_header("Sec-Audit-Failed"));
+}
+
+TEST_CASE("REST gs.baselines: a service-scoped token is refused 403 with no permission named",
+          "[pg][rest][guaranteed_state][baselines][rbac]") {
+    RestGsHarness h;
+    const auto bid = seed_drift_baseline(h);
+    h.session_token_scope_service = "printers";
+
+    for (const std::string path :
+         {std::string("/api/v1/guaranteed-state/baselines"),
+          "/api/v1/guaranteed-state/baselines/" + bid}) {
+        INFO(path);
+        h.audit_log.clear();
+        auto res = h.sink.Get(path);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        const auto j = nlohmann::json::parse(res->body);
+        CHECK_FALSE(j["error"].contains("permission"));
+        CHECK(res->body.find("Drifted Baseline") == std::string::npos);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == "guaranteed_state.baseline.read");
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].target_type == "GuaranteedState");
+    }
+}
+
+TEST_CASE("REST gs.baselines: a caller without GuaranteedState:Read is refused before any read or "
+          "audit",
+          "[pg][rest][guaranteed_state][baselines][rbac]") {
+    RestGsHarness h;
+    const auto bid = seed_drift_baseline(h);
+    h.grant_perms = false;
+
+    CHECK(h.sink.Get("/api/v1/guaranteed-state/baselines")->status == 403);
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("Drifted Baseline") == std::string::npos);
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("REST gs.baselines (seam-bypass tripwire): both routes answer via GuardianApi, not the "
+          "raw store",
+          "[pg][rest][guaranteed_state][baselines][twins]") {
+    yuzu::server::BaselineDetail seam_detail;
+    seam_detail.summary.baseline_id = "abcdefabcdef";
+    seam_detail.summary.name = "seam-only-baseline";
+    auto seam_api = std::make_shared<yuzu::server::test::FnGuardianApi>(
+        yuzu::server::test::FnGuardianApi::ListRulesFn{},
+        yuzu::server::test::FnGuardianApi::GetRuleFn{},
+        yuzu::server::test::FnGuardianApi::StatusFn{},
+        yuzu::server::test::FnGuardianApi::AgentStatusFn{},
+        yuzu::server::test::FnGuardianApi::RuleStatusFn{},
+        yuzu::server::test::FnGuardianApi::DeviceGuardsFn{},
+        yuzu::server::test::FnGuardianApi::DeviceComplianceFn{},
+        yuzu::server::test::FnGuardianApi::ListEventsFn{},
+        []() -> std::expected<yuzu::server::BaselineList, std::string> {
+            yuzu::server::BaselineList l;
+            yuzu::server::BaselineSummary s;
+            s.baseline_id = "abcdefabcdef";
+            s.name = "seam-only-baseline";
+            l.items.push_back(s);
+            l.total = 1;
+            return l;
+        },
+        [seam_detail](const std::string& id)
+            -> std::expected<std::optional<yuzu::server::BaselineDetail>,
+                             yuzu::server::GuaranteedStateReadError> {
+            if (id == "abcdefabcdef")
+                return seam_detail;
+            return std::optional<yuzu::server::BaselineDetail>{};
+        });
+    RestGsHarness h(true, true, true, true, nullptr, true, seam_api);
+    // Nothing in the real store: a revert to the raw store would answer an empty list and a 404.
+    auto list = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(list);
+    CHECK(list->status == 200);
+    CHECK(nlohmann::json::parse(list->body)["data"][0]["name"] == "seam-only-baseline");
+    auto one = h.sink.Get("/api/v1/guaranteed-state/baselines/abcdefabcdef");
+    REQUIRE(one);
+    CHECK(one->status == 200);
+    CHECK(nlohmann::json::parse(one->body)["data"]["name"] == "seam-only-baseline");
+}
+
+// ── #7553: errored_rules counts online agents only ──
+
+TEST_CASE("REST gs.status: an offline agent's errored rule moves to offline_errored_rules, and the "
+          "per-agent route keeps its counts with agent_online false",
+          "[pg][rest][guaranteed_state][status]") {
+    RestGsHarness h;
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
+                ->status == 201);
+    h.seed_status("e1", "WS-1", "r1", "guard.unhealthy", "2026-06-20T10:00:00Z");
+
+    const auto data = [&](const char* path) {
+        auto res = h.sink.Get(path, h.status_route_headers());
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return nlohmann::json::parse(res->body)["data"];
+    };
+    auto fleet = data("/api/v1/guaranteed-state/status");
+    CHECK(fleet["errored_rules"].get<int>() == 0);
+    CHECK(fleet["offline_errored_rules"].get<int>() == 1);
+    auto device = data("/api/v1/guaranteed-state/status/WS-1");
+    CHECK(device["errored_rules"].get<int>() == 1);
+    CHECK_FALSE(device["agent_online"].get<bool>());
+
+    h.online_agents = {"WS-1"};
+    fleet = data("/api/v1/guaranteed-state/status");
+    CHECK(fleet["errored_rules"].get<int>() == 1);
+    CHECK(fleet["offline_errored_rules"].get<int>() == 0);
+    CHECK(data("/api/v1/guaranteed-state/status/WS-1")["agent_online"].get<bool>());
+
+    h.presence_degraded = true;
+    for (const char* path :
+         {"/api/v1/guaranteed-state/status", "/api/v1/guaranteed-state/status/WS-1"}) {
+        auto res = h.sink.Get(path, h.status_route_headers());
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->body.find("errored_rules") == std::string::npos);
+        const auto error = nlohmann::json::parse(res->body)["error"];
+        CHECK(error["message"] == "guaranteed-state or agent presence read degraded");
+        CHECK(error["retry_after_ms"] == 5000);
+    }
+}
+
+TEST_CASE("REST gs.status: a confined caller counts neither offline nor out-of-scope agents",
+          "[pg][rest][guaranteed_state][status][adr0017]") {
+    RestGsHarness h;
+    h.rbac_.set_rbac_enabled(true);
+    REQUIRE(h.rbac_.create_role({"GsReader", "", false, 0}).has_value());
+    REQUIRE(h.rbac_.set_permission({"GsReader", "GuaranteedState", "Read", "allow"}).has_value());
+    ManagementGroup g;
+    g.name = "RegionA";
+    g.membership_type = "static";
+    auto gid = h.mgmt_.create_group(g);
+    REQUIRE(gid.has_value());
+    REQUIRE(h.mgmt_.add_member(*gid, "WS-1").has_value());
+    REQUIRE(h.mgmt_.assign_role({*gid, "user", "carol", "GsReader"}).has_value());
+    h.session_user = "carol";
+
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
+                ->status == 201);
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r2", "rule-2"))
+                ->status == 201);
+    h.seed_status("e1", "WS-1", "r1", "guard.unhealthy", "2026-06-20T10:00:00Z"); // visible
+    h.seed_status("e2", "WS-2", "r2", "guard.unhealthy", "2026-06-20T10:00:00Z"); // hidden
+    h.online_agents = {"WS-2"}; // the only online agent is out of scope
+
+    const auto fleet = [&] {
+        auto res = h.sink.Get("/api/v1/guaranteed-state/status", h.status_route_headers());
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return nlohmann::json::parse(res->body)["data"];
+    };
+    auto j = fleet();
+    CHECK(j["errored_rules"].get<int>() == 0);         // empty intersection: 0, not the fleet
+    CHECK(j["offline_errored_rules"].get<int>() == 1); // WS-1's r1 only
+
+    h.online_agents = {"WS-1", "WS-2"};
+    j = fleet();
+    CHECK(j["errored_rules"].get<int>() == 1);
+    CHECK(j["offline_errored_rules"].get<int>() == 0);
 }

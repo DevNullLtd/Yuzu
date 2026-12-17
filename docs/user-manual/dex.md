@@ -531,7 +531,35 @@ its own, so leaving it, and the Scoring **Reload** button, still return to 7d.
   therefore needs the device online, the Echo perf sampler enabled, and (beyond
   `GuaranteedState:Read`) the **`Execution:Execute`** permission — without it
   the panel shows a note instead. Each query is audit-logged
-  (`dex.device.perf.query`).
+  (`dex.device.perf.query`). The result is shown only to the operator who
+  clicked **Load performance**: the server records that operator with the
+  command and the panel's result poll reads rows only for a command recorded
+  for the operator asking, so another operator who opens the same result URL
+  sees the waiting note and then the timeout note ("No result is shown for this
+  command. It may belong to another operator, or the device may not have
+  answered. Reload to retry."), with no audit row. An administrator is not
+  exempt from the owner bind. The poll answers `400` for a command id that holds
+  any character other than a letter, a digit, `_` or `-`. If a result never
+  renders for the operator who ran the panel, read
+  `yuzu_exec_correlation_write_degrade_total` first (the dispatch record was not
+  written), then `yuzu_server_poll_record_lookup_degraded_total{surface="dex_perf"}`
+  (the record could not be read). A
+  service-scoped API token cannot run the panel: it gets the note "Service-scoped
+  API tokens cannot run this tool, because its results can only be read by the
+  operator who ran it and a service-scoped token has no such identity. Use an
+  operator session." and nothing is dispatched (one `failure` audit row, `detail`
+  `service_scoped_refused`; see the Audit log reference). This binds the poll
+  only, and is not an authorization control: the stored rows stay readable by
+  command id through the generic response readers.
+
+  The same read is available to scripts and agentic workers as
+  `POST /api/v1/dex/devices/{id}/perf-live` and the MCP tool
+  `get_dex_device_perf_live` (see the machine-readable endpoints below): they
+  dispatch the same canned query as the caller, so with RBAC on they
+  additionally need the global `Infrastructure:Read` grant (seeded to
+  `Administrator` and `ITServiceOwner`; a role that can load the panel can be
+  refused there), and with RBAC off they are admin-only. They refuse a
+  service-scoped token outright.
 
   Below the panel, **vs fleet & cohort strips** place the device's *current*
   heartbeat values against the current fleet p50–p90 band (the marker turns
@@ -551,7 +579,14 @@ its own, so leaving it, and the Scoring **Reload** button, still return to 7d.
   rollup has completed yet — the device's
   read-only query surface deliberately hides plugin config, so the server
   does not guess which. App rows cross-link to the per-application
-  reliability drill.
+  reliability drill. The Top applications result is bound to the operator who
+  clicked **Load applications** in the same way as the performance panel above
+  (the same note and `service_scoped_refused` audit row, under
+  `dex.device.procperf.query`).
+  The machine-readable twins are `POST /api/v1/dex/devices/{id}/procperf-live`
+  and the MCP tool `get_dex_device_procperf_live`, which read the same top 25
+  applications over the fixed last 24 hours (there is no window parameter) under
+  the same verb.
 
   A third **Application performance over time** panel (behind its own "Load
   history" click) is the *retained* companion to the live Top-applications query:
@@ -704,6 +739,58 @@ does (agentic-first parity):
   4 in all; the tool is labelled as an action, not a passive read (not read-only,
   not idempotent), because every call dispatches a command to the device, writes
   audit rows and stores the result.
+- **`POST /api/v1/dex/devices/{id}/perf-live`** and
+  **`POST /api/v1/dex/devices/{id}/procperf-live`**, the device drill-down's
+  **Load performance** and **Load applications** reads: each dispatches one
+  canned read-only Echo query to the device and waits for the answer (POST, not
+  GET, for the same reason as `/live`). `perf-live` answers the device's last 48
+  hourly CPU, memory and disk-latency rollups as `points[]`; `procperf-live`
+  answers the top 25 applications by CPU over the fixed last 24 hours as
+  `apps[]` (image names only, never command lines), and is usage-class data
+  audited under its own verb. Neither takes a window or a body. With RBAC on, both
+  need scoped `GuaranteedState:Read` and `Execution:Execute` plus the global
+  `Infrastructure:Read` of the `echo`/`sql` pair (the query runs as the caller,
+  which the dashboard panels do not); with RBAC off they are admin-only. They
+  refuse a service-scoped token, take a lease of the same budget as `/live` (2
+  per caller, 4 in all, held until the read ends, up to about 25 seconds, even
+  if the client disconnects) and write `dex.device.perf.query` or
+  `dex.device.procperf.query` with `result=requested` before the dispatch,
+  failing closed if the row cannot be stored (REST writes no row for a served
+  answer). `data.status` is `ok`, `no_history` or `unavailable`; a `200` body
+  never carries a `device_error`. Their MCP twins are `get_dex_device_perf_live`
+  and `get_dex_device_procperf_live`, which cut an answer over 1 MiB where REST
+  refuses over 4 MiB. See the REST reference for the full error table.
+
+  **Reading an empty or failed answer.** `no_history` (a `200`) means the device
+  answered with a valid schema and no usable row. The shipped Echo `sql` action
+  reports no plugin status, so a device that has never collected, an empty
+  rollup table and a quarantined Echo database all read `no_history`, and the
+  server cannot tell them apart. A disabled collector is not one of them for the
+  perf read: its query has no time bound and disabling a collector leaves its
+  existing rows queryable, so a disabled perf source answers `ok` with its
+  stale rollups (check the newest `hour_ts`). The apps read is bounded to the
+  last 24 hours, so a disabled or quiet per-app collector reads `no_history`
+  once its last rows are older than that. Check the device's Echo and per-app
+  sampling settings. `unavailable` (a `200`) is returned only when the plugin
+  itself reports `constrained`, `unavailable` or `permission_denied` with no
+  row, so an empty list proves nothing; the shipped action does not report one,
+  so it is rare. Two device errors are a `502` (an MCP tool error). When the
+  device's `echo` query itself fails, the agent reports a failure whose reason
+  is its own `error|` line, so the message carries that device text (reason
+  `device_failed`; bad SQL, an offline store and an uninitialised database
+  differ in that text). `device_error` is the agent answering an error line
+  anywhere in a successful output, even after rows, or an output that was not
+  the expected shape. The REST messages read `device query failed: <text>` and
+  `device reported an error: <text>`; the MCP messages carry the label
+  `device query failed (device text): <text>` and `device reported an error
+  (device text): <text>`. The text is the device's own, cleaned (control and
+  direction characters removed) and cut to 200 bytes. The perf answer has no `generated_at` and its
+  query has no time bound, so a device that stopped collecting still answers its
+  last rollups: check the newest `hour_ts`. The apps answer has no timestamp at
+  all, and a device whose clock is skewed from the server's can read
+  `no_history` for it. For a passive history that sends nothing to the device,
+  use `GET /api/v1/dex/devices/{id}/app-perf` (MCP `get_dex_device_app_perf`), the
+  retained per-application daily summaries.
 
 The signal endpoints take a `window` of `24h`/`7d`/`30d`/`all` (and the
 catalogue rollup + per-signal drill-down additionally take the optional `os`

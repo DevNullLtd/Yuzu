@@ -1655,9 +1655,26 @@ grpc::Status AgentServiceImpl::Subscribe(
     // can tear this long-lived stream down if the cert is later revoked (the gate
     // above only runs once, at establishment). Only captured when a revocation
     // checker is wired (CA active) so a non-PKI deployment stores nothing.
-    registry_.set_stream(agent_id, stream, context,
-                         revocation_checker_ ? extract_peer_cert_pem(*context) : std::string{});
-    registry_.map_session(session_id, agent_id);
+    // ADR-3011: whether THIS call's peer proves the agent, computed from this call's own context
+    // and stored with the stream, never derived from the revocation argument below.
+    const auto stream_identities = extract_peer_identities(*context);
+    const bool identity_bound = stream_identity_bound(
+        stream_identities, agent_id, peer_cert_recognizer_ != nullptr,
+        peer_cert_recognizer_ && !stream_identities.empty() &&
+            peer_cert_recognizer_(extract_peer_cert_pem(*context)));
+    const auto attached = registry_.set_stream(
+        agent_id, stream, context,
+        revocation_checker_ ? extract_peer_cert_pem(*context) : std::string{}, session_id,
+        identity_bound);
+    // Every way out of this frame, unwinding included, detaches this stream: detach_stream clears
+    // it by identity and returns only once no send is still using it. The call after the read loop
+    // makes this one a repeat, which is safe.
+    struct DetachOnExit {
+        AgentRegistry& registry;
+        const std::shared_ptr<AgentSession>& session;
+        const AgentCommandStream* stream;
+        ~DetachOnExit() { registry.detach_stream(session, stream); }
+    } const detach_on_exit{registry_, attached, stream};
     // HA WS-5 #5685 follow-up: the arrival mirror of the departure mirror below. Hygiene only (it
     // drops a previous session's plugin list); the verdict is confirmed against the directory row.
     mirror_arrival_to_presence(
@@ -1980,9 +1997,10 @@ grpc::Status AgentServiceImpl::Subscribe(
         }
     }
 
-    // Agent disconnected — use session-aware cleanup so a stale Subscribe
-    // handler doesn't clobber a newer connection from the same agent_id.
-    registry_.clear_stream_if_session(agent_id, session_id);
+    // Agent disconnected — detach this handler's own stream (waiting for a write still using it),
+    // then use session-aware removal so a stale Subscribe handler doesn't clobber a newer
+    // connection from the same agent_id.
+    registry_.detach_stream(attached, stream);
     const bool removed_current_session = registry_.remove_agent_if_session(agent_id, session_id);
     // HA WS-5 (ADR-2002 §7a): mirror the departure into durable presence
     // (session clear, row kept for the roster, #5678) via the helper both
@@ -2124,18 +2142,21 @@ private:
 
 void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
                                                const std::string& plugin,
+                                               const std::string& action,
                                                const std::string& execution_id,
-                                               DispatchRecordLatch* latch) {
+                                               DispatchRecordLatch* latch,
+                                               const std::string& owner_key) {
     // Atomic snapshot — see notify_exec_tracker's identical load for the
     // detached gateway-forward-thread rationale (governance UAT 2026-05-06
     // Gate 7 re-review HIGH). A null tracker (not wired, or mid-shutdown) records nothing, which
     // the response side reads as unverified: counted below like any other failed record.
     //
-    // Best-effort: a false return degrades this one command (its responses are labelled
-    // unverified and carry no execution id; see record_command_dispatch's doc comment) and is
-    // deliberately not propagated to the dispatch caller — it is counted here so a sustained
-    // write-side degrade is visible in Prometheus (governance Gate 4/6 finding: previously
-    // log-only, asymmetric with the reap path's yuzu_exec_correlation_store_degrade_total).
+    // Best-effort: a false return from a failed write degrades this one command (its responses
+    // are labelled unverified and carry no execution id; see record_command_dispatch's doc
+    // comment; an owner conflict is the exception, below) and is deliberately not propagated to
+    // the dispatch caller; it is counted here so a sustained write-side degrade is visible in
+    // Prometheus (governance Gate 4/6 finding: previously log-only, asymmetric with the reap
+    // path's yuzu_exec_correlation_store_degrade_total).
     //
     // `latch` (dispatch_record_policy.hpp) is non-null only for a loop that writes one record per
     // target. Such a write uses the short fan-out lease budget, and once one write in the loop
@@ -2156,14 +2177,29 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
             tracker->note_unrecorded_dispatch();
         return;
     }
+    // #9163: an owner-conflict refusal (the id is already recorded for a different non-empty
+    // owner) is NOT a store outage. It must not trip the fan-out latch (the next target's write
+    // is unrelated and must still be attempted) and is not counted in
+    // `yuzu_exec_correlation_write_degrade_total` (that series means "check PostgreSQL health",
+    // which does not apply). The tracker logs it (throttled, command id only). The FIRST record
+    // still exists and is left unchanged, so replies to the id are NOT stored `~unverified`: they
+    // attach to the first record's plugin and execution id. For THIS execution id the dispatch is
+    // unrecorded, so the safe direction applies: its silent targets read `unknown`
+    // (`mark_correlation_lost`) and the unrecorded count widens the outbox redelivery horizon.
+    bool owner_conflict = false;
     const bool recorded =
-        tracker && (latch ? tracker->record_command_dispatch(command_id, plugin, execution_id,
-                                                             latch->lease_timeout())
-                          : tracker->record_command_dispatch(command_id, plugin, execution_id));
+        tracker && (latch ? tracker->record_command_dispatch(command_id, plugin, action,
+                                                             execution_id, latch->lease_timeout(),
+                                                             owner_key, &owner_conflict)
+                          : tracker->record_command_dispatch(command_id, plugin, action,
+                                                             execution_id, std::nullopt, owner_key,
+                                                             &owner_conflict));
     if (!recorded) {
-        if (latch)
-            latch->trip();
-        metrics_.counter("yuzu_exec_correlation_write_degrade_total").increment();
+        if (!owner_conflict) {
+            if (latch)
+                latch->trip();
+            metrics_.counter("yuzu_exec_correlation_write_degrade_total").increment();
+        }
         // #3678: see the skipped branch above. A null tracker has no sequence to advance (the
         // outbox's reader is then unreadable and holds), so there is nothing to count.
         if (tracker)
@@ -2616,6 +2652,12 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
     // the PreflightRunStore is the run's completion authority, NOT the executions
     // drawer. Notifying here would publish phantom agent-transition events. Skip.
     if (execution_id.starts_with("preflight-"))
+        return;
+
+    // File search job slice ids ("fsjob-<job>-<agent>-<slice>", minted by FileSearchJobRunner)
+    // are the same case: the runner reads each slice's rows back via query_by_execution, there is
+    // no ExecutionTracker row, and the FileSearchJobStore is the job's completion authority. Skip.
+    if (execution_id.starts_with("fsjob-"))
         return;
 
     // Deployment correlation ids ("deployment-<id>-stage" / "-exec", minted by the
@@ -3463,6 +3505,19 @@ AgentServiceImpl::PeerBindingOutcome AgentServiceImpl::evaluate_peer_binding(
     if (::yuzu::server::detail::ips_share_trusted_cidr(trusted_nat_cidrs, register_ip, subscribe_ip))
         return PeerBindingOutcome::advisory_nat_cidr;
     return PeerBindingOutcome::reject;
+}
+
+bool AgentServiceImpl::stream_identity_bound(const std::vector<std::string>& identities,
+                                             std::string_view agent_id, bool recognizer_wired,
+                                             bool recognised) {
+    if (agent_id.empty())
+        return false;
+    // No identities: a plaintext listener, or a TLS peer that presented no client certificate
+    // (extract_peer_identities answers nothing unless the peer is authenticated).
+    if (std::find(identities.begin(), identities.end(), agent_id) == identities.end())
+        return false;
+    // Hermes CRITICAL-1 (as in Register): a foreign-CA leaf carrying a spoofed CN is not ours.
+    return !recognizer_wired || recognised;
 }
 
 bool AgentServiceImpl::has_identity_overlap(const std::vector<std::string>& lhs,

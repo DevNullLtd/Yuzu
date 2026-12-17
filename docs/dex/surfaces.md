@@ -95,7 +95,8 @@ per-device app-usage route (see the map below). Conventions:
 - **Service-scoped tokens.** A token scoped to one service is refused on
   every DEX route except these:
   - The per-device routes under `/api/v1/dex/devices/{id}` accept it only for a
-    device tagged with its own service.
+    device tagged with its own service, except `perf-live` and `procperf-live`,
+    which refuse it outright (`403`, reason `service_scoped_refused`).
   - `GET /api/v1/dex/perf/app/devices` answers with only the devices the token
     can see.
   - Both kinds need RBAC enforcement to be on and the service owner role to hold
@@ -116,9 +117,11 @@ per-device app-usage route (see the map below). Conventions:
     data there either. The dashboard writes the same audit rows for the views
     that name devices, but a fragment still renders when a row cannot be
     stored, where REST refuses to answer.
-  - The per-device panels (device history, one observation, live performance,
-    Top applications and application history) follow the per-device rule. The
-    Application usage panel shows a permission note instead of an error.
+  - The per-device panels for device history, one observation and application
+    history follow the per-device rule. The live performance and Top
+    applications panels refuse a service-scoped token, as do their REST routes
+    and MCP tools (the panels show a note and send nothing). The Application
+    usage panel shows a permission note instead of an error.
 - **Management-group grants.** A grant scoped to a management group alone does
   not pass the aggregate reads, which need a global `GuaranteedState:Read`. It
   does pass the per-device reads for devices in the group.
@@ -147,7 +150,12 @@ Conventions:
   per-device app-usage tool needs `Forensics:Read` instead, and is available at
   every tier too. `get_dex_apps_usage` needs both `GuaranteedState:Read` and
   `Forensics:Read` (Administrator only while RBAC is off), and is available at
-  every tier.
+  every tier. The exception is the three live probes, `get_device_live`,
+  `get_dex_device_perf_live` and `get_dex_device_procperf_live`: they dispatch a
+  command to the device, so they also need `Execution:Execute` and are refused
+  for a `readonly` and a `supervised` token. The last two additionally need the
+  global `Infrastructure:Read` of the `echo`/`sql` pair, because they dispatch as
+  the caller (admin-only while RBAC is off).
 - **Same model, same numbers.** A tool answers from the same read model as the
   REST route it mirrors (where the route has a tool), so the two agree figure for
   figure. Tool arguments
@@ -173,7 +181,9 @@ Conventions:
   `get_dex_device_history`, `get_dex_observation` and
   `get_dex_device_app_perf`), which accept it only for a device tagged with its
   own service, and `list_dex_app_perf_devices`, which answers with only the
-  devices the token can see. The other tools are refused, either before the
+  devices the token can see. `get_dex_device_perf_live` and
+  `get_dex_device_procperf_live` refuse it with `-32003` and the reason
+  `service_scoped_refused`. The other tools are refused, either before the
   handler runs or by the handler's own permission check.
 
 Worked example: ask for the fleet's CPU, memory and disk figures.
@@ -245,7 +255,7 @@ this map; see [network](network.md).
 | Cohort benchmarking by tag value | Performance | `GET /api/v1/dex/perf/cohorts` | `get_dex_perf_cohorts` | Heartbeat performance tags, device tags | Read; not audited | [performance](performance.md) |
 | Compare two cohorts | Performance | `GET /api/v1/dex/perf/cohort-diff` | `get_dex_perf_cohort_diff` | Heartbeat performance tags, device tags | Read; not audited | [performance](performance.md) |
 | Devices behind a metric, a cohort or not reporting | Performance drill | `GET /api/v1/dex/perf/devices` | `list_dex_perf_devices` | Heartbeat performance tags | Read; audited `dex.perf.device.view` | [performance](performance.md) |
-| One device's live performance (dashboard only) | Device drill, device performance panel | None | None | Echo `perf` | Read and `Execution:Execute`, both scoped to the device; audited `dex.device.perf.query` | [performance](performance.md) |
+| One device's live performance | Device drill, device performance panel | `POST /api/v1/dex/devices/{id}/perf-live` | `get_dex_device_perf_live` | Echo `perf` | Read and `Execution:Execute`, both scoped to the device, plus the global `Infrastructure:Read` of the `echo`/`sql` pair on REST and MCP (admin-only while RBAC is off); a service-scoped token is refused; audited `dex.device.perf.query` (`requested` before the dispatch, fail-closed, on REST and MCP) | [performance](performance.md) |
 
 ### Application performance over time
 
@@ -256,7 +266,7 @@ this map; see [network](network.md).
 | Devices behind one application version | App Performance, version drill | `GET /api/v1/dex/perf/app/devices` | `list_dex_app_perf_devices` | Echo `procperf`, daily sync | Fleet read, confined to visible devices; a service-scoped token gets only the devices it can see; audited `dex.app_perf.devices.view` | [app performance](app-performance.md) |
 | Trend for one management group | App Performance | `GET /api/v1/dex/perf/group` | `get_dex_group_app_perf` | Echo `procperf`, daily sync | Read; not audited on success | [app performance](app-performance.md) |
 | Trend for one device-tag cohort | App Performance | `GET /api/v1/dex/perf/tag` | `get_dex_tag_app_perf` | Echo `procperf`, daily sync | Read; not audited on success | [app performance](app-performance.md) |
-| One device's live top applications (dashboard only) | Device drill, Top applications panel | None | None | Echo `procperf` | Read and `Execution:Execute`, both scoped to the device; audited `dex.device.procperf.query` | [app performance](app-performance.md) |
+| One device's live top applications | Device drill, Top applications panel | `POST /api/v1/dex/devices/{id}/procperf-live` | `get_dex_device_procperf_live` | Echo `procperf` | Read and `Execution:Execute`, both scoped to the device, plus the global `Infrastructure:Read` of the `echo`/`sql` pair on REST and MCP (admin-only while RBAC is off); a service-scoped token is refused; audited `dex.device.procperf.query` (usage-class; `requested` before the dispatch, fail-closed, on REST and MCP) | [app performance](app-performance.md) |
 | One device's retained per-application history | Device drill | `GET /api/v1/dex/devices/{id}/app-perf` | `get_dex_device_app_perf` | Echo `procperf`, daily sync | Read, scoped to the device; a service-scoped token reaches only devices tagged with its own service; audited `dex.device.app_perf.view` | [app performance](app-performance.md) |
 | Before and after comparison of two versions | `/auto` Verify stage | `GET /api/v1/dex/perf/compare` | `compare_app_perf_versions` | Echo `procperf`, daily sync | Read; audited `dex.app_perf.compare` on REST and the Verify stage, `mcp.compare_app_perf_versions` on MCP success; the Verify stage's per-machine table is audited `dex.app_perf.compare.drill` | [app performance](app-performance.md) |
 

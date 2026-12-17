@@ -985,7 +985,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 |---|---|---|---|---|---|
 | `crossplatform.software.inventory` | list | Q | WLM | *(none)* | name:string, version:string, publisher:string, install_date:string, install_location:string, bundle_id:string |
 | `crossplatform.software.query` | query | Q | WLM | name:string (req) | found:bool, name:string, version:string, publisher:string |
-| `device.software_actions.list_upgradable` | upgradable | Q | WLM | *(none)* | package_name:string, current_version:string, available_version:string |
+| `device.software_actions.list_upgradable` | upgradable | Q | WLM | session_user:string (optional; Windows only, ignored elsewhere) | user:string, session:int64, status:string (Windows: the agent writes user, session and status), package_name:string, current_version:string, available_version:string |
 | `device.software_actions.installed_count` | count | Q | WLM | *(none)* | count:int32 |
 | `windows.software.msi.list` | msi list | Q | W | *(none)* | product_code:guid, name:string, version:string |
 | `windows.software.msi.product_codes` | msi codes | Q | W | *(none)* | product_code:guid, name:string |
@@ -1057,7 +1057,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `windows.registry.get_value` | get_value | Q | W | hive:enum (req), key:string (req), name:string (req) | value:string, type:string |
+| `windows.registry.get_value` | get_value | Q | W | hive:enum (req), key:string (req), name:string | value:string, type:string |
 | `windows.registry.get_user_value` | get_user_value | Q | W | username:string, sid:string, key:string (req), name:string | username:string, value:string, type:string |
 | `windows.registry.list_profiles` | list_profiles | Q | W | (none) | sid:string, profile_name:string, profile_path:string, hive_state:string |
 | `windows.registry.set_value` | set_value | A | W | hive:enum (req), key:string (req), name:string (req), value:string, data_hex:string (send one of the two), type:enum | status:string |

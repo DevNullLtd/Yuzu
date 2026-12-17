@@ -120,6 +120,12 @@ verdict_replay_test_() ->
         fun recovery_triggers_no_replay/0),
       t("a verdict naming at least half its batch replays every agent (server_lost_state)",
         fun majority_verdict_replays_every_agent/0),
+      t("#9214 a flush whose listed ids are all replay-only replays only the named sessions",
+        fun flush_replay_only_verdict_replays_only_the_named/0),
+      t("a truncated verdict made only of replay-only ids replays only the named",
+        fun truncated_replay_only_verdict_replays_only_the_named/0),
+      t("#9214 a verdict whose ids are all replay-only (no directory-unknown) replays only the named sessions",
+        fun replay_only_verdict_replays_only_the_named/0),
       t("a verdict naming less than half its batch replays only the named sessions",
         fun minority_verdict_replays_only_the_named/0),
       t("in a small fleet one unknown session of a batch of one replays every agent",
@@ -1003,7 +1009,7 @@ recovery_triggers_no_replay() ->
 majority_verdict_replays_every_agent() ->
     watch(),
     [A1, A2, A3] = [bind_agent(S) || S <- [<<"mv1">>, <<"mv2">>, <<"mv3">>]],
-    ok = yuzu_gw_upstream:replay_sessions([sid(A1), sid(A2)], #{batch => 3}),
+    ok = yuzu_gw_upstream:replay_sessions([sid(A1), sid(A2)], #{batch => 3, unknown => 2}),
     await(fun() -> length(replay_hdrs()) >= 3 end),
     await_idle(),
     ?assertEqual(lists:sort([sid(A1), sid(A2), sid(A3)]), lists:sort(replay_hdrs())),
@@ -1012,11 +1018,34 @@ majority_verdict_replays_every_agent() ->
     ?assertEqual([#{count => 1}], triggers(server_lost_state)),
     ?assertEqual(3, length([E || {M, _} = E <- events(?EV_REPLAY), maps:get(replayed, M) > 0])).
 
+%% #9214: every listed id is replay-only (the directory knows the session; this
+%% replica has no local entry or delivery path for it), so the verdict says
+%% unknown => 0. Even when they are the whole batch there is no evidence the
+%% server lost its state: only the named sessions are replayed, never every agent.
+replay_only_verdict_replays_only_the_named() ->
+    watch(),
+    [A1, _A2, _A3] = [bind_agent(S) || S <- [<<"ro1">>, <<"ro2">>, <<"ro3">>]],
+    ok = yuzu_gw_upstream:replay_sessions([sid(A1)], #{batch => 1, unknown => 0}),
+    await(fun() -> length(replay_hdrs()) >= 1 end),
+    sync(),
+    timer:sleep(50),
+    await_idle(),
+    ?assertEqual([sid(A1)], replay_hdrs()),
+    ?assertEqual([], triggers(server_lost_state)),
+    %% A verdict that does not say how many are unknown is no evidence either.
+    [B1, _B2] = [bind_agent(S) || S <- [<<"ro4">>, <<"ro5">>]],
+    ok = yuzu_gw_upstream:replay_sessions([sid(B1)], #{batch => 1}),
+    await(fun() -> length(replay_hdrs()) >= 2 end),
+    sync(),
+    timer:sleep(50),
+    await_idle(),
+    ?assertEqual([], triggers(server_lost_state)).
+
 %% Two unknown of a batch of five: those two agents, not the server's state.
 minority_verdict_replays_only_the_named() ->
     watch(),
     [A1, A2, _A3] = [bind_agent(S) || S <- [<<"nv1">>, <<"nv2">>, <<"nv3">>]],
-    ok = yuzu_gw_upstream:replay_sessions([sid(A1), sid(A2)], #{batch => 5}),
+    ok = yuzu_gw_upstream:replay_sessions([sid(A1), sid(A2)], #{batch => 5, unknown => 2}),
     await(fun() -> length(replay_hdrs()) >= 2 end),
     sync(),
     timer:sleep(50),
@@ -1030,7 +1059,7 @@ minority_verdict_replays_only_the_named() ->
 small_fleet_single_unknown_replays_every_agent() ->
     watch(),
     [A1, A2, A3] = [bind_agent(S) || S <- [<<"sv1">>, <<"sv2">>, <<"sv3">>]],
-    ok = yuzu_gw_upstream:replay_sessions([sid(A1)], #{batch => 1}),
+    ok = yuzu_gw_upstream:replay_sessions([sid(A1)], #{batch => 1, unknown => 1}),
     await(fun() -> length(replay_hdrs()) >= 3 end),
     await_idle(),
     ?assertEqual(lists:sort([sid(A1), sid(A2), sid(A3)]), lists:sort(replay_hdrs())),
@@ -1049,14 +1078,14 @@ large_fleet_needs_the_floor() ->
                   #{id => Id, sid => Sid}
               end || I <- lists:seq(1, 192)],
     [A1, A2, A3 | _] = Agents,
-    ok = yuzu_gw_upstream:replay_sessions([sid(A1), sid(A2)], #{batch => 2}),
+    ok = yuzu_gw_upstream:replay_sessions([sid(A1), sid(A2)], #{batch => 2, unknown => 2}),
     await(fun() -> length(replay_hdrs()) >= 2 end),
     sync(),
     timer:sleep(50),
     await_idle(),
     ?assertEqual(2, length(replay_hdrs())),
     ?assertEqual([], triggers(server_lost_state)),
-    ok = yuzu_gw_upstream:replay_sessions([sid(A1), sid(A2), sid(A3)], #{batch => 3}),
+    ok = yuzu_gw_upstream:replay_sessions([sid(A1), sid(A2), sid(A3)], #{batch => 3, unknown => 3}),
     await(fun() -> length(replay_hdrs()) >= 192 end),
     await_idle(),
     ?assertEqual(192, length(lists:usort(replay_hdrs()))),
@@ -1067,11 +1096,11 @@ large_fleet_needs_the_floor() ->
 full_replay_cooldown() ->
     watch(),
     [A1, A2, A3] = [bind_agent(S) || S <- [<<"cd1">>, <<"cd2">>, <<"cd3">>]],
-    ok = yuzu_gw_upstream:replay_sessions([sid(A1), sid(A2)], #{batch => 2}),
+    ok = yuzu_gw_upstream:replay_sessions([sid(A1), sid(A2)], #{batch => 2, unknown => 2}),
     await(fun() -> length(replay_hdrs()) >= 3 end),
     await_idle(),
     [B1, B2, _B3] = [bind_agent(S) || S <- [<<"cd4">>, <<"cd5">>, <<"cd6">>]],
-    ok = yuzu_gw_upstream:replay_sessions([sid(B1), sid(B2)], #{batch => 2}),
+    ok = yuzu_gw_upstream:replay_sessions([sid(B1), sid(B2)], #{batch => 2, unknown => 2}),
     await(fun() -> length(replay_hdrs()) >= 5 end),
     sync(),
     timer:sleep(50),
@@ -1320,12 +1349,23 @@ triggered_fires_once_per_appending_cast() ->
 %% re-send CONNECTED, so the replay waits for headroom. The queued entry
 %% is not popped and not stamped. Once a worker finishes, a held notification is
 %% sent, the store drops below half and the replay runs.
+%%
+%% Every notify worker this test starts has finished before it returns. A
+%% worker still blocked in the mock outlives the test and the upstream: when it
+%% returns, meck records the call in the history of whatever yuzu_grpc_client
+%% mock is loaded then, that is in a later test.
 notify_pressure_holds_the_head_unstamped() ->
     watch(),
     A = bind_agent(<<"e19">>),
+    %% 1 once the test is over: a worker blocked in the mock, or one that
+    %% enters it later, then returns within 10 ms.
+    Open = atomics:new(1, []),
     mock_unary(fun(<<"NotifyStreamStatus">>, _Req, _Hdr) ->
-                       notify({notify_entered, self()}),
-                       receive release -> ok after 10000 -> ok end,
+                       case atomics:get(Open, 1) of
+                           1 -> ok;
+                           0 -> notify({notify_entered, self()}),
+                                await_release(Open, erlang:monotonic_time(millisecond) + 10000)
+                       end,
                        {ok, #{}, #{}};
                   (M, R, H) -> default_rpc(M, R, H)
                end),
@@ -1334,26 +1374,74 @@ notify_pressure_holds_the_head_unstamped() ->
                         <<"notify-agent-", (integer_to_binary(I))/binary>>,
                         <<"notify-session">>, connected, <<"peer">>, <<"home">>)
              end,
-    Workers = [begin
-                   Notify(I),
-                   receive {notify_entered, W} -> W
-                   after 3000 -> erlang:error({notify_worker_not_started, I})
-                   end
-               end || I <- lists:seq(1, 10)],
-    [Notify(I) || I <- lists:seq(11, 20)],
-    try
-        ok = yuzu_gw_upstream:replay_sessions([sid(A)]),
-        sync(),
-        ?assertMatch([{_, _, _}], up_get(replay_queue)),
-        ?assertEqual(0, proxy_count()),
-        ?assertEqual(#{}, up_get(recent_replays)),
-        hd(Workers) ! release,
-        await(fun() -> replay_hdrs() =/= [] end),
-        await_idle(),
-        ?assertEqual([sid(A)], replay_hdrs())
-    after
-        [W ! release || W <- Workers],
-        [receive {notify_entered, W} -> W ! release after 0 -> ok end || _ <- lists:seq(1, 10)]
+    Outcome = try
+                  Workers = [begin
+                                 Notify(I),
+                                 receive {notify_entered, W} -> W
+                                 after 3000 -> erlang:error({notify_worker_not_started, I})
+                                 end
+                             end || I <- lists:seq(1, 10)],
+                  [Notify(I) || I <- lists:seq(11, 20)],
+                  ok = yuzu_gw_upstream:replay_sessions([sid(A)]),
+                  sync(),
+                  ?assertMatch([{_, _, _}], up_get(replay_queue)),
+                  ?assertEqual(0, proxy_count()),
+                  ?assertEqual(#{}, up_get(recent_replays)),
+                  hd(Workers) ! release,
+                  await(fun() -> replay_hdrs() =/= [] end),
+                  await_idle(),
+                  ?assertEqual([sid(A)], replay_hdrs())
+              catch
+                  Class:Reason:Stack -> {raised, Class, Reason, Stack}
+              end,
+    %% Released whatever the outcome. After a failure, a failure of the release
+    %% itself is not raised: the test's own failure is the one reported.
+    case Outcome of
+        {raised, C, R, St} ->
+            _ = (catch release_notify_workers(Open)),
+            erlang:raise(C, R, St);
+        _ ->
+            ok = release_notify_workers(Open)
+    end.
+
+%% How a worker in E19's mock waits: for its own release, or for the gate to
+%% open, or for 10 s, whichever comes first.
+await_release(Open, Deadline) ->
+    receive
+        release -> ok
+    after 10 ->
+        case atomics:get(Open, 1) =:= 1
+                 orelse erlang:monotonic_time(millisecond) >= Deadline of
+            true  -> ok;
+            false -> await_release(Open, Deadline)
+        end
+    end.
+
+%% Open the gate, so every notify worker returns (the ones blocked in the mock
+%% now and the ones the upstream starts for what it still holds), and wait
+%% until the upstream has none in flight and holds nothing.
+release_notify_workers(Open) ->
+    atomics:put(Open, 1, 1),
+    release_notify_workers_until(erlang:monotonic_time(millisecond) + 5000).
+
+release_notify_workers_until(Deadline) ->
+    %% Announcements still in the mailbox are only noise now.
+    receive
+        {notify_entered, _} -> release_notify_workers_until(Deadline)
+    after 10 ->
+        %% One read of the state, so both fields describe the same moment.
+        State = sys:get_state(yuzu_gw_upstream),
+        Pids = element(up_index(notify_pids), State),
+        Held = yuzu_gw_notify_queue:size(element(up_index(notify_pending), State)),
+        case {map_size(Pids), Held} of
+            {0, 0} ->
+                ok;
+            {InFlight, _} ->
+                case erlang:monotonic_time(millisecond) < Deadline of
+                    true  -> release_notify_workers_until(Deadline);
+                    false -> erlang:error({notify_workers_still_running, InFlight, Held})
+                end
+        end
     end.
 
 %% E20: the server answers OK but with accepted=false. The agent is
@@ -1884,7 +1972,8 @@ truncated_verdict_replays_every_agent() ->
         A1 = bind_agent(<<"f8a">>),
         A2 = bind_agent(<<"f8b">>),
         mock_batch(#{acknowledged_count => 0, unknown_session_ids => [sid(A1)],
-                     unknown_session_ids_truncated => true}),
+                     unknown_session_ids_truncated => true,
+                     directory_unknown_session_count => 4097}),
         ok = flush_one(),
         await(fun() -> length(replay_hdrs()) >= 2 end),
         await_idle(),
@@ -1904,12 +1993,55 @@ flush_majority_verdict_replays_every_agent() ->
     Buf = start_buffer(),
     try
         [A1, A2, A3] = [bind_agent(S) || S <- [<<"fm1">>, <<"fm2">>, <<"fm3">>]],
-        mock_batch(#{acknowledged_count => 2, unknown_session_ids => [sid(A1), sid(A2)]}),
+        mock_batch(#{acknowledged_count => 2, unknown_session_ids => [sid(A1), sid(A2)],
+                     directory_unknown_session_count => 2}),
         ok = flush_sessions([A1, A2]),
         await(fun() -> length(replay_hdrs()) >= 3 end),
         await_idle(),
         ?assertEqual(lists:sort([sid(A1), sid(A2), sid(A3)]), lists:sort(replay_hdrs())),
         ?assertEqual([#{count => 1}], triggers(server_lost_state))
+    after
+        stop_buffer(Buf)
+    end.
+
+%% #9214: the same flush, but the server lists the two sessions only for replay
+%% (it knows them; this replica has no local entry): directory_unknown_session_count
+%% is 0, so only the two named are replayed and the third agent is left alone.
+flush_replay_only_verdict_replays_only_the_named() ->
+    watch(),
+    Buf = start_buffer(),
+    try
+        [A1, A2, _A3] = [bind_agent(S) || S <- [<<"fr1">>, <<"fr2">>, <<"fr3">>]],
+        mock_batch(#{acknowledged_count => 2, unknown_session_ids => [sid(A1), sid(A2)],
+                     directory_unknown_session_count => 0}),
+        ok = flush_sessions([A1, A2]),
+        await(fun() -> length(replay_hdrs()) >= 2 end),
+        sync(),
+        timer:sleep(50),
+        await_idle(),
+        ?assertEqual(lists:sort([sid(A1), sid(A2)]), lists:sort(replay_hdrs())),
+        ?assertEqual([], triggers(server_lost_state))
+    after
+        stop_buffer(Buf)
+    end.
+
+%% The listing overflowed the cap with replay-only ids and the server counts no
+%% directory-unknown session: truncation alone is not lost-state evidence.
+truncated_replay_only_verdict_replays_only_the_named() ->
+    watch(),
+    Buf = start_buffer(),
+    try
+        [A1, A2, _A3] = [bind_agent(S) || S <- [<<"tr1">>, <<"tr2">>, <<"tr3">>]],
+        mock_batch(#{acknowledged_count => 2, unknown_session_ids => [sid(A1), sid(A2)],
+                     unknown_session_ids_truncated => true,
+                     directory_unknown_session_count => 0}),
+        ok = flush_sessions([A1, A2]),
+        await(fun() -> length(replay_hdrs()) >= 2 end),
+        sync(),
+        timer:sleep(50),
+        await_idle(),
+        ?assertEqual(lists:sort([sid(A1), sid(A2)]), lists:sort(replay_hdrs())),
+        ?assertEqual([], triggers(server_lost_state))
     after
         stop_buffer(Buf)
     end.

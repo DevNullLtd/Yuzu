@@ -57,6 +57,7 @@
 using namespace yuzu::server;
 using yuzu::server::auth::AuthManager;
 using yuzu::server::auth::Role;
+using yuzu::server::auth::SessionTouch;
 
 namespace {
 
@@ -146,7 +147,6 @@ struct RealAuthHarness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,
@@ -330,7 +330,7 @@ TEST_CASE("real auth: a session revoked right after the create attempted row sti
     INFO(res->status << " " << res->body);
     // The revoke really happened in the real AuthManager, inside the route's audit window.
     REQUIRE(h.revoke_fired == 1);
-    CHECK_FALSE(h.auth_mgr.validate_session(token).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(res->status == 401);
     CHECK_FALSE(h.group_exists("real-revoked"));
 
@@ -365,7 +365,7 @@ TEST_CASE("real auth: a session revoked right after the add-member attempted row
     REQUIRE(res);
     INFO(res->status << " " << res->body);
     REQUIRE(h.revoke_fired == 1);
-    CHECK_FALSE(h.auth_mgr.validate_session(token).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(res->status == 401);
     CHECK(h.mgmt_bundle->get_members(gid).empty());
 
@@ -432,7 +432,7 @@ TEST_CASE("real auth: create with alice's cookie and bob's bearer token, alice r
     REQUIRE(res);
     INFO(res->status << " " << res->body);
     REQUIRE(h.revoke_fired == 1);
-    CHECK_FALSE(h.auth_mgr.validate_session(alice).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(alice, SessionTouch::kSlide).has_value());
     CHECK(res->status == 401);
     CHECK_FALSE(h.group_exists("real-mixed-create"));
 

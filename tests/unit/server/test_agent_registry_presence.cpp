@@ -8,6 +8,7 @@
 
 #include "agent_registry.hpp"
 #include "event_bus.hpp"
+#include "guardian_online_agents.hpp"
 #include "offline_endpoint_store.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
@@ -1086,8 +1087,8 @@ TEST_CASE("ids_missing_plugin does not withhold an agent that became local durin
     CHECK(outcome("not_confirmed") == 1.0); // the agent that became local during the read
 }
 
-// A held `stream_mu` means a send to that session is in flight: it must read as HAVING a path and
-// the dispatch gate must not block behind it.
+// A held `stream_mu` means the session's connection fields are being read or published: it must
+// read as HAVING a path and the dispatch gate must not block behind it.
 TEST_CASE("no-delivery-path predicates never block behind a held stream_mu",
           "[server][dispatch][ha]") {
     EventBus bus;
@@ -1432,5 +1433,40 @@ TEST_CASE("HA WS-5: evaluate_scope ABORTS PresenceDegraded when query_live_ids r
         auto matched = registry.evaluate_scope(*parsed, nullptr);
         REQUIRE(matched.has_value());
         CHECK(matched->size() == static_cast<std::size_t>(OfflineEndpointStore::kQueryRowCap));
+    }
+}
+
+// #7553: the online list server.cpp hands GuardianApi. A degraded presence read must not come
+// through as the narrower local-only list.
+TEST_CASE("guardian online agents: degraded presence is nullopt, never the local list",
+          "[ha][presence][guardian]") {
+    using yuzu::server::PresenceIdentity;
+    yuzu::MetricsRegistry metrics;
+    EventBus bus;
+    AgentRegistry registry(bus, metrics);
+    (void)registry.register_agent(make_agent_info("local-1", "linux", "h1"));
+    const auto online = yuzu::server::make_registry_online_agents(registry);
+
+    SECTION("healthy presence: local and remote") {
+        registry.configure_presence(
+            [](std::chrono::seconds)
+                -> std::expected<std::vector<PresenceIdentity>, PresenceReadError> {
+                return std::vector<PresenceIdentity>{{"remote-1", "h2", "linux", "1", "x86_64"}};
+            },
+            std::chrono::seconds(90));
+        const auto ids = online();
+        REQUIRE(ids.has_value());
+        CHECK(contains(*ids, "local-1"));
+        CHECK(contains(*ids, "remote-1"));
+    }
+
+    SECTION("degraded presence") {
+        registry.configure_presence(
+            [](std::chrono::seconds)
+                -> std::expected<std::vector<PresenceIdentity>, PresenceReadError> {
+                return std::unexpected(PresenceReadError::DbError);
+            },
+            std::chrono::seconds(90));
+        CHECK_FALSE(online().has_value());
     }
 }

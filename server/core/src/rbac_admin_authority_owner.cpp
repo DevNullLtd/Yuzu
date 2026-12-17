@@ -1065,7 +1065,13 @@ LocalRoleChangeResult RbacAdminAuthorityOwner::set_local_role(const std::string&
 WouldStrandResult
 RbacAdminAuthorityOwner::would_strand_last_administrator(const std::string& username) const {
     WouldStrandResult out;
-    if (!is_valid_username(username)) {
+    // `is_valid_principal`, not `is_valid_username`: an OIDC/SAML sign-in row is keyed by its
+    // `oidc:`/`saml:` id, and the grant population below (`kAuthenticatableAdminGrantsFrom`) joins
+    // on exactly that string, so a sole SSO Administrator is a counted member. The column floor
+    // (`list_active_local_admin_accounts`) lists local accounts only, so an SSO id is never a
+    // member of it. An SSO row stays active, and so counted, until it is deactivated by other
+    // means: no product path deactivates one, and deprovisioning revokes credentials only.
+    if (!is_valid_principal(username)) {
         // Not a possible account, so not a member of any protected population: a definite "no".
         out.ok = true;
         out.would_strand = false;

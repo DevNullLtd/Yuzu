@@ -748,41 +748,47 @@ void AuthManager::maybe_refresh_session_generation() const {
         note_session_store_degrade("generation_refresh");
         return;
     }
+    // ANY difference from the cached value is a change, a LOWER one included
+    // (#6079). A point-in-time restore or a failover to a lagging standby
+    // can leave the stored counter below this replica's cached value; a
+    // forward-only `>` test would keep the old value, miss every later
+    // revocation (the counter climbs from the lower base) and keep serving
+    // cached sessions, bounded only by the 8 h absolute lifetime. This
+    // replica never writes `cached_session_gen_` on a local mutation (its
+    // own bump is observed by this same poll like any other), so an
+    // unchanged read is the only no-op and there is no clear loop. The gate
+    // above only stamps a timestamp before the unlocked read, so a read
+    // slower than the interval lets a second poll start; if they finish out
+    // of order the stale one re-adopts the older value and the next poll
+    // adopts the newer one again: up to two extra clears. Over-clearing
+    // only forces durable re-reads, never drops a durable row
+    // (a session held only in this cache, whose write-through failed, is
+    // lost on a clear, which is fail-closed). The generation read MUST come
+    // from the primary: a reader answered by alternating nodes with
+    // different counters clears the cache on every flip (at most once per
+    // replica per poll interval), an availability cost, never a bypass.
+    // KNOWN RESIDUAL: a counter that is EXACTLY equal to the cached value at
+    // the poll (restored to it, or regressed and climbed back to it between
+    // two polls) is indistinguishable from "no change" and is not detected
+    // here; a counter that passed it differs and is. The recovery runbook
+    // keeps "restart every replica" as defence in depth.
+    //
+    // ORDER (#7815): a poll that finds a change stamps success only AFTER its clear, so it does not
+    // present that change as freshly confirmed over entries it has not yet dropped. This does not
+    // cover a second, slower poll that read the old value: it can still stamp success while this
+    // clear is pending.
     bool changed = false;
     {
         std::lock_guard<std::mutex> g(session_gen_mtx_);
-        last_successful_session_gen_refresh_ms_ = steady_now_ms(); // bounded stale-serve anchor
-        // ANY difference from the cached value is a change, a LOWER one included
-        // (#6079). A point-in-time restore or a failover to a lagging standby
-        // can leave the stored counter below this replica's cached value; a
-        // forward-only `>` test would keep the old value, miss every later
-        // revocation (the counter climbs from the lower base) and keep serving
-        // cached sessions, bounded only by the 8 h absolute lifetime. This
-        // replica never writes `cached_session_gen_` on a local mutation (its
-        // own bump is observed by this same poll like any other), so an
-        // unchanged read is the only no-op and there is no clear loop. The gate
-        // above only stamps a timestamp before the unlocked read, so a read
-        // slower than the interval lets a second poll start; if they finish out
-        // of order the stale one re-adopts the older value and the next poll
-        // adopts the newer one again: up to two extra clears. Over-clearing
-        // only forces durable re-reads, never drops a durable row
-        // (a session held only in this cache, whose write-through failed, is
-        // lost on a clear, which is fail-closed). The generation read MUST come
-        // from the primary: a reader answered by alternating nodes with
-        // different counters clears the cache on every flip (at most once per
-        // replica per poll interval), an availability cost, never a bypass.
-        // KNOWN RESIDUAL: a counter that is EXACTLY equal to the cached value at
-        // the poll (restored to it, or regressed and climbed back to it between
-        // two polls) is indistinguishable from "no change" and is not detected
-        // here; a counter that passed it differs and is. The recovery runbook
-        // keeps "restart every replica" as defence in depth.
-        if (!session_gen_valid_ || *gen != cached_session_gen_) {
-            cached_session_gen_ = *gen;
-            session_gen_valid_ = true;
-            changed = true;
-        }
+        changed = !session_gen_valid_ || *gen != cached_session_gen_;
+        if (!changed)
+            last_successful_session_gen_refresh_ms_ = steady_now_ms(); // bounded stale-serve anchor
     }
-    if (changed) {
+    if (!changed)
+        return;
+    if (before_session_cache_clear_for_test_)
+        before_session_cache_clear_for_test_();
+    {
         // The generation moved (a mutation landed, possibly on another replica,
         // or the counter regressed): drop the whole cache so the next lookup
         // re-reads authoritative state. Cleared under mu_, which is never held
@@ -794,6 +800,17 @@ void AuthManager::maybe_refresh_session_generation() const {
         sessions_.clear();
         ++session_cache_epoch_;
     }
+    std::lock_guard<std::mutex> g(session_gen_mtx_);
+    cached_session_gen_ = *gen;
+    session_gen_valid_ = true;
+    last_successful_session_gen_refresh_ms_ = steady_now_ms();
+}
+
+std::optional<std::chrono::milliseconds> AuthManager::session_generation_age() const {
+    std::lock_guard<std::mutex> g(session_gen_mtx_);
+    if (!session_gen_valid_)
+        return std::nullopt;
+    return std::chrono::milliseconds{steady_now_ms() - last_successful_session_gen_refresh_ms_};
 }
 
 bool AuthManager::session_generation_view_stale() const {
@@ -2005,7 +2022,13 @@ void AuthManager::drop_local_sessions_of_user(const std::string& username) noexc
     }
 }
 
-std::optional<Session> AuthManager::validate_session(const std::string& token) const {
+std::optional<Session>
+AuthManager::validate_session(const std::string& token, SessionTouch touch, bool* unreadable,
+                              std::chrono::milliseconds* confirmation_age) const {
+    if (unreadable)
+        *unreadable = false;
+    if (confirmation_age)
+        *confirmation_age = std::chrono::milliseconds{0};
     // Reject overly-long tokens early to prevent DoS via map key exhaustion (#630).
     // This check intentionally fires BEFORE the mutex acquire below — rejecting
     // obviously invalid tokens without contention reduces lock contention under
@@ -2025,7 +2048,7 @@ std::optional<Session> AuthManager::validate_session(const std::string& token) c
     // A store-less deployment (config-file-only, most unit tests) keeps the
     // legacy in-memory body below, byte-for-byte.
     if (session_store_)
-        return validate_session_durable(token, idle_enabled);
+        return validate_session_durable(token, idle_enabled, touch, unreadable, confirmation_age);
 
     std::shared_lock lock(mu_);
 
@@ -2060,7 +2083,8 @@ std::optional<Session> AuthManager::validate_session(const std::string& token) c
     const auto touch_granularity =
         idle_enabled ? (std::min)(session_inactivity_ / 4, std::chrono::seconds(30))
                      : std::chrono::seconds(0);
-    const bool need_touch = idle_enabled && !idle_expired &&
+    // `SessionTouch::kNone` (a stream recheck) adjudicates identically but never slides.
+    const bool need_touch = idle_enabled && !idle_expired && touch == SessionTouch::kSlide &&
                             (now - it->second.last_activity_at >= touch_granularity);
 
     // Copy the session BEFORE any lock manipulation to avoid a dangling
@@ -2191,8 +2215,10 @@ bool AuthManager::stored_binding_read_confirmed(const DurableMfaProof& proof) co
     return false;
 }
 
-std::optional<Session> AuthManager::validate_session_durable(const std::string& token,
-                                                             bool idle_enabled) const {
+std::optional<Session>
+AuthManager::validate_session_durable(const std::string& token, bool idle_enabled,
+                                      SessionTouch touch, bool* unreadable,
+                                      std::chrono::milliseconds* confirmation_age) const {
     // Refresh cross-replica cache coherence BEFORE consulting the cache: a
     // create/invalidate/elevate/mfa mutation on any replica advances the durable
     // generation (a restore or failover can also lower it); either change clears
@@ -2214,6 +2240,9 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
     // unique lock). The staleness check runs first, outside mu_: it takes
     // session_gen_mtx_, which is never held together with mu_.
     const bool cache_trusted = !session_generation_view_stale();
+    // What a cache hit or an unreadable answer rests on; zeroed below for a store read.
+    if (confirmation_age)
+        *confirmation_age = session_generation_age().value_or(std::chrono::milliseconds{0});
     std::optional<Session> session_copy;
     std::uint64_t cache_epoch = 0;
     {
@@ -2237,6 +2266,8 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
             spdlog::warn("validate_session: durable session lookup degraded ({})",
                          found.error().message);
             note_session_store_degrade("validate");
+            if (unreadable)
+                *unreadable = true;
             return std::nullopt;
         }
         if (!found->has_value())
@@ -2280,8 +2311,16 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
         // it). Re-check the authoritative row before evicting, so an
         // active-elsewhere session is not falsely idled out. On a degraded
         // re-check keep the cache-derived verdict (fail-safe: a spurious 401 →
-        // re-auth, never a false keep-alive).
-        if (auto found = session_store_->find(key); found && found->has_value()) {
+        // re-auth, never a false keep-alive) and report it as `unreadable`: the
+        // row was not read, so this is not evidence the session ended (#7815: a
+        // stream recheck must ride its grace, not close as revoked).
+        auto found = session_store_->find(key);
+        if (!found) {
+            spdlog::warn("validate_session: idle re-read degraded ({})", found.error().message);
+            note_session_store_degrade("validate");
+            if (unreadable)
+                *unreadable = true;
+        } else if (found->has_value()) {
             session_copy = session_from_row(found->value().row, found->value().db_now_ms);
             from_store = true;
             if (expired_now(*session_copy))
@@ -2307,15 +2346,20 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
     // rejected on every replica, whether or not the deactivation's own session wipe
     // persisted. It runs after the expiry and idle verdicts above so an expired or idled-out
     // row never costs an account read, and before step 5 so nothing refused is cached.
-    if (from_store && !session_account_admits(key, *session_copy))
+    if (from_store && !session_account_admits(key, *session_copy, unreadable))
         return std::nullopt;
+    if (from_store && confirmation_age)
+        *confirmation_age = std::chrono::milliseconds{0};
 
-    // 5. Slide the activity window (throttled), mirror it durably, and (re)cache.
+    // 5. Slide the activity window (throttled, kSlide only), mirror it durably, and (re)cache.
     const auto touch_granularity =
         idle_enabled ? (std::min)(session_inactivity_ / 4, std::chrono::seconds(30))
                      : std::chrono::seconds(0);
+    // `SessionTouch::kNone` (a stream recheck) skips the slide and the durable mirror; the
+    // cache-epoch guarded insert below still runs, so the adjudication is otherwise identical.
     const bool need_touch =
-        idle_enabled && (steady_now - session_copy->steady_last_activity >= touch_granularity);
+        idle_enabled && touch == SessionTouch::kSlide &&
+        (steady_now - session_copy->steady_last_activity >= touch_granularity);
     if (need_touch) {
         session_copy->steady_last_activity = steady_now; // activity is now (monotonic)
         session_copy->last_activity_at = wall_now;       // keep the wall value in sync
@@ -2388,7 +2432,8 @@ std::size_t AuthManager::drop_cached_user_sessions_locked(const std::string& use
     return before - sessions_.size();
 }
 
-bool AuthManager::session_account_admits(const std::string& key, const Session& session) const {
+bool AuthManager::session_account_admits(const std::string& key, const Session& session,
+                                         bool* unreadable) const {
     // Closed three-way on the stored auth source. `local` sessions are keyed on an `auth.users`
     // account; federated (oidc, saml) principals need not be one (a ':' is not a valid account
     // name), so they pass; anything else, empty included, has no production writer and is
@@ -2407,6 +2452,8 @@ bool AuthManager::session_account_admits(const std::string& key, const Session& 
                              ::yuzu::log_key_token(session.username),
                              static_cast<int>(active.error()));
                 note_session_store_degrade("account_state");
+                if (unreadable)
+                    *unreadable = true;
             } else if (!*active) {
                 // Debug, not warn: a replayed cookie would log once per request; the counter
                 // is the signal.
@@ -3211,24 +3258,38 @@ std::string AuthManager::create_oidc_session(const std::string& display_name,
     return token;
 }
 
-// #1852 — see the header doc for the fail-soft / lock-ordering contract.
-void AuthManager::provision_sso_identity(const std::string& principal, const std::string& iss,
-                                         const std::string& sub,
-                                         const std::string& display_name) {
+// #1852, #5182: see the header doc for the outcome and lock-ordering contract.
+SsoProvisionOutcome AuthManager::provision_sso_identity(const std::string& principal,
+                                                        const std::string& iss,
+                                                        const std::string& sub,
+                                                        const std::string& display_name,
+                                                        const std::string& idp_admin_group) {
     if (!auth_db_) {
-        // Legacy config-file-only deployment — no durable store to
-        // provision into. Not an error: elevation is unreachable for this
-        // deployment mode regardless (POST /api/v1/elevate 503s without
-        // auth_db_ptr()).
-        return;
+        // Legacy config-file-only deployment: no durable store to provision into. Not an
+        // error: elevation is unreachable for this deployment mode regardless (POST
+        // /api/v1/elevate 503s without auth_db_ptr()).
+        return SsoProvisionOutcome::kOk;
     }
-    auto result = auth_db_->upsert_sso_identity(principal, iss, sub, display_name, "oidc");
+    const auto count_fact = [this](const char* result) {
+        if (metrics_)
+            metrics_->counter("yuzu_auth_sso_admin_fact_write_total", {{"result", result}})
+                .increment();
+    };
+    auto result =
+        auth_db_->upsert_sso_identity(principal, iss, sub, display_name, "oidc", idp_admin_group);
     if (!result) {
-        spdlog::warn("provision_sso_identity failed for '{}': error={} (login proceeds; this "
-                     "principal cannot elevate until a future login provisions it)",
-                     ::yuzu::log_key_token(principal), static_cast<int>(result.error()));
-        return;
+        if (result.error() == yuzu::server::AuthDBError::InvalidUsername) {
+            spdlog::warn("provision_sso_identity failed for '{}': error={} (the principal id is "
+                         "not storable; no durable row exists and the sign-in proceeds)",
+                         ::yuzu::log_key_token(principal), static_cast<int>(result.error()));
+            return SsoProvisionOutcome::kInvalidPrincipal;
+        }
+        spdlog::error("provision_sso_identity failed for '{}': error={} (the sign-in is refused)",
+                      ::yuzu::log_key_token(principal), static_cast<int>(result.error()));
+        count_fact("failed");
+        return SsoProvisionOutcome::kWriteFailed;
     }
+    count_fact(idp_admin_group.empty() ? "cleared" : "asserted");
     // governance round (sec-LOW/UP-5) — observable IdP-provisioning volume.
     // Every successful login re-runs this upsert (it is also the re-login
     // refresh path, not just first-provision), so a sustained spike is a
@@ -3238,6 +3299,7 @@ void AuthManager::provision_sso_identity(const std::string& principal, const std
     if (metrics_) {
         metrics_->counter("yuzu_auth_sso_provision_total", {{"source", "oidc"}}).increment();
     }
+    return SsoProvisionOutcome::kOk;
 }
 
 // ── SAML session creation ───────────────────────────────────────────────────

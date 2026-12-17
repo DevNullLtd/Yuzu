@@ -24,6 +24,7 @@
 #include "discovery_store.hpp"
 #include "engine_principal_store.hpp"
 #include "command_outbox_store.hpp" // WS-3 3.3
+#include "file_search_job_store.hpp"
 #include "execution_tracker.hpp"
 #include "fleet_topology_store.hpp"
 #include "guaranteed_state_store.hpp"
@@ -37,6 +38,7 @@
 #include "nvd_sync.hpp"
 #include "offline_endpoint_store.hpp"
 #include "offload_target_store.hpp"
+#include "outbound_connection_store.hpp"
 #include "patch_manager.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg_reachability_probe.hpp" // HA WS-8
@@ -401,6 +403,11 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
         // WS-3 3.3 (arch-F1/sre-F1): born-on-PG command outbox on the live
         // scheduled-dispatch path — mirrors its /readyz row.
         bool command_outbox_ok = deps.command_outbox_store && deps.command_outbox_store->is_open();
+        bool file_search_job_ok = deps.file_search_job_store && deps.file_search_job_store->is_open();
+        // Outbound connections (ADR-0077): born on Postgres, latched at boot; mirrors its
+        // /readyz row.
+        bool outbound_connection_ok =
+            deps.outbound_connection_store && deps.outbound_connection_store->is_open();
         // ADR-3006: the enablement tables live in the plugin-config schema, and
         // both stores are latched at boot like the rows above. The plugin-config store
         // was /readyz-only until now (the same readyz-vs-healthz drift class), so its
@@ -418,7 +425,8 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             discovery_ok && deployment_ok && quarantine_ok && notification_ok && upload_grant_ok &&
             tag_ok && runtime_config_ok && patch_manager_ok && session_store_ok &&
             directory_sync_ok && workflow_engine_ok && schedule_engine_ok && execution_tracker_ok &&
-            command_outbox_ok && plugin_config_store_ok && enablement_store_ok;
+            command_outbox_ok && file_search_job_ok && outbound_connection_ok &&
+            plugin_config_store_ok && enablement_store_ok;
         std::string status = all_stores_ok ? "healthy" : "degraded";
 
         nlohmann::json health = {
@@ -471,6 +479,8 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
               {"schedule_engine", schedule_engine_ok ? "ok" : "error"},
               {"execution_tracker", execution_tracker_ok ? "ok" : "error"},
               {"command_outbox_store", command_outbox_ok ? "ok" : "error"},
+              {"file_search_job_store", file_search_job_ok ? "ok" : "error"},
+              {"outbound_connection_store", outbound_connection_ok ? "ok" : "error"},
               {"plugin_config_store", plugin_config_store_ok ? "ok" : "error"},
               {"enablement_store", enablement_store_ok ? "ok" : "error"}}},
             // #401: was hardcoded "0.1.0" — now derived from the
@@ -728,6 +738,14 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // pg_reachable row below catches — this row does not.
             {"command_outbox_store",
              deps.command_outbox_store && deps.command_outbox_store->is_open()},
+            // Outbound connections (ADR-0077): born on Postgres, fail-closed at boot.
+            {"outbound_connection_store",
+             deps.outbound_connection_store && deps.outbound_connection_store->is_open()},
+            // Fleet file search jobs: the runner ticks on a store that is not open as a no-op,
+            // so a node whose store failed would look healthy while no job advanced. Boot
+            // state only (is_open() is latched, #3061); read faults are the degrade counters.
+            {"file_search_job_store",
+             deps.file_search_job_store && deps.file_search_job_store->is_open()},
             // gov R3 HC-1: FleetTopologyStore became load-bearing for
             // /api/v1/viz/fleet/topology + /fragments/viz/fleet/topology.
             // Pure in-memory store with no is_open(); pointer-not-null is
@@ -785,7 +803,7 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // software_inventory_store row above (silent no-ingest ack if dead).
             {"device_inventory_store",
              deps.device_inventory_store && deps.device_inventory_store->is_open()},
-            // ADR-0024 SLE born-on-Pg stores (roadmap G-10, HC-1 Pattern E). Same
+            // ADR-3018 SLE born-on-Pg stores (roadmap G-10, HC-1 Pattern E). Same
             // rationale as the inventory stores: fail-closed at boot; a store that
             // failed to open would make ReportInventory silently ack the licensing
             // blob with no ingest (software_licensing_store) and the /api/v1/sle/*

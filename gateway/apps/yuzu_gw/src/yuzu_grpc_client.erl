@@ -30,6 +30,14 @@
 %%%       (option `report_conn'): a caller that counts failures can count one
 %%%       lost connection once, however many calls it took with it
 %%%
+%%% {endpoint, Endpoint, Result}
+%%%       the shape of EVERY result above when the call asked for the endpoint
+%%%       (option `report_endpoint', #5648): Endpoint is the index of the
+%%%       channel endpoint whose connection the call used, or `none' when the
+%%%       call never reached a connection (no endpoint to blame: the request was
+%%%       refused before sending, or the channel had no connection to give). A
+%%%       caller that keeps a breaker per endpoint charges the result with it.
+%%%
 %%% A connection the server is closing (it sent GOAWAY; gun then refuses new
 %%% calls on it and ends the ones the server will not process) is handed back to
 %%% its channel the first time a call fails on it (yuzu_grpc_client_channel:
@@ -76,19 +84,36 @@
 %% `report_conn' (default false): a call that ends because its connection was
 %% lost returns `{error, {connection_lost, Conn}}' instead of
 %% `{error, connection_lost}'.
--spec unary(map(), binary(), term(), def(), map()) -> result().
-unary(Metadata, Path, Request, #{marshal := Marshal, unmarshal := Unmarshal}, Options)
+%% `avoid' (default none): endpoint indexes the call must not use (see
+%% yuzu_grpc_client_channel:pick/3); `report_endpoint' (default false): answer
+%% `{endpoint, Endpoint, Result}', see above.
+-spec unary(map(), binary(), term(), def(), map()) -> result() | {endpoint, none | pos_integer(), result()}.
+unary(Metadata, Path, Request, Def, Options)
   when is_map(Metadata), is_binary(Path), is_map(Options) ->
+    case maps:get(report_endpoint, Options, false) of
+        true ->
+            {Endpoint, Result} = unary_ep(Metadata, Path, Request, Def, Options),
+            {endpoint, Endpoint, Result};
+        _ ->
+            {_Endpoint, Result} = unary_ep(Metadata, Path, Request, Def, Options),
+            Result
+    end.
+
+unary_ep(Metadata, Path, Request, #{marshal := Marshal, unmarshal := Unmarshal}, Options) ->
     Channel = maps:get(channel, Options, default_channel),
     Timeout = maps:get(timeout, Options, ?DEFAULT_TIMEOUT_MS),
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
     case metadata_headers(Metadata) of
         {error, _} = Error ->
-            Error;
+            {none, Error};
         {ok, Extra} ->
             Body = yuzu_grpc_frame:encode(Marshal(Request)),
-            case yuzu_grpc_client_channel:pick(Channel, remaining(Deadline)) of
-                {ok, Conn} ->
+            PickOpts = case maps:get(avoid, Options, []) of
+                           [] -> #{};
+                           Avoid -> #{avoid => Avoid}
+                       end,
+            case yuzu_grpc_client_channel:pick(Channel, remaining(Deadline), PickOpts) of
+                {ok, Conn, Endpoint} ->
                     Max = yuzu_grpc_client_channel:max_receive(Channel),
                     Extra1 = case maps:get(send_timeout, Options, true) of
                                  false -> Extra;
@@ -97,12 +122,12 @@ unary(Metadata, Path, Request, #{marshal := Marshal, unmarshal := Unmarshal}, Op
                              end,
                     case call(Conn, Path, Extra1, Body, Unmarshal, Max, Deadline) of
                         {error, {connection_lost, Why}} ->
-                            connection_lost(Channel, Conn, Why, Options);
+                            {Endpoint, connection_lost(Channel, Conn, Why, Options)};
                         Result ->
-                            Result
+                            {Endpoint, Result}
                     end;
                 {error, _} = Error ->
-                    Error
+                    {none, Error}
             end
     end.
 

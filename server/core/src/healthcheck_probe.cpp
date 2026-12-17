@@ -1,5 +1,6 @@
 #include "healthcheck_probe.hpp"
 #include "gateway_peer_pinset.hpp"
+#include "outbound_http_client.hpp"
 
 #include <yuzu/server/auth.hpp>
 
@@ -21,6 +22,7 @@ std::unique_ptr<httplib::SSLClient> make_tls_client(const HealthcheckTarget& t) 
     if (t.trust_anchor.empty())
         return nullptr;
     auto c = std::make_unique<httplib::SSLClient>(t.host, t.port);
+    harden_outbound_client(*c, OutboundBodyCap::StatusOnly);
     // SSL_CTX_new can fail (a broken OPENSSL_CONF); httplib then leaves the context null and
     // the dereferences below would crash with no diagnostic. run_healthcheck turns this
     // exception into exit 1 plus one `exception:` line.
@@ -93,10 +95,12 @@ HealthcheckOutcome probe_once(const HealthcheckTarget& t, int max_total_ms) {
         client = make_tls_client(t);
         if (!client)
             return HealthcheckOutcome{.status = 0, .error = "no trust anchor"};
+        harden_outbound_client(*client, OutboundBodyCap::StatusOnly);
     } else
 #endif
     {
         client = std::make_unique<httplib::ClientImpl>(t.host, t.port);
+        harden_outbound_client(*client, OutboundBodyCap::StatusOnly);
         client->set_follow_location(false);
     }
     // Per-phase knobs: connect, write and read timeouts plus the request-phase ceiling

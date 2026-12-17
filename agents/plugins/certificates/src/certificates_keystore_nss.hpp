@@ -1,0 +1,271 @@
+// certificates_keystore_nss.hpp -- the NSS `cert9.db` reader of the certificates `scan` action (ADR-3010): the
+// certificates of a Firefox, Thunderbird or shared NSS profile database, with the trust flags NSS keeps beside them.
+//
+// SQLITE NEVER OPENS A PATH. The file's bytes come through the bounded content reader like every other candidate and
+// are handed to SQLite as an in-memory image (sqlite3_deserialize, read-only, not copied), so no journal, WAL or
+// shm file is created or touched beside the profile, and the file cannot change under the reader once its bytes are
+// in hand. The one thing that image cannot hold is a write-ahead log that has not been checkpointed into the file: a
+// database whose header says WAL mode is reported `partial|format_unsupported` (`wal_mode`), and SQLite may refuse to
+// read such an image at all: then nothing is read and that is the whole answer.
+//
+// UNTRUSTED DATABASE POSTURE (the one pkgdb_read.hpp uses for a foreign SQLite file): defensive mode, no trusted
+// schema, no views and no triggers, a length limit on every value, `cell_size_check`, and a progress handler that
+// stops a statement when the action's stop predicate turns true or the read's own time budget is spent. The handler
+// cannot throw (a C callback): a predicate that throws counts as a stop. The stop predicate is also asked between
+// two rows, since a small table never reaches the handler's step interval. `nssPublic` must be a plain table in the
+// image's own schema, never a view or a virtual table.
+//
+// WHAT IS READ. The certificate rows (CKA_CLASS CKO_CERTIFICATE: the DER in `a11`, the nickname in `a3`) and the
+// trust rows (`a62c` server, `a62d` client, `a62e` code signing, `a62f` e-mail), joined by issuer and serial. Key
+// rows are never selected, and the key database (`key4.db`) is not a candidate. The trust value mapping is the one
+// `certutil -M` produced on NSS 3.134: 1 trusted peer, 2 trusted CA, 3 valid peer, 4 none; it is rendered as
+// certutil's `SSL,email,object-signing` flags (C, P, p, and T for a trusted client CA). The `c` (valid CA) and
+// `u` (user) flags are not carried by these columns and are never invented.
+//
+// BOUNDS. At most cd::kMaxCertsPerContainer certificates and as many trust rows are kept: one more of either ends the
+// read `over_cap`. What the read retains (every DER, nickname and identity column it copies) is charged against a
+// budget of the image's own size BEFORE each copy, because no legitimate database holds more than its own bytes: a
+// table whose values are computed (a generated column, a function) cannot make the agent hold more, and the read
+// ends `over_cap` when the budget is spent. A value over the length limit makes SQLite fail the statement, which ends
+// the whole read `unreadable`. The class and the four trust columns are read through the uncharged `blob_of`: column
+// 0 is exactly four bytes (the WHERE clause is an equality on it), and a trust column is copied and dropped before the
+// next one is read, so the most this adds is ONE copy of at most kNssValueLimit (SQLite's own length limit) at a time,
+// never retained, under the trust-row cap and the read's time budget.
+//
+// THE DATA QUERY HAS NO ORDER BY, ON PURPOSE (kNssDataQuery). On an image with no index on `id`, SQLite plans a
+// temporary sorter for `ORDER BY id` (and for `ORDER BY rowid` when a column is named rowid): it materialises every
+// row, and may spill to a temporary file, before the retained-byte budget can charge a single one. With no ORDER BY
+// no sorter can be planned on any schema, so the rows are read in table order and the budget holds. Nothing needs
+// `id` order: a trust row joins by issuer and serial, and a certificate's per-row index is its place in the table,
+// which one SQLite build keeps for one image.
+#pragma once
+
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace yuzu::certificates_keystore {
+
+/// One certificate of a cert9 database.
+struct NssCert {
+    std::string der;
+    std::string nickname;
+    std::string trust; ///< `ssl,email,objsign` flags, empty when the certificate has no trust row
+};
+
+enum class NssEnd {
+    complete,
+    unreadable,  ///< SQLite refused a page, a row or the schema
+    stopped,     ///< the stop predicate or the read's own time budget ended the read
+    over_cap,    ///< more certificates than the cap
+};
+
+struct NssRead {
+    std::vector<NssCert> certs;
+    NssEnd end = NssEnd::complete;
+    bool wal_mode = false; ///< the header says WAL mode: pages still in the log are not in the image, so the read is partial
+};
+
+inline constexpr std::string_view kSqliteMagic("SQLite format 3\0", 16);
+inline constexpr std::chrono::seconds kNssReadBudget{5};
+inline constexpr int kNssProgressSteps = 100;
+inline constexpr int kNssValueLimit = 4 * 1024 * 1024 + 1024; // one value: a certificate is at most 4 MiB
+
+/// Certificates (class 1) and trust records (class 0x0b) only: a key row is never selected. No ORDER BY (see the
+/// banner): a test pins that its plan holds no temporary sorter.
+inline constexpr std::string_view kNssDataQuery =
+    "SELECT a0, a3, a11, a81, a82, a62c, a62d, a62e, a62f FROM nssPublic "
+    "WHERE a0 = x'00000001' OR a0 = x'0000000b'";
+
+namespace nss_detail {
+
+struct DbCloser {
+    void operator()(sqlite3* d) const noexcept { sqlite3_close_v2(d); }
+};
+struct StmtFinalizer {
+    void operator()(sqlite3_stmt* s) const noexcept { sqlite3_finalize(s); }
+};
+
+struct Budget {
+    const std::function<bool()>* stop = nullptr;
+    std::chrono::steady_clock::time_point deadline;
+
+    /// True when the read must end. Never throws: a predicate that does is a stop.
+    [[nodiscard]] bool expired() const noexcept {
+        try {
+            return std::chrono::steady_clock::now() >= deadline || (stop != nullptr && *stop && (*stop)());
+        } catch (...) {
+            return true;
+        }
+    }
+};
+
+[[nodiscard]] inline std::string blob_of(sqlite3_stmt* s, int col) {
+    const void* p = sqlite3_column_blob(s, col);
+    const int n = sqlite3_column_bytes(s, col);
+    return p != nullptr && n > 0 ? std::string(static_cast<const char*>(p), static_cast<std::size_t>(n)) : std::string{};
+}
+
+/// `blob_of`, charged against `left` BEFORE the copy: nullopt, and nothing copied, when the value is larger than
+/// what the retained-byte budget has left.
+[[nodiscard]] inline std::optional<std::string> charged_blob_of(sqlite3_stmt* s, int col, std::size_t& left) {
+    const void* p = sqlite3_column_blob(s, col);
+    const std::size_t n = static_cast<std::size_t>(std::max(sqlite3_column_bytes(s, col), 0));
+    if (n > left)
+        return std::nullopt;
+    left -= n;
+    return p != nullptr && n > 0 ? std::string(static_cast<const char*>(p), n) : std::string{};
+}
+
+[[nodiscard]] inline std::uint32_t be32(const std::string& b) {
+    std::uint32_t v = 0;
+    for (const char c : b)
+        v = (v << 8) | static_cast<unsigned char>(c);
+    return b.size() == 4 ? v : 0;
+}
+
+/// A trust value as certutil's letter: 2 trusted CA, 1 trusted peer, 3 valid peer, anything else none.
+[[nodiscard]] inline std::string_view letter(std::uint32_t v) noexcept {
+    return v == 2 ? "C" : v == 1 ? "P" : v == 3 ? "p" : "";
+}
+
+/// The flags `ssl,email,objsign` of one trust row's four columns; a trusted client CA adds `T` to the first field.
+[[nodiscard]] inline std::string trust_flags(std::uint32_t server, std::uint32_t client, std::uint32_t code,
+                                             std::uint32_t email) {
+    std::string out(letter(server));
+    if (client == 2)
+        out += 'T';
+    out += ',';
+    out += letter(email);
+    out += ',';
+    out += letter(code);
+    return out;
+}
+
+} // namespace nss_detail
+
+/// The certificates of a cert9 database image, or nullopt when `bytes` does not open as a SQLite database at all.
+/// `stop` ends the read between two rows or inside a statement.
+[[nodiscard]] inline std::optional<NssRead> read_cert9(std::string_view bytes, std::size_t max_certs,
+                                                       const std::function<bool()>& stop = {}) {
+    if (bytes.size() < 100 || bytes.substr(0, kSqliteMagic.size()) != kSqliteMagic ||
+        bytes.size() > static_cast<std::size_t>(INT64_MAX))
+        return std::nullopt;
+    NssRead out;
+    out.wal_mode = static_cast<unsigned char>(bytes[18]) == 2 && static_cast<unsigned char>(bytes[19]) == 2;
+
+    // declared before the connection so the handler's context outlives it
+    nss_detail::Budget budget{&stop, std::chrono::steady_clock::now() + kNssReadBudget};
+    sqlite3* raw = nullptr;
+    const int open_rc =
+        sqlite3_open_v2(":memory:", &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY | SQLITE_OPEN_NOMUTEX, nullptr);
+    // owned from the call on: sqlite3_open_v2 hands back a handle to close even when it fails
+    const std::unique_ptr<sqlite3, nss_detail::DbCloser> db(raw);
+    if (open_rc != SQLITE_OK)
+        return std::nullopt;
+    // The image is read-only and not copied: `bytes` outlives the connection, which closes first.
+    if (sqlite3_deserialize(db.get(), "main", reinterpret_cast<unsigned char*>(const_cast<char*>(bytes.data())),
+                            static_cast<sqlite3_int64>(bytes.size()), static_cast<sqlite3_int64>(bytes.size()),
+                            SQLITE_DESERIALIZE_READONLY) != SQLITE_OK)
+        return std::nullopt;
+    sqlite3_limit(db.get(), SQLITE_LIMIT_LENGTH, kNssValueLimit);
+    const auto fail = [&](NssEnd why) {
+        if (out.end == NssEnd::complete)
+            out.end = why;
+    };
+    if (sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_VIEW, 0, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, nullptr) != SQLITE_OK ||
+        sqlite3_exec(db.get(), "PRAGMA cell_size_check=ON", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        out.end = NssEnd::unreadable;
+        return out;
+    }
+    sqlite3_progress_handler(
+        db.get(), kNssProgressSteps, +[](void* p) noexcept -> int { return static_cast<const nss_detail::Budget*>(p)->expired() ? 1 : 0; },
+        &budget);
+
+    // nssPublic is a table of the image's own schema, never a view or a virtual table
+    sqlite3_stmt* raw_check = nullptr;
+    const bool prepared = sqlite3_prepare_v2(db.get(),
+                                             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nssPublic' "
+                                             "AND sql NOT LIKE 'CREATE VIRTUAL%'",
+                                             -1, &raw_check, nullptr) == SQLITE_OK;
+    const std::unique_ptr<sqlite3_stmt, nss_detail::StmtFinalizer> check(raw_check);
+    if (!prepared || sqlite3_step(check.get()) != SQLITE_ROW) {
+        out.end = NssEnd::unreadable; // not an NSS certificate database
+        return out;
+    }
+
+    sqlite3_stmt* raw_stmt = nullptr;
+    const int prepare_rc = sqlite3_prepare_v2(db.get(), kNssDataQuery.data(), static_cast<int>(kNssDataQuery.size()),
+                                              &raw_stmt, nullptr);
+    const std::unique_ptr<sqlite3_stmt, nss_detail::StmtFinalizer> stmt(raw_stmt); // owned from the call on
+    if (prepare_rc != SQLITE_OK) {
+        out.end = NssEnd::unreadable; // not an NSS certificate database, or one SQLite will not plan
+        return out;
+    }
+    std::vector<std::pair<std::string, std::size_t>> keys; // issuer+serial of each certificate, by index in out.certs
+    std::unordered_map<std::string, std::string> trust;    // issuer+serial -> flags
+    std::size_t retained_left = bytes.size(); // charged before every copy: no honest image holds more than its own size
+    for (;;) {
+        if (budget.expired()) {
+            fail(NssEnd::stopped);
+            break;
+        }
+        const int rc = sqlite3_step(stmt.get());
+        if (rc == SQLITE_DONE)
+            break;
+        if (rc != SQLITE_ROW) {
+            fail((rc & 0xFF) == SQLITE_INTERRUPT ? NssEnd::stopped : NssEnd::unreadable);
+            break;
+        }
+        const std::uint32_t klass = nss_detail::be32(nss_detail::blob_of(stmt.get(), 0));
+        const auto issuer = nss_detail::charged_blob_of(stmt.get(), 3, retained_left);
+        const auto serial = nss_detail::charged_blob_of(stmt.get(), 4, retained_left);
+        if (!issuer || !serial) {
+            fail(NssEnd::over_cap);
+            break;
+        }
+        const std::string identity = *issuer + '\0' + *serial;
+        if (klass == 1) {
+            if (out.certs.size() >= max_certs) {
+                fail(NssEnd::over_cap);
+                break;
+            }
+            auto nickname = nss_detail::charged_blob_of(stmt.get(), 1, retained_left);
+            auto der = nss_detail::charged_blob_of(stmt.get(), 2, retained_left);
+            if (!nickname || !der) {
+                fail(NssEnd::over_cap);
+                break;
+            }
+            if (der->empty())
+                continue; // a certificate row with no value is not a certificate
+            keys.emplace_back(identity, out.certs.size());
+            out.certs.push_back({std::move(*der), std::move(*nickname), {}});
+        } else if (klass == 0x0b) {
+            if (trust.size() >= max_certs) { // a trust row dropped silently could hide a distrust record
+                fail(NssEnd::over_cap);
+                break;
+            }
+            const auto col = [&](int i) { return nss_detail::be32(nss_detail::blob_of(stmt.get(), i)); };
+            trust.emplace(identity, nss_detail::trust_flags(col(5), col(6), col(7), col(8)));
+        }
+    }
+    for (const auto& [identity, index] : keys)
+        if (const auto it = trust.find(identity); it != trust.end())
+            out.certs[index].trust = it->second;
+    return out;
+}
+
+} // namespace yuzu::certificates_keystore

@@ -153,6 +153,7 @@
          all_register_reqs/0,
          entries_for_sessions/1,
          agent_count/0,
+         registered_since/1,
          join_agent_group/1,
          leave_agent_group/1,
          list_agents/2,
@@ -604,6 +605,22 @@ agent_count() ->
         N -> N
     end.
 
+%% @doc How many of the agents registered now were registered (or
+%% re-registered) at or after Since, an erlang:system_time(millisecond).
+%% yuzu_gw_mem_reclaim reads it to see a reconnect storm that its sampled
+%% agent count can miss. One select_count over the table: O(agents), in the
+%% caller's process. The registration time is element 6 of a row, matched by
+%% position so the count does not depend on the row's arity. A missing table
+%% counts 0. Both stamps are erlang:system_time, which in the release's
+%% default time-warp mode (no +C flag in vm.args.src) keeps a fixed offset
+%% and never steps; under +C multi_time_warp a clock step would over- or
+%% under-count the registrations around it.
+-spec registered_since(integer()) -> non_neg_integer().
+registered_since(Since) ->
+    try ets:select_count(?TABLE, [{'$1', [{'>=', {element, 6, '$1'}, Since}], [true]}])
+    catch error:badarg -> 0
+    end.
+
 %% @doc Paginated agent listing for dashboard queries.
 %% Returns {Agents, NextCursor} where Agents is a list of maps.
 %%
@@ -1040,6 +1057,7 @@ handle_call({admitted_register, AgentId, Pid, SessionId, Plugins, Hostname, Regi
     %% RegisterRequest is (stored_request()), so yuzu_gw_upstream can re-proxy
     %% it on upstream reconnect: for a supervised owner the key of its
     %% owner-table row, which holds the one copy.
+    %% Now is element 6: registered_since/1 reads it by position.
     Now = erlang:system_time(millisecond),
     ets:insert(?TABLE, {AgentId, Pid, node(Pid), SessionId, Plugins, Now,
                         Hostname, RegisterReq}),

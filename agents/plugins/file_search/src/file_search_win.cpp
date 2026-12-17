@@ -1,18 +1,32 @@
 /**
  * file_search_win.cpp -- the Windows shell of the file_search plugin: the one volume that holds the root, the
- * leg of the searched unit over confined_fs, the facts of a matched file with the two ioctls, the name rule,
- * the cursor key and the worker environment, bound to the neutral shell through file_search_os.hpp. It binds
- * Win32 and NT calls to the pure rules of file_search_win_rules.hpp and DECIDES NOTHING itself: every
- * classification, status reading and mapping is a function there, unit-tested on every OS. Self-gated to
- * Windows (empty elsewhere, where file_search_posix.cpp binds the same names).
+ * leg of the searched unit over confined_fs, the facts of a matched file with the two ioctls, the NTFS reads
+ * bound to the volume, the name rule, the cursor key and the worker environment, bound to the neutral shell
+ * through file_search_os.hpp. It binds Win32 and NT calls to the pure rules of file_search_win_rules.hpp and
+ * DECIDES NOTHING itself: every classification, status reading and mapping is a function there, unit-tested on
+ * every OS. Self-gated to Windows (empty elsewhere, where file_search_posix.cpp binds the same names).
  *
- * WALK AND EXTENTS ONLY. No NTFS metadata enumeration. A Windows walk never crosses a volume: a mount point
- * is a reparse entry and is skipped, so the plan holds ONE unit, the volume of the root.
+ * ONE VOLUME, TWO SOURCES. A Windows search never crosses a volume (to the walk a mount point is a reparse entry
+ * and is skipped; the file records are one volume's), so a named root's plan holds ONE unit, the volume of the
+ * root; the all-volumes root `*` plans one unit per volume the host lists, each searched on its own. A unit is
+ * walked unless the one rule (enum_source_token) picks the NTFS file records for it. This TU spells agent
+ * core's three NTFS reads once each (the volume's facts, inside the volume query; a page of records and the
+ * names of a batch of ids, on the slice's worker), each by the volume GUID name, and decides nothing about
+ * their answers (file_search_ntfs_source.hpp does). Agent core opens the volume and sends those control codes;
+ * this TU does neither. A match from the records gets its facts and extents from the same leg facts as a
+ * walk's match, which also answers kNoteDatalessFolder when a folder on its way is one the walk never lists.
  *
- * THE PLUGIN OPENS NOTHING BY PATH. The volume root is opened by its GUID path with confined_fs::open_root
- * (so a drive letter re-pointed between slices cannot move it) and every directory below it, every hop of the
- * root path included, with confined_fs::open_dir_at: parent-handle-relative, no reparse followed, long paths
- * work. The only file open is confined_fs::open_file_attributes_at. No label is ever handed to the OS.
+ * ONE WINDOWS LEG. The WinFs of this file lists through the shared directory leg (WinDirLeg in
+ * agents/shared/fs_walk_win.hpp), which every consumer of the walker uses: it opens the volume root and each
+ * directory below it through agent-core confined_fs and carries the cloud rules below. What is this plugin's
+ * own is the cloud policy it hands that leg (a populated cloud folder is listed) and the facts of a matched
+ * file: the attribute-only open and the two ioctls.
+ *
+ * THE PLUGIN OPENS NOTHING BY PATH. The shared leg opens the volume root by its GUID path with
+ * confined_fs::open_root (so a drive letter re-pointed between slices cannot move it) and every directory
+ * below it, every hop of the root path included, with confined_fs::open_dir_at: parent-handle-relative, no
+ * reparse followed, long paths work. The only file open this TU makes is confined_fs::open_file_attributes_at.
+ * No label is ever handed to the OS.
  *
  * A MATCHED FILE IS READ ONLY WHEN A FILTER ASKS, and not here: with a `version` or `product` filter the leg
  * hands the unit's volume root, the directory's label components and the entry's name to one bounded agent-core
@@ -37,7 +51,12 @@
  * abandoned and the volume reads stalled until the call returns (the driver's abandon path). A recall-on-open
  * folder named on the ROOT PATH is opened (never listed) because no listing precedes a root hop and a handle does
  * not report that bit; opening was measured harmless for a recall-on-data-access folder, a recall-on-open one
- * was not measured.
+ * was not measured. THE NTFS SOURCE keeps these outcomes with one stated difference: agent core's names read
+ * opens the parent folder of a matched, locally present file by id (attributes only, as itself, never listed)
+ * with no recall check, a recall-marked or offline cloud folder included (#8755). A matched record that is itself
+ * marked is never passed to it, and the facts of a match go only through the hops above, which refuse such a
+ * folder. Those hops have no listing before them either, so a recall-on-open folder on a resolved path is not
+ * seen.
  *
  * THE TWO IOCTLS, both on the attribute-only handle, once per matched file whose decision says `ioctl`:
  * FSCTL_GET_EXTERNAL_BACKING first (a CompactOS/WOF file lists as a plain file and its retrieval pointers
@@ -47,8 +66,9 @@
  *
  * NOTHING BEFORE THE WORKER. os_make_leg is allocation only; its handles and the cluster size are opened
  * lazily on first use. The driver builds the leg, and reads the profile roots, on the slice's worker. The
- * bounded volume query below is the only filesystem or registry call made before the worker: it runs on the
- * pool thread after the cursor is authenticated and the slot is taken.
+ * bounded volume queries below, and for the all-volumes root the one bounded listing of the host's volumes,
+ * are the only filesystem or registry calls made before the worker: they run on the pool thread after the
+ * cursor is authenticated and the slot is taken, the all-volumes root under one budget (kVolumeDiscoveryDeadline).
  */
 #include "file_search_execute.hpp"
 
@@ -57,6 +77,7 @@
 #include "file_search_win_rules.hpp"
 
 #include <bounded_wait.hpp>
+#include <fs_walk_win.hpp>
 #include <user_profile_model.hpp>
 #include <win_profiles.hpp>
 #include <win_placeholder_view.hpp>
@@ -64,6 +85,8 @@
 #include <win_thread_error_mode.hpp>
 
 #include <yuzu/agent/confined_fs.hpp>
+#include <yuzu/agent/win_ntfs_enum.hpp>
+#include <yuzu/agent/win_volumes.hpp>
 
 #include <winioctl.h> // after <windows.h>: the control codes and the retrieval-pointer structures
 
@@ -74,7 +97,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -174,20 +196,25 @@ fsr::NameSemantics os_name_semantics() {
 
 namespace {
 
-/// What one bounded query learns about the volume of the root. Strings only: the closure that fills it owns
-/// copies and outlives its caller when the bound passes.
-struct VolumeFacts {
-    bool has_guid{false};
-    std::string guid_path; // `\\?\Volume{guid}\`
-    UINT drive_type{DRIVE_UNKNOWN};
-    std::string fs_name;
-    bool info_ok{false};
-    DWORD serial{0};
-};
+/// What one bounded query learns about a volume: the shared record, strings and numbers only, because the closure
+/// that fills it owns copies and outlives its caller when the bound passes.
+using VolumeFacts = wr::VolumeFacts;
+
+/// The bound of the whole volume query, and of the NTFS volume facts asked inside it.
+constexpr std::chrono::milliseconds kVolumeQueryDeadline{5'000};
+constexpr std::chrono::milliseconds kNtfsFactsDeadline{4'000};
+static_assert(kNtfsFactsDeadline < kVolumeQueryDeadline, "the facts read must end inside the query that asks it");
+
+/// The one budget of an all-volumes discovery: the listing of the volumes and every query about them. It is above
+/// one query's bound so that a volume that blocks leaves time to say so.
+constexpr std::chrono::milliseconds kVolumeDiscoveryDeadline{10'000};
+static_assert(kVolumeDiscoveryDeadline > kVolumeQueryDeadline, "a blocked query must end inside the discovery budget");
+static_assert(yuzu::agent::win::kVolumeNamesDeadline < kVolumeDiscoveryDeadline,
+              "the listing must end inside the discovery budget");
 
 /// Asks the OS about `volume` (`C:` or `Volume{guid}`). Never the process-wide error mode: a thread-scoped
 /// guard holds for the whole closure.
-[[nodiscard]] VolumeFacts query_volume(const std::string& volume) {
+[[nodiscard]] VolumeFacts query_volume(const std::string& volume, bool root_is_volume_root) {
     const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
     VolumeFacts v;
     const std::string root_utf8 = wr::volume_root_path(volume);
@@ -214,6 +241,10 @@ struct VolumeFacts {
             v.serial = serial;
             v.fs_name = yuzu::win::from_wide(fs_name);
         }
+    }
+    if (wr::ntfs_source_candidate(v.drive_type, v.fs_name, root_is_volume_root)) {
+        const auto facts = yuzu::agent::win::read_ntfs_volume(wr::ntfs_volume_name(v.guid_path), kNtfsFactsDeadline);
+        v.source = std::string(wr::enum_source_token(v.drive_type, v.fs_name, root_is_volume_root, facts));
     }
     return v;
 }
@@ -243,32 +274,44 @@ BlockedQueries g_blocked_queries;
     return out;
 }
 
+/// One volume's facts under `allowance`, in a bounded call. A query that timed out is not asked again until it
+/// returns: each retry would leave one more thread, and one more of the module's bounded-call slots, behind.
+/// Another volume is unaffected. The rule is driver_detail::bounded_blockable_query, pinned by a portable test.
+/// `blocked` tells a query that is stuck in the system from one that could not be asked at all (no worker).
+[[nodiscard]] wr::Asked ask_volume(const std::string& volume, std::chrono::milliseconds allowance, bool whole) {
+    auto ran = driver_detail::bounded_blockable_query<VolumeFacts>(
+        g_blocked_queries, volume, allowance, &run_bounded_volume_query,
+        [volume, whole] { return query_volume(volume, whole); });
+    if (ran)
+        return {wr::AskStatus::answered, std::move(*ran)};
+    return {ran.error() == driver_detail::QueryFailure::blocked ? wr::AskStatus::blocked : wr::AskStatus::not_asked, {}};
+}
+
 } // namespace
 
-/// The ONE mount entry of a Windows search: the volume that holds the root. The query runs inside a bounded
-/// call (a dead network or optical drive must not hold the pool thread); a timeout or a refused worker reads
-/// as an unreadable table. A query that timed out is not asked again until it returns: each retry would
-/// leave one more thread, and one more of the module's bounded-call slots, behind. Another volume is
-/// unaffected. The rule is driver_detail::bounded_blockable_query, pinned by a portable test.
-std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
+/// The mount table of a Windows search. A named root: the ONE entry of the volume that holds it; a timeout or a
+/// refused worker reads as an unreadable table. The all-volumes root: an entry per volume of the host, from one
+/// bounded listing and one bounded query per volume, all inside kVolumeDiscoveryDeadline (win_rules).
+std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root, const std::function<bool()>& stop) {
+    if (root == fsr::kAllVolumesRoot) {
+        const auto until = wr::Clock::now() + kVolumeDiscoveryDeadline;
+        // The ONE read of the volume names; the lexical gate allows this file to call it and no other.
+        const auto listing = yuzu::agent::win::read_volume_names(yuzu::agent::win::kVolumeNamesDeadline);
+        return wr::windows_mount_table(
+            listing,
+            [](const std::string& volume, std::chrono::milliseconds allowance) {
+                return ask_volume(volume, allowance, true); // every unit is walked from its own mount point
+            },
+            kVolumeQueryDeadline, &wr::Clock::now, until, stop);
+    }
     const auto label = wr::split_label(root);
     if (!label)
         return std::nullopt;
-    const auto ran = driver_detail::bounded_blockable_query<VolumeFacts>(
-        g_blocked_queries, label->volume, std::chrono::seconds{5}, &run_bounded_volume_query,
-        [volume = label->volume] { return query_volume(volume); });
-    if (!ran)
+    const wr::Asked asked = ask_volume(label->volume, kVolumeQueryDeadline, label->components.empty());
+    if (asked.status != wr::AskStatus::answered)
         return std::nullopt;
-    const VolumeFacts& v = *ran;
-    yuzu::shared::MountEntry e;
-    e.mount_point = "/" + label->volume;
-    e.root = v.has_guid ? v.guid_path : "-";
-    e.fstype = wr::fstype_token(v.drive_type, v.fs_name, v.has_guid, v.info_ok);
-    e.source = e.root;
-    e.dev_major = 0;
-    e.dev_minor = v.serial;
     yuzu::shared::MountTable table;
-    table.entries.push_back(std::move(e));
+    table.entries.push_back(wr::mount_entry_of(label->volume, asked.facts));
     return table;
 }
 
@@ -276,106 +319,56 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
 
 namespace {
 
-/// Why a hop or a directory could not be had, already read in the walk's two vocabularies.
-struct OpenFailure {
-    ci::RootState root{ci::RootState::other};
-    ci::ListError list{ci::ListError::unreadable};
-};
-
-[[nodiscard]] OpenFailure failure_of(cfs::Reason reason, int os_error, std::uint32_t tag) {
-    return {wr::root_state_of(reason, static_cast<std::uint32_t>(os_error), tag),
-            wr::list_error_of(reason, static_cast<std::uint32_t>(os_error), tag)};
+/// The components of `dir` below the walk root, which the shared leg opens hop by hop; nullopt for a directory
+/// that is not under it or whose label does not split.
+[[nodiscard]] std::optional<std::vector<std::string>> below_walk_root(const std::string& dir, const std::string& walk_root) {
+    if (!under(dir, walk_root))
+        return std::nullopt;
+    auto d = wr::split_label(dir);
+    const auto w = wr::split_label(walk_root);
+    if (!d || !w)
+        return std::nullopt;
+    // under() put the walk root's components first in the directory's.
+    d->components.erase(d->components.begin(), d->components.begin() + static_cast<std::ptrdiff_t>(w->components.size()));
+    return std::move(d->components);
 }
 
-/// A directory the handle says is a placeholder (recall or offline bit): closed unread and a dataless gap.
-[[nodiscard]] OpenFailure dataless_failure() {
-    return {ci::RootState::other, ci::ListError::dataless};
+/// The walk root's hops below the volume root; none for a label that does not split (the leg then refuses).
+[[nodiscard]] std::vector<std::string> walk_root_components(const std::string& walk_root) {
+    auto label = wr::split_label(walk_root);
+    return label ? std::move(label->components) : std::vector<std::string>{};
 }
 
-[[nodiscard]] std::uint64_t read_u64(const BYTE* p) {
-    std::uint64_t v = 0;
-    for (int i = 7; i >= 0; --i)
-        v = (v << 8) | p[i];
-    return v;
+/// How the shared leg is built for this unit: the plugin's cloud policy (a populated cloud folder is listed, a
+/// recall-marked one never), the unit's own filesystem name (so the leg asks the volume nothing more), and a
+/// refusal of every call when the walk root's label does not split.
+[[nodiscard]] fsw::WinDirLegOptions leg_options(const std::string& walk_root, const std::string& fstype) {
+    fsw::WinDirLegOptions options;
+    options.reparse = cfs::ReparseDirs::allow_populated_cloud;
+    options.fs_name = fstype;
+    options.admit = [splits = wr::split_label(walk_root).has_value()] { return splits; };
+    return options;
 }
 
-/// One unit's filesystem. NOT thread-safe: one walk per leg, as the POSIX leg. Everything it opens, it opens
-/// lazily, on first use, on the thread that walks.
+/// One unit's filesystem: the shared Windows leg for the walk (agents/shared/fs_walk_win.hpp, the ONE leg every
+/// consumer lists through), and the facts of a matched file, which are this plugin's own. NOT thread-safe: one
+/// walk per leg, as the POSIX leg. Everything it opens, it opens lazily, on first use, on the thread that walks.
 class WinFs {
 public:
     WinFs(std::string walk_root, std::string root_field, std::string fstype)
-        : walk_root_(std::move(walk_root)), root_field_(std::move(root_field)),
-          stable_(wr::fs_has_stable_ids(fstype)) {}
+        : root_field_(root_field), stable_(wr::fs_has_stable_ids(fstype)),
+          leg_(std::move(root_field), walk_root_components(walk_root),
+               [walk_root](const std::string& dir) { return below_walk_root(dir, walk_root); },
+               leg_options(walk_root, fstype)) {}
 
-    [[nodiscard]] ci::RootState root_state() {
-        ensure_open();
-        return failure_ ? failure_->root : ci::RootState::ok;
-    }
+    [[nodiscard]] fsw::RootState root_state() { return leg_.root_state(); }
 
-    [[nodiscard]] ci::ListResult list(const std::string& dir, std::size_t cap) {
-        ci::ListResult out;
-        ensure_open();
-        if (failure_) {
-            out.error = true;
-            out.cause = failure_->list;
-            return out;
-        }
-        const Acquired a = acquire(dir);
-        if (a.failure) {
-            out.error = true;
-            out.cause = a.failure->list;
-            return out;
-        }
-        // Identity: the 128-bit FileIdInfo gives the device (the 64-bit volume serial) and, on NTFS, the id.
-        // Where it is not answered (the FAT family) the id is UNKNOWN: the 32-bit serial zero-extended and 0.
-        FILE_ID_INFO info{};
-        if (::GetFileInformationByHandleEx(a.handle, FileIdInfo, &info, sizeof(info)) != 0) {
-            out.dev = info.VolumeSerialNumber;
-            out.file_id = wr::stable_id(stable_, read_u64(info.FileId.Identifier), read_u64(info.FileId.Identifier + 8));
-        } else {
-            out.dev = volume_->identity().volume_serial;
-        }
-        if (out.dev == 0) { // a listing without a device is not one
-            out.error = true;
-            return out;
-        }
-        // want_file_ids only on NTFS: off it the default class is used and a FAT-family listing id, which is
-        // non-zero and position-derived, is never read, let alone reported.
-        cfs::EnumBudget budget{static_cast<std::uint64_t>(cap) + 1, std::chrono::steady_clock::time_point::max(), stable_};
-        cfs::EnumerateResult listed = cfs::enumerate_at(a.handle, volume_->identity(), budget);
-        if (listed.reason == cfs::Reason::OsError) {
-            out.error = true;
-            out.cause = wr::list_error_of(cfs::Reason::OsError, static_cast<std::uint32_t>(listed.os_error), 0);
-            return out;
-        }
-        if (listed.reason != cfs::Reason::None && listed.reason != cfs::Reason::EntryCap) {
-            out.error = true;
-            return out;
-        }
-        if (listed.reason == cfs::Reason::EntryCap || listed.entries.size() > cap) {
-            out.truncated = true;
-            listed.entries.resize((std::min)(listed.entries.size(), cap));
-        }
-        for (cfs::DirEntry& de : listed.entries) {
-            // A name that cannot round-trip UTF-8 is a gap (classify): its lossy form may equal a real
-            // sibling's, and the walker never merges the two.
-            const wr::Listed l = wr::classify(de.meta.attributes, de.meta.reparse_tag, de.name_invalid);
-            ci::DirEntry e;
-            e.name = std::move(de.name); // moved, not copied: at the caps the names are tens of MB
-            e.type = l.type;
-            e.gap = l.gap;
-            e.file_id = wr::stable_id(stable_, de.meta.file_id, 0);
-            e.leg_hint = (static_cast<std::uint64_t>(de.meta.attributes) << 32) | de.meta.reparse_tag;
-            out.entries.push_back(std::move(e));
-        }
-        return out;
-    }
+    [[nodiscard]] fsw::ListResult list(const std::string& dir, std::size_t cap) { return leg_.list(dir, cap); }
 
-    [[nodiscard]] FileFacts facts(const std::string& dir, const ci::DirEntry& entry) {
+    [[nodiscard]] FileFacts facts(const std::string& dir, const fsw::DirEntry& entry) {
         FileFacts f;
         f.extents.state = ExtentsState::failed;
-        ensure_open();
-        if (failure_)
+        if (leg_.root_state() != fsw::RootState::ok)
             return f;
         const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
         const auto tag = static_cast<std::uint32_t>(entry.leg_hint & 0xFFFFFFFFu);
@@ -386,10 +379,19 @@ public:
             f.extents.note = listed.note;
             return f;
         }
-        const Acquired a = acquire(dir);
-        if (a.failure)
+        const auto a = leg_.acquire(dir);
+        if (a.failure) {
+            // A folder on the way that the walk would never list, said apart: for a match from the file
+            // records the driver reports that folder's gap instead of the match.
+            if (a.failure->list == fsw::ListError::dataless) {
+                f.extents.state = ExtentsState::unsupported;
+                f.extents.note = wr::kNoteDatalessFolder;
+            }
             return f;
-        const cfs::OpenFileResult opened = cfs::open_file_attributes_at(a.handle, entry.name, volume_->identity());
+        }
+        if (entry.type == fsw::DirEntry::Type::dir)
+            return f; // asked about the hops alone (the file records' source): nothing is opened for a folder
+        const cfs::OpenFileResult opened = cfs::open_file_attributes_at(a.handle, entry.name, leg_.identity());
         if (!opened.h.valid())
             return f;
         // The same decision again from the HANDLE: an entry that became a link, a directory, an entry the leg
@@ -458,7 +460,7 @@ public:
     /// reader gets the unit's volume root exactly as this leg holds it, the label components of the directory
     /// and the entry's name, and re-opens the file itself through confined_fs: this plugin builds no native
     /// path and hands no label to the OS. The identity is passed only where ids are stable (NTFS).
-    [[nodiscard]] VersionFacts version(const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) const {
+    [[nodiscard]] VersionFacts version(const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id) const {
         const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
         const auto tag = static_cast<std::uint32_t>(entry.leg_hint & 0xFFFFFFFFu);
         VersionFacts out;
@@ -482,108 +484,6 @@ public:
     }
 
 private:
-    /// A directory of the current path: its handle, or why it could not be had.
-    struct Acquired {
-        HANDLE handle{INVALID_HANDLE_VALUE};
-        std::optional<OpenFailure> failure;
-    };
-
-    /// Opens the volume root, then the walk root hop by hop. Once. A failure is kept and answered by every
-    /// caller. Each hop is opened with the cloud policy, its handle's attributes pass the same recall test as
-    /// a listed directory before the next hop is opened, and a hop is never enumerated: only the final handle
-    /// is kept.
-    void ensure_open() {
-        if (opened_)
-            return;
-        opened_ = true;
-        auto root = cfs::open_root(std::filesystem::path(yuzu::win::to_wide(root_field_)));
-        if (!root.root) {
-            failure_ = failure_of(root.reason, root.os_error, 0);
-            return;
-        }
-        volume_ = std::move(*root.root);
-        const auto label = wr::split_label(walk_root_);
-        if (!label) {
-            failure_ = OpenFailure{};
-            return;
-        }
-        HANDLE parent = volume_->h_.get();
-        cfs::WinHandle held; // the hop just opened; the previous hop closes when it is replaced
-        for (const std::string& hop : label->components) {
-            cfs::OpenDirResult r = cfs::open_dir_at(parent, hop, volume_->identity(), cfs::ReparseDirs::allow_populated_cloud);
-            if (r.reason != cfs::Reason::None) {
-                failure_ = failure_of(r.reason, r.os_error, r.reparse_tag);
-                return;
-            }
-            if (wr::has_recall(r.attributes)) { // a placeholder hop: closed unread
-                failure_ = dataless_failure();
-                return;
-            }
-            held = std::move(r.h);
-            parent = held.get();
-        }
-        stack_.push_back({{}, std::move(held)}); // frame 0: the walk root (an empty path gives the volume root)
-        if (!stack_.front().handle.valid()) {
-            stack_.front().handle = cfs::WinHandle(duplicate_of(volume_->h_.get()));
-            if (!stack_.front().handle.valid())
-                failure_ = OpenFailure{}; // no handle for the walk root: it cannot be listed
-        }
-    }
-
-    /// The directory `dir` (a label at or under the walk root): the common prefix of the held frames is kept
-    /// by exact name, the rest is closed, and only the missing hops are opened, each from the deepest held
-    /// handle. At most kMaxPositionDepth + 1 frames are held (a Position names at most kMaxPositionDepth
-    /// directories below the walk root).
-    [[nodiscard]] Acquired acquire(const std::string& dir) {
-        Acquired out;
-        const auto parts = components_below_walk_root(dir);
-        if (!parts || stack_.empty() || parts->size() + 1 > fsr::kMaxPositionDepth + 1) {
-            out.failure = OpenFailure{};
-            return out;
-        }
-        std::size_t keep = 0; // frames below the walk root that match the path
-        while (keep < parts->size() && keep + 1 < stack_.size() && stack_[keep + 1].name == (*parts)[keep])
-            ++keep;
-        stack_.erase(stack_.begin() + static_cast<std::ptrdiff_t>(keep) + 1, stack_.end());
-        for (std::size_t i = keep; i < parts->size(); ++i) {
-            cfs::OpenDirResult r = cfs::open_dir_at(stack_.back().handle.get(), (*parts)[i], volume_->identity(),
-                                                    cfs::ReparseDirs::allow_populated_cloud);
-            if (r.reason != cfs::Reason::None) {
-                out.failure = failure_of(r.reason, r.os_error, r.reparse_tag);
-                return out;
-            }
-            // The recheck on the OPENED handle, before anything is enumerated: a placeholder is closed unread.
-            // (A tagged directory was already checked inside open_dir_at; an untagged one, the root path, a
-            // hop, or one that changed since it was listed, is checked here.)
-            if (wr::has_recall(r.attributes)) {
-                out.failure = dataless_failure();
-                return out;
-            }
-            stack_.push_back({(*parts)[i], std::move(r.h)});
-        }
-        out.handle = stack_.back().handle.get();
-        return out;
-    }
-
-    [[nodiscard]] std::optional<std::vector<std::string>> components_below_walk_root(const std::string& dir) const {
-        if (!under(dir, walk_root_))
-            return std::nullopt;
-        auto d = wr::split_label(dir);
-        const auto w = wr::split_label(walk_root_);
-        if (!d || !w)
-            return std::nullopt;
-        // under() put the walk root's components first in the directory's.
-        d->components.erase(d->components.begin(), d->components.begin() + static_cast<std::ptrdiff_t>(w->components.size()));
-        return std::move(d->components);
-    }
-
-    [[nodiscard]] static HANDLE duplicate_of(HANDLE h) {
-        HANDLE dup = INVALID_HANDLE_VALUE;
-        if (::DuplicateHandle(::GetCurrentProcess(), h, ::GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) == 0)
-            return INVALID_HANDLE_VALUE;
-        return dup;
-    }
-
     /// Bytes per cluster, read once on the first file that reaches the ioctl; 0 when it cannot be read (the
     /// mapper then fails the file rather than guess).
     [[nodiscard]] std::uint64_t cluster_bytes() {
@@ -598,18 +498,9 @@ private:
         return cluster_;
     }
 
-    struct Frame {
-        std::string name; // empty for the walk root
-        cfs::WinHandle handle;
-    };
-
-    std::string walk_root_;
     std::string root_field_;
     bool stable_{false}; // listing ids are stable on NTFS only
-    bool opened_{false};
-    std::optional<OpenFailure> failure_;
-    std::optional<cfs::ConfinedRoot> volume_;
-    std::vector<Frame> stack_; // [0] the walk root, then one frame per directory below it
+    fsw::WinDirLeg leg_;
     bool cluster_read_{false};
     std::uint64_t cluster_{0};
 };
@@ -622,14 +513,31 @@ UnitLeg os_make_leg(const Unit& unit) {
     const auto fs = std::make_shared<WinFs>(unit.walk_root, unit.root_field, unit.fstype);
     UnitLeg leg;
     leg.ops.list = [fs](const std::string& dir, std::size_t cap) { return fs->list(dir, cap); };
-    leg.ops.open_file = [](const std::string&) -> std::optional<ci::FileView> { return std::nullopt; }; // never read
+    leg.ops.open_file = [](const std::string&) -> std::optional<fsw::FileView> { return std::nullopt; }; // never read
     leg.ops.now = [] { return std::chrono::steady_clock::now(); };
-    leg.facts = [fs](const std::string& dir, const ci::DirEntry& entry) { return fs->facts(dir, entry); };
-    leg.version = [fs](const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) {
+    leg.facts = [fs](const std::string& dir, const fsw::DirEntry& entry) { return fs->facts(dir, entry); };
+    leg.version = [fs](const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id) {
         return fs->version(dir, entry, id);
     };
     leg.root_state = [fs](const std::string&) { return fs->root_state(); };
     return leg;
+}
+
+// ---- the NTFS reads of one unit ----
+
+/// The two reads of file_search_ntfs_source.hpp, bound to the unit's volume by its GUID name (the unit's root
+/// field), which a re-pointed drive letter cannot move. A name that is not one is refused by agent core, which
+/// the source reads as a failed read. No system call here: each runs when the slice calls it, on its worker.
+NtfsOps os_ntfs_ops(const Unit& unit) {
+    const std::string volume = wr::ntfs_volume_name(unit.root_field);
+    NtfsOps ops;
+    ops.page = [volume](std::uint64_t start_frn, std::chrono::milliseconds deadline) {
+        return yuzu::agent::win::read_usn_enum_page(volume, start_frn, deadline);
+    };
+    ops.names = [volume](const std::vector<yuzu::agent::win::NtfsFileId>& ids, std::chrono::milliseconds deadline) {
+        return yuzu::agent::win::read_file_names_by_id(volume, ids, deadline);
+    };
+    return ops;
 }
 
 // ---- the user directories of a unit ----
@@ -667,6 +575,12 @@ std::vector<std::string> os_user_roots(const Unit& unit) {
             roots.push_back(*label);
     }
     return roots;
+}
+
+// ---- the package probe ----
+
+PackageProbeFactory os_make_package_probe() {
+    return {}; // package_files is Linux only
 }
 
 /// A PE declares a product name: a Windows search can answer a product filter.

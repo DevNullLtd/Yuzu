@@ -88,7 +88,7 @@ packages (deb/rpm/apk) → **OVAL-primary, NVD-fallback** on the full EVR (dpkg/
 comparators); **Lane 2** language ecosystems (pypi/npm/gem/cargo/…) → **OSV.dev by
 server-derived PURL** (deterministic, no CPE guessing); **Lane 3** OS-native GUI apps
 (Windows/macOS) → **not-assessed in v1** (no curated detection content authored; federation
-deferred to ADR-0020). See V1.3 + memory `vuln-scan-agent-emits-purl`.*
+deferred to ADR-3017). See V1.3 + memory `vuln-scan-agent-emits-purl`.*
 
 ### V2.1 Agent-side built-in CVE rules :large_orange_diamond: `T1`
 The `vuln_scan` plugin matches against a **hardcoded** `cve_rules.hpp` (`std::array` of

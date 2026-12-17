@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -87,6 +88,9 @@ void write_file(const fs::path& p, const std::string& content) {
     std::ofstream(p, std::ios::binary) << content;
 }
 
+/// The stop predicate of a reader that is never asked to stop.
+bool never_stop() { return false; }
+
 /// The canonical label of a Windows path, as the rows spell it.
 std::string label_of(const fs::path& p) {
     const auto label = wr::normalise_windows_root(p.string());
@@ -97,7 +101,7 @@ std::string label_of(const fs::path& p) {
 /// The one planned unit of `root`, from the real volume reader and the unchanged plan.
 Unit unit_for(const fs::path& root) {
     const std::string label = label_of(root);
-    const auto table = os_read_mounts(label);
+    const auto table = os_read_mounts(label, &never_stop);
     REQUIRE(table.has_value());
     const VolumePlan plan = build_plan(*table, label, Os::windows);
     REQUIRE(plan.valid);
@@ -109,7 +113,7 @@ bool on_ntfs(const Unit& u) {
     return u.fstype == "NTFS";
 }
 
-const ci::DirEntry* entry_named(const ci::ListResult& r, const std::string& name) {
+const fsw::DirEntry* entry_named(const fsw::ListResult& r, const std::string& name) {
     for (const auto& e : r.entries)
         if (e.name == name)
             return &e;
@@ -122,9 +126,9 @@ struct Probe {
     std::string dir;
     Probe(const Unit& u, const std::string& dir_label) : leg(os_make_leg(u)), dir(dir_label) {}
     [[nodiscard]] FileFacts facts(const std::string& name) {
-        const ci::ListResult listed = leg.ops.list(dir, 1000);
+        const fsw::ListResult listed = leg.ops.list(dir, 1000);
         REQUIRE_FALSE(listed.error);
-        const ci::DirEntry* e = entry_named(listed, name);
+        const fsw::DirEntry* e = entry_named(listed, name);
         REQUIRE(e != nullptr);
         return leg.facts(dir, *e);
     }
@@ -170,10 +174,10 @@ TEST_CASE("file_search windows shell: the leg is allocation only, and a volume t
     u.fstype = "NTFS";
     UnitLeg leg = os_make_leg(u); // no system call: this returns for any unit
     const auto state = leg.root_state(u.walk_root);
-    CHECK((state == ci::RootState::not_found || state == ci::RootState::other));
-    const ci::ListResult listed = leg.ops.list(u.walk_root, 10);
+    CHECK((state == fsw::RootState::not_found || state == fsw::RootState::other));
+    const fsw::ListResult listed = leg.ops.list(u.walk_root, 10);
     CHECK(listed.error);
-    ci::DirEntry e;
+    fsw::DirEntry e;
     e.name = "x";
     const FileFacts f = leg.facts(u.walk_root, e);
     CHECK_FALSE(f.facts.opened);
@@ -189,13 +193,13 @@ TEST_CASE("file_search windows shell: a listing names its entries and types, has
     const Unit u = unit_for(fx.root);
     const std::string label = label_of(fx.root);
     UnitLeg leg = os_make_leg(u);
-    const ci::ListResult top = leg.ops.list(label, 100);
+    const fsw::ListResult top = leg.ops.list(label, 100);
     REQUIRE_FALSE(top.error);
     CHECK(top.dev != 0);
     REQUIRE(top.entries.size() == 3);
     REQUIRE(entry_named(top, "a.txt") != nullptr);
-    CHECK(entry_named(top, "a.txt")->type == ci::DirEntry::Type::file);
-    CHECK(entry_named(top, "sub")->type == ci::DirEntry::Type::dir);
+    CHECK(entry_named(top, "a.txt")->type == fsw::DirEntry::Type::file);
+    CHECK(entry_named(top, "sub")->type == fsw::DirEntry::Type::dir);
     for (const auto& e : top.entries)
         CHECK_FALSE(e.gap.has_value());
     if (!on_ntfs(u)) {
@@ -208,7 +212,7 @@ TEST_CASE("file_search windows shell: a listing names its entries and types, has
         CHECK(e.file_id != 0);
     // the id a parent's listing gives a sub-directory is the id list() reports for that sub-directory itself
     // (the listing id against the FileIdInfo low half)
-    const ci::ListResult sub = leg.ops.list(label + "/sub", 100);
+    const fsw::ListResult sub = leg.ops.list(label + "/sub", 100);
     REQUIRE_FALSE(sub.error);
     CHECK(sub.file_id == entry_named(top, "sub")->file_id);
     CHECK(sub.dev == top.dev);
@@ -227,16 +231,16 @@ TEST_CASE("file_search windows shell: a name that cannot round-trip UTF-8 lists 
         SKIP("a lone-surrogate file name cannot be created on this volume");
     const Unit u = unit_for(fx.root);
     UnitLeg leg = os_make_leg(u);
-    const ci::ListResult top = leg.ops.list(label_of(fx.root), 100);
+    const fsw::ListResult top = leg.ops.list(label_of(fx.root), 100);
     REQUIRE_FALSE(top.error);
     REQUIRE(top.entries.size() == 2);
-    const ci::DirEntry* ordinary = entry_named(top, "ordinary.txt");
+    const fsw::DirEntry* ordinary = entry_named(top, "ordinary.txt");
     REQUIRE(ordinary != nullptr);
     CHECK_FALSE(ordinary->gap.has_value());
-    const auto lossy = std::ranges::find_if(top.entries, [](const ci::DirEntry& e) { return e.gap.has_value(); });
+    const auto lossy = std::ranges::find_if(top.entries, [](const fsw::DirEntry& e) { return e.gap.has_value(); });
     REQUIRE(lossy != top.entries.end());
     CHECK(*lossy->gap == fsr::GapCause::name_too_long); // never searched: its lossy name may equal a real sibling
-    CHECK(lossy->type == ci::DirEntry::Type::file);
+    CHECK(lossy->type == fsw::DirEntry::Type::file);
 }
 
 TEST_CASE("file_search windows shell: a junction lists as a link and is never entered, and a root through it is a link",
@@ -248,15 +252,15 @@ TEST_CASE("file_search windows shell: a junction lists as a link and is never en
     const Unit u = unit_for(fx.root);
     const std::string label = label_of(fx.root);
     UnitLeg leg = os_make_leg(u);
-    const ci::ListResult top = leg.ops.list(label, 100);
+    const fsw::ListResult top = leg.ops.list(label, 100);
     REQUIRE_FALSE(top.error);
     REQUIRE(entry_named(top, "junc") != nullptr);
-    CHECK(entry_named(top, "junc")->type == ci::DirEntry::Type::link);
+    CHECK(entry_named(top, "junc")->type == fsw::DirEntry::Type::link);
     CHECK_FALSE(entry_named(top, "junc")->gap.has_value());
     CHECK(leg.ops.list(label + "/junc", 100).error); // never entered
     Unit through = u;
     through.walk_root = label + "/junc";
-    CHECK(os_make_leg(through).root_state(through.walk_root) == ci::RootState::is_link);
+    CHECK(os_make_leg(through).root_state(through.walk_root) == fsw::RootState::is_link);
 }
 
 TEST_CASE("file_search windows shell: the root check says ok, not_found, not_a_directory",
@@ -271,10 +275,10 @@ TEST_CASE("file_search windows shell: the root check says ok, not_found, not_a_d
         v.walk_root = walk_root;
         return os_make_leg(v).root_state(walk_root);
     };
-    CHECK(state(label) == ci::RootState::ok);
-    CHECK(state(label + "/dir") == ci::RootState::ok);
-    CHECK(state(label + "/nope") == ci::RootState::not_found);
-    CHECK(state(label + "/file.txt") == ci::RootState::not_a_directory);
+    CHECK(state(label) == fsw::RootState::ok);
+    CHECK(state(label + "/dir") == fsw::RootState::ok);
+    CHECK(state(label + "/nope") == fsw::RootState::not_found);
+    CHECK(state(label + "/file.txt") == fsw::RootState::not_a_directory);
 }
 
 TEST_CASE("file_search windows shell: facts read size and time from the handle, with real, resident and sparse extents",
@@ -370,9 +374,9 @@ TEST_CASE("file_search windows shell: a file given external backing lists as a p
     if (!backed)
         SKIP("external backing is refused on this volume");
     Probe probe(u, label_of(fx.root));
-    const ci::ListResult listed = probe.leg.ops.list(probe.dir, 100);
+    const fsw::ListResult listed = probe.leg.ops.list(probe.dir, 100);
     REQUIRE(entry_named(listed, "wof.bin") != nullptr);
-    CHECK(entry_named(listed, "wof.bin")->type == ci::DirEntry::Type::file); // a plain file: no reparse attribute
+    CHECK(entry_named(listed, "wof.bin")->type == fsw::DirEntry::Type::file); // a plain file: no reparse attribute
     const FileFacts f = probe.leg.facts(probe.dir, *entry_named(listed, "wof.bin"));
     CHECK(f.facts.opened);
     CHECK(f.extents.state == ExtentsState::unsupported);
@@ -444,10 +448,72 @@ TEST_CASE("file_search windows shell: a directory with a deny ACL is a permissio
     REQUIRE(set == ERROR_SUCCESS);
 
     UnitLeg leg = os_make_leg(u);
-    const ci::ListResult listed = leg.ops.list(label_of(fx.root) + "/locked", 100);
+    const fsw::ListResult listed = leg.ops.list(label_of(fx.root) + "/locked", 100);
     CHECK(listed.error);
-    CHECK(listed.cause == ci::ListError::permission_denied);
+    CHECK(listed.cause == fsw::ListError::permission_denied);
     CHECK(listed.entries.empty());
+}
+
+TEST_CASE("file_search windows shell: a match beneath an offline folder answers dataless_folder, and the way to it is a hops-only answer",
+          "[file_search][file_search_win_shell]") {
+    Fixture fx{"yuzu_test_fs_win_dataless_"};
+    write_file(fx.root / "cloud" / "top.bin", "x");
+    write_file(fx.root / "cloud" / "sub" / "deep.bin", "x");
+    write_file(fx.root / "open" / "plain.bin", "plain");
+    const Unit u = unit_for(fx.root);
+    const fs::path cloud = fx.root / "cloud";
+    const DWORD before = GetFileAttributesW(cloud.c_str());
+    REQUIRE(before != INVALID_FILE_ATTRIBUTES);
+    // Puts back the attributes the folder had, whatever happens below, so the fixture can be removed. Declared
+    // after the fixture: it runs first.
+    struct RestoreAttributes {
+        std::wstring path;
+        DWORD attributes;
+        ~RestoreAttributes() { SetFileAttributesW(path.c_str(), attributes); }
+    } restore{cloud.wstring(), before};
+    // An untagged folder with the offline bit: open_dir_at admits it, and the leg's own recheck of the opened
+    // handle's attributes refuses it, so no sync provider is needed.
+    if (SetFileAttributesW(cloud.c_str(), before | FILE_ATTRIBUTE_OFFLINE) == 0 ||
+        (GetFileAttributesW(cloud.c_str()) & FILE_ATTRIBUTE_OFFLINE) == 0)
+        SKIP("this volume does not keep the offline attribute on a folder");
+
+    // The entries as the NTFS source builds them: a name, a type, the record's attributes over a zero tag. No
+    // listing comes first.
+    const auto entry = [](std::string name, fsw::DirEntry::Type type, std::uint32_t attributes) {
+        fsw::DirEntry e;
+        e.name = std::move(name);
+        e.type = type;
+        e.leg_hint = std::uint64_t{attributes} << 32;
+        return e;
+    };
+    const auto file_entry = [&](std::string name) {
+        return entry(std::move(name), fsw::DirEntry::Type::file, FILE_ATTRIBUTE_ARCHIVE);
+    };
+    const std::string label = label_of(fx.root);
+    UnitLeg leg = os_make_leg(u);
+
+    // a file beneath the folder, and one beneath a folder inside it: the walk would never list either
+    const std::vector<std::pair<std::string, std::string>> beneath = {{label + "/cloud", "top.bin"},
+                                                                     {label + "/cloud/sub", "deep.bin"}};
+    for (const auto& [dir, name] : beneath) {
+        const FileFacts f = leg.facts(dir, file_entry(name));
+        INFO(dir << "/" << name);
+        CHECK(f.extents.state == ExtentsState::unsupported);
+        CHECK(f.extents.note == wr::kNoteDatalessFolder);
+        CHECK_FALSE(f.facts.opened);
+    }
+
+    // the hops alone (a folder entry with no name, the driver's first_dataless probe) name the same way
+    const fsw::DirEntry hops = entry({}, fsw::DirEntry::Type::dir, 0);
+    CHECK(leg.facts(label + "/cloud", hops).extents.note == wr::kNoteDatalessFolder);
+    CHECK(leg.facts(label + "/cloud/sub", hops).extents.note == wr::kNoteDatalessFolder);
+    CHECK(leg.facts(label + "/open", hops).extents.note.empty());
+
+    // the control: a file in an ordinary folder is opened for its size and carries no such note
+    const FileFacts plain = leg.facts(label + "/open", file_entry("plain.bin"));
+    CHECK(plain.facts.opened);
+    CHECK(plain.facts.size == 5);
+    CHECK(plain.extents.note != wr::kNoteDatalessFolder);
 }
 
 TEST_CASE("file_search windows shell: the name rule is windows_upcase_v1 and folds ASCII and non-ASCII case",
@@ -479,7 +545,7 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
           "[file_search][file_search_win_shell]") {
     Fixture fx{"yuzu_test_fs_win_mounts_"};
     const std::string label = label_of(fx.root);
-    const auto table = os_read_mounts(label);
+    const auto table = os_read_mounts(label, &never_stop);
     REQUIRE(table.has_value());
     REQUIRE(table->entries.size() == 1);
     const auto& e = table->entries[0];
@@ -490,7 +556,7 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
     CHECK_FALSE(e.fstype.empty());
 
     // Asked again for the same healthy volume it answers again: a query that returned is never recorded as blocked.
-    const auto again = os_read_mounts(label);
+    const auto again = os_read_mounts(label, &never_stop);
     REQUIRE(again.has_value());
     CHECK(again->entries.size() == 1);
 
@@ -498,7 +564,7 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
     // an abandoned worker is recorded under (label, root, type) is one key for both spellings.
     const auto guid_label = wr::normalise_windows_root(e.root);
     REQUIRE(guid_label.has_value());
-    const auto by_guid = os_read_mounts(*guid_label);
+    const auto by_guid = os_read_mounts(*guid_label, &never_stop);
     REQUIRE(by_guid.has_value());
     REQUIRE(by_guid->entries.size() == 1);
     const auto& g = by_guid->entries[0];
@@ -519,11 +585,62 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
         WARN("unused-letter case skipped: every letter D to Z is in use");
         return;
     }
-    const auto none = os_read_mounts(std::string("/") + unused + ":");
+    const auto none = os_read_mounts(std::string("/") + unused + ":", &never_stop);
     REQUIRE(none.has_value());
     REQUIRE(none->entries.size() == 1);
     CHECK(none->entries[0].fstype == "no_volume");
     CHECK(none->entries[0].root == "-");
+}
+
+TEST_CASE("file_search windows shell: the all-volumes root lists the volume that holds the temp tree, by label",
+          "[file_search][file_search_win_shell]") {
+    Fixture fx{"yuzu_test_fs_win_all_volumes_"};
+    const auto one = os_read_mounts(label_of(fx.root), &never_stop);
+    REQUIRE(one.has_value());
+    REQUIRE(one->entries.size() == 1);
+    const auto& mine = one->entries[0];
+
+    const auto all = os_read_mounts(std::string(fsr::kAllVolumesRoot), &never_stop);
+    REQUIRE(all.has_value());
+    REQUIRE_FALSE(all->entries.empty());
+    std::set<std::string> labels;
+    const yuzu::shared::MountEntry* found = nullptr;
+    for (const auto& e : all->entries) {
+        CHECK(labels.insert(e.mount_point).second); // one entry per label
+        CHECK(wr::split_label(e.mount_point).has_value()); // each is a label the root parser reads back
+        if (e.root == mine.root)
+            found = &e;
+    }
+    // The volume is found by its GUID path, never by the letter or label its entry carries: the drive layout of the
+    // host is not assumed.
+    REQUIRE(found != nullptr);
+    CHECK(found->fstype == mine.fstype);
+    CHECK(found->dev_minor == mine.dev_minor);
+
+    const VolumePlan plan = build_plan(*all, std::string(fsr::kAllVolumesRoot), Os::windows);
+    CHECK(plan.valid);
+    CHECK_FALSE(plan.units.empty());
+
+    // Every volume the read listed is in the plan exactly once, as a unit or as a refused row. The layout of the host
+    // (how many volumes, which carry a letter, which are fixed) is not assumed: only that none is lost or doubled.
+    std::map<std::string, int> planned;
+    for (const Unit* tree : trees(plan))
+        ++planned[tree->mount_point];
+    for (const Refused& r : plan.refused)
+        ++planned[r.mount_point];
+    REQUIRE(all->entries.size() <= fsr::kMaxVolumes);
+    CHECK(plan.volumes_dropped == 0);
+    CHECK(planned.size() == all->entries.size());
+    for (const auto& e : all->entries) {
+        INFO(e.mount_point);
+        CHECK(planned[e.mount_point] == 1);
+    }
+}
+
+TEST_CASE("file_search windows shell: the all-volumes root reads no table once the agent is stopping",
+          "[file_search][file_search_win_shell]") {
+    const auto stopped = os_read_mounts(std::string(fsr::kAllVolumesRoot), [] { return true; });
+    CHECK_FALSE(stopped.has_value());
 }
 
 TEST_CASE("file_search windows shell: a profile of the volume is a root in the unit's own label namespace, in either label form",

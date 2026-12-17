@@ -120,7 +120,8 @@ struct Config {
     std::filesystem::path mgmt_tls_server_key;
     std::filesystem::path mgmt_tls_ca_cert;
 
-    // Session management
+    // Session management. A session with a command write in flight is left alone until that
+    // write ends; the write deadline bounds it (AgentRegistry::reap_stale_sessions).
     LiveSeconds session_timeout{
         std::chrono::seconds{90}}; // Agents disconnected after this many seconds without heartbeat
     std::size_t max_agents{10'000};
@@ -433,11 +434,13 @@ struct Config {
 
     // Guardian heartbeat-reconcile admission budget (#5513), per server replica. A leaky bucket
     // in milliseconds of reconcile wall time (see guardian_reconcile_budget.hpp): an admitted
-    // re-push is charged its measured duration, and a reconcile that finds the bucket empty is
-    // shed (the agent re-reports a stale generation on its next heartbeat). The count ceiling
-    // bounds the burst before any push has finished. Raw operator input, validated by
-    // guardian_reconcile_options_error (server_guardian_reconcile_options.hpp); the defaults
-    // are provisional starting values, not derived from fleet measurement.
+    // re-push is charged its measured duration less the wait on another thread's rule-set load and
+    // the time inside the send to its agent, and a
+    // reconcile that finds the bucket empty is shed (the agent re-reports a stale generation on
+    // its next heartbeat). The count ceiling bounds the burst before any push has finished. Raw
+    // operator input, validated by guardian_reconcile_options_error
+    // (server_guardian_reconcile_options.hpp); the defaults are provisional starting values, not
+    // derived from fleet measurement.
     double guardian_reconcile_budget_ms_per_s{500.0};  // --guardian-reconcile-budget-ms-per-s
     double guardian_reconcile_burst_ms{1000.0};        // --guardian-reconcile-burst-ms
     std::uint32_t guardian_reconcile_max_per_s{1000};  // --guardian-reconcile-max-per-s
@@ -570,6 +573,10 @@ struct Config {
 
     // Fleet visualization (PR 3 of feat/viz-engine ladder)
     bool viz_disable{false}; // Kill switch: reject all /viz/fleet requests (DEP-1)
+
+    /// Kill switch: skip the hourly prune of file search job rows, which are then kept
+    /// indefinitely (--file-search-job-retention-disable). Off by default: the prune runs.
+    bool file_search_job_retention_disable{false};
 
     // Product pack signature enforcement (#802 / W7.4)
     /// When true, install_pack accepts packs WITHOUT a `signature` field

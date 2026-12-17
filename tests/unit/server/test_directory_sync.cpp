@@ -449,6 +449,29 @@ TEST_CASE("DirectorySync[pg]: sync_entra rejects an incomplete Entra config",
     CHECK(result.error().find("tenant_id") != std::string::npos);
 }
 
+TEST_CASE("DirectorySync[pg]: sync_entra refuses a malformed tenant id before any work (#8277)",
+          "[directory_sync][pg]") {
+    DirectorySyncPg store;
+    bool token_hook_called = false;
+    store->test_hook_acquire_token_ = [&](const EntraConfig&) -> std::expected<std::string, std::string> {
+        token_hook_called = true;
+        return std::string("token");
+    };
+    EntraConfig cfg;
+    cfg.client_id = "c";
+    cfg.client_secret = "s3";
+    for (const char* tenant : {"a/b", "a?b", "a#b", "..", "a b", "a\r\nHost: x", "a%2fb"}) {
+        cfg.tenant_id = tenant;
+        auto result = store->sync_entra(cfg);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().find("tenant_id") != std::string::npos);
+        CHECK(result.error().find(tenant) == std::string::npos);
+    }
+    CHECK_FALSE(token_hook_called); // not even the hook that bypasses acquire_token is reached
+    // No status row was written for the refused attempt.
+    CHECK(store->get_status_checked()->status != "running");
+}
+
 TEST_CASE("DirectorySync[pg]: sync_entra refuses a concurrent call while one is in progress",
           "[directory_sync][pg]") {
     // ADR-1007. Deterministic via the test-only hook rather than a raw
@@ -850,6 +873,21 @@ TEST_CASE("DiscoveryRoutes[pg]: directory sync failures are audited with fixed n
     CHECK(h.audits[1].result == "failure");
     CHECK(h.audits[1].target_id == "entra");
     CHECK(h.audits[1].detail == "missing_credentials");
+
+    // A tenant id that is not an Entra tenant id shape is refused before the attempt row, with a
+    // fixed detail and without echoing the value (#8277).
+    auto bad_tenant = h.sink.Post(
+        "/api/directory/sync",
+        R"({"provider":"entra","tenant_id":"a/b?c","client_id":"c","client_secret":"s3"})",
+        "application/json");
+    REQUIRE(bad_tenant);
+    CHECK(bad_tenant->status == 400);
+    CHECK(bad_tenant->body.find("a/b") == std::string::npos);
+    REQUIRE(h.audits.size() == 3);
+    CHECK(h.audits[2].result == "failure");
+    CHECK(h.audits[2].target_id == "entra");
+    CHECK(h.audits[2].detail == "invalid_tenant_id");
+    CHECK(h.attempts.empty());
 }
 
 TEST_CASE("DiscoveryRoutes[pg]: group mapping audit records what is stored and not what was asked",

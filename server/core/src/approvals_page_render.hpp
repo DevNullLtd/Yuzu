@@ -19,6 +19,18 @@
 /// reviewer comment appear ONLY there (`data-scope`, `data-comment`); the visible cell shows a
 /// shorter clipped copy.
 ///
+///
+/// READ TIER (#4654): a row with `redacted` set is a REDUCED row (`approval_read_tier.hpp`): the
+/// four withheld fields (the scope, the reviewer comment, the frozen request, the excluded roots)
+/// appear NOWHERE in it, neither in a cell nor in a `data-*` attribute (`data-scope`,
+/// `data-comment`, `data-request`, `data-scope-clipped`, `data-shortened` are all absent), the
+/// scope cell shows `kApprovalRedactedPlaceholder`, and the row carries `data-redacted="1"`.
+/// The renderer ignores those fields on a redacted row even if the caller filled them, so a
+/// mapping slip in the route cannot leak them. A redacted bound row is told by a non-empty
+/// `request_digest` (kept, as the JSON surfaces keep it) and carries `data-digest`, plus
+/// `data-targets="N"` and an "N targets" tag when `target_count` is known (the JSON reduced
+/// row's `target_count`).
+///
 /// A BOUND ticket (#6062: `request_json` non-empty) also carries `data-request`, a
 /// plain-text rendering of what the reviewer is approving (definition name + hash,
 /// targets, parameters, any other field), built by `summarize_bound_request` and escaped
@@ -34,6 +46,7 @@
 #include "name_lookup_memo.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -60,6 +73,9 @@ static_assert(kScopeAttrBytes > kMaxRequestJsonBytes,
     return scope.size() > kScopeAttrBytes;
 }
 
+/// Shown where a reduced row's scope would be (the text the confined execution views use).
+inline constexpr std::string_view kApprovalRedactedPlaceholder = "(redacted - confined view)";
+
 struct ApprovalRowView {
     std::string id;
     std::string definition_id;
@@ -84,6 +100,12 @@ struct ApprovalRowView {
     /// unverifiable request, unreadable excluded roots): the controller offers Reject only.
     /// Emitted as `data-unreadable="1"`, alongside the same flag derived from the request.
     bool unapprovable{false};
+    /// REDUCED row (#4654, see the contract above): the withheld fields are not rendered.
+    bool redacted{false};
+    /// Size of a reduced bound row's frozen `targets` array (`ReducedBoundFacts`, the JSON
+    /// reduced row's `target_count`); unset when unknown (the JSON null). Read only on a
+    /// redacted row: a full row's summary already lists its targets.
+    std::optional<int64_t> target_count;
 };
 
 /// Plain-text rendering of a bound ticket's frozen request, for the detail panel and the
@@ -159,6 +181,12 @@ struct ApprovalListView {
 
 inline constexpr std::string_view kApprovalsDegradedNote =
     "Approval store unavailable, retry shortly. This is not an empty queue.";
+/// The store read succeeded but the reader's Approval:Approve answer (the read tier) could not
+/// be decided, so no rows are shown: a different fault from the store note above (`data-degraded
+/// ="tier"`, not `"store"`).
+inline constexpr std::string_view kApprovalsTierUnavailableNote =
+    "The reviewer-permission check could not be completed, retry shortly. This is not an empty "
+    "queue.";
 inline constexpr std::string_view kApprovalsDeniedNote =
     "You do not have permission to view approvals.";
 inline constexpr std::string_view kApprovalsUnknownFilterNote = "Unknown filter.";

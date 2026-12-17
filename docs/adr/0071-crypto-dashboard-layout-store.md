@@ -100,20 +100,22 @@ the backup scope (Consequences).
    dashboard's local user delete), the deprovision seam, after its own outcome is committed, calls
    a post-deprovision hook with the principal set it resolved (the username plus every linked
    `oidc:`/`saml:` principal), and the hook erases each principal's layout row. The hook lives
-   outside the ADR-2001 revoke chokepoint: it is best-effort, runs only after a successful
-   deprovision, never throws into the seam and can never change the deprovision outcome. A failed
+   outside the ADR-2001 revoke chokepoint: it is best-effort, runs only after the account is
+   removed (after a successful deprovision, and after a post-removal sweep that did not persist
+   and answered `500`), never on a refused deprovision, never throws into the seam and can never change the deprovision outcome. A failed
    erasure is logged at warn with the reason only (never the principal, a hash or a token),
    counted on `yuzu_server_crypto_layout_erase_failures_total{reason}` (`store_not_open`,
-   `pool_acquire_timeout`, `outcome_unknown`, `query_error`, and `link_read_failed` when an
-   already-inactive SCIM user's linked identities cannot be read and only the username's row is
-   erased; every reason pre-seeded at zero)
+   `pool_acquire_timeout`, `outcome_unknown`, `query_error`, and `link_read_failed` when a
+   `PUT`/`PATCH` `active:false` replay's second read of the linked identities fails after the
+   sweep's own read succeeded and only the identities the sweep resolved are erased; every reason pre-seeded at zero)
    and alerted by `YuzuCryptoLayoutEraseFailed` (any increase in an hour). The remedy is an
    operator check, not product code (no cross-schema join): list the stored usernames, compare
    them with the active operators (local and SCIM users) and delete the rows of deprovisioned
    principals (`docs/user-manual/crypto.md`, "Deprovision erasure", gives the statements). A
    SCIM `DELETE` of an already-inactive user and an `active:false` replay that finds the user
-   inactive also run the erasure, with the linked identities resolved for erasure only (no
-   revoke runs on that path, and a failed link read degrades to the username alone).
+   inactive also run the erasure, after the same credential sweep the first deprovision ran
+   (the sweep resolves the linked identities first, and an unreadable read answers `500`
+   `failed to resolve linked identities` and runs no erasure until a retry finds it recovered).
 
    **Residual: a re-insert race.** A layout save already in flight when the erasure runs (past
    authentication before the deprovision revoked the session) can re-insert the row after the

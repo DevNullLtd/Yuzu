@@ -508,7 +508,7 @@ content_embed = custom_target(
 
 # Build-time embed of the curated CPE map (PR 3, ADR-0018). Lives under
 # content/cpe-map/ deliberately — embed_content.py above globs ONLY
-# content/{definitions,packs}/**/*.yaml and content/plugin-docs/*.json, so
+# content/{definitions,packs}/**/*.yaml, content/packs/**/*.json and content/plugin-docs/*.json, so
 # this CSV is NOT swept into the
 # Instruction-Engine bundle; it is embedded on its own as a std::string_view
 # (kCuratedCpeMap) that CpeIdentityResolver parses at construction.
@@ -735,6 +735,13 @@ yuzu_server_core_lib = static_library(
     'src/totp.cpp',
     'src/auto_approve.cpp',
     'src/cidr_match.cpp',
+    'src/outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser for vendor responses and pack data (pure leaf; callers: response evaluator, pack loader)
+    'src/outbound_request_definition.cpp', # outbound REST engine (PR 1.1b): request definition validation (pure leaf; callers: response evaluator, pack loader, request renderer, credential injector)
+    'src/outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer and variable digest bytes (pure leaf, no caller yet)
+    'src/outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date reading, horizon (pure leaf, no caller yet)
+    'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
+    'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
+    'src/outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write validation (pure; caller: the connection store)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
     'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers
@@ -814,8 +821,10 @@ yuzu_server_core_lib = static_library(
     'src/legacy_shim.cpp',
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
+    'src/token_issuance_gate.cpp', # pre-lock principal-state gate for API-token issuance
     'src/engine_principal_store.cpp',
     'src/access_review_grant_owner.cpp',
+    'src/collection_settings_orphan_owner.cpp', # #7274: ADR-0012 s3 owner reaping a deleted group's collection settings + history
     'src/access_review_model.cpp',
     'src/access_review_store.cpp',
     'src/session_store.cpp',
@@ -841,9 +850,11 @@ yuzu_server_core_lib = static_library(
     'src/guardian_ingest.cpp',
     'src/guardian_resilience_schema.cpp',
     'src/guardian_rule_spec.cpp',
+    'src/guardian_rule_scope.cpp',
     'src/guardian_schema_registry.cpp',
     'src/guardian_form_render.cpp',
     'src/guardian_model.cpp',
+    'src/guardian_baseline_model.cpp', # pure shared Baseline read model (GuardianApi baseline reads)
     'src/guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam
     'src/dex_alert_router.cpp',
     'src/dex_blast_radius.cpp',
@@ -855,6 +866,8 @@ yuzu_server_core_lib = static_library(
     'src/mcp_session.cpp',
     'src/mcp_stream.cpp',
     'src/mcp_stream_bridge.cpp',
+    'src/stream_revalidate.cpp', # #7815: neutral per-tick credential grace machine (moved from mcp_stream)
+    'src/stream_authority_api.cpp', # #7815: StreamAuthorityApi seam, shared stream-closed close helper, production recheck/audit adapters
     'src/mcp_tools_hardware.cpp',
     'src/mcp_tools_containment.cpp',
     'src/mcp_tools_crypto.cpp',
@@ -910,6 +923,9 @@ yuzu_server_core_lib = static_library(
     'src/preflight_eval.cpp',
     'src/preflight_run_store.cpp',
     'src/preflight_runner.cpp',
+    'src/file_search_job_store.cpp',
+    'src/file_search_job_runner.cpp',
+    'src/file_search_job_routes.cpp', # file search job REST routes (create with approval mint and spend, status, cancel)
     'src/verify_api.cpp', # ADR-0031 WS-A4: the second per-family in-process API seam
     'src/dex_api.cpp', # ADR-0031 WS-A4: the fifth per-family in-process API seam (DEX signals)
     'src/dex_perf_api.cpp', # ADR-0031 WS-A4: the sixth per-family in-process API seam (DEX app-perf-over-time)
@@ -948,6 +964,7 @@ yuzu_server_core_lib = static_library(
     'src/dex_app_version_failures_owner.cpp',
     'src/inventory_ingestion.cpp',
     'src/inventory_store.cpp',
+    'src/inventory_model.cpp', # pure shared generic-inventory read model (REST v1, legacy and MCP reads)
     'src/software_inventory_store.cpp',
     'src/vuln_finding_store.cpp',
     'src/product_normalize.cpp',
@@ -969,7 +986,9 @@ yuzu_server_core_lib = static_library(
     'src/offline_endpoint_store.cpp',
     'src/notification_store.cpp',
     'src/webhook_store.cpp',
+    'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
     'src/offload_target_store.cpp',
+    'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)
     'src/directory_sync.cpp',
     'src/patch_manager.cpp',
     'src/deployment_store.cpp',
@@ -1094,6 +1113,7 @@ yuzu_server_routes_lib = static_library(
     'src/device_estate_routes.cpp',
     'src/hardware_routes.cpp',
     'src/hardware_ui.cpp',
+    'src/hardware_actions_model.cpp',
     'src/hardware_actions_ui.cpp',
     'src/sle_routes.cpp',
     'src/crypto_routes.cpp',  # /crypto slice 1: page + fragments + REST v1 route owner
@@ -1145,6 +1165,7 @@ yuzu_server_routes_lib = static_library(
     'src/settings_pki_ui.cpp',
     'src/execution_mutation.cpp', # cancel/rerun REST v1 + MCP twins: one admit-audit-effect sequence
     'src/mcp_instruction_execute.cpp', # MCP twin of POST /api/instructions/{id}/execute: bounds + JSON-RPC rendering over instruction_execute
+    'src/mcp_file_search_job.cpp', # MCP twins of the four file search job routes: gate order + audit rows over the routes' ports
     'src/mcp_instruction_authoring.cpp', # MCP twins of the instruction-definition / instruction-set authoring routes (#2146 batch C): store sequences + JSON-RPC rendering
     'src/command_v1_routes.cpp', # POST /api/v1/commands: the REST v1 twin of /api/command + MCP execute_instruction (#2146)
     'src/instruction_execute_routes.cpp', # POST /api/v1/instructions/{id}/execute

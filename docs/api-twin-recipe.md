@@ -553,8 +553,10 @@ rule for every tool. A twin whose data is behavioural PII (ADR-0016: serial, sys
 and whose REST route already fails closed may do the same: it withholds the data when either audit
 row drops and answers a retryable `kInternalError`, with no `audit_persisted` key.
 `get_agent_app_usage`, the hardware CI twins (`list_hardware_ci`, `get_hardware_ci`, `list_hardware_ci_records`), `list_device_removals` (the removals feed; device identifiers tied to a decommission event) and `get_device_live` take this
-posture; `get_device_live` takes a narrower form of it (only its `requested` row is fail-closed, so no probe is sent without durable evidence, while its generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. State the choice explicitly in the PR, and do not copy it onto a tool whose data is not
-behavioural PII.
+posture; `get_device_live`, `get_dex_device_perf_live` and `get_dex_device_procperf_live` take a narrower form of it (only the `requested` row is fail-closed, so no probe is sent without durable evidence, while their generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. `get_execution_targets` takes the full posture by owner ruling: its page names the
+devices an execution targeted, and its REST route fails closed on the same audit row. State the
+choice explicitly in the PR, and do not copy it onto a tool whose data is not behavioural PII without
+such a ruling.
 
 ### The two functions involved
 
@@ -656,7 +658,8 @@ comment at `:8965-8969`) show the resulting pattern: the store call runs first, 
 runs second, and a failure only sets `Sec-Audit-Failed: true` — the mutation's success response
 still ships. **Don't try to make a mutating twin "fail closed" on audit failure AFTER the side
 effect has run** the way a read can; set the header (REST), surface `audit_persisted:false` (MCP),
-and ship the result either way.
+and ship the result either way. A REST route may also add `data.audit_persisted:false` beside the
+header, as the Guardian rule create, update and delete do and as the MCP twin does.
 
 Some mutations deliberately audit **first** instead, where an owner or review decision chose it:
 they write an `attempted` row before the store call and refuse if it cannot be stored, then write
@@ -814,7 +817,12 @@ see §5 for which chokepoints apply.
    gates read the result: `scripts/ci/check-api-parity.py` (the tool name set, from `kTools[]` and
    every `kToolRecords[]` slice; its check 6, gate parity, also compares the REST route's first gate
    call with the tool's `"Securable", "Operation"` pair and confinement class for every ledger row that
-   names both twins, so a twin whose gate differs from its REST route fails unless the pair is
+   names both twins (a call to a helper on the closed, size-pinned `_FIXED_PAIR_GATES` list, today
+   `admit_approval_read` (#4654, owner ruling 2026-12-13) and `refuse_owner_request` (#4654, owner ruling
+   2026-12-14), carries no pair literal and is read as the gate
+   the helper's own body makes, checked against that body, and also as a further gate the twin must match
+   by calling the same helper; `refuse_owner_request` only refuses, so on its own it does not count as a
+   route's gate), so a twin whose gate differs from its REST route fails unless the pair is
    listed with a reason in `GATE_PARITY_KNOWN_MISMATCHES`; a REST handler that refuses a service-scoped
    token before its gate reads as `refused`, an MCP handler whose own fleet read confines is read as
    confining, and every further REST gate call must agree or be matched, one to one, by a gate call the MCP
