@@ -50,11 +50,14 @@ inline unsigned field_causes_of(yuzu::shared::ProcessDetail row) {
 }
 
 /// What the filters see of a row, the owner's id and name left out.
-inline Subject subject_of(const yuzu::shared::ProcessDetail& row, std::int64_t now_unix_ms) {
+inline Subject subject_of(const yuzu::shared::ProcessDetail& row, std::int64_t now_unix_ms,
+                          NameSource name_source) {
     Subject out;
     out.pid = row.pid;
-    if (!is_unidentified(row))
+    if (!is_unidentified(row)) {
         out.name = row.name;
+        out.name_may_be_cut = may_be_cut(row.name, name_source);
+    }
     // A start later than now is a clock that stepped: the row shows age 0, which is no age to
     // filter on.
     if (row.start_unix_ms && *row.start_unix_ms <= now_unix_ms)
@@ -68,12 +71,14 @@ inline Subject subject_of(const yuzu::shared::ProcessDetail& row, std::int64_t n
 /// `user`, in listing order.
 [[nodiscard]] inline std::vector<std::string>
 owner_ids_to_look_up(const yuzu::shared::ProcessDetailList& listing, Filters filters,
-                     std::int64_t now_unix_ms, NameRule rule = kHostNameRule) {
+                     std::int64_t now_unix_ms, NameRule rule = kHostNameRule,
+                     NameSource name_source = kHostDetailNames) {
     filters.user.reset();
     std::vector<std::string> out;
     std::unordered_set<std::string> seen;
     for (const yuzu::shared::ProcessDetail& row : listing.rows) {
-        if (matches(filters, detail::subject_of(row, now_unix_ms), rule) != FilterVerdict::yes)
+        if (matches(filters, detail::subject_of(row, now_unix_ms, name_source), rule) !=
+            FilterVerdict::yes)
             continue;
         const yuzu::shared::Field<std::string> id = owner_id_of(row, rule);
         if (id && seen.insert(*id).second)
@@ -100,7 +105,7 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
                     const std::vector<std::string>& ids, yuzu::agent::BoundedStatus names_status,
                     const yuzu::shared::AccountNameList& names, const Filters& filters,
                     std::int64_t now_unix_ms, std::size_t max_bytes,
-                    NameRule rule = kHostNameRule) {
+                    NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames) {
     using yuzu::agent::BoundedStatus;
     using yuzu::shared::AccountNameCause;
     DetailAnswer out;
@@ -131,7 +136,7 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
 
     for (const yuzu::shared::ProcessDetail& row : listing.rows) {
         const yuzu::shared::Field<std::string> id = owner_id_of(row, rule);
-        Subject subject = detail::subject_of(row, now_unix_ms);
+        Subject subject = detail::subject_of(row, now_unix_ms, name_source);
         OwnerName owner;
         bool name_failed = false, past_cap = false;
         if (id) {

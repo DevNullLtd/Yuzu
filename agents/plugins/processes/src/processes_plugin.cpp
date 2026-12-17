@@ -447,6 +447,16 @@ std::optional<yuzu::processes::Filters> filters_or_refuse(yuzu::CommandContext& 
     return *std::move(filters);
 }
 
+// What the filters see of a process as enumerate_processes() listed it.
+yuzu::processes::Subject listed_subject(const ProcessInfo& p) {
+    yuzu::processes::Subject subject;
+    subject.pid = static_cast<std::uint32_t>(p.pid);
+    subject.name = p.name;
+    subject.name_may_be_cut =
+        yuzu::processes::may_be_cut(p.name, yuzu::processes::kHostListingNames);
+    return subject;
+}
+
 // ABI4 capability declarations (#2204). `list`, `list_hashed`, `list_tree` and
 // `query` call the same enumerate_processes() (and, for the hashed/tree variants,
 // resolve_exe_path + sha256_file): Linux (/proc), Windows (CreateToolhelp32Snapshot
@@ -586,10 +596,7 @@ private:
         auto procs = enumerate_processes();
         std::size_t unevaluated = 0;
         for (const auto& p : procs) {
-            yuzu::processes::Subject subject;
-            subject.pid = static_cast<std::uint32_t>(p.pid);
-            subject.name = p.name;
-            const auto verdict = yuzu::processes::matches(*filters, subject);
+            const auto verdict = yuzu::processes::matches(*filters, listed_subject(p));
             if (verdict == yuzu::processes::FilterVerdict::unevaluated)
                 ++unevaluated;
             else if (verdict == yuzu::processes::FilterVerdict::yes)
@@ -642,8 +649,7 @@ private:
         std::size_t unevaluated = 0;
         for (const auto& p : procs) {
             const auto row = yuzu::processes::judge_hashed_row(
-                *filters, static_cast<std::uint32_t>(p.pid), p.name,
-                [&] { return resolve_exe_path(p.pid, tally); },
+                *filters, listed_subject(p), [&] { return resolve_exe_path(p.pid, tally); },
                 [&](const std::string& path) {
                     return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
                                               budget);
@@ -679,8 +685,7 @@ private:
         std::size_t unevaluated = 0;
         for (const auto& p : procs) {
             const auto row = yuzu::processes::judge_hashed_row(
-                *filters, static_cast<std::uint32_t>(p.pid), p.name,
-                [&] { return resolve_exe_path(p.pid, tally); },
+                *filters, listed_subject(p), [&] { return resolve_exe_path(p.pid, tally); },
                 [&](const std::string& path) {
                     return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
                                               budget);

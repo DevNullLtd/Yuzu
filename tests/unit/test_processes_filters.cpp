@@ -113,23 +113,51 @@ TEST_CASE("processes filters: pid is exact, name and path are substrings without
     CHECK(pf::matches(filters({{"sha256", std::string(64, 'b')}}), shell()) == V::no);
 }
 
+TEST_CASE("processes filters: a name may be cut only at a length its source cuts at",
+          "[processes][agent]") {
+    using S = pf::NameSource;
+    const auto cut = [](std::size_t bytes, S source) {
+        return pf::may_be_cut(std::string(bytes, 'a'), source);
+    };
+    CHECK(cut(15, S::linux_comm));
+    CHECK_FALSE(cut(14, S::linux_comm));
+    CHECK_FALSE(cut(16, S::linux_comm));
+    CHECK_FALSE(pf::may_be_cut("kworker/u16:3-events_unbound", S::linux_comm));
+    CHECK(pf::may_be_cut("seven\\eight-nine", S::linux_comm)); // 15 bytes before the escape
+    CHECK_FALSE(pf::may_be_cut("a\\b", S::linux_comm));
+
+    CHECK(cut(16, S::macos_listing));
+    CHECK_FALSE(cut(15, S::macos_listing));
+    CHECK_FALSE(pf::may_be_cut("/usr/bin/resolve", S::macos_listing)); // 16 bytes, but a path
+
+    for (const std::size_t bytes : {15u, 16u, 31u, 32u})
+        CHECK(cut(bytes, S::macos_detail));
+    for (const std::size_t bytes : {14u, 20u, 30u, 33u})
+        CHECK_FALSE(cut(bytes, S::macos_detail));
+    CHECK(pf::may_be_cut("seventeen\\n-bytes", S::macos_detail));
+
+    for (const std::size_t bytes : {15u, 16u, 31u, 32u})
+        CHECK_FALSE(cut(bytes, S::windows));
+}
+
 TEST_CASE("processes filters: a name the kernel may have cut does not rule its process out",
           "[processes][agent]") {
-    const auto judged = [](const char* wanted, const char* name, pf::NameRule rule) {
+    const auto judged = [](const char* wanted, const char* name,
+                           pf::NameSource source = pf::NameSource::linux_comm) {
         pf::Subject s = shell();
         s.name = name;
-        return pf::matches(filters({{"name", wanted}}), s, rule);
+        s.name_may_be_cut = pf::may_be_cut(name, source);
+        return pf::matches(filters({{"name", wanted}}), s);
     };
-    constexpr auto posix = pf::NameRule::posix;
-    CHECK(judged("systemd-resolved", "systemd-resolve", posix) == V::unevaluated); // 15 bytes held
-    CHECK(judged("SYSTEMD-RESOLVED", "Systemd-Resolve", posix) == V::unevaluated);
-    CHECK(judged("systemd-resolve", "systemd-resolve", posix) == V::yes);
-    CHECK(judged("systemd-resolv", "systemd-resolv", posix) == V::yes);
-    CHECK(judged("systemd-resolved", "systemd-resolv", posix) == V::no); // 14 bytes are whole
-    CHECK(judged("systemd-resolved", "systemd-networ", posix) == V::no);
-    CHECK(judged("systemd-resolved", "systemd-network", posix) == V::no); // not a prefix
-    CHECK(judged("systemd-resolved", "systemd-resolve", pf::NameRule::windows) == V::no);
-    CHECK(judged("sshd", "nginx", posix) == V::no);
+    CHECK(judged("systemd-resolved", "systemd-resolve") == V::unevaluated); // 15 bytes held
+    CHECK(judged("SYSTEMD-RESOLVED", "Systemd-Resolve") == V::unevaluated);
+    CHECK(judged("systemd-resolve", "systemd-resolve") == V::yes);
+    CHECK(judged("systemd-resolv", "systemd-resolv") == V::yes);
+    CHECK(judged("systemd-resolved", "systemd-resolv") == V::no); // 14 bytes are whole
+    CHECK(judged("systemd-resolved", "systemd-networ") == V::no);
+    CHECK(judged("systemd-resolved", "systemd-network") == V::no); // not a prefix
+    CHECK(judged("systemd-resolved", "systemd-resolve", pf::NameSource::windows) == V::no);
+    CHECK(judged("sshd", "nginx") == V::no);
 }
 
 TEST_CASE("processes filters: user is the owner id or the account name", "[processes][agent]") {
@@ -236,8 +264,11 @@ struct Reads {
     std::vector<std::string> calls;
 
     pf::HashedRow judge(const pf::Filters& f) {
+        pf::Subject listed;
+        listed.pid = 4321;
+        listed.name = "bash";
         return pf::judge_hashed_row(
-            f, 4321, "bash",
+            f, listed,
             [this] {
                 calls.push_back("resolve");
                 return path;

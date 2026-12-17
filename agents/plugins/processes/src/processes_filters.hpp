@@ -108,11 +108,50 @@ inline constexpr NameRule kHostNameRule = NameRule::windows;
 inline constexpr NameRule kHostNameRule = NameRule::posix;
 #endif
 
+/// Where a process name was read from. Each source keeps a name up to a length of its own.
+enum class NameSource {
+    linux_comm,    ///< `Name:` of /proc status, or the comm of /proc stat: 15 bytes
+    macos_listing, ///< the image path, or p_comm (16 bytes) where there is no path
+    macos_detail,  ///< pbi_name (32 bytes), or pbi_comm (16 bytes) where that is empty
+    windows,       ///< the image file name, which is not cut
+};
+
+#if defined(_WIN32)
+inline constexpr NameSource kHostListingNames = NameSource::windows;
+inline constexpr NameSource kHostDetailNames = NameSource::windows;
+#elif defined(__APPLE__)
+inline constexpr NameSource kHostListingNames = NameSource::macos_listing;
+inline constexpr NameSource kHostDetailNames = NameSource::macos_detail;
+#else
+inline constexpr NameSource kHostListingNames = NameSource::linux_comm;
+inline constexpr NameSource kHostDetailNames = NameSource::linux_comm;
+#endif
+
+/// Whether `name` may be only the start of its process's name: it is as long as its source cuts at
+/// (a macOS field with or without room for its NUL), or it is at least that long and holds a
+/// backslash, as a name does whose bytes were escaped after the cut.
+[[nodiscard]] inline bool may_be_cut(std::string_view name, NameSource source) {
+    const std::size_t size = name.size();
+    const bool escaped = size >= 15 && name.find('\\') != std::string_view::npos;
+    switch (source) {
+    case NameSource::linux_comm:
+        return size == 15 || escaped;
+    case NameSource::macos_listing:
+        return size == 16 && !name.starts_with('/');
+    case NameSource::macos_detail:
+        return size == 15 || size == 16 || size == 31 || size == 32 || escaped;
+    case NameSource::windows:
+        break;
+    }
+    return false;
+}
+
 /// What was read of one process. An unset member was not read.
 struct Subject {
     std::uint32_t pid{0};
     std::optional<std::string_view> name, owner_id, owner_name, path, sha256;
     std::optional<std::uint64_t> age_seconds;
+    bool name_may_be_cut{false}; ///< may_be_cut() of the name and the source it was read from
 };
 
 namespace detail {
@@ -128,21 +167,14 @@ inline FilterVerdict contains(const std::optional<std::string_view>& text,
     return verdict_of(ascii_lower(*text).find(needle_lower) != std::string::npos);
 }
 
-/// The `name` filter. On Linux and macOS a process name is kept in a fixed kernel field (15 bytes on
-/// Linux), so a name that long which the filter continues may be cut and cannot rule the process
+/// The `name` filter. A name that may be cut and that the filter continues cannot rule its process
 /// out.
-inline constexpr std::size_t kCutNameBytes = 15;
-
-inline FilterVerdict name_is(const std::optional<std::string_view>& name,
-                             const std::string& wanted_lower, NameRule rule) {
-    const FilterVerdict verdict = contains(name, wanted_lower);
-    if (verdict != FilterVerdict::no || rule != NameRule::posix)
+inline FilterVerdict name_is(const Subject& subject, const std::string& wanted_lower) {
+    const FilterVerdict verdict = contains(subject.name, wanted_lower);
+    if (verdict != FilterVerdict::no || !subject.name_may_be_cut)
         return verdict;
-    const std::string held = ascii_lower(*name);
-    return held.size() >= kCutNameBytes && held.size() < wanted_lower.size() &&
-                   wanted_lower.starts_with(held)
-               ? FilterVerdict::unevaluated
-               : FilterVerdict::no;
+    return wanted_lower.starts_with(ascii_lower(*subject.name)) ? FilterVerdict::unevaluated
+                                                                 : FilterVerdict::no;
 }
 
 inline FilterVerdict owner_is(const std::string& user, const Subject& subject, NameRule rule) {
@@ -183,7 +215,7 @@ inline FilterVerdict owner_is(const std::string& user, const Subject& subject, N
     if (filters.pid)
         add(detail::verdict_of(subject.pid == *filters.pid));
     if (filters.name)
-        add(detail::name_is(subject.name, *filters.name, rule));
+        add(detail::name_is(subject, *filters.name));
     if (filters.path)
         add(detail::contains(subject.path, *filters.path));
     if (filters.sha256)
@@ -213,18 +245,15 @@ struct HashedRow {
     std::string path, hash;
 };
 
-/// `resolve()` returns the image path, `hash(path)` its digest or a marker, and
-/// `settle(path, hash)` may drop or replace either. A pid or name that does not match stops before
-/// `resolve`, a resolved path that does not match stops before `hash`, and the verdict is over the
-/// path and hash that `settle` left.
+/// `listed` is the process as it was enumerated: its pid and its name. `resolve()` returns the
+/// image path, `hash(path)` its digest or a marker, and `settle(path, hash)` may drop or replace
+/// either. A pid or name that does not match stops before `resolve`, a resolved path that does not
+/// match stops before `hash`, and the verdict is over the path and hash that `settle` left.
 template <typename Resolve, typename Hash, typename Settle>
-[[nodiscard]] HashedRow judge_hashed_row(const Filters& filters, std::uint32_t pid,
-                                         std::string_view name, Resolve&& resolve, Hash&& hash,
-                                         Settle&& settle) {
+[[nodiscard]] HashedRow judge_hashed_row(const Filters& filters, const Subject& listed,
+                                         Resolve&& resolve, Hash&& hash, Settle&& settle) {
     HashedRow out;
-    Subject subject;
-    subject.pid = pid;
-    subject.name = name;
+    Subject subject = listed;
     Filters before_reads;
     before_reads.pid = filters.pid;
     before_reads.name = filters.name;
