@@ -19,13 +19,6 @@ Runbook for the Yuzu `/test` pipeline. This skill is a **bash-first orchestrator
                          only. Skips build/upgrade/sanitizers/coverage. Use when content
                          changes (yaml under `content/definitions/`) or after touching the
                          instruction-engine dispatch path.
-/test --instructions-quarantine
-                       — quarantine ceremony (~30-40s): exercises the security.quarantine
-                         cluster (isolate / release / status / whitelist) with the
-                         self-disconnect/auto-resume dance. DO NOT RUN ON A REMOTE / SSH-ONLY
-                         HOST — see safety section below. PR C will add hand-written
-                         semantic-correctness tests for the destructive instructions
-                         (`--instructions-destructive`).
 /test --force-cleanup  — tear down THIS RUN's dangling test containers before starting
 /test --keep-stack     — leave docker stacks running after the run (debugging)
 ```
@@ -39,24 +32,25 @@ Modes are layered: `--full` includes everything `default` runs, `default` includ
 The skill runs on both **Linux** (CI, WSL2) and **macOS** (operator dev box). The orchestration prefers a single OS-aware script per concern over OS-specific forks:
 
 - Build dir is `build-linux` on Linux, `build-macos` on macOS — `scripts/setup.sh` auto-picks. The skill computes `BUILDDIR=build-$(host_os)` (with `darwin → macos`) via `scripts/test/_portable.sh` and uses `$BUILDDIR` everywhere.
-- Stack stand-up (Phase 4) calls `scripts/start-UAT.sh` — cross-platform; the historical `start-UAT.sh` name is a back-compat shim.
+- Stack stand-up (Phase 4) calls `scripts/start-UAT.sh` — Linux only since ADR-0035 step 3 (macOS builds no native server; see the end of the paragraph after "What skips on macOS"); the historical `start-UAT.sh` name is a back-compat shim.
 - Port checks, disk-free, loadavg/CPU/mem fingerprints all go through `scripts/test/_portable.sh` (lsof + sysctl on macOS, ss + /proc on Linux).
 
 **Security E2E prerequisite:** curl >= 7.68 (>= 7.84 for the Retry-After check; an older curl skips that one assertion, below 7.68 the gate fails with an explicit message).
 
-**macOS prerequisites:** GNU bash 5+ (`brew install bash` — stock /bin/bash 3.2 doesn't support `mapfile`/`declare -A`), kerl-installed Erlang, vcpkg with `VCPKG_ROOT` set, OrbStack or Docker Desktop installed (and launched once so its CLI symlinks populate `~/.orbstack/bin`).
+**macOS prerequisites:** GNU bash 5+ (`brew install bash` — stock /bin/bash 3.2 doesn't support `mapfile`/`declare -A`), kerl-installed Erlang, vcpkg with `VCPKG_ROOT` set, OrbStack or Docker Desktop installed (and launched once so its CLI symlinks populate `~/.orbstack/bin`), and Node 22.12+ (Phase 0b installs the puppeteer dependencies and Chrome itself; the gcovr install and the coverage gate are Linux-only, so macOS needs nothing more).
 
 **What skips on macOS without a running Docker daemon:**
 - Phase 1 docker-image-build → SKIP (operator can build locally only what they need)
 - Phase 2 upgrade-test → SKIP via `test-upgrade-stack.sh`'s `docker_available` early-out, gate row records SKIP with operator-readable note
 - Phase 6 sanitizers → still dispatches to the `yuzu-bigtam-linux` self-hosted pool, unaffected by local Docker availability
 
-Everything else (Phase 0 preflight, Phase 1 C++ + Erlang build, Phase 4 native stack, Phase 5 unit/EUnit/dialyzer/CT/integration/e2e/synthetic-UAT/puppeteer, Phase 7a perf, Phase 7b coverage, Phase 8 teardown) runs natively on macOS.
+Everything else (Phase 0 preflight, Phase 0b tooling, Phase 1 C++ + Erlang build, Phase 5 unit/EUnit/dialyzer, Phase 7a perf, Phase 8 teardown) runs natively on macOS. Phase 4 (native stack) and the live-stack Phase 5 gates (integration, e2e, synthetic-UAT, puppeteer, browser-smoke, and the CT real-upstream gate) need a native `yuzu-server`, which macOS no longer builds (ADR-0035 step 3), so on macOS they fail loudly until step 5: run them on the Linux stack. Phase 7b coverage is Linux-only: on macOS the gate refuses with a WARN row (#6187).
 
 ## Workflow summary
 
 ```
 Phase 0 — Preflight             (toolchains, ports, disk, docker, init DB)
+Phase 0b — Test tooling         (default/--full: puppeteer + Chrome proven to launch; gcovr pinned as CI)
 Phase 1 — Build HEAD            (meson + rebar3 + docker build local :test images)
 Phase 2 — Upgrade Test          (latest release → HEAD: fixtures, migrate, verify)
 Phase 3 — OTA Agent Test        (--full only — Linux + Windows self-exec)
@@ -70,7 +64,8 @@ Phase 4 — Fresh Stack Stand-up  (full-uat at HEAD + native agent — STAYS UP
                                  stack before /release)
 Phase 5 — Test Gates (parallel) (unit / EUnit / dialyzer / CT / integration /
                                  e2e-api / e2e-mcp / synthetic UAT /
-                                 puppeteer / instructions; e2e-security runs
+                                 puppeteer / browser-smoke /
+                                 instructions; e2e-security runs
                                  alone after the fan-out)
 Phase 6 — Sanitizers            (--full only — dispatched to yuzu-bigtam-linux pool)
 Phase 7b — Coverage             (--full only — enforces tests/coverage-baseline.json)
@@ -79,15 +74,15 @@ Phase 8 — Teardown + Summary    (cleans Phase 2 compose projects + scratch dir
                                  purpose — do NOT call start-UAT.sh stop)
 ```
 
-**Wall-clock order: 0, 1, 2, 3, 7a-perf, 4, 5, 6, 7b-coverage, 8.** Perf is intentionally pulled forward of Phase 4 because it has no functional dependency on the UAT stack (every upstream RPC is meck'd inside the suite, gateway components run in-process) but its measurements are extremely sensitive to CPU/scheduler contention. Running perf on a quiet box — after Phase 1 binaries exist but before Phase 2's docker compose, Phase 4's native server+gateway+agent, and Phase 5's parallel fan-out — gives the most-isolated environment available in the pipeline. DB phase numbers stay stable (`phase=7` for both perf and coverage) so the report table groups them together at the end; the wall-clock split is purely an isolation guarantee.
+**Wall-clock order: 0, 0b, 1, 2, 3, 7a-perf, 4, 5, 6, 7b-coverage, 8.** Perf is intentionally pulled forward of Phase 4 because it has no functional dependency on the UAT stack (every upstream RPC is meck'd inside the suite, gateway components run in-process) but its measurements are extremely sensitive to CPU/scheduler contention. Running perf on a quiet box — after Phase 1 binaries exist but before Phase 2's docker compose, Phase 4's native server+gateway+agent, and Phase 5's parallel fan-out — gives the most-isolated environment available in the pipeline. DB phase numbers stay stable (`phase=7` for both perf and coverage) so the report table groups them together at the end; the wall-clock split is purely an isolation guarantee.
 
 **Phase 8 leaves the UAT alive.** `scripts/test/teardown.sh` only stops Docker compose projects matching `yuzu-test-${RUN_ID}-*` (Phase 2 fixtures); it does not touch the native processes started by `start-UAT.sh`. This is deliberate: a successful `/test --full` run leaves a working UAT at the tested HEAD so humans can sanity-check it before cutting `/release`. Do **not** add `bash scripts/start-UAT.sh stop` to your orchestration — if the operator wants the stack down they can run it themselves.
 
-Phase 1 is the only mandatory-blocking phase — if HEAD doesn't compile, nothing else can run. Every other phase runs to completion regardless of upstream failures so the operator gets a prioritized fix list in one pass.
+Phases 0, 0b and 1 are the blocking phases — a failed preflight, a failed Puppeteer install (or, in `--full`, a failed gcovr install) or a HEAD that doesn't compile stops the run, because nothing after them can be trusted. Every other phase runs to completion regardless of upstream failures so the operator gets a prioritized fix list in one pass.
 
 **Every phase emits structured timing data into the test-runs DB.** Top-level gate timings land in `test_gates.duration_seconds`; sub-step timings (upgrade phases, OTA flow steps, individual command round-trips) land in `test_timings`. This is how trend analysis catches "Phase 2 upgrade got 3× slower since last week" without grepping log files.
 
-> **PR2 status.** Phases 0, 1, 2, 4, 5, 6, 7, 8 are wired. Phase 3 (cross-platform OTA self-exec) is still stubbed pending PR3; its gate rows record as `SKIP` with a "planned for PR3" note. Phase 6 (sanitizers) dispatches `.github/workflows/sanitizer-tests.yml` onto the `yuzu-wsl2-linux` self-hosted runner; if the runner is offline the gate records WARN and the rest of the run continues. Phase 7 coverage runs locally against `tests/coverage-baseline.json` (real captured numbers; the original PR2 `__seed: true` permissive baseline is gone). Phase 7 perf is **measure-and-report** as of 2026-05-03: the gate records `perf_*` metrics into the test-runs DB but no longer reads a baseline file or fails on regressions — see Phase 7a below and `docs/perf-baseline-calibration-2026-05-03.md`.
+> **PR2 status.** Phases 0, 0b, 1, 2, 4, 5, 6, 7, 8 are wired. Phase 3 (cross-platform OTA self-exec) is still stubbed pending PR3; its gate rows record as `SKIP` with a "planned for PR3" note. Phase 6 (sanitizers) dispatches `.github/workflows/sanitizer-tests.yml` onto the `yuzu-wsl2-linux` self-hosted runner; if the runner is offline the gate records WARN and the rest of the run continues. Phase 7 coverage runs locally against `tests/coverage-baseline.json` (real captured numbers; the original PR2 `__seed: true` permissive baseline is gone). Phase 7 perf is **measure-and-report** as of 2026-05-03: the gate records `perf_*` metrics into the test-runs DB but no longer reads a baseline file or fails on regressions — see Phase 7a below and `docs/perf-baseline-calibration-2026-05-03.md`.
 
 ## Step 0 — Initialise run state
 
@@ -121,7 +116,7 @@ bash scripts/test/test-db-write.sh run-start \
 
 Record `RUN_ID` in your scratch space so every subsequent gate call can reference it. The DB row is in `RUNNING` state until Phase 8 finalizes it.
 
-> **`--run-id` format.** Valid run ids match `[A-Za-z0-9._-]+` and must not be the bare `.` or `..`. The generated `"$(date +%s)-$$"` always satisfies this, as does a hand-supplied `--run-id manual` for coverage-baseline capture. An invalid run id (path separator, whitespace, shell/control char, `.`/`..`) is **rejected**: `test_db.py` and all three gate scripts print an error to stderr and exit `2`, and the gate scripts surface that as a gate FAIL. This guards the test-runs DB and its log root against path traversal — see the `[Unreleased]` Security entry in `CHANGELOG.md`.
+> **`--run-id` format.** Valid run ids match `[A-Za-z0-9._-]+` and must not be the bare `.` or `..`. The generated `"$(date +%s)-$$"` always satisfies this, as does the fresh `manual-<UUID>` generated when coverage-baseline capture omits `--run-id`. An invalid run id (path separator, whitespace, shell/control char, `.`/`..`) is **rejected** (the Instructions runner is stricter, see "`--instructions` mode"): `test_db.py` and all three gate scripts print an error to stderr and exit `2`, and the gate scripts surface that as a gate FAIL. This guards the test-runs DB and its log root against path traversal — see the `[Unreleased]` Security entry in `CHANGELOG.md`.
 
 ## Phase 0 — Preflight
 
@@ -145,6 +140,105 @@ bash scripts/test/test-db-write.sh gate \
     --status "$PRE_STATUS" --duration "$PREFLIGHT_DUR"
 [[ "$PRE_STATUS" == "FAIL" ]] && { bash scripts/test/teardown.sh --run-id "$RUN_ID" --status ABORTED; exit 1; }
 ```
+
+### Phase 0b — Test tooling (default and `--full` only; `--quick` has no live stack and the `--instructions*` modes need neither a browser nor coverage)
+
+The two headless-browser gates in Phase 5 need Node dependencies and a Chrome for Testing binary
+that are not committed. `/test` installs them rather than skipping the gates: a gate that skips for
+want of a one-line install silently stops protecting the dashboard. The script is idempotent (a
+ready box only verifies), and it proves the browser LAUNCHES headless, not merely that a file exists.
+
+The coverage gate (Phase 7b, report-only in default mode) needs `gcovr`. `ensure-gcovr.sh` installs what
+it installs with the hash-pinned file CI uses: `pip install --require-hashes` from `requirements-ci.txt`
+into a private virtualenv (`~/.local/share/yuzu/gcovr-venv`; CI installs with `--user`), so gcovr and every
+dependency are hash-verified, and links the one `gcovr` into `~/.local/bin`. (`pip3 install --user` fails on
+a distro Python that is externally managed, and a bare `pipx install gcovr==X` would leave the dependencies
+unpinned.) It passes when the `gcovr` your `PATH` resolves to (the lookup `coverage-gate.sh` itself does)
+reports the version `requirements-ci.in` pins and can produce the reports the gate asks for: a gcovr you
+already have at that version is used as it is (its integrity is then yours, not verified here), and only a
+missing, different or non-working one is replaced. A `~/.local/bin/gcovr` that is a regular file, or a link
+that does not point into this virtualenv, is never overwritten: the script refuses and prints the `rm`
+command to run yourself. It moves or deletes a directory (the virtualenv, a moved-aside copy of it) only when
+it can show the directory is its own: a marker with the script's token and a virtualenv layout, never a file
+name alone; `YUZU_GCOVR_VENV` must be an absolute path with no `.` or `..` segment. If a rebuild fails
+(pip, a timeout, Ctrl-C) the previous virtualenv is put back, and the last line of the log is the cause. It
+needs python3 3.10+ with `ensurepip` to install, and
+`~/.local/bin` on `PATH` (`export PATH="$HOME/.local/bin:$PATH"`): on a fresh account the directory may not
+exist at login, so the first run can install the tool and still report it is not on `PATH` until you
+re-login or add it. It does nothing off Linux, where the coverage gate does not measure.
+
+The Chrome for Testing archive is fetched over TLS from Google's CDN and is NOT hash-verified (no checksum is
+published); `npm ci` is lockfile-integrity-checked with lifecycle scripts disabled.
+
+First run side effects: a Chrome for Testing download into `~/.cache/puppeteer` (about 400 MB per build, shared
+by every worktree; old builds are not pruned), npm's cache in `~/.npm`, and the gcovr virtualenv (about 60 MB)
+under `~/.local/share/yuzu/`. Later runs only verify. A first run takes minutes on a normal link. Network
+steps run under timeouts (npm 600 s, browser 900 s, launch 60 s, pip 600 s; `YUZU_ENSURE_NPM_TIMEOUT`,
+`_BROWSER_TIMEOUT`, `_LAUNCH_TIMEOUT`, `YUZU_ENSURE_PIP_TIMEOUT` and `_LOCK_TIMEOUT` override), and a stalled
+connection that burns every timeout, with the retries, can hold Phase 0b for well over an hour (about 70
+minutes for the Puppeteer step alone; up to about two hours if another run holds the lock; Phase 0b as a
+whole up to about two and a half hours in that worst case). An interrupted install repairs itself on the
+next run (on Linux; a truncated macOS browser needs the manual step in `tests/puppeteer/README.md`).
+
+```bash
+if [[ "$MODE" == "default" || "$MODE" == "full" ]]; then
+    PPTR_START=$(date +%s)
+    bash scripts/test/ensure-puppeteer.sh > "$LOG_DIR/ensure-puppeteer.log" 2>&1 \
+        && PPTR_STATUS=PASS || PPTR_STATUS=FAIL
+    bash scripts/test/test-db-write.sh gate \
+        --run-id "$RUN_ID" --phase 0 --gate "Puppeteer install" \
+        --status "$PPTR_STATUS" --duration $(( $(date +%s) - PPTR_START )) \
+        --log "ensure-puppeteer.log" --notes "$(tail -n 1 "$LOG_DIR/ensure-puppeteer.log" | LC_ALL=C tr -cd '[:print:]')"
+    if [[ "$PPTR_STATUS" == "FAIL" ]]; then
+        cat "$LOG_DIR/ensure-puppeteer.log"
+        bash scripts/test/teardown.sh --run-id "$RUN_ID" --status ABORTED
+        exit 1
+    fi
+
+    # gcovr only matters to the coverage gate (Phase 7b), which measures on Linux alone. (`uname`, not
+    # the host_os function, so this block depends on nothing defined elsewhere.)
+    rm -f "$LOG_DIR/gcovr-unavailable"
+    if [[ "$(uname -s)" != "Linux" ]]; then
+        bash scripts/test/test-db-write.sh gate \
+            --run-id "$RUN_ID" --phase 0 --gate "gcovr install" \
+            --status SKIP --duration 0 --notes "the coverage gate measures on Linux only"
+    else
+        GCOVR_START=$(date +%s)
+        bash scripts/test/ensure-gcovr.sh > "$LOG_DIR/ensure-gcovr.log" 2>&1 \
+            && GCOVR_STATUS=PASS || GCOVR_STATUS=FAIL
+        # Default mode runs coverage report-only, so a host that cannot install gcovr (a python3
+        # older than 3.10, no route to PyPI) keeps the old behaviour: WARN and carry on. --full
+        # ENFORCES the coverage baseline, so there a missing gcovr stops the run.
+        if [[ "$GCOVR_STATUS" == "FAIL" && "$MODE" != "full" ]]; then
+            GCOVR_RECORD=WARN
+        else
+            GCOVR_RECORD=$GCOVR_STATUS
+        fi
+        bash scripts/test/test-db-write.sh gate \
+            --run-id "$RUN_ID" --phase 0 --gate "gcovr install" \
+            --status "$GCOVR_RECORD" --duration $(( $(date +%s) - GCOVR_START )) \
+            --log "ensure-gcovr.log" --notes "$(tail -n 1 "$LOG_DIR/ensure-gcovr.log" | LC_ALL=C tr -cd '[:print:]')"
+        if [[ "$GCOVR_STATUS" == "FAIL" ]]; then
+            cat "$LOG_DIR/ensure-gcovr.log"
+            if [[ "$MODE" == "full" ]]; then
+                bash scripts/test/teardown.sh --run-id "$RUN_ID" --status ABORTED
+                exit 1
+            fi
+            # Remember it for Phase 7b IN A FILE under the run's log directory (the one thing the runbook
+            # already carries between blocks): with no usable pinned gcovr the coverage gate must not
+            # run at all, or it would measure with whatever other gcovr is on PATH and record that as
+            # a figure.
+            : > "$LOG_DIR/gcovr-unavailable"
+            echo "gcovr unavailable: Phase 7b will not measure coverage (default mode is report-only)"
+        fi
+    fi
+fi
+```
+
+**On failure**: stop, like preflight, for the Puppeteer step (and for the gcovr step in `--full`; in default
+mode a gcovr failure is a WARN, because coverage is report-only there). The log's last line says what to do
+(no Node, no network to the npm registry, a missing shared library for Chrome, a python3 older than 3.10). An offline box can point
+`PUPPETEER_EXECUTABLE_PATH` at an existing Chrome for Testing binary.
 
 ## Phase 1 — Build HEAD
 
@@ -268,8 +362,8 @@ if [[ "$PHASE1_FAILS" -gt 0 ]]; then
 fi
 ```
 
-Phase 1 is the only mandatory-blocking phase. If HEAD doesn't compile,
-nothing else can run.
+Phases 0, 0b and 1 are the blocking phases. If preflight, the Puppeteer install (or, in `--full`,
+the gcovr install) or the HEAD build fails, nothing else can run.
 
 ## Phase 2 — Upgrade Test (the user's headline priority)
 
@@ -422,7 +516,7 @@ The default-mode Phase 5 fan-out:
 
 ```bash
 gate_run "C++ unit (Catch2)" "unit-cpp.log" \
-    "meson test -C \"$BUILDDIR\" --suite agent --suite server --suite tar --suite proto --suite docs --print-errorlogs"
+    "meson test -C \"$BUILDDIR\" --suite agent --suite server --suite echo --suite proto --suite docs --suite platform --print-errorlogs"
 
 gate_run "EUnit" "eunit.log" \
     "bash scripts/test/eunit-gate.sh"
@@ -467,16 +561,16 @@ gate_run "Synthetic UAT" "synthetic-uat.log" \
         --gateway-metrics http://localhost:9568 \
         --run-id $RUN_ID --gate-name phase5-synthetic-uat"
 
-# Puppeteer is warn-only — flaky on first run. Its npm dependency is never installed by
-# the pipeline (tests/puppeteer/node_modules is gitignored), so a missing install is
-# recorded as SKIP with the fix, not as a permanent WARN; a WARN means it ran and failed.
+# Puppeteer is warn-only — flaky on first run. Phase 0b installs its dependencies and browser
+# (tests/puppeteer/node_modules is gitignored), so a missing install here means that step was
+# bypassed: record FAIL, never SKIP. A WARN means it ran and failed.
 (
     start=$(date +%s)
     if [[ ! -d tests/puppeteer/node_modules/puppeteer ]]; then
         bash scripts/test/test-db-write.sh gate \
             --run-id "$RUN_ID" --phase 5 --gate "Puppeteer" \
-            --status SKIP --duration 0 \
-            --notes "puppeteer not installed; run: (cd tests/puppeteer && npm ci)"
+            --status FAIL --duration 0 \
+            --notes "puppeteer not installed; Phase 0b should have run: bash scripts/test/ensure-puppeteer.sh"
     else
         if node tests/puppeteer/dashboard-help-test.mjs > "$LOG_DIR/puppeteer.log" 2>&1; then
             STATUS=PASS
@@ -490,11 +584,29 @@ gate_run "Synthetic UAT" "synthetic-uat.log" \
     fi
 ) &
 
+# Browser smoke — unlike the legacy Puppeteer block above, a failure here is FAIL, not WARN:
+# the script is deterministic (no sleeps; stubbed writes, nothing reaches the stack). It
+# first runs --selftest (a local fixture, no stack: proves each crawl/overflow check can
+# fail; a failing selftest fails the gate), then crawls the shell nav (200 + CSP + no page
+# errors), checks submit-control bounds and runs the stubbed write scenarios. Phase 0b installs
+# puppeteer; if it is still absent here that step was bypassed, so FAIL rather than SKIP.
+if [[ ! -d tests/puppeteer/node_modules/puppeteer ]]; then
+    bash scripts/test/test-db-write.sh gate \
+        --run-id "$RUN_ID" --phase 5 --gate "Browser smoke" \
+        --status FAIL --duration 0 \
+        --notes "puppeteer not installed; Phase 0b should have run: bash scripts/test/ensure-puppeteer.sh" &
+else
+    gate_run "Browser smoke" "browser-smoke.log" \
+        "node tests/puppeteer/ui-smoke.mjs --selftest && node tests/puppeteer/ui-smoke.mjs"
+fi
+
 # Instructions content-suite gate — schema-driven REST exerciser.
-# Drives every default-risk (safe + mutating) InstructionDefinition and
+# Drives the default-risk (safe + mutating) InstructionDefinitions, less the rows skipped by name (below), and
 # records per-instruction pass/fail/timing into the test-runs DB.
-# The destructive, forensic, server-internal, interactive and network-disrupt
-# classes are opt-in via --risks; default-mode invocation excludes them.
+# The destructive, forensic, server-internal, interactive, network-disrupt and
+# default-off classes are opt-in via --risks; default-mode invocation excludes them.
+# Destructive and forensic additionally need --target-agent-id, --confirm-target,
+# --run-id, a --params-override file and (off loopback) --allow-remote; /test never runs them.
 gate_run "Instructions" "instructions.log" \
     "bash scripts/test/instructions-tests.sh \
         --dashboard http://localhost:8080 \
@@ -522,6 +634,8 @@ When the operator runs `/test --instructions`, the orchestration is **truncated*
 - The instruction-engine dispatch path (`workflow_routes.cpp` `POST /api/instructions/:id/execute`, `agent_service_impl.cpp` `cmd_execution_ids_`, response store) was touched.
 - Investigating a content regression flagged by the trend tooling.
 
+Four definitions are always skipped by name and two more on opt-in (ids and reasons are printed at the start, and each reason is in the row's note and the `--output` JSON): `agent.http_client.get`/`head` (the plugin SSRF-blocks every target the runner can reach offline), `crossplatform.echo.configure` (any synthesised value would overwrite each reached agent's Echo byte budget) and `windows.rdp.set_state` (the synthesised `enable` would turn remote desktop on) always, and `device.network_actions.ping`/`flush_dns` only when `YUZU_INSTRUCTIONS_SKIP_PRIVILEGED=1` is exported (a rig whose agent has no `sudo -n resolvectl` grant or raw sockets, such as a bwrap netns). Skips never count as passes.
+
 Wall clock is dominated by Phase 4 (~60-90s) and the gate itself (5-15 min for the runnable instructions at parallelism=4). The gate writes per-instruction timings to `test_timings` so `bash scripts/test/test-db-query.sh --trend timing=phase5-instructions.<id>` shows latency drift over time.
 
 ```bash
@@ -547,54 +661,40 @@ if [[ "$MODE" == "instructions" ]]; then
 fi
 ```
 
-The runner's exit code is recorded as the `Instructions` gate row above, and that row sets the run's overall_status: 0 → PASS; 1 (one or more instruction fail/error) or 2 (login or content-dir error) → FAIL.
+The runner's exit code is recorded as the `Instructions` gate row above, and that row sets the run's overall_status: 0 -> PASS; 1 (one or more instruction fail/error, the run stopped early, or a destructive/forensic run executed nothing), 2 (login, content-dir, or targeting/override/pre-flight configuration error, with nothing dispatched) or 130 (the runner was interrupted by Ctrl-C, Ctrl-Break or SIGTERM) -> FAIL. `/test` never selects destructive or forensic.
 
-### `--instructions-quarantine` mode (the self-disconnect ceremony)
-
-> **DO NOT RUN ON A REMOTE / SSH-ONLY HOST.** The ceremony briefly cuts ALL external network. If your only access path to the box is SSH-over-the-network, you will lock yourself out until the un-quarantine fires (~25-30s) — and if the un-quarantine fails, you stay locked out until you physically reach the box. Run only on your local dev box (the one with a keyboard and a screen).
->
-> Additional preconditions:
-> - The agent account must have the privileges declared in `docs/agent-privilege-model.md`. Run `sudo bash scripts/install-agent-user.sh` (Linux/macOS) or `powershell -ExecutionPolicy Bypass scripts/install-agent-user.ps1` from an elevated PowerShell (Windows) once per box before the first ceremony run; the install script is idempotent. Verify with `--check` / `-Check`.
-> - If the agent is running as an account WITHOUT the `pfctl` / `iptables` / `netsh` grants, the survivor will dispatch isolate but the firewall won't actually close — the survivor catches that in `confirm-blackout`, dispatches emergency release, and exits FAIL/1 without locking the box. That's the *safe* failure mode; it tells you the install script hasn't been run on this host.
-
-This mode exercises the four-instruction quarantine cluster (`security.quarantine.{isolate,release,status,whitelist}`) including the part the schema-driven runner can't: **the actual network blackout**. Because the blackout cuts Claude Code's path to api.anthropic.com, the ceremony is driven by a detached survivor (`scripts/test/instructions_quarantine_survivor.py`) that:
-
-1. Probes preconditions (UAT reachable, plugin loaded, external connectivity present, Yuzu localhost reachable).
-2. Dispatches `security.quarantine.isolate` with `server_ip=127.0.0.1` and `whitelist_ips=127.0.0.1`. The plugin auto-whitelists loopback on every platform, so localhost endpoints stay reachable.
-3. After a 5s grace, probes external destinations (1.1.1.1, 8.8.8.8, github.com, api.anthropic.com on :443) — they MUST be unreachable. Probes Yuzu localhost (8080, 50051, 8081) — they MUST be reachable.
-4. Sleeps 10s, re-probes external to confirm sustained blackout.
-5. Dispatches `security.quarantine.release`. Probes external to confirm recovery.
-6. Writes `results.json` to the state dir.
-7. (If `--launch-resume`) Tries to spawn a new Terminal with `claude --resume <session-id>` via `osascript` (macOS) or `tmux` (other platforms). Always falls back to writing `<state-dir>/relaunch.sh` for manual use.
-
-**Operator workflow inside Claude Code**:
+A destructive or forensic run is opt-in, by hand, and targets exactly one agent on a dedicated disposable stack. It needs `--target-agent-id`, `--confirm-target` (that agent's hostname), `--run-id` and a `--params-override` file, and a loopback `--dashboard` (127.0.0.1, ::1, localhost) unless `--allow-remote` is given. Get the agent id and hostname from the dashboard Devices page or `GET /api/agents`. The account needs `Execution:Execute` (dispatch), `Response:Read` (poll the results) and `Infrastructure:Read` (the agent lookup). The runner runs the definitions one at a time, checks the id and hostname against the server's agent list before any dispatch, writes each dispatch to a manifest file before sending it (created exclusively: an existing path, symlink or FIFO is refused, so rename an earlier run's manifest or pass a new --run-id), and polls each targeted row until every response row is terminal or the poll deadline passes (--poll-timeout; 120 s for these classes unless it is given). The deadline is checked per poll, so it can overrun by up to two polls (one in flight at the deadline plus the one final poll, about 20 s). A RUNNING row exists only for flushed output, so a quiet long-running action shows no rows at all until it finishes. A row passes only if every response row is SUCCESS with no error_detail. A row that ends without a verdict from terminal rows (no rows, rows still running, polls failing for any reason, or a row the runner does not recognise) fails and stops further dispatch, so a following action never overlaps it; a terminal FAILURE/TIMEOUT/REJECTED row is a known outcome and does not stop the run. Ctrl-C, Ctrl-Break (Windows) and SIGTERM stop dispatching (exit 130); a dispatch already claimed is reported as in_flight_unknown (claimed is not sent: the stop is checked at the claim and not again once the connection is open, so a connect or TLS handshake that stalls past the stop can still transmit that one request to the target). `--run-id` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` (stricter than the generic run-id rule above). After a targeted POST was sent only these mean "not executed": any 4xx, a 503 carrying a recognised pre-dispatch refusal reason, a 202 pending_approval (approval mode always, role-gated for a non-admin caller, or an unrecognised mode; never auto), and a refused connection or unresolvable name. HTTP 200 means the server started it. Everything else is dispatch_unknown and stops the run (do not re-run blindly): a transport failure after send, any other 5xx, any 3xx, any 2xx other than 200 and a pending_approval 202, a 202 without pending_approval, the generic 503 "no agents reached" (it also covers a failed send on the agent stream and names no command id; #6102), and any exception after an accepted POST. Three consecutive 401/403 answers to execute, or 401/403/503 to a targeted poll, also stop the run. Permissions: Execution:Execute to dispatch, Response:Read to poll, Infrastructure:Read for the agent lookup. Exit codes: 0 every dispatched instruction passed (or is pending approval); 1 one or more failed or errored, the run stopped early, or a targeted run executed nothing (every destructive/forensic row skipped or pending approval); 2 a configuration, login or pre-flight error with nothing dispatched, including --poll-timeout below 1 (targeted runs only), --output equal to --manifest, an --output that is a symlink (POSIX only) or not a regular file, a --dashboard URL with userinfo (user:password@) or a backslash, or (targeted runs) an --output or a manifest that already exists; 130 interrupted (Ctrl-C, Ctrl-Break or SIGTERM). A failed write of --output at the end only warns. Note the bash entry takes `--risks` as a comma list while the Python runner takes them space-separated:
 
 ```bash
-bash scripts/test/instructions-quarantine.sh \
-    --dashboard http://localhost:8080 \
-    --user admin --password 'YuzuUatAdmin1!' \
-    --launch-resume      # macOS only — opens a new Terminal window
+bash scripts/test/instructions-tests.sh --dashboard http://127.0.0.1:8080 \
+    --user uat-admin --password 'PASSWORD' --risks destructive,forensic \
+    --target-agent-id AGENT_ID --confirm-target HOSTNAME --run-id my-run-1 \
+    --params-override overrides.json --output outcomes.json
 ```
 
-This script captures the current Claude session UUID from `~/.claude/projects/-Users-nathan-Yuzu/<uuid>.jsonl` (most recent), backgrounds the survivor via `setsid nohup`, prints PID + state-dir + instructions, and exits 0 immediately. The survivor runs ~30-40s asynchronously.
+`--confirm-target` is a wrong-target typo guard against what the connected server reports. It cannot detect an `ssh -L` tunnel or a port forward to a different stack, and it is not an authorisation or approval control; use a dedicated admin account on a disposable stack. The password on the command line is visible in `ps`, and `http://` with `--allow-remote` sends it in cleartext. If safe/mutating classes are in the same `--risks`, those definitions are still sent to every agent (the run warns on stderr). `--target-agent-id`, `--confirm-target` and `--allow-remote` given with no destructive or forensic class in `--risks` are ignored, with a warning. An untargeted run is stricter than it was before the targeted mode: every request carries a `yuzu-instructions-runner/<run-id>` User-Agent, proxy environment variables are ignored, a redirect on the execute POST is not followed, a missing or malformed `--params-override` (including a duplicate key or a value that is not a string or an integer), a `--run-id` outside the pattern above and a `--dashboard` with userinfo or a backslash exit 2, `--output` refuses a symlink or a multi-link file, and SIGTERM stops the run like Ctrl-C (exit 130); `/test` passes none of the inputs that exit 2.
 
-**During the blackout**, this Claude Code session may lose its connection to api.anthropic.com. The user has three options:
-- Type `/exit` and let the survivor's auto-resume open a new Terminal
-- Wait for the connection to recover (it usually does after un-quarantine)
-- Manually run `bash /tmp/yuzu-quarantine-test/relaunch.sh` after the survivor finishes
+The eligible ids are the entries classed `destructive` or `forensic` in the `_overrides` of `scripts/test/instructions-risk-classification.json`; each one's required parameters are under `spec.parameters.required` in `content/definitions/*.yaml`. The `--params-override` file is a JSON object keyed by definition id; each value is an object of parameter name to value, strings or integers only (write a boolean as `"true"`/`"false"`; a duplicate key is an error; top-level keys starting with `_` are ignored). A definition with no entry, a missing required parameter, a `server.*` row, or one not eligible on the target's OS is skipped, never guessed:
 
-**On resume, read the results**:
+```json
+{
+  "device.tags.clear": {},
+  "device.filesystem.append": {"path": "/tmp/yuzu_uat_scratch.txt", "content": "x"}
+}
+```
+
+(`device.filesystem.append`: the path must already exist on the target; the path above is for a Unix target, on a Windows target use e.g. `C:\Windows\Temp\yuzu_uat_scratch.txt`.) An empty `{}` is valid only for a definition with no required parameters.
+
+The manifest (`--manifest PATH`, default `instructions-runner-<run-id>.manifest.jsonl` in the current directory): The manifest is an attempt log, not outcome evidence: the first line is run-start, then a dispatch line per attempt (the exact params sent: treat it as sensitive; it is created 0600 on POSIX, at creation only; .gitignore covers only the default name), an accepted line when the server answers it, and a not-sent line when a stop won the race after the dispatch line and the manifest was still open (that POST was never made). The manifest is created exclusively: a path that already exists (an earlier run, a symlink, a FIFO) is refused with exit 2, so rename it or pass a new --run-id. --output is written through an owner-only descriptor (0600 at creation only; an existing file keeps its mode) that refuses a symlink (POSIX only); a targeted run creates it exclusively and refuses an existing one (rename it first: it holds the command_id record of an earlier run); an untargeted run truncates and rewrites an existing --output in place, but only if it is a regular single-link file. A SIGKILL, a double signal in the same instant, or SIGHUP (an ssh drop) can leave only the manifest. --output holds command_id for accepted rows; rows rebuilt at an abort, and answers that land after the manifest was closed, carry no command_id in --output or the manifest: check the target by definition id and timestamp. A closed stdout may still end the process with exit 120 at interpreter flush: --output and the metrics are written first and it fails closed, never a false 0. The stderr list of not-started ids is capped at 30; the rest are in --output and the manifest. Forensic rows read behavioural data from the target, and the responses are stored in the server's response store. Recovery after a stop. In the manifest a dispatch line is an attempt and an accepted line means only that the server answered it (http status and, when given, command_id, execution_id or approval_id): 200 means the server started it; an accepted line with a 5xx status may have run; 202 and 4xx were not executed (an open approval ticket may remain). A dispatch line with no accepted line may or may not have run, unless a not-sent line follows it (a SIGKILL, a double signal in the same instant, or SIGHUP can leave only the manifest and no --output). --output holds command_id for every accepted row, plus the in_flight_unknown and dispatch_unknown rows (a dispatch_unknown row may have no command_id: a POST that failed in flight has none). A definition with no dispatch line was never sent. Check the target by hand (and the dashboard's executions) before retrying. To resume, rename the old manifest and --output first (a targeted run refuses an existing one of either; a new --run-id names a new default manifest), then pass --match with an anchored regex for the remaining ids only after verifying, e.g. --match '^(device\.tags\.clear|device\.filesystem\.append)$' (--only-id takes exactly one id).
+
+Side effects / how to restore (the runner undoes none of them; this list is NOT exhaustive and every destructive/forensic row in the risk table applies): `device.tags.clear` and `agent.storage.clear` delete the target's tags and storage keys with no undo; `crossplatform.echo.rollup` permanently deletes Echo rows past retention, is not recoverable and has no approval gate; `security.certificates.delete` deletes a certificate; `agent.content_dist.stage`/`execute_staged`/`cleanup`/`upload_file` (`execute_staged` RUNS the staged artefact); `crossplatform.printing.clear_queue` is irreversible; `crossplatform.service.set_start_mode`; `device.script_exec.*` runs arbitrary script text; `agent.http_client.download`; `device.wol.wake`; `workflow.config_search_and_replace`; filesystem writes, registry values and the power plan stay changed until you revert them by hand. The destructive `server.*` definitions (for example `server.policy.invalidate_all`) are skipped, never sent. Forensic rows read behavioural data from the target, and the responses are stored in the server's response store. `testing.chargen.start` streams until stopped, so a targeted run skips it (even with an override); start and stop it by hand through the dashboard or REST with `agent_ids`.
+
+**`--risks network-disrupt` (the firewall containment ceremony).** Opt-in, by hand, never part of `/test` or the default batch. The bash entry does not dispatch the three containment definitions; it runs `scripts/test/instructions_firewall_containment.py --apply-containment` against the one `--target-agent-id`, which must be a disposable agent. A containment whose agent's control endpoint is one of its host's own addresses (agent and server on one host) ends `refused|self_host` (exit 2) by design (the check compares addresses only: a server in a container or VM reached at a bridge address is not refused), so the round trip needs the server on another host: pass `--target-agent-hostname NAME` (the agent's own hostname) and `--console-access-to-agent` and the script runs `--remote` (this machine is the server's host, the agent is registered exactly once under NAME and is not this machine; no local install check, so `install-agent-user.sh --check` on the agent host is your precondition; the wrapper forwards none of `--record`, `--probe-target`, `--ttl-seconds` and `--exceptions`, so a retained record or a verified containment needs the script run directly). Without them the agent must be on the machine you are sitting at (registered once under this host's name and OS, a loopback `--dashboard`, refused over SSH unless the script's own `--i-have-console-access` is passed by hand, POSIX hosts only), and it then ends `refused|self_host` when its server is at one of this host's own addresses. It applies `firewall.quarantine` with a dead-man limit, reads `firewall.quarantine_status`, then always dispatches `firewall.release` and requires the status to read `inactive` again; an exclusive run lock (`yuzu_firewall_containment_ceremony.lock` in the temp directory) stops a second run from releasing the first one's containment. `network-disrupt` runs alone (with any other class it exits 2), the password goes to the script through `YUZU_PASSWORD`, and the exit codes are the script's: 0 passed, 1 a check failed (a refused dispatch is `dispatch refused`, never exit 3, though a release refused after an apply went out can still be exit 3; an `own_addresses_unreadable` refusal is exit 1), 2 nothing changed (a one-host `self_host` run ends here), 3 the release could not be confirmed (clear the firewall by hand: `docs/user-manual/security-hardening.md`, the section "A device that is its own server refuses new containment"). `quarantine_allow` is not exercised.
+
 ```bash
-cat /tmp/yuzu-quarantine-test/results.json
+bash scripts/test/instructions-tests.sh --dashboard http://127.0.0.1:8080 \
+    --user uat-admin --password 'PASSWORD' --risks network-disrupt --target-agent-id AGENT_ID
 ```
-
-The results document each phase, every probe (with TCP latency), the agent's responses to isolate/release, and any operator-actionable note. Exit codes:
-- 0 — full ceremony passed: blackout sustained, recovery confirmed
-- 1 — blackout incomplete or recovery probe failed (firewall partially or fully not actually closed; OR external reachable mid-blackout)
-- 2 — precondition fail (login, plugin not loaded, no external connectivity at start) — no firewall change happened
-- 3 — release dispatch failed: **operator must clear firewall manually** (`pfctl -F all` / `iptables -F` / `netsh advfirewall reset`). The note in `results.json` tells you which.
-
-**Probe-only mode** (`--probe-only`) runs only the precondition checks via the schema-driven runner — verifies the quarantine plugin is loaded without any firewall side effect. Use this first if you've never run the ceremony on this box.
 
 ## Phase 6 — Sanitizers (PR2)
 
@@ -624,7 +724,31 @@ The gate script:
 Coverage runs locally on the operator's dev box, at the end of the pipeline (after Phase 5 gates and Phase 6 sanitizer dispatch). It uses `${BUILDDIR}-coverage/` (separate from the main `${BUILDDIR}/` to keep ccache hit rates intact). Coverage is contention-tolerant — it's measuring code-execution coverage, not throughput, so the live UAT stack from Phase 4 doesn't affect the numbers. The earlier perf step (Phase 7a) already ran on a quiet box.
 
 ```bash
-if [[ "$MODE" == "full" ]]; then
+# Is the pinned gcovr still usable NOW? Phase 0b checked it, but the venv is shared by every worktree
+# and another one may have rebuilt it since, and a failure recorded in Phase 0b must hold. Re-running
+# the installer is a no-op when all is well. If gcovr is not usable the gate is not run at all, so a
+# different gcovr on PATH can never produce a figure that gets compared with the baseline.
+gcovr_usable() {
+    [[ "$(uname -s)" != "Linux" ]] && return 0      # coverage-gate.sh refuses off Linux on its own
+    [[ ! -e "$LOG_DIR/gcovr-unavailable" ]] \
+        && bash scripts/test/ensure-gcovr.sh > "$LOG_DIR/ensure-gcovr-7b.log" 2>&1
+}
+if ! gcovr_usable; then
+    # --full ENFORCES the coverage baseline, so "not measured" is a FAIL there, exactly as Phase 0b stops a
+    # --full run whose gcovr cannot be installed: recording a WARN would let a --full run that measured
+    # nothing finish as if coverage held (the overall status is FAIL when any gate is FAIL). Default mode
+    # is report-only, so it stays a WARN.
+    if [[ "$MODE" == "full" ]]; then COVERAGE_UNUSABLE=FAIL; else COVERAGE_UNUSABLE=WARN; fi
+    bash scripts/test/test-db-write.sh gate \
+        --run-id "$RUN_ID" --phase 7 --gate "Coverage" \
+        --status "$COVERAGE_UNUSABLE" --duration 0 \
+        --notes "not measured: the pinned gcovr is not usable (see the gcovr install row and the ensure-gcovr logs in the run's log directory)"
+    if [[ "$MODE" == "default" ]]; then
+        bash scripts/test/test-db-write.sh gate \
+            --run-id "$RUN_ID" --phase 7 --gate "Perf" \
+            --status SKIP --duration 0 --notes "perf measurement runs in --full only"
+    fi
+elif [[ "$MODE" == "full" ]]; then
     bash scripts/test/coverage-gate.sh --run-id "$RUN_ID"
 elif [[ "$MODE" == "default" ]]; then
     # Default mode: coverage in report-only (metric recorded, no enforce);
@@ -637,22 +761,22 @@ elif [[ "$MODE" == "default" ]]; then
 fi
 ```
 
-**Coverage enforcement.** The gate parses gcovr `--json-summary` (filter set mirrored from `.github/workflows/ci.yml` so local/CI numbers match Codecov; gate also passes `--native-file meson/native/linux-gcc13.ini` so the compiler matches CI's coverage job), records `branch_coverage_overall` and `line_coverage_overall` metrics, and compares against `tests/coverage-baseline.json`. In `--full` mode the gate fails if branch coverage drops below `baseline.branch_percent - slack_pp` (default 0.5 pp). Default mode records the metric but doesn't enforce — `--report-only` short-circuits the comparison. The default-mode invocation wraps the script in `|| true` so a transient gcovr or build failure writes its own WARN row and does not block the rest of the run; in `--full` mode the gate is called without `|| true`, so build or parse failures surface as FAIL.
+**Coverage enforcement.** The gate parses gcovr `--json-summary` (filter set mirrored from the `.github/workflows/nightly.yml` coverage job so local/CI numbers are comparable; the gate also passes `--native-file meson/native/linux-gcc13.ini` to pin its compiler when it creates the build directory, while nightly's coverage job uses `linux-gcc15.ini`, so compare against `tests/coverage-baseline.json` rather than nightly's absolute figure), records `branch_coverage_overall` and `line_coverage_overall` metrics, and compares against `tests/coverage-baseline.json`. In `--full` mode the gate fails if branch coverage drops below `baseline.branch_percent - slack_pp` (default 0.5 pp). The gate holds a `<build-dir>.lock` for the whole run (a second concurrent run is refused with a WARN row), and a run whose tests failed or timed out, whose libgcov reported counter-write errors, that could not delete every stale `.gcda` before the run, or that left the build filesystem nearly full (`YUZU_COVERAGE_MIN_FREE_KB`) is **inconclusive**: a WARN row (exit 2 in `--full`, 0 under `--report-only`), no `*_coverage_overall` metric, no baseline comparison, and `--capture-baselines` refuses it. A surviving `meson test` on the same build directory (left by a killed gate) is refused too. The gate checks coverage on a **Linux host only**: anywhere else (macOS) it refuses up front with a WARN row, no metric and no comparison, and `--capture-baselines` fails, because the baseline is Linux/gcc data and a macOS run measured an implausibly low figure (#6187). An interrupted run (Ctrl-C, SIGTERM, SIGHUP: exit 130, 143, 129) stops `meson test` and its test processes, waits up to `YUZU_COVERAGE_KILL_GRACE_SECS` (default 30; further signals are ignored meanwhile), logs it and leaves a WARN Coverage row; a process whose identity `ps` cannot prove (busybox) is left running and logged. `YUZU_COVERAGE_TIMEOUT_MULT` (default 3) scales the test timeouts. A stale `<build-dir>.lock` left by a killed gate is cleared on the next run when its holder is dead; a leaked `<build-dir>.lock.takeover` is NOT cleared automatically: when it sits next to a stale lock the run refuses, names the file, and the operator removes it after checking that its holder pid is not running. Give hand-run gates a unique `--run-id`: a second run with the same id truncates the first run's `coverage.log` before it is refused. A failure before the gate starts logging (an unusable `--build-dir`, an option without its value) prints an error and exits 2 with no Coverage row. In default mode a failed gate or metric DB write is only logged (the caller's `|| true` hides the exit code), so the Coverage row can be missing; `--full` and `--capture-baselines` fail instead. A PASS row written after an earlier DB write in the same run failed (a metric, say) is recorded as WARN, so Phase 8 cannot finalise the run as PASS with data missing, and `--capture-baselines` refuses to rewrite the baseline once such a write has failed. **A WARN or inconclusive Coverage row in `--full` means coverage was NOT checked** (Phase 8 does not block on a WARN): read the note, fix the cause, and re-run before relying on it. Default mode records the metric but doesn't enforce — `--report-only` short-circuits the comparison. The default-mode invocation wraps the script in `|| true` so a transient gcovr or build failure writes its own WARN row and does not block the rest of the run; in `--full` mode the gate is called without `|| true`, so build, gcovr or parse failures surface as a WARN row with exit 2.
 
 **Perf is no longer enforced (2026-05-03).** Phase 7a runs `yuzu_gw_perf_SUITE` and records `perf_registration_ops_sec`, `perf_burst_registration_ops_sec`, `perf_heartbeat_queue_ops_sec`, `perf_fanout_*_ms`, `perf_session_cleanup_ms_per_agent`, and `perf_loadavg_pre/post` into the test-runs DB. There is no baseline file and no regression check. The N=300 calibration showed 3 of the 4 throughput/latency metrics are ceiling-bounded with long left tails — neither σ nor %-tolerance bands fit them — so until the gate is rebuilt around percentile primitives the operator does the inspection: `bash scripts/test/test-db-query.sh --trend timing=phase7.perf` for run-over-run movement, `python3 scripts/test/perf-histograms.py tests/perf-baseline-provenance-N300.jsonl` (gitignored scratch tool) for shape comparison against the calibration capture, and the inline histograms in `docs/perf-baseline-calibration-2026-05-03.md` for the empirical reference distributions. Full rationale and the deferred redesign live in the same doc.
 
 **Coverage baseline update workflow.**
 1. Make a change you believe deserves a new coverage baseline (coverage up, or an accepted trade-off).
-2. **Pre-flight**: a clean `meson test -C ${BUILDDIR}-coverage` must pass — the gate refuses `--capture-baselines` with `FAIL: refused --capture-baselines: meson test exit=N` if it doesn't (UP-18 guard protecting you from anchoring a broken-environment baseline).
-3. Run `bash scripts/test/coverage-gate.sh --run-id manual --capture-baselines`. The script rewrites the JSON file with current numbers + `captured_at` + `captured_commit` and prints a diff of old-vs-new values before overwrite so you can sanity-check the direction.
+2. **Pre-flight**: a clean `meson test -C ${BUILDDIR}-coverage` must pass — the gate refuses `--capture-baselines` (FAIL row, note `refused --capture-baselines: inconclusive run (...)`) if tests fail or time out, libgcov reports counter-write errors, a stale `.gcda` cannot be deleted before the run, or the build filesystem is nearly full (UP-18 guard protecting you from anchoring a broken-environment baseline).
+3. Run `bash scripts/test/coverage-gate.sh --capture-baselines`. Omitting `--run-id` generates a fresh `manual-<UUID>` for this capture, including recaptures on the same commit. Explicit pipeline run IDs are unchanged; a manual ID from another revision is refused to preserve its evidence. The script rewrites the JSON file with current numbers + `captured_at` + `captured_commit` and prints a diff of old-vs-new values before overwrite so you can sanity-check the direction.
 4. `git add tests/coverage-baseline.json` alongside your feature commit. `git blame` is the audit trail.
 5. Do NOT capture a baseline in the middle of an unrelated change — the commit SHA recorded in the baseline becomes the receipt for "this is the code that earned these numbers."
 
 **Coverage baseline refresh cadence.** Recapture at every `vX.Y.0` release tag on the canonical dev box (any Linux with GCC 13). Commit the updated JSON in the release-prep commit. Coverage drift between release trains is informative trend data.
 
-**Seed sentinel (historical, coverage only).** The `__seed: true` sentinel was the PR2 mechanism that kept the coverage gate from silently green-passing while the baseline was a placeholder. The gate still honors it: `__seed: true` forces WARN regardless of measured numbers. The seed phase has concluded — current `tests/coverage-baseline.json` holds real captured numbers (branch 26.8% / line 51.8% on the 5950X) and the sentinel is absent, so enforcement is live. Do **not** re-add `__seed: true` as a "temporary disable" knob; to adjust thresholds, edit `slack_pp` directly and document why in the commit message.
+**Seed sentinel (historical, coverage only).** The `__seed: true` sentinel was the PR2 mechanism that kept the coverage gate from silently green-passing while the baseline was a placeholder. The gate still honors it: `__seed: true` forces WARN regardless of measured numbers. The seed phase has concluded — current `tests/coverage-baseline.json` holds real captured numbers (read the file for the figures; it records no platform, and the gate only measures on Linux) and the sentinel is absent, so enforcement is live. Do **not** re-add `__seed: true` as a "temporary disable" knob; to adjust thresholds, edit `slack_pp` directly and document why in the commit message.
 
-**Concurrent --full runs on the same ref.** The sanitizer workflow's `concurrency: cancel-in-progress: false` group means a second dispatch queues behind the first until it completes (Phase 6 only — coverage/perf run locally and have their own coverage-gate race behavior). If you re-run `/test --full` immediately after a successful run on the same commit, expect Phase 6 to sit queued. Use `--suite asan` or `--suite tsan` on the gate script to halve runtime when re-running a specific finding.
+**Concurrent --full runs on the same ref.** The sanitizer workflow's `concurrency: cancel-in-progress: false` group means a second dispatch queues behind the first until it completes (Phase 6 only — coverage/perf run locally; the coverage gate serialises on its own `<build-dir>.lock`). If you re-run `/test --full` immediately after a successful run on the same commit, expect Phase 6 to sit queued. Use `--suite asan` or `--suite tsan` on the gate script to halve runtime when re-running a specific finding.
 
 ## Phase 8 — Teardown + Summary
 
@@ -663,7 +787,7 @@ bash scripts/test/teardown.sh --run-id "$RUN_ID"
 The teardown script:
 1. Stops every `yuzu-test-${RUN_ID}-*` compose project
 2. Removes `/tmp/yuzu-test-${RUN_ID}/`
-3. Calls `test-db-write.sh run-finish --run-id "$RUN_ID"` which aggregates gate counts and computes overall status (any FAIL → FAIL, any WARN → WARN, else PASS)
+3. Calls `test-db-write.sh run-finish --run-id "$RUN_ID"` which retains prior FAIL/ABORTED/WARN observations and computes overall status: FAIL first, then ABORTED for an aborted/unfinished gate or an empty run, then WARN, then PASS if anything passed, otherwise SKIP. RUNNING → PASS is a legitimate completion; ABORTED → PASS retains ABORTED. An explicit `--status` can only worsen the result and remains a persistent floor.
 
 After teardown, print the final summary by querying the just-finished run:
 
@@ -723,7 +847,7 @@ Each runner agent owns a durable database outside its checkout:
 - Wee Tam: `D:\ci\test-runs\yuzu-weetam-windows-N\test-runs.db`
 
 `ci.yml` initializes and finalizes the current runner's row automatically.
-Schema v3 keeps GitHub rerun attempts distinct and records the job result and
+Schema v4 keeps GitHub rerun attempts distinct and records the job result and
 duration, platform/runner/commit/event, ccache ratio, Meson test-entry
 result/duration/timeout, and known flakes recovered by isolated retry. Query a
 runner in place by setting `YUZU_TEST_DB`:
@@ -749,7 +873,7 @@ Meson logs remain Actions artifacts rather than runner-local history.
 The skill is designed so a single gate failure does NOT short-circuit the run. Goals:
 
 1. **Always finalize the run row.** Even on a hard error or interrupt, `teardown.sh --run-id "$RUN_ID"` should be called so the DB has `finished_at` set and `overall_status` is something other than `RUNNING`. Wrap the body of the run in a `trap 'bash scripts/test/teardown.sh --run-id "$RUN_ID" --status ABORTED' ERR INT TERM` near the top.
-2. **Phase 1 (build) is the only hard short-circuit.** Build failures mean nothing else can run.
+2. **Phases 0, 0b and 1 are the hard short-circuits.** A failed preflight, a failed Puppeteer install (or, in `--full`, gcovr install) or a build failure means nothing else can run.
 3. **All other phases run to completion.** The operator gets a prioritized fix list in one pass instead of a fix-rerun loop.
 4. **Print failure summaries inline.** When a gate fails, the skill should `tail -50 "$LOG_DIR/<gate>.log"` so the operator sees the actual error without having to find the log path themselves.
 
@@ -758,10 +882,9 @@ The skill is designed so a single gate failure does NOT short-circuit the run. G
 | Mode | Phases | Wall clock | Use case |
 |---|---|---|---|
 | `--quick` | 0, 1 (no images), 5-subset, 8 | 8-15 min | "About to commit, want a fast sanity check" |
-| default | 0, 1, 2, 4, 5, 8 | 25-45 min | "About to push to dev" |
+| default | 0, 0b, 1, 2, 4, 5, 8 | 25-45 min | "About to push to dev" |
 | `--full` | 0-8 (PR2/PR3 features lit) | 60-120 min | "About to tag a release" |
 | `--instructions` | 0, 4, 5-instructions, 8 | 8-20 min | "Content YAML changed / dispatch path edited" |
-| `--instructions-quarantine` | 0, 4, ceremony | 30-40s | "Quarantine plugin / firewall behaviour edited" |
 
 Default mode is the recommended pre-push gate. The upgrade test in Phase 2 catches the highest-stakes class of bugs (silent data loss on schema migration) which no other local gate finds.
 

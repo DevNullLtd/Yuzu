@@ -48,7 +48,7 @@ TEST_CASE("background-job table classifies every audited pass correctly",
     // Count tripwire — forces a conscious table update when a pass is added or
     // removed (a silent count change is exactly what WS-10 exists to prevent).
     // Update this number ONLY alongside a real classification change.
-    CHECK(kBackgroundJobs.size() == 46);
+    CHECK(kBackgroundJobs.size() == 59);
 
     // The load-bearing per-pass calls — a regression here is the WS-10 hazard.
     SECTION("MUST-run-per-replica passes are ReplicaSafe, never leader-gated") {
@@ -66,6 +66,16 @@ TEST_CASE("background-job table classifies every audited pass correctly",
         auto* probe = find("pg_reachability_probe.tick");
         REQUIRE(probe != nullptr);
         CHECK(probe->cls == BackgroundJobClass::ReplicaSafe);
+        // Each replica exports its own collation-mismatch gauge from its own recheck; a
+        // leader-gated recheck would leave every follower's gauge stale.
+        auto* collation = find("pg_collation_recheck.tick");
+        REQUIRE(collation != nullptr);
+        CHECK(collation->cls == BackgroundJobClass::ReplicaSafe);
+        // SAM.4: the hourly title normalisation is a shared-PG single writer behind an
+        // advisory try-lock, so every replica runs it and a loser skips.
+        auto* norm = find("software_normalization_job.run_tick");
+        REQUIRE(norm != nullptr);
+        CHECK(norm->cls == BackgroundJobClass::ReplicaSafe);
     }
     SECTION("the three #2508 clock-guard prune targets are ReplicaSafe (single-writer via guard)") {
         for (std::string_view p : {"app_perf_fleet_store.run_retention_prune",
@@ -76,6 +86,30 @@ TEST_CASE("background-job table classifies every audited pass correctly",
             REQUIRE(j != nullptr);
             CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
         }
+    }
+    SECTION("SAM-14: the software change-ledger prune is ReplicaSafe on preflight_runner_thread_") {
+        auto* j = find("software_inventory_store.run_retention_prune_changes");
+        REQUIRE(j != nullptr);
+        CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
+        CHECK(j->owning_thread == "preflight_runner_thread_");
+    }
+    SECTION("the device removal feed prune is ReplicaSafe on preflight_runner_thread_") {
+        auto* j = find("device_inventory_store.run_retention_prune_removals");
+        REQUIRE(j != nullptr);
+        CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
+        CHECK(j->owning_thread == "preflight_runner_thread_");
+    }
+    SECTION("the file search job prune is ReplicaSafe on preflight_runner_thread_") {
+        auto* j = find("file_search_job_store.run_retention_prune");
+        REQUIRE(j != nullptr);
+        CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
+        CHECK(j->owning_thread == "preflight_runner_thread_");
+    }
+    SECTION("SAM-33: the fleet snapshot refresh is ReplicaSafe on the rollup thread") {
+        auto* j = find("software_catalog_rollup.refresh_fleet_snapshot");
+        REQUIRE(j != nullptr);
+        CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
+        CHECK(j->owning_thread == "SoftwareCatalogRollup::thread_");
     }
     SECTION("#5678: the endpoint_state prune is ReplicaSafe on preflight_runner_thread_, never the health tick") {
         auto* j = find("offline_endpoint_store.run_retention_prune");
@@ -89,14 +123,23 @@ TEST_CASE("background-job table classifies every audited pass correctly",
         CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
         CHECK(j->owning_thread == "result_set_maint_thread_");
     }
+    SECTION("2a-1b: the typed-source purge is ReplicaSafe on its own one-shot thread") {
+        auto* j = find("inventory_store.purge_typed_sources");
+        REQUIRE(j != nullptr);
+        CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
+        CHECK(j->owning_thread == "typed_purge_thread_");
+    }
     SECTION("the sweep-added MUST-run-per-replica / idempotent passes are ReplicaSafe") {
         for (std::string_view p : {"cert_reloader.run_loop",
                                    "software_catalog_rollup.refresh_catalog_rollup",
+                                   "software_catalog_rollup.refresh_component_rollup",
                                    "auth_db.cleanup_provisional_mfa",
                                    "ota_transfer_watchdog.sweep_once",
                                    "mcp_stream_bridge.run_projector",
                                    "mcp_stream_bridge.sweep",
                                    "mcp_session_registry.gc",
+                                   "guardian_reconcile_gate.sweep",
+                                   "reregistration_audit.flush_summary",
                                    "store_worker_pool.worker_loop"}) {
             auto* j = find(p);
             INFO("missing/misclassified: " << p);
@@ -107,7 +150,7 @@ TEST_CASE("background-job table classifies every audited pass correctly",
     SECTION("side-effecting singletons are FencedLeaderOnly") {
         for (std::string_view p : {"schedule_runner.tick", "policy_evaluator.dispatch_due",
                                    "quarantine_reconciler.tick", "ca.publish_crl",
-                                   "command_outbox.deliver"}) {
+                                   "command_outbox.deliver", "file_search_job.tick"}) {
             auto* j = find(p);
             INFO("missing/misclassified: " << p);
             REQUIRE(j != nullptr);

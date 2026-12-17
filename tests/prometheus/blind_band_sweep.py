@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Measure which cadences the audit-retention alert family fails to COVER.
 
-WIRED INTO CI as of #2854 rung B (`--check`, `prometheus-rules` job). Earlier
+WIRED INTO CI as of #2854 rung B (`--check`; docs-lint's `prometheus-rules-sweep`
+job, which the "Prometheus alert rules" check aggregates). Earlier
 revisions of this script were a hand-run measurement instrument only, on the
 reasoning that the rule redesign it measures had not landed yet - automating a
 sweep of a property nobody was changing gates nothing. Rung A (#2854, PR #2889)
@@ -381,8 +382,8 @@ def measure(mode: str, native_argv: list[str] | None, tmp_root: Path,
     # fixed to avoid, reopened here by generous-looking per-call timeouts
     # nobody had summed. Worst case now 6 x (30+90) = 720s, inside the
     # budgets that enclose it alongside pull_with_retry's ~195s ladder - the
-    # full arithmetic lives in docs-lint.yml's timeout-minutes comment;
-    # re-derive there first when this loop grows.
+    # full arithmetic lives in docs-lint.yml's comment on the
+    # `prometheus-rules-sweep` job; re-derive there first when this loop grows.
     try:
         check_p = subprocess.run(base + ["check", "rules", rules_path],
                                  capture_output=True, text=True, timeout=30)

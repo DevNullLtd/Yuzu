@@ -26,6 +26,12 @@
  * leaving the detached thread to complete (or not) on its own — harmless
  * once abandoned, since nothing observes its result after the deadline.
  *
+ * NEW PLUGIN CODE MUST NOT CALL bounded_call() OR bounded_call_ex() (ADR-3008):
+ * a plugin can be unloaded under the detached thread. A blocking OS call is
+ * bounded by an exported agent-core function instead. The remaining plugin sites
+ * are frozen by tests/test_bounded_os_call_lexical.py; agent-core and test
+ * binaries remain valid callers.
+ *
  * Two hardenings added by governance Gate 5 (chaos-injector), both closing
  * a real gap in the first cut of this primitive:
  *
@@ -136,6 +142,10 @@ private:
 
 } // namespace detail
 
+/// How long a wait goes on once its `give_up` flag is set: long enough for a healthy call that reads the same
+/// flag to answer, short enough that a stalled one holds no shutdown.
+inline constexpr std::chrono::milliseconds kGiveUpGrace{2000};
+
 /// Why a caller sometimes needs more than `std::nullopt`.
 ///
 /// bounded_call() collapses two very different outcomes into one empty
@@ -151,7 +161,8 @@ private:
 enum class BoundedCallStatus {
     Completed, ///< fn() ran and returned within the timeout.
     TimedOut,  ///< fn() is still running on a detached thread. Assume it is
-               ///< still using anything it captured.
+               ///< still using anything it captured. ALSO the status when fn()
+               ///< threw (no value): that case returns at once, not after the timeout.
     Rejected,  ///< the ceiling refused the call. fn() was NEVER invoked and no
                ///< thread exists; anything it would have captured is untouched.
 };
@@ -164,8 +175,11 @@ struct BoundedCallResult {
 
 /// bounded_call() with the outcome distinguished. bounded_call() below is a
 /// thin wrapper over this, so the two can never diverge in behaviour.
+/// `give_up` (may be null; read by the calling thread only): once it is set the wait ends within kGiveUpGrace
+/// and the call reads TimedOut, as one past its deadline.
 template <typename Fn>
-auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn) -> BoundedCallResult<Fn> {
+auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn, const std::atomic<bool>* give_up = nullptr)
+    -> BoundedCallResult<Fn> {
     using Result = std::invoke_result_t<Fn>;
 
     auto guard = detail::OutstandingCallGuard::try_acquire();
@@ -176,6 +190,7 @@ auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn) -> BoundedCallRes
         std::mutex mtx;
         std::condition_variable cv;
         bool done = false;
+        bool threw = false;
         Result value{};
     };
     // Setting the call UP can itself throw: make_shared under memory pressure,
@@ -204,8 +219,11 @@ auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn) -> BoundedCallRes
             state->value = std::move(v);
             state->done = true;
         } catch (...) {
-            // fn() throwing must not std::terminate() a detached thread.
-            // Leave `done` false — a still-waiting caller simply times out.
+            // fn() throwing must not std::terminate() a detached thread. Tell the waiting caller
+            // NOW (it reads TimedOut, no value) instead of leaving it to wait out the whole timeout.
+            std::lock_guard<std::mutex> lock(state->mtx);
+            state->threw = true;
+            state->done = true;
         }
             state->cv.notify_all();
             // `guard` (captured by move) is destroyed with this lambda at the
@@ -221,8 +239,27 @@ auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn) -> BoundedCallRes
     }
 
     std::unique_lock<std::mutex> lock(state->mtx);
-    if (state->cv.wait_for(lock, timeout, [&] { return state->done; }))
+    const auto done = [&] { return state->done; };
+    bool finished = false;
+    if (give_up == nullptr) {
+        finished = state->cv.wait_for(lock, timeout, done);
+    } else {
+        constexpr std::chrono::milliseconds kPoll{100};
+        auto until = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            if (give_up->load(std::memory_order_acquire) && now + kGiveUpGrace < until)
+                until = now + kGiveUpGrace; // once set, only the first read of the flag shortens the wait
+            finished = state->cv.wait_until(lock, now + kPoll < until ? now + kPoll : until, done);
+            if (finished || std::chrono::steady_clock::now() >= until)
+                break;
+        }
+    }
+    if (finished) {
+        if (state->threw)
+            return {std::nullopt, BoundedCallStatus::TimedOut}; // threw: ended at once, no value
         return {std::move(state->value), BoundedCallStatus::Completed};
+    }
     return {std::nullopt, BoundedCallStatus::TimedOut}; // the detached thread finishes on its own time
 }
 

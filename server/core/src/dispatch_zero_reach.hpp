@@ -1,0 +1,242 @@
+#pragma once
+
+// dispatch_zero_reach.hpp -- classify WHY a dispatch reached nobody.
+//
+// NEW v1 routes and MCP tools call `classify_zero_reach` when a confined
+// dispatch returns `sent == 0`. It is the single copy for new callers; extend
+// `ZeroReachCause` and the cascade HERE, never fork a sixth hand-written copy.
+//
+// The five LEGACY sites keep their own hand-written copies ON PURPOSE and are
+// deliberately not refactored onto this header (routed concern "Dispatch
+// zero-reach cause discrimination"): mcp_server.cpp (`execute_instruction`),
+// command_routes.cpp (`/api/command`), server.cpp (legacy forward),
+// workflow_routes.cpp and dashboard_routes.cpp. Each keeps its own cascade; the ADR-3011
+// secret denial is read in four of them (see "denied" below) and worded by the one shared
+// `describe_dispatch_denial`, and `zero_reach_denial` is the one class-to-answer mapping for
+// the denied arm on every surface.
+//
+// Pure: no I/O, no logging, no store access. Reads only a
+// `ConfinedDispatchOutcome` and one bool.
+//
+// FIXED priority order (first match wins). Entries 1-8 are copied from the MCP
+// `execute_instruction` cascade (mcp_server.cpp, the zero-reach block that
+// tests `dispatch_outcome.scope_parse_error` first; find it by that symbol, not
+// by line number); entry 0 (`dispatch_denied`, #7114) is this classifier's own
+// and that cascade does not have it:
+//
+//   0. dispatch_denied          outcome.denied set (#7114)        by class: see zero_reach_denial
+//   1. invalid_scope            outcome.scope_parse_error set     permanent
+//   1b. target_resolution_failed outcome.resolution_failed        retryable
+//   2. containment_unreadable   outcome.containment_unreadable    retryable
+//   3. route_unreadable         outcome.route_unreadable          retryable
+//   4. os_gate_unreadable       outcome.os_gate_unreadable        retryable
+//   5. quarantined              denied_quarantined_count > 0      permanent
+//   6. plugin_not_found         unknown_plugin_count > 0          permanent
+//   7. kill_switched_os         kill_switched_os_count > 0        permanent
+//   7b. no_targets              intended_count == 0 (#2673)       permanent
+//   8. no_agents_reached        catch-all                         retryable
+//
+// `target_resolution_failed` and `no_targets` (#2673) separate "the target list could not be
+// read" from "the list was read and is empty" (an empty group, a scope or broadcast matching no
+// CONNECTED agent, or only ids outside the caller's visible set, which for a confined caller
+// reads the same as ids that do not exist; an unconfined caller naming a nonexistent id gets
+// `no_agents_reached`). An unset `intended_count` is never "zero targets".
+//
+// `dispatch_denied` ranks first: the chokepoint refused before targeting, so no
+// other outcome signal is set alongside it.
+//
+// A denial is NOT always permanent and NOT always an authorization verdict. The dry run
+// every pre-send surface runs passes no parameters, so the refusals that depend on one
+// (ADR-3011: a secret reference that is not configured, a secret that could not be read)
+// arrive ONLY here. `zero_reach_denial(reason)` maps the refusal's ONE class
+// (`dispatch_denial_class`) to the answer: a permission-class refusal is 403 with the token
+// `dispatch_denied` and is permanent; a caller-mistake refusal is 400 with the denial's own
+// reason token and is permanent; a server-fault refusal is 500 with its own token and is
+// retryable. Every `Denied` arm reads it, and for the two non-permission classes takes its
+// message and remediation from `describe_dispatch_denial` (`dispatch_denial_text.hpp`).
+//
+// `> 0`, not "== every target": a mixed failure (some quarantined, some
+// offline) is still not "just offline", and understating a permanent cause as
+// retryable is the worse mistake.
+//
+// PROTECTIVE ACTIONS (common/include/yuzu/protective_actions.hpp,
+// `is_protective_action`): a protective action never yields os_gate_unreadable,
+// plugin_not_found or kill_switched_os. The legacy cascades do not consult a
+// protective flag; there the exemption is applied upstream of the cascade (for
+// instance `AgentRegistry::ids_missing_plugin` returns an empty set for a
+// protective action). `protective_action` here is defence in depth: if one of
+// those three signals still arrived on a protective dispatch, it is ignored
+// rather than reported as a cause that must never apply to it. It does NOT
+// suppress invalid_scope, containment_unreadable, route_unreadable or
+// quarantined.
+//
+// Where the five legacy sites DISAGREE with this order or membership (read from
+// the code, not reconciled; this header implements the MCP order):
+//   - invalid_scope: present at mcp_server.cpp, workflow_routes.cpp and
+//     dashboard_routes.cpp (first in each). Absent from the post-dispatch
+//     cascade of command_routes.cpp (it answers a bad scope earlier from
+//     `ladder.parse_error`, which also yields a body without `reason`) and of
+//     the server.cpp legacy-forward cascade (Broadcast-only, no scope).
+//   - os_gate_unreadable: a fourth-position branch in the post-dispatch cascade
+//     at mcp_server.cpp, workflow_routes.cpp and dashboard_routes.cpp, but in
+//     command_routes.cpp and server.cpp (legacy forward) it is a refusal made
+//     BEFORE targeting, ahead of the cascade, and is skipped when the
+//     containment gate is fail-closed so containment wins. The relative order
+//     of the remaining causes is the same at all five.
+//   - containment_unreadable: command_routes.cpp and server.cpp test
+//     `containment_gate.fail_closed`; the other three test
+//     `outcome.containment_unreadable`.
+//   - catch-all: only mcp_server.cpp gives it a token (`no_agents_reached`) and
+//     a retry hint (5000 ms). command_routes.cpp, server.cpp and
+//     workflow_routes.cpp answer with no `reason`; command_routes.cpp and
+//     server.cpp also carry no `retry_after_ms`; dashboard_routes.cpp keeps a
+//     plain message. The retryable flag below follows the MCP site.
+//   - denied (#7114): the classifier reads it first. Of the five legacy cascades,
+//     dashboard_routes.cpp checks `outcome.denied` (the exec console, the Echo re-enable and
+//     purge arms, and the echo-execute and echo.status scan arms) because it runs no pre-send
+//     dry run. mcp_server.cpp (`execute_instruction`) and workflow_routes.cpp (the legacy
+//     execute) read it too, for the refusals the dry run cannot see (ADR-3011); the first runs a
+//     dry run, so any other reason there is only a race. command_routes.cpp (`/api/command`) and
+//     server.cpp's legacy forward read none: `/api/command` builds the command itself and answers
+//     its denial from that build step, through the same wording. See
+//     `ConfinedDispatchOutcome::denied`.
+
+#include "dispatch_confined_arms.hpp"
+#include "dispatch_denial.hpp" // DispatchDenialClass, dispatch_denial_class, denial_http_status
+
+#include <string_view>
+
+namespace yuzu::server {
+
+/// The `no_targets` and `target_resolution_failed` wording, used by the surfaces that share this
+/// classifier (the older routes word their own) so the connected-agents limit is stated the same way everywhere (#2673).
+inline constexpr std::string_view kNoTargetsMessage =
+    "No targets: nothing you can dispatch to matched this request. Scope and broadcast targeting "
+    "consider only connected agents.";
+inline constexpr std::string_view kTargetResolutionFailedMessage =
+    "No agents reached: the target list could not be read, so nobody was resolved. This is a "
+    "server-side read failure, not an empty target.";
+
+/// Closed set of reasons a dispatch can reach zero agents. `Generic` is the
+/// catch-all (unreachable targets, or a residual race); every other value is a
+/// specific, named cause.
+enum class ZeroReachCause {
+    Denied,
+    InvalidScope,
+    TargetResolutionFailed,
+    ContainmentUnreadable,
+    RouteUnreadable,
+    OsGateUnreadable,
+    Quarantined,
+    PluginNotFound,
+    KillSwitchedOs,
+    NoTargets,
+    Generic,
+};
+
+/// Classify a zero-reach outcome. Call only when nothing was sent; the function
+/// does not read `outcome.sent` and does not decide whether the dispatch was a
+/// zero-reach one. `protective_action` is `is_protective_action(plugin, action)`
+/// for the dispatched pair (see the banner for what it suppresses).
+[[nodiscard]] inline ZeroReachCause classify_zero_reach(const ConfinedDispatchOutcome& outcome,
+                                                        bool protective_action) noexcept {
+    if (outcome.denied)
+        return ZeroReachCause::Denied;
+    if (outcome.scope_parse_error)
+        return ZeroReachCause::InvalidScope;
+    if (outcome.resolution_failed)
+        return ZeroReachCause::TargetResolutionFailed;
+    if (outcome.containment_unreadable)
+        return ZeroReachCause::ContainmentUnreadable;
+    if (outcome.route_unreadable)
+        return ZeroReachCause::RouteUnreadable;
+    if (!protective_action && outcome.os_gate_unreadable)
+        return ZeroReachCause::OsGateUnreadable;
+    if (outcome.denied_quarantined_count > 0)
+        return ZeroReachCause::Quarantined;
+    if (!protective_action && outcome.unknown_plugin_count > 0)
+        return ZeroReachCause::PluginNotFound;
+    if (!protective_action && outcome.kill_switched_os_count > 0)
+        return ZeroReachCause::KillSwitchedOs;
+    if (outcome.intended_count && *outcome.intended_count == 0)
+        return ZeroReachCause::NoTargets;
+    return ZeroReachCause::Generic;
+}
+
+/// Stable wire token for a cause: the `status` string of MCP
+/// `execute_instruction` and the `reason` string of the REST 503 bodies.
+[[nodiscard]] constexpr std::string_view zero_reach_token(ZeroReachCause cause) noexcept {
+    switch (cause) {
+    case ZeroReachCause::Denied:
+        return "dispatch_denied";
+    case ZeroReachCause::InvalidScope:
+        return "invalid_scope";
+    case ZeroReachCause::TargetResolutionFailed:
+        return "target_resolution_failed";
+    case ZeroReachCause::ContainmentUnreadable:
+        return "containment_unreadable";
+    case ZeroReachCause::RouteUnreadable:
+        return "route_unreadable";
+    case ZeroReachCause::OsGateUnreadable:
+        return "os_gate_unreadable";
+    case ZeroReachCause::Quarantined:
+        return "quarantined";
+    case ZeroReachCause::PluginNotFound:
+        return "plugin_not_found";
+    case ZeroReachCause::KillSwitchedOs:
+        return "kill_switched_os";
+    case ZeroReachCause::NoTargets:
+        return "no_targets";
+    case ZeroReachCause::Generic:
+        return "no_agents_reached";
+    }
+    return "no_agents_reached";
+}
+
+/// True when retrying the same request can succeed (the MCP site pairs these
+/// with `retry_after_ms` 5000); false when the cause is a caller error or a
+/// permanent policy withhold (the MCP site pairs these with `retry_after_ms`
+/// null). Generic is retryable, matching MCP: it mixes an offline device
+/// (retryable) with a residual approval-denial race (permanent). `Denied` is
+/// false here, which is the permission-class answer only: a surface that reads a
+/// denial takes its retry flag from `zero_reach_denial(reason).retryable`, because
+/// a failed secret read is a retryable denial.
+[[nodiscard]] constexpr bool zero_reach_retryable(ZeroReachCause cause) noexcept {
+    switch (cause) {
+    case ZeroReachCause::TargetResolutionFailed:
+    case ZeroReachCause::ContainmentUnreadable:
+    case ZeroReachCause::RouteUnreadable:
+    case ZeroReachCause::OsGateUnreadable:
+    case ZeroReachCause::Generic:
+        return true;
+    case ZeroReachCause::Denied:
+    case ZeroReachCause::InvalidScope:
+    case ZeroReachCause::Quarantined:
+    case ZeroReachCause::PluginNotFound:
+    case ZeroReachCause::KillSwitchedOs:
+    case ZeroReachCause::NoTargets:
+        return false;
+    }
+    return false;
+}
+
+/// How a `ZeroReachCause::Denied` answers, decided by the refusal's ONE class
+/// (`dispatch_denial_class`). Pure and total: a new `DispatchDenialReason` is a build failure in
+/// that function, never a silent 403 here.
+struct ZeroReachDenial {
+    DispatchDenialClass cls;
+    int status;               ///< 403 permission, 400 invalid params, 500 internal
+    bool retryable;           ///< true only for the internal class (a failed read can succeed later)
+    std::string_view token;   ///< `dispatch_denied` for the permission class, else the denial's own token
+};
+
+[[nodiscard]] constexpr ZeroReachDenial
+zero_reach_denial(detail::DispatchDenialReason reason) noexcept {
+    const DispatchDenialClass cls = dispatch_denial_class(reason);
+    return {cls, denial_http_status(cls), cls == DispatchDenialClass::kInternal,
+            cls == DispatchDenialClass::kPermissionDenied
+                ? zero_reach_token(ZeroReachCause::Denied)
+                : detail::to_string(reason)};
+}
+
+} // namespace yuzu::server

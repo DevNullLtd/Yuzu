@@ -79,7 +79,7 @@ These commercial-peer features have functional equivalents in Yuzu that are as g
 | Audit trail | AuditStore (365-day retention, structured events) |
 | Device tagging | TagStore + agent-side tags plugin |
 | Custom properties | CustomPropertiesStore (typed, schema-validated) |
-| Quarantine | `quarantine` plugin + QuarantineStore |
+| Quarantine | `firewall` plugin containment actions + QuarantineStore |
 | IOC checking | `ioc` plugin (IPs, domains, hashes, ports) |
 | Certificate mgmt | `certificates` plugin (list/details/delete) |
 | Device discovery | `discovery` plugin + DiscoveryStore |
@@ -100,11 +100,11 @@ These commercial-peer features have functional equivalents in Yuzu that are as g
 | System health | `/livez`, `/readyz`, ProcessHealthSampler, Prometheus |
 | License mgmt | LicenseStore (seats, editions, feature flags) |
 | Gateway/DMZ | Erlang/OTP gateway with circuit breaker |
-| OIDC SSO | OidcProvider with PKCE, Entra ID discovery |
+| OIDC SSO | OidcProvider with PKCE and OIDC Discovery; verified end to end against Keycloak 26.4.0 (Linux test host, plain `http` and `https` via a TLS-terminating proxy), Entra ID supported by the standard but not verified by the project |
 | AD/Entra sync | DirectorySync via Microsoft Graph |
 | API tokens | ApiTokenStore + MCP tiers |
 | Software deployment | SoftwareDeploymentStore (stage/deploy/rollback) |
-| Patch management | PatchManager (scan/download/install/verify/reboot) |
+| Patch management | PatchManager (records only: scan/download/install/verify/reboot orchestration removed, ADR-0062, #3669; inventory never populated, #3676) |
 | Vulnerability scanning | `vuln_scan` plugin + NVD sync |
 | Workflows | WorkflowEngine (if/foreach/retry/parallel) |
 
@@ -154,6 +154,7 @@ These are significant capability areas not represented in Yuzu's capability map 
 | G12 | **Process/Provider/Sync Logging** | Separate log views for sync jobs, provider operations, infrastructure | LOW — operational visibility |
 | G13 | **Multi-Database Architecture** | Separate databases for responses, catalog, inventory, SLA, BI | MEDIUM — scale separation |
 | G14 | **System Guardian — Real-Time Agent-Side Guaranteed State** | the category leader's flagship: kernel-event-driven enforcement on Windows (RegNotifyChangeKeyValue, ETW, WFP, SCM), Linux (inotify, netlink, D-Bus, sysctl, audit), macOS (Endpoint Security, fseventsd, launchd). Pre-login activation. Fully offline-capable. Millisecond-level enforcement for event-driven rules. Auditable journal of every detection and remediation. **In flight** — PRs 1-2 shipped (proto, `guaranteed_state_store`, agent `GuardianEngine` scaffolding, `__guard__` dispatch hook); PR 3+ pending per `docs/yuzu-guardian-windows-implementation-plan.md`. PolicyStore alone does *not* deliver this — its 5-minute poll cycle is unacceptable for "this setting must never be in a non-compliant state" use cases (firewall ports, registry-backed security settings, EDR process always-running). Guardian is the agent-side primitive that closes that gap. | **CRITICAL** — this is the headline parity feature for enterprise endpoint management |
+| G15 | **Cryptographic Asset Inventory (CBOM)** | Fleet-wide inventory of cryptographic libraries, certificates, SSH keys and protocol settings, exportable as a cryptographic bill of materials for crypto-agility and post-quantum migration planning. **Partially closed** — crypto-library presence is shipped as the `/crypto` dashboard, REST routes and MCP tools (`docs/user-manual/crypto.md`), server-only over the installed-software inventory and reporting presence and versions without verdicts. Certificate inventory with full X.509 fields, SSH keys, protocol settings and CBOM export are planned (capability-map §41, roadmap Issue 18.8). | MEDIUM — compliance and crypto-agility planning |
 
 ---
 
@@ -273,13 +274,13 @@ Each connector is a self-contained class implementing the Connector interface:
 
 *Normalized software identification for license management and compliance.*
 
-> **Superseded by ADR-0024 (2026-07-06):** the design of record for this phase is now
-> `docs/adr/0024-software-licensing-entitlements.md` ("Software Licensing &
+> **Superseded by ADR-3018 (2026-07-06):** the design of record for this phase is now <!-- cutover-ok: the doc's own supersession note, not a build -->
+> `docs/adr/3018-software-licensing-entitlements.md` ("Software Licensing &
 > Entitlements", capability §27 — renamed by the same ADR). The sketch below is stale
 > where it conflicts (SQLite `CatalogStore` → born-on-Postgres `ProductRegistryStore`;
 > manual-only entitlements → five-source entitlement plane; `/api/v1/catalog/*` →
 > `/api/v1/sle/*`; usage **collection** becomes opt-in (`--usage-sync-enable`, default
-> off) and machine-scope, not on-by-default launch tracking). Per ADR-0024's "Placement
+> off) and machine-scope, not on-by-default launch tracking). Per ADR-3018's "Placement
 > under ADR-1005", compliance evaluation, the entitlement plane, and usage **reclamation
 > verdicts/categories** are re-scoped to the SAM use-case-engine module (Decision 15);
 > §27 v1 builds only the in-server discovery mechanism.
@@ -584,7 +585,7 @@ This is the closest Yuzu can get to the category leader's proprietary scripting 
 | **12: Agent Caps** | MEDIUM | Medium | LOW-MEDIUM | Completes capability map to 184/184 |
 | **13: Polish** | MEDIUM | Medium | MEDIUM | Security + operational maturity |
 | **14: Scale** | LOW | Large | HIGH (at scale) | Only needed for 100K+ deployments |
-| **15: TAR Dashboard & Scope Walking** | HIGH | Medium | HIGH | Composable scope is Yuzu's product differentiator; commercial peers have no equivalent — TAR page also unifies retention awareness and process-tree forensics |
+| **15: Echo Dashboard & Scope Walking** | HIGH | Medium | HIGH | Composable scope is Yuzu's product differentiator; commercial peers have no equivalent — Echo page also unifies retention awareness and process-tree forensics |
 | **16: System Guardian** | **CRITICAL** | Large | **CRITICAL** | **The headline parity feature** — real-time agent-side guaranteed state. Without this, "policy engine equivalent" is an overclaim. PR ladder defined; first 2 PRs shipped. |
 
 ### Recommended Execution Order
@@ -604,7 +605,7 @@ Phase 13 (Polish) ──────────── 1 sprint ──── Sec
     │
 Phase 14 (Scale) ───────────── 2 sprints ─── Large deployment readiness
     │
-Phase 15 (TAR + Scope Walking) ─ 2 sprints ─ Product differentiator (composable scope)
+Phase 15 (Echo + Scope Walking) ─ 2 sprints ─ Product differentiator (composable scope)
     │
 Phase 16 (System Guardian) ──── 4-6 sprints ─ THE headline parity feature; PRs 1-2 done, PRs 3-17 in ladder
 ```
@@ -622,7 +623,7 @@ After all phases complete, the capability map would grow from 184 to ~225 capabi
 | 25. Connector Framework | Connector CRUD, Sync Engine, Connection Testing, Sync Scheduling, Sync Logging |
 | 26. Inventory Repositories | Repository CRUD, Consolidation, Deduplication, Normalization, Multi-Source Merge |
 | 27. Software Catalog | Catalog Store, Software Normalization, AI Curation (stub), Usage Tracking, License Entitlements |
-| 28. Response Visualization | Chart Rendering, Built-in Processors, Custom Processors, Template Management, **TAR Dashboard Page** (Phase 15.A — Partial), **TAR Process Tree Viewer** (Phase 15.H), **Retention Awareness Surface** (Phase 15.A) |
+| 28. Response Visualization | Chart Rendering, Built-in Processors, Custom Processors, Template Management, **Echo Dashboard Page** (Phase 15.A — Partial), **Echo Process Tree Viewer** (Phase 15.H), **Retention Awareness Surface** (Phase 15.A) |
 | 29. Consumer Applications | Consumer Registration, Rate Limiting, Data Offloading, Custom Data |
 | **30. Scope Walking & Result Sets** | Result Set Persistence and Lineage (15.B), Composable Scope from Previous Query (15.C), YAML DSL `fromResultSet:` (15.E), Operational Hardening (15.G) |
 | **31. System Guardian — Real-Time Agent-Side Guaranteed State** | Kernel-event-driven enforcement primitives, event guards (Registry / SCM / WFP / ETW / inotify / netlink / D-Bus / Endpoint Security), condition guards (process / software / compliance / WMI), pre-login activation, offline-capable cached policy, audit journal, dashboard, push protocol, signing, quarantine integration |

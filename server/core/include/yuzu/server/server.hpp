@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -13,6 +15,53 @@ class AuthManager;
 }
 
 namespace yuzu::server {
+
+/// A seconds value written by `PUT /api/config/heartbeat_timeout` on an HTTP thread while the
+/// stale-session sweep and the General page read it. `Config` is passed and copied by value and
+/// `std::atomic` is not copyable, so this wraps one: copies take a relaxed snapshot. Relaxed is
+/// enough, the value is independent of any other state.
+class LiveSeconds {
+public:
+    LiveSeconds(std::chrono::seconds v = {}) noexcept : v_(v.count()) {}
+    LiveSeconds(const LiveSeconds& o) noexcept : v_(o.v_.load(std::memory_order_relaxed)) {}
+    LiveSeconds& operator=(const LiveSeconds& o) noexcept { return *this = o.get(); }
+    LiveSeconds& operator=(std::chrono::seconds v) noexcept {
+        v_.store(v.count(), std::memory_order_relaxed);
+        return *this;
+    }
+    [[nodiscard]] std::chrono::seconds get() const noexcept {
+        return std::chrono::seconds(v_.load(std::memory_order_relaxed));
+    }
+    operator std::chrono::seconds() const noexcept { return get(); }
+    [[nodiscard]] std::chrono::seconds::rep count() const noexcept { return get().count(); }
+
+private:
+    std::atomic<std::int64_t> v_;
+    static_assert(std::atomic<std::int64_t>::is_always_lock_free);
+};
+
+/// An `int` the runtime-configuration write can change while request threads read it: the three
+/// retention windows (`PUT /api/config/{key}`, `PUT /api/v1/config/{key}` and `set_runtime_config`
+/// assign them, `GET` and the data-retention page read them). `Config` is copied by value and
+/// `std::atomic` is not copyable, so, like `LiveSeconds`, this wraps one: copies take a relaxed
+/// snapshot, which is enough because the value is independent of any other state. The stores do
+/// not read these after construction (#483); this only makes the live copy safe to show.
+class LiveInt {
+public:
+    LiveInt(int v = 0) noexcept : v_(v) {}
+    LiveInt(const LiveInt& o) noexcept : v_(o.get()) {}
+    LiveInt& operator=(const LiveInt& o) noexcept { return *this = o.get(); }
+    LiveInt& operator=(int v) noexcept {
+        v_.store(v, std::memory_order_relaxed);
+        return *this;
+    }
+    [[nodiscard]] int get() const noexcept { return v_.load(std::memory_order_relaxed); }
+    operator int() const noexcept { return get(); }
+
+private:
+    std::atomic<int> v_;
+    static_assert(std::atomic<int>::is_always_lock_free);
+};
 
 struct Config {
     std::string listen_address{"0.0.0.0:50051"};     // Agent-facing gRPC
@@ -71,9 +120,10 @@ struct Config {
     std::filesystem::path mgmt_tls_server_key;
     std::filesystem::path mgmt_tls_ca_cert;
 
-    // Session management
-    std::chrono::seconds session_timeout{
-        90}; // Agents disconnected after this many seconds without heartbeat
+    // Session management. A session with a command write in flight is left alone until that
+    // write ends; the write deadline bounds it (AgentRegistry::reap_stale_sessions).
+    LiveSeconds session_timeout{
+        std::chrono::seconds{90}}; // Agents disconnected after this many seconds without heartbeat
     std::size_t max_agents{10'000};
 
     // JIT admin elevation (SOC 2 CC6.3/CC6.6) — `/auth-and-authz` gap P1 #9.
@@ -135,6 +185,16 @@ struct Config {
     // --postgres-pool-size / YUZU_POSTGRES_POOL_SIZE.
     int postgres_pool_size{16};
 
+    // Concurrency cap on the bulk device-CI read (GET /api/v1/hardware-ci, GET
+    // /api/v1/inventory/removals and the MCP list_hardware_ci_records and list_device_removals),
+    // shared by all of them: how many may hold a pooled Postgres connection at
+    // once on this replica (#7949, #7951). -1 (the default) = not given: the effective cap is
+    // derived from the pool size and logged at boot. An explicit value outside 1..8, or above half
+    // the effective pool, refuses boot. Wired via --hardware-ci-read-concurrency /
+    // YUZU_HARDWARE_CI_READ_CONCURRENCY; the arithmetic is bulk_read_slots.hpp's
+    // resolve_bulk_read_cap (kBulkReadCapUnset is -1).
+    int hardware_ci_read_concurrency{-1};
+
     // HA WS-8 (ADR-2002 §12): minimum seconds stop() keeps the listener open
     // after /readyz starts answering 503 `draining`, so a load balancer stops
     // routing here before the socket closes. 0 = no minimum (the single-node
@@ -158,6 +218,12 @@ struct Config {
     // ServerImpl's ctor reads this once to pre-seed
     // `yuzu_auth_fresh_start_reset_total`.
     bool auth_fresh_start_seeded{false};
+
+    // WP01: proof of identity when an already-enrolled agent id re-registers
+    // (--agent-reregistration-proof, agent_reregistration_gate.hpp): "off" | "audit" | "enforce".
+    // `audit` (the default) decides and counts like `enforce` but admits as before; `enforce`
+    // refuses an unproven re-registration with a gRPC status. Validated by CLI11 at parse time.
+    std::string agent_reregistration_proof{"audit"};
 
     // Gateway upstream (Erlang gateway → C++ server control plane)
     std::string gateway_upstream_address; // Empty = disabled; e.g. "0.0.0.0:50053"
@@ -228,6 +294,15 @@ struct Config {
     std::string oidc_admin_group;   // Entra group ID that maps to admin role
     bool oidc_skip_tls_verify{
         false}; // Disable TLS cert verification for OIDC (insecure, for dev only)
+    // OS-level egress switch (--oidc-allow-private-networks): lets the OIDC fetches reach a
+    // loopback / RFC 1918 / CGNAT / ULA IdP. Link-local and cloud-metadata stay refused. Never
+    // settable from the dashboard or REST (not in the runtime-config allowlist).
+    bool oidc_allow_private_networks{false};
+    // OS-level NAT64 declaration (--oidc-nat64-prefix, comma-separated RFC 6052 prefixes such as
+    // "2001:db8:122:344::/64"): an IPv6 address inside one is classified by the IPv4 address
+    // embedded in it. Validated at startup (main.cpp); parsed where an OidcConfig is built. Never
+    // settable from the dashboard or REST (not in the runtime-config allowlist).
+    std::string oidc_nat64_prefixes;
     // ADR-2001 §1 — which validated ID token claim is used as the
     // SCIM-externalId join key at OIDC login. Allow-list {sub, oid} is
     // enforced at boot (main.cpp, CLI::IsMember) — fail-closed on anything
@@ -252,14 +327,17 @@ struct Config {
     std::string saml_email_attribute; // <Attribute Name="..."> carrying the email (display fallback)
 
     // Response persistence
-    int response_retention_days{90};
+    LiveInt response_retention_days{90};
+    // Most stored response rows per (command, agent) pair; frames past it are dropped at the store
+    // (#561). Boot-only (not a runtime-config key), so a plain int; 0 is refused at the flag.
+    int response_max_rows_per_agent{256};
 
     // Audit trail
-    int audit_retention_days{365};
+    LiveInt audit_retention_days{365};
 
     // Guardian (Guaranteed State) event retention. Default 30d matches
     // kDefaultEventRetentionDays + the workstream-E data inventory.
-    int guardian_event_retention_days{30};
+    LiveInt guardian_event_retention_days{30};
 
     // Analytics
     bool analytics_enabled{true};
@@ -273,7 +351,11 @@ struct Config {
     std::filesystem::path analytics_jsonl_path; // empty = disabled
 
     // Metrics
-    bool metrics_require_auth{true}; // Require auth for remote /metrics access
+    bool metrics_require_auth{true}; // Require auth for /metrics access
+    // WP06 F57: opt-in. true = a direct loopback peer may read /metrics unauthenticated (no
+    // forwarding headers). Default OFF: a same-host proxy/sidecar makes remote callers look
+    // like 127.0.0.1.
+    bool metrics_trust_loopback{false};
 
     // Security response headers (SOC2-C1)
     // Extra source-list entries appended to script-src, style-src, connect-src,
@@ -286,9 +368,9 @@ struct Config {
     int login_rate_limit{10}; // Max login attempts/second per IP
 
     // Per-principal quota cap (PR 4.4, ADR-1005 class engine principals).
-    // Gates only principal_kind=="engine" sessions at the pre-routing
-    // chokepoint; human/agent/anonymous traffic is unaffected. See
-    // principal_quota.hpp. `burst` is derived as 2x rate at construction.
+    // Gates only engine-classed sessions (stored principal_kind "engine" or
+    // an engine_token source) at the pre-routing chokepoint; human/agent/
+    // anonymous traffic is unaffected. See principal_quota.hpp. `burst` is derived as 2x rate at construction.
     int principal_max_concurrency{16};    // per-engine-principal in-flight cap
     double principal_rate_limit{20.0};    // per-engine-principal requests/second
 
@@ -350,16 +432,33 @@ struct Config {
     // bound that does not.
     int ota_max_concurrent_total{64};
 
+    // Guardian heartbeat-reconcile admission budget (#5513), per server replica. A leaky bucket
+    // in milliseconds of reconcile wall time (see guardian_reconcile_budget.hpp): an admitted
+    // re-push is charged its measured duration less the wait on another thread's rule-set load and
+    // the time inside the send to its agent, and a
+    // reconcile that finds the bucket empty is shed (the agent re-reports a stale generation on
+    // its next heartbeat). The count ceiling bounds the burst before any push has finished. Raw
+    // operator input, validated by guardian_reconcile_options_error
+    // (server_guardian_reconcile_options.hpp); the defaults are provisional starting values, not
+    // derived from fleet measurement.
+    double guardian_reconcile_budget_ms_per_s{500.0};  // --guardian-reconcile-budget-ms-per-s
+    double guardian_reconcile_burst_ms{1000.0};        // --guardian-reconcile-burst-ms
+    std::uint32_t guardian_reconcile_max_per_s{1000};  // --guardian-reconcile-max-per-s
+
     // Account lockout — `/auth-and-authz` skill gap matrix P0 #2, SOC 2
     // CC6.3. After `auth_lockout_threshold` consecutive failed local-password
     // attempts the account is locked for `auth_lockout_window_secs`. The
     // counter resets on a successful login or an admin unlock. Threshold 0
     // disables the feature. The lock is temporary/auto-expiring so it cannot
     // be weaponised to permanently DoS a legitimate principal; OIDC and the
-    // MFA code-verification path (which has its own rate-limit) are out of
+    // MFA code-verification path (own per-account budget, see below) are out of
     // scope. See docs/auth-architecture.md.
     int auth_lockout_threshold{5};     // consecutive failures before lock; 0 disables
     int auth_lockout_window_secs{900}; // lock duration, default 15 min
+    // WP03 perf-F1: concurrent PBKDF2 slots one source address may hold on the unauthenticated
+    // login lane (/login, recovery code behind a pending token). Keyed on the TCP peer address:
+    // behind a proxy/LB/NAT every user shares it, so raise it there. See server-admin.md.
+    int auth_pbkdf2_per_source_cap{4};
 
     // MFA / TOTP — `/auth-and-authz` skill gap matrix P0 #1, SOC 2 CC6.6.
     // See docs/auth-mfa-design.md. PR1 ships enforcement="optional" (self-
@@ -454,8 +553,30 @@ struct Config {
     /// clamped to whatever the pool you chose can actually carry.
     std::size_t http_worker_threads{0};
 
+    /// Concurrent streamed installed-software exports (--inventory-export-concurrency, 1-16),
+    /// server-wide. Each open export holds one HTTP worker for the life of the stream and is one
+    /// lease from the held-open stream budget (--max-sse-streams); this is the cap on those
+    /// leases. A request over the cap is answered 503 with a retry hint.
+    int inventory_export_concurrency{2};
+    /// Size limits on ONE streamed installed-software export (--inventory-export-max-rows,
+    /// --inventory-export-max-bytes), JSONL and CSV alike: a stream that would pass either is cut
+    /// without its terminating chunk. The defaults equal `software_export::kDefaultMaxRows` and
+    /// `kDefaultMaxBytes`; the ranges are in software_export_stream.hpp (the route clamps them).
+    std::int64_t inventory_export_max_rows{5'000'000};
+    std::int64_t inventory_export_max_bytes{std::int64_t{1} << 30};
+    /// Seconds between two on-demand software-inventory sync runs of the SAME run key (one
+    /// management group, one operator's scope expression, or the whole fleet): `POST
+    /// /api/v1/hardware/sync` and the MCP tool `sync_hardware_software`. 0 turns the gap off.
+    /// Per server process. The default equals `software_sync::kDefaultCooldownSecs` and the range
+    /// is 0..`kMaxCooldownSecs` (--inventory-sync-cooldown; server.cpp clamps it).
+    int inventory_sync_cooldown_s{600};
+
     // Fleet visualization (PR 3 of feat/viz-engine ladder)
     bool viz_disable{false}; // Kill switch: reject all /viz/fleet requests (DEP-1)
+
+    /// Kill switch: skip the hourly prune of file search job rows, which are then kept
+    /// indefinitely (--file-search-job-retention-disable). Off by default: the prune runs.
+    bool file_search_job_retention_disable{false};
 
     // Product pack signature enforcement (#802 / W7.4)
     /// When true, install_pack accepts packs WITHOUT a `signature` field

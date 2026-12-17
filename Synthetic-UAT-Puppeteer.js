@@ -245,19 +245,19 @@ const COMMANDS = [
   // ─── Content Distribution (read-only) ───
   ['content_dist list_staged', 'List staged content', 'any'],
 
-  // ─── TAR (Timeline Activity Record) ───
-  ['tar status',       'TAR status',        'any'],
-  ['tar collect_fast', 'TAR collect fast',  'any'],
-  ['tar collect_slow', 'TAR collect slow',  'any'],
-  ['tar query',        'TAR query',         'any'],
-  ['tar snapshot',     'TAR snapshot',      'any'],
+  // ─── Echo ───
+  ['echo status',       'Echo status',        'any'],
+  ['echo collect_fast', 'Echo collect fast',  'any'],
+  ['echo collect_slow', 'Echo collect slow',  'any'],
+  ['echo query',        'Echo query',         'any'],
+  ['echo snapshot',     'Echo snapshot',      'any'],
 
   // ─── Chargen (safe mutating: start then stop) ───
   ['chargen chargen_start',  'Chargen start', 'any'],
   ['chargen chargen_stop',   'Chargen stop',  'any'],
 
   // ─── Quarantine (status check only) ───
-  ['quarantine status', 'Quarantine status', 'any'],
+  ['firewall quarantine_status', 'Quarantine status', 'any'],
 
   // ─── Discovery ───
   ['discovery scan_subnet subnet=127.0.0.1/32', 'Loopback subnet scan', 'any'],
@@ -375,7 +375,9 @@ const { execSync } = require('child_process');
       console.log(`${RED}FATAL: Login failed${RESET}`);
       process.exit(1);
     }
-    console.log(`${GREEN}[login]${RESET} Dashboard loaded at ${page.url()}`);
+    console.log(`${GREEN}[login]${RESET} Signed in; the landing page loaded at ${page.url()}`);
+    // Sign-in stays on the landing page (/home); the console lives on the Dashboard at /.
+    await page.goto(`${BASE_URL}/`, { waitUntil: 'networkidle2', timeout: 15_000 });
 
     // Wait for scope list to populate
     await page.waitForSelector('#scope-list', { timeout: 10_000 });

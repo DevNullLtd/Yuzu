@@ -3,6 +3,7 @@
 #include "dispatch_confined_arms.hpp" // #3424/#3511: ConfinedDispatchOutcome -- DispatchFn/CommandDispatchFn return type
 
 #include "stream_budget.hpp"
+#include "stream_attach.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -12,7 +13,10 @@
 #include "authz_model.hpp" // yuzu::server::authz::VisibleSet (K-R7-02 / #1788)
 #include "custom_properties_store.hpp"
 #include "dispatch_caller.hpp" // PLAN-006: DispatchCaller — the principal threaded to dispatch_fn
+#include "event_emit.hpp"       // yuzu::server::EmitEventFn: the 4-argument emitter the v1 execute twin binds
 #include "execution_tracker.hpp"
+#include "forensics_visibility.hpp" // ForensicsVisibilityFn (#4990)
+#include "instruction_referrers.hpp" // DefinitionReferrersFn (Deps::referrers_fn)
 #include "instruction_param_schema.hpp" // ParamValidatorCache (Deps::param_validators)
 #include "instruction_store.hpp"
 #include "policy_store.hpp"
@@ -22,9 +26,13 @@
 #include "tag_store.hpp"
 #include "workflow_api.hpp" // ADR-0031 WS-A4 (eighth family): WorkflowApi — replaces a direct WorkflowEngine reach for the v1 workflow reads
 #include "workflow_engine.hpp"
+#include "instruction_authority.hpp"
+#include "workflow_execute.hpp"  // WorkflowAuthorizeFn (Deps::authorize_dispatch)
+#include "workflow_run_port.hpp" // WorkflowRunFn (Deps::workflow_run)
 
 #include <httplib.h>
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -34,6 +42,9 @@
 #include <vector>
 
 namespace yuzu::server {
+namespace stream_revalidate {
+struct StreamAuthorityApi; // #7815: stream_authority_api.hpp
+} // namespace stream_revalidate
 
 class CommandCapabilityRegistry;
 
@@ -49,12 +60,28 @@ class WorkflowRoutes {
 public:
     using AuthFn =
         std::function<std::optional<auth::Session>(const httplib::Request&, httplib::Response&)>;
+    /// Re-validates the credential on `req` against the principal the call was made as
+    /// (`AuthRoutes::revalidate_stream`, the function MCP's held-open streams use, asked here with
+    /// `CredentialReadMode::kAuthoritative`). Asked by a synchronous workflow run before each step
+    /// (`WorkflowExecuteRequest::reauthorize`).
+    using RevalidateFn =
+        std::function<auth::CredentialCheck(const httplib::Request&, const std::string& principal)>;
+
     using PermFn =
         std::function<bool(const httplib::Request&, httplib::Response&,
                            const std::string& securable_type, const std::string& operation)>;
+    using ProbePermFn = std::function<bool(const httplib::Request&, const std::string& securable_type,
+                                           const std::string& operation)>;
     using AuditFn = std::function<void(const httplib::Request&, const std::string& action,
                                        const std::string& result, const std::string& target_type,
                                        const std::string& target_id, const std::string& detail)>;
+    /// The persist-reporting twin of AuditFn (true == durably written, or audit off), for the one
+    /// row a route needs to know the fate of (#4990 `response.forensics.read`).
+    using PersistAuditFn = std::function<bool(const httplib::Request&, const std::string& action,
+                                              const std::string& result,
+                                              const std::string& target_type,
+                                              const std::string& target_id,
+                                              const std::string& detail)>;
     using EmitEventFn = std::function<void(const std::string& event_type,
                                            const httplib::Request& req)>;
 
@@ -145,8 +172,20 @@ public:
         /// leases from the same counter as every other streaming surface. nullptr = no
         /// admission control (test harnesses only).
         yuzu::server::detail::StreamBudget* stream_budget{nullptr};
+        /// True while the server is draining; the synchronous workflow-run routes refuse new runs
+        /// then (the budget itself does not consult its closing flag). Unset = never draining.
+        std::function<bool()> draining;
+        /// Test seam: the wall-clock bound of one run on the LEGACY `POST /api/workflows/{id}/execute`
+        /// route. Unset = `kWorkflowSyncBudget` (60 s), the production value; nothing wires it.
+        std::optional<std::chrono::milliseconds> workflow_run_budget;
         AuthFn auth_fn;
         PermFn perm_fn;
+        /// Side-effect-free permission probe for RENDERING decisions only (never a gate):
+        /// `perm_fn` against a throwaway Response (the gate still writes one
+        /// `auth.permission_required` audit row per probe for a caller without the grant).
+        /// Routes keep gating with perm_fn / fleet_read_fn; the probe only decides whether to
+        /// render a control. Unwired = cannot decide: the control is not rendered.
+        ProbePermFn probe_perm_fn;
         /// #1712 / #3290 Phase 2 — see FleetReadFn's doc comment above.
         /// Consumed by the executions-drawer detail route
         /// (/fragments/executions/{id}/detail), the executions LIST
@@ -154,8 +193,33 @@ public:
         /// GET /api/workflow-executions/{id}; the remaining routes in this
         /// file keep using `perm_fn` above unchanged.
         FleetReadFn fleet_read_fn;
+        /// #4990: the executions drawer's render-time probe for `Response:Read`, in the shape of
+        /// `fleet_read_fn` but QUIET: server.cpp wires the draw-time `probe_fleet_read` (no
+        /// `auth.permission_required` / `auth.fleet_read_required` denial row for an interactive
+        /// cookie session, which a drawer that refreshes every few seconds would otherwise fill the
+        /// audit log with). It never gates anything (the drawer is gated by `fleet_read_fn` on
+        /// Execution:Read); it decides whether the responses section is drawn: admitted => drawn,
+        /// over the probe's scope met with the Execution:Read scope; a 503 on its scratch response =>
+        /// the permission check could not be completed (a "try again" notice, never the
+        /// "requires Response:Read" text); anything else => the caller lacks Response:Read. Unwired
+        /// = nothing proven = the section is not drawn. Do not wire `perm_fn` here: that gate is loud.
+        FleetReadFn response_probe_fn;
         AuditFn audit_fn;
+        /// `AuthRoutes::audit_as_session_fn()`: the `GET /sse/executions/{id}` subscribe rows
+        /// name the admitted session. Unwired (tests): `audit_fn`.
+        yuzu::server::stream_attach::AuditAsSessionFn audit_as_session_fn;
+        /// #4990: persist-reporting sink for the drawer's `response.forensics.read` row (set-and-
+        /// proceed: a failed persist sets `Sec-Audit-Failed` and the drawer still renders). Unwired
+        /// is audit-off, the established `AuditFn` contract (`rest_audit.hpp`): no row is written.
+        PersistAuditFn persist_audit_fn;
+        /// `--csrf-trusted-origin` allowlist (#2537) for the same-site gate on the dashboard's
+        /// `POST /api/instructions/{id}/execute`. Empty = same-host only.
+        std::vector<std::string> csrf_trusted_origins;
         EmitEventFn emit_fn;
+        /// The same emitter in the 4-argument shape `bind_event_emit` takes, for the v1 execute
+        /// twin's `workflow.executed` (the legacy route above publishes it through `emit_fn`).
+        /// Unset = the twin publishes no event.
+        yuzu::server::EmitEventFn emit_event_fn;
         ScopeEstimateFn scope_fn;
         /// Kept for the legacy unversioned GET/mutator routes above (`GET
         /// /api/workflows[/{id}]`, `GET /api/workflow-executions/{id}`,
@@ -184,6 +248,27 @@ public:
         /// is (server.cpp) — see `workflow_api.hpp`'s own doc comment for
         /// the full carve-out list.
         std::shared_ptr<const WorkflowApi> workflow_api;
+        /// The run port behind `POST /api/v1/workflows/{id}/execute` (`workflow_run_port.hpp`),
+        /// built in server.cpp from `workflow_engine_`; the same closure MCP `execute_workflow`
+        /// gets. Unset ⇒ that route answers "workflow engine not available". The legacy
+        /// `POST /api/workflows/{id}/execute` keeps its own `workflow_engine` call.
+        WorkflowRunFn workflow_run;
+        /// The idempotency pre-check beside `workflow_run` (server.cpp wires both from
+        /// `workflow_engine_`); the same function MCP `execute_workflow` gets.
+        WorkflowIdempotencyLookupFn workflow_idempotency_lookup;
+        /// The shared dispatch-chokepoint dry run (server.cpp's `authorize_dispatch`) that the v1
+        /// execute route asks per distinct step pair before anything is sent. Unset ⇒ that
+        /// route answers 503 "workflow dispatch not available" (fail closed, never "no gate").
+        WorkflowAuthorizeFn authorize_dispatch;
+        /// The credential liveness check the v1 execute route hands its run (see
+        /// `WorkflowExecuteRequest::reauthorize`). Unset == the run makes no per-step credential
+        /// check: a test seam only, server.cpp always wires it (a lexical gate pins that).
+        RevalidateFn revalidate;
+        /// #7815: the stream authority seam of `GET /sse/executions/{id}` (recheck, close audit,
+        /// clock, cadence). Unwired (null) fails CLOSED: the route answers 503 at attach, before
+        /// it takes a lease or a bus subscription, because an unwired seam must never mean "the
+        /// stream is never rechecked". server.cpp always wires it (a lexical gate pins that).
+        std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api;
         /// ADR-0031 WS-A4 (seventh family): the schedule-read seam — replaces
         /// a direct `ScheduleEngine*` reach for `GET /fragments/schedules` /
         /// `GET /api/v1/schedules` (the seamed read triad; the unversioned
@@ -200,6 +285,26 @@ public:
         ProductPackStore* product_pack_store{nullptr};
         InstructionStore* instruction_store{nullptr};
         PolicyStore* policy_store{nullptr};
+        /// WP06 F4: the SAME authorize-an-instruction closure `PolicyAdminRoutes` takes
+        /// (`instruction_authority.hpp`), used by `POST /api/product-packs` to authorize the
+        /// installing principal for every instruction a PolicyFragment item names. Unwired (the
+        /// default) REFUSES a pack carrying a fragment that names an instruction.
+        AuthorizeInstructionFn authorize_instruction_fn;
+        /// #9402: asked by `POST /api/product-packs` before it stores a Policy document on a
+        /// fragment that has a pair snapshot, the same decision `POST /api/policies` asks. Unwired
+        /// (the default) REFUSES such a document.
+        PolicyBindingRefusalFn policy_binding_refusal_fn;
+        /// The shared "what still points at this definition?" lookup (instruction_referrers.hpp),
+        /// the SAME closure the instruction DELETE routes take. `DELETE /api/product-packs/{id}`
+        /// asks it about every InstructionDefinition item the pack carries BEFORE deleting any
+        /// item, ignoring referrers that are the pack's own Workflow items and the own
+        /// PolicyFragment items no policy uses (they go in the same uninstall; an own fragment a
+        /// policy still uses survives the uninstall, so it IS counted and the 409 names the
+        /// policy), and refuses with a 409 listing the rest, or a 503 (fail closed) when it is
+        /// unwired or cannot answer, or when a pack carrying a definition and own fragments finds
+        /// `policy_store` unwired or its policy read failing; nothing is deleted. A pack with no
+        /// InstructionDefinition item never consults it.
+        DefinitionReferrersFn referrers_fn;
         CommandDispatchFn command_dispatch_fn;
         /// ADR-1007. Default-constructed (empty) ⇒ the two call sites that
         /// use it fall back to `command_dispatch_fn` with no concurrency
@@ -216,6 +321,12 @@ public:
         CallerFn caller_fn;
         ApprovalManager* approval_manager{nullptr};
         ResponseStore* response_store{nullptr};
+        /// #4990: `ServerImpl::forensics_plugin_set_` (null = unwired: the drawer's response reads then
+        /// refuse every row, see `tier_filter_for`). Feeds the `ResponseTierFilter` they take.
+        const ForensicsPluginSet* forensics_plugins{nullptr};
+        /// #4990: who may read Forensics-plugin rows (see `forensics_visibility.hpp`). Unwired
+        /// (empty) resolves to present-empty at the use site.
+        ForensicsVisibilityFn forensics_visibility_fn;
         /// PR 3 — per-execution SSE event bus for `/sse/executions/{id}`.
         /// When non-null, `ExecutionTracker` publishers (update_agent_status,
         /// refresh_counts, mark_cancelled) emit transitions onto this bus

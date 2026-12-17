@@ -5,7 +5,7 @@
     "capability_id": "post.api-settings-dex-alerts-blast",
     "rest_v1_twin": null,
     "mcp_twin": null,
-    "status": "planned:#2146"
+    "status": "exception:#6325 revisit:2027-03-31 DEX alert settings are admin-only (admin_fn_); REST v1 twin deferred to the 2027-Q1 re-home (ADR-1005 2026-10-22 entry, #6325); no MCP twin is built; admin-gated (require_admin / admin_fn_), with #520 hard-denying the securable where it applies (see the ADR-1005 2026-10-22 entry)"
   },
   {
     "method": "POST",
@@ -13,7 +13,7 @@
     "capability_id": "post.api-settings-dex-alerts-cohort-export",
     "rest_v1_twin": null,
     "mcp_twin": null,
-    "status": "planned:#2146"
+    "status": "exception:#6325 revisit:2027-03-31 DEX alert settings are admin-only (admin_fn_); REST v1 twin deferred to the 2027-Q1 re-home (ADR-1005 2026-10-22 entry, #6325); no MCP twin is built; admin-gated (require_admin / admin_fn_), with #520 hard-denying the securable where it applies (see the ADR-1005 2026-10-22 entry)"
   },
   {
     "method": "POST",
@@ -21,7 +21,7 @@
     "capability_id": "post.api-settings-dex-alerts-routing",
     "rest_v1_twin": null,
     "mcp_twin": null,
-    "status": "planned:#2146"
+    "status": "exception:#6325 revisit:2027-03-31 DEX alert settings are admin-only (admin_fn_); REST v1 twin deferred to the 2027-Q1 re-home (ADR-1005 2026-10-22 entry, #6325); no MCP twin is built; admin-gated (require_admin / admin_fn_), with #520 hard-denying the securable where it applies (see the ADR-1005 2026-10-22 entry)"
   },
   {
     "method": "GET",
@@ -54,6 +54,17 @@
       "path": "/api/v1/dex/apps"
     },
     "mcp_twin": "list_dex_apps",
+    "status": "twinned"
+  },
+  {
+    "method": "GET",
+    "path": "/fragments/dex/apps/usage",
+    "capability_id": "get.fragments-dex-apps-usage",
+    "rest_v1_twin": {
+      "method": "GET",
+      "path": "/api/v1/dex/apps/usage"
+    },
+    "mcp_twin": "get_dex_apps_usage",
     "status": "twinned"
   },
   {
@@ -115,9 +126,12 @@
     "method": "GET",
     "path": "/fragments/dex/device/perf",
     "capability_id": "get.fragments-dex-device-perf",
-    "rest_v1_twin": null,
-    "mcp_twin": null,
-    "status": "planned:#2146"
+    "rest_v1_twin": {
+      "method": "POST",
+      "path": "/api/v1/dex/devices/{id}/perf-live"
+    },
+    "mcp_twin": "get_dex_device_perf_live",
+    "status": "twinned"
   },
   {
     "method": "GET",
@@ -125,15 +139,18 @@
     "capability_id": "get.fragments-dex-device-perf-result",
     "rest_v1_twin": null,
     "mcp_twin": null,
-    "status": "planned:#2146"
+    "status": "composed-of:get.fragments-dex-device-perf"
   },
   {
     "method": "GET",
     "path": "/fragments/dex/device/procperf",
     "capability_id": "get.fragments-dex-device-procperf",
-    "rest_v1_twin": null,
-    "mcp_twin": null,
-    "status": "planned:#2146"
+    "rest_v1_twin": {
+      "method": "POST",
+      "path": "/api/v1/dex/devices/{id}/procperf-live"
+    },
+    "mcp_twin": "get_dex_device_procperf_live",
+    "status": "twinned"
   },
   {
     "method": "GET",
@@ -141,7 +158,7 @@
     "capability_id": "get.fragments-dex-device-procperf-result",
     "rest_v1_twin": null,
     "mcp_twin": null,
-    "status": "planned:#2146"
+    "status": "composed-of:get.fragments-dex-device-procperf"
   },
   {
     "method": "GET",
@@ -259,6 +276,58 @@
     "capability_id": "get.fragments-settings-dex-alerts",
     "rest_v1_twin": null,
     "mcp_twin": null,
-    "status": "planned:#2146"
+    "status": "exception:#6325 revisit:2027-03-31 DEX alert settings are admin-only (admin_fn_); REST v1 twin deferred to the 2027-Q1 re-home (ADR-1005 2026-10-22 entry, #6325); no MCP twin is built; admin-gated (require_admin / admin_fn_), with #520 hard-denying the securable where it applies (see the ADR-1005 2026-10-22 entry)"
+  },
+  {
+    "method": "GET",
+    "path": "/fragments/dex/alerts",
+    "capability_id": "get.fragments-dex-alerts",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "composed-of:get.fragments-settings-dex-alerts"
+  },
+  {
+    "method": "GET",
+    "path": "/fragments/dex/scoring",
+    "capability_id": "get.fragments-dex-scoring",
+    "rest_v1_twin": {
+      "method": "GET",
+      "path": "/api/v1/dex/score-policy"
+    },
+    "mcp_twin": "get_dex_score_policy",
+    "status": "twinned"
+  },
+  {
+    "method": "POST",
+    "path": "/api/settings/dex-scoring/save",
+    "capability_id": "post.api-settings-dex-scoring-save",
+    "rest_v1_twin": {
+      "method": "PUT",
+      "path": "/api/v1/dex/score-policy"
+    },
+    "mcp_twin": "set_dex_score_policy",
+    "status": "twinned"
+  },
+  {
+    "method": "POST",
+    "path": "/api/settings/dex-scoring/preview",
+    "capability_id": "post.api-settings-dex-scoring-preview",
+    "rest_v1_twin": {
+      "method": "PUT",
+      "path": "/api/v1/dex/score-policy"
+    },
+    "mcp_twin": "set_dex_score_policy",
+    "status": "twinned"
+  },
+  {
+    "method": "POST",
+    "path": "/api/settings/dex-scoring/reset",
+    "capability_id": "post.api-settings-dex-scoring-reset",
+    "rest_v1_twin": {
+      "method": "DELETE",
+      "path": "/api/v1/dex/score-policy"
+    },
+    "mcp_twin": "reset_dex_score_policy",
+    "status": "twinned"
   }
 ]

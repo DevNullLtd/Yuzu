@@ -111,6 +111,31 @@ enum class CertStatus {
 };
 std::string cert_status_to_string(CertStatus s);
 
+/// Revocation reasons written only by system code via `CaStore::revoke_system`.
+/// `superseded`: the cert was replaced by a same-key successor (bookkeeping, NOT a compromise).
+/// `unpublished`: the cert was recorded but never published (its write failed).
+inline constexpr std::string_view kRevokeReasonSuperseded = "superseded";
+inline constexpr std::string_view kRevokeReasonUnpublished = "unpublished";
+/// WP01: an agent's older live leaf, revoked by the server right AFTER it issued the agent a fresh
+/// one because the agent re-enrolled with a single-use enrollment token (a lost or stolen key must
+/// not stay valid beside its replacement). Written only by `revoke_system`. It is NOT an
+/// "identity is revoked" signal: `agent_leaf_state()` and `sign_agent_csr`'s HIGH-2 guard skip it,
+/// or the agent's own renewal would be refused until the superseded leaf expired. An
+/// operator-typed "reenrolled" is stored qualified (see `revoke`), so only system code writes it.
+inline constexpr std::string_view kRevokeReasonReenrolled = "reenrolled";
+
+/// What `ca_issued` says about one agent identity (WP01). Both flags are decided by the database
+/// clock in one statement, and only over `purpose = 'agent'` rows (a code-signing leaf whose CN
+/// equals an agent id is a different namespace and never counts).
+struct AgentLeafState {
+    /// An ACTIVE, unexpired agent leaf exists: the identity has a credential in the field, so a
+    /// certificate-less re-registration is a claim, not a proof.
+    bool has_live{false};
+    /// A REVOKED, unexpired agent leaf exists that is not a `kRevokeReasonReenrolled` supersession:
+    /// an operator (or the revocation sweep) withdrew this identity and nothing has cleared it.
+    bool has_revoked_unexpired{false};
+};
+
 struct IssuedCertRecord {
     std::string serial_hex;
     std::string subject;
@@ -148,6 +173,14 @@ struct IssuedCertRecord {
     std::string issuer_key_id;
 };
 
+/// The three columns a freshness reading needs from the latest CRL row. Deliberately has no DER:
+/// the `/metrics` scrape reads this on every request, and a CRL can be megabytes.
+struct CrlFreshness {
+    int64_t version{0};
+    int64_t next_update{0};
+    int64_t published_at{0};
+};
+
 struct CrlVersionRecord {
     int64_t version{0};
     std::vector<uint8_t> der;
@@ -173,6 +206,142 @@ struct CrlVersionRecord {
 /// non-hex input so callers fail closed (mirrors x509_ca::build_crl's bad-serial
 /// precedent). Pure string transform — this store deliberately links no crypto.
 [[nodiscard]] std::optional<std::string> normalize_serial_hex(std::string_view serial);
+
+/// Which revocations a dashboard revoked count holds (ADR-0070 D13). A Yuzu-CA revocation is
+/// one of three, decided by `revocation_reason` exactly as stored:
+///   kSuperseded   `kRevokeReasonSuperseded` or `kRevokeReasonReenrolled` (WP01) — replaced by a
+///                 successor (bookkeeping, not a compromise);
+///   kUnpublished  `kRevokeReasonUnpublished` — recorded but never delivered;
+///   kOther        any other reason, including an operator reason that collided with a system
+///                 marker and was stored qualified ("operator-supplied: ...") and an empty one.
+/// The three are disjoint and together cover every revoked row (`revoked_at > 0`).
+enum class CaRevokeBucket { kSuperseded, kUnpublished, kOther };
+
+/// One revoked count split into the three buckets.
+struct CaRevokedCounts {
+    std::int64_t superseded{0};
+    std::int64_t unpublished{0};
+    std::int64_t other{0};
+    [[nodiscard]] std::int64_t total() const noexcept { return superseded + unpublished + other; }
+};
+
+/// Why a dashboard read (`issuance_stats` / `list_issued_filtered`) failed. Every kind but
+/// kInvalidRequest is a degraded read (answer 503 + retry, never an empty result) and its
+/// `message` is prefixed `kCaDbErrorPrefix`:
+///   kInvalidRequest     the request is out of bounds — a caller defect; no SQL ran;
+///   kNotOpen            the store never opened (connection or migration failure at boot);
+///   kPoolAcquireTimeout no pooled connection within the read lease bound;
+///   kQueryError         a statement failed — the 5 s statement_timeout and a connection lost
+///                       mid-read included.
+/// The store logs every degraded kind at warn itself (the CA inventory holds no username).
+struct CaReadError {
+    enum class Kind { kInvalidRequest, kNotOpen, kPoolAcquireTimeout, kQueryError };
+    Kind kind{Kind::kQueryError};
+    std::string message;
+};
+
+/// The window a PINNED as_of must fall in, measured on the DATABASE clock (M2, ADR-0070 R4):
+/// the read takes `now()` in its own transaction - the same transaction-stable clock its
+/// statement reads - and refuses (kInvalidRequest, a message naming as_of) a pinned value more
+/// than `max_age_seconds` before it or more than `future_skew_seconds` after it. Never the
+/// serving replica's clock. nullopt on a request = no bound (tests that pin a fixed instant).
+struct CaAsOfBounds {
+    std::int64_t max_age_seconds{0};
+    std::int64_t future_skew_seconds{0};
+    /// TEST SEAM ONLY (qe M2): seconds the database ADDS to its own `now()` reading before the
+    /// bound is judged, so a test can stand the database clock apart from the process clock it
+    /// otherwise shares. Production never sets it (0): the bound still reads Postgres `now()`
+    /// in the read's own transaction, and the offset is a bound parameter added in that same
+    /// SQL, never a process-clock value. It moves the BOUND only, never a count's as_of.
+    std::int64_t test_db_clock_offset_seconds{0};
+};
+
+/// What `CaStore::issuance_stats` counts, all against one `as_of` (epoch seconds). Each window
+/// list is counted per entry, in order; at most `kMaxStatsWindows` entries each. The store
+/// knows no window set of its own: the closed set lives in the caller's pure catalogue
+/// (`crypto_widget_catalogue.hpp`, ADR-0070 D13).
+///
+/// Every window is bounded ABOVE by as_of as well as below, so a row dated after as_of (written
+/// after the read began, or by a replica whose clock runs ahead) is in no count. A row in
+/// several windows is counted in each (an active certificate expiring in 5 days is in the 7-
+/// and 14-day expiring counts; the windows are not a partition of the inventory). Owner ruling
+/// 2026-10-19 (ADR-0070 #6125 Gate 8): expiring and expired cover status active ONLY - a
+/// revoked certificate (superseded and unpublished included) is counted in the revoked windows
+/// alone, so one revoked 5 days ago that expired 3 days ago is in the 7-day revoked count and
+/// NOT the 7-day expired count. Expiry follows RFC 5280 — a certificate is valid
+/// THROUGH its not_after, inclusive (owner ruling 2026-10-19; the one definition is
+/// `crypto_widgets::unexpired_at`/`expiring_within`/`expired_within`, mirrored in SQL here).
+struct CaIssuanceStatsRequest {
+    /// nullopt = Postgres `date_trunc('second', now())`, read by the SAME SQL statement as
+    /// every comparison it governs and returned by it (ADR-0070 R4/R5) — the database's clock,
+    /// never this replica's. A value pins the read to that instant (bound as a parameter of
+    /// that same statement). Either way the answer echoes the as_of used. The per-week series
+    /// is the `weeks` ISO weeks ending with the one containing as_of; the statement computes
+    /// each Monday 00:00 UTC from as_of itself (`crypto_widgets::week_start_of` is the
+    /// definition the tests recompute it against).
+    std::optional<std::int64_t> as_of;
+    /// Applied to a pinned `as_of` only (see CaAsOfBounds); ignored when as_of is nullopt.
+    std::optional<CaAsOfBounds> as_of_bounds;
+    std::vector<int> expiring_days; ///< active, issued_at <= as_of <= not_after <= as_of + N days
+    std::vector<int> expired_days;  ///< active, as_of - N days <= not_after < as_of
+    std::vector<int> revoked_days;  ///< as_of - N days < revoked_at <= as_of, per bucket
+    /// as_of - N days < issued_at <= as_of, EXCLUDING kUnpublished revocations (never
+    /// delivered, so never issued to anyone).
+    int issued_days{7};
+    int weeks{26}; ///< per-week series length (1..104)
+};
+
+/// `CaStore::issuance_stats`' answer: one statement's snapshot.
+struct CaIssuanceStats {
+    std::int64_t as_of{0};  ///< the instant every count was computed against
+    std::int64_t active{0}; ///< status active AND issued_at <= as_of <= not_after
+    std::vector<std::int64_t> expiring; ///< parallel to the request's lists
+    std::vector<std::int64_t> expired;
+    std::vector<CaRevokedCounts> revoked;
+    std::int64_t issued{0}; ///< unpublished excluded
+    /// Monday 00:00 UTC of each week, oldest first; the counts are zero-filled and parallel.
+    /// The LAST week contains as_of and is partial: its counts stop at as_of.
+    std::vector<std::int64_t> week_starts;
+    /// week_start <= issued_at < week_start + 7d AND issued_at <= as_of; unpublished excluded
+    std::vector<std::int64_t> issued_per_week;
+    std::vector<CaRevokedCounts> revoked_per_week; ///< revoked_at > 0, same bounds, per bucket
+};
+
+/// `CaStore::list_issued_filtered`'s selection — general over the issued inventory (the crypto
+/// dashboard drill and the filtered `GET /api/v1/ca/issued` both use it). `days` applies to
+/// kExpiring/kExpired/kRevoked/kIssued (1..3650), `week_start` (a Monday 00:00 UTC) to the two
+/// per-week kinds, `revoked_bucket` (nullopt = all three) to kRevoked/kRevokedWeek only — it is
+/// refused on any other kind. The predicates are exactly `CaIssuanceStatsRequest`'s, so a count
+/// and its list agree, bucket by bucket.
+struct CaIssuedFilter {
+    enum class Kind { kActive, kExpiring, kExpired, kRevoked, kIssued, kIssuedWeek, kRevokedWeek };
+    Kind kind{Kind::kActive};
+    int days{0};
+    std::int64_t week_start{0};
+    std::optional<CaRevokeBucket> revoked_bucket;
+};
+
+/// One page of `list_issued_filtered`: the rows carry no `cert_pem` (an unbounded blob the list
+/// never shows) and `total` counts every matching row in the SAME statement as the page. Rows
+/// carry `revocation_reason`, so each row's bucket is visible.
+/// A keyset position in `list_issued_filtered`'s order: the sort key of the last row served
+/// (not_after for kExpiring/kExpired, revoked_at for the revoked kinds, issued_at otherwise)
+/// and its serial_hex. The next page is the rows STRICTLY after it in the list's order, at the
+/// same as_of, so a row leaving the selection between pages (a revoke of a page-1 row) can
+/// never shift a later row past the page boundary the way an OFFSET does.
+struct CaIssuedAfter {
+    std::int64_t sort_key{0};
+    std::string serial_hex;
+    bool operator==(const CaIssuedAfter&) const = default;
+};
+
+struct CaIssuedPage {
+    std::vector<IssuedCertRecord> rows;
+    std::int64_t total{0};
+    std::int64_t as_of{0}; ///< the instant the predicate used; pass it back to page one snapshot
+    /// The position of the last row served when more rows follow it; nullopt = end of the list.
+    std::optional<CaIssuedAfter> next;
+};
 
 class CaStore {
 public:
@@ -247,6 +416,35 @@ public:
     /// `unexpected(msg)` (prefixed `kCaDbErrorPrefix`) is a genuine write failure.
     [[nodiscard]] std::expected<void, std::string> record_issued(const IssuedCertRecord& rec);
 
+    /// WP01: the live/revoked state of one agent identity, from one indexed read
+    /// (`idx_ca_issued_agent_subject`, schema v6). `unexpected(msg)` (prefixed `kCaDbErrorPrefix`)
+    /// is a genuine read failure: a caller deciding admission must treat it as "cannot tell" and
+    /// refuse, never as "no leaf".
+    [[nodiscard]] std::expected<AgentLeafState, std::string>
+    agent_leaf_state(const std::string& agent_id);
+
+    /// WP01: serials of the ACTIVE, unexpired agent leaves of `agent_id` (DB clock), for the
+    /// post-issuance supersession sweep. Same read-failure contract as `agent_leaf_state`.
+    [[nodiscard]] std::expected<std::vector<std::string>, std::string>
+    live_agent_serials(const std::string& agent_id);
+
+    /// WP01 (D4 / UP-1): in ONE transaction under a per-agent advisory lock, revoke (reason
+    /// `kRevokeReasonReenrolled`) every ACTIVE, unexpired agent leaf of `agent_id` that is OLDER
+    /// than `keep_serial` by `(issued_at, serial_hex)` (a total order), and nothing else.
+    /// `keep_serial` must itself be an ACTIVE, unexpired agent leaf of the agent, else NOTHING is
+    /// revoked and the call returns `unexpected`. Two concurrent re-enrolments each revoke only
+    /// leaves older than their own, so neither can revoke the other's (or its own) fresh leaf;
+    /// `issued_at` is stamped by the INSERT from the database clock and `revoked_at` is the database
+    /// clock too. Residual: on an `issued_at` tie the serial tiebreak is arbitrary, so two leaves
+    /// can both stay live until the next re-enrolment (never zero).
+    [[nodiscard]] std::expected<std::vector<std::string>, std::string>
+    revoke_older_agent_leaves(const std::string& agent_id, const std::string& keep_serial);
+
+    /// The database clock in epoch seconds. Leaf `issued_at` is stamped from it (never from a
+    /// replica's `system_clock`), so the newest-leaf order `revoke_older_agent_leaves` uses is one
+    /// clock's order. `unexpected(msg)` is a genuine read failure.
+    [[nodiscard]] std::expected<std::int64_t, std::string> db_now();
+
     /// `nullopt` = a successful read finding no such serial (or a non-hex serial — there is no
     /// such cert). `unexpected(msg)` (prefixed `kCaDbErrorPrefix`) is a genuine read failure.
     [[nodiscard]] std::expected<std::optional<IssuedCertRecord>, std::string>
@@ -265,14 +463,62 @@ public:
     [[nodiscard]] std::expected<std::vector<IssuedCertRecord>, std::string>
     list_issued_by_key_id(const std::string& issuer_key_id, int limit = 200, int offset = 0);
 
+    /// Upper bound on each window list of `issuance_stats` (a caller defect, refused, past it).
+    static constexpr std::size_t kMaxStatsWindows = 16;
+
+    /// Server-side bound on each dashboard statement (`SET LOCAL statement_timeout` inside the
+    /// read's own transaction): a slow aggregate is cancelled (kQueryError) rather than holding a
+    /// pooled connection. Migration v5's indexes keep the normal case far below it.
+    static constexpr std::chrono::milliseconds kDashboardStatementTimeout{5000};
+
+    /// The dashboard counts over the issued inventory (ADR-0070 D13): the as_of, the week
+    /// starts, every window and the per-week series in ONE read-only aggregate statement, so the
+    /// numbers are one snapshot against one clock reading. Computed at read time against the
+    /// request's as_of (or the statement's own `now()`); nothing is stored or cached. Errors:
+    /// kInvalidRequest (too many windows, a window outside 1..3650, weeks outside 1..104, a pinned
+    /// as_of outside `as_of_bounds` on the database clock), else a degraded kind (`CaReadError`). Never touches the revoked rows' append-only trigger.
+    [[nodiscard]] std::expected<CaIssuanceStats, CaReadError>
+    issuance_stats(const CaIssuanceStatsRequest& req);
+
+    /// The rows behind one of `issuance_stats`' counts, against `as_of` (nullopt = `now()` read
+    /// by the same statement as the predicate and the page, as for the stats; the page echoes
+    /// the value used, so a caller pages one snapshot by passing it back). `limit` is clamped to
+    /// [1, 10000]. KEYSET paging (H2): `after` (nullopt = the first page) selects the rows
+    /// strictly after that position; the page's `next` is the position to pass for the page
+    /// after it (nullopt at the end). Order: kExpiring by not_after ascending, kExpired by
+    /// not_after descending, kRevoked/kRevokedWeek by revoked_at descending, the rest by
+    /// issued_at descending; serial_hex breaks ties in the same direction. Migration v5's
+    /// (sort key, serial_hex) indexes serve each order. `as_of_bounds` bounds a pinned as_of on
+    /// the database clock (CaAsOfBounds). Errors: kInvalidRequest (`days` outside 1..3650 on a
+    /// windowed kind, a `revoked_bucket` on a kind that is not revoked, or a pinned as_of
+    /// outside its bounds), else a degraded kind. Read-only.
+    [[nodiscard]] std::expected<CaIssuedPage, CaReadError>
+    list_issued_filtered(const CaIssuedFilter& filter, std::optional<std::int64_t> as_of,
+                         int limit, std::optional<CaIssuedAfter> after = std::nullopt,
+                         std::optional<CaAsOfBounds> as_of_bounds = std::nullopt);
+
     /// Revoke a cert. `Ok(true)` = a row transitioned Active → Revoked. `Ok(false)` = a genuine,
     /// successful business answer — the serial is unknown or already revoked (idempotent
     /// reject-without-state-change; callers audit this as `result=denied`, per
     /// `docs/pki-architecture.md`). `unexpected(msg)` (prefixed `kCaDbErrorPrefix`) is a genuine
     /// write failure — callers MUST NOT fold this into the `Ok(false)` case: doing so would
     /// falsely audit a database outage as "serial not found" (a false compliance record).
+    ///
+    /// `reason` is operator-supplied free text (REST, dashboard, MCP). A reason that collides with
+    /// a SYSTEM revocation marker (`kRevokeReasonSuperseded` / `kRevokeReasonUnpublished` /
+    /// `kRevokeReasonReenrolled`, compared
+    /// trimmed and case-insensitively) is stored qualified as `operator-supplied: <text>`, so an
+    /// operator-typed "superseded" can never be mistaken for the bookkeeping revocation the
+    /// default-cert upgrade writes (#6016: that upgrade re-certifies a key whose leaf was revoked
+    /// ONLY as superseded). The revoke itself always proceeds — revoking is a safety action.
     [[nodiscard]] std::expected<bool, std::string> revoke(const std::string& serial_hex,
                                                            const std::string& reason);
+
+    /// Revoke on behalf of SYSTEM code (never an operator request): records `reason` verbatim, so
+    /// it may be a system marker. Same return contract as `revoke()`. Callers: the default-cert
+    /// bootstrap only (`default_certs.cpp`).
+    [[nodiscard]] std::expected<bool, std::string> revoke_system(const std::string& serial_hex,
+                                                                 std::string_view reason);
 
     /// True iff the presented serial is one of ours and currently revoked. **Deliberately stays a
     /// plain `bool`, not `std::expected`** — this is the mTLS-accept security gate
@@ -344,6 +590,12 @@ public:
     /// wrong CRL) — verified against every call site before choosing to keep this a plain
     /// `std::optional` rather than `std::expected` (ADR-0053).
     [[nodiscard]] std::optional<CrlVersionRecord> latest_crl();
+
+    /// The latest CRL's version, `nextUpdate` and publish time without its DER (#6527), for the
+    /// scrape-time freshness gauges. Unlike `latest_crl()` this tells "nothing published yet"
+    /// (`nullopt` inside the expected) from "the read failed" (`unexpected`), because the caller
+    /// must keep the last good reading on a failure and publish nothing when none exists.
+    [[nodiscard]] std::expected<std::optional<CrlFreshness>, std::string> latest_crl_freshness();
 
     /// What a `CrlBuilder` returns: the signed DER plus the validity window it signed.
     struct BuiltCrl {
@@ -427,7 +679,7 @@ public:
 
     /// Upper bound on waiting for the CRL table lock, applied per transaction with
     /// `set_config('lock_timeout', …, true)` so it holds even when the DSN's `options=` /
-    /// PGOPTIONS stops the pool from setting its own. `statement_timeout` is set the same way.
+    /// PGOPTIONS names its own timeouts, which replace the pool's. `statement_timeout` is set the same way.
     static constexpr std::chrono::milliseconds kCrlLockTimeout{5000};
     static constexpr std::chrono::milliseconds kCrlLeaseTimeout{2500}; // == the store's write-lease bound
     static constexpr std::chrono::milliseconds kCrlStatementTimeout{30000};
@@ -458,6 +710,10 @@ public:
                      std::chrono::milliseconds local_wait = kCrlLeaseTimeout + kCrlLockTimeout);
 
 private:
+    /// Shared body of `revoke` / `revoke_system`: `reason` is written exactly as given.
+    [[nodiscard]] std::expected<bool, std::string> revoke_impl(const std::string& serial_hex,
+                                                               std::string_view reason);
+
     pg::PgPool& pool_;
     bool open_{false};
     /// Taken (bounded) before `publish_next_crl` acquires a lease, so concurrent publishers in

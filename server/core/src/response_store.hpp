@@ -6,7 +6,7 @@
 /// `responses` (per-agent result rows) + `response_facets` (denormalised
 /// column values powering the dashboard's facet filters). High-write (every
 /// command result from every agent), TTL'd (default 90-day retention via
-/// `reap_expired()`, called from the server's maintenance tick), a `/tar`-
+/// `reap_expired()`, called from the server's maintenance tick), a `/echo`-
 /// and executions-drawer read source.
 ///
 /// Substrate contract (ADR-0008/0012): holds a `pg::PgPool&`, migrates at
@@ -18,7 +18,7 @@
 ///  - **Ingest (`store`)**: FAIL-SOFT (ADR-0037 shape). A dropped result row
 ///    is re-derivable operational telemetry (the executions ladder tracks the
 ///    command; the agent's result is best-effort persisted for the
-///    drawer/TAR). Never blocks the gRPC thread. Drops counted
+///    drawer/Echo). Never blocks the gRPC thread. Drops counted
 ///    (`yuzu_server_response_ingest_dropped_total{reason}`).
 ///  - **Reads** (`query`/`query_by_execution`/`get_by_instruction`/
 ///    `query_by_ids`/`aggregate`/`distinct_agent_ids`/`facet_values`/
@@ -26,7 +26,7 @@
 ///    seam (`std::optional<std::vector<...>>`, nullopt = degrade) +
 ///    `yuzu_server_response_read_degrade_total{reason,source}` + a sampled
 ///    log. NOT the catastrophic-read class — these feed the executions
-///    drawer / TAR dashboard, not an enforce/target/authz decision, so
+///    drawer / Echo dashboard, not an enforce/target/authz decision, so
 ///    consumers may render degraded (503 on the REST twin, empty +
 ///    degrade-banner on the dashboard) — but the seam MUST distinguish empty
 ///    from degraded. The #1634 group-scoped-read seam (`ResponseQuery{
@@ -41,12 +41,18 @@
 ///    read. See ADR-0039.
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
+
+#include "bounded_audit_budget.hpp"
+#include "response_tier_filter.hpp"
 
 namespace yuzu {
 class MetricsRegistry;
@@ -57,6 +63,85 @@ class PgPool;
 }
 
 namespace yuzu::server {
+
+/// Longest facet value, in bytes, that is persisted to `response_facets`. A longer
+/// value is EXCLUDED from the response's facets, never truncated (a prefix would be a
+/// different value than the one the agent reported); the response row, its output and
+/// every other facet still persist. The length is measured on the sanitized value, the
+/// form ingest stores.
+///
+/// Why 2048: `response_facets.value` is in the primary key (response_id, col_idx,
+/// value) and in `idx_facets_query (instruction_id, col_idx, value)`. A btree tuple
+/// over 2704 bytes is refused (PostgreSQL 18.4, 8 KB pages), and one refused row fails
+/// the whole multi-row INSERT, so every facet of the response is lost. Measured against
+/// a copy of both indexes with incompressible values: the largest value that inserts is
+/// about 2680 minus len(instruction_id) bytes (2644 at a 40 byte id, 2620 at 64, 2484 at
+/// 200). A value that compresses well gets past that, because the limit applies to the
+/// COMPRESSED index entry (the "index row requires N bytes, maximum size is 8191"
+/// error): measured on PostgreSQL 18.4 against a copy of both indexes, 99,999 bytes of
+/// repeated text inserted and 499,998 were rejected, while 2,560 bytes of incompressible
+/// text inserted and 2,688 were rejected.
+/// The byte length alone therefore decides here. 2048 leaves about 630 bytes for the
+/// instruction_id, whose length the ingest path does not bound (it is the id the agent
+/// echoes; the longest the server mints is about 60 bytes); a longer id still fails the
+/// facet batch, which is counted as `batch_failed`.
+inline constexpr std::size_t kMaxFacetValueBytes = 2048;
+
+/// The one over-bound rule, on a value already in its stored (sanitized) form. Ingest calls
+/// this directly on the sanitized value.
+inline bool facet_value_over_bound(std::string_view value) noexcept {
+    return value.size() > kMaxFacetValueBytes;
+}
+
+/// The same rule for a filter value a caller typed: it is measured in the form ingest would
+/// store it, so a raw value that the text scrub (each NUL or invalid UTF-8 byte becomes a
+/// 3-byte U+FFFD) grows past the bound is over-bound too. The preview helper and the
+/// dashboard call this one, never `facet_value_over_bound` on a raw filter value.
+bool facet_filter_value_over_bound(std::string_view raw_value);
+
+/// The stored form of a typed filter value: exactly what ingest would persist for the same
+/// bytes (each NUL or invalid UTF-8 byte becomes a 3-byte U+FFFD). The facet lookups bind the
+/// same scrubbed form (they call the same scrub directly, not this wrapper), and any reader that
+/// compares a typed filter against decoded response text in C++ (the dashboard's per-line
+/// re-filter) must compare against this, never the raw value.
+std::string facet_filter_stored_form(std::string_view raw_value);
+
+/// `yuzu_server_response_facets_dropped_total{reason}`: facet rows (distinct
+/// (column, value) pairs) of a response that did not persist, by reason. Counted only
+/// once the response has been stored, and the response row itself is stored in every
+/// counted case. If the SAVEPOINT machinery itself fails (SAVEPOINT creation, or the
+/// ROLLBACK TO after a failed batch), the transaction is aborted and the whole response
+/// is dropped: that is counted by `yuzu_server_response_ingest_dropped_total{query_error}`
+/// only, and no facet counter moves.
+inline constexpr const char* kResponseFacetsDroppedMetric =
+    "yuzu_server_response_facets_dropped_total";
+/// `value_too_long`: excluded because longer than `kMaxFacetValueBytes`.
+inline constexpr const char* kFacetDropValueTooLong = "value_too_long";
+/// `cap`: distinct facets past the per-response cardinality cap.
+inline constexpr const char* kFacetDropCap = "cap";
+/// `batch_failed`: the facet INSERT batch failed and was rolled back to its savepoint,
+/// so none of the response's facets persisted (the response itself committed).
+inline constexpr const char* kFacetDropBatchFailed = "batch_failed";
+
+/// Describe and pre-seed every reason of the facets-dropped counter at zero, so an idle
+/// server exports the series. Called once at startup from `ServerImpl`.
+void seed_response_facet_metrics(yuzu::MetricsRegistry& m);
+
+/// What `ResponseStore::store` did with a frame. A refusal of a TERMINAL frame by the per-pair cap
+/// is separate from a refusal of a non-terminal one: the first leaves the pair's terminal answer
+/// durable (the cap admits only while no terminal row exists), the second drops a frame whose
+/// output may carry membership.
+enum class StoreOutcome {
+    Stored,         ///< the frame is persisted
+    CappedTerminal, ///< a terminal frame the cap refused: the pair already holds a terminal row
+    CappedRunning,  ///< a non-terminal frame the cap refused: its output is not stored
+    Failed          ///< not persisted (store closed, a NUL in an identity field, or the transaction)
+};
+
+/// True when nothing the frame carried is lost: it is stored, or it is a refused terminal frame.
+[[nodiscard]] constexpr bool store_outcome_durable(StoreOutcome o) noexcept {
+    return o == StoreOutcome::Stored || o == StoreOutcome::CappedTerminal;
+}
 
 struct StoredResponse {
     int64_t id{0};
@@ -116,6 +201,35 @@ struct ResponseQuery {
     std::optional<int64_t> until;
     int limit{100};
     int offset{0};
+    /// `query_by_execution` only: continue a newest-first read past the row with this
+    /// (`timestamp`, `id`), the last row of the previous page. Only rows that sort after it in
+    /// that read's order (`timestamp DESC, id DESC`) are returned, so a page boundary inside a
+    /// tied timestamp, or a row reaped between two pages, never skips or repeats a row (an
+    /// `offset` walk can do both). The other reads do not honour it.
+    std::optional<std::pair<int64_t, int64_t>> continue_after;
+    /// `query_bounded` only: rank candidate rows by `id DESC` alone instead of `timestamp DESC,
+    /// id DESC`. The live poll sets it because ids are the one order its reducer trusts (the
+    /// stored timestamp is the server's receipt time in epoch seconds, and it can step backwards
+    /// on a server clock step or across replicas), so the newest ROW (a separately inserted
+    /// terminal row, when the chunks were not finalized in place) survives the row limit and the
+    /// byte cut. Only the ranking changes: the WHERE
+    /// clause, the scope clause and the tier clause are untouched. For a fresh per-command poll
+    /// only: on a very large, old `instruction_id` the planner can pick a backward primary-key
+    /// scan, which is slow (measured 267 ms warm over 1.9 M rows) though still correct. The
+    /// other reads do not honour it.
+    bool order_by_id{false};
+    /// `query_bounded` only: also return `BoundedResponses::facts`, four facts computed over EVERY
+    /// row the query's WHERE admits (the same predicates, scope clause and tier clause as the row
+    /// read, so a `status`, `since` or `until` filter narrows the facts exactly as it narrows the
+    /// rows), not only over the rows that survive the row limit and the byte cut. The live poll
+    /// sets it so a stored device failure, a terminal row and an `error|` head chunk are still seen
+    /// when later rows push the older ones out of the bounded read. Facts are PER AGENT: with an
+    /// empty `agent_id` the WHERE would span every agent, so the store returns no facts then.
+    /// Cost: three scans of the (instruction_id, agent_id) pair, so O(rows of the pair), bounded by
+    /// `--response-max-rows-per-agent` (default 256: about 1 ms a read; measured about 110 ms at
+    /// the 65536 maximum). Other callers, and every caller that leaves it false, get byte-identical
+    /// SQL and no facts.
+    bool with_decision_facts{false};
 };
 
 /// Management-group scope filter for `aggregate()`, `query()`, and
@@ -141,6 +255,28 @@ struct ResponseQuery {
 ///                           sink for a corrupt RBAC store / a store-read error).
 using AggregateScope = std::optional<std::vector<std::string>>;
 
+/// Text longer than this many CHARACTERS is cut by the store in `BoundedFacts` (a decision fact
+/// needs a bounded prefix, never a whole row).
+inline constexpr int kBoundedFactsTextChars = 256;
+
+/// Decision facts over every row the query's WHERE admits (see `ResponseQuery::with_decision_facts`).
+/// The row limit and the byte cut never change them: each is computed in SQL before the cut, over
+/// the rows the scope and tier clauses admit, so a row the caller may not read cannot affect them.
+struct BoundedFacts {
+    /// Some permitted row has status >= 2 (a failure).
+    bool any_failed{false};
+    /// Some permitted row has status >= 1 (a success or a failure: the command finished). The poll's
+    /// rule on purpose: the store's own cap probe treats `status <> 0` as terminal, so a negative
+    /// status is terminal there and not here.
+    bool any_terminal{false};
+    /// `error_detail` of the NEWEST failing row by id, cut to `kBoundedFactsTextChars` characters;
+    /// empty when none failed.
+    std::string failed_detail;
+    /// `output` of the OLDEST permitted row whose output is non-empty, cut to
+    /// `kBoundedFactsTextChars` characters; empty when no row has output.
+    std::string head_output;
+};
+
 /// Result of `ResponseStore::query_bounded()`: the kept rows plus WHY any rows were
 /// left out. Both flags can be true at once (a byte cut inside a result that also
 /// exceeded the row limit); a caller that needs one cause reports `byte_cap_hit`
@@ -159,6 +295,8 @@ struct BoundedResponses {
     /// `meta` columns). Observability and a test seam for the byte bound; not a request
     /// limit. 0 when the query returned no rows.
     std::size_t result_bytes{0};
+    /// Set only when `ResponseQuery::with_decision_facts` was true.
+    std::optional<BoundedFacts> facts;
 };
 
 enum class AggregateOp { Count, Sum, Avg, Min, Max };
@@ -178,6 +316,15 @@ struct AggregationResult {
 /// Default retention (days) — matches the pre-migration SQLite default.
 inline constexpr int kDefaultResponseRetentionDays = 90;
 
+/// Default rows per (instruction_id, agent_id) pair (#561): about 16 MiB at the agent's
+/// ~64 KiB flush size; see response_cap_rules.hpp.
+inline constexpr int kDefaultResponseMaxRowsPerAgent = 256;
+
+/// The cap-refusal warning budget treats two keys that share this many leading bytes as ONE agent,
+/// so it covers a whole agent id (auth::kMaxAgentIdLength, 256; asserted in response_store.cpp
+/// where both are visible).
+inline constexpr std::size_t kCapLogBudgetKeyBytes = 256;
+
 class ResponseStore {
 public:
     /// Borrows the shared pool and runs the `response_store` schema
@@ -191,12 +338,18 @@ public:
     /// (`AuditStore::cleanup_once`'s `#2360/1d` shape), so `now_fn` can
     /// never move a reap verdict.
     explicit ResponseStore(pg::PgPool& pool, int retention_days = kDefaultResponseRetentionDays,
-                           std::function<int64_t()> now_fn = nullptr);
+                           std::function<int64_t()> now_fn = nullptr,
+                           int max_rows_per_agent = kDefaultResponseMaxRowsPerAgent);
 
     ResponseStore(const ResponseStore&) = delete;
     ResponseStore& operator=(const ResponseStore&) = delete;
 
     [[nodiscard]] bool is_open() const noexcept { return open_; }
+    /// The retention window this store was constructed with and actually
+    /// enforces (days; <= 0 means "never expire"). Read-only: the value is
+    /// copied at construction and never re-read, so this is the ENFORCED
+    /// figure, which can differ from Config / a stored runtime override.
+    [[nodiscard]] int retention_days() const noexcept { return retention_days_; }
 
     /// Wire a metrics registry for `yuzu_server_response_read_degrade_total{reason,source}`
     /// (degrade-distinguishable reads), `yuzu_server_response_ingest_dropped_total{reason}`
@@ -222,7 +375,16 @@ public:
     /// transaction on any failed statement, unlike SQLite — the ADR-0038
     /// lesson); only the response INSERT itself failing aborts the whole
     /// call.
-    void store(const StoredResponse& resp);
+    ///
+    /// Two independent bounds: per-row bytes (kMaxIngestBytes) and per-pair rows
+    /// (max_rows_per_agent, #561); refused frames count on
+    /// yuzu_server_response_ingest_dropped_total{reason="per_agent_cap"}, and a refusal marks
+    /// the pair's newest retained row (the one before the gap) so a reader can tell the tail
+    /// was dropped.
+    /// Exact semantics: response_cap_rules.hpp.
+    /// Returns the outcome (see `StoreOutcome`; `store_outcome_durable` is the one-bit view the
+    /// ingest sites record as a lost answer). Callers that do not need it may ignore it.
+    StoreOutcome store(const StoredResponse& resp);
 
     /// Tri-state outcome of `finalize_terminal_status` so callers can
     /// distinguish "we updated rows in place" from "no matching RUNNING
@@ -258,6 +420,28 @@ public:
                                             const std::string& execution_id,
                                             int plugin_result_status);
 
+    /// Shortens the lifetime of the rows stored for `instruction_id` from `agent_id` so they expire
+    /// `keep` from now: one UPDATE of `ttl_expires_at` to the store's own clock (the source
+    /// `compute_ttl_epoch` uses) plus `keep`, only where the row has a LATER expiry, so it never
+    /// extends a lifetime and never gives a row kept forever (`ttl_expires_at = 0`, a server set to
+    /// keep responses forever) an expiry: such a row is left alone. For the quarantine
+    /// reconciler's recurring status replies, which would otherwise accumulate at the default
+    /// retention (#7627). Bounded acquire; returns false on any failure (the rows then keep the
+    /// lifetime they had). Not a read.
+    [[nodiscard]] bool shorten_ttl(const std::string& instruction_id, const std::string& agent_id,
+                                   std::chrono::seconds keep);
+
+    // -- Reads: the Forensics tier (#4990) -------------------------------------------------------
+    //
+    // EVERY public read below takes a `const ResponseTierFilter& tier` as its second parameter
+    // (`total_count`: its only one) with NO default value, so a read cannot be written without
+    // deciding what the caller may see. The filter is pushed into the SQL beside the agent scope
+    // (before ORDER BY / LIMIT / OFFSET / GROUP BY), so paging, aggregates, facet distincts and the
+    // `query_bounded` cap flags are computed over the PERMITTED rows only; a filtered row is simply
+    // absent, exactly like a row that does not exist. `response_facets` carries no `plugin`, so the
+    // facet reads test the owning `responses` row with an EXISTS. `plugin` is compared lowercased
+    // (ingest stores it as the agent sent it). A NEW public read method must take the filter too.
+
     /// Degrade-distinguishable read: `std::nullopt` on a store/pool/query
     /// failure (see the file header's posture note); an engaged EMPTY vector
     /// is a genuine "no rows" result.
@@ -270,8 +454,8 @@ public:
     /// truncated them. `nullopt` (the default) is byte-identical to every
     /// pre-#1634 caller.
     [[nodiscard]] std::optional<std::vector<StoredResponse>>
-    query(const std::string& instruction_id, const ResponseQuery& q = {},
-         const AggregateScope& scope = std::nullopt) const;
+    query(const std::string& instruction_id, const ResponseTierFilter& tier,
+          const ResponseQuery& q = {}, const AggregateScope& scope = std::nullopt) const;
     /// Byte-aware variant of `query()` for the two EXPORT routes (#4703). Same
     /// predicates, same resolve-then-scope push-down (ADR-0017 INV-3: the scope clause is
     /// in the WHERE before any cut), but the cut is made IN SQL so neither libpq's
@@ -287,26 +471,33 @@ public:
     ///   2. only rows whose PRECEDING cumulative size is still below the cap are joined
     ///      back to fetch the full columns (the first row is always kept, so a single row
     ///      larger than the cap still makes progress).
-    /// Export order is `timestamp DESC, id DESC` (the id tiebreak makes the cut
-    /// deterministic; `query()` orders by timestamp alone, so rows with equal timestamps can come
-    /// back in a different order from the list routes). `q.offset` is ignored. A
+    /// Export order is `timestamp DESC, id DESC` (the id tiebreak makes the cut deterministic),
+    /// or `id DESC` alone when `q.order_by_id` is set. `query()` orders by timestamp alone, so
+    /// rows with equal timestamps can come back in a different order from the list routes.
+    /// With `q.with_decision_facts` (and a non-empty `q.agent_id`) the same statement also computes
+    /// `BoundedResponses::facts` over all rows the WHERE admits, before the cut.
+    /// `q.offset` is ignored. A
     /// concurrent delete between the two steps is one statement, so the snapshot is
     /// consistent. Returns nullopt on store-degraded, exactly like `query()`.
     [[nodiscard]] std::optional<BoundedResponses>
-    query_bounded(const std::string& instruction_id, const ResponseQuery& q,
-                  const AggregateScope& scope, std::size_t max_payload_bytes) const;
+    query_bounded(const std::string& instruction_id, const ResponseTierFilter& tier,
+                  const ResponseQuery& q, const AggregateScope& scope,
+                  std::size_t max_payload_bytes) const;
     /// Exact-correlation lookup keyed on `execution_id` (PR 2). Empty
     /// `execution_id` is rejected (returns an engaged empty vector, NOT
     /// nullopt) — that sentinel is the legacy path; callers must fall back
     /// to `query()` if they support pre-PR-2 data. `scope`: see `query()`.
+    /// Order is `timestamp DESC, id DESC` (total); `q.continue_after` pages it by keyset.
     [[nodiscard]] std::optional<std::vector<StoredResponse>>
-    query_by_execution(const std::string& execution_id, const ResponseQuery& q = {},
+    query_by_execution(const std::string& execution_id, const ResponseTierFilter& tier,
+                       const ResponseQuery& q = {},
                        const AggregateScope& scope = std::nullopt) const;
     [[nodiscard]] std::optional<std::vector<StoredResponse>>
-    get_by_instruction(const std::string& instruction_id) const;
+    get_by_instruction(const std::string& instruction_id, const ResponseTierFilter& tier) const;
     [[nodiscard]] std::optional<std::vector<AggregationResult>>
-    aggregate(const std::string& instruction_id, const AggregationQuery& aq,
-             const ResponseQuery& filter = {}, const AggregateScope& scope = std::nullopt) const;
+    aggregate(const std::string& instruction_id, const ResponseTierFilter& tier,
+              const AggregationQuery& aq, const ResponseQuery& filter = {},
+              const AggregateScope& scope = std::nullopt) const;
     /// `aggregate()`'s own `group_by`/`op_column` allow-lists, exposed so a
     /// route handler can validate CLIENT-supplied values before calling in
     /// (#2691, Doomgoose finding #2) — an allow-list miss inside `aggregate()`
@@ -330,17 +521,18 @@ public:
     /// an errored read as "no agents to drop" → unrestricted (governance
     /// #1634 unhappy-path UP-2).
     [[nodiscard]] std::optional<std::vector<std::string>>
-    distinct_agent_ids(const std::string& instruction_id) const;
+    distinct_agent_ids(const std::string& instruction_id, const ResponseTierFilter& tier) const;
     /// `execution_id`-keyed twin of `distinct_agent_ids` (#1634), same
     /// nullopt-on-error / fail-closed contract — for callers (MCP
     /// `query_responses`'s execution_id path) that key their query by
     /// `execution_id` rather than `instruction_id`.
     [[nodiscard]] std::optional<std::vector<std::string>>
-    distinct_agent_ids_by_execution(const std::string& execution_id) const;
+    distinct_agent_ids_by_execution(const std::string& execution_id,
+                                    const ResponseTierFilter& tier) const;
     /// Total response count. Degrades to 0 (matches the pre-migration
     /// contract; not in the ADR-0039 optional-wrapped set — this is an
     /// operator-facing gauge, not a fan-out/authz decision input).
-    [[nodiscard]] std::size_t total_count() const;
+    [[nodiscard]] std::size_t total_count(const ResponseTierFilter& tier) const;
 
     // -- Faceted queries (for dashboard filtering at scale) --------------------
 
@@ -354,12 +546,12 @@ public:
     /// confined IN SQL (`agent_id = ANY(...)`) before it runs (ADR-0017
     /// INV-3), never post-filtered in C++.
     [[nodiscard]] std::optional<std::vector<FacetValue>>
-    facet_values(const std::string& instruction_id, int col_idx,
-                const std::optional<std::vector<std::string>>& agent_scope = std::nullopt) const;
+    facet_values(const std::string& instruction_id, const ResponseTierFilter& tier, int col_idx,
+                 const std::optional<std::vector<std::string>>& agent_scope = std::nullopt) const;
 
     /// Distinct agent IDs that have a matching facet value.
     [[nodiscard]] std::optional<std::vector<std::string>>
-    facet_agent_ids(const std::string& instruction_id,
+    facet_agent_ids(const std::string& instruction_id, const ResponseTierFilter& tier,
                     const std::vector<FacetFilter>& filters) const;
 
     /// Count of distinct agents matching facet filters. `nullopt` on a
@@ -378,24 +570,25 @@ public:
     /// confined IN SQL (`agent_id = ANY(...)`) before it runs (ADR-0017
     /// INV-3), never post-filtered in C++.
     [[nodiscard]] std::optional<int64_t>
-    facet_agent_count(const std::string& instruction_id,
+    facet_agent_count(const std::string& instruction_id, const ResponseTierFilter& tier,
                       const std::vector<FacetFilter>& filters,
                       const std::optional<std::vector<std::string>>& agent_scope = std::nullopt) const;
 
     /// Total result line count matching facet filters. Same
     /// degrade-distinguishable posture as facet_agent_count (#2691).
     [[nodiscard]] std::optional<int64_t>
-    facet_line_count(const std::string& instruction_id,
+    facet_line_count(const std::string& instruction_id, const ResponseTierFilter& tier,
                      const std::vector<FacetFilter>& filters) const;
 
     /// Load specific responses by their IDs (for two-phase filtered display).
     [[nodiscard]] std::optional<std::vector<StoredResponse>>
-    query_by_ids(const std::vector<int64_t>& response_ids) const;
+    query_by_ids(const std::vector<int64_t>& response_ids, const ResponseTierFilter& tier) const;
 
     /// Response IDs that match all given facet filters.
     [[nodiscard]] std::optional<std::vector<int64_t>>
-    facet_response_ids(const std::string& instruction_id, const std::vector<FacetFilter>& filters,
-                       int limit = 200, int offset = 0) const;
+    facet_response_ids(const std::string& instruction_id, const ResponseTierFilter& tier,
+                       const std::vector<FacetFilter>& filters, int limit = 200,
+                       int offset = 0) const;
 
     /// Clock-guarded retention sweep (#2496 `gc_sweep` shape — ADR-0038's
     /// port to this store, ADR-0039). Called from the server's maintenance
@@ -439,6 +632,14 @@ private:
     std::atomic<uint64_t> responses_reaped_{0};
     std::atomic<uint64_t> facets_predrained_{0};
     std::function<int64_t()> now_fn_; // test seam only; see ctor doc
+    // Rows per (instruction_id, agent_id) pair before store() refuses (#561). Callers pass >= 1
+    // (the flag's CLI::Range enforces it). No public accessor: the read tripwire freezes the
+    // public method list.
+    int max_rows_per_agent_;
+    // Bounds the cap-refusal WARN line per agent (the counter is unsampled). Keys are agent ids,
+    // so the key bound is kCapLogBudgetKeyBytes (the agent-id limit).
+    DenialAuditBudget cap_log_budget_{kDefaultAuditMaxRows, kDefaultAuditWindowMs, {},
+                                      kDefaultAuditMaxKeys, kCapLogBudgetKeyBytes};
 
     int64_t compute_ttl_epoch() const;
 };

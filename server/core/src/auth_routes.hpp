@@ -1,5 +1,8 @@
 #pragma once
 
+#include "pbkdf2_budget.hpp"
+#include <thread>
+#include <algorithm>
 #include <yuzu/server/auth.hpp>
 
 #include "analytics_event.hpp"
@@ -11,13 +14,16 @@
 #include "oidc_provider.hpp"
 #include "saml_provider.hpp"
 #include "rbac_store.hpp"
+#include "scoped_gate_outcome.hpp"
 #include "service_scope_policy.hpp" // authz::PermPair — the test-override seam's element type
+#include "stream_revalidate.hpp"    // stream_revalidate::ScopeTarget (#7815)
 #include "tag_store.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -26,9 +32,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -43,10 +52,13 @@ namespace detail {
 /// is a flat "k=v;k=v" string parsed by SIEM tooling and rendered on the
 /// dashboard audit log; an unsanitised value could inject `;`/`=` to forge
 /// additional fields, or `\r`/`\n`/other control bytes to inject fake log
-/// lines or corrupt terminal/log-viewer rendering. Replaces `;`, `=`, `\r`,
-/// `\n`, and any control byte (incl. DEL) with `_`, then truncates to 128
-/// bytes — backing up to a UTF-8 code-point boundary so a multi-byte value
-/// never ends mid-sequence. Dependency-free by design. Exposed in
+/// lines or corrupt terminal/log-viewer rendering. First folds the value
+/// through `yuzu::log_key_token` (C0 controls, DEL, well-formed C1 U+0080-U+009F,
+/// U+2028 and U+2029 become `_`; input over 256 bytes is shortened there), then
+/// replaces `;`, `=`, `\r`, `\n` and any remaining control byte with `_`, then
+/// truncates to 128 bytes — backing up to a UTF-8 code-point boundary so a
+/// multi-byte value never ends mid-sequence. Depends only on the header-only
+/// `log_token.hpp`. Exposed in
 /// `yuzu::server::detail` (mirrors the rest_a4_envelope.hpp pattern) so unit
 /// tests can call it directly.
 ///
@@ -58,6 +70,14 @@ namespace detail {
 /// is later rendered. Never rely on this function alone to make a value
 /// HTML-safe.
 std::string sanitize_detail_value(std::string_view v);
+
+/// Neutralise a SamlProvider::validate_response error for the log line AND the
+/// `auth.saml_login_failed` audit detail / event (F72, CWE-117). The text embeds values read
+/// from the posted XML (the unsigned samlp:StatusCode/@Value, the Assertion ID), and an XML
+/// character reference such as `&#10;` decodes to a real line feed. Folds CR/LF/C0/C1 and the
+/// Unicode line separators (yuzu::log_key_token, which also caps the length), then the
+/// audit-detail delimiters (sanitize_detail_value).
+std::string neutralise_saml_error(std::string_view err);
 
 } // namespace detail
 
@@ -127,6 +147,9 @@ enum class PasswordCheckOutcome : std::uint8_t {
     /// rejection would be an UNcounted attempt — a free guess while the store
     /// is degraded (Hermes p2 MEDIUM).
     kStoreUnavailable,
+    /// WP03 perf-F1: the process-wide PBKDF2 concurrency budget was full, so no hash ran and
+    /// nothing was counted. Answer 429 + Retry-After (uniform: reveals nothing about the name).
+    kBusy,
     /// #5342 Gate 7 (sec-3): the password could not be VERIFIED at all — an
     /// AuthDB read failed (`VerifyFailure::kStoreUnavailable`) or the stored
     /// credential changed mid-verify (`kCredentialChanged`, a concurrent
@@ -156,8 +179,8 @@ struct PasswordCheckOptions {
     /// break-glass exemption — see `POST /login`). The attempt is still
     /// verified; a failure is still the caller's to audit.
     bool lockout_exempt{false};
-    /// Runs AFTER the lockout pre-check and BEFORE PBKDF2, inside the
-    /// per-username stripe. Return false to refuse (having written the
+    /// Runs FIRST: before any stripe, PBKDF2 slot or lockout pre-check.
+    /// Return false to refuse (having written the
     /// response) → `kGateRejected`. `/login` uses this for its sso-only gate.
     std::function<bool()> pre_verify_gate;
     /// Runs on a bad credential BEFORE the lockout accounting, so a route's
@@ -178,14 +201,121 @@ struct PasswordCheckOptions {
 using PasswordVerifyFn = std::function<PasswordCheckResult(
     const std::string& username, const std::string& password, const httplib::Request& req)>;
 
-/// Verdict of `AuthRoutes::sso_only_local_password_gate` (#5342 Gate 7, C8):
+/// State of `AuthRoutes::sso_only_local_password_gate` (#5342 Gate 7, C8):
 /// may a LOCAL password be evaluated for this username right now?
 enum class SsoOnlyLocalGate : std::uint8_t {
     kOpen,            ///< not in `--auth-mode=sso-only`: local passwords are live
-    kBreakGlassArmed, ///< sso-only, but this is the configured break-glass account AND
-                      ///< it is currently armed — the one local password that is live
-    kRefused,         ///< sso-only and not an armed break-glass account (or the arm
-                      ///< state could not be read — fail CLOSED): never evaluate PBKDF2
+    kBreakGlassArmed, ///< sso-only, this is the configured break-glass account AND a database
+                      ///< read at most kArmSnapshotMaxAge old says it is armed
+    kRefused,         ///< a DEFINITIVE answer: not the break-glass name, or the arm state was read
+                      ///< and the account is not armed, or its window has ended
+    kTransient,       ///< the arm state could NOT be established (a refresh in flight with an old
+                      ///< cache, a failed read, an armed read that is too old). Never an admission
+                      ///< on its own: every caller refuses, except the MFA step's second re-check
+                      ///< under its bounded rule
+};
+
+/// Why the gate answered `kRefused`.
+enum class SsoOnlyRefusedWhy : std::uint8_t { kNotBreakGlass, kDisarmed, kWindowEnded };
+
+/// Why the gate answered `kTransient`.
+enum class SsoOnlyTransientCause : std::uint8_t { kNone, kRefreshBusy, kReadFailed, kStaleRead };
+
+/// What `AuthRoutes::sso_only_local_password_gate` returns. It has NO comparison operator and NO
+/// conversion to `SsoOnlyLocalGate` on purpose (the assertion below): a caller must name the
+/// states it admits, so `gate(...) != kRefused`, which would admit `kTransient`, does not compile.
+struct SsoOnlyGateResult {
+    SsoOnlyLocalGate state{SsoOnlyLocalGate::kRefused};
+    SsoOnlyRefusedWhy why{SsoOnlyRefusedWhy::kNotBreakGlass};         ///< kRefused only
+    SsoOnlyTransientCause cause{SsoOnlyTransientCause::kNone};        ///< kTransient only
+    /// kBreakGlassArmed: the `armed_until` text of the arm window this answer is about.
+    /// kTransient: the id of the last DEFINITIVE armed read on this server ("" when none).
+    std::string arm_id;
+    std::chrono::steady_clock::time_point deadline{}; ///< kBreakGlassArmed: local end of the window
+    /// kBreakGlassArmed: when the database read behind this answer STARTED (the snapshot it saw is
+    /// at or after this instant).
+    std::chrono::steady_clock::time_point read_at{};
+    /// kBreakGlassArmed from the cached (single-flight) mode: the WALL time when that same read
+    /// STARTED. The MFA step's second check measures wall time from it, so a host suspend between
+    /// the read and the first check is seen too. Not set by the second check's own read.
+    std::chrono::system_clock::time_point read_wall_at{};
+    /// The newest "not armed" time this server holds (unset when there was none): an own read
+    /// records when it ENDED, a shared refresh when it STARTED, and the time never moves back
+    /// (only the test seam `reset_break_glass_arm_cache_for_test` clears it).
+    std::optional<std::chrono::steady_clock::time_point> last_not_armed_at;
+
+    /// The ONE admit set for "evaluate a local password": open mode or an armed break-glass
+    /// account. `kRefused` and `kTransient` are both refusals.
+    [[nodiscard]] bool admits_password_evaluation() const noexcept {
+        return state == SsoOnlyLocalGate::kOpen || state == SsoOnlyLocalGate::kBreakGlassArmed;
+    }
+};
+// (Concepts, because a requires-expression outside a template is ill-formed when it fails.)
+template <class A, class B>
+concept SsoGateEqComparable = requires(const A& a, const B& b) { a == b; };
+template <class A, class B>
+concept SsoGateNeComparable = requires(const A& a, const B& b) { a != b; };
+static_assert(!SsoGateEqComparable<SsoOnlyGateResult, SsoOnlyLocalGate> &&
+              !SsoGateNeComparable<SsoOnlyGateResult, SsoOnlyLocalGate> &&
+              !SsoGateEqComparable<SsoOnlyLocalGate, SsoOnlyGateResult> &&
+              !SsoGateNeComparable<SsoOnlyLocalGate, SsoOnlyGateResult> &&
+              !std::is_convertible_v<SsoOnlyGateResult, SsoOnlyLocalGate> &&
+              !std::is_constructible_v<SsoOnlyLocalGate, SsoOnlyGateResult>,
+              "SsoOnlyGateResult must not compare with or convert to SsoOnlyLocalGate");
+
+/// How `AuthRoutes::sso_only_local_password_gate` obtains the break-glass arm state.
+enum class SsoOnlyArmRead : std::uint8_t {
+    kCachedSingleFlight, ///< the shared 1 s cache, refreshed by one request at a time
+    kOwnFreshRead,       ///< this call reads the database itself: no cache, no single flight.
+                         ///< ONLY the MFA step's second re-check uses it (it is reached only
+                         ///< after a code was verified, so it cannot be driven by a flood)
+};
+
+/// One break-glass arm-state read, as the gate consumes it (test seam shape; production fills it
+/// from `AuthDB::break_glass_status`). `ok == false` is a failed read.
+struct BreakGlassArmRead {
+    bool ok{true};
+    bool armed{false};
+    std::string armed_until;
+    std::int64_t remaining_ms{0};
+};
+
+/// Whether a probe may withhold this caller's denial rows. Only an interactive cookie session
+/// qualifies (local, OIDC or SAML sign-in); an API/MCP/engine token or an engine principal that
+/// reaches a panel URL is anomalous and keeps the auditing behaviour, so a revoked or
+/// low-tier machine credential probing the Dashboard still leaves its row (PR #5859 review).
+[[nodiscard]] inline bool denial_row_may_be_withheld(const auth::Session& s) noexcept {
+    if (s.is_engine())
+        return false;
+    return s.auth_source == "local" || s.auth_source == "oidc" || s.auth_source == "saml";
+}
+
+/// What `AuthRoutes::stream_authority` answers for a held-open stream's recheck: whether the
+/// stream's credential still authenticates as the stream's principal, and, only when it does,
+/// what the fleet-read gate admits for that caller right now.
+///
+/// `scope` is meaningful only when `credential` is `kValid` or `kValidStale`. In every other
+/// case it carries a failure (`Unauthenticated` for a revoked credential, `Degraded` for an
+/// unreadable store or an answer nobody interpreted), so a consumer that forgets to look at
+/// `credential` first still fails closed. `scope` holds the same `VisibleSet` a request would
+/// have received from `require_fleet_read` (`nullopt` unfiltered, a present set a filter, a
+/// present empty set deny-all), never a `ListAuthority`.
+struct StreamAuthority {
+    auth::CredentialCheck credential = auth::CredentialCheck::kIndeterminate;
+    std::expected<authz::VisibleSet, authz::GateFailure> scope =
+        std::unexpected(authz::GateFailure::Degraded);
+    /// How long ago the database confirmed a session-cookie verdict (`validate_session`); zero
+    /// for a token. A cookie verdict older than `kSessionConfirmationFreshness` is `kValidStale`.
+    std::chrono::milliseconds confirmation_age{0};
+    /// `scope` holds a narrowed admit composed while the RBAC enforcement view was stale, so it may
+    /// be narrower than a fresh answer only because of that. The watch takes it as confirmation
+    /// only when it equals the attach-time scope, and otherwise does not act on it.
+    bool narrowed_on_stale_view = false;
+    /// Which credential answered (`stream_attach::credential_id`); empty when no session was read.
+    std::string credential_id{};
+    /// Engaged when a session cookie on the request could not be read, with the age of the
+    /// database confirmation behind that: another credential may then be answering for it.
+    std::optional<std::chrono::milliseconds> unread_cookie_age{};
 };
 
 /// Extracted auth helpers and route handlers (Phase 2 of god-object decomposition).
@@ -206,6 +336,70 @@ public:
                std::unique_ptr<oidc::OidcProvider>& oidc_provider,
                saml::SamlProvider* saml_provider = nullptr);
 
+    /// Size the process-wide PBKDF2 concurrency budget (server.cpp: a quarter of the httplib
+    /// worker pool, floor 8, never above half the pool). Default is hardware_concurrency/4, at
+    /// least 4 (the budget's own minimum).
+    void set_pbkdf2_cap(int cap) { pbkdf2_budget_.set_cap(cap); }
+    Pbkdf2Budget& pbkdf2_budget() { return pbkdf2_budget_; }
+    /// Requests now waiting for a per-username login stripe (a gauge source; bounded by
+    /// `kLoginStripeWait` each).
+    int stripe_waiters() const { return stripe_waiters_.load(std::memory_order_relaxed); }
+    /// Cap on requests that may wait for a username stripe at once (server.cpp: max(2, pool/8)).
+    void set_stripe_waiter_cap(int cap) {
+        stripe_waiter_cap_.store(cap < 1 ? 1 : cap, std::memory_order_relaxed);
+    }
+    /// Test seam: forget the cached break-glass arm state (a test that arms or disarms through
+    /// the database wants the next gate call to read it).
+    void reset_break_glass_arm_cache_for_test() {
+        std::lock_guard lk(bg_arm_mu_);
+        bg_arm_valid_ = false;
+        bg_arm_id_.clear();
+        bg_last_armed_id_.clear();
+        bg_last_not_armed_at_.reset();
+    }
+    /// Test seam: replace the ONE database read inside the gate's refresh. The hook returns the
+    /// read's result (`ok == false` is a failed read) and may block. Set it before any thread
+    /// calls the gate, or from the request thread itself; never set in production.
+    void set_break_glass_status_hook_for_test(std::function<BreakGlassArmRead()> fn) {
+        std::lock_guard lk(bg_arm_mu_);
+        bg_arm_read_hook_for_test_ = std::move(fn);
+    }
+    /// Test seam: run `fn` on the calling thread after the gate found its cache too old and
+    /// released the cache mutex, and BEFORE it tries to take the refresh. It lets a test put
+    /// another request's whole refresh inside that gap, which no ordinary scheduling can do
+    /// reliably. Same rules as the read hook; never set in production.
+    void set_break_glass_after_cache_miss_hook_for_test(std::function<void()> fn) {
+        std::lock_guard lk(bg_arm_mu_);
+        bg_arm_after_cache_miss_hook_for_test_ = std::move(fn);
+    }
+    /// Test seam: freeze the clock the arm gate and the MFA step's re-checks read, at `ms` after
+    /// the steady-clock epoch, and move it by hand. Atomic, so a test may advance it while request
+    /// threads run. Never set in production (a negative value means the real clock). Move it
+    /// FORWARD only, or call `reset_break_glass_arm_cache_for_test()` first: the "not armed" time
+    /// never moves back, so a clock set behind it refuses every armed read.
+    void set_arm_clock_for_test(std::int64_t ms) { arm_clock_test_ms_.store(ms); }
+    void advance_arm_clock_for_test(std::int64_t ms) { arm_clock_test_ms_.fetch_add(ms); }
+    /// Test seam: freeze the WALL clock the MFA step's second re-check reads (see
+    /// `arm_wall_clock_now`) at `ms` after the system-clock epoch (a value of 0 or more; a
+    /// negative value means the real clock), and move it by hand. Never set in production.
+    void set_arm_wall_clock_for_test(std::int64_t ms) { arm_wall_clock_test_ms_.store(ms); }
+    /// Moves a FROZEN wall clock; a no-op while the wall clock is the real one, so it cannot
+    /// freeze it by accident.
+    void advance_arm_wall_clock_for_test(std::int64_t ms) {
+        auto t = arm_wall_clock_test_ms_.load();
+        while (t >= 0 && !arm_wall_clock_test_ms_.compare_exchange_weak(t, t + ms)) {
+        }
+    }
+    /// Test seams: the stripe a name maps to (so a test can hold it) and its index.
+    std::size_t login_stripe_index_for_test(const std::string& username) const {
+        return login_stripe_index(username);
+    }
+    std::timed_mutex& login_lock_for_test(const std::string& username) {
+        return login_lock_for(username);
+    }
+    /// How long a request may wait for its username's stripe before answering 429.
+    static constexpr std::chrono::milliseconds kLoginStripeWait{150};
+
     // -- Auth helpers (called by server.cpp to create callbacks for other modules) --
 
     /// Validate session cookie, Bearer token, or X-Yuzu-Token header.
@@ -218,6 +412,11 @@ public:
     /// provenance (e.g. `created_by`, audit event annotation) on a code path
     /// that has already cleared its authorization gate via require_auth or
     /// require_permission and just needs to know who's calling.
+    ///
+    /// One credential per request: the first resolution that succeeds in a request scope pins its
+    /// credential, and a later one that lands on any other credential (of the same user or
+    /// another) returns nullopt, the caller's ordinary "no session" answer
+    /// (`request_credential_pin.hpp`).
     std::optional<auth::Session> resolve_session(const httplib::Request& req);
 
     /// Re-validate the credential on a HELD-OPEN stream (MCP `GET /mcp/v1/`),
@@ -241,9 +440,56 @@ public:
     /// stream keeps its cookie session alive. The absolute session lifetime still
     /// terminates it. MCP clients authenticate with API tokens in practice; if the
     /// inactivity semantics matter for a future browser-side MCP client, the fix is
-    /// a non-touching `peek_session` on AuthManager.
+    /// a non-touching `peek_session` on AuthManager. (That mode now exists as
+    /// `SessionTouch::kNone` on `AuthManager::validate_session`; `stream_authority` uses it for the
+    /// SSE execution streams, and this entry point does not yet.)
+    ///
+    /// `mode` has no default. `kCached` is the stream pump's question (the token and engine
+    /// liveness caches may answer). `kAuthoritative` is the workflow run's per-step question:
+    /// the API-token row (a human, MCP or engine token alike) and an engine token's backing
+    /// principal are read from Postgres, so a revoke committed on any replica before the read is
+    /// seen. It costs one indexed `api_tokens` read per call, plus one `engine_principals` read
+    /// for an engine token. A cookie session is adjudicated the same way in both modes
+    /// (`AuthManager::validate_session`: the durable generation, polled at most once per second,
+    /// and trusted for up to 30 s while that poll is failing).
     auth::CredentialCheck revalidate_stream(const httplib::Request& req,
-                                            const std::string& expected_principal);
+                                            const std::string& expected_principal,
+                                            auth::CredentialReadMode mode);
+
+    /// A held-open SSE execution stream's per-tick authority recheck (#7815): the credential
+    /// verdict AND the fleet-read scope a fresh request carrying `req`'s headers would receive on
+    /// `securable_type:operation`. Unlike a request it slides no idle window and writes no audit
+    /// row; the gate's own log lines and counters still run. With RBAC enforcement off and a view
+    /// this replica cannot refresh, a `Forbidden` reads as a Degraded scope and a narrowed admit is
+    /// marked `narrowed_on_stale_view`.
+    ///
+    /// Always `kAuthoritative` (the token row and an engine token's backing principal are read
+    /// from Postgres, never a cache). The credential walk is the one `revalidate_stream` runs
+    /// (cookie, then Bearer, then X-Yuzu-Token), with two differences: a cookie session is read
+    /// with `SessionTouch::kNone`, so the recheck never slides the session's idle window, and the
+    /// session the walk resolved is handed to the UNCHANGED `require_fleet_read` through the
+    /// file-local probe scope, so the scope is decided by the gate's own code (service scope,
+    /// management groups, tag store, topology floor, JIT elevation, RBAC toggle) and cannot drift
+    /// from it. The gate's response goes to a scratch object; the gate writes NO audit row, for
+    /// any caller class (the stream's close row names the attach-time principal instead).
+    ///
+    /// `expected_principal` is the principal the stream was admitted for; a credential that now
+    /// resolves to anyone else is `kRevoked`. `req` must be the stream's own copy of the original
+    /// request. Never throws: an exception is reported as an unreadable store.
+    [[nodiscard]] StreamAuthority stream_authority(const httplib::Request& req,
+                                                   const std::string& expected_principal,
+                                                   const std::string& securable_type,
+                                                   const std::string& operation);
+
+    /// `stream_authority` for several pairs on ONE credential read: one answer per target, in
+    /// order, all carrying the same credential verdict and confirmation age. `stop` (empty =
+    /// never) is asked before every pair but the first; a pair not read keeps a Degraded scope.
+    /// A gate read that throws leaves that pair's scope Degraded and the verdict as read. Never
+    /// throws except on allocating the result vector.
+    [[nodiscard]] std::vector<StreamAuthority>
+    stream_authorities(const httplib::Request& req, const std::string& expected_principal,
+                       std::span<const stream_revalidate::ScopeTarget> targets,
+                       const std::function<bool()>& stop);
 
     /// Calls require_auth, then checks session.role == admin.
     /// Returns true if admin; sets 403 and returns false otherwise.
@@ -252,6 +498,130 @@ public:
     /// RBAC-aware permission check. Falls back to legacy admin/user check if RBAC is disabled.
     bool require_permission(const httplib::Request& req, httplib::Response& res,
                             const std::string& securable_type, const std::string& operation);
+
+    /// Whether the caller holds `securable_type:operation`, for deciding what to DRAW. It runs
+    /// `require_permission`'s own decision path (elevation, engine principals, MCP tier,
+    /// service scope, RBAC, legacy role), so the answer cannot drift from the gate's, but it
+    /// writes no response, and no `auth.permission_required` denial row for an interactive cookie
+    /// session (`denial_row_may_be_withheld`): nobody attempted anything, and a page that
+    /// refreshes every few seconds would otherwise fill the audit log with denials. A token or
+    /// engine caller keeps its row (it is `probe_permission` with the response discarded). NEVER
+    /// a gate: an action must still pass `require_permission` (or a scoped variant) on the
+    /// request that performs it. (#5792 asks for this on the shared auth seam; callers that
+    /// still probe with the loud gate are listed there and in #5830.)
+    [[nodiscard]] bool has_permission(const httplib::Request& req,
+                                      const std::string& securable_type,
+                                      const std::string& operation);
+
+    /// `require_admin`'s own decision with the `auth.admin_required` denial row withheld for an
+    /// interactive cookie session (`denial_row_may_be_withheld`); a token or engine caller keeps
+    /// it. For a page whose panels auto-load, where a non-administrator opening the page is not
+    /// an attempt to administer anything. `res` receives the gate's 401/403. NEVER a gate for an
+    /// action route, which must keep the loud `require_admin`.
+    [[nodiscard]] bool probe_admin(const httplib::Request& req, httplib::Response& res);
+
+    /// `has_permission` with the gate's own response kept: `res` receives the 401/403/503 that
+    /// `require_permission` would write, so a caller can tell "denied" from "store unavailable".
+    /// The denial row is withheld for an interactive cookie session only
+    /// (`denial_row_may_be_withheld`); a token or engine caller keeps it. The decision is the
+    /// gate's own, so a route that binds this instead of `require_permission` accepts that a
+    /// refused cookie session leaves no `auth.permission_required` row. The Dashboard panels
+    /// do, by decision; an action route must not.
+    [[nodiscard]] bool probe_permission(const httplib::Request& req, httplib::Response& res,
+                                        const std::string& securable_type,
+                                        const std::string& operation);
+
+    /// `probe_permission` with ONE difference: an RBAC read that could not be completed (store not
+    /// open, circuit breaker open, pool acquire timeout, a failed role or permission query) is
+    /// answered with a retryable 503 (`retry_after_ms`, no `permission` field) instead of the
+    /// fail-closed 403 that `require_permission` gives every route (ADR-0041). Same decision path
+    /// otherwise (elevation, engine principals, MCP tier, service scope, RBAC, legacy floor), same
+    /// `AuditProbeScope`. NOT a parallel evaluator and NOT a gate: it exists for the consumers
+    /// whose correctness depends on telling "could not determine" from "definitively denied": the
+    /// Forensics-tier resolver (`resolve_forensics_visible`), where a collapsed answer would
+    /// silently serve a 200 with the Forensics rows missing, and the collection settings authority
+    /// (`global_authority` in `software_collection_settings_routes.cpp`), which writes its own
+    /// audited refusal and re-checks the write grant behind its `requested` audit row, where a
+    /// collapsed answer would record an RBAC outage as a refused or withdrawn grant instead of
+    /// answering 503. A new caller needs the same justification;
+    /// do not switch `require_permission` itself (about a hundred routes document the 403).
+    [[nodiscard]] bool probe_permission_unavailable_aware(const httplib::Request& req,
+                                                          httplib::Response& res,
+                                                          const std::string& securable_type,
+                                                          const std::string& operation);
+
+    /// The answer of `probe_permission_for_read_tier`: the credential holds the pair, is refused
+    /// it, or the decision could not be made (an RBAC read that failed, or the probe's own session
+    /// lookup found no session; the caller answers 503).
+    enum class TierProbe : std::uint8_t { kAllowed, kDenied, kUnavailable };
+
+    /// Whether the CALLER'S CURRENT CREDENTIAL passes `securable_type:operation`, for choosing the
+    /// approval read tier (`approval_read_tier.hpp`, #4654) and for deciding whether the approval
+    /// reads fall to OWNER ADMISSION (`approval_read_admission.hpp`, R8) and for nothing else. It is
+    /// `probe_permission_unavailable_aware`'s decision path (`require_permission_impl` with
+    /// `RbacDegradeMapping::UnavailableAs503`) with the response discarded: a 503 is `kUnavailable`,
+    /// and so is a 401 (the probe's own session lookup, a second one after the route's, found no
+    /// session: a SessionStore degrade, or a session or token that expired mid-request; every
+    /// caller has already authenticated, so this is "could not confirm", never "lacks the
+    /// permission", #4654 adb-1). A 403 (the MCP tier belt, service-scope default-deny, a
+    /// definitive RBAC refusal) is `kDenied`.
+    /// Because it runs the evaluator, a readonly or operator MCP token is `kDenied` for
+    /// `Approval:Approve` even when its owner holds the grant.
+    ///
+    /// NOT a gate: never use it to admit a request or an action. The route must still pass its own
+    /// gate; this only decides how much of a row a permitted reader sees. The one place it leads to
+    /// an admission is `admit_approval_read`, where a definitive `kDenied` for `Approval:Read` lets
+    /// a non-empty-username, non-service-scoped, non-engine session read only its OWN tickets;
+    /// `kUnavailable` never admits anyone.
+    ///
+    /// It writes NO audit row of any kind, for EVERY credential class (cookie, API token, MCP
+    /// token, engine). This is a deliberate exception to the PR #5859 stance that a token or engine
+    /// caller keeps its probe denial row (`denial_row_may_be_withheld`, and `probe_permission`
+    /// above, which still keeps it): #4654 owner ruling R6, 2026-12-12. A tier answer is a
+    /// projection choice, not an access attempt, so a refusal here is not a refused attempt and a
+    /// row per list view would bury the real denials. The read itself is audited by the route, with
+    /// the tier recorded.
+    [[nodiscard]] TierProbe probe_permission_for_read_tier(const httplib::Request& req,
+                                                           const std::string& securable_type,
+                                                           const std::string& operation);
+
+    /// `require_list_read` for a resource that is NOT agent-scoped (plugin configuration): the same
+    /// decision (ADR-0017 admit-then-filter, elevation, engine principals, MCP tier, service
+    /// scope, RBAC, legacy), except that a management-group-CONFINED admission is refused here as
+    /// a denial: 403, `auth.permission_required` row, `admitted=false`. Such a grant has no
+    /// per-agent filter to apply, and serving the list unfiltered would widen a device-scoped
+    /// grant to fleet-wide platform configuration. The refusal is audited HERE, at the one place
+    /// that knows it is a denial: `require_list_read` rightly writes nothing for an admission,
+    /// so a route that refused the scope itself would leave the denial off the record. Sole gate
+    /// for its route; never stack it with `require_permission` or `probe_permission` for the same
+    /// securable.
+    [[nodiscard]] ListReadGate require_global_list_read(const httplib::Request& req,
+                                                        httplib::Response& res,
+                                                        const std::string& securable_type,
+                                                        const std::string& operation);
+
+    /// `require_global_list_read` with the `auth.permission_required` denial row withheld for an
+    /// interactive cookie session only (`denial_row_may_be_withheld`); a token or engine caller
+    /// keeps it. For a page fragment that loads by itself and decides what to DRAW from the same
+    /// list authority its REST and MCP twins use. `res` is meant to be a scratch response: a 503
+    /// there is an unavailable authorization store (engine principals), any other refusal a denial.
+    [[nodiscard]] ListReadGate probe_global_list_read(const httplib::Request& req,
+                                                      httplib::Response& res,
+                                                      const std::string& securable_type,
+                                                      const std::string& operation);
+
+    /// `has_permission`'s twin for the fleet-read gate: `require_fleet_read`'s own decision path
+    /// (so the verdict and the scope cannot drift from the gate's), with its
+    /// `auth.fleet_read_required` denial rows withheld. For a page that decides what to DRAW from
+    /// the caller's scope. The decision is the gate's own; the row is withheld for an interactive
+    /// cookie session only (`denial_row_may_be_withheld`), and a caller that uses this instead of
+    /// the loud gate accepts that a refused cookie session leaves no `auth.fleet_read_required`
+    /// row. Store-outage rows on this path are withheld too (the 503 and the
+    /// `yuzu_server_rbac_read_degrade_total` counter remain).
+    /// `res` receives the gate's 401/403/503 and is meant to be a scratch response.
+    [[nodiscard]] std::expected<authz::ListAuthority, authz::GateFailure>
+    probe_fleet_read(const httplib::Request& req, httplib::Response& res,
+                     const std::string& securable_type, const std::string& operation);
 
     /// The MCP tier/approval belt (#5047) — extracted verbatim from
     /// `require_permission`'s `mcp_tier` branch so a route that has its OWN
@@ -298,8 +668,9 @@ public:
 
     /// The SOLE production factory for a gate-less-route `TierPolicyFn` (#5047
     /// governance fix round). Returns a callable that invokes
-    /// `require_tier_policy(..., /*actionable_permission=*/false)` — both
-    /// `server.cpp` wiring sites (REST + dashboard fragments) call this
+    /// `require_tier_policy(..., /*actionable_permission=*/false)` — every
+    /// `server.cpp` wiring site (result-set REST + dashboard fragments, and the
+    /// /crypto dashboard layout routes) calls this
     /// SAME function rather than each writing its own near-identical
     /// lambda, so there is exactly one place a future reviewer needs to
     /// check for clause-5 compliance, and a unit test can exercise the
@@ -309,9 +680,40 @@ public:
     TierPolicyFn gateless_tier_policy_fn();
 
     /// Scoped RBAC-aware permission check for device-specific operations.
+    ///
+    /// This is the `== ScopedGateOutcome::Admitted` wrapper over
+    /// `require_scoped_permission_outcome`, which holds the ONE body of the gate. A caller that
+    /// only needs admit-or-refuse keeps this Boolean path.
     bool require_scoped_permission(const httplib::Request& req, httplib::Response& res,
                                    const std::string& securable_type, const std::string& operation,
                                    const std::string& agent_id);
+
+    /// The ONE body of the per-device scoped gate: the same checks, statuses, bodies, audit rows
+    /// and metrics as always, returning the refusal class instead of a bool. Never add a second
+    /// body or a second admitting value; `require_scoped_permission` is this function compared
+    /// with `ScopedGateOutcome::Admitted`. A caller that must tell "denied" from "an
+    /// authorization read failed" (the Echo purge surfaces) uses this accessor and admits only on
+    /// `== Admitted`.
+    [[nodiscard]] ScopedGateOutcome
+    require_scoped_permission_outcome(const httplib::Request& req, httplib::Response& res,
+                                      const std::string& securable_type,
+                                      const std::string& operation, const std::string& agent_id);
+
+    /// The ITServiceOwner CEILING over ONE (securable, operation) pair, for a caller that decides
+    /// the pair itself rather than through a gate: the per-device live read, whose per-kind pair is
+    /// dispatched as the MINTER (the dispatch chokepoint never sees the token's scope). A session
+    /// that is not service-scoped is `Admitted` (no ceiling applies; the caller's own grants decide).
+    /// Otherwise it runs `authz::service_ceiling_check`: `Admit` is `Admitted`; a definitive `Deny`
+    /// is `Denied`; a failed read, or a null RBAC store, is `Unavailable` (fail CLOSED, never an
+    /// admit). With `write_response` a refusal writes the response and the audit row: `Denied` a 403
+    /// A4 body with `reason` `dispatch_denied` and no `.permission` (routed-concern clause 5),
+    /// `Unavailable` the shared retryable 503 of `respond_ceiling_degraded`. Without it nothing is
+    /// written (a pair whose refusal only omits optional data). Extend, never fork: this is the one
+    /// reader of the ceiling for a pair a route dispatches.
+    [[nodiscard]] ScopedGateOutcome
+    service_ceiling_pair(const httplib::Request& req, httplib::Response& res,
+                         const auth::Session& session, const std::string& securable_type,
+                         const std::string& operation, bool write_response);
 
     /// The transport-layer ADR-0017 admit-then-filter list-read gate — the
     /// SOLE authorization gate for a list/fan-out route reading per-agent
@@ -402,11 +804,14 @@ public:
     /// each axis's own infrastructure-unavailable case landing on
     /// `GateFailure::Degraded` (503, retryable): a null/not-open RBAC store
     /// on the management axis, and a null or query-failed tag store on the
-    /// service axis. Only a genuine `ListReadDecision::DenyAll` — real "no
-    /// grant," or an in-query store error surfacing through it, the one
-    /// residual weakening of `authorize_list_read`'s own promise this gate
-    /// does not add a discriminator for (implementation plan §2c) — lands on
-    /// `GateFailure::Forbidden` (403).
+    /// service axis. A read that fails INSIDE `authorize_list_read` (the
+    /// global-grant, permission-group or subtree read: `read_failed`) is
+    /// `GateFailure::Degraded` (503) too. Only a genuine
+    /// `ListReadDecision::DenyAll` (real "no grant") lands on
+    /// `GateFailure::Forbidden` (403), as does the engine-entry refusal of a
+    /// service-scoped engine session (also 403, no `.permission`); an admit that
+    /// would have been unrestricted for a service-scoped session is
+    /// `GateFailure::InvariantViolated` (500, not retryable).
     ///
     /// SELF-SUFFICIENT for the RBAC/management-group authority decision — do
     /// NOT additionally gate the same `(securable_type, operation)` on
@@ -459,10 +864,11 @@ public:
     /// here: `rbac_enforcement_in_effect()` (`rbac_store.cpp:1608`) returns
     /// `true` for a non-null-but-not-open store, routing both siblings INTO
     /// their RBAC-enforced branch, where `check_permission`/`authorize_list_
-    /// read` fail on the dead handle and 403 (fail CLOSED, matching this
-    /// gate's posture) — the only divergence here is STATUS-CODE
-    /// GRANULARITY: a permanent-looking 403 indistinguishable from "no
-    /// grant" in the siblings vs this gate's correct retryable 503. (c) a
+    /// read` fail on the dead handle (fail CLOSED, matching this gate's
+    /// posture) — the only divergence here is STATUS-CODE GRANULARITY: the
+    /// siblings that do not read `read_failed` answer a permanent-looking 403
+    /// indistinguishable from "no grant", this gate and `require_list_read`
+    /// the correct retryable 503. (c) a
     /// null OR not-open `mgmt_group_store_` — NEITHER sibling distinguishes
     /// null from not-open for this store the way (a)/(b) do for
     /// `rbac_store_`; both already fail CLOSED via `RbacStore::resolve_perm_
@@ -521,7 +927,8 @@ public:
     /// (documented Breaking change).
     [[nodiscard]] std::expected<authz::ListAuthority, authz::GateFailure>
     require_fleet_read(const httplib::Request& req, httplib::Response& res,
-                       const std::string& securable_type, const std::string& operation);
+                       const std::string& securable_type, const std::string& operation,
+                       std::optional<auth::Session>* admitted_session = nullptr);
 
     /// The single-agent confinement gate: does `agent_id` carry the
     /// `service` tag matching this session's `token_scope_service`?
@@ -573,7 +980,8 @@ public:
     ///    `get_user_role`. Consults `engine_principal_store_` — a missing/
     ///    revoked or unreachable-store outcome returns `nullopt` (fail-closed;
     ///    no session), as does a null `engine_principal_store_` (not yet wired).
-    std::optional<auth::Session> synthesize_token_session(const ApiToken& api_token);
+    std::optional<auth::Session> synthesize_token_session(const ApiToken& api_token,
+                                                          bool count_role_cap = true);
 
     /// Inject the engine-principal auth-lookup store (nullable — a null
     /// pointer makes every engine-kind token fail closed with no session,
@@ -597,9 +1005,12 @@ public:
     /// The ONE lockout-accounted password check (#5342; extracted,
     /// behaviour-preserving, from `POST /login`'s lockout-critical section so
     /// the self-service current-password proof can never drift from it).
-    /// Under the per-username login stripe (`login_lock_for`, held only when lockout is
-    /// enabled): lockout pre-check (fail-OPEN on a read error, remembered so a
-    /// later success clears defensively) → `opts.pre_verify_gate` → the
+    /// Order: `opts.pre_verify_gate` FIRST (before any stripe, slot or gate); for the armed
+    /// break-glass account its non-blocking per-source lane slot (no stripe); otherwise,
+    /// under the per-username login stripe (`login_lock_for`, held only when lockout
+    /// accounting applies; waited for at most `kLoginStripeWait`, waiters capped): the PBKDF2
+    /// slot → lockout pre-check (fail-OPEN on a read error, remembered so a
+    /// later success clears defensively) → the
     /// over-max short-circuit (`password_policy.hpp`) → `verify_password` →
     /// on failure `opts.on_bad_credential` then `record_failed_login` (+ the
     /// threshold-crossing `auth.lockout.applied` audit/event/metric; a store
@@ -627,13 +1038,49 @@ public:
     /// The ONE "may a local password be evaluated for `username`" decision
     /// under `--auth-mode=sso-only` (#5342 Gate 7, C8 — extracted from POST
     /// /login's hardened-mode gate so the self-service password change cannot
-    /// drift from it). Reads the break-glass arm state from AuthDB and fails
-    /// CLOSED (`kRefused`) on a read error or with no AuthDB: unlike lockout,
-    /// this gate IS the credential path. Pure decision — writes no response,
-    /// metric, log or audit; each caller keeps its own (`/login` its generic
-    /// 401 + `yuzu_auth_local_disabled_total`; the password route its 403
-    /// `sso_only_local_disabled`).
-    [[nodiscard]] SsoOnlyLocalGate sso_only_local_password_gate(const std::string& username);
+    /// drift from it). Reads the break-glass arm state from AuthDB (cached, single flight) and
+    /// fails CLOSED: unlike lockout, this gate IS the credential path. A definitive "not armed"
+    /// is `kRefused`; an arm state that could not be established (a failed read, no AuthDB, a
+    /// refresh in flight with an old cache, an armed read that is too old) is `kTransient`, which
+    /// every caller treats as a refusal except the MFA step's second re-check under its bounded
+    /// rule. Writes no response and no audit row; it counts its transient answers in
+    /// `yuzu_auth_break_glass_arm_gate_total{result}` and logs a failed read. Each caller keeps
+    /// its own response (`/login` its generic 401 + `yuzu_auth_local_disabled_total`; the
+    /// password route its 403 `sso_only_local_disabled`).
+    /// With `kOwnFreshRead` the call reads the arm state itself and never answers from, or
+    /// writes "armed" into, the shared cache (see `break_glass_arm_own_read`).
+    [[nodiscard]] SsoOnlyGateResult
+    sso_only_local_password_gate(const std::string& username,
+                                 SsoOnlyArmRead read = SsoOnlyArmRead::kCachedSingleFlight);
+
+    /// The clock the arm gate and the MFA step's re-checks read (`steady_clock`, or the frozen
+    /// test clock).
+    [[nodiscard]] std::chrono::steady_clock::time_point arm_clock_now() const {
+        const auto t = arm_clock_test_ms_.load();
+        return t < 0 ? std::chrono::steady_clock::now()
+                     : std::chrono::steady_clock::time_point(std::chrono::milliseconds(t));
+    }
+    /// The WALL clock (`system_clock`, or the frozen test clock). It is read ONLY by the MFA step's
+    /// second re-check, once when the first re-check's snapshot is taken and once after the second
+    /// gate call returns, to notice that the host was suspended or stepped forward in between:
+    /// `steady_clock` does not advance while the host is suspended, so every bound measured on it
+    /// is blind to that. One-sided on purpose: a wall clock that moved BACKWARD changes nothing,
+    /// and wall time is never used to admit, only to refuse.
+    [[nodiscard]] std::chrono::system_clock::time_point arm_wall_clock_now() const {
+        const auto t = arm_wall_clock_test_ms_.load();
+        return t < 0 ? std::chrono::system_clock::now()
+                     : std::chrono::system_clock::time_point(
+                           std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                               std::chrono::milliseconds(t)));
+    }
+    /// The longest an "armed" database read is honoured, measured from the START of that read.
+    /// The ONE comparison: the gate applies it to a cache hit and to its own fresh read, and the
+    /// MFA step's second re-check applies it to the snapshot the first re-check took.
+    static constexpr std::chrono::milliseconds kArmSnapshotMaxAge{4500};
+    [[nodiscard]] static bool arm_observation_fresh(std::chrono::steady_clock::time_point read_at,
+                                                    std::chrono::steady_clock::time_point now) {
+        return now - read_at <= kArmSnapshotMaxAge;
+    }
 
     /// Construct an AuditEvent from HTTP request context.
     AuditEvent make_audit_event(const httplib::Request& req, const std::string& action,
@@ -663,7 +1110,7 @@ public:
     /// principal" returns false negatives (Gate 4 consistency B3).
     ///
     /// `principal_class_override`: `make_audit_event` re-stamps the class from the
-    /// resolved session's `principal_kind`, so an engine principal audits as "engine"
+    /// resolved session's `Session::is_engine()`, so an engine principal audits as "engine"
     /// rather than the "agent" its bearer-token presentation implies. A caller that
     /// already knows the class (because it captured it while the session was live) must
     /// pass it, or its rows will disagree with the request-time rows for the same actor.
@@ -676,6 +1123,42 @@ public:
                                  const std::string& target_id = {},
                                  const std::string& detail = {},
                                  const std::string& principal_class_override = {});
+
+    /// `audit_log_for_principal` for a SESSION the caller already resolved (#6065 PR-Q,
+    /// `RestApiV1::AuditAsSessionFn`): stamps the session's username, the `principal_role`
+    /// the caller passes (it captures `effective_role` once per request), and the engine
+    /// class when `session.is_engine()`, so a row carries the fields
+    /// `make_audit_event` would have stamped for that session without re-resolving the
+    /// request (cookie first, then bearer), which can name a different actor.
+    bool audit_log_for_session(const httplib::Request& req, const auth::Session& session,
+                               const std::string& principal_role, const std::string& action,
+                               const std::string& result, const std::string& target_type = {},
+                               const std::string& target_id = {}, const std::string& detail = {});
+
+    /// The ONE production `RestApiV1::AuditAsSessionFn` (same `std::function` type): a closure
+    /// over `this` that forwards every argument, in order, to `audit_log_for_session`. A
+    /// factory, like `gateless_tier_policy_fn()`, so server.cpp wires this and never a
+    /// hand-rolled lambda whose eight same-typed parameters could be transposed unseen; a
+    /// test drives this very closure through a real `AuditStore`. The `AuthRoutes` must
+    /// outlive every call (it is owned by `ServerImpl`, as for the other `[ar = ...]` writers).
+    using AuditAsSessionFn = std::function<bool(
+        const httplib::Request&, const auth::Session&, const std::string& principal_role,
+        const std::string& action, const std::string& result, const std::string& target_type,
+        const std::string& target_id, const std::string& detail)>;
+    [[nodiscard]] AuditAsSessionFn audit_as_session_fn();
+
+    /// The `AuditEvent` `audit_log_for_session` would write for `session`, built WITHOUT writing it
+    /// (#6079 PR 2c): the template the MFA-disable owner persists INSIDE its transaction, so the
+    /// outcome row carries exactly the identity fields a session-bound row carries (principal, the
+    /// role the caller captured, the engine class, source IP, user agent, session correlator,
+    /// target). One builder, `make_audit_event_for_principal`, shared with `audit_log_for_session`.
+    /// A factory like `audit_as_session_fn()` so server.cpp wires this and never a hand-rolled
+    /// lambda. The `AuthRoutes` must outlive every call.
+    using AuditEventForSessionFn = std::function<AuditEvent(
+        const httplib::Request&, const auth::Session&, const std::string& principal_role,
+        const std::string& action, const std::string& result, const std::string& target_type,
+        const std::string& target_id)>;
+    [[nodiscard]] AuditEventForSessionFn audit_event_for_session_fn();
 
     /// The `AuditEvent` `audit_log_for_principal` would write, built WITHOUT
     /// writing it (#5342 Gate 8): the identity/request fields (principal,
@@ -794,6 +1277,51 @@ public:
     static std::string extract_form_value(const std::string& body, const std::string& key);
 
 private:
+    /// What a session cookie counts for when its store read could not be completed.
+    enum class UnreadableCookie { kRevokes, kIndeterminate };
+
+    /// The ONE copy of the stream credential walk (cookie, Bearer, X-Yuzu-Token, in
+    /// `resolve_session`'s precedence). `revalidate_stream` calls it with `kSlide` and no out
+    /// parameter, which is its behaviour from before #7815; `stream_authority` calls it with
+    /// `kNone`, `UnreadableCookie::kIndeterminate` (so a store outage rides the stream's grace
+    /// instead of reading as a revocation) and `resolved`. When `resolved` is non-null and the
+    /// verdict is `kValid` or `kValidStale`, `*resolved` is the session the credential
+    /// authenticates as. If a valid API token cannot be turned into a session (an engine principal
+    /// that went away between the two reads), the verdict is `kIndeterminate`: a fresh request
+    /// would be refused, but the refusal is not evidence from a definitive read, so it rides the
+    /// stream's bounded grace.
+    ///
+    /// `confirmation_age`, when non-null, receives the age of the database confirmation behind a
+    /// cookie verdict, and a cookie older than `kSessionConfirmationFreshness` is reported as
+    /// `kValidStale`. When null (`revalidate_stream`) such a cookie stays `kValid`.
+    [[nodiscard]] auth::CredentialCheck stream_credential_core(
+        const httplib::Request& req, const std::string& expected_principal,
+        auth::CredentialReadMode mode, auth::SessionTouch touch, UnreadableCookie unreadable_cookie,
+        std::optional<auth::Session>* resolved, std::chrono::milliseconds* confirmation_age,
+        std::optional<std::chrono::milliseconds>* unread_cookie_age = nullptr);
+
+    /// `require_fleet_read` for a stream recheck: the gate runs unchanged against `session`,
+    /// which it receives through the probe scope instead of resolving `req` itself, and every
+    /// audit row it would write is withheld. The ONLY function that sets the scope's
+    /// stream-recheck marker; `stream_authority` is its only caller. NEVER reachable from a
+    /// request path, and not a gate: no route may answer a caller from it.
+    [[nodiscard]] std::expected<authz::ListAuthority, authz::GateFailure>
+    fleet_read_for_stream_recheck(const httplib::Request& req, httplib::Response& res,
+                                  const auth::Session& session, const std::string& securable_type,
+                                  const std::string& operation);
+
+    /// The credential walk behind `resolve_session`, before the request credential pin is applied.
+    /// Only `resolve_session` calls it, so no return path can skip the pin.
+    std::optional<auth::Session> resolve_session_unbound(const httplib::Request& req);
+
+    /// SHA-256 hex of the `yuzu_session` cookie when the request carries one; empty
+    /// when it does not, so cookie-less rows never share the digest of "". Hashed
+    /// whether or not the cookie authenticated the request (`resolve_session` falls
+    /// through to Bearer / X-Yuzu-Token). A digest failure logs at debug and yields
+    /// empty. The value equals the session store key (`AuthManager::hash_token` is
+    /// `sha256_hex` today); if that ever changes, route this helper through `hash_token`.
+    static std::string session_correlator(const httplib::Request& req);
+
     /// The gates `synthesize_token_session` applies AFTER the api_tokens row itself
     /// validates: the `principal_kind` allowlist, and — for an engine token — that the
     /// backing engine principal is still Active. `revalidate_stream` must apply them
@@ -811,7 +1339,11 @@ private:
     /// answer to a question that must be asked of Postgres every time. If you
     /// need the engine-principal gate somewhere new, call
     /// `EnginePrincipalStore::get_for_auth` directly — do not make this public.
-    [[nodiscard]] auth::CredentialCheck engine_credential_state(const ApiToken& token) const;
+    ///
+    /// Under `kAuthoritative` it does exactly that: `get_for_auth`, the uncached chokepoint, so
+    /// the 15 s cache is bypassed and the answer is never `kValidStale`.
+    [[nodiscard]] auth::CredentialCheck engine_credential_state(const ApiToken& token,
+                                                                auth::CredentialReadMode mode) const;
 
     Config& cfg_;
     auth::AuthManager& auth_mgr_;
@@ -880,6 +1412,11 @@ private:
         /// kind, so an enrollment token can't be replayed at the
         /// login-challenge endpoint or vice versa.
         PendingKind kind{PendingKind::login_challenge};
+        /// The step-1 password was the ARMED break-glass account's. Step 2 re-checks the arm
+        /// state before it mints (a disarm or the end of the arm window inside the pending-token
+        /// life ends the login: the arm window authorises the sign-in, not just the password
+        /// step).
+        bool break_glass{false};
     };
     static constexpr int kMfaMaxAttemptsPerPending = 5;
     /// Hard cap on the in-memory pending-token map. `reap_mfa_pending_locked`
@@ -896,6 +1433,22 @@ public:
     /// impractical to fill in a unit test). Test-only seam — governance
     /// qe-B: the load-shed branch must be exercised.
     void set_mfa_pending_cap_for_test(std::size_t cap) { mfa_pending_cap_ = cap; }
+
+    /// Test hook: push the pending MFA challenge `pending_token`'s steady
+    /// `expires_at` backward by `elapsed`, so the TTL reaper
+    /// (`reap_mfa_pending_locked`) sees it as lapsed after `elapsed` more time
+    /// without sleeping. The map is keyed by the raw pending token. A no-op for an
+    /// unknown token. Production code MUST NOT call this — no caller in
+    /// `server/core/src/**` references it.
+    void expire_mfa_pending_for_test(const std::string& pending_token,
+                                     std::chrono::milliseconds elapsed);
+    /// Test seam: how many pending MFA tokens are held right now, with NO reap first (a lookup
+    /// reaps expired entries before it uses the map, so only this shows an expired entry that
+    /// was put back).
+    std::size_t mfa_pending_count_for_test() {
+        std::lock_guard lock(mfa_pending_mu_);
+        return mfa_pending_.size();
+    }
 
     /// Override the service-scope global-safe allow-list for a test
     /// (`kServiceScopeGlobalSafe` is seeded EMPTY in production, #2298 PR 3 —
@@ -916,7 +1469,83 @@ public:
         service_scope_global_safe_override_for_test_ = std::move(table);
     }
 
+    /// Run `fn` in `/auth/callback` right after the FIRST provider-replaced check passes and
+    /// before any group, role or session work, so a test can land a Settings-save swap exactly
+    /// in the span the SECOND check (made after the session is minted) exists to cover. Test-only
+    /// seam, same shape as `set_mfa_pending_cap_for_test`; never set in production.
+    void set_after_first_provider_check_for_test(std::function<void()> fn) {
+        after_first_provider_check_for_test_ = std::move(fn);
+    }
+
+    /// Run `before` / `after` on either side of the fleet-read gate inside `stream_authority`,
+    /// between its two stale-view samples, so a test can change the view in that span.
+    /// Test-only seam, same shape as `set_after_first_provider_check_for_test`; never set in
+    /// production.
+    void set_recheck_gate_hooks_for_test(std::function<void()> before,
+                                         std::function<void()> after) {
+        before_recheck_gate_for_test_ = std::move(before);
+        after_recheck_gate_for_test_ = std::move(after);
+    }
+
+    /// Run `fn` each time a stream recheck has read its credential. Test-only seam; never set in
+    /// production.
+    void set_after_stream_credential_read_for_test(std::function<void()> fn) {
+        after_stream_credential_read_for_test_ = std::move(fn);
+    }
+
+    /// Run `fn(route, proof)` on each MFA route between the verifier's return and the session
+    /// mint or stamp it feeds (`/login/mfa` for a TOTP and for a recovery code,
+    /// `/login/mfa/enroll`, `/login/mfa/stepup`; #6079). `proof` is exactly what the verifier
+    /// produced and the mint or stamp is about to carry, so a test can assert the stored instant
+    /// equals it (never the write's `now()`) and can rotate the factor in this span to prove the
+    /// post-mint and post-stamp generation recheck refuses it. No lock is held when it runs.
+    /// Test-only seam, same shape as `set_after_first_provider_check_for_test`; never set in
+    /// production.
+    void set_mfa_verify_barrier_for_test(
+        std::function<void(std::string_view route, const yuzu::server::LocalMfaProof& proof)> fn) {
+        mfa_verify_barrier_for_test_ = std::move(fn);
+    }
+
+    /// The DURABLE MFA proof of the session that authenticated `req`, for a binding decision
+    /// (#6079): `auth_mgr_.read_durable_mfa_proof` over the request's `yuzu_session` cookie and
+    /// `session.username`, so the credential read is the one that resolved the session. Only a
+    /// LOCAL cookie session carries a stored proof; any other principal (api_token, mcp_token,
+    /// engine, OIDC, SAML) answers `kAbsent` and never reaches the store. A degraded read or an
+    /// unobserved rebind guard is `kUnavailable` (fail closed, never "no proof"). Read-only.
+    /// The one extraction site every gate shares: do not read the cookie anywhere else for this.
+    [[nodiscard]] auth::DurableMfaProof durable_mfa_proof_for(const httplib::Request& req,
+                                                              const auth::Session& session) const;
+
 private:
+    /// How `require_permission_impl` answers an RBAC read that could not be completed.
+    enum class RbacDegradeMapping : std::uint8_t {
+        DenyAs403,       ///< ADR-0041 default: fail closed with the 403 every route documents
+        UnavailableAs503 ///< opt-in (`probe_permission_unavailable_aware`): retryable 503
+    };
+
+    /// The body of `require_permission`. `degrade` only changes the answer for an RBAC read that
+    /// could not be completed (the engine branch and the ordinary RBAC branch); the service-scoped
+    /// branch, the legacy fallback and every definitive outcome are identical in both modes.
+    bool require_permission_impl(const httplib::Request& req, httplib::Response& res,
+                                 const std::string& securable_type, const std::string& operation,
+                                 RbacDegradeMapping degrade);
+
+    /// Write the audit row and the retryable 503 for an unavailable RBAC read (opt-in mode only).
+    void respond_rbac_unavailable(const httplib::Request& req, httplib::Response& res,
+                                  const std::string& securable_type, const std::string& operation,
+                                  const char* who);
+
+    std::function<void()> after_first_provider_check_for_test_;
+    std::function<void()> before_recheck_gate_for_test_;
+    std::function<void()> after_recheck_gate_for_test_;
+    std::function<void()> after_stream_credential_read_for_test_;
+    /// The scope half of `stream_authorities`: the fleet-read gate on one pair, with the
+    /// stale-view samples around it. Writes `out.scope` and `out.narrowed_on_stale_view`.
+    void read_stream_scope(const httplib::Request& req, const auth::Session& session,
+                           const stream_revalidate::ScopeTarget& target, StreamAuthority& out);
+    std::function<void(std::string_view, const yuzu::server::LocalMfaProof&)>
+        mfa_verify_barrier_for_test_;
+
     /// Whether `(securable_type, operation)` clears the service-scope
     /// default-deny gate: the test override if one is set, else the real
     /// `authz::kServiceScopeGlobalSafe` table via
@@ -938,6 +1567,29 @@ private:
                                   const std::string& audit_action,
                                   const std::string& audit_detail,
                                   const authz::CeilingResult& ceiling);
+
+    /// The ONE response when a list gate would hand a service-scoped session UNRESTRICTED
+    /// authority (a corrupted service-scoped engine row; minting refuses it). Shared by
+    /// `require_fleet_read` and `require_list_read`: counts
+    /// `yuzu_server_authz_service_scope_unrestricted_refused_total{gate,site}`, logs, writes one
+    /// audit row (the gate's own action, FIXED text) and answers `kEngineEntry` 403 /
+    /// `kPostcondition` 500, never naming a `.permission` (clause 5). Extend, never fork.
+    void refuse_service_scoped_unrestricted(const httplib::Request& req, httplib::Response& res,
+                                            const auth::Session& session, const std::string& perm,
+                                            authz::UnrestrictedRefusalGate gate,
+                                            authz::UnrestrictedRefusalSite site);
+
+    /// `require_fleet_read`'s one admit point: the only place a `ListAuthority` is minted.
+    [[nodiscard]] std::expected<authz::ListAuthority, authz::GateFailure>
+    admit_fleet_read(const httplib::Request& req, httplib::Response& res,
+                     const auth::Session& session, const std::string& perm,
+                     authz::VisibleSet scope);
+
+    /// `require_list_read`'s body. `require_list_read` is the ONLY caller (it applies the
+    /// service-scope postcondition to whatever this admits); never call this directly.
+    ListReadGate require_list_read_unchecked(const httplib::Request& req, httplib::Response& res,
+                                             const std::string& securable_type,
+                                             const std::string& operation);
 
     std::optional<std::vector<authz::PermPair>> service_scope_global_safe_override_for_test_;
 
@@ -970,8 +1622,127 @@ private:
     // DB-atomic attempt reservation, landing with the auth store's Postgres
     // migration (see docs/security-reviews/account-lockout-2026-06-12.md).
     static constexpr std::size_t kLoginLockStripes = 256;
-    std::array<std::mutex, kLoginLockStripes> login_locks_;
-    std::mutex& login_lock_for(const std::string& username);
+    // A std::timed_mutex, never a plain mutex: a waiter holds an httplib worker, and a plain
+    // mutex gave every waiter an unbounded, invisible wait (a flood of one name, which never
+    // locks, pinned the whole pool). `kLoginStripeWait` bounds it; a timeout is the 429 `kBusy`.
+    std::array<std::timed_mutex, kLoginLockStripes> login_locks_;
+    std::timed_mutex& login_lock_for(const std::string& username);
+    std::size_t login_stripe_index(const std::string& username) const;
+    /// Per-process random salt for the stripe index, so a name that collides onto a victim's
+    /// stripe is not predictable from outside (salted, not keyed).
+    std::string stripe_salt_{std::to_string((static_cast<std::uint64_t>(std::random_device{}()) << 32) ^
+                                            std::random_device{}())};
+    std::atomic<int> stripe_waiters_{0};
+    /// The break-glass arm state, cached (single flight, fail closed, a local monotonic arm
+    /// deadline from the database clock) so the sso-only gate that runs before every slot never
+    /// parks workers on a slow database read.
+    static constexpr std::chrono::milliseconds kBreakGlassArmCacheTtl{1000};
+    std::mutex bg_arm_mu_;
+    bool bg_arm_valid_{false};
+    bool bg_arm_armed_{false};
+    std::chrono::steady_clock::time_point bg_arm_at_{};
+    std::chrono::steady_clock::time_point bg_arm_deadline_{}; ///< local monotonic end of the arm window
+    std::chrono::steady_clock::time_point bg_arm_started_{};  ///< when the cached read STARTED
+    std::chrono::system_clock::time_point bg_arm_started_wall_{}; ///< the same instant on the wall clock
+    std::string bg_arm_id_;                                    ///< `armed_until` of the cached read
+    /// Kept across failed reads and across not-armed reads: the id of the last definitive armed
+    /// read, and the newest "not armed" time (an own read's end, a shared refresh's start; it
+    /// never moves back).
+    std::string bg_last_armed_id_;
+    std::optional<std::chrono::steady_clock::time_point> bg_last_not_armed_at_;
+    std::atomic<bool> bg_arm_refreshing_{false};
+    std::function<BreakGlassArmRead()> bg_arm_read_hook_for_test_; ///< guarded by bg_arm_mu_
+    /// The MFA step's second re-check: one bounded read of the arm state by THIS request.
+    [[nodiscard]] SsoOnlyGateResult break_glass_arm_own_read(const std::string& username);
+    void count_arm_gate(const char* result);
+    std::function<void()> bg_arm_after_cache_miss_hook_for_test_;  ///< guarded by bg_arm_mu_
+    std::atomic<std::int64_t> arm_clock_test_ms_{-1};
+    std::atomic<std::int64_t> arm_wall_clock_test_ms_{-1}; ///< -1: the real wall clock
+    /// Most requests allowed to WAIT for a stripe at once (server.cpp: max(2, pool/8)).
+    std::atomic<int> stripe_waiter_cap_{4};
+    /// Most requests that may wait for ONE stripe at once, so a flood on one stripe cannot use
+    /// up the global ceiling and refuse contended requests on other stripes.
+    static constexpr int kStripeWaitersPerStripe = 2;
+    std::array<std::atomic<int>, kLoginLockStripes> stripe_waiters_per_{};
+    /// RAII: counts one waiter in `c` for its scope; `prior()` is the count before it joined.
+    class StripeWaiterGuard {
+    public:
+        explicit StripeWaiterGuard(std::atomic<int>& c)
+            : c_(c), prior_(c.fetch_add(1, std::memory_order_relaxed)) {}
+        ~StripeWaiterGuard() { c_.fetch_sub(1, std::memory_order_relaxed); }
+        StripeWaiterGuard(const StripeWaiterGuard&) = delete;
+        StripeWaiterGuard& operator=(const StripeWaiterGuard&) = delete;
+        int prior() const { return prior_; }
+
+    private:
+        std::atomic<int>& c_;
+        int prior_;
+    };
+    /// RAII admission: joins the counter only while it is BELOW `cap` (a CAS loop), so the count
+    /// never exceeds the cap, not even transiently (the gauge and a sampler never read cap + 1).
+    class BoundedWaiterGuard {
+    public:
+        BoundedWaiterGuard(std::atomic<int>& c, int cap) : c_(c) {
+            int cur = c.load(std::memory_order_relaxed);
+            while (cur < cap) {
+                if (c.compare_exchange_weak(cur, cur + 1, std::memory_order_relaxed)) {
+                    admitted_ = true;
+                    break;
+                }
+            }
+        }
+        ~BoundedWaiterGuard() {
+            if (admitted_)
+                c_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        BoundedWaiterGuard(const BoundedWaiterGuard&) = delete;
+        BoundedWaiterGuard& operator=(const BoundedWaiterGuard&) = delete;
+        bool admitted() const { return admitted_; }
+
+    private:
+        std::atomic<int>& c_;
+        bool admitted_{false};
+    };
+    void count_budget_refusal(const std::string& route, const char* cls, const char* reason);
+    Pbkdf2Budget pbkdf2_budget_{static_cast<int>(
+        std::max(2u, std::thread::hardware_concurrency() / 4))};
+    /// Uniform 429 + Retry-After for a full PBKDF2 budget (A4 envelope; same shape for any name).
+    void refuse_pbkdf2_busy(httplib::Response& res);
+    /// Acquire a PBKDF2 slot of `cls` for `req`'s source; counts a refusal by route/class/reason.
+    /// Callers take it BEFORE any account-state decision (lock, reservation) so a full budget
+    /// answers 429 identically for locked and unlocked accounts (no lock-state oracle).
+    Pbkdf2Budget::Slot acquire_pbkdf2(Pbkdf2Class cls, const httplib::Request& req,
+                                      const std::string& route,
+                                      const std::string& principal = {});
+
+    // ── Per-account durable MFA failure budget (WP03 F8/F15) ──────────────────
+    // The ONE chokepoint for second-factor guess limiting, shared by
+    // POST /login/mfa and POST /login/mfa/stepup. An attempt is RESERVED in the
+    // auth store (one DB-clock statement: lock check + increment) BEFORE the code
+    // is verified, and refunded (decrement by one) only on a verified code or a
+    // store outage. A guess that cannot be counted is therefore never verified:
+    // kStoreUnavailable must be answered 503 with no verification attempted
+    // (fail closed). The DB statement is the authority (multi-replica safe); no
+    // in-process lock is needed. Counts per ACCOUNT, independent of pending
+    // token, session and source address; time-boxed, never permanent.
+    // POST /login/mfa/enroll is deliberately NOT under this budget: its code is
+    // checked against a provisional secret the caller was just shown (the caller
+    // must already know the password to be shown it), so guessing gains nothing.
+    enum class MfaBudget { kOpen, kLocked, kStoreUnavailable };
+    struct MfaReserved {
+        MfaBudget budget{MfaBudget::kStoreUnavailable};
+        bool just_locked{false}; // this reservation crossed the threshold
+    };
+    static constexpr int kMfaBudgetDefaultThreshold = 5;
+    static constexpr int kMfaBudgetDefaultWindowSecs = 300;
+    int mfa_budget_threshold() const;
+    int mfa_budget_window() const;
+    MfaReserved mfa_budget_reserve(const std::string& username);
+    /// A wrong code consumed its reservation; audit once when it tripped the lock.
+    void mfa_budget_note_failure(const httplib::Request& req, const std::string& username,
+                                 const std::string& role_str, const MfaReserved& r);
+    /// Verified code / store outage: give the reservation back.
+    void mfa_budget_refund(const std::string& username);
 };
 
 } // namespace yuzu::server

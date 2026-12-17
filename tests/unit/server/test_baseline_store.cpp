@@ -20,6 +20,8 @@
  *     store returns std::unexpected, never a silent empty container; a
  *     malformed/empty snapshot is a successful read that skips, not a degrade
  *   - get_members_checked() degrade-distinguishable twin of get_members()
+ *   - list_baselines_checked() / get_assignment_checked() / member_count_checked():
+ *     the same posture for the display reads the public baseline twins consume
  *   - bad-path (unroutable DSN) yields a closed store with sentinel returns
  *   - migration idempotency: re-open the same dsn
  *
@@ -49,6 +51,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <stdexcept>
+#include <string>
+#include <vector>
 #include <thread>
 
 using namespace yuzu::server;
@@ -84,6 +89,14 @@ void exec_sql(const std::string& dsn, const std::string& sql) {
     REQUIRE(r.ok());
 }
 
+// Like exec_sql but never throws and asserts nothing, for use in a destructor (ScopeExit) that
+// may run during unwinding. A failure is swallowed: the per-test database is dropped anyway.
+void exec_sql_nothrow(const std::string& dsn, const std::string& sql) noexcept {
+    pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    if (PQstatus(conn.get()) == CONNECTION_OK)
+        pg::PgResult result{PQexec(conn.get(), sql.c_str())};
+}
+
 // Simulate guardian_routes.cpp's deploy_baseline handler: snapshot the
 // current member set into deployed_snapshot and flip lifecycle to deployed.
 void deploy(BaselineStore& store, const std::string& baseline_id) {
@@ -107,6 +120,45 @@ TEST_CASE("BaselineStore opens and applies its schema", "[pg][baseline_store]") 
     BaselineStore store{pool};
     REQUIRE(store.is_open());
     REQUIRE(store.baseline_count() == 0);
+}
+
+TEST_CASE("BaselineStore::deployed_baseline_count_checked counts only deployed Baselines and "
+          "reports an error on degrade, never 0",
+          "[pg][baseline_store]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+
+    auto none = store.deployed_baseline_count_checked();
+    REQUIRE(none.has_value());
+    CHECK(*none == 0);
+
+    auto draft = store.create_baseline(make_baseline("draft-only"));
+    auto live = store.create_baseline(make_baseline("will-deploy"));
+    REQUIRE(draft.has_value());
+    REQUIRE(live.has_value());
+    deploy(store, *live);
+
+    auto one = store.deployed_baseline_count_checked();
+    REQUIRE(one.has_value());
+    CHECK(*one == 1); // the draft is not counted
+    CHECK(store.baseline_count() == 2);
+
+    SECTION("a query-level failure") {
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.baselines RENAME TO baselines_broken");
+        auto degraded = store.deployed_baseline_count_checked();
+        REQUIRE_FALSE(degraded.has_value());
+        CHECK_FALSE(degraded.error().empty());
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.baselines_broken RENAME TO baselines");
+    }
+    SECTION("a closed store") {
+        PgPool bad_pool{{.conninfo = "host=192.0.2.1 port=1 connect_timeout=1", .size = 1}};
+        BaselineStore bad(bad_pool);
+        auto degraded = bad.deployed_baseline_count_checked();
+        REQUIRE_FALSE(degraded.has_value());
+        CHECK_FALSE(degraded.error().empty());
+    }
 }
 
 TEST_CASE("Baseline CRUD round-trip", "[pg][baseline_store]") {
@@ -218,24 +270,107 @@ TEST_CASE("create_baseline/update_baseline reject an invalid lifecycle", "[pg][b
     CHECK(store.get_baseline(id)->lifecycle == kBaselineDraft); // untouched
 }
 
-TEST_CASE("Member set replace is transactional and de-duplicates", "[pg][baseline_store]") {
+TEST_CASE("ADR-0055: member replacement rolls back on mid-write failure and recovers",
+          "[pg][baseline_store][adr0055_members_atomicity]") {
+    // ADR-0055, Decision / Posture: authoritative CRUD failures reach the caller;
+    // Decision / Backfill records set_members' atomic full-replace contract.
+    // Exercise the real writer. The old happy-path-only case could not detect
+    // a DELETE committed separately from the replacement INSERTs.
     YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
-    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
     BaselineStore store{pool};
-    const std::string id = *store.create_baseline(make_baseline("members"));
+    REQUIRE(store.is_open());
+    const auto created = store.create_baseline(make_baseline("members"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+
+    // Observe committed state from a separate connection, not through the
+    // writer's return value or a read helper that collapses errors to empty.
+    struct MemberState {
+        std::string updated_at;
+        std::vector<std::string> rules;
+    };
+    const auto read_durable_state = [&] {
+        pg::PgConn observer{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(observer.get()) == CONNECTION_OK);
+        const auto rows = pg::exec_params(
+            observer.get(),
+            "SELECT b.updated_at::text, r.rule_id FROM baseline_store.baselines b "
+            "LEFT JOIN baseline_store.baseline_rules r USING (baseline_id) "
+            "WHERE b.baseline_id = $1 ORDER BY r.rule_id",
+            std::vector<std::string>{id});
+        REQUIRE(rows.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(rows.get()) > 0); // parent must survive even an empty member set
+        MemberState state{PQgetvalue(rows.get(), 0, 0), {}};
+        for (int i = 0; i < PQntuples(rows.get()); ++i) {
+            if (!PQgetisnull(rows.get(), i, 1))
+                state.rules.emplace_back(PQgetvalue(rows.get(), i, 1));
+        }
+        return state;
+    };
 
     REQUIRE(store.set_members(id, {"r1", "r2", "r1", "", "r3"}).has_value());
     auto m = store.get_members(id);
     REQUIRE(m == std::vector<std::string>{"r1", "r2", "r3"}); // sorted, de-duped, blanks dropped
     CHECK(store.member_count(id) == 3);
+    REQUIRE(read_durable_state().rules == m);
 
-    // Replace wholesale.
+    // Make the parent touch distinguishable without sleeping across its
+    // second-granularity timestamp. The failed write must roll it back too.
+    exec_sql(db.dsn(), "UPDATE baseline_store.baselines SET updated_at = 1 "
+                       "WHERE baseline_id = '" + id + "'");
+    const auto before = read_durable_state();
+    REQUIRE(before.updated_at == "1");
+
+    const std::string remove_fault =
+        "DROP TRIGGER IF EXISTS yuzu_test_members_fault ON baseline_store.baseline_rules; "
+        "DROP FUNCTION IF EXISTS baseline_store.yuzu_test_members_fault()";
+    yuzu::test::ScopeExit restore{[&] { exec_sql_nothrow(db.dsn(), remove_fault); }};
+    exec_sql(db.dsn(), R"SQL(
+        CREATE FUNCTION baseline_store.yuzu_test_members_fault() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.rule_id = 'r2' THEN
+                IF NOT EXISTS (SELECT 1 FROM baseline_store.baseline_rules
+                               WHERE baseline_id = NEW.baseline_id AND rule_id = 'r9')
+                   OR EXISTS (SELECT 1 FROM baseline_store.baseline_rules
+                              WHERE baseline_id = NEW.baseline_id
+                                AND rule_id IN ('r1', 'r2', 'r3')) THEN
+                    RAISE EXCEPTION 'member fault did not reach the expected write boundary';
+                END IF;
+                RAISE EXCEPTION 'yuzu_test_members_mid_insert_failure';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER yuzu_test_members_fault BEFORE INSERT
+        ON baseline_store.baseline_rules FOR EACH ROW
+        EXECUTE FUNCTION baseline_store.yuzu_test_members_fault()
+    )SQL");
+
+    const auto failed = store.set_members(id, {"r9", "r2"});
+    REQUIRE_FALSE(failed.has_value());
+    // This exact marker also proves the fault happened AFTER the delete and
+    // the first replacement insert, rather than during admission or setup.
+    CHECK(failed.error().find("yuzu_test_members_mid_insert_failure") != std::string::npos);
+    CHECK_FALSE(is_conflict_error(failed.error()));
+    const auto after_failure = read_durable_state();
+    CHECK(after_failure.rules == before.rules);
+    CHECK(after_failure.updated_at == before.updated_at);
+
+    // The same valid request succeeds once the database fault is removed;
+    // the one-connection pool must remain usable after the aborted write.
+    exec_sql(db.dsn(), remove_fault);
     REQUIRE(store.set_members(id, {"r9", "r2"}).has_value());
-    CHECK(store.get_members(id) == std::vector<std::string>{"r2", "r9"});
+    const auto recovered = read_durable_state();
+    CHECK(recovered.rules == std::vector<std::string>{"r2", "r9"});
+    CHECK(recovered.updated_at != before.updated_at);
+    CHECK(store.get_members(id) == recovered.rules);
 
     // Clear.
     REQUIRE(store.set_members(id, {}).has_value());
     CHECK(store.get_members(id).empty());
+    CHECK(read_durable_state().rules.empty());
 }
 
 TEST_CASE("set_members on a non-existent baseline is not-found", "[pg][baseline_store]") {
@@ -392,19 +527,28 @@ TEST_CASE("set_members/set_assignment advance the parent baseline's updated_at",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     BaselineStore store{pool};
     const std::string id = *store.create_baseline(make_baseline("touch"));
-    const int64_t created_updated_at = store.get_baseline(id)->updated_at;
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100)); // now_epoch() is second-granular
+    // updated_at is a stored second-granular epoch bigint, so two writes inside one
+    // second would store the same value. Rewind the stored row 2 s in SQL (no
+    // production change, no sleeping) so the next write must land strictly later.
+    const auto rewind_updated_at = [&] {
+        exec_sql(db.dsn(), "UPDATE baseline_store.baselines SET updated_at = updated_at - 2 "
+                           "WHERE baseline_id = '" + id + "'");
+    };
+
+    rewind_updated_at();
+    const int64_t created_updated_at = store.get_baseline(id)->updated_at;
 
     REQUIRE(store.set_members(id, {"r1"}).has_value());
     const int64_t after_members = store.get_baseline(id)->updated_at;
     CHECK(after_members > created_updated_at);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    rewind_updated_at();
+    const int64_t before_assignment = store.get_baseline(id)->updated_at;
 
     REQUIRE(store.set_assignment(id, {{"g1", kAssignInclude}}).has_value());
     const int64_t after_assignment = store.get_baseline(id)->updated_at;
-    CHECK(after_assignment > after_members);
+    CHECK(after_assignment > before_assignment);
 }
 
 TEST_CASE("delete_baseline cascades members and assignment", "[pg][baseline_store]") {
@@ -594,4 +738,315 @@ TEST_CASE("Bad path (unroutable DSN) yields a closed store with sentinel returns
     CHECK_FALSE(bad.deployed_member_rule_ids("x").has_value());
     CHECK(bad.baseline_count() == 0);
     CHECK(bad.member_count("x") == 0);
+    // The checked twins of the three display reads are degrade-distinguishable too.
+    CHECK_FALSE(bad.list_baselines_checked().has_value());
+    CHECK_FALSE(bad.get_assignment_checked("x").has_value());
+    CHECK_FALSE(bad.member_count_checked("x").has_value());
+}
+
+TEST_CASE("BaselineStore checked display reads: values on success, error on degrade, never empty",
+          "[pg][baseline_store]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+
+    // A genuinely empty store is a SUCCESSFUL empty read, distinguishable from a degrade.
+    auto none = store.list_baselines_checked();
+    REQUIRE(none.has_value());
+    CHECK(none->empty());
+
+    auto b_id = store.create_baseline(make_baseline("bravo"));
+    auto a_id = store.create_baseline(make_baseline("alpha"));
+    REQUIRE(a_id.has_value());
+    REQUIRE(b_id.has_value());
+    REQUIRE(store.set_members(*a_id, {"r2", "r1"}).has_value());
+    REQUIRE(store.set_assignment(*a_id, {{"g-ex", kAssignExclude}, {"g-in", kAssignInclude}})
+                .has_value());
+
+    SECTION("success matches the plain reads") {
+        auto list = store.list_baselines_checked();
+        REQUIRE(list.has_value());
+        REQUIRE(list->size() == 2);
+        CHECK((*list)[0].name == "alpha"); // ORDER BY name
+        CHECK((*list)[1].name == "bravo");
+        CHECK(list->size() == store.list_baselines().size());
+
+        auto assignment = store.get_assignment_checked(*a_id);
+        REQUIRE(assignment.has_value());
+        REQUIRE(assignment->size() == 2);
+        CHECK((*assignment)[0].group_id == "g-ex"); // 'exclude' sorts before 'include'
+        CHECK((*assignment)[1].group_id == "g-in");
+
+        auto count = store.member_count_checked(*a_id);
+        REQUIRE(count.has_value());
+        CHECK(*count == 2);
+        CHECK(store.member_count(*a_id) == 2);
+
+        // A baseline with no members/assignment is a successful zero, not a degrade.
+        auto empty_count = store.member_count_checked(*b_id);
+        REQUIRE(empty_count.has_value());
+        CHECK(*empty_count == 0);
+        auto empty_assign = store.get_assignment_checked(*b_id);
+        REQUIRE(empty_assign.has_value());
+        CHECK(empty_assign->empty());
+    }
+    SECTION("a query-level failure is an error, while the plain reads keep their empty fallback") {
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.baselines RENAME TO baselines_broken");
+        auto list = store.list_baselines_checked();
+        REQUIRE_FALSE(list.has_value());
+        CHECK_FALSE(list.error().empty());
+        CHECK(store.list_baselines().empty());
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.baselines_broken RENAME TO baselines");
+
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.baseline_groups RENAME TO groups_broken");
+        auto assignment = store.get_assignment_checked(*a_id);
+        REQUIRE_FALSE(assignment.has_value());
+        CHECK_FALSE(assignment.error().empty());
+        CHECK(store.get_assignment(*a_id).empty());
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.groups_broken RENAME TO baseline_groups");
+
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.baseline_rules RENAME TO rules_broken");
+        auto count = store.member_count_checked(*a_id);
+        REQUIRE_FALSE(count.has_value());
+        CHECK_FALSE(count.error().empty());
+        CHECK(store.member_count(*a_id) == 0);
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.rules_broken RENAME TO baseline_rules");
+
+        // Recovers once the schema is back.
+        CHECK(store.member_count_checked(*a_id).value_or(0) == 2);
+    }
+}
+
+// ── Post-mutation hook (#5513) ─────────────────────────────────────────────────
+// The heartbeat reconcile's caches are dropped by this hook on a committed update (a deploy
+// rewrites the deployed snapshot) or delete, BEFORE the caller's own policy-generation bump.
+
+TEST_CASE("BaselineStore: the baseline-mutation hook fires once per committed update and delete",
+          "[pg][baseline_store][baseline_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+
+    int fired = 0;
+    std::vector<bool> present_seen;       // is the row there when the hook runs
+    std::vector<std::string> deployed_seen; // the deployed set the hook can already read
+    std::string id;
+    store.set_on_baseline_mutation([&] {
+        ++fired;
+        present_seen.push_back(!id.empty() && store.get_baseline(id).has_value());
+        const auto d = store.deployed_member_rule_ids();
+        deployed_seen.push_back(d.has_value() ? std::to_string(d->size()) : std::string("degraded"));
+    });
+
+    auto created = store.create_baseline(make_baseline("hooked"));
+    REQUIRE(created.has_value());
+    id = *created;
+    CHECK(fired == 0);  // a create is a draft: nothing deployed changed
+    REQUIRE(store.set_members(id, {"r1", "r2"}).has_value());
+    REQUIRE(store.set_assignment(id, {}).has_value());
+    CHECK(fired == 0);  // membership and assignment edits do not touch the deployed snapshot
+
+    deploy(store, id);  // update_baseline writing the deployed snapshot
+    CHECK(fired == 1);
+    REQUIRE(deployed_seen.size() == 1);
+    CHECK(deployed_seen[0] == "2");  // AFTER commit: the new deployed set is already readable
+    CHECK(present_seen[0]);
+
+    REQUIRE(store.delete_baseline(id).has_value());
+    CHECK(fired == 2);
+    REQUIRE(present_seen.size() == 2);
+    CHECK_FALSE(present_seen[1]);  // AFTER commit: the row is already gone
+    CHECK(deployed_seen[1] == "0");
+
+    // A mutation that did not commit does not fire it.
+    auto b = make_baseline("ghost");
+    b.baseline_id = "does-not-exist";
+    CHECK_FALSE(store.update_baseline(b).has_value());
+    CHECK_FALSE(store.delete_baseline("does-not-exist").has_value());
+    auto dup1 = store.create_baseline(make_baseline("dup"));
+    REQUIRE(dup1.has_value());
+    auto other = store.create_baseline(make_baseline("other"));
+    REQUIRE(other.has_value());
+    auto clash = store.get_baseline(*other);
+    REQUIRE(clash.has_value());
+    clash->name = "dup";
+    CHECK_FALSE(store.update_baseline(*clash).has_value());  // name conflict
+    CHECK(fired == 2);
+}
+
+TEST_CASE("BaselineStore: a throwing baseline-mutation hook never breaks the mutation",
+          "[pg][baseline_store][baseline_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    int fired = 0;
+    SECTION("std::exception") {
+        store.set_on_baseline_mutation([&] {
+            ++fired;
+            throw std::runtime_error("hook exploded");
+        });
+    }
+    SECTION("a non-std exception") {
+        store.set_on_baseline_mutation([&] {
+            ++fired;
+            throw 42;
+        });
+    }
+    auto created = store.create_baseline(make_baseline("throws"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+    REQUIRE(store.set_members(id, {"r1"}).has_value());
+    deploy(store, id);  // update_baseline succeeds although the hook throws
+    const auto got = store.get_baseline(id);
+    REQUIRE(got.has_value());
+    CHECK(got->lifecycle == kBaselineDeployed);  // committed
+    REQUIRE(store.delete_baseline(id).has_value());
+    CHECK(fired == 2);
+
+    // No hook at all (the default, and what clearing it restores) is fine.
+    store.set_on_baseline_mutation({});
+    auto again = store.create_baseline(make_baseline("after"));
+    REQUIRE(again.has_value());
+    deploy(store, *again);
+    CHECK(fired == 2);
+}
+
+TEST_CASE("BaselineStore: the baseline-mutation hook runs with no pool lease held",
+          "[pg][baseline_store][baseline_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    // One connection: if the mutating thread still held its lease while the hook ran, the
+    // hook's own acquire could not succeed.
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    int leases_granted = 0;
+    int fired = 0;
+    store.set_on_baseline_mutation([&] {
+        ++fired;
+        if (auto lease = pool.try_acquire_for(std::chrono::milliseconds(200)))
+            ++leases_granted;
+    });
+    auto created = store.create_baseline(make_baseline("leased"));
+    REQUIRE(created.has_value());
+    auto b = store.get_baseline(*created);
+    REQUIRE(b.has_value());
+    b->description = "edited";
+    REQUIRE(store.update_baseline(*b).has_value());
+    REQUIRE(store.delete_baseline(*created).has_value());
+    CHECK(fired == 2);
+    CHECK(leases_granted == 2);
+}
+
+TEST_CASE("BaselineStore: a mutation that fails inside the database does not fire the baseline-mutation hook",
+          "[pg][baseline_store][baseline_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    auto created = store.create_baseline(make_baseline("sql-error"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+    auto row = store.get_baseline(id);
+    REQUIRE(row.has_value());
+
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+
+    // Break the table from a second connection: the generic SQL-error arm of both writers. The
+    // rename back runs on EVERY exit, including a failed REQUIRE below (declared after the
+    // rename it undoes, so it destructs first).
+    exec_sql(db.dsn(), "ALTER TABLE baseline_store.baselines RENAME TO baselines_broken");
+    bool renamed_back = false;
+    const auto restore_table = [&] {
+        if (!renamed_back)
+            exec_sql_nothrow(db.dsn(),
+                             "ALTER TABLE baseline_store.baselines_broken RENAME TO baselines");
+    };
+    yuzu::test::ScopeExit restore{restore_table};
+    row->description = "edited";
+    const auto upd = store.update_baseline(*row);
+    REQUIRE_FALSE(upd.has_value());
+    CHECK(upd.error().find("update failed") != std::string::npos);
+    const auto del = store.delete_baseline(id);
+    REQUIRE_FALSE(del.has_value());
+    CHECK(del.error().find("delete failed") != std::string::npos);
+    CHECK(fired == 0);  // nothing committed, nothing announced
+
+    // And once the table is back the same calls commit and fire.
+    exec_sql(db.dsn(), "ALTER TABLE baseline_store.baselines_broken RENAME TO baselines");
+    renamed_back = true;
+    REQUIRE(store.update_baseline(*row).has_value());
+    REQUIRE(store.delete_baseline(id).has_value());
+    CHECK(fired == 2);
+}
+
+TEST_CASE("BaselineStore: a mutation that cannot get a connection does not fire the baseline-mutation hook",
+          "[pg][baseline_store][baseline_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    // One connection, held by the test, and a short saturation fast-fail: the writers' bounded
+    // acquire gives up at once (the !lease arm) instead of waiting out its full write timeout.
+    PgPool pool{{.conninfo = db.dsn(), .size = 1, .saturated_fast_fail = std::chrono::milliseconds{1}}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    auto created = store.create_baseline(make_baseline("no-lease"));
+    REQUIRE(created.has_value());
+    auto row = store.get_baseline(*created);
+    REQUIRE(row.has_value());
+
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    {
+        auto held = pool.acquire();
+        REQUIRE(held);
+        const auto upd = store.update_baseline(*row);
+        REQUIRE_FALSE(upd.has_value());
+        CHECK(upd.error().find("no database connection") != std::string::npos);
+        const auto del = store.delete_baseline(*created);
+        REQUIRE_FALSE(del.has_value());
+        CHECK(del.error().find("no database connection") != std::string::npos);
+    }
+    CHECK(fired == 0);
+    REQUIRE(store.delete_baseline(*created).has_value());  // the lease is back: it commits and fires
+    CHECK(fired == 1);
+}
+
+TEST_CASE("BaselineStore: a create fires the baseline-mutation hook only when the baseline is created deployed",
+          "[pg][baseline_store][baseline_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};  // size 1: also proves no lease is held in the hook
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+
+    int fired = 0;
+    std::vector<std::string> deployed_seen;
+    store.set_on_baseline_mutation([&] {
+        ++fired;
+        const auto d = store.deployed_member_rule_ids();
+        deployed_seen.push_back(d.has_value() ? std::to_string(d->size()) : std::string("degraded"));
+    });
+
+    // A draft create (what every route does) changes no deployed set: silent.
+    REQUIRE(store.create_baseline(make_baseline("draft-one")).has_value());
+    CHECK(fired == 0);
+
+    // A create that is already deployed does change it: fires once, AFTER commit, so the hook
+    // already reads the new deployed set, and with no lease held (the pool has one connection).
+    auto dep = make_baseline("born-deployed");
+    dep.lifecycle = kBaselineDeployed;
+    dep.deployed_snapshot = nlohmann::json(std::vector<std::string>{"r1", "r2", "r3"}).dump();
+    dep.deployed_by = "bob";
+    REQUIRE(store.create_baseline(dep).has_value());
+    CHECK(fired == 1);
+    REQUIRE(deployed_seen.size() == 1);
+    CHECK(deployed_seen[0] == "3");
+
+    // A create that fails (name conflict, invalid lifecycle) fires nothing.
+    CHECK_FALSE(store.create_baseline(dep).has_value());
+    auto bad = make_baseline("bad-lifecycle");
+    bad.lifecycle = "bogus";
+    CHECK_FALSE(store.create_baseline(bad).has_value());
+    CHECK(fired == 1);
 }

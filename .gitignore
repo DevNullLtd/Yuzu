@@ -3,6 +3,9 @@
 # created by scripts/setup.sh. Legacy names are kept ignored for old checkouts.
 build/
 build-*/
+# The coverage gate's lock files sit beside the build dir (not inside it), so `build-*/` misses them.
+/build-*.lock
+/build-*.lock.takeover
 builddir/
 builddir-*/
 clion-build/
@@ -12,15 +15,17 @@ out/
 
 # Agent-bundle delivery image: build context staged by scripts/build-agent-bundle.sh
 # (downloaded release archives + the laid-out /opt/yuzu-agents tree). Large, derived.
-deploy/docker/.agent-bundle-build/
+deploy/docker/.agent-bundle-build*/
 
 # Erlang / rebar3
-# `_build/` is the canonical rebar3 base dir. `_build_eunit/` and
-# `_build_ct/` are per-suite base dirs set via REBAR_BASE_DIR in
-# meson.build so parallel meson test invocations don't race on a
-# shared ebin tree (Windows `.bea#`→`.beam` rename race in `proper`).
+# `_build/` is the canonical rebar3 base dir. `_build_eunit_<K>/` (one per
+# eunit shard) and `_build_ct/` are per-test base dirs set via
+# REBAR_BASE_DIR in meson.build so parallel meson test invocations don't
+# race on a shared ebin tree (Windows `.bea#`→`.beam` rename race in
+# `proper`). The glob also covers the pre-shard `_build_eunit/` and
+# scripts/ci/check-gateway-eunit-order.sh's `_build_eunit_order/`.
 gateway/_build/
-gateway/_build_eunit/
+gateway/_build_eunit*/
 gateway/_build_eunit_test/
 gateway/_build_ct/
 gateway/_build_ct_realup/
@@ -81,6 +86,8 @@ CLion.ini
 .env
 .env.*
 !.env.example
+# Public CA/leaf CERTIFICATES for the gateway CRL tests (#6016): no private keys.
+!gateway/apps/yuzu_gw/test/fixtures/crl/*.pem
 
 # OS
 .DS_Store
@@ -106,6 +113,7 @@ _build_out.txt
 build_log.txt
 .claude/settings.local.json
 .claude/scheduled_tasks.lock
+.serena/
 .mcp.json
 .uat-sanitizer/
 *.local.md
@@ -184,6 +192,8 @@ docs/dex-brd-coverage.md
 # Local-only working directories — scratch notes, throwaway spikes, agent
 # skill-install stray targets, and personal tuning prefs. Never track.
 .scratch/
+# Private local execution evidence may contain authenticated UAT session files.
+/.agent-runs/
 .lora-prefs/
 .agents/
 spike/
@@ -201,8 +211,14 @@ spike/
 # tests/prometheus/run_promtool_tests.py; a fresh mkdtemp per gate() call
 # since #2340 PR-4, so only a killed run leaves one of these behind)
 .promtool-canary-*/
+# promtool test shards written beside the test file by run_test_rules(); same
+# story - only a killed run (SIGKILL, cancelled job) skips the cleanup
+tests/prometheus/.promtool-shard-*.test.yml
 
 # marker-extracted yuzu-guardian-journal rules (#2340 PR-4), materialized
 # fresh on every run by tests/prometheus/run_promtool_tests.py from the
 # commented block in docs/prometheus/yuzu-alerts.yml - never committed
 tests/prometheus/generated/
+
+# Destructive/forensic dispatch record written by scripts/test/instructions_runner.py (#5261)
+instructions-runner-*.manifest.jsonl

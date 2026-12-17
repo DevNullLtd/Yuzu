@@ -36,12 +36,14 @@
 #include "oidc_principal.hpp"
 #include "oidc_provider.hpp"
 #include "runtime_config_store.hpp"
+#include "secure_random.hpp"
 #include "session_store.hpp"
 #include "tag_store.hpp"
 #include "test_auth_db_pg_helper.hpp"
 #include "test_auth_db_rbac_pg_template.hpp" // clone already carries the rbac_store schema
 #include "test_principal_lock_gate.hpp"
 #include "test_route_sink.hpp"
+#include "test_token_issuance_fault.hpp"
 #include "update_registry.hpp"
 #include "../test_helpers.hpp"
 #include <yuzu/metrics.hpp>
@@ -54,14 +56,21 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <httplib.h>
+
+#include <ctime>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+
+using yuzu::server::auth::SessionTouch;
 
 namespace fs = std::filesystem;
 using namespace yuzu::server;
@@ -127,10 +136,18 @@ struct SettingsRoutesHarness {
     // tests can act as different principals against the same harness.
     std::string session_user;
     auth::Role session_role{auth::Role::admin};
+    bool elevated{false};
 
     // Audit capture — each audit_fn_ call from the routes layer appends an
     // entry. Tests assert on this to verify CC7.2 evidence emission.
     std::vector<AuditCall> audit_calls;
+    // The audit-first `attempted` rows (the bool-returning hook) and a switch that makes that
+    // write fail. A token caller is exempt from the same-site gate; the cross-site cases set a
+    // cookie source ("local") and Origin/Host headers explicitly.
+    std::vector<AuditCall> attempts;
+    bool attempt_audit_ok{true};
+    bool outcome_audit_ok{true}; // the post-change success row (bool hook)
+    std::string session_source{"api_token"};
 
     SettingsRoutesHarness() : tmp(unique_temp_path("settings-routes-users")) {
         cfg.auth_config_path = tmp.path / "auth.cfg";
@@ -146,11 +163,14 @@ struct SettingsRoutesHarness {
             auth::Session s;
             s.username = session_user;
             s.role = session_role;
+            s.auth_source = session_source;
             return s;
         };
 
         auto admin_fn = [this](const httplib::Request&, httplib::Response& res) {
-            if (session_user.empty() || session_role != auth::Role::admin) {
+            // `elevated` models a JIT-elevated `user` session: require_admin admits it through
+            // effective_role while the session's own durable role stays `user`.
+            if (session_user.empty() || (session_role != auth::Role::admin && !elevated)) {
                 res.status = 403;
                 return false;
             }
@@ -169,6 +189,17 @@ struct SettingsRoutesHarness {
             return true;
         };
 
+        auto audit_read_fn = [this](const httplib::Request&, const std::string& action,
+                                    const std::string& result, const std::string& target_type,
+                                    const std::string& target_id,
+                                    const std::string& detail) -> bool {
+            const bool attempted = result == "attempted";
+            if (attempted ? !attempt_audit_ok : !outcome_audit_ok)
+                return false;
+            (attempted ? attempts : audit_calls)
+                .push_back({action, result, target_type, target_id, detail});
+            return true;
+        };
         auto gateway_count_fn = []() -> std::size_t { return 0; };
         auto agents_json_fn = []() -> std::string { return "[]"; };
 
@@ -182,7 +213,8 @@ struct SettingsRoutesHarness {
                                /*audit_store=*/nullptr,
                                /*gateway_enabled=*/false,
                                gateway_count_fn, agents_json_fn,
-                               oidc_mu, oidc_provider);
+                               oidc_mu, oidc_provider, /*metrics_registry=*/nullptr,
+                               /*step_up_fn=*/{}, audit_read_fn);
     }
     // No destructor — TmpDirGuard cleans the temp dir on its own; nothing
     // else owns OS resources. The previous fixture had to stop() the
@@ -277,6 +309,9 @@ struct SettingsAdr2001Harness {
     std::unique_ptr<oidc::OidcProvider> oidc_provider; // empty
     std::unique_ptr<ScimStore> scim_store;
     std::unique_ptr<ApiTokenStore> token_store;
+    // Wired only on request (`SettingsAdr2001Harness{true}`): the HTMX token-create arms audit
+    // straight into the AuditStore, not through audit_fn, so a case that reads those rows needs one.
+    std::unique_ptr<AuditStore> audit_store;
     SettingsRoutes routes;
     yuzu::server::test::TestRouteSink sink;
     // #4966: wired so the last-Administrator refusal counter is observable.
@@ -290,7 +325,26 @@ struct SettingsAdr2001Harness {
 
     std::string session_user{"admin"};
     auth::Role session_role{auth::Role::admin};
+    bool elevated{false};
     std::vector<AuditCall> audit_calls;
+    // The audit-first `attempted` rows (the bool-returning hook) and a switch that makes that
+    // write fail. A token caller is exempt from the same-site gate; the cross-site cases set a
+    // cookie source ("local") and Origin/Host headers explicitly.
+    std::vector<AuditCall> attempts;
+    bool attempt_audit_ok{true};
+    bool outcome_audit_ok{true}; // the post-change success row (bool hook)
+    std::string session_source{"api_token"};
+    // Token issuance hardening: a token-authenticated session carries the calling token's own id,
+    // and the store re-reads that row before it mints. `use_live_bearer()` mints a real bearer for
+    // the session principal and points the session at it; `bearer_rows` is how many rows that adds
+    // to the store (so a count assertion states "the minted ones" as size() - bearer_rows).
+    std::string session_api_token_id;
+    std::size_t bearer_rows{0};
+    // The MFA step-up gate: records every action label it is asked about and, while
+    // `step_up_refuse` is set, refuses like a session without fresh MFA proof.
+    bool step_up_refuse{false};
+    bool step_up_plain_body{false}; // refuse with a non-envelope body
+    std::vector<std::string> step_up_labels;
 
     ~SettingsAdr2001Harness() {
         wipe_fault.repair();
@@ -300,13 +354,25 @@ struct SettingsAdr2001Harness {
     SettingsAdr2001Harness(const SettingsAdr2001Harness&) = delete;
     SettingsAdr2001Harness& operator=(const SettingsAdr2001Harness&) = delete;
 
+    void use_live_bearer() {
+        const auto exp = static_cast<int64_t>(std::time(nullptr)) + 3600;
+        REQUIRE(token_store->create_token("session-bearer", session_user, exp).has_value());
+        const auto rows = token_store->list_tokens(session_user);
+        REQUIRE(rows.has_value());
+        for (const auto& t : *rows)
+            if (t.name == "session-bearer")
+                session_api_token_id = t.token_id;
+        REQUIRE_FALSE(session_api_token_id.empty());
+        bearer_rows = 1;
+    }
+
     void use_session_store() {
         session_store = std::make_unique<yuzu::server::SessionStore>(auth_db.pool());
         REQUIRE(session_store->is_open());
         auth_mgr.set_session_store(session_store.get());
     }
 
-    SettingsAdr2001Harness() {
+    explicit SettingsAdr2001Harness(bool with_audit_store = false) {
         auth_mgr.set_auth_db(auth_db.get());
         rbac_guard = std::make_unique<yuzu::server::RbacStore>(auth_db.pool());
         REQUIRE(rbac_guard->is_open());
@@ -319,6 +385,10 @@ struct SettingsAdr2001Harness {
         token_store = std::make_unique<ApiTokenStore>(auth_db.pool());
         REQUIRE(token_store->is_open());
         routes.set_scim_store(scim_store.get());
+        if (with_audit_store) {
+            audit_store = std::make_unique<AuditStore>(auth_db.pool());
+            REQUIRE(audit_store->is_open());
+        }
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
@@ -327,10 +397,14 @@ struct SettingsAdr2001Harness {
             auth::Session s;
             s.username = session_user;
             s.role = session_role;
+            s.auth_source = session_source;
+            s.api_token_id = session_api_token_id;
             return s;
         };
         auto admin_fn = [this](const httplib::Request&, httplib::Response& res) {
-            if (session_user.empty() || session_role != auth::Role::admin) {
+            // `elevated` models a JIT-elevated `user` session: require_admin admits it through
+            // effective_role while the session's own durable role stays `user`.
+            if (session_user.empty() || (session_role != auth::Role::admin && !elevated)) {
                 res.status = 403;
                 return false;
             }
@@ -344,18 +418,44 @@ struct SettingsAdr2001Harness {
             audit_calls.push_back({action, result, target_type, target_id, detail});
             return true;
         };
+        auto audit_read_fn = [this](const httplib::Request&, const std::string& action,
+                                    const std::string& result, const std::string& target_type,
+                                    const std::string& target_id,
+                                    const std::string& detail) -> bool {
+            const bool attempted = result == "attempted";
+            if (attempted ? !attempt_audit_ok : !outcome_audit_ok)
+                return false;
+            (attempted ? attempts : audit_calls)
+                .push_back({action, result, target_type, target_id, detail});
+            return true;
+        };
         auto gateway_count_fn = []() -> std::size_t { return 0; };
         auto agents_json_fn = []() -> std::string { return "[]"; };
+
+        auto step_up_fn = [this](const httplib::Request&, httplib::Response& res,
+                                 const auth::Session&, const std::string& label) -> bool {
+            step_up_labels.push_back(label);
+            if (step_up_refuse) {
+                res.status = 403;
+                res.set_content(
+                    step_up_plain_body
+                        ? std::string("not json")
+                        : std::string(
+                              R"({"error":{"code":403,"message":"MFA step-up refused for test"}})"),
+                    "application/json");
+                return false;
+            }
+            return true;
+        };
 
         routes.register_routes(sink, auth_fn, admin_fn, perm_fn, audit_fn, cfg, auth_mgr,
                                auto_approve, token_store.get(),
                                /*mgmt_group_store=*/nullptr,
                                /*tag_store=*/nullptr,
                                /*update_registry=*/nullptr,
-                               /*runtime_config_store=*/nullptr,
-                               /*audit_store=*/nullptr,
+                               /*runtime_config_store=*/nullptr, audit_store.get(),
                                /*gateway_enabled=*/false, gateway_count_fn, agents_json_fn,
-                               oidc_mu, oidc_provider, &metrics);
+                               oidc_mu, oidc_provider, &metrics, step_up_fn, audit_read_fn);
     }
 
     auto delete_user(const std::string& username) {
@@ -416,6 +516,43 @@ TEST_CASE("SettingsRoutes DELETE /api/settings/users: admin cannot delete self",
     CHECK(h.has_audit("user.delete", "denied", "User", "admin"));
 }
 
+TEST_CASE("SettingsRoutes POST role: a JIT-elevated user cannot change an account role",
+          "[settings][users][elevation]") {
+    SettingsRoutesHarness h;
+    h.session_user = "mallory";
+    h.session_role = auth::Role::user; // durable role
+    h.elevated = true;                 // admitted by admin_fn through the elevation
+    auto res = h.Post("/api/settings/users/bob/role", R"({"role":"admin"})");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.has_audit("user.role_change", "denied", "User", "bob"));
+    CHECK(h.audit_calls.back().detail == "elevated_session_role_change_blocked");
+    CHECK(h.auth_mgr.get_user_role("bob") == auth::Role::user); // unchanged
+}
+
+TEST_CASE("SettingsRoutes POST role: a JIT-elevated user cannot mint a standing admin; "
+          "an administrator still can",
+          "[pg][settings][users][elevation]") {
+    SettingsAdr2001Harness h;
+    h.session_user = "mallory";
+    h.session_role = auth::Role::user;
+    h.elevated = true;
+    auto res = h.set_role("bob", "admin");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.audit_detail("user.role_change", "denied", "bob") ==
+          "elevated_session_role_change_blocked");
+    CHECK(h.auth_mgr.get_user_role("bob") == auth::Role::user); // unchanged
+    // The same call from a session whose own role is admin still works.
+    h.session_user = "admin";
+    h.session_role = auth::Role::admin;
+    h.elevated = false;
+    res = h.set_role("bob", "admin");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(h.auth_mgr.get_user_role("bob") == auth::Role::admin);
+}
+
 TEST_CASE("SettingsRoutes DELETE /api/settings/users: admin can delete other users",
           "[pg][settings][users]") {
     // Governance Gate 7 BLOCKING fix (UP-7): a null ApiTokenStore now fails
@@ -430,6 +567,35 @@ TEST_CASE("SettingsRoutes DELETE /api/settings/users: admin can delete other use
     CHECK_FALSE(h.auth_mgr.get_user_role("bob").has_value());
     // Successful destructive op also requires an audit entry (CO-1).
     CHECK(h.has_audit("user.delete", "success", "User", "bob"));
+}
+
+TEST_CASE("SettingsRoutes POST /api/settings/users: re-creating a removed username is refused "
+          "honestly, not as a weak password",
+          "[pg][settings][users]") {
+    SettingsAdr2001Harness h;
+    REQUIRE(h.delete_user("bob")->status == 200);
+    h.audit_calls.clear();
+
+    // A policy-valid password: the store (not the policy) refuses, because the removed account's
+    // row still holds the name.
+    auto res = h.sink.Post("/api/settings/users", "username=bob&password=anotherpassword1",
+                           "application/x-www-form-urlencoded");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(res->body.find("removed account") != std::string::npos);
+    CHECK(res->body.find("at least") == std::string::npos);
+    CHECK(res->body.find("anotherpassword1") == std::string::npos); // never echoed
+    CHECK(res->get_header_value("HX-Trigger").find("anotherpassword1") == std::string::npos);
+    CHECK(h.audit_detail("user.create", "denied", "bob") == "create_refused");
+    CHECK_FALSE(h.auth_mgr.get_user_role("bob").has_value());
+
+    // A genuinely short password is still the weak-password answer.
+    res = h.sink.Post("/api/settings/users", "username=carol&password=short",
+                      "application/x-www-form-urlencoded");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(res->body.find("at least") != std::string::npos);
+    CHECK(h.audit_detail("user.create", "denied", "carol") == "weak_password");
 }
 
 TEST_CASE("SettingsRoutes DELETE /api/settings/users: a null ApiTokenStore fails CLOSED "
@@ -715,6 +881,32 @@ TEST_CASE("is_valid_principal: rejects an over-255-byte principal", "[settings][
 // The guard must: (1) return 400, (2) emit the short-password error toast,
 // (3) audit the attempt as denied with detail="weak_password", (4) leave
 // the user NOT persisted.
+
+TEST_CASE("SettingsRoutes POST /api/settings/users: a dot-only username is refused",
+          "[settings][users]") {
+    SettingsRoutesHarness h;
+    h.session_user = "admin";
+    h.session_role = auth::Role::admin;
+    for (const char* name : {".", "..", "..."}) {
+        INFO(name);
+        auto res = h.Post("/api/settings/users",
+                          std::string("username=") + name + "&password=a-long-enough-password",
+                          "application/x-www-form-urlencoded");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK_FALSE(h.has_user(name));
+        CHECK(h.has_audit("user.create", "denied", "User", name));
+    }
+    // A name that merely contains a dot is fine, at either end.
+    for (const char* name : {"a.b", ".hidden", "x.", "-x"}) {
+        INFO(name);
+        auto ok = h.Post("/api/settings/users",
+                         std::string("username=") + name + "&password=a-long-enough-password",
+                         "application/x-www-form-urlencoded");
+        REQUIRE(ok);
+        CHECK(ok->status == 200);
+    }
+}
 
 TEST_CASE("SettingsRoutes POST /api/settings/users: short password rejected with toast",
           "[settings][users][weak-password]") {
@@ -1029,6 +1221,47 @@ TEST_CASE("SettingsRoutes DELETE /api/settings/users: revokes a SCIM-linked OIDC
     CHECK(found_success);
 }
 
+TEST_CASE("SettingsRoutes DELETE /api/settings/users: the post-commit erasure hook gets the slug "
+          "and every linked principal; a refused delete never runs it; a throwing hook never "
+          "changes the answer (ADR-0071)",
+          "[pg][settings][users][adr2001][erasure]") {
+    SettingsAdr2001Harness h;
+    std::vector<std::vector<std::string>> calls;
+    bool throws = false;
+    h.routes.set_on_deprovisioned([&](const std::vector<std::string>& principals) {
+        calls.push_back(principals);
+        if (throws)
+            throw std::runtime_error("erasure exploded");
+    });
+
+    REQUIRE(h.auth_mgr.upsert_user("carol", "carolpassword1", auth::Role::user));
+    auto resource = h.scim_store->create_resource("carol");
+    REQUIRE(resource.has_value());
+    const std::string iss = "https://idp.example.com/";
+    REQUIRE(h.scim_store->upsert_link(iss, "sub-carol-2", resource->scim_id));
+    auto res = h.delete_user("carol");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    REQUIRE(calls.size() == 1);
+    CHECK(std::ranges::find(calls[0], std::string("carol")) != calls[0].end());
+    CHECK(std::ranges::find(calls[0], oidc::oidc_principal_id(iss, "sub-carol-2")) !=
+          calls[0].end());
+
+    // The last administrator is refused (409): the account stays, so nothing is erased.
+    h.session_user = "ops";
+    REQUIRE(h.delete_user("admin")->status == 409);
+    CHECK(calls.size() == 1);
+
+    // A throwing hook: the committed delete still answers 200.
+    throws = true;
+    auto bob = h.delete_user("bob");
+    REQUIRE(bob);
+    CHECK(bob->status == 200);
+    CHECK_FALSE(h.auth_mgr.get_user_role("bob").has_value());
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[1] == std::vector<std::string>{"bob"});
+}
+
 // ── #5342 password buttons + CSP (no hx-on) ─────────────────────────────────
 //
 // Own LOCAL row → "Change password" (data-pw-action="self"); every other LOCAL
@@ -1120,6 +1353,183 @@ TEST_CASE("SettingsRoutes GET /fragments/settings/users: no password controls on
         CHECK(count_of(body, "data-pw-action=") == 2);
         CHECK(body.find("hx-on") == std::string::npos);
     }
+}
+
+// ── #4644: the API-token form's ttl_hours is strict, and refusal mints nothing ──
+// `ttl_hours` of `0x5` used to read as 0 (never expires) and a negative TTL still computes 0.
+// This form answers 200 with a feedback span (its existing convention), so the proof that
+// matters is that NO token exists afterwards. `0`, an empty field and `-0` keep their documented
+// meaning (no expiry).
+TEST_CASE("SettingsRoutes POST api-tokens: a malformed or negative ttl_hours mints nothing",
+          "[pg][settings][api_tokens][numeric_params]") {
+    constexpr const char* kFormCt = "application/x-www-form-urlencoded";
+    for (const char* body : {"name=t1&ttl_hours=0x5", "name=t1&ttl_hours=5h", "name=t1&ttl_hours=%205",
+                             "name=t1&ttl_hours=1e1", "name=t1&ttl_hours=-1",
+                             "name=t1&ttl_hours=99999999999999999999"}) {
+        SettingsAdr2001Harness h;
+        INFO(body);
+        auto res = h.sink.Post("/api/settings/api-tokens", body, kFormCt);
+        REQUIRE(res);
+        CHECK(res->body.find("Invalid TTL value") != std::string::npos);
+        const auto listed = h.token_store->list_tokens();
+        REQUIRE(listed.has_value());
+        CHECK(listed->empty());
+    }
+}
+
+// ── Token issuance hardening: the refusal arms of the dashboard create form ──
+// htmx 2 drops 4xx/5xx responses for #api-token-section, so every arm answers HTTP 200 with the
+// `feedback-error` fragment (what the operator sees); the machine-visible signal is the audit row
+// (written straight to the AuditStore, not through audit_fn) and, for a retryable fault, Retry-After.
+TEST_CASE("SettingsRoutes POST api-tokens: an issuance refusal or a store fault renders the error "
+          "fragment with HTTP 200; the audit row and Retry-After carry the signal",
+          "[pg][settings][api_tokens][issuance][audit]") {
+    constexpr const char* kFormCt = "application/x-www-form-urlencoded";
+    SettingsAdr2001Harness h{/*with_audit_store=*/true};
+    h.session_source = "local"; // a cookie session: interactive, no bearer to recheck
+    auto post = [&] { return h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt); };
+    auto create_rows = [&] {
+        AuditQuery q;
+        q.action = "api_token.create";
+        auto rows = h.audit_store->query(q);
+        REQUIRE(rows.has_value());
+        return *rows;
+    };
+    auto minted = [&] {
+        const auto listed = h.token_store->list_tokens();
+        REQUIRE(listed.has_value());
+        return listed->size();
+    };
+
+    SECTION("a gate refusal: 200, the fixed refusal text, no Retry-After, denied/issuance_refused") {
+        h.token_store->set_issuance_gate(
+            [](const std::string&) { return IssuanceVerdict::kRefused; });
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("feedback-error") != std::string::npos);
+        CHECK(res->body.find(kIssuanceRefusedMsg) != std::string::npos);
+        CHECK(res->get_header_value("Retry-After").empty());
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "denied");
+        CHECK(rows[0].detail == "issuance_refused");
+        CHECK(minted() == 0);
+    }
+    SECTION("a gate that cannot decide: 200, a retry hint, Retry-After: 2, failure/store_unavailable") {
+        h.token_store->set_issuance_gate(
+            [](const std::string&) { return IssuanceVerdict::kUnavailable; });
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("feedback-error") != std::string::npos);
+        CHECK(res->body.find("Token store unavailable, please retry.") != std::string::npos);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail == "store_unavailable");
+        CHECK(minted() == 0);
+    }
+    SECTION("the store's INSERT is rejected with a permanent SQLSTATE: 200, the fixed rejection "
+            "text, no Retry-After, failure/store_rejected, never the database's own text") {
+        std::string body;
+        {
+            yuzu::test::IssuanceStoreFault fault{h.auth_db.dsn()};
+            auto res = post();
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(res->get_header_value("Retry-After").empty());
+            CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+            body = res->body;
+        }
+        CHECK(body.find("feedback-error") != std::string::npos);
+        CHECK(body.find("token store rejected the request") != std::string::npos);
+        CHECK(body.find("lifetime_origin_at") == std::string::npos);
+        CHECK(body.find("column") == std::string::npos);
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail == "store_rejected"); // exactly: no appended store text
+        CHECK(h.token_store->issuance_store_unavailable() == 1);
+        CHECK(minted() == 0); // the column is restored above, so the read-back works
+    }
+    SECTION("the store's INSERT fails with a transient SQLSTATE: 200, the retry text, "
+            "Retry-After: 2, failure/store_unavailable, never store_rejected") {
+        std::string body;
+        {
+            yuzu::test::IssuanceTransientInsertFault fault{h.auth_db.dsn()};
+            auto res = post();
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(res->get_header_value("Retry-After") == "2");
+            CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+            body = res->body;
+        }
+        CHECK(body.find("feedback-error") != std::string::npos);
+        CHECK(body.find("Token store unavailable, please retry.") != std::string::npos);
+        CHECK(body.find("yuzu_test") == std::string::npos);
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail == "store_unavailable");
+        CHECK(minted() == 0);
+    }
+    SECTION("a CSPRNG failure: 200, the entropy text, Retry-After: 5, a csprng_unavailable audit row") {
+        yuzu::server::test_hooks::force_next_failure_for_this_thread();
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("feedback-error") != std::string::npos);
+        CHECK(res->body.find("CSPRNG unavailable") != std::string::npos);
+        CHECK(res->get_header_value("Retry-After") == "5");
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail.find("csprng_unavailable") != std::string::npos);
+        CHECK(minted() == 0);
+    }
+}
+
+TEST_CASE("SettingsRoutes POST api-tokens: an empty or literal-zero ttl_hours still mints a token",
+          "[pg][settings][api_tokens][numeric_params]") {
+    constexpr const char* kFormCt = "application/x-www-form-urlencoded";
+    for (const char* body : {"name=t1", "name=t1&ttl_hours=", "name=t1&ttl_hours=0",
+                             "name=t1&ttl_hours=-0", "name=t1&ttl_hours=24"}) {
+        SettingsAdr2001Harness h;
+        h.use_live_bearer();
+        INFO(body);
+        auto res = h.sink.Post("/api/settings/api-tokens", body, kFormCt);
+        REQUIRE(res);
+        CHECK(res->body.find("Invalid TTL value") == std::string::npos);
+        const auto listed = h.token_store->list_tokens();
+        REQUIRE(listed.has_value());
+        CHECK(listed->size() == 1 + h.bearer_rows);
+    }
+}
+
+// The auto-approve rule index is a `(\d+)` path segment: a 21-digit value made `stoul` THROW (a
+// 500). It cannot name a rule, so the engine reports "not found": the page re-renders (200), a
+// denied `rule_not_found` row is audited, and the rule list is untouched.
+TEST_CASE("SettingsRoutes auto-approve: a rule index that overflows is not a 500 and changes nothing",
+          "[pg][settings][numeric_params]") {
+    SettingsAdr2001Harness h;
+    h.auto_approve.add_rule({});
+    const auto before = h.auto_approve.list_rules().size();
+    auto toggle = h.sink.Post("/api/settings/auto-approve/99999999999999999999/toggle", "",
+                              "application/x-www-form-urlencoded");
+    REQUIRE(toggle);
+    CHECK(toggle->status == 200);
+    auto del = h.sink.Delete("/api/settings/auto-approve/99999999999999999999");
+    REQUIRE(del);
+    CHECK(del->status == 200);
+    CHECK(h.auto_approve.list_rules().size() == before);
+    std::size_t not_found_rows = 0;
+    for (const auto& c : h.audit_calls)
+        if (c.result == "denied" && c.detail.find("rule_not_found") != std::string::npos)
+            ++not_found_rows;
+    CHECK(not_found_rows == 2);
 }
 
 // ── #4966: the last-Administrator guard on the dashboard delete and role routes ──────────────
@@ -1382,9 +1792,124 @@ TEST_CASE("SettingsRoutes POST role: a lock-timeout store failure whose durable 
     CHECK(durable_sessions_of_bob() == 1); // still there: the repeat is not a convergence path
 }
 
+namespace {
+/// #4068: hold every connection of the harness pool so the next AuthDB lookup cannot lease one
+/// (AuthDB::get_user -> a store error, the state get_user_role() reports as DbError).
+std::vector<yuzu::server::pg::PgPool::Lease> drain_pool(yuzu::server::pg::PgPool& pool) {
+    std::vector<yuzu::server::pg::PgPool::Lease> held;
+    for (int i = 0; i < 64; ++i) {
+        auto lease = pool.try_acquire_for(std::chrono::milliseconds(50));
+        if (!lease)
+            break;
+        held.push_back(std::move(lease));
+    }
+    // The harness pool has 4 connections (AuthDbPg): a short drain would let the route succeed
+    // and turn the 503 assertions into a flake, so say so loudly instead.
+    REQUIRE(held.size() == 4);
+    return held;
+}
+} // namespace
+
+TEST_CASE("SettingsRoutes POST role: an AuthDB store error is a 503 audited store_unavailable, "
+          "not a 404 user_not_found (#4068)",
+          "[pg][settings][users][role][store-error]") {
+    SettingsAdr2001Harness h;
+    h.session_user = "ops";
+
+    std::unique_ptr<httplib::Response> res;
+    {
+        auto held = drain_pool(h.auth_db.pool());
+        REQUIRE_FALSE(held.empty());
+        res = h.set_role("bob", "admin");
+    }
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK_FALSE(h.has_audit("user.role_change", "denied", "User", "bob"));
+    CHECK(h.has_audit("user.role_change", "failure", "User", "bob"));
+    CHECK(h.audit_detail("user.role_change", "failure", "bob") == "store_unavailable");
+    CHECK(h.auth_mgr.get_user_role("bob") == auth::Role::user); // nothing changed
+
+    // A genuinely absent user is still the 404 / user_not_found.
+    auto missing = h.set_role("nobody_here", "admin");
+    REQUIRE(missing);
+    CHECK(missing->status == 404);
+    CHECK(h.audit_detail("user.role_change", "denied", "nobody_here") == "user_not_found");
+}
+
+TEST_CASE("SettingsRoutes POST /users: an AuthDB store error on the duplicate check is a 503, "
+          "creation does not proceed (#4068)",
+          "[pg][settings][users][create][store-error]") {
+    SettingsAdr2001Harness h;
+    h.session_user = "ops";
+
+    std::unique_ptr<httplib::Response> res;
+    {
+        auto held = drain_pool(h.auth_db.pool());
+        REQUIRE_FALSE(held.empty());
+        res = h.sink.Post("/api/settings/users", "username=newuser&password=anotherpassword1",
+                          "application/x-www-form-urlencoded");
+    }
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(h.audit_detail("user.create", "failure", "newuser") == "store_unavailable");
+    CHECK_FALSE(h.auth_mgr.get_user_role("newuser").has_value()); // never created
+}
+
 TEST_CASE("SettingsRoutes DELETE: a failed durable session wipe after the deactivation is a "
           "503 partial that says the account IS deactivated (#4966)",
           "[pg][settings][users][lifecycle_guard][wipefailed]") {
+    SettingsAdr2001Harness h;
+    h.session_user = "ops";
+    h.use_session_store();
+    const auto token = h.auth_mgr.create_local_session_for_test("bob", auth::Role::user, false);
+    REQUIRE_FALSE(token.empty());
+    const auto durable_sessions_of_bob = [&] {
+        auto lease = h.auth_db.pool().acquire();
+        REQUIRE(lease);
+        yuzu::server::pg::PgResult r = yuzu::server::pg::exec_params(
+            lease.get(), "SELECT 1 FROM session_store.sessions WHERE username = 'bob'",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        return PQntuples(r.get());
+    };
+    REQUIRE(durable_sessions_of_bob() == 1);
+    // Fires AFTER the deactivation commits, so the #4772 credentials-first revoke still persists
+    // and only the post-commit wipe inside remove_user_checked faults.
+    yuzu::test::SessionWipeFaultAfterDeactivation fault{h.auth_db.pool()};
+    fault.arm();
+
+    auto res = h.delete_user("bob");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    // The DELETE route DOES converge on a repeat (the second call re-runs the wipe), so it keeps
+    // the retry shape.
+    CHECK(res->get_header_value("Retry-After") == "2");
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["message"].get<std::string>().starts_with("User deactivated, but session"));
+    CHECK_FALSE(h.auth_mgr.get_user_role("bob").has_value()); // deactivated
+    CHECK(h.has_audit("user.delete", "partial", "User", "bob"));
+    CHECK(h.audit_detail("user.delete", "partial", "bob")
+              .starts_with("account_deactivated session_wipe_failed=true"));
+    // Once the store is healthy a repeat answers 404 (already inactive); there is nothing left to
+    // finish here, because the earlier revoke leg had already removed the session.
+    fault.repair();
+    // The credentials-first revoke (#4772) already deleted the durable session before the
+    // deactivation, so the post-commit wipe that faulted had nothing left to remove.
+    CHECK(durable_sessions_of_bob() == 0);
+    auto again = h.delete_user("bob");
+    REQUIRE(again);
+    CHECK(again->status == 404);
+    // ... and the repeat leaves it that way.
+    CHECK(durable_sessions_of_bob() == 0);
+    CHECK_FALSE(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
+}
+
+// #4772: the credentials-first revoke holds the durable session DELETE to the same fail-closed
+// contract as the token revoke. A row that did not delete survives and is rehydrated by another
+// replica (or after a restart), so the delete must refuse BEFORE touching the account.
+TEST_CASE("SettingsRoutes DELETE: a durable session delete that does not persist during the "
+          "credential revoke is a 500 partial and the account is NOT deleted (#4772)",
+          "[pg][settings][users][adr2001][sessions-persisted]") {
     SettingsAdr2001Harness h;
     h.session_user = "ops";
     h.use_session_store();
@@ -1404,25 +1929,27 @@ TEST_CASE("SettingsRoutes DELETE: a failed durable session wipe after the deacti
 
     auto res = h.delete_user("bob");
     REQUIRE(res);
-    CHECK(res->status == 503);
-    // The DELETE route DOES converge on a repeat (the second call re-runs the wipe), so it keeps
-    // the retry shape.
-    CHECK(res->get_header_value("Retry-After") == "2");
+    CHECK(res->status == 500);
     const auto body = nlohmann::json::parse(res->body);
-    CHECK(body["error"]["message"].get<std::string>().starts_with("User deactivated, but session"));
-    CHECK_FALSE(h.auth_mgr.get_user_role("bob").has_value()); // deactivated
+    CHECK(body["error"]["message"].get<std::string>().starts_with("Failed to revoke sessions"));
+    // NOT a clean delete: the account is untouched and the audit row says so.
+    CHECK(h.auth_mgr.get_user_role("bob").has_value());
     CHECK(h.has_audit("user.delete", "partial", "User", "bob"));
-    CHECK(h.audit_detail("user.delete", "partial", "bob")
-              .starts_with("account_deactivated session_wipe_failed=true"));
-    // A repeat once the store is healthy finishes the job and answers 404 (already inactive).
+    const auto detail = h.audit_detail("user.delete", "partial", "bob");
+    CHECK(detail.find("sessions_db_error=true") != std::string::npos);
+    CHECK(detail.find("api_tokens_db_error=true") == std::string::npos);
+    CHECK_FALSE(h.has_audit("user.delete", "success", "User", "bob"));
+
+    // The surviving durable row is exactly what the failed attempt left behind ...
     h.wipe_fault.repair();
-    CHECK(durable_sessions_of_bob() == 1); // the wipe failed: the durable session survived
+    CHECK(durable_sessions_of_bob() == 1);
+    // ... and a retry against a healthy store deprovisions for real.
     auto again = h.delete_user("bob");
     REQUIRE(again);
-    CHECK(again->status == 404);
-    // ... and it genuinely finished the job: the durable session is gone now.
+    CHECK(again->status == 200);
     CHECK(durable_sessions_of_bob() == 0);
-    CHECK_FALSE(h.auth_mgr.validate_session(token).has_value());
+    CHECK_FALSE(h.auth_mgr.get_user_role("bob").has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("SettingsRoutes POST role: a failed durable session wipe after the role change is a "
@@ -1496,4 +2023,484 @@ TEST_CASE("SettingsRoutes POST role: an INACTIVE account is a 404 user_not_found
     REQUIRE(r.status() == PGRES_TUPLES_OK);
     REQUIRE(PQntuples(r.get()) == 1);
     CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "user");
+}
+
+// The dashboard API-token mutations sit behind the same MFA step-up gate as POST /api/v1/tokens
+// and DELETE /api/v1/tokens/{id}. A refused step-up must stop the request before it mints or
+// revokes anything, and a passing one must leave the existing behaviour unchanged.
+TEST_CASE("SettingsRoutes POST api-tokens: a refused MFA step-up mints nothing",
+          "[pg][settings][api_tokens][step_up]") {
+    constexpr const char* kFormCt = "application/x-www-form-urlencoded";
+    SettingsAdr2001Harness h;
+    h.use_live_bearer();
+    h.step_up_refuse = true;
+
+    auto res = h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->get_header_value("HX-Trigger").find("MFA step-up refused for test") !=
+          std::string::npos);
+    REQUIRE(h.step_up_labels.size() == 1);
+    CHECK(h.step_up_labels[0] == "POST /api/settings/api-tokens");
+    const auto listed = h.token_store->list_tokens();
+    REQUIRE(listed.has_value());
+    CHECK(listed->size() == h.bearer_rows); // only the session's own bearer: nothing minted
+
+    h.step_up_refuse = false;
+    auto ok = h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt);
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    const auto after = h.token_store->list_tokens();
+    REQUIRE(after.has_value());
+    CHECK(after->size() == 1 + h.bearer_rows);
+}
+
+TEST_CASE("SettingsRoutes DELETE api-tokens: a refused MFA step-up revokes nothing",
+          "[pg][settings][api_tokens][step_up]") {
+    SettingsAdr2001Harness h;
+    REQUIRE(h.token_store->create_token("keep-me", "admin").has_value());
+    const auto before = h.token_store->list_tokens("admin");
+    REQUIRE(before.has_value());
+    REQUIRE(before->size() == 1);
+    const std::string id = (*before)[0].token_id;
+
+    h.step_up_refuse = true;
+    auto res = h.sink.Delete("/api/settings/api-tokens/" + id);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->get_header_value("HX-Trigger").find("MFA step-up refused for test") !=
+          std::string::npos);
+    REQUIRE(h.step_up_labels.size() == 1);
+    CHECK(h.step_up_labels[0] == "DELETE /api/settings/api-tokens/{id}");
+    const auto still = h.token_store->list_tokens("admin");
+    REQUIRE(still.has_value());
+    REQUIRE(still->size() == 1);
+    CHECK_FALSE((*still)[0].revoked);
+
+    h.step_up_refuse = false;
+    auto ok = h.sink.Delete("/api/settings/api-tokens/" + id);
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    const auto gone = h.token_store->list_tokens("admin");
+    REQUIRE(gone.has_value());
+    CHECK((gone->empty() || (*gone)[0].revoked));
+}
+
+// The gate runs before anything else in the handler. The dashboard answers a validation failure
+// with HTTP 200 and a feedback span, so a refused request that still comes back 403 with the
+// label recorded proves the step-up check ran before the form was read; for DELETE the same
+// holds for an id that does not exist.
+TEST_CASE("SettingsRoutes api-tokens: the step-up gate runs before form validation and lookup",
+          "[pg][settings][api_tokens][step_up]") {
+    constexpr const char* kFormCt = "application/x-www-form-urlencoded";
+    SettingsAdr2001Harness h;
+    h.step_up_refuse = true;
+
+    for (const char* body : {"name=", "name=t1&ttl_hours=0x5", "name=t1&mcp_tier=bogus",
+                             "name=t1&mcp_tier=operator"}) {
+        INFO(body);
+        h.step_up_labels.clear();
+        auto res = h.sink.Post("/api/settings/api-tokens", body, kFormCt);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.step_up_labels == std::vector<std::string>{"POST /api/settings/api-tokens"});
+    }
+    {
+        h.step_up_labels.clear();
+        auto res = h.sink.Post("/api/settings/api-tokens",
+                               "name=" + std::string(300, 'x'), kFormCt);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.step_up_labels.size() == 1);
+    }
+    {
+        h.step_up_labels.clear();
+        auto res = h.sink.Delete("/api/settings/api-tokens/does-not-exist");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.step_up_labels ==
+              std::vector<std::string>{"DELETE /api/settings/api-tokens/{id}"});
+    }
+    const auto listed = h.token_store->list_tokens();
+    REQUIRE(listed.has_value());
+    CHECK(listed->empty());
+}
+
+// An MCP-tier token needs an expiry of at most 90 days. The form must refuse the request itself,
+// as POST /api/v1/tokens does, instead of letting the store reject it and reporting the result as
+// a CSPRNG failure (503, the entropy-failure counter and a csprng_unavailable audit row).
+TEST_CASE("SettingsRoutes POST api-tokens: an MCP tier without a usable TTL is an input error, "
+          "not a CSPRNG failure",
+          "[pg][settings][api_tokens][numeric_params]") {
+    constexpr const char* kFormCt = "application/x-www-form-urlencoded";
+    auto csprng_failures = [](SettingsAdr2001Harness& h) {
+        return h.metrics
+            .counter("yuzu_secure_random_failure_total",
+                     {{"reason", "prng_failure"}, {"site", "api_token_htmx"}})
+            .value();
+    };
+    for (const char* body : {"name=t1&mcp_tier=operator", "name=t1&mcp_tier=operator&ttl_hours=0",
+                             "name=t1&mcp_tier=operator&ttl_hours=2161"}) {
+        SettingsAdr2001Harness h;
+        INFO(body);
+        auto res = h.sink.Post("/api/settings/api-tokens", body, kFormCt);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("feedback-error") != std::string::npos);
+        CHECK(res->body.find("CSPRNG") == std::string::npos);
+        CHECK(csprng_failures(h) == 0.0);
+        const auto listed = h.token_store->list_tokens();
+        REQUIRE(listed.has_value());
+        CHECK(listed->empty());
+    }
+    SettingsAdr2001Harness h;
+    h.use_live_bearer();
+    auto ok = h.sink.Post("/api/settings/api-tokens", "name=t1&mcp_tier=operator&ttl_hours=2160",
+                          kFormCt);
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    const auto listed = h.token_store->list_tokens();
+    REQUIRE(listed.has_value());
+    CHECK(listed->size() == 1 + h.bearer_rows);
+}
+
+// With no token store behind the routes, both token mutations answer 503 with an A4 envelope and an
+// error toast, before reaching any store call. SettingsRoutesHarness registers the routes with a
+// null ApiTokenStore, so this needs no Postgres.
+TEST_CASE("SettingsRoutes api-tokens: both mutations answer 503 when the token store is unavailable",
+          "[settings][api_tokens]") {
+    SettingsRoutesHarness h;
+    h.session_user = "admin";
+
+    auto created = h.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24",
+                          "application/x-www-form-urlencoded");
+    REQUIRE(created);
+    CHECK(created->status == 503);
+    CHECK(created->get_header_value("HX-Trigger").find("Token store unavailable") !=
+          std::string::npos);
+    CHECK(nlohmann::json::parse(created->body).contains("error"));
+
+    auto revoked = h.Delete("/api/settings/api-tokens/some-token");
+    REQUIRE(revoked);
+    CHECK(revoked->status == 503);
+    CHECK(revoked->get_header_value("HX-Trigger").find("Token store unavailable") !=
+          std::string::npos);
+    CHECK(nlohmann::json::parse(revoked->body).contains("error"));
+}
+
+// When the refusal body is not an A4 envelope the toast falls back to a fixed message instead of
+// showing nothing.
+TEST_CASE("SettingsRoutes api-tokens: a refused step-up without an envelope body still toasts",
+          "[pg][settings][api_tokens][step_up]") {
+    SettingsAdr2001Harness h;
+    h.step_up_refuse = true;
+    h.step_up_plain_body = true;
+
+    auto created = h.sink.Post("/api/settings/api-tokens", "name=t1",
+                               "application/x-www-form-urlencoded");
+    REQUIRE(created);
+    CHECK(created->status == 403);
+    CHECK(created->get_header_value("HX-Trigger").find("MFA step-up required") !=
+          std::string::npos);
+
+    auto revoked = h.sink.Delete("/api/settings/api-tokens/some-token");
+    REQUIRE(revoked);
+    CHECK(revoked->status == 403);
+    CHECK(revoked->get_header_value("HX-Trigger").find("MFA step-up required") !=
+          std::string::npos);
+}
+
+// ── Same-site gate and audit-first on the Users and roles write path ────────────
+//
+// A cookie session needs an Origin/Referer naming this site (browser_write_is_cross_site); a
+// token caller does not. An `attempted` row is written first and a failed write refuses the
+// change with 503 + Sec-Audit-Failed (audited_write.hpp, ADR-0033 section 9).
+
+namespace {
+
+const std::unordered_map<std::string, std::string> kSiblingOrigin{
+    {"Host", "yuzu.example"}, {"Origin", "https://evil.yuzu.example"}};
+const std::unordered_map<std::string, std::string> kSameSite{
+    {"Host", "yuzu.example"}, {"Origin", "https://yuzu.example"}};
+const std::unordered_map<std::string, std::string> kNoOrigin{{"Host", "yuzu.example"}};
+
+} // namespace
+
+TEST_CASE("SettingsRoutes POST /api/settings/users: a cookie write from another origin or with no "
+          "Origin is refused 403 and creates nothing",
+          "[settings][users][security][csrf]") {
+    SettingsRoutesHarness h;
+    h.session_user = "admin";
+    h.session_source = "local"; // a cookie session
+    const std::string form = "username=mallory&password=mallorypass12";
+    const char* ct = "application/x-www-form-urlencoded";
+
+    for (const auto* headers : {&kSiblingOrigin, &kNoOrigin}) {
+        auto res = h.sink.dispatch("POST", "/api/settings/users", form, ct, *headers);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("cross-site request refused") != std::string::npos);
+        CHECK_FALSE(h.has_user("mallory"));
+    }
+    CHECK(h.has_audit("csrf.denied", "denied", "Endpoint", "/api/settings/users"));
+    CHECK(h.attempts.empty()); // refused before the audit-first row
+
+    auto ok = h.sink.dispatch("POST", "/api/settings/users", form, ct, kSameSite);
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(h.has_user("mallory"));
+}
+
+TEST_CASE("SettingsRoutes POST role: a cross-site or text/plain write is refused and changes "
+          "nothing; a non-JSON same-site body is 415",
+          "[settings][users][role][security][csrf]") {
+    SettingsRoutesHarness h;
+    h.session_user = "admin";
+    h.session_source = "local";
+    const std::string body = R"({"role":"admin"})";
+
+    auto cross = h.sink.dispatch("POST", "/api/settings/users/bob/role", body, "text/plain",
+                                 kSiblingOrigin);
+    REQUIRE(cross);
+    CHECK(cross->status == 403);
+    CHECK(h.role_of("bob") == auth::Role::user);
+    CHECK(h.has_audit("csrf.denied", "denied", "Endpoint",
+                      "/api/settings/users/{username}/role"));
+
+    auto plain = h.sink.dispatch("POST", "/api/settings/users/bob/role", body, "text/plain",
+                                 kSameSite);
+    REQUIRE(plain);
+    CHECK(plain->status == 415);
+    CHECK(h.role_of("bob") == auth::Role::user);
+    CHECK(h.has_audit("user.role_change", "denied", "User", "bob"));
+    CHECK(h.attempts.empty());
+
+    auto form = h.sink.dispatch("POST", "/api/settings/users/bob/role", body,
+                                "application/x-www-form-urlencoded", kSameSite);
+    REQUIRE(form);
+    CHECK(form->status == 415);
+
+    auto ok = h.sink.dispatch("POST", "/api/settings/users/bob/role", body,
+                              "application/json; charset=utf-8", kSameSite);
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(h.role_of("bob") == auth::Role::admin);
+}
+
+TEST_CASE("SettingsRoutes DELETE /api/settings/users: a cookie write from another origin is "
+          "refused 403 and removes nothing",
+          "[pg][settings][users][security][csrf]") {
+    SettingsAdr2001Harness h;
+    h.session_source = "local";
+    // A credential that the credentials-first revoke would kill: it must survive the refusal.
+    auto token = h.token_store->create_token("bob-refusal", "bob");
+    REQUIRE(token);
+    REQUIRE(h.token_store->validate_token(*token).has_value());
+    for (const auto* headers : {&kSiblingOrigin, &kNoOrigin}) {
+        auto res = h.sink.dispatch("DELETE", "/api/settings/users/bob", "", "application/json",
+                                   *headers);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.auth_mgr.get_user_role("bob").has_value());
+        CHECK(h.token_store->validate_token(*token).has_value());
+    }
+    CHECK(h.has_audit("csrf.denied", "denied", "Endpoint", "/api/settings/users/{username}"));
+    CHECK(h.attempts.empty());
+
+    auto ok = h.sink.dispatch("DELETE", "/api/settings/users/bob", "", "application/json",
+                              kSameSite);
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK_FALSE(h.auth_mgr.get_user_role("bob").has_value());
+}
+
+TEST_CASE("SettingsRoutes add user and change role: the attempted row is written first and its "
+          "failure refuses the change with 503 + Sec-Audit-Failed",
+          "[settings][users][role][audit]") {
+    SettingsRoutesHarness h;
+    h.session_user = "admin";
+
+    h.attempt_audit_ok = false;
+    auto create = h.Post("/api/settings/users", "username=carol&password=carolpassword1",
+                         "application/x-www-form-urlencoded");
+    REQUIRE(create);
+    CHECK(create->status == 503);
+    CHECK(create->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK_FALSE(h.has_user("carol"));
+
+    auto role = h.Post("/api/settings/users/bob/role", R"({"role":"admin"})");
+    REQUIRE(role);
+    CHECK(role->status == 503);
+    CHECK(role->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(h.role_of("bob") == auth::Role::user);
+    CHECK_FALSE(h.has_audit("user.role_change", "success", "User", "bob"));
+
+    h.attempt_audit_ok = true;
+    REQUIRE(h.Post("/api/settings/users", "username=carol&password=carolpassword1",
+                   "application/x-www-form-urlencoded")->status == 200);
+    REQUIRE(h.Post("/api/settings/users/bob/role", R"({"role":"admin"})")->status == 200);
+    REQUIRE(h.attempts.size() == 2);
+    CHECK(h.attempts[0].action == "user.create");
+    CHECK(h.attempts[0].result == "attempted");
+    CHECK(h.attempts[0].target_id == "carol");
+    CHECK(h.attempts[1].action == "user.role_change");
+    CHECK(h.attempts[1].result == "attempted");
+    CHECK(h.attempts[1].detail == "old_role=user,new_role=admin");
+}
+
+TEST_CASE("SettingsRoutes DELETE /api/settings/users: a failed attempted row refuses the delete "
+          "before any credential is revoked",
+          "[pg][settings][users][audit]") {
+    SettingsAdr2001Harness h;
+    auto token = h.token_store->create_token("bob-refusal", "bob");
+    REQUIRE(token);
+    REQUIRE(h.token_store->validate_token(*token).has_value());
+    h.attempt_audit_ok = false;
+    auto res = h.delete_user("bob");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(h.auth_mgr.get_user_role("bob").has_value());
+    CHECK(h.token_store->validate_token(*token).has_value()); // nothing was revoked
+    CHECK_FALSE(h.has_audit("user.delete", "success", "User", "bob"));
+
+    h.attempt_audit_ok = true;
+    auto ok = h.delete_user("bob");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    REQUIRE(h.attempts.size() == 1);
+    CHECK(h.attempts[0].action == "user.delete");
+    CHECK(h.attempts[0].result == "attempted");
+}
+
+TEST_CASE("SettingsRoutes add user and change role: a lost outcome row keeps the 2xx and marks "
+          "Sec-Audit-Failed",
+          "[settings][users][role][audit]") {
+    SettingsRoutesHarness h;
+    h.session_user = "admin";
+    h.outcome_audit_ok = false;
+
+    auto create = h.Post("/api/settings/users", "username=carol&password=carolpassword1",
+                         "application/x-www-form-urlencoded");
+    REQUIRE(create);
+    CHECK(create->status == 200);
+    CHECK(create->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(h.has_user("carol"));
+
+    auto role = h.Post("/api/settings/users/bob/role", R"({"role":"admin"})");
+    REQUIRE(role);
+    CHECK(role->status == 200);
+    CHECK(role->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(h.role_of("bob") == auth::Role::admin);
+    REQUIRE(h.attempts.size() == 2); // the attempted rows were written before the changes
+}
+
+TEST_CASE("SettingsRoutes DELETE /api/settings/users: a lost outcome row keeps the 200 and marks "
+          "Sec-Audit-Failed",
+          "[pg][settings][users][audit]") {
+    SettingsAdr2001Harness h;
+    h.outcome_audit_ok = false;
+    auto res = h.delete_user("bob");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK_FALSE(h.auth_mgr.get_user_role("bob").has_value());
+    REQUIRE(h.attempts.size() == 1);
+}
+
+// ── #6940: the Users and API-token fragments are never cached ─────────────────
+// `set_header` appends, and `get_header_value` returns the first, so a doubled header would hide
+// from a value-only assertion: count them.
+namespace {
+void check_private_no_store(const httplib::Response& res) {
+    CHECK(res.get_header_value("Cache-Control") == "no-store, private");
+    CHECK(res.get_header_value("Vary") == "Cookie");
+    CHECK(res.headers.count("Cache-Control") == 1);
+    CHECK(res.headers.count("Vary") == 1);
+}
+} // namespace
+
+TEST_CASE("SettingsRoutes users fragment: the list and every mutation re-render is no-store "
+          "and private",
+          "[settings][users][cache]") {
+    SettingsRoutesHarness h;
+    h.session_user = "admin";
+    h.session_role = auth::Role::admin;
+
+    SECTION("GET /fragments/settings/users") {
+        auto res = h.Get("/fragments/settings/users");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        check_private_no_store(*res);
+    }
+    SECTION("POST /api/settings/users: created") {
+        auto res = h.Post("/api/settings/users", "username=carol&password=carolpassword1",
+                          "application/x-www-form-urlencoded");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        check_private_no_store(*res);
+    }
+    SECTION("POST /api/settings/users: required-field refusal re-renders the list") {
+        auto res = h.Post("/api/settings/users", "username=&password=",
+                          "application/x-www-form-urlencoded");
+        REQUIRE(res);
+        REQUIRE(res->status == 400);
+        CHECK(res->body.find("hx-delete=\"/api/settings/users/bob\"") != std::string::npos);
+        check_private_no_store(*res);
+    }
+    SECTION("POST /api/settings/users/{name}/role: changed") {
+        auto res = h.Post("/api/settings/users/bob/role", R"({"role":"admin"})");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK(res->get_header_value("HX-Trigger").find("Role updated") != std::string::npos);
+        check_private_no_store(*res);
+    }
+    SECTION("POST /api/settings/users/{name}/role: unchanged") {
+        auto res = h.Post("/api/settings/users/bob/role", R"({"role":"user"})");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK(res->get_header_value("HX-Trigger").find("Role unchanged") != std::string::npos);
+        check_private_no_store(*res);
+    }
+}
+
+TEST_CASE("SettingsRoutes users and API tokens: the PG-backed re-renders are no-store, private",
+          "[pg][settings][users][api_tokens][cache]") {
+    constexpr const char* kFormCt = "application/x-www-form-urlencoded";
+    SettingsAdr2001Harness h;
+
+    SECTION("DELETE /api/settings/users/{name}: removed") {
+        auto res = h.delete_user("bob");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        check_private_no_store(*res);
+    }
+    SECTION("GET /fragments/settings/api-tokens") {
+        REQUIRE(h.token_store->create_token("listed", "admin").has_value());
+        auto res = h.sink.Get("/fragments/settings/api-tokens");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK(res->body.find("listed") != std::string::npos);
+        check_private_no_store(*res);
+    }
+    SECTION("POST /api/settings/api-tokens: the response carries the raw token once") {
+        h.use_live_bearer();
+        auto res = h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const auto listed = h.token_store->list_tokens();
+        REQUIRE(listed.has_value());
+        REQUIRE(listed->size() == 1 + h.bearer_rows); // it minted: the body is the reveal
+        check_private_no_store(*res);
+    }
+    SECTION("DELETE /api/settings/api-tokens/{id}: revoked") {
+        REQUIRE(h.token_store->create_token("revoke-me", "admin").has_value());
+        const auto before = h.token_store->list_tokens("admin");
+        REQUIRE(before.has_value());
+        REQUIRE(before->size() == 1);
+        auto res = h.sink.Delete("/api/settings/api-tokens/" + (*before)[0].token_id);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        check_private_no_store(*res);
+    }
 }

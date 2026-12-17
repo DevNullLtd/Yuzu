@@ -1,3 +1,5 @@
+#include <yuzu/log_token.hpp>
+#include "schedule_arming_check.hpp"
 #include "schedule_runner.hpp"
 
 #include "dispatch_target_shape.hpp" // kBroadcastScope (#2500)
@@ -7,13 +9,17 @@
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
 #include "on_behalf_guard.hpp" // onbehalf::sanitize_for_log
+#include "schedule_arming_params.hpp" // decode_arming_parameters
 #include "schedule_engine.hpp"
 #include "schedule_params_parsers.hpp"
 
 #include <yuzu/metrics.hpp>
 
+#include <unordered_set>
+
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <tuple>
 
@@ -21,23 +27,20 @@ namespace yuzu::server {
 
 namespace {
 
+// The outbox occurrence key and the `consumed_by` evidence of the tickets that settle it:
+// ONE definition so the two can never drift.
+std::string occurrence_key(const InstructionSchedule& s) {
+    return s.id + ":" + std::to_string(s.next_execution_at);
+}
+
+// The audit row's timestamp is the ONE process-clock read in this file. No approval
+// decision depends on a clock any more (#6096): a ticket is eligible while its
+// `consumed_at` is 0 and is retired by a guarded database transition after it settles an
+// occurrence (ApprovalManager::retire_schedule_tickets).
 int64_t now_epoch() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
-}
-
-// Tickets submitted before this occurrence became the current one are stale:
-// a rejected ticket from a PREVIOUS occurrence must not skip this one, and a
-// long-spent approved ticket must not fire it. Once a schedule has advanced,
-// only tickets submitted STRICTLY after the advance count — that strictness
-// is the one-approval == one-run guarantee (advance stamps
-// last_executed_at, retiring the ticket that settled the occurrence, even
-// within the same second). A never-advanced schedule accepts any ticket
-// since its creation (`>=` — create and submit can share a second).
-bool ticket_is_current(const Approval& a, const InstructionSchedule& s) {
-    return s.last_executed_at > 0 ? a.submitted_at > s.last_executed_at
-                                  : a.submitted_at >= s.created_at;
 }
 
 } // namespace
@@ -48,7 +51,54 @@ void ScheduleRunner::tick() {
     if (!d_.schedule_engine || !d_.instruction_store || !d_.enqueue_fn)
         return;
 
-    for (const auto& s : d_.schedule_engine->evaluate_due()) {
+    arming_unavailable_this_tick_ = 0;
+    auto due_res = d_.schedule_engine->evaluate_due_checked();
+    if (!due_res) {
+        // A failed read is NOT "nothing due": leave the holds and the gauge exactly as they were.
+        spdlog::warn("schedule_runner: due read failed ({}); holds left as they were", due_res.error());
+        return;
+    }
+    auto due = std::move(*due_res);
+    const std::int64_t now = now_secs();
+    // Forget holds for schedules that are no longer due (fired, deleted, disabled) or have lapsed.
+    if (!arming_held_until_.empty()) {
+        std::unordered_set<std::string> due_ids;
+        for (const auto& s : due)
+            due_ids.insert(s.id);
+        for (auto it = arming_held_until_.begin(); it != arming_held_until_.end();) {
+            if (it->second <= now || !due_ids.contains(it->first))
+                it = arming_held_until_.erase(it);
+            else
+                ++it;
+        }
+    }
+    // Start after the last schedule asked unavailable (round-robin), so a lapsed hold at the head
+    // cannot keep pre-empting the tail.
+    if (!arming_cursor_.empty()) {
+        const auto pos = std::find_if(due.begin(), due.end(),
+                                      [&](const InstructionSchedule& s) { return s.id == arming_cursor_; });
+        if (pos != due.end())
+            std::rotate(due.begin(), std::next(pos), due.end());
+        else
+            arming_cursor_.clear();
+    }
+    bool cap_hit = false;
+    for (const auto& s : due) {
+        // A schedule held on an UNAVAILABLE arming answer is skipped WITHOUT asking and WITHOUT
+        // counting against the cap: the schedules behind it must still get their turn.
+        if (const auto h = arming_held_until_.find(s.id); h != arming_held_until_.end()) {
+            count("yuzu_schedule_arming_deferred_total");
+            continue;
+        }
+        // The arming read is evidently failing: stop spending the shared tick thread on it. The
+        // rest stay due and the cursor resumes after the last one asked.
+        if (arming_unavailable_this_tick_ >= kMaxArmingUnavailablePerTick) {
+            spdlog::warn("schedule_runner: {} arming checks unavailable this tick - remaining "
+                         "due schedule(s) deferred to the next tick",
+                         arming_unavailable_this_tick_);
+            cap_hit = true;
+            break;
+        }
         // #3495: bounds how many MORE schedules a single tick() call fires
         // once shutdown begins — a schedule already firing below still
         // completes cleanly, this only stops the next one from starting.
@@ -70,6 +120,23 @@ void ScheduleRunner::tick() {
             d_.schedule_engine->advance_schedule(s.id);
         }
     }
+    if (!cap_hit)
+        arming_cursor_.clear(); // a full pass: start from the head again
+    // How much scheduled work is parked on the arming hold right now (0 when nothing is).
+    if (d_.metrics) {
+        d_.metrics->gauge("yuzu_schedule_due_held").set(static_cast<double>(arming_held_until_.size()));
+    }
+}
+
+void ScheduleRunner::on_demoted() {
+    arming_held_until_.clear();
+    arming_cursor_.clear();
+    if (d_.metrics)
+        d_.metrics->gauge("yuzu_schedule_due_held").set(0.0);
+}
+
+std::int64_t ScheduleRunner::now_secs() const {
+    return d_.now_epoch_fn ? d_.now_epoch_fn() : now_epoch();
 }
 
 void ScheduleRunner::fire(const InstructionSchedule& s) {
@@ -112,13 +179,37 @@ void ScheduleRunner::fire(const InstructionSchedule& s) {
     // lockdown) denies the fire exactly like an explicit `false`. Always
     // advance so a permanently-denied schedule cannot spin retrying every
     // tick forever.
-    if (!d_.arming_check || !d_.arming_check(s.created_by, def.plugin, def.action)) {
+    // sg10: the arming check judges the schedule's own stored parameters (a parameter-escalated
+    // securable, e.g. patch_connectivity + `targets`, is the arming principal's to hold). Stored
+    // parameters that do not decode are a DENIAL (never a hold): authority is never decided on a
+    // guess, and the check is not asked at all.
+    const auto arming_params = decode_arming_parameters(s.parameter_values);
+    std::expected<bool, std::string> arming{false};
+    if (d_.arming_check && arming_params)
+        arming = d_.arming_check(s.created_by, def.plugin, def.action, *arming_params);
+    if (arming)
+        arming_held_until_.erase(s.id); // any definitive answer ends the hold
+    if (!arming) {
+        // The answer could not be determined (a transient auth-store fault): NOT a denial. HOLD
+        // without advancing, so the schedule is evaluated again on the next tick and the
+        // occurrence is not lost.
+        count("yuzu_schedule_arming_unavailable_total");
+        ++arming_unavailable_this_tick_;
+        arming_held_until_[s.id] = now_secs() + kArmingHoldSeconds;
+        arming_cursor_ = s.id;
+        spdlog::warn("schedule_runner: schedule '{}' (id={}) arming check unavailable ({}); "
+                     "holding, not advancing",
+                     s.name, s.id, ::yuzu::log_token(arming.error()));
+        return;
+    }
+    if (!*arming) {
         count("yuzu_schedule_arming_denied_total");
         spdlog::warn("schedule_runner: schedule '{}' (id={}) arming check denied — "
                      "principal='{}' target={}.{}",
                      s.name, s.id, s.created_by, def.plugin, def.action);
         audit(s, "instruction.schedule_fired", "denied",
-              "arming_check_denied schedule_id=" + s.id + " principal=" + s.created_by +
+              std::string(arming_params ? "arming_check_denied" : "arming_parameters_undecodable") +
+                  " schedule_id=" + s.id + " principal=" + s.created_by +
                   " plugin=" + def.plugin + " action=" + def.action);
         d_.schedule_engine->advance_schedule(s.id);
         return;
@@ -189,9 +280,9 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     // classify`'s own independent-field shape eliminates that class.
 
     // 1) An APPROVED ticket for THIS schedule's occurrence, for THIS exact
-    //    target → fire. The caller advances the schedule on our true return,
-    //    which retires the ticket via the occurrence anchor (see
-    //    ticket_is_current) — approve == at most one scheduled run. Single
+    //    target → fire, then retire the observed tickets (consumed_at, database time)
+    //    before returning true so the caller advances; approve == at most one scheduled
+    //    run, by state and not by comparing clocks (#6096). Single
     //    tick thread, so no concurrent-fire race. Matching on
     //    a.schedule_id == s.id (M-02, #1806) is required, not just
     //    belt-and-suspenders: without it, two schedules sharing (creator,
@@ -213,15 +304,85 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     // is not new information (step 2 below already suppresses the
     // resubmission that would otherwise duplicate-ask).
     std::string mismatch_audit_detail;
+
+    // The approved tickets of THIS schedule this tick OBSERVED unsettled, whatever happens to
+    // them below (matched, mismatch-skipped, expired-unswept, outbox-spent). The retire is
+    // scoped to exactly these ids (#6096), so a ticket approved after this snapshot, or a
+    // successor occurrence's ticket, is never settled by this occurrence.
+    std::vector<std::string> observed;
+    // The subset of `observed` the outbox ledger shows was already used by an earlier
+    // occurrence. They are settled directly (below) rather than left to linger.
+    std::vector<std::string> spent_ids;
+
     auto approved = d_.approval_manager->query({.status = "approved", .submitted_by = s.created_by});
+    // Collected over the WHOLE snapshot before any ticket is acted on: the loop below fires
+    // (and settles) the first eligible ticket it meets, which may come before an older
+    // mismatch-skipped or outbox-spent one in list order.
+    for (const auto& a : approved)
+        if (a.schedule_id == s.id && a.consumed_at == 0)
+            observed.push_back(a.id);
     for (const auto& a : approved) {
+        // Eligible = THIS schedule's, unspent (consumed_at == 0), for the same definition
+        // and scope. A retired ticket is skipped silently: that is the normal state of
+        // every earlier occurrence's ticket.
         if (a.definition_id != s.definition_id || a.scope_expression != s.scope_expression ||
-            a.schedule_id != s.id || !ticket_is_current(a, s))
+            a.schedule_id != s.id || a.consumed_at != 0)
             continue;
+        // SPENT-TICKET LEDGER (#6096): `consumed_at` is a state this runner writes AFTER the
+        // enqueue, so it can lag the truth (an old-binary leader fired the ticket without
+        // settling it, or a skip-advance passed over a failed retire). The outbox row carries
+        // the approval id and is written with the occurrence, so it cannot lag: a ticket that
+        // already has a row for a DIFFERENT occurrence was used, whatever consumed_at says.
+        // Only a row for THIS occurrence is the legitimate retry (enqueue -> AlreadyEnqueued,
+        // retire, advance). A store error HOLDS: an unreadable ledger is not an empty one.
+        const auto spent = outbox_occurrences_for(a.id);
+        if (!spent) {
+            count("yuzu_schedule_fire_failures_total");
+            spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} outbox ledger could "
+                         "not be read ({}); holding the occurrence",
+                         s.name, s.id, a.id, spent.error());
+            return false;
+        }
+        const std::string key = occurrence_key(s);
+        const bool spent_earlier = std::any_of(spent->begin(), spent->end(),
+                                               [&](const std::string& o) { return o != key; });
+        if (spent_earlier) {
+            spdlog::info("schedule_runner: schedule '{}' (id={}) approval {} was already used by "
+                         "an earlier occurrence; settling it, not firing it",
+                         s.name, s.id, a.id);
+            spent_ids.push_back(a.id);
+            continue;
+        }
+        // LIFETIME (#6061, governance SG-2): an approved ticket is a live one-time
+        // capability and dies at the same moment consume_ticket() would refuse it. This
+        // path never calls consume_ticket (it settles the ticket itself, below), so
+        // without this check an approved ticket older than the TTL still
+        // fired unattended as the schedule's creator, fleet-wide. Same predicate, same
+        // (database) clock: ApprovalManager::ticket_is_live. An expired ticket falls
+        // through to step 4 and a fresh ask is raised. A store failure INSIDE this call
+        // HOLDS the occurrence (no advance): an unreadable ticket is not a dead one.
+        // This holds only once the query() above has succeeded: query() swallows store
+        // errors into an empty vector, so with the store still failing step 4's submit()
+        // fails and the schedule ADVANCES (an approved once-occurrence is then lost, with
+        // a failure audit row and yuzu_schedule_fire_failures_total). Tracked in #2878
+        // (use query_checked here and hold on error).
+        const auto live = d_.approval_manager->ticket_is_live(a.id);
+        if (!live) {
+            spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} liveness could not "
+                         "be read ({}); holding the occurrence",
+                         s.name, s.id, a.id, live.error());
+            return false;
+        }
+        if (!*live) {
+            spdlog::info("schedule_runner: schedule '{}' (id={}) approval {} is past its "
+                         "lifetime; not firing, a fresh ticket will be requested",
+                         s.name, s.id, a.id);
+            continue;
+        }
         if (a.target_plugin != plugin || a.target_action != action) {
             spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} no longer matches "
-                         "the definition's CURRENT target ({}.{} != approved {}.{}) — refusing "
-                         "to redeem stale review; a fresh ticket will be requested",
+                         "the definition's CURRENT target ({}.{} != approved {}.{}); refusing "
+                         "to redeem stale review, a fresh ticket will be requested",
                          s.name, s.id, a.id, plugin, action, a.target_plugin, a.target_action);
             if (mismatch_audit_detail.empty()) {
                 mismatch_audit_detail =
@@ -234,10 +395,47 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
             continue;
         }
         // WS-3 3.3: enqueue instead of inline dispatch. Propagate the enqueue
-        // outcome as the settle signal — a degraded enqueue returns false so the
+        // outcome as the settle signal; a degraded enqueue returns false so the
         // caller does NOT advance; the approved ticket stays valid and the next
         // tick re-enqueues the same (idempotent) occurrence.
-        return enqueue_occurrence(s, plugin, action, a.id);
+        if (!enqueue_occurrence(s, plugin, action, a.id))
+            return false;
+        // The occurrence is durably queued (Enqueued or AlreadyEnqueued): spend the
+        // tickets BEFORE the caller advances (#6096). Never earlier: a retire that
+        // preceded a failed enqueue would lose the fire. A retire failure (or throw) holds
+        // the occurrence; the next tick re-enqueues the same key (AlreadyEnqueued, no second
+        // run) and retries the retire. It settles every ticket observed above, not just
+        // `a`, so a mismatch-skipped ticket cannot fire a later occurrence.
+        return settle_tickets(s, observed, a.id, occurrence_key(s));
+    }
+
+    // Ledger-spent tickets: settle them now (before the A4 check and before any fresh ask), so
+    // a spent ticket does not linger and cost a ledger read and a log line on every tick. A
+    // failure or exception HOLDS, like any other settle.
+    if (!spent_ids.empty() &&
+        !settle_tickets(s, spent_ids, "ledger", "ledger-spent:" + occurrence_key(s)))
+        return false;
+
+    // A4 (#6096): no eligible ticket. If this occurrence is ALREADY in the outbox, it ran and
+    // its ticket was settled, but the schedule did not advance (the advance is a separate
+    // write). Settle whatever this tick observed, then advance; raising a fresh ask here would
+    // hold the schedule on an approval for an occurrence that already ran. A store error, or
+    // a settle failure or exception, HOLDS.
+    {
+        const auto ran = outbox_has_occurrence(occurrence_key(s));
+        if (!ran) {
+            count("yuzu_schedule_fire_failures_total");
+            spdlog::warn("schedule_runner: schedule '{}' (id={}) outbox could not be read ({}); "
+                         "holding the occurrence",
+                         s.name, s.id, ran.error());
+            return false;
+        }
+        if (*ran) {
+            spdlog::info("schedule_runner: schedule '{}' (id={}) occurrence {} is already in the "
+                         "outbox; advancing without a new approval request",
+                         s.name, s.id, occurrence_key(s));
+            return settle_tickets(s, observed, "outbox", occurrence_key(s));
+        }
     }
 
     // 2) A PENDING ticket for THIS schedule → the occurrence waits (no
@@ -255,17 +453,25 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     // 3) A REJECTED ticket for this occurrence → skip it. The next occurrence
     //    submits a fresh ticket (each occurrence is one ask).
     auto rejected = d_.approval_manager->query({.status = "rejected", .submitted_by = s.created_by});
+    // This schedule's unsettled rejected tickets seen in THIS snapshot join the observed
+    // approved ones; the retire below is scoped to exactly these ids (#6096).
+    for (const auto& a : rejected)
+        if (a.schedule_id == s.id && a.consumed_at == 0)
+            observed.push_back(a.id);
     for (const auto& a : rejected) {
         if (a.definition_id != s.definition_id || a.scope_expression != s.scope_expression ||
             a.schedule_id != s.id || a.target_plugin != plugin || a.target_action != action ||
-            !ticket_is_current(a, s))
+            a.consumed_at != 0)
             continue;
-        spdlog::info("schedule_runner: schedule '{}' (id={}) occurrence skipped — approval {} "
+        spdlog::info("schedule_runner: schedule '{}' (id={}) occurrence skipped; approval {} "
                      "rejected by {}",
                      s.name, s.id, a.id, a.reviewed_by);
         audit(s, "instruction.schedule_fired", "denied",
               "approval_rejected approval_id=" + a.id + " schedule_id=" + s.id);
-        return true;
+        // Spend the rejected ticket so it skips exactly this one occurrence (#6096). A
+        // retire failure holds the occurrence (re-audited next tick, the lesser harm than
+        // a rejection that could skip a second occurrence).
+        return settle_tickets(s, observed, a.id, occurrence_key(s));
     }
 
     // 4) No ticket yet → submit one (tagged with this schedule's id, M-02,
@@ -299,6 +505,64 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     return false;
 }
 
+// Retire the observed tickets after an occurrence is settled. Returns true when the caller
+// may advance. An error OR an exception holds the occurrence (false): tick()'s catch advances
+// the schedule, so a throw escaping from here would pass over an unsettled ticket (#6096).
+bool ScheduleRunner::settle_tickets(const InstructionSchedule& s,
+                                    const std::vector<std::string>& observed,
+                                    const std::string& decided_by,
+                                    const std::string& key) {
+    std::string failure;
+    try {
+        const auto retired = d_.approval_manager->retire_schedule_tickets(s.id, key, observed);
+        if (retired) {
+            // Skipped, mismatched and ledger-spent tickets legitimately settle together with
+            // the one that decided the occurrence, so a count above 1 is not an anomaly.
+            spdlog::info("schedule_runner: schedule '{}' (id={}) settled {} ticket(s) as {} "
+                         "(decided by {})",
+                         s.name, s.id, *retired, key, decided_by);
+            return true;
+        }
+        failure = retired.error();
+    } catch (const std::exception& e) {
+        failure = std::string("threw: ") + e.what();
+    } catch (...) {
+        failure = "threw a non-std exception";
+    }
+    count("yuzu_schedule_fire_failures_total");
+    spdlog::warn("schedule_runner: schedule '{}' (id={}) could not settle tickets as {} (decided "
+                 "by {}): {}; holding the occurrence",
+                 s.name, s.id, key, decided_by, failure);
+    return false;
+}
+
+// The outbox ledger reads. An unwired seam or a throw is an ERROR (hold), never an empty
+// answer: an empty answer reads as "unspent" / "never ran" and would let a spent ticket fire.
+std::expected<std::vector<std::string>, std::string>
+ScheduleRunner::outbox_occurrences_for(const std::string& approval_id) {
+    if (!d_.outbox_occurrences_fn)
+        return std::unexpected("outbox ledger not wired");
+    try {
+        return d_.outbox_occurrences_fn(approval_id);
+    } catch (const std::exception& e) {
+        return std::unexpected(std::string("threw: ") + e.what());
+    } catch (...) {
+        return std::unexpected("threw a non-std exception");
+    }
+}
+
+std::expected<bool, std::string> ScheduleRunner::outbox_has_occurrence(const std::string& key) {
+    if (!d_.outbox_exists_fn)
+        return std::unexpected("outbox ledger not wired");
+    try {
+        return d_.outbox_exists_fn(key);
+    } catch (const std::exception& e) {
+        return std::unexpected(std::string("threw: ") + e.what());
+    } catch (...) {
+        return std::unexpected("threw a non-std exception");
+    }
+}
+
 bool ScheduleRunner::enqueue_occurrence(const InstructionSchedule& s, const std::string& plugin,
                                         const std::string& action, const std::string& approval_id) {
     if (!d_.enqueue_fn) {
@@ -326,6 +590,13 @@ bool ScheduleRunner::enqueue_occurrence(const InstructionSchedule& s, const std:
         exec.parameter_values =
             s.parameter_values.empty() ? std::string(kEmptyScheduleParams) : s.parameter_values;
         exec.dispatched_by = s.created_by;
+        exec.expects_targets = true; // #2673: delivered through the confined dispatch seam
+        // #2673: the definition says how long its responses are gathered. An unreadable
+        // definition leaves the default window.
+        if (d_.instruction_store) {
+            if (auto def = d_.instruction_store->get_definition(s.definition_id); def && *def)
+                exec.response_window_s = (*def)->gather_ttl_seconds;
+        }
         if (auto created = d_.execution_tracker->create_execution(exec); created.has_value())
             exec_id = *created;
         else
@@ -339,7 +610,7 @@ bool ScheduleRunner::enqueue_occurrence(const InstructionSchedule& s, const std:
     // after a crash-before-advance recomputes the identical key, so the store
     // returns AlreadyEnqueued (one occurrence, never two). The delivery loop
     // dispatches by scope, so schedules carry no agent_ids.
-    req.occurrence_id = s.id + ":" + std::to_string(s.next_execution_at);
+    req.occurrence_id = occurrence_key(s);
     req.source = "schedule_runner";
     req.plugin = plugin;
     req.action = action;

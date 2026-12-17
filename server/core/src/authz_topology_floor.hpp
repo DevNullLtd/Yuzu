@@ -51,6 +51,30 @@
 /// posture across the RBAC-off toggle, not only to protect the RBAC graph
 /// itself.
 ///
+/// #5771 added a third inclusion class: EVIDENCE-GRADE data. `AuditLog:Read`
+/// is the SOC 2 CC6.1/CC7.2 evidence store — who did what, to which target,
+/// with what outcome, plus free-text detail (and, on the legacy dashboard
+/// route, the actor's role and source IP). It is neither authorization
+/// topology nor an `admin_fn_` -> `perm_fn_` migration, but on the RBAC-off
+/// default it was the one evidence store left readable by ANY signed-in
+/// session, which defeats the control it evidences. The inclusion test is
+/// therefore: the read discloses authorization topology, OR it preserves an
+/// existing admin-only posture across a gate migration, OR it returns the
+/// audit evidence itself. A new entry must fit one of the three.
+///
+/// ADR-0070 R1 (revocation sources, slice 2b-1a) added a further inclusion class: an
+/// OPERATOR-REGISTERED EGRESS TARGET. `RevocationSource:Read` returns the CRL URLs an
+/// administrator registered for the server to fetch, with their confirmed address classes and
+/// per-URL fetch status, and the registered URLs map internal network topology (an internal CDP
+/// host name, an RFC 1918 address). The read is not authorization topology, not a gate migration
+/// and not audit evidence, so the test is now: the read discloses authorization topology, OR it
+/// preserves an existing admin-only posture across a gate migration, OR it returns the audit
+/// evidence itself, OR it discloses operator-registered egress targets. (A certificate-inventory
+/// PR that lands alongside adds its own class for new fleet-wide copies of endpoint data; the
+/// classes are independent, and a new entry must fit at least one.) The pair is ALSO behind the
+/// durable-administrator predicate (`revocation_source_admin_gate.hpp`) in BOTH RBAC states, so
+/// this floor is the RBAC-off half of a two-part control and the predicate is the RBAC-on half.
+///
 /// EXTEND this set, never fork it — a second copy of a floor set is exactly
 /// the kind of drift the repo's other chokepoints (`dispatch_confined_arms.hpp`,
 /// `principal_quota_gate.hpp`) exist to prevent.
@@ -112,6 +136,21 @@ inline constexpr TopologyFloorEntry kTopologyFloor[] = {
     // unaffected (it authorizes via has_permission + the AdminOrApproval
     // switch in agent_registry.hpp:243-285, not this branch).
     {"Forensics", "Read"},
+    // #5771 — the audit trail (evidence-grade data; see the file-header note
+    // above). Every surface that gates on this pair — GET /api/audit,
+    // GET /api/v1/audit, GET /api/v1/audit/auth-sample,
+    // GET /api/v1/engine-principals/audit/no-admin, the MCP query_audit_log /
+    // audit_engine_no_admin tools and the yuzu://audit/recent resource — is
+    // admin-only while RBAC is off. A live grant (seeded Administrator,
+    // PlatformEngineer, Operator, ITServiceOwner, Viewer, or a custom role)
+    // still admits: the floor never runs ahead of the RBAC-on branch.
+    {"AuditLog", "Read"},
+    // ADR-0070 R1 (slice 2b-1a) — registered CRL sources: operator-registered egress targets (see
+    // the file-header note above). Write is already admin-only in the legacy branch (any non-Read
+    // operation needs admin), so only Read needs a floor entry. A live RBAC grant still admits
+    // here - and the surface's own administrator predicate then refuses every non-administrator,
+    // so no grant of this pair is ever enough on its own.
+    {"RevocationSource", "Read"},
 };
 
 /// True when `(securable, operation)` is in the topology floor, i.e. the

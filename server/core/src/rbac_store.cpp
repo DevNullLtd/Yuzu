@@ -11,6 +11,7 @@
 #include "rbac_store_sql_helpers.hpp"
 #include "utf8_sanitize.hpp"
 
+#include <yuzu/log_token.hpp> // log_key_token: IdP-controlled principal/group in log lines
 #include <yuzu/metrics.hpp>
 
 #include <libpq-fe.h>
@@ -44,7 +45,7 @@ using rbac_sql::kWriteTimeout;
 // Availability hardening (governance re-review, #2703 Gate 7 — Fable-reviewed
 // merge slice, item 1 commit A). The hot authz path (`maybe_refresh_generation`,
 // `check_permission`'s own acquire, and `resolve_perm_groups`'s two acquires via
-// `user_rbac_group_names`/`role_effects_for`) is on the request-serving critical
+// `user_rbac_group_names_checked`/`role_effects_for`) is on the request-serving critical
 // path for EVERY confined operator action, so it uses this short acquire budget
 // instead of `kReadTimeout` (2 s). PgPool clamps a bounded acquire that finds the
 // pool already saturated at entry to its `saturated_fast_fail` (500ms by default),
@@ -157,6 +158,8 @@ constexpr std::int64_t kDegradeEpisodeGapSecs = 60;
 
 constexpr std::array<std::string_view, 3> kRecognizedIdpSources = {"entra", "saml", "ad"};
 constexpr std::string_view kLocalPrefix = "local:";
+// Keep in step with `authz::is_engine_principal_name` (authz_model.hpp), the engine-namespace test the
+// username-keyed server resolvers use; rbac_store.cpp does not depend on that header.
 constexpr std::string_view kEnginePrefix = "engine:";
 
 bool has_reserved_idp_prefix(std::string_view name) {
@@ -563,7 +566,7 @@ void RbacStore::seed_defaults() {
          "ON CONFLICT (key) DO NOTHING");
 
     // Securable types.
-    const std::array<std::string_view, 38> types = {
+    const std::array<std::string_view, 39> types = {
         "Infrastructure",  "UserManagement",  "InstructionDefinition",
         "InstructionSet",  "Execution",       "Schedule",
         "Approval",        "Tag",             "AuditLog",
@@ -666,7 +669,7 @@ void RbacStore::seed_defaults() {
         // shell_history/yara_scan. Administrator CRUD via the loop below;
         // deliberately ABSENT from the Viewer read-list.
         "Forensics",
-        // Wave 7 PR7.2: the device-level securable ADR-0024 Decision 9
+        // Wave 7 PR7.2: the device-level securable ADR-3018 Decision 9
         // promoted when the erasure gate's conjunction reached a fourth
         // securable (app_usage_store, Forensics). `Decommission:Delete` is
         // the ONLY consumed operation (the DELETE /sle/agents/{id} cascade,
@@ -674,13 +677,21 @@ void RbacStore::seed_defaults() {
         // PowerManagement/PluginConfig precedent — unused ops are harmless
         // and keep the loop uniform); ITServiceOwner gets a TARGETED
         // Decommission:Delete grant below (see that grant's comment).
-        "Decommission"
+        "Decommission",
+        // ADR-0070 R1 (slice 2b-1a): registered CRL sources - operator-registered egress targets
+        // (the URLs the server may fetch) plus the CA certificates a CRL is checked against.
+        // Only `Read` and `Write` are consumed (removal is a Write, not a Delete); the
+        // Administrator loop below grants every operation, and NO other role is seeded. The pair
+        // is ALSO gated on the durable-administrator predicate (revocation_source_admin_gate.hpp),
+        // so a custom role granted it under RBAC on is still refused, and `Read` is in the
+        // topology floor so an RBAC-off install stays admin-only.
+        "RevocationSource"
     };
     for (auto t : types)
         exec("INSERT INTO rbac_store.securable_types (name, is_system) VALUES ($1, TRUE) "
              "ON CONFLICT (name) DO NOTHING",
              {std::string(t)});
-    // R18 (ADR-0024 Decision 9): defuse the SoftwareLicensing name (does NOT
+    // R18 (ADR-3018 Decision 9): defuse the SoftwareLicensing name (does NOT
     // gate the /inventory catalog). Set only when empty — never clobber an
     // operator-set value.
     exec("UPDATE rbac_store.securable_types SET description = "
@@ -722,18 +733,52 @@ void RbacStore::seed_defaults() {
         std::string_view name;
         std::string_view desc;
     };
-    const std::array<RoleSeed, 7> roles = {
+    const std::array<RoleSeed, 8> roles = {
         RoleSeed{"Administrator", "Full access to all operations"},
         {"PlatformEngineer", "Author and manage YAML instruction definitions, sets, and schemas"},
         {"Operator", "Execute and manage instructions, schedules, and tags"},
         {"ApiTokenManager", "Create, revoke, and manage API tokens for programmatic access"},
         {"ITServiceOwner", "Admin control over devices tagged with the same IT Service"},
         {"Viewer", "Read-only access to operational data"},
-        {"Reviewer", "Read audit evidence and attest/flag access-review grants (SOC 2 CC6.2)"}};
+        {"Reviewer", "Read audit evidence and attest/flag access-review grants (SOC 2 CC6.2)"},
+        {"ForensicsAnalyst",
+         "Read forensic-tier response rows (Forensics:Read) plus the ordinary response, execution "
+         "and inventory reads needed to interpret them; read-only, cannot dispatch (#4990)"}};
     for (const auto& r : roles)
         exec("INSERT INTO rbac_store.roles (name, description, is_system, created_at) "
              "VALUES ($1, $2, TRUE, $3::bigint) ON CONFLICT (name) DO NOTHING",
              {std::string(r.name), std::string(r.desc), std::to_string(now)});
+
+    // #4990: the seed above is ON CONFLICT DO NOTHING, so an operator-authored role that already
+    // carries the name "ForensicsAnalyst" is kept as it is. The four seeded read grants are then
+    // NOT added to it: merging them would hand Forensics:Read to every existing assignee of a role
+    // nobody reviewed for that, and a non-system role is outside the structural bar that keeps
+    // engine principals off the seeded role. The grants are minted only when the row is the
+    // built-in (is_system) role; when the check cannot be answered they are withheld too (they are
+    // idempotent, so the next boot adds them). Grants an earlier build already merged into such a
+    // role are not removed here (they cannot be told apart from the operator's own).
+    bool mint_forensics_analyst_grants = false;
+    {
+        pg::PgResult fa = pg::exec_params(
+            c, "SELECT is_system FROM rbac_store.roles WHERE name = 'ForensicsAnalyst'",
+            std::vector<std::string>{});
+        if (fa.status() == PGRES_TUPLES_OK && PQntuples(fa.get()) == 1) {
+            if (to_bool(PQgetvalue(fa.get(), 0, 0))) {
+                mint_forensics_analyst_grants = true;
+            } else {
+                spdlog::error(
+                    "RbacStore: an existing non-system role named ForensicsAnalyst was found; "
+                    "the built-in Forensics read grants were NOT added to it and its definition "
+                    "was left unchanged, so the built-in role is unavailable. Engine principals "
+                    "could be assigned this role. Remove it (a role cannot be renamed while it has "
+                    "grants or holders; create a replacement under another name first if its "
+                    "holders need one) and restart to adopt the built-in role.");
+            }
+        } else {
+            spdlog::error("RbacStore: the ForensicsAnalyst role check could not be completed; "
+                          "the built-in Forensics read grants were not added this boot");
+        }
+    }
 
     // fable (Gate 4, #2703): skip a triple an operator explicitly revoked via
     // remove_permission() — revoked_seed_defaults is bookkeeping-only (never
@@ -760,9 +805,8 @@ void RbacStore::seed_defaults() {
         // committing, matching the UP-3 discipline PgPool::run_in_txn enforces
         // centrally for every OTHER write path in this store — a failed
         // statement must not be followed by commit() (PgTxn::commit() on an
-        // aborted transaction still returns PGRES_COMMAND_OK while silently
-        // performing a rollback; calling it unconditionally would have been
-        // correct-by-accident, not by contract).
+        // aborted transaction rolls back and returns false; checking first keeps
+        // the failure attributable to the statement that caused it).
         if (!exec("INSERT INTO rbac_store.role_permissions (role_name, securable_type, "
                   "operation, effect) SELECT $1, $2, $3, 'allow' WHERE NOT EXISTS ("
                   "  SELECT 1 FROM rbac_store.revoked_seed_defaults "
@@ -770,7 +814,11 @@ void RbacStore::seed_defaults() {
                   ") ON CONFLICT DO NOTHING",
                   {std::string(role), std::string(type), std::string(op)}))
             return; // txn destructor rolls back
-        txn.commit();
+        if (!txn.commit())
+            spdlog::error("RbacStore: seed_defaults could not commit the grant {} {}:{}; the "
+                          "commit was not confirmed (a lost answer may still have been "
+                          "applied), so the grant may be missing until the next start: {}",
+                          role, type, op, pg::query_failure_detail("COMMIT", PQerrorMessage(c)));
     };
 
     // Administrator: CRUD on everything + targeted Push + Attest + Rotate
@@ -963,19 +1011,53 @@ void RbacStore::seed_defaults() {
                             "OR "
                             "   (securable_type = 'Inventory' AND operation = 'Delete') OR "
                             "   (securable_type = 'GuaranteedState' AND operation = 'Delete'))"
-                            ") ON CONFLICT DO NOTHING") &&
-                      exec("DELETE FROM rbac_store.role_permissions WHERE role_name = "
-                          "'ITServiceOwner' AND "
-                          "securable_type = 'Decommission' AND operation = 'Delete' AND EXISTS ("
-                          "  SELECT 1 FROM rbac_store.revoked_seed_defaults WHERE role_name = "
-                          "'ITServiceOwner' AND "
-                          "  securable_type = 'Decommission' AND operation = 'Delete'"
-                          ")")) {
-                // Succeeds (as valid, zero-or-one-row SQL statements) whether
-                // or not an old revocation actually existed to carry forward
-                // -- the WHERE EXISTS clauses correctly no-op either way, so
-                // reaching here always means this boot's attempt is decisive.
-                decommission_migrated = true;
+                            ") ON CONFLICT DO NOTHING")) {
+                pg::PgResult del = pg::exec_params(
+                    c,
+                    "DELETE FROM rbac_store.role_permissions WHERE role_name = "
+                    "'ITServiceOwner' AND "
+                    "securable_type = 'Decommission' AND operation = 'Delete' AND EXISTS ("
+                    "  SELECT 1 FROM rbac_store.revoked_seed_defaults WHERE role_name = "
+                    "'ITServiceOwner' AND "
+                    "  securable_type = 'Decommission' AND operation = 'Delete'"
+                    ")",
+                    std::vector<std::string>{});
+                if (del.status() != PGRES_COMMAND_OK) {
+                    spdlog::error("RbacStore: seed_defaults Decommission carry-forward delete "
+                                  "failed: {}",
+                                  pg::query_failure_detail("DELETE", PQerrorMessage(c)));
+                } else {
+                    // A zero-row DELETE is decisive too (nothing to carry
+                    // forward). A DELETE that removed a grant must advance the
+                    // durable write_generation in this SAME txn, exactly as
+                    // remove_permission does: without it a warm peer on the
+                    // previous build keeps its cached ALLOW on Decommission:Delete
+                    // until its next unrelated RBAC write (#8952 A-up-3a, fail-open
+                    // direction). Only a real deletion bumps, so a routine reboot
+                    // does not flush every peer's permission cache. The marker
+                    // INSERT above makes this branch run once per database.
+                    const char* tuples = PQcmdTuples(del.get());
+                    const bool removed_grant =
+                        tuples != nullptr && *tuples != '\0' && std::string_view(tuples) != "0";
+                    if (!removed_grant) {
+                        decommission_migrated = true;
+                    } else if (rbac_sql::bump_generation_in_txn(c).has_value()) {
+                        decommission_migrated = true;
+                        // The one record of this removal: it removes the seeded grant because an
+                        // operator had revoked a sibling Delete grant of the role (inferred from
+                        // revoked_seed_defaults, not from a revocation of this grant itself),
+                        // applied once per database at the first boot of this build.
+                        spdlog::info("RbacStore: seed_defaults removed the ITServiceOwner "
+                                     "Decommission:Delete grant because an operator had revoked "
+                                     "a sibling Delete grant of the role (write_generation "
+                                     "advanced)");
+                    } else {
+                        spdlog::error("RbacStore: seed_defaults Decommission carry-forward "
+                                      "could not advance write_generation: {}",
+                                      pg::query_failure_detail("write_generation bump",
+                                                               PQerrorMessage(c)));
+                    }
+                }
             }
             // Reassign, don't just call: `commit()` can itself fail (e.g. a
             // connection loss at exactly the COMMIT statement) even after
@@ -985,8 +1067,13 @@ void RbacStore::seed_defaults() {
             // actually ran, so `decommission_migrated` must reflect that or
             // the trailing grant() below runs unconditionally on a migration
             // that never durably committed.
-            if (decommission_migrated)
+            if (decommission_migrated) {
                 decommission_migrated = txn.commit();
+                if (!decommission_migrated)
+                    spdlog::error("RbacStore: seed_defaults Decommission carry-forward could not "
+                                  "commit; the migration is retried at the next start: {}",
+                                  pg::query_failure_detail("COMMIT", PQerrorMessage(c)));
+            }
             // else: probe, insert, delete, or commit failed -- txn
             // destructor rolls back everything (including a lock-only
             // transaction with no writes); decommission_migrated stays
@@ -1023,6 +1110,22 @@ void RbacStore::seed_defaults() {
     // Reviewer.
     grant("Reviewer", "AccessReview", "Read");
     grant("Reviewer", "AccessReview", "Attest");
+
+    // ForensicsAnalyst (#4990): the delegable read tier for Forensics-class response rows.
+    // EXACTLY four read pairs, no Execute and no write of any kind: collecting forensic data
+    // stays on its own approval-gated dispatch path, this role only READS what was collected.
+    // Seed-only by design: a new role row plus these four grants reach an existing database
+    // through this idempotent pass (no migrations() step), nothing is auto-assigned to any
+    // principal, and it is deliberately NOT added to ITServiceOwner or any other role. It is
+    // is_system, so the engine-principal dangerous-class gate refuses it structurally. With
+    // RBAC off the role does nothing (the legacy branch of require_permission is unedited).
+    // Withheld when an operator-authored role already holds the name (see the check above).
+    if (mint_forensics_analyst_grants) {
+        grant("ForensicsAnalyst", "Forensics", "Read");
+        grant("ForensicsAnalyst", "Response", "Read");
+        grant("ForensicsAnalyst", "Execution", "Read");
+        grant("ForensicsAnalyst", "Inventory", "Read");
+    }
 }
 
 bool RbacStore::load_enabled_flag() {
@@ -1503,6 +1606,19 @@ bool RbacStore::generation_view_stale_locked() const {
                                                    kRbacStaleServeBoundMs);
 }
 
+void RbacStore::age_refresh_state_for_test(std::chrono::milliseconds elapsed) {
+    const std::int64_t ms = elapsed.count();
+    {
+        std::lock_guard lock(cache_mtx_);
+        refresh_started_ms_ -= ms;
+        last_successful_refresh_ms_ -= ms;
+    }
+    {
+        std::lock_guard lock(breaker_mtx_);
+        breaker_last_probe_started_ms_ -= ms;
+    }
+}
+
 bool RbacStore::rbac_enabled_view_degraded() const {
     std::lock_guard lock(cache_mtx_);
     return generation_view_stale_locked();
@@ -1636,25 +1752,57 @@ bool rbac_enforcement_in_effect(const RbacStore* store) noexcept {
     return rbac_enforcement_label(store) != RbacEnforcementLabel::kDisabled;
 }
 
+std::expected<bool, std::string> engine_grant_checked(const RbacStore* store,
+                                                       const std::string& username,
+                                                       const std::string& securable_type,
+                                                       const std::string& operation) {
+    // ONE label snapshot per decision (see the header): never this call plus a second read.
+    switch (rbac_enforcement_label(store)) {
+    case RbacEnforcementLabel::kEnabled:
+        return store->check_permission_checked(username, securable_type, operation);
+    case RbacEnforcementLabel::kDisabled:
+        return false; // RBAC is off and the view is fresh: an engine holds no authority
+    case RbacEnforcementLabel::kDegraded:
+        break;
+    }
+    return std::unexpected(std::string(kRbacErrEnforcementUnconfirmed));
+}
+
 // to_string(RbacEnforcementLabel) is constexpr and header-inline (rbac_store.hpp) —
 // matches every other enum-to-string mapper in this codebase.
 
 // ── Roles CRUD ───────────────────────────────────────────────────────────────
 
 std::vector<RbacRole> RbacStore::list_roles() const {
-    std::vector<RbacRole> result;
+    return list_roles_checked().value_or(std::vector<RbacRole>{});
+}
+
+std::expected<std::vector<RbacRole>, std::string> RbacStore::list_roles_checked() const {
     if (!open_)
-        return result;
+        return std::unexpected(std::string(kRbacErrStoreNotOpen));
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
-        return result;
+    if (!lease) {
+        // Same degrade observability as list_all_principal_roles_checked: the
+        // fail-soft `list_roles()` callers (the no-admin auditors, the
+        // discover_permissions catalog) now show up in
+        // yuzu_server_rbac_read_degrade_total instead of reading as "no roles".
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
+            spdlog::warn("RbacStore::list_roles_checked: pool acquire timed out");
+        return std::unexpected(std::string(kRbacErrPoolAcquireTimeout));
+    }
     pg::PgResult r = pg::exec_params(
         lease.get(),
         "SELECT name, description, is_system, created_at FROM rbac_store.roles "
         "ORDER BY is_system DESC, name",
         std::vector<std::string>{});
-    if (r.status() != PGRES_TUPLES_OK)
-        return result;
+    if (r.status() != PGRES_TUPLES_OK) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonQueryError, sampler))
+            spdlog::warn("RbacStore::list_roles_checked: query failed");
+        return std::unexpected(std::string("query failed: ") + PQerrorMessage(lease.get()));
+    }
+    std::vector<RbacRole> result;
     for (int i = 0; i < PQntuples(r.get()); ++i) {
         RbacRole role;
         role.name = text_col(r.get(), i, 0);
@@ -1883,7 +2031,7 @@ RbacStore::role_permission_effect_authz_checked(const std::string& role_name,
                                                 const std::string& operation) const {
     if (!open_)
         return std::unexpected(std::string(kRbacErrStoreNotOpen));
-    // Same contract as the hot authz reads (user_rbac_group_names / role_effects_for):
+    // Same contract as the hot authz reads (user_rbac_group_names_checked / role_effects_for):
     // breaker-gated, short acquire budget, outcome fed back to the breaker. The degrade
     // metric is NOT bumped here; the gate that consumes the error owns the counter.
     if (!breaker_admit())
@@ -2221,20 +2369,89 @@ std::expected<void, std::string> RbacStore::assign_role(const PrincipalRole& pr)
 std::expected<bool, std::string> RbacStore::unassign_role(const std::string& principal_type,
                                                            const std::string& principal_id,
                                                            const std::string& role_name) {
+    auto detailed = unassign_role_detailed(principal_type, principal_id, role_name);
+    if (!detailed)
+        return std::unexpected(std::move(detailed.error()));
+    return detailed->removed;
+}
+
+bool RbacStore::set_local_session_drop(std::function<void(const std::string&)> fn) {
+    if (!fn || local_session_drop_)
+        return false;
+    local_session_drop_ = std::move(fn);
+    return true;
+}
+
+std::expected<RbacStore::UnassignResult, std::string>
+RbacStore::unassign_role_detailed(const std::string& principal_type,
+                                  const std::string& principal_id, const std::string& role_name) {
     if (!open_)
         return std::unexpected("database not open");
     const RbacAdminAuthorityOwner::UnassignOutcome outcome =
-        RbacAdminAuthorityOwner{pool_}.unassign_role(principal_type, principal_id, role_name);
+        RbacAdminAuthorityOwner{pool_, lifecycle_lock_timeout_}.unassign_role(
+            principal_type, principal_id, role_name, session_mode_);
     if (outcome.last_admin_reject)
         return std::unexpected("cannot remove the last remaining Administrator role grant — "
                                "the fleet would be left with " +
                                std::string(kRbacLastAdminRefusalMarker));
-    // `!outcome.new_gen` is unreachable while the owner's lambda returns
-    // `new_gen.has_value()`; it guards the dereference below if that ever changes.
-    if (!outcome.ok || !outcome.new_gen)
+    const bool user_admin = role_name == "Administrator" && principal_type == "user";
+    // The transaction has returned: no lease is held and no lock is held here. Drop this
+    // replica's cached sessions of the target. A throw is logged and counted, never propagated:
+    // the removal is (or may be) durable, so it must not be reported as a failure. The production
+    // callback (`AuthManager::drop_local_sessions_of_user`) is `noexcept` and swallows and logs
+    // its own exceptions, so this catch and the counter are a defensive backstop (exercised by
+    // tests with a throwing callback); in production they cannot fire.
+    const auto drop_local = [&] {
+        if (!local_session_drop_)
+            return;
+        try {
+            local_session_drop_(principal_id);
+        } catch (...) {
+            local_session_drop_failures_.fetch_add(1, std::memory_order_relaxed);
+            spdlog::warn("RbacStore: local session drop for '{}' threw after an Administrator "
+                         "unassign; the generation poll will converge",
+                         ::yuzu::log_key_token(principal_id));
+        }
+    };
+    // `!outcome.new_gen` is unreachable while the owner's lambda returns false whenever its
+    // `new_gen` is empty; it guards the dereference below if that ever changes.
+    if (!outcome.ok || !outcome.new_gen) {
+        // An empty `err` means the transaction reported no statement failure of its own. That is
+        // wider than a lost COMMIT acknowledgement: it is also a pool lease that could not be
+        // acquired in time, a failed BEGIN, a failed RBAC generation bump (the owner leaves `err`
+        // unset there), an aborted-transaction refusal at COMMIT, and a COMMIT that failed. Only
+        // a COMMIT whose acknowledgement was lost may have committed the removal, and nothing
+        // here can tell it from the others, so fail toward re-authentication (the
+        // `AuthManager::evict_target_after_indeterminate_write` posture): the drop costs one
+        // durable re-read and is harmless when nothing committed. A failure with a non-empty `err`
+        // (a statement failure) rolled back and changed nothing.
+        if (user_admin && !outcome.ok && outcome.err.empty())
+            drop_local();
+        // The returned text below is a bare literal on this arm, so the pool's own last error is
+        // the only hint on-call gets here, and a best-effort one: `PgPool::last_error_` is set
+        // only on a few events (a lease timeout, a connect failure) and `run_in_txn` never sets
+        // it on a failed BEGIN or COMMIT, so for those the text may be empty or stale (the
+        // last event that did set it). It is log-only: `err` stays empty, which is what selects
+        // the local drop above.
+        if (!outcome.ok && outcome.err.empty()) {
+            const std::string pool_err = pool_.last_error();
+            spdlog::warn("RbacStore: unassign_role transaction did not complete: user={} role={} "
+                         "pool_error={}",
+                         ::yuzu::log_token(principal_id.substr(0, 256)),
+                         ::yuzu::log_token(role_name.substr(0, 256)),
+                         ::yuzu::log_token(pool_err.substr(0, 256)));
+        }
+        // A store fault, not a refusal: the last-Administrator refusal returned above, and a
+        // value the owner refused as not clean text is a caller mistake. Fixed literal label.
+        if (metrics_ && outcome.err != "invalid role name" && outcome.err != "invalid principal")
+            metrics_->counter("yuzu_server_rbac_lifecycle_store_failure_total", {{"op", "unassign"}})
+                .increment();
         return std::unexpected(outcome.err.empty() ? "unassign_role failed" : outcome.err);
+    }
     apply_local_generation(*outcome.new_gen);
-    return outcome.removed;
+    if (user_admin && outcome.removed)
+        drop_local();
+    return UnassignResult{outcome.removed, outcome.elevations_cleared};
 }
 
 // See rbac_store.hpp for the full contract. Thin delegation to
@@ -2292,10 +2509,12 @@ std::expected<bool, std::string> RbacStore::provision_first_admin(const std::str
 // §3 cross-schema query owner, constructed per call exactly as `unassign_role` does. None of
 // them changes a `principal_roles` / `rbac_meta` row, so none applies a local cache generation.
 
-AccountDeactivationResult RbacStore::deactivate_account(const std::string& username) {
+AccountDeactivationResult RbacStore::deactivate_account(const std::string& username,
+                                                        SessionGenerationMode session_mode) {
     if (!open_)
         return {AccountDeactivationResult::Kind::kStoreFailure, std::string(kRbacErrStoreNotOpen)};
-    return RbacAdminAuthorityOwner{pool_, lifecycle_lock_timeout_}.deactivate_account(username);
+    return RbacAdminAuthorityOwner{pool_, lifecycle_lock_timeout_}.deactivate_account(username,
+                                                                                      session_mode);
 }
 
 LocalRoleChangeResult RbacStore::set_local_role(const std::string& username, auth::Role role) {
@@ -2544,13 +2763,13 @@ std::expected<ReconcileResult, std::string> RbacStore::reconcile_idp_memberships
         if (is_blank(a.first)) {
             spdlog::warn("reconcile_idp_memberships: skipping asserted entry with blank "
                          "external_id (user='{}', source='{}')",
-                         username, source);
+                         ::yuzu::log_key_token(username), source);
             continue;
         }
         if (a.first.size() > kMaxExternalIdLength) {
             spdlog::warn("reconcile_idp_memberships: skipping asserted external_id exceeding {} "
                          "bytes (user='{}', source='{}')",
-                         kMaxExternalIdLength, username, source);
+                         kMaxExternalIdLength, ::yuzu::log_key_token(username), source);
             continue;
         }
         valid.push_back(a);
@@ -2610,7 +2829,7 @@ std::expected<ReconcileResult, std::string> RbacStore::reconcile_idp_memberships
                 spdlog::warn("reconcile_idp_memberships: NOT joining '{}' to pre-existing group "
                              "'{}' — row source differs from reconcile source '{}' "
                              "(confused-deputy guard)",
-                             username, name, source);
+                             ::yuzu::log_key_token(username), ::yuzu::log_key_token(name), source);
                 continue;
             }
 
@@ -2668,7 +2887,8 @@ std::expected<ReconcileResult, std::string> RbacStore::reconcile_idp_memberships
 
 // ── Authorization check ──────────────────────────────────────────────────────
 
-std::vector<std::string> RbacStore::collect_roles(void* conn, const std::string& username) const {
+std::expected<std::vector<std::string>, std::string>
+RbacStore::collect_roles(void* conn, const std::string& username) const {
     std::vector<std::string> roles;
     auto* c = static_cast<PGconn*>(conn);
     // Three-way UNION: direct user grant, group-membership grant, and (§4.1)
@@ -2685,10 +2905,31 @@ std::vector<std::string> RbacStore::collect_roles(void* conn, const std::string&
         "SELECT role_name FROM rbac_store.principal_roles "
         "WHERE principal_type = 'engine' AND principal_id = $1",
         std::vector<std::string>{username});
+    // A failed read is an ERROR, never an empty role set: "this principal holds no role" (the
+    // healthy, common least-privilege answer) and "the role query failed" must stay apart, or a
+    // store fault reads as a definitive denial. The caller owns the accounting
+    // (`collect_roles_accounted`).
     if (r.status() != PGRES_TUPLES_OK)
-        return roles; // fail-closed: empty role set → deny
+        return std::unexpected(std::string("query failed: ") + PQerrorMessage(c));
     for (int i = 0; i < PQntuples(r.get()); ++i)
         roles.push_back(text_col(r.get(), i, 0));
+    return roles;
+}
+
+std::expected<std::vector<std::string>, std::string>
+RbacStore::collect_roles_accounted(void* conn, const std::string& username) const {
+    auto roles = collect_roles(conn, username);
+    if (!roles) {
+        // A real role-read failure is the same degrade as every sibling query error: counted
+        // under the `query_error` reason and fed to the breaker as a FAILURE. (A healthy empty
+        // result is NOT this branch; the caller books it as a breaker success.) The accounting
+        // lives here, not at the call sites, so a future caller cannot skip the metric.
+        breaker_note_result(false);
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonQueryError, sampler))
+            spdlog::warn("RbacStore: role read failed: {}; permission check unavailable",
+                         roles.error());
+    }
     return roles;
 }
 
@@ -2699,8 +2940,16 @@ std::string RbacStore::perm_cache_key(const std::string& user, const std::string
 
 bool RbacStore::check_permission(const std::string& username, const std::string& securable_type,
                                  const std::string& operation) const {
+    // The Boolean compatibility wrapper: every unavailable outcome (store not open, breaker open,
+    // pool timeout, a failed read) is the same fail-closed `false` it always was.
+    return check_permission_checked(username, securable_type, operation).value_or(false);
+}
+
+std::expected<bool, std::string>
+RbacStore::check_permission_checked(const std::string& username, const std::string& securable_type,
+                                    const std::string& operation) const {
     if (!open_)
-        return false; // fail-closed
+        return std::unexpected(std::string(kRbacErrStoreNotOpen)); // fail-closed
 
     // #2703 Gate 7 item 1 commit C: observes on every exit below, whichever
     // return statement fires — excludes the trivial !open_ short-circuit
@@ -2739,7 +2988,7 @@ bool RbacStore::check_permission(const std::string& username, const std::string&
         if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
             spdlog::warn(
                 "RbacStore::check_permission: circuit breaker open — DENY without pool touch");
-        return false; // fail-closed
+        return std::unexpected(std::string(kRbacErrCircuitBreakerOpen)); // fail-closed
     }
 
     auto lease = pool_.try_acquire_for(kAuthzAcquireTimeout);
@@ -2748,19 +2997,20 @@ bool RbacStore::check_permission(const std::string& username, const std::string&
         static DegradeSampler sampler;
         if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
             spdlog::warn("RbacStore::check_permission: pool acquire timed out — DENY");
-        return false; // fail-closed
+        return std::unexpected(std::string(kRbacErrPoolAcquireTimeout)); // fail-closed
     }
     PGconn* conn = lease.get();
 
-    const auto roles = collect_roles(conn, username);
-    if (roles.empty()) {
-        // collect_roles() cannot distinguish "genuinely no roles" (the
-        // common case for any least-privilege user) from "the query
-        // failed" — both return empty. Recording this as a breaker SUCCESS
-        // is the deliberate, safer default: treating it as a failure would
-        // trip the breaker on ordinary confined-user traffic while Postgres
-        // is perfectly healthy, which is worse than under-counting the
-        // narrower same-shape connection-failure case this leaves uncovered.
+    const auto roles = collect_roles_accounted(conn, username);
+    if (!roles) {
+        // A failed role read: already counted and booked as a breaker failure by the helper. It is
+        // an unavailable outcome, NOT a denial.
+        return std::unexpected(roles.error());
+    }
+    if (roles->empty()) {
+        // A healthy, genuinely empty role set (the common case for any least-privilege user) is a
+        // definitive denial and a breaker SUCCESS: it must not trip the breaker on ordinary
+        // confined-user traffic while Postgres is healthy. A failed read never reaches here.
         breaker_note_result(true);
         return false;
     }
@@ -2768,9 +3018,9 @@ bool RbacStore::check_permission(const std::string& username, const std::string&
     std::string sql = "SELECT effect FROM rbac_store.role_permissions "
                       "WHERE securable_type = $1 AND operation = $2 AND role_name IN (";
     std::vector<std::string> params{securable_type, operation};
-    for (size_t i = 0; i < roles.size(); ++i) {
+    for (size_t i = 0; i < roles->size(); ++i) {
         sql += (i == 0 ? "$" : ",$") + std::to_string(3 + i);
-        params.push_back(roles[i]);
+        params.push_back((*roles)[i]);
     }
     sql += ")";
 
@@ -2781,7 +3031,7 @@ bool RbacStore::check_permission(const std::string& username, const std::string&
         if (note_read_degrade(metrics_, kReasonQueryError, sampler))
             spdlog::warn("RbacStore::check_permission: query failed: {} — DENY",
                          PQerrorMessage(conn));
-        return false; // fail-closed
+        return std::unexpected(std::string("query failed: ") + PQerrorMessage(conn)); // fail-closed
     }
     breaker_note_result(true);
     bool has_allow = false;
@@ -2813,17 +3063,17 @@ std::vector<Permission> RbacStore::get_effective_permissions(const std::string& 
         return result;
     PGconn* conn = lease.get();
 
-    const auto roles = collect_roles(conn, username);
-    if (roles.empty())
-        return result;
+    const auto roles = collect_roles_accounted(conn, username);
+    if (!roles || roles->empty())
+        return result; // a failed read was counted by the helper; the display list is empty
 
     std::string sql =
         "SELECT role_name, securable_type, operation, effect FROM rbac_store.role_permissions "
         "WHERE role_name IN (";
     std::vector<std::string> params;
-    for (size_t i = 0; i < roles.size(); ++i) {
+    for (size_t i = 0; i < roles->size(); ++i) {
         sql += (i == 0 ? "$" : ",$") + std::to_string(1 + i);
-        params.push_back(roles[i]);
+        params.push_back((*roles)[i]);
     }
     sql += ") ORDER BY securable_type, operation";
 
@@ -2876,20 +3126,53 @@ bool RbacStore::check_scoped_permission(const std::string& username,
                                         const std::string& securable_type,
                                         const std::string& operation, const std::string& agent_id,
                                         const ManagementGroupStore* mgmt_store) const {
-    // 1. Global permission first (a global ALLOW short-circuits, #1715(b)).
-    if (check_permission(username, securable_type, operation))
-        return true;
+    return check_scoped_permission_checked(username, securable_type, operation, agent_id,
+                                           mgmt_store)
+        .value_or(false);
+}
+
+std::expected<bool, std::string> RbacStore::check_scoped_permission_checked(
+    const std::string& username, const std::string& securable_type, const std::string& operation,
+    const std::string& agent_id, const ManagementGroupStore* mgmt_store) const {
+    // #3739: a `false` reached AFTER a read degraded is "could not be determined", not a
+    // definitive denial. The FIRST degrade seen is remembered and surfaced only if the decision
+    // would otherwise be a plain `false`; an ALLOW and an explicit deny-group hit are returned
+    // as such, and the control flow is otherwise identical to the pre-#3739 Boolean
+    // implementation, so the Boolean wrapper's answers do not change. (A deny-group hit after an
+    // earlier degraded GLOBAL read is reported as a plain deny: the unread global grant, which
+    // could have overridden it, is not named. Accepted residual, recorded in the #3739 ledger.)
+    std::optional<std::string> degraded;
+    const auto note_degrade = [&degraded](std::string why) {
+        if (!degraded)
+            degraded = std::move(why);
+    };
+    const auto deny = [&degraded]() -> std::expected<bool, std::string> {
+        if (degraded)
+            return std::unexpected(*degraded);
+        return false;
+    };
+
+    // 1. Global permission first (a global ALLOW short-circuits, #1715(b)). A failed global read
+    //    does NOT end the check (the scoped path still runs, as before) but is remembered.
+    if (auto global = check_permission_checked(username, securable_type, operation)) {
+        if (*global)
+            return true;
+    } else {
+        note_degrade(std::move(global.error()));
+    }
 
     // 2. No mgmt store or agent → cannot do the scoped check.
     if (!mgmt_store || agent_id.empty())
-        return false;
+        return deny();
 
     // 3. Resolve allow/deny groups via the shared INV-7 resolver, intersect
     //    with the agent's reachable groups. Deny wins within the scoped set.
-    //    Fail-closed: any store error → false.
+    //    Fail-closed: any store error → deny (degraded).
     auto pg = resolve_perm_groups(username, securable_type, operation, mgmt_store);
-    if (!pg)
-        return false;
+    if (!pg) {
+        note_degrade(std::move(pg.error()));
+        return deny();
+    }
 
     // CONFINEMENT reads are now degrade-distinguishable (ADR-0042): a `nullopt`
     // means the mgmt-store degraded (store-not-open / pool-acquire timeout /
@@ -2897,33 +3180,37 @@ bool RbacStore::check_scoped_permission(const std::string& username,
     // silent empty here would drop the agent's reachable groups and could admit
     // a scoped grant that a DENY assignment should have blocked (fail-open).
     auto groups = mgmt_store->get_agent_groups(agent_id);
-    if (!groups)
-        return false; // mgmt-store degrade → deny
+    if (!groups) {
+        note_degrade(std::string(kRbacErrMgmtGroupReadDegraded));
+        return deny(); // mgmt-store degrade → deny
+    }
     std::unordered_set<std::string> reachable;
     for (const auto& gid : *groups) {
         reachable.insert(gid);
         auto ancestors = mgmt_store->get_ancestor_ids(gid);
-        if (!ancestors)
-            return false; // mgmt-store degrade → deny
+        if (!ancestors) {
+            note_degrade(std::string(kRbacErrMgmtGroupReadDegraded));
+            return deny(); // mgmt-store degrade → deny
+        }
         for (const auto& aid : *ancestors)
             reachable.insert(aid);
     }
     if (reachable.empty())
-        return false;
+        return deny();
 
     for (const auto& g : pg->deny_groups)
         if (reachable.contains(g))
-            return false;
+            return false; // explicit deny is definitive even after an earlier degraded read
     for (const auto& g : pg->allow_groups)
         if (reachable.contains(g))
             return true;
-    return false;
+    return deny();
 }
 
 // ── ADR-0017 admit-then-filter list gate ─────────────────────────────────────
 
 std::expected<std::vector<std::string>, std::string>
-RbacStore::user_rbac_group_names(const std::string& username) const {
+RbacStore::user_rbac_group_names_checked(const std::string& username) const {
     std::vector<std::string> groups;
     if (!open_)
         return std::unexpected(std::string(kRbacErrStoreNotOpen));
@@ -2937,8 +3224,8 @@ RbacStore::user_rbac_group_names(const std::string& username) const {
         // existing regex needs no change.
         static DegradeSampler sampler;
         if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
-            spdlog::warn(
-                "RbacStore::user_rbac_group_names: circuit breaker open — DENY without pool touch");
+            spdlog::warn("RbacStore::user_rbac_group_names_checked: circuit breaker open — DENY "
+                         "without pool touch");
         return std::unexpected(std::string(kRbacErrCircuitBreakerOpen));
     }
     auto lease = pool_.try_acquire_for(kAuthzAcquireTimeout);
@@ -2946,7 +3233,7 @@ RbacStore::user_rbac_group_names(const std::string& username) const {
         breaker_note_result(false);
         static DegradeSampler sampler;
         if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
-            spdlog::warn("RbacStore::user_rbac_group_names: pool acquire timed out — DENY");
+            spdlog::warn("RbacStore::user_rbac_group_names_checked: pool acquire timed out — DENY");
         return std::unexpected(std::string(kRbacErrPoolAcquireTimeout));
     }
     pg::PgResult r = pg::exec_params(
@@ -2956,7 +3243,7 @@ RbacStore::user_rbac_group_names(const std::string& username) const {
         breaker_note_result(false);
         static DegradeSampler sampler;
         if (note_read_degrade(metrics_, kReasonQueryError, sampler))
-            spdlog::warn("RbacStore::user_rbac_group_names: query failed: {} — DENY",
+            spdlog::warn("RbacStore::user_rbac_group_names_checked: query failed: {} — DENY",
                          PQerrorMessage(lease.get()));
         return std::unexpected(std::string("query failed: ") + PQerrorMessage(lease.get()));
     }
@@ -2974,7 +3261,7 @@ RbacStore::role_effects_for(const std::string& securable_type, const std::string
     // Breaker-gated (#2703 Gate 7 item 1 commit B) — see check_permission's
     // pool-fallback gate for the shared rationale.
     if (!breaker_admit()) {
-        // #2703 Gate 7 item 3 — see user_rbac_group_names' matching call for
+        // #2703 Gate 7 item 3 — see user_rbac_group_names_checked' matching call for
         // the ADR-0017 chokepoint-visibility rationale; same reason labels.
         static DegradeSampler sampler;
         if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
@@ -3025,13 +3312,20 @@ RbacStore::resolve_perm_groups(const std::string& username, const std::string& s
     if (!mgmt_store)
         return std::unexpected("management group store unavailable");
 
-    auto rbac_groups = user_rbac_group_names(username);
+    auto rbac_groups = user_rbac_group_names_checked(username);
     if (!rbac_groups)
         return std::unexpected(rbac_groups.error());
 
     auto assignments = mgmt_store->get_assignments_for_principal(username, *rbac_groups);
-    if (!assignments)
-        return std::unexpected(assignments.error());
+    if (!assignments) {
+        // #3739: this read belongs to the MANAGEMENT-GROUP store (it counts
+        // yuzu_server_mgmt_group_read_degrade_total itself), so its failure carries that
+        // store's token, not the forwarded text -- which is ambiguous ("query failed: ..." is
+        // shared with the RBAC reads) and would be labelled as an RBAC-side fault by
+        // `check_scoped_permission_checked`'s callers. Every caller of this helper only tests
+        // for failure; none consumes the text.
+        return std::unexpected(std::string(kRbacErrMgmtGroupReadDegraded));
+    }
 
     auto role_effect_r = role_effects_for(securable_type, operation);
     if (!role_effect_r)
@@ -3047,7 +3341,10 @@ RbacStore::resolve_perm_groups(const std::string& username, const std::string& s
         if (it->second == -1) {
             if (deny_seen.insert(a.group_id).second)
                 pg.deny_groups.push_back(a.group_id);
-        } else if (allow_seen.insert(a.group_id).second) {
+        } else if (!ManagementGroupStore::role_refused_at_group_scope(a.role_name) &&
+                   allow_seen.insert(a.group_id).second) {
+            // #7858: a row of a role the store refuses at group scope grants nothing. The test sits
+            // on this arm only: a deny on such a role still applies (the arm above).
             pg.allow_groups.push_back(a.group_id);
         }
     }
@@ -3114,25 +3411,42 @@ ListReadAuthorization RbacStore::authorize_list_read(const std::string& username
     // null / load-failed store returns true from rbac_enforcement_in_effect and
     // falls through to the RBAC path, which denies (INV-1).
     if (!rbac_enforcement_in_effect(this)) {
-        out.decision = ListReadDecision::AdmitAll;
+        // An engine principal's only authority is an explicit RBAC grant (design §4.2): the
+        // legacy-open full-fleet read does not apply to it, so it stays DenyAll.
+        if (!username.starts_with(kEnginePrefix))
+            out.decision = ListReadDecision::AdmitAll;
         return out;
     }
 
-    // #1715(b): a global ALLOW overrides any group deny → unfiltered read.
-    if (check_permission(username, securable_type, operation)) {
+    // #1715(b): a global ALLOW overrides any group deny → unfiltered read. This read can FAIL (a
+    // pool timeout, an open breaker, a failed role query): that is a failed read, not "no
+    // global grant", so it denies with `read_failed` and reads nothing further.
+    const auto global = check_permission_checked(username, securable_type, operation);
+    if (!global) {
+        out.decision = ListReadDecision::DenyAll; // INV-1/INV-5: a failed read denies ...
+        out.read_failed = true;                   // ... and says so
+        return out;
+    }
+    if (*global) {
         out.decision = ListReadDecision::AdmitAll;
         return out;
     }
 
     // #1715(a): additive — a group allow admits even against a global deny/absent.
     auto pg = resolve_perm_groups(username, securable_type, operation, mgmt_store);
-    if (!pg || pg->allow_groups.empty()) {
-        out.decision = ListReadDecision::DenyAll; // INV-1/INV-5: error or no grant → deny
+    if (!pg) {
+        out.decision = ListReadDecision::DenyAll; // INV-1/INV-5: a failed read denies ...
+        out.read_failed = true;                   // ... and says so: it is not "no grant"
+        return out;
+    }
+    if (pg->allow_groups.empty()) {
+        out.decision = ListReadDecision::DenyAll; // INV-1: a genuine "no grant"
         return out;
     }
     auto visible = expand_visible_set(*pg, mgmt_store);
     if (!visible) {
         out.decision = ListReadDecision::DenyAll; // fail-closed on a subtree-read error
+        out.read_failed = true;
         return out;
     }
     out.decision = ListReadDecision::AdmitScoped;

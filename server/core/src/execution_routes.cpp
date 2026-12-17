@@ -2,6 +2,7 @@
 
 #include "execution_model.hpp" // #2146 A2-R1: shared execution_child_row_json builder
 #include "execution_scope_rules.hpp"
+#include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
 #include "execution_tracker.hpp"
 #include "http_route_sink.hpp"
 #include "json_extract.hpp"
@@ -58,7 +59,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
             q.status = req.get_param_value("status");
         try {
             if (req.has_param("limit"))
-                q.limit = std::stoi(req.get_param_value("limit"));
+                q.limit = strict_stoi(req.get_param_value("limit"));
         } catch (const std::exception&) {
             res.status = 400;
             res.set_content(detail::a4_error(res, "invalid numeric query parameter"),
@@ -74,6 +75,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
 
         yuzu::server::ExecutionScope scope_arg; // nullopt = unrestricted
         std::string username;
+        yuzu::server::ExecutionOwnerKey owner; // empty unless a confined, resolved session
         if (gate.scope) {
             auto session = deps.resolve_session_fn(req);
             username = session ? session->username : std::string{};
@@ -89,10 +91,8 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
                     "application/json");
                 return;
             }
-            yuzu::server::ExecutionListScope s;
-            s.owner = username;
-            s.visible_agents.assign(gate.scope->begin(), gate.scope->end());
-            scope_arg = std::move(s);
+            owner = execution_owner_key(*session);
+            scope_arg = confined_list_scope(owner, gate.scope);
         }
 
         auto execs_opt = deps.execution_tracker->query_executions_checked(q, scope_arg);
@@ -125,14 +125,25 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
                                 "application/json");
                 return;
             }
+            // #2673: visibility is decided on the agent rows; counts also include the
+            // outcomes the server decided itself.
+            auto counted = *statuses_opt;
+            if (!deps.execution_tracker->overlay_server_outcomes(counted, ids,
+                    std::vector<std::string>(gate.scope->begin(), gate.scope->end()))) {
+                res.status = 503;
+                res.set_content(detail::a4_error(res, "execution tracker degraded",
+                                                {.retry_after_ms = 5000}),
+                                "application/json");
+                return;
+            }
             static const std::vector<AgentExecStatus> kEmptyStatuses;
             for (const auto& e : execs) {
                 auto it = statuses_opt->find(e.id);
                 const auto& statuses =
                     it != statuses_opt->end() ? it->second : kEmptyStatuses;
-                if (!execution_visible(e, statuses, gate.scope, username))
+                if (!execution_visible(e, statuses, gate.scope, owner))
                     continue;
-                auto counts = confined_projection(statuses, gate.scope);
+                auto counts = confined_projection(counted[e.id], gate.scope);
                 arr.push_back({{"id", e.id},
                                {"definition_id", e.definition_id},
                                {"status", e.status},
@@ -179,6 +190,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
 
         auto id = req.matches[1].str();
         std::string username;
+        yuzu::server::ExecutionOwnerKey owner; // empty unless a confined, resolved session
         if (gate.scope) {
             auto session = deps.resolve_session_fn(req);
             username = session ? session->username : std::string{};
@@ -198,6 +210,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
                     "application/json");
                 return;
             }
+            owner = execution_owner_key(*session);
         }
 
         auto exec_r = deps.execution_tracker->get_execution_checked(id);
@@ -227,7 +240,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         const bool visible =
-            exec_opt.has_value() && execution_visible(*exec_opt, statuses, gate.scope, username);
+            exec_opt.has_value() && execution_visible(*exec_opt, statuses, gate.scope, owner);
         if (!exec_opt || !visible) {
             // #3789: audit ONLY when a confinement decision actually
             // happened (gate.scope engaged) — a suppressed
@@ -263,7 +276,16 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
         // rest_api_v1.cpp). Apply confinement whenever `gate.scope` is
         // engaged, dispatcher or not.
         if (gate.scope) {
-            auto counts = confined_projection(statuses, gate.scope);
+            auto counted = statuses; // #2673: plus the outcomes the server decided
+            if (!deps.execution_tracker->overlay_server_outcomes(id, counted,
+                    std::vector<std::string>(gate.scope->begin(), gate.scope->end()))) {
+                res.status = 503;
+                res.set_content(detail::a4_error(res, "execution tracker degraded",
+                                                {.retry_after_ms = 5000}),
+                                "application/json");
+                return;
+            }
+            auto counts = confined_projection(counted, gate.scope);
             agents_targeted = counts.agents_targeted;
             agents_responded = counts.agents_responded;
             agents_success = counts.agents_success;
@@ -310,6 +332,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
 
         auto id = req.matches[1].str();
         std::string username;
+        yuzu::server::ExecutionOwnerKey owner; // empty unless a confined, resolved session
         if (gate.scope) {
             auto session = deps.resolve_session_fn(req);
             username = session ? session->username : std::string{};
@@ -329,6 +352,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
                     "application/json");
                 return;
             }
+            owner = execution_owner_key(*session);
         }
 
         auto exec_r = deps.execution_tracker->get_execution_checked(id);
@@ -355,7 +379,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         const bool visible =
-            exec_opt.has_value() && execution_visible(*exec_opt, statuses, gate.scope, username);
+            exec_opt.has_value() && execution_visible(*exec_opt, statuses, gate.scope, owner);
         if (!exec_opt || !visible) {
             // #3789: unknown-id and invisible now collapse to the SAME
             // 404 for EVERY caller — the legacy route previously
@@ -380,14 +404,25 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
         int agents_success = exec.agents_success;
         int agents_failure = exec.agents_failure;
         if (gate.scope) {
-            auto counts = confined_projection(statuses, gate.scope);
+            auto counted = statuses; // #2673: plus the outcomes the server decided
+            if (!deps.execution_tracker->overlay_server_outcomes(id, counted,
+                    std::vector<std::string>(gate.scope->begin(), gate.scope->end()))) {
+                res.status = 503;
+                res.set_content(detail::a4_error(res, "execution tracker degraded",
+                                                {.retry_after_ms = 5000}),
+                                "application/json");
+                return;
+            }
+            auto counts = confined_projection(counted, gate.scope);
             agents_targeted = counts.agents_targeted;
             agents_responded = counts.agents_responded;
             agents_success = counts.agents_success;
             agents_failure = counts.agents_failure;
         }
-        const int progress_pct =
-            agents_targeted > 0 ? (agents_responded * 100 / agents_targeted) : 0;
+        // #2673: success + failure is every device with a final result, timeouts included.
+        const int progress_pct = agents_targeted > 0
+                                     ? ((agents_success + agents_failure) * 100 / agents_targeted)
+                                     : 0;
 
         res.set_content(nlohmann::json({{"id", exec.id},
                                         {"status", exec.status},
@@ -415,6 +450,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
 
         auto id = req.matches[1].str();
         std::string username;
+        yuzu::server::ExecutionOwnerKey owner; // empty unless a confined, resolved session
         if (gate.scope) {
             auto session = deps.resolve_session_fn(req);
             username = session ? session->username : std::string{};
@@ -434,6 +470,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
                     "application/json");
                 return;
             }
+            owner = execution_owner_key(*session);
         }
 
         auto exec_r = deps.execution_tracker->get_execution_checked(id);
@@ -457,7 +494,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
         const auto& statuses = *statuses_opt;
 
         const bool visible =
-            exec_opt.has_value() && execution_visible(*exec_opt, statuses, gate.scope, username);
+            exec_opt.has_value() && execution_visible(*exec_opt, statuses, gate.scope, owner);
         if (!exec_opt || !visible) {
             // #3789: audit ONLY under an engaged scope — see the detail
             // route's identical rationale (compliance-officer F2).
@@ -510,9 +547,21 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
         auto scope_filter = extract_json_string(req.body, "scope");
         bool failed_only = (scope_filter == "failed_only");
 
+        // The gates admitted a credential a moment ago; if it no longer resolves, nothing is
+        // changed. Never attribute a mutation to a placeholder or to another credential.
         auto session = deps.resolve_session_fn(req);
-        auto user = session ? session->username : "unknown";
-        const std::string username = session ? session->username : std::string{};
+        if (!session) {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "unable to resolve caller identity",
+                                             {.retry_after_ms = 5000}),
+                            "application/json");
+            return;
+        }
+        const std::string user = session->username;
+        const std::string username = session->username;
+        // #5557: admission compares the OWNERSHIP key, never `username` (the real principal, kept
+        // for the guard, `user` and the audit rows).
+        const ExecutionOwnerKey owner_key = execution_owner_key(*session);
 
         if (gate.scope) {
             // #3789: an empty username under an engaged scope means
@@ -555,7 +604,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
             }
             const bool admitted = exec_opt.has_value() &&
                                  admit_confined_mutation(*exec_opt, *statuses_opt, gate.scope,
-                                                        username);
+                                                        owner_key);
             if (!admitted) {
                 // #3789: uniform deny shape — nonexistent, zero-visible,
                 // partial, and incomplete-target-ledger all collapse to
@@ -609,9 +658,21 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         auto id = req.matches[1].str();
+        // The gates admitted a credential a moment ago; if it no longer resolves, nothing is
+        // changed. Never attribute a mutation to a placeholder or to another credential.
         auto session = deps.resolve_session_fn(req);
-        auto user = session ? session->username : "unknown";
-        const std::string username = session ? session->username : std::string{};
+        if (!session) {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "unable to resolve caller identity",
+                                             {.retry_after_ms = 5000}),
+                            "application/json");
+            return;
+        }
+        const std::string user = session->username;
+        const std::string username = session->username;
+        // #5557: admission compares the OWNERSHIP key, never `username` (the real principal, kept
+        // for the guard, `user` and the audit rows).
+        const ExecutionOwnerKey owner_key = execution_owner_key(*session);
 
         auto exec_r = deps.execution_tracker->get_execution_checked(id);
         if (!exec_r) {
@@ -657,7 +718,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
             }
             const bool admitted = exec_opt.has_value() &&
                                  admit_confined_mutation(*exec_opt, *statuses_opt, gate.scope,
-                                                        username);
+                                                        owner_key);
             if (!admitted) {
                 (void)deps.audit_fn(req, "execution.cancel", "denied", "execution", id,
                                     "not found or outside caller's fleet-read scope cid=" + cid);
@@ -666,32 +727,46 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
                 return;
             }
         } else if (!exec_opt) {
-            // #3789 + PR #3842: this existence check gives an unknown id a
-            // clean 404. It was originally load-bearing because
-            // `mark_cancelled` reported PGRES_COMMAND_OK (a false "cancelled"
-            // 200) on an UPDATE matching zero rows (Sol/gpt-5.6-sol review);
-            // PR #3842's `RETURNING id` + terminal-status guard now makes
-            // mark_cancelled return FALSE for an unknown OR already-terminal
-            // execution, so this check is now defense-in-depth — it keeps the
-            // common unknown-id case a 404 rather than the 503 a bare
-            // mark_cancelled-false would produce below (a not-found/terminal-
-            // vs-degrade refinement of that 503 is tracked in #3845). A
-            // confined caller's existence check is folded into the branch above.
+            // #3789 + PR #3842 + #3845: this existence check is what gives an
+            // unknown id its 404, BEFORE any write. It is load-bearing: the
+            // guarded UPDATE matches zero rows for an unknown id exactly as it
+            // does for an already-terminal one, so `mark_cancelled_checked`
+            // reports BOTH as `kNoOp`, which the switch below answers 409
+            // "already finished". Without this check an unknown id would get a
+            // 409. (It was first added because `mark_cancelled` reported
+            // PGRES_COMMAND_OK, a false "cancelled" 200, on a zero-row UPDATE;
+            // Sol/gpt-5.6-sol review.) One residual: a row that goes terminal
+            // between this read and the guarded UPDATE (the stuck-execution
+            // reaper flips it to `cancelled`, or a late agent response
+            // completes it) is a `kNoOp` too, i.e. a 409 "already finished",
+            // which is true. Nothing deletes execution rows, so it is never
+            // "gone". A confined caller's existence check is folded into the
+            // branch above.
             res.status = 404;
             res.set_content(detail::a4_error(res, "not found"), "application/json");
             return;
         }
 
-        // governance PR review (2026-08-31): mark_cancelled now reports
-        // whether the update actually happened — do not tell the
-        // operator "cancelled" (HTTP 200 + a "success" audit row) when
-        // it didn't.
-        if (!deps.execution_tracker->mark_cancelled(id, user)) {
+        // mark_cancelled_checked keeps "nothing to cancel" (already terminal, or it went terminal
+        // between the read above and the guarded UPDATE) apart from a store failure:
+        // the first is a state-guard refusal (409, audited `denied`), only the second is a 503.
+        using Outcome = ExecutionTracker::MarkCancelledOutcome;
+        switch (deps.execution_tracker->mark_cancelled_checked(id, user)) {
+        case Outcome::kFailed:
             (void)deps.audit_fn(req, "execution.cancel", "failure", "execution", id, "");
             res.status = 503;
             res.set_content(detail::a4_error(res, "cancel failed - execution store degraded"),
                             "application/json");
             return;
+        case Outcome::kNoOp:
+            (void)deps.audit_fn(req, "execution.cancel", "denied", "execution", id,
+                                "already finished (no state change)");
+            res.status = 409;
+            res.set_content(detail::a4_error(res, "execution already finished"),
+                            "application/json");
+            return;
+        case Outcome::kCancelled:
+            break;
         }
         (void)deps.audit_fn(req, "execution.cancel", "success", "execution", id, "");
         deps.emit_event_fn("execution.completed", req, {{"status", "cancelled"}},
@@ -716,6 +791,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
 
         auto id = req.matches[1].str();
         std::string username;
+        yuzu::server::ExecutionOwnerKey owner; // empty unless a confined, resolved session
         yuzu::server::ExecutionScope scope_arg; // nullopt = unrestricted
         if (gate.scope) {
             auto session = deps.resolve_session_fn(req);
@@ -742,10 +818,8 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
             // cap-before-scope defect where an invisible sibling could
             // displace this caller's own visible children out of the capped
             // window.
-            yuzu::server::ExecutionListScope s;
-            s.owner = username;
-            s.visible_agents.assign(gate.scope->begin(), gate.scope->end());
-            scope_arg = std::move(s);
+            owner = execution_owner_key(*session);
+            scope_arg = confined_list_scope(owner, gate.scope);
         }
 
         auto exec_r = deps.execution_tracker->get_execution_checked(id);
@@ -773,7 +847,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
 
         const bool parent_visible =
             exec_opt.has_value() &&
-            execution_visible(*exec_opt, parent_statuses, gate.scope, username);
+            execution_visible(*exec_opt, parent_statuses, gate.scope, owner);
         if (!exec_opt || !parent_visible) {
             // #3789: audit ONLY under an engaged scope — see the detail
             // route's identical rationale (compliance-officer F2).
@@ -823,7 +897,7 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
                 auto it = child_statuses_opt->find(c.id);
                 const auto& c_statuses =
                     it != child_statuses_opt->end() ? it->second : kEmptyStatuses;
-                if (!execution_visible(c, c_statuses, gate.scope, username))
+                if (!execution_visible(c, c_statuses, gate.scope, owner))
                     continue;
                 // #2146 A2-R1: shared builder (execution_model.hpp) - REST v1's
                 // new GET /api/v1/executions/{id}/children and MCP's new

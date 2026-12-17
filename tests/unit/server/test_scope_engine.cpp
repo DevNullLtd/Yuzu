@@ -270,6 +270,27 @@ TEST_CASE("ScopeEngine: eval MATCHES invalid regex returns false", "[scope][eval
     CHECK(evaluate(*expr, resolver) == false);
 }
 
+TEST_CASE("ScopeEngine: eval MATCHES over-cap pattern returns false", "[scope][eval]") {
+    // Over kMaxRegexPattern the evaluator refuses to compile, even where the
+    // pattern would match; at the cap it still runs.
+    std::unordered_map<std::string, std::string> attrs = {{"hostname", std::string(300, 'a')}};
+    auto resolver = make_resolver(attrs);
+
+    auto at_cap = parse("hostname MATCHES \"" + std::string(kMaxRegexPattern, 'a') + "\"");
+    REQUIRE(at_cap.has_value());
+    CHECK(evaluate(*at_cap, resolver) == true);
+    auto over_cap = parse("hostname MATCHES \"" + std::string(kMaxRegexPattern + 1, 'a') + "\"");
+    REQUIRE(over_cap.has_value());
+    CHECK(evaluate(*over_cap, resolver) == false);
+}
+
+TEST_CASE("ScopeEngine: validate_regex mirrors what evaluate can run", "[scope][eval]") {
+    CHECK(validate_regex("^web-\\d+$").has_value());
+    CHECK(validate_regex(std::string(kMaxRegexPattern, 'a')).has_value());
+    CHECK_FALSE(validate_regex(std::string(kMaxRegexPattern + 1, 'a')).has_value());
+    CHECK_FALSE(validate_regex("[invalid").has_value());
+}
+
 TEST_CASE("ScopeEngine: eval MATCHES case insensitive", "[scope][eval]") {
     std::unordered_map<std::string, std::string> attrs = {{"hostname", "WEB-PROD-01"}};
     auto resolver = make_resolver(attrs);
@@ -476,4 +497,15 @@ TEST_CASE("ScopeEngine: from_result_set evaluates membership via resolver",
     // Non-member (resolver returns empty → EXISTS false) → no match.
     auto non_member = make_resolver(non_member_attrs);
     CHECK_FALSE(evaluate(*expr, non_member));
+}
+
+// #5718: the push routes treat an EMPTY scope as fleet-wide and nothing else. A whitespace-only scope
+// is not empty, so what keeps it from being fleet-wide is that the parser refuses it.
+TEST_CASE("ScopeEngine: a whitespace-only expression is refused, never an always-true scope",
+          "[scope][parser][5718]") {
+    for (const char* blank : {" ", "   ", "\t", "\n", " \t \n "}) {
+        INFO("blank expression of " << std::string(blank).size() << " bytes");
+        CHECK_FALSE(parse(blank).has_value());
+    }
+    CHECK_FALSE(parse("").has_value());
 }

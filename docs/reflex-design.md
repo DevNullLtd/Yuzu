@@ -215,6 +215,12 @@ only rule governing ordinary `on_success`/`on_failure` chain gating.
 
 ## Two-person approval (D9)
 
+> **Amendment pending: ADR-1009 (proposed).** ADR-1009 amends the Guardian baseline gate of
+> ADR-0021 Decision 9 (symmetric, all-enforce). Its text states that the Reaction clause is
+> unchanged and Reflex is outside that MVP, so this section stands as written. The bound-ticket
+> primitive it adds (`docs/adr/1009-four-eyes-mvp-bound-approval.md`) is what a Reflex Set deploy
+> would redeem through; none of it is wired to Reflex.
+
 Any Reflex Set deploy whose compiled content contains at least one dangerous Reaction (per the
 chokepoint above) requires approval by a principal representing a **distinct human root**, per
 ADR-0033 §7's identity-resolution rule — not merely "a different principal string": an editor
@@ -323,11 +329,14 @@ path entirely, not by leaving it unreachable dead code behind the tag-only gate.
 
 **A related, but now GENERAL, correctness defect — no longer a consent defect, since chain consent
 is not in v1 — stays worth recording as an R5 prerequisite regardless: any future Reaction reading a
-prompt result, on any platform, needs an honest failure signal.** `interaction_plugin.cpp`'s Windows
-`MessageBoxW` failure/no-desktop path (`platform_message_box`, the `default:` arm on an unrecognized
-return value) reports `response|ok` today — indistinguishable from a real `okcancel` affirmative —
-instead of a distinct `status|unavailable` (macOS and Linux already do this correctly: `status|
-not_reachable` and `status|unavailable|<reason>` respectively). This remains an R5 prerequisite for
+prompt result, on any platform, needs an honest failure signal.** `interaction_plugin.cpp`'s former Windows
+`MessageBoxW` failure/no-desktop path reported `response|ok` for an unrecognized return value —
+indistinguishable from a real `okcancel` affirmative — instead of a distinct failure status. The
+user-session bridge change removes that path: on Windows the dialogs are native forms shown by a
+helper started in the user's session, and a dialog that cannot be shown answers
+`status|unavailable|dialog could not be shown` (provenance `interaction:window_create_failed`),
+distinct from any real answer (`docs/user-session-bridge.md`); macOS and Linux already answered
+`status|not_reachable` and `status|unavailable|<reason>` respectively. This remains an R5 prerequisite for
 whichever slice eventually consumes `interaction.*` results programmatically (chain consent, if and
 when it lands with its own design, or any other future gate reading a prompt's response), but it is
 a plugin honesty bug, not a hole in the D4 consent gate — v1's consent gate never reads an
@@ -708,7 +717,7 @@ from starving Guardian, and Guardian's own enforcement evidence, of that shared,
   the default lens, not an automatic copy). **`capture_output` is RAW plugin stdout/stderr — it is
   NOT covered by the "never a SID/username/user path" guarantee above by construction.** A
   `script_exec`-class Reaction can easily emit a diagnostic line containing a user path
-  (`/home/alice/...`) on stderr with no malicious authoring required, which the bullet above's
+  (`/home/jsmith/...`) on stderr with no malicious authoring required, which the bullet above's
   blanket D10(a) rule otherwise contradicts. This must be closed one of two ways, decided at R6
   (executor + outcome mapping) and stated in that slice's own PR text, not left implicit: either a
   **default-deny, per-action typed output projection** is applied before persistence (an action opts
@@ -720,8 +729,8 @@ from starving Guardian, and Guardian's own enforcement evidence, of that shared,
   sweep (`docs/clock-guarded-retention.md`; R10 records the adoption-register row), **bounded below
   by the evidentiary retention floor above** — the TTL can be lengthened by the operator, never
   shortened past the floor.
-- Fleet-level aggregates are aggregate-first and floor at the shipped `kDexCohortFloor` (an
-  aggregate over 1-2 devices is a de facto per-device view); per-device drill stays audited per the
+- Fleet-level aggregates are aggregate-first and floor at the shipped `kDexCohortFloor` (one
+  device, so only an empty aggregate is withheld); per-device drill stays audited per the
   bullet above.
 - Deliberately deferred to the works-council enablement backlog (not omissions): per-category
   collection toggle, an individual-view kill switch, pseudonymization.

@@ -232,3 +232,168 @@ TEST_CASE("mcp route registration: wiring -- server.cpp still calls "
     std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     CHECK(src.find("mcp_server_->register_routes(") != std::string::npos);
 }
+
+// The handler tests in test_mcp_server.cpp call these two setters themselves, so
+// deleting either production line would leave every one of them green while the real
+// server answers "unavailable" for list_deployments / get_deployment (deployment run
+// store) or list_discovered_devices (discovery reader). Same source-text tripwire as
+// above; both setters must also precede register_routes, which freezes the handlers.
+// A call that has been commented out must not count, so only a call that begins its
+// line (leading whitespace only) is a live one.
+namespace {
+std::size_t find_live_call(const std::string& src, const std::string& call) {
+    for (auto at = src.find(call); at != std::string::npos; at = src.find(call, at + 1)) {
+        const auto bol = src.rfind('\n', at);
+        const auto from = bol == std::string::npos ? 0 : bol + 1;
+        if (src.find_first_not_of(" \t", from) == at)
+            return at;
+    }
+    return std::string::npos;
+}
+} // namespace
+
+// #4309: /mcp/v1/ admission. The admission BEHAVIOUR (all three verbs, through the real routes)
+// is driven in test_mcp_admission.cpp via mcp::make_admission_auth_fn, but nothing else exercises
+// ServerImpl, so this source check pins that server.cpp builds register_routes' auth hook with
+// that factory: the live factory call is the first argument (only `*web_server_,` and comment
+// lines may sit between the literal and it, so an `#if` guard shows up as extra code), the
+// inline mcp::admit( of the earlier shape is gone so the gate has exactly one place, and there
+// is exactly one factory call. A commented-out call does not begin its line, so it fails.
+TEST_CASE("mcp route registration: wiring -- server.cpp builds the MCP auth hook with "
+          "make_admission_auth_fn as register_routes' first argument",
+          "[server][routes][mcp][authz][4309]") {
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(in.is_open());
+    std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const std::string reg_literal = "mcp_server_->register_routes(";
+    const auto reg = find_live_call(src, reg_literal);
+    REQUIRE(reg != std::string::npos);
+    const auto after_reg = reg + reg_literal.size();
+    const auto factory = find_live_call(src.substr(after_reg), "mcp::make_admission_auth_fn(");
+    REQUIRE(factory != std::string::npos);
+    // Everything between the literal and the factory call, comment lines dropped.
+    const std::string between = src.substr(after_reg, factory);
+    std::string code;
+    for (std::size_t pos = 0; pos < between.size();) {
+        auto eol = between.find('\n', pos);
+        if (eol == std::string::npos)
+            eol = between.size();
+        const auto line = between.substr(pos, eol - pos);
+        const auto first = line.find_first_not_of(" \t");
+        if (first != std::string::npos && line.compare(first, 2, "//") != 0)
+            code += line.substr(first);
+        pos = eol + 1;
+    }
+    CHECK(code == "*web_server_,");
+    // One place, not two: the inline admit() of the earlier shape must be gone.
+    CHECK(find_live_call(src, "if (!mcp::admit(") == std::string::npos);
+    CHECK(find_live_call(src, "mcp::admit(") == std::string::npos);
+    // Exactly one live factory call site in server.cpp.
+    std::size_t live_count = 0;
+    for (auto at = src.find("mcp::make_admission_auth_fn("); at != std::string::npos;
+         at = src.find("mcp::make_admission_auth_fn(", at + 1)) {
+        const auto bol = src.rfind('\n', at);
+        const auto from = bol == std::string::npos ? 0 : bol + 1;
+        if (src.find_first_not_of(" \t", from) == at)
+            ++live_count;
+    }
+    CHECK(live_count == 1);
+}
+
+// #4309: both admission metric families must be described (HELP/TYPE) and pre-seeded at 0 in
+// server.cpp, or a dashboard or alert reads "no data" instead of 0 until the first refusal. A
+// commented-out line does not begin its line, so it fails.
+TEST_CASE("mcp route registration: wiring -- server.cpp describes and pre-seeds both "
+          "yuzu_mcp_admission_* families",
+          "[server][routes][mcp][authz][4309]") {
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(in.is_open());
+    std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    for (const std::string family :
+         {"yuzu_mcp_admission_refused_total", "yuzu_mcp_admission_audit_suppressed_total"}) {
+        CAPTURE(family);
+        CHECK(find_live_call(src, "metrics_.describe(\"" + family + "\"") != std::string::npos);
+        CHECK(find_live_call(src, "metrics_.counter(\"" + family + "\"") != std::string::npos);
+    }
+}
+
+TEST_CASE("mcp route registration: wiring -- server.cpp wires the software sync runner, the sync "
+          "status closures and the lookup reads before register_routes",
+          "[server][routes][mcp]") {
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(in.is_open());
+    std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const auto reg = find_live_call(src, "mcp_server_->register_routes(");
+    const auto run =
+        find_live_call(src, "mcp_server_->set_software_sync_runner(software_sync_runner())");
+    REQUIRE(reg != std::string::npos);
+    REQUIRE(run != std::string::npos);
+    CHECK(run < reg);
+    // SAM-21: an unwired setter leaves its tools answering "unavailable" with every unit test
+    // green, and the status route and the MCP tool must be handed the SAME two closures.
+    const auto status =
+        find_live_call(src, "mcp_server_->set_software_sync_status_fns(sync_status_read_fn, "
+                            "sync_unfiltered_fn)");
+    const auto lookup = find_live_call(src, "mcp_server_->set_software_lookup_reads(");
+    REQUIRE(status != std::string::npos);
+    REQUIRE(lookup != std::string::npos);
+    CHECK(status < reg);
+    CHECK(lookup < reg);
+    CHECK(find_live_call(src, ".sync_status_fn = sync_status_read_fn") != std::string::npos);
+}
+
+// The fleet "Sync now" composition cannot be built in a unit test (it lives in ServerImpl), so the
+// two guarantees the unit tests cannot see are pinned on the source: (1) the Runner's send goes
+// through the dispatch_confined_arms system-reserved arm, so reach is decided by the seam; (2) REST
+// and MCP receive the SAME memoised Runner, so one cooldown and one in-flight lease bind both.
+TEST_CASE("mcp route registration: wiring -- the sync runner is one shared instance whose send goes "
+          "through the confined-dispatch seam",
+          "[server][routes][mcp]") {
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(in.is_open());
+    std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    // (1) the Runner env dispatches via push_sync_now_confined, which calls the seam helper.
+    CHECK(find_live_call(src, "return push_sync_now_confined(") != std::string::npos);
+    const auto confined = find_live_call(src, "push_sync_now_confined(const auth::Session& sess");
+    REQUIRE(confined != std::string::npos);
+    // The helper call sits inside push_sync_now_confined, before the next member function.
+    const auto seam = src.find("yuzu::server::dispatch_system_reserved_ids(", confined);
+    REQUIRE(seam != std::string::npos);
+    CHECK(seam - confined < 2500);
+    // The confined-dispatch arm has exactly one production caller: its containment-gate bypass is
+    // for the read-only __sync__.now push only, and a second caller would inherit it.
+    {
+        auto count = std::size_t{0};
+        for (auto at = src.find("dispatch_system_reserved_ids("); at != std::string::npos;
+             at = src.find("dispatch_system_reserved_ids(", at + 1))
+            ++count;
+        CHECK(count == 1);
+    }
+    // (2) one memoised runner handed to both surfaces.
+    CHECK(find_live_call(src, "if (!sync_runner_) {") != std::string::npos);
+    CHECK(find_live_call(src, ".sync_runner = software_sync_runner()") != std::string::npos);
+    CHECK(find_live_call(src, "mcp_server_->set_software_sync_runner(software_sync_runner())") !=
+          std::string::npos);
+    // Exactly one construction site: a second would be a second cooldown.
+    const auto first = src.find("software_sync::Runner>(std::move(env))");
+    REQUIRE(first != std::string::npos);
+    CHECK(src.find("software_sync::Runner>(std::move(env))", first + 1) == std::string::npos);
+}
+
+TEST_CASE("mcp route registration: wiring -- server.cpp wires the deployment store and "
+          "the discovery reader before register_routes",
+          "[server][routes][mcp]") {
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(in.is_open());
+    std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const auto reg = find_live_call(src, "mcp_server_->register_routes(");
+    const auto dep =
+        find_live_call(src, "mcp_server_->set_deployment_run_store(deployment_run_store_.get())");
+    const auto disc =
+        find_live_call(src, "mcp_server_->set_discovered_devices_reader(discovered_reader)");
+    REQUIRE(reg != std::string::npos);
+    REQUIRE(dep != std::string::npos);
+    REQUIRE(disc != std::string::npos);
+    CHECK(dep < reg);
+    CHECK(disc < reg);
+}

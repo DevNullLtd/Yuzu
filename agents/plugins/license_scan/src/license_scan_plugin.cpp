@@ -1,6 +1,6 @@
 /**
  * license_scan_plugin.cpp — software licence detection plugin for Yuzu
- * (SLE capability §27; ADR-0024 Decision 2; roadmap §5 PR1 file-table row 5).
+ * (SLE capability §27; ADR-3018 Decision 2; roadmap §5 PR1 file-table row 5).
  *
  * Actions:
  *   "list"     — Run every detection surface for this OS and emit the §3.1
@@ -8,13 +8,13 @@
  *                attempted. The software_licensing sync source (PR1a step 6)
  *                consumes this via LocalDispatcher: records feed the
  *                canonical blob; the probe_status lines feed the
- *                empty-vs-error structural guard (ADR-0024 D3) and NEVER
+ *                empty-vs-error structural guard (ADR-3018 D3) and NEVER
  *                enter the blob.
  *   "surfaces" — Emit ONLY the `probe_status|` diagnostics, including
  *                availability reasons (e.g. `privilege_missing` when
  *                SeBackup/SeRestore are stripped — roadmap R15). This is the
  *                live diagnostics path for the /sle/agents/{id} drill
- *                (ADR-0024 D-10); flappy surface state stays live-only.
+ *                (ADR-3018 D-10); flappy surface state stays live-only.
  *
  * Output is pipe-delimited, one record per line via write_output():
  *   lic|product|vendor|version|license_type|channel|status|expires_at|source|
@@ -26,11 +26,11 @@
  * NUL, clamp 1024 B) in licensing_record.hpp before emission. Vocabularies
  * are closed and unknown-preserving (§3.2) — the plugin never fabricates.
  * Licence key material is never persisted or transmitted: key_hint is an
- * OS-provided partial key or a hash prefix (ADR-0024 D2). user_ref is a
- * local profile name or empty — never a SID (ADR-0024 D11).
+ * OS-provided partial key or a hash prefix (ADR-3018 D2). user_ref is a
+ * local profile name or empty — never a SID (ADR-3018 D11).
  *
  * `ent|` entitlement records (FlexLM seat counts, KMS activation counts) are
- * deliberately NOT emitted here — they are PR2 scope (ADR-0024 D12).
+ * deliberately NOT emitted here — they are PR2 scope (ADR-3018 D12).
  */
 
 #include <yuzu/plugin.hpp>
@@ -39,6 +39,7 @@
 #include <string_view>
 #include <vector>
 
+#include "licensing_parsers.hpp"
 #include "licensing_probes.hpp"
 #include "licensing_record.hpp"
 
@@ -60,33 +61,35 @@ yuzu::license_scan::SurfaceRun collect_surfaces() {
 // This is LESS severe than it first looks: the daily-sync consumer
 // (sync_source_software_licensing.cpp) deliberately does NOT read the ABI4
 // seam for this plugin -- it parses the probe_status| TEXT lines directly
-// (ADR-0024 D3's "empty-vs-error structural guard"), and entitlement_certs is
+// (ADR-3018 D3's "empty-vs-error structural guard"), and entitlement_certs is
 // on its kAuthoritativeSurfaces list, so a genuine failure there already
 // correctly blocks a full-replace-to-empty via that path, unaffected by this
 // fix. What was missing is the OTHER, machine-readable channel: any consumer
 // that reads rc/status directly (a live "Get info" dispatch, a future
 // integration) rather than parsing text would see a false-clean result. Added
 // for consistency with software_actions' use of the same seam in this same
-// PR -- rc intentionally stays 0 either way (ADR-0024 D3: "success" is
+// PR -- rc intentionally stays 0 either way (ADR-3018 D3: "success" is
 // structural, the enumeration sweep itself completed; the existing
 // test_license_scan_actions.cpp test already pins rc==0 as part of the
 // documented contract, unaffected by this change).
+//
+// A refusal (cert_permission_denied: the agent may not list /etc/pki/entitlement
+// or read a certificate in it) is reported as PERMISSION_DENIED -- distinct from
+// the generic CONSTRAINED surface error so a consumer reading this seam can tell
+// "could not check" from "the check failed". The mapping is the pure
+// surface_result_status (licensing_parsers.hpp, unit-tested); this is the shell
+// both actions share.
 void propagate_surface_status(yuzu::CommandContext& ctx,
                               const std::vector<yuzu::license_scan::ProbeOutcome>& outcomes) {
-    for (const auto& outcome : outcomes) {
-        if (!outcome.ok) {
-            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                                  "license_scan:surface_error");
-            return;
-        }
-    }
+    if (const auto s = yuzu::license_scan::surface_result_status(outcomes))
+        ctx.set_result_status(s->status, s->completeness, s->provenance);
 }
 
 int do_list(yuzu::CommandContext& ctx) {
     const auto run = collect_surfaces();
     // §3.1 emission order: all lic| records first, then one probe_status|
     // line per surface attempted. No sentinel row on an empty result — zero
-    // records with ok statuses IS the legitimate empty state (ADR-0024 D3).
+    // records with ok statuses IS the legitimate empty state (ADR-3018 D3).
     for (const auto& record : run.records)
         ctx.write_output(yuzu::license_scan::render_lic_line(record));
     for (const auto& outcome : run.outcomes)
@@ -115,41 +118,47 @@ int do_surfaces(yuzu::CommandContext& ctx) {
 //     enumerator, registry ProbeSpec rows, and per-user hive/file probes —
 //     every one a native, in-process Win32/COM call (rung 1).
 //   - Linux (licensing_linux.cpp run_platform_surfaces): pkg_metadata
-//     (rpm/dpkg-query) and entitlement_certs (openssl x509) now go through
-//     the shared bounded argv runner (rung 2, run_bounded_subprocess) — no
-//     shell, no popen (Wave 4 PR4.3b migration). DEMOTED to CONSTRAINED (was
-//     SUPPORTED at rung 3) by a deliberate Alex/K-review decision, not a
-//     regression in what the surfaces do: pkg_metadata was always a
-//     declared-licence CLASSIFICATION only (no lapse detection — a gap
-//     independent of the acquisition mechanism, see the file's own header
-//     comment), and entitlement_certs' authoritative expiry still depends on
-//     the openssl CLI being present on the host.
-//   - macOS (licensing_macos.cpp run_platform_surfaces): pure filesystem
-//     glob + in-house XML-plist string parsing, no exec at all (rung 1). The
-//     header's own doc comment records the real limitation: a BINARY
-//     (bplist00) Info.plist is not parsed and falls back to the bundle name
-//     with an empty version — CONSTRAINED, not SUPPORTED.
+//     (rpm/dpkg-query) goes through the shared bounded argv runner (rung 2,
+//     run_bounded_subprocess -- no shell, no popen); entitlement_certs reads the
+//     certificates and their notAfter in-process via libcrypto
+//     (licensing_x509.hpp, no subprocess). CONSTRAINED (was SUPPORTED at rung 3)
+//     by a deliberate Alex/K-review decision, not a regression in what the
+//     surfaces do: pkg_metadata is a declared-licence CLASSIFICATION only (no
+//     lapse detection -- a gap independent of the acquisition mechanism, see the
+//     file's own header comment), and whether the agent's account can read
+//     /etc/pki/entitlement on a real RHEL host is UNMEASURED (a refused
+//     directory or certificate reports cert_permission_denied).
+//   - macOS (licensing_macos.cpp run_platform_surfaces): pure filesystem glob +
+//     in-house plist parsing, no exec at all (rung 1). XML Info.plist files go
+//     through plist_string_value and binary (bplist00) ones through the bounded
+//     decoder in licensing_bplist.hpp; a plist neither can decode falls back to
+//     the bundle name with an empty version. SUPPORTED: the binary decoder was
+//     measured on a real host (2026-10-26 as an unprivileged user, 2026-10-27
+//     as root) byte-for-byte against plutil over every binary /Applications
+//     Info.plist. vendor_plists
+//     rows stay presence-only and the MAS receipt PKCS#7 is not validated
+//     (declared below).
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         "list",
-        {YUZU_SUPPORT_CONSTRAINED, 2, "rpm/dpkg-query/openssl via bounded argv runner",
-         "declared-licence classification only (no lapse detection) for pkg_metadata; "
-         "entitlement_certs' authoritative expiry still depends on the openssl CLI being "
-         "present"},
-        {YUZU_SUPPORT_CONSTRAINED, 1, "filesystem_probe(glob+plist)",
-         "binary (bplist00) Info.plist files are not parsed; falls back to the bundle "
-         "name with an empty version"},
+        {YUZU_SUPPORT_CONSTRAINED, 2, "rpm/dpkg-query via bounded argv runner; in-process libcrypto X.509",
+         "pkg_metadata is declared-licence classification only (no lapse detection); entitlement "
+         "cert readability on RHEL is unmeasured -- a refused directory or cert reports "
+         "cert_permission_denied"},
+        {YUZU_SUPPORT_SUPPORTED, 1, "filesystem_probe(glob+plist, XML and bplist00)",
+         "vendor_plists rows are presence-only (status unknown); MAS receipt PKCS#7 is not "
+         "validated"},
         {YUZU_SUPPORT_SUPPORTED, 1, "wmi+win32_registry", nullptr},
     },
     {
         "surfaces",
-        {YUZU_SUPPORT_CONSTRAINED, 2, "rpm/dpkg-query/openssl via bounded argv runner",
-         "declared-licence classification only (no lapse detection) for pkg_metadata; "
-         "entitlement_certs' authoritative expiry still depends on the openssl CLI being "
-         "present"},
-        {YUZU_SUPPORT_CONSTRAINED, 1, "filesystem_probe(glob+plist)",
-         "binary (bplist00) Info.plist files are not parsed; falls back to the bundle "
-         "name with an empty version"},
+        {YUZU_SUPPORT_CONSTRAINED, 2, "rpm/dpkg-query via bounded argv runner; in-process libcrypto X.509",
+         "pkg_metadata is declared-licence classification only (no lapse detection); entitlement "
+         "cert readability on RHEL is unmeasured -- a refused directory or cert reports "
+         "cert_permission_denied"},
+        {YUZU_SUPPORT_SUPPORTED, 1, "filesystem_probe(glob+plist, XML and bplist00)",
+         "vendor_plists rows are presence-only (status unknown); MAS receipt PKCS#7 is not "
+         "validated"},
         {YUZU_SUPPORT_SUPPORTED, 1, "wmi+win32_registry", nullptr},
     },
 };

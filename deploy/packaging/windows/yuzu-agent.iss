@@ -1,6 +1,11 @@
 ; Yuzu Agent — Windows Installer (InnoSetup 6)
 ; Build: ISCC.exe yuzu-agent.iss
-; Silent: YuzuAgentSetup-0.7.0.exe /VERYSILENT /SUPPRESSMSGBOXES /SERVER=myserver:50051 /TOKEN=abc123
+; Silent: YuzuAgentSetup-0.7.0.exe /VERYSILENT /SUPPRESSMSGBOXES /SERVER=myserver:50051 /TOKEN=<64 hex characters>
+; Or:     ... /TOKEN_FILE=C:\path\to\token.txt  (file holding the token; not combined with /TOKEN=)
+; The resolved token is written to %ProgramData%\Yuzu\enrollment-token (Administrators and
+; SYSTEM only) and the service is configured with --enrollment-token-file pointing at it, so
+; the token never sits on the registered service command line. The agent removes the file
+; after its first accepted registration, or when the server refuses the token.
 
 #ifndef AppVersion
   #define AppVersion "0.7.0"
@@ -22,6 +27,7 @@ DefaultDirName={autopf}\Yuzu
 DefaultGroupName=Yuzu
 OutputBaseFilename=YuzuAgentSetup-{#AppVersion}
 OutputDir=output
+OutputManifestFile=YuzuAgentSetup.manifest.txt
 Compression=lzma2/ultra64
 SolidCompression=yes
 PrivilegesRequired=admin
@@ -52,14 +58,40 @@ Name: "plugins"; Description: "Agent plugins"; Types: full custom
 Name: "plugins\system"; Description: "System info (OS, hardware, storage, users)"; Types: full custom
 Name: "plugins\network"; Description: "Network (config, diagnostics, actions, WiFi, WoL)"; Types: full custom
 Name: "plugins\security"; Description: "Security (antivirus, BitLocker, certificates, firewall, exploit-mitigation posture)"; Types: full custom
-Name: "plugins\windows"; Description: "Windows (event logs, registry, WMI, updates, SCCM)"; Types: full custom
+Name: "plugins\windows"; Description: "Windows (event logs, registry, WMI, updates, SCCM, RDP)"; Types: full custom
 Name: "plugins\management"; Description: "Management (processes, services, software, scripts)"; Types: full custom
-Name: "plugins\advanced"; Description: "Advanced (discovery, IOC, vuln scan, quarantine)"; Types: full custom
+Name: "plugins\advanced"; Description: "Advanced (discovery, IOC, vuln scan)"; Types: full custom
 
 [Files]
+; Every plugin the build produces (each subdir('agents/plugins/<dir>') in the
+; root meson.build) has exactly one Source line below, or a recorded
+; exclusion comment in this section of the form
+;   ; plugin-not-installed: <dir>: <why it is left out>
+; tests/test_agent_installer_plugin_coverage_lint.py fails otherwise (#4867).
+; The release zip takes every plugin by glob, so a plugin missing here ships in
+; the zip and silently not in the installer. One plugin is excluded today:
+; plugin-not-installed: license_scan: ADR-3006 D10, follow-up #8309. Installing it starts the agent's daily software_licensing collection on every device the installer is run on, with no operator action, and no release may add a unit that runs by default until the fleet-level additions setting exists. The release zip still carries it.
 ; --- Core agent ---
+; The Microsoft Visual C++ runtime that the agent, its plugins and the vcpkg
+; DLLs import (vcruntime140*.dll, msvcp140*.dll), installed app-local next to
+; yuzu-agent.exe so the agent runs on a machine with no Visual C++
+; Redistributable installed. release.yml copies them into the build directory's
+; msvc-runtime folder from the build machine's Visual Studio redistributable
+; directory (stage-msvc-runtime.ps1 in this folder). No skipifsourcedoesntexist:
+; a build that did not stage them fails to compile rather than ship without them.
+; Setup copies [Files] in order, so the runtime is placed before
+; yuzu-agent.exe; an install that stops part-way never leaves the executable
+; without its runtime.
+; tests/test_windows_payload_imports.py pins the order.
+Source: "{#BuildDir}\msvc-runtime\*.dll"; DestDir: "{app}\bin"; Components: core; Flags: ignoreversion
 Source: "{#BuildDir}\agents\core\yuzu-agent.exe"; DestDir: "{app}\bin"; Components: core; Flags: ignoreversion
 Source: "{#BuildDir}\agents\core\*.dll"; DestDir: "{app}\bin"; Components: core; Flags: ignoreversion
+; The user-session helper (docs/user-session-bridge.md): the program a scheduled task starts in a
+; signed-in user's session. A GUI-subsystem stub over yuzu_agent_core.dll, so it is placed after the
+; glob above that installs the DLL, and next to it, where the loader finds it.
+Source: "{#BuildDir}\agents\core\yuzu-session-helper.exe"; DestDir: "{app}\bin"; Components: core; Flags: ignoreversion
+; Third-party attribution, including the Microsoft Visual C++ runtime above.
+Source: "{#BuildDir}\NOTICE"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 
 ; --- Plugins: core (always installed) ---
 Source: "{#BuildDir}\agents\plugins\status\status.dll"; DestDir: "{app}\plugins"; Components: core; Flags: ignoreversion
@@ -77,6 +109,8 @@ Source: "{#BuildDir}\agents\plugins\storage\storage.dll"; DestDir: "{app}\plugin
 Source: "{#BuildDir}\agents\plugins\disk_space\disk_space.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\filesystem\filesystem.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\disk_actions\disk_actions.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\san_inventory\san_inventory.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\imprint\imprint.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\filesystem_posture\filesystem_posture.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\users\users.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\installed_apps\installed_apps.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
@@ -84,35 +118,43 @@ Source: "{#BuildDir}\agents\plugins\msi_packages\msi_packages.dll"; DestDir: "{a
 Source: "{#BuildDir}\agents\plugins\asset_tags\asset_tags.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\power_health\power_health.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\autoruns\autoruns.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
-; app_usage's only data source is tar.dll (reads tar.db directly), which is
+; app_usage's only data source is echo.dll (reads echo.db directly), which is
 ; itself gated on plugins\advanced alone (see that Source line below) --
 ; app_usage.dll must be gated on the SAME single component, not a narrower
 ; "and" of two: a custom install selecting Advanced without System has a
-; working tar.dll but would otherwise silently skip app_usage.dll despite
+; working echo.dll but would otherwise silently skip app_usage.dll despite
 ; its dependency being present (governance Gate 7, cross-platform finding).
 Source: "{#BuildDir}\agents\plugins\app_usage\app_usage.dll"; DestDir: "{app}\plugins"; Components: plugins\advanced; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\execution_artifacts\execution_artifacts.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\privacy_permissions\privacy_permissions.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\runtimes\runtimes.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\windows_optional_features\windows_optional_features.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\peripherals\peripherals.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\printing\printing.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\browser_policy\browser_policy.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\browser_inventory\browser_inventory.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\pkg_inventory\pkg_inventory.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\middleware\middleware.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\components\components.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\virtualization\virtualization.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\file_search\file_search.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 
 ; --- Plugins: network ---
 Source: "{#BuildDir}\agents\plugins\network_config\network_config.dll"; DestDir: "{app}\plugins"; Components: plugins\network; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\shares\shares.dll"; DestDir: "{app}\plugins"; Components: plugins\network; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\network_diag\network_diag.dll"; DestDir: "{app}\plugins"; Components: plugins\network; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\network_actions\network_actions.dll"; DestDir: "{app}\plugins"; Components: plugins\network; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\netstat\netstat.dll"; DestDir: "{app}\plugins"; Components: plugins\network; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\wifi\wifi.dll"; DestDir: "{app}\plugins"; Components: plugins\network; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\wol\wol.dll"; DestDir: "{app}\plugins"; Components: plugins\network; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\http_client\http_client.dll"; DestDir: "{app}\plugins"; Components: plugins\network; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\netprobe\netprobe.dll"; DestDir: "{app}\plugins"; Components: plugins\network; Flags: ignoreversion
 
 ; --- Plugins: security ---
 Source: "{#BuildDir}\agents\plugins\antivirus\antivirus.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\bitlocker\bitlocker.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\certificates\certificates.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\firewall\firewall.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
-Source: "{#BuildDir}\agents\plugins\quarantine\quarantine.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\update_source_trust\update_source_trust.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\mgmt_posture\mgmt_posture.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\app_control\app_control.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
@@ -120,6 +162,8 @@ Source: "{#BuildDir}\agents\plugins\firmware_posture\firmware_posture.dll"; Dest
 Source: "{#BuildDir}\agents\plugins\platform_security\platform_security.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\system_hardening\system_hardening.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\local_security_policy\local_security_policy.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\remote_access_audit\remote_access_audit.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\process_introspect\process_introspect.dll"; DestDir: "{app}\plugins"; Components: plugins\security; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\ioc\ioc.dll"; DestDir: "{app}\plugins"; Components: plugins\advanced; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\vuln_scan\vuln_scan.dll"; DestDir: "{app}\plugins"; Components: plugins\advanced; Flags: ignoreversion
 
@@ -129,6 +173,7 @@ Source: "{#BuildDir}\agents\plugins\registry\registry.dll"; DestDir: "{app}\plug
 Source: "{#BuildDir}\agents\plugins\wmi\wmi.dll"; DestDir: "{app}\plugins"; Components: plugins\windows; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\windows_updates\windows_updates.dll"; DestDir: "{app}\plugins"; Components: plugins\windows; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\sccm\sccm.dll"; DestDir: "{app}\plugins"; Components: plugins\windows; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\rdp_control\rdp_control.dll"; DestDir: "{app}\plugins"; Components: plugins\windows; Flags: ignoreversion
 
 ; --- Plugins: management ---
 Source: "{#BuildDir}\agents\plugins\processes\processes.dll"; DestDir: "{app}\plugins"; Components: plugins\management; Flags: ignoreversion
@@ -139,7 +184,7 @@ Source: "{#BuildDir}\agents\plugins\interaction\interaction.dll"; DestDir: "{app
 
 ; --- Plugins: advanced ---
 Source: "{#BuildDir}\agents\plugins\discovery\discovery.dll"; DestDir: "{app}\plugins"; Components: plugins\advanced; Flags: ignoreversion
-Source: "{#BuildDir}\agents\plugins\tar\tar.dll"; DestDir: "{app}\plugins"; Components: plugins\advanced; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\echo\echo.dll"; DestDir: "{app}\plugins"; Components: plugins\advanced; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\procfetch\procfetch.dll"; DestDir: "{app}\plugins"; Components: plugins\advanced; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\chargen\chargen.dll"; DestDir: "{app}\plugins"; Components: plugins\advanced; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\example\example.dll"; DestDir: "{app}\plugins"; Components: plugins\advanced; Flags: ignoreversion
@@ -190,6 +235,13 @@ Name: "{commonappdata}\Yuzu\agent-certs"; Permissions: admins-full system-full
 
 ; Register and start the service after install
 Filename: "{app}\bin\yuzu-agent.exe"; Parameters: "--install-service"; StatusMsg: "Registering Yuzu Agent service..."; Flags: runhidden waituntilterminated
+; Register the task the agent starts in a signed-in user's session to run yuzu-session-helper.exe
+; (no triggers; its access list lets the agent's service run it). It runs after --install-service
+; because the access list names the service's own security identifier. Inno ignores [Run]
+; exit codes, so a failed registration is silent here: the agent then answers
+; status|not_reachable with provenance windows:session_task_missing for every action that must run
+; in a user's session, and pre-release.yml's install-windows job asserts the task exists.
+Filename: "{app}\bin\yuzu-agent.exe"; Parameters: "--register-session-task"; StatusMsg: "Registering the user-session helper task..."; Flags: runhidden waituntilterminated
 ; #1468: `binPath=` takes a SINGLE value -- sc.exe consumes only the next token, so the
 ; whole "exe + arguments" string must be one quoted token with the inner quotes escaped
 ; (\" -- written \"" here, since "" is a literal quote in an Inno parameters string).
@@ -206,13 +258,13 @@ Filename: "{app}\bin\yuzu-agent.exe"; Parameters: "--install-service"; StatusMsg
 ; are only reliably preserved via CreateProcess (which takes the string verbatim); the full
 ; path removes the PATH lookup that shellexec was providing.
 ; GetExtraArgs supplies its own leading space, so it is appended without one.
-Filename: "{sys}\sc.exe"; Parameters: "config YuzuAgent binPath= ""\""{app}\bin\yuzu-agent.exe\"" --service --server {code:GetServerAddress} --data-dir \""{commonappdata}\Yuzu\"" --plugin-dir \""{app}\plugins\"" --log-file \""{app}\logs\yuzu-agent.log\""{code:GetExtraArgs}"""; StatusMsg: "Configuring service..."; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "config YuzuAgent binPath= ""\""{app}\bin\yuzu-agent.exe\"" --service --server {code:GetServerAddress} --data-dir \""{commonappdata}\Yuzu\"" --plugin-dir \""{app}\plugins\"" --log-file \""{app}\logs\yuzu-agent.log\"" --enrollment-token-file \""{commonappdata}\Yuzu\enrollment-token\""{code:GetExtraArgs}"""; StatusMsg: "Configuring service..."; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "start YuzuAgent"; StatusMsg: "Starting Yuzu Agent service..."; Flags: runhidden waituntilterminated; Check: ShouldStartService
 ; Configure the boot-window ETW AutoLogger so the kernel captures process
-; start/stop from early boot to <data-dir>\procboot.etl; the TAR plugin drains it
+; start/stop from early boot to <data-dir>\procboot.etl; the Echo plugin drains it
 ; at startup to backfill processes that started AND exited before its live ETW
 ; session opened. Takes effect on the NEXT boot. Scoped to plugins\advanced (the
-; component that ships tar.dll) — pointless without the consumer. Best-effort:
+; component that ships echo.dll) — pointless without the consumer. Best-effort:
 ; -ErrorAction SilentlyContinue + trailing `exit 0` keep a failure here from
 ; aborting the install (live capture is unaffected). Leads with
 ; Remove-AutologgerConfig so an upgrade-over-install refreshes a changed recipe
@@ -231,9 +283,10 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Com
 ; that was never actually startable, so a flat delay is no longer sufficient --
 ; poll for STOPPED (bounded to 15s, same pattern as PrepareToInstall's install-
 ; time poll) instead of a fixed 3s wait (Gate 3 release-deploy finding,
-; governance re-run). Falls through regardless of outcome: --remove-service and
-; file deletion below are safe even if the process is still exiting (marks for
-; delete / falls back to delete-on-reboot for a locked exe), same as before.
+; governance re-run). Falls through regardless of outcome: --remove-service
+; marks the service for deletion even if the process is still exiting, and a
+; file still locked when the uninstaller deletes files is left in place (no
+; [Files] entry uses uninsrestartdelete, so nothing is deleted at a reboot).
 ; Deliberately NOT gated on StopResultCode the way PrepareToInstall's poll is
 ; (that skip matters there because installs may be scripted/repeated across a
 ; fleet -- worth optimizing the dominant case); this always polls, so a
@@ -243,6 +296,11 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Com
 ; cmd.exe /c one-liner isn't worth the added scripting risk for that saving
 ; (Gate 4 unhappy-path + consistency-auditor finding, governance re-run).
 Filename: "cmd.exe"; Parameters: "/c sc stop YuzuAgent >nul 2>&1 & for /l %i in (1,1,15) do (sc query YuzuAgent | find ""STOPPED"" >nul && exit /b 0 || timeout /t 1 /nobreak >nul)"; Flags: runhidden waituntilterminated; RunOnceId: "StopService"
+; A helper exits by itself when the agent's pipe closes (the service stop above); this is the
+; backstop, so no file the uninstaller deletes is held by a live helper. Its result is ignored.
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM yuzu-session-helper.exe"; Flags: runhidden waituntilterminated; RunOnceId: "StopSessionHelper"
+; Remove the helper's task while the agent executable that knows how still exists.
+Filename: "{app}\bin\yuzu-agent.exe"; Parameters: "--unregister-session-task"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterSessionTask"
 Filename: "{app}\bin\yuzu-agent.exe"; Parameters: "--remove-service"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
 ; Tear down the boot AutoLogger + its .etl on uninstall. Remove-AutologgerConfig
 ; drops only the boot-start config — it does NOT stop a session already running
@@ -266,9 +324,53 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Com
 ; delete closes that.
 [InstallDelete]
 Type: files; Name: "{app}\plugins\sockwho.dll"
+; The activity-record plugin was renamed from tar to echo. The old DLL must not survive an
+; upgrade: the loader globs the plugin directory, so a stale tar.dll would load beside echo.dll
+; and register the retired plugin name. (deb/rpm file lists and the macOS package manifest
+; already remove the old binary.)
+Type: files; Name: "{app}\plugins\tar.dll"
+; Device containment moved into the firewall plugin and its separate containment DLL was removed.
+; The same rule applies: a stale quarantine.dll left in the plugin directory would be loaded by
+; the glob beside firewall.dll and register the retired actions again.
+Type: files; Name: "{app}\plugins\quarantine.dll"
+; Agent self-update leftovers (agents/core/src/updater.cpp): the previous executable and the
+; marker the new one writes when it registers. Deleted so that no older executable is left beside the
+; one this installer lays down. The agent writes the marker when it registers, before its one
+; rollback check, so it rolls back to yuzu-agent.old.exe only when that write fails (and never
+; with self-update disabled). [InstallDelete] runs after PrepareToInstall has stopped the
+; service; a file still in use (an old.exe that is still a running image after the 15 s stop
+; poll) is skipped silently, and its marker may still be deleted: the next registration writes
+; the marker again before the check, which then removes old.exe. Exact names only; the same two
+; are in [UninstallDelete].
+Type: files; Name: "{app}\bin\yuzu-agent.old.exe"
+Type: files; Name: "{app}\bin\.yuzu-update-verified"
 
 [UninstallDelete]
+; Three files the installer does not install, deleted by exact name: the
+; uninstaller removes only what [Files] installed, and the plugin loader loads
+; every DLL in {app}\plugins, so without these an uninstall can leave loadable
+; Yuzu code in the install directory.
+;   - plugins\license_scan.dll: not installed by this installer (see the
+;     plugin-not-installed record in [Files], #8309) but carried by the release
+;     zip, so an operator may have copied it in.
+;   - bin\yuzu-agent.old.exe and bin\.yuzu-update-verified: written by agent
+;     self-update (agents/core/src/updater.cpp: the previous executable kept
+;     for rollback, and the marker that the new one registered). See the
+;     [InstallDelete] note on when the agent rolls back to old.exe.
+; Exact names only, never a wildcard. [UninstallRun], which runs first, stops
+; the service; a file still locked after that is not deleted. Randomly named
+; temporaries that an interrupted self-update can leave in bin
+; (yuzu-update-*.tmp, .yuzu-update-verified.tmp.*) are not removed; nothing
+; loads them. docs/user-manual/README.md ("What uninstalling removes") lists
+; what uninstall keeps.
+; tests/test_agent_installer_plugin_coverage_lint.py pins these entries (one
+; for every plugin-not-installed record).
+Type: files; Name: "{app}\plugins\license_scan.dll"
+Type: files; Name: "{app}\bin\yuzu-agent.old.exe"
+Type: files; Name: "{app}\bin\.yuzu-update-verified"
 Type: filesandordirs; Name: "{app}\logs"
+Type: files; Name: "{commonappdata}\Yuzu\enrollment-token"
+Type: dirifempty; Name: "{commonappdata}\Yuzu\enrollment-token.stage"
 
 [Code]
 var
@@ -379,12 +481,6 @@ end;
 function GetExtraArgs(Param: string): string;
 begin
   Result := '';
-
-  { Enrollment token }
-  if WizardSilent then
-    EnrollmentToken := GetCommandlineParam('TOKEN');
-  if EnrollmentToken <> '' then
-    Result := Result + ' --enrollment-token ' + EnrollmentToken;
 
   { No TLS }
   if WizardSilent then
@@ -876,6 +972,308 @@ begin
   end;
 end;
 
+{ Resolve the enrollment token to install from: /TOKEN=, /TOKEN_FILE= (a file
+  holding the token), or -- interactively only -- the wizard's EnrollmentToken
+  field. Giving /TOKEN_FILE= together with /TOKEN= or with a token typed in the
+  wizard is refused outright: silently preferring one source would surprise an
+  operator who thought they were overriding the other. Result is '' with
+  Problem set on a refusal; Result is '' with Problem also '' when no token
+  was given at all, which is fine -- a restart of an already-enrolled agent
+  needs none. }
+function ResolveEnrollmentToken(var Problem: string): string;
+var
+  TokenArg, TokenFileArg: string;
+  Found: Boolean;
+  Content: AnsiString;
+  I: Integer;
+begin
+  Result := '';
+  Problem := '';
+  TokenArg := GetCommandlineParam('TOKEN');
+  TokenFileArg := GetCommandlineParam('TOKEN_FILE');
+  if (TokenArg <> '') and (TokenFileArg <> '') then
+  begin
+    Problem := 'Give either /TOKEN= or /TOKEN_FILE=, not both.';
+    Exit;
+  end;
+  if (TokenFileArg <> '') and (not WizardSilent) and (EnrollmentToken <> '') then
+  begin
+    Problem := 'Give either /TOKEN_FILE= or a token in the wizard, not both.';
+    Exit;
+  end;
+  if TokenFileArg <> '' then
+  begin
+    if IsReparsePoint(TokenFileArg, Found) or not Found or not FileExists(TokenFileArg) then
+    begin
+      Problem := 'The file given with /TOKEN_FILE= was not found, or is not a plain file: ' +
+                 TokenFileArg;
+      Exit;
+    end;
+    if not LoadStringFromFile(TokenFileArg, Content) then
+    begin
+      Problem := 'The file given with /TOKEN_FILE= could not be read: ' + TokenFileArg;
+      Exit;
+    end;
+    for I := 1 to Length(Content) do
+      if Ord(Content[I]) = 0 then
+      begin
+        Problem := 'The file given with /TOKEN_FILE= contains NUL bytes (is it UTF-16?). ' +
+                   'Save it as ASCII or UTF-8 text: ' + TokenFileArg;
+        Exit;
+      end;
+    { A UTF-8 byte order mark (EF BB BF, written by Notepad and PowerShell 5.1) is
+      not part of the token. It is dropped from the raw bytes, before they are
+      converted with the ANSI code page, which would turn it into other characters. }
+    if Length(Content) >= 3 then
+      if (Ord(Content[1]) = $EF) and (Ord(Content[2]) = $BB) and (Ord(Content[3]) = $BF) then
+        Delete(Content, 1, 3);
+    Result := Trim(String(Content));
+    if Result = '' then
+      Problem := 'The file given with /TOKEN_FILE= is empty: ' + TokenFileArg;
+    Exit;
+  end;
+  { Surrounding blanks, as in a pasted token, are not part of it. }
+  if WizardSilent then
+    Result := Trim(TokenArg)
+  else
+    Result := Trim(EnrollmentToken);
+end;
+
+const
+  StoppedUntouched = 'The installation has been stopped; the Yuzu Agent service, if installed, has not been touched.';
+
+{ '' when Token has the shape the server issues: exactly 64 lowercase hex
+  characters. The agent ignores a token file holding anything else, so a wrong
+  value (a list, a JSON document, a quoted string, an enrollment URL) would
+  otherwise be noticed only when the host never enrolls. The token itself is
+  never echoed. }
+function EnrollmentTokenShapeProblem(const Token: string): string;
+var
+  I: Integer;
+  C: Char;
+  Bad: Boolean;
+begin
+  Result := '';
+  Bad := Length(Token) <> 64;
+  if not Bad then
+    for I := 1 to Length(Token) do
+    begin
+      C := Token[I];
+      if not (((C >= '0') and (C <= '9')) or ((C >= 'a') and (C <= 'f'))) then
+        Bad := True;
+    end;
+  if Bad then
+    Result := 'The enrollment token is not in the form the server issues: exactly 64 ' +
+              'lowercase hexadecimal characters (0-9, a-f) and nothing else. Give just the ' +
+              'token, as shown when it was created -- not a list, a JSON document or a ' +
+              'URL -- with /TOKEN= or in a file named by /TOKEN_FILE=.' + #13#10#13#10 +
+              StoppedUntouched;
+end;
+
+{ Best-effort removal of the token staging area: the staged file, then its
+  directory. Used on every refusal path of WriteEnrollmentTokenFile once the
+  staging directory exists; after a successful move only the empty directory
+  is left and step 9 removes it directly. A directory that cannot be removed
+  is reported by the next run, which refuses a leftover at that path. }
+procedure DropTokenStaging(const HoldFile, HoldDir: string);
+begin
+  DeleteFile(HoldFile);
+  RemoveDir(HoldDir);
+end;
+
+{ Write Token to %ProgramData%\Yuzu\enrollment-token, readable by
+  Administrators and SYSTEM only, so the Yuzu Agent service -- which runs as
+  LocalSystem -- can read it and nothing else can. The agent in turn reads a
+  token file only if Administrators, SYSTEM or the service account owns it.
+
+  The token is never written anywhere another account can read it, not even
+  an empty file is created under another account's permissions. It is staged
+  in a directory created for the purpose BESIDE the destination
+  (enrollment-token.stage in the same folder): created fresh (CreateDir fails
+  if the name is taken), given Administrators as owner, restricted to
+  Administrators and SYSTEM, and then checked by reading its owner and
+  permission list back (the check SecureTrustAnchorDir uses on its own staging
+  directory) and required to be empty. Only after that is the staged file
+  created inside it, so it inherits the restriction from the moment it
+  exists; it is then owned by Administrators and made explicitly protected
+  with a file-level grant (F, no (OI)(CI) -- invalid on a file), and only then
+  is the token written. An overwrite keeps the file's permissions. The staged
+  file is moved into place with RenameFile; because the staging directory is in
+  the same folder as the destination the move is always a rename on one
+  volume, never a copy that would take the destination folder's permissions.
+  An existing token file is deleted only once its replacement is staged and
+  locked, so every earlier refusal leaves it untouched.
+
+  A leftover or link at the staging path is refused, never adopted: a link with
+  the same wording SecureTrustAnchorDir uses, anything else with an instruction
+  to delete it. Like a directory a user pre-creates at the destination, a name
+  taken this way can stop the install but never redirect the token or make it
+  readable by another account.
+
+  Unlike the trust-anchor staging directory, which is in Setup's own protected
+  temp folder, this one is in %ProgramData%\Yuzu, where Users hold inheritable
+  create rights (#5257). So it is read back twice: once while empty, and again
+  once the empty staged file exists (a real directory whose every entry is a
+  plain file owned by Administrators or SYSTEM, the staged file among them,
+  with the inherited pair). Not covered: an
+  already-open handle on a path keeps its access (#5258), so this narrows that
+  window and does not close it, and %ProgramData%\Yuzu itself is not locked
+  down (#5257).
+
+  Every icacls carries /L (acts on the path itself, never a link's target) and
+  none carries /T. The directory is verified by read-back; the file's own
+  grant is trusted on icacls's exit code.
+  ponytail: add a read-back of the staged file's permissions (RunAclCheck
+  shape, file ACE set (A;;FA;;;BA)(A;;FA;;;SY)) if a lockdown is ever observed
+  to report success without taking effect.
+
+  The token itself is NEVER passed to Log(). Every refusal ends with
+  StoppedUntouched, the sentence SecureTrustAnchorDir uses when nothing was
+  changed at the destination, so an unattended deployment's log reads
+  consistently. }
+function WriteEnrollmentTokenFile(const Token: string): string;
+var
+  Dest, HoldDir, HoldFile, Reason: string;
+  Found, Ok: Boolean;
+  ResultCode: Integer;
+  Lines: TArrayOfString;
+begin
+  Result := '';
+  Dest := ExpandConstant('{commonappdata}\Yuzu\enrollment-token');
+  HoldDir := Dest + '.stage';
+  HoldFile := HoldDir + '\enrollment-token';
+  { 1. A link at the destination is refused before anything is touched; a
+    directory there is refused at the move, step 8. An existing plain file is
+    left alone until its replacement is ready (step 7). }
+  if IsReparsePoint(Dest, Found) then
+  begin
+    Result := 'The enrollment token file path is a junction or symbolic link, not a file: ' +
+              Dest + #13#10#13#10 +
+              'Remove the link -- cmd /c rmdir for a junction or directory link, cmd /c del ' +
+              'for a file link; either removes the link, never its target (never use ' +
+              'Remove-Item -Recurse) -- then run the installer again.' + #13#10#13#10 +
+              StoppedUntouched;
+    Exit;
+  end;
+  { 2. Create the staging directory fresh, beside the destination. The parent
+    exists already: SecureTrustAnchorDir created it, and PrepareToInstall stops
+    before this routine on any refusal there. }
+  if not CreateDir(HoldDir) then
+  begin
+    if IsReparsePoint(HoldDir, Found) then
+      Result := 'The enrollment token staging path is a junction or symbolic link, not a ' +
+                'directory: ' + HoldDir + #13#10#13#10 +
+                'Remove the link -- cmd /c rmdir for a junction or directory link, cmd /c ' +
+                'del for a file link; either removes the link, never its target (never use ' +
+                'Remove-Item -Recurse) -- then run the installer again.' + #13#10#13#10 +
+                StoppedUntouched
+    else
+      Result := 'The enrollment token staging path already exists, or could not be created: ' +
+                HoldDir + #13#10#13#10 +
+                'If it is left over from an interrupted installation, check what it holds, ' +
+                'delete it, and run the installer again.' + #13#10#13#10 + StoppedUntouched;
+    Exit;
+  end;
+  { 3. Lock it before anything goes in: Administrators as owner, then exactly
+    Administrators and SYSTEM. Exit codes are not trusted; the read-back is. }
+  Ok := Exec(ExpandConstant('{sys}\icacls.exe'),
+             '"' + HoldDir + '" /setowner *S-1-5-32-544 /L /C /Q',
+             '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Ok := Exec(ExpandConstant('{sys}\icacls.exe'),
+             '"' + HoldDir + '" /inheritance:r /grant:r ' +
+             '"*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /L /C /Q',
+             '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Reason := RunAclCheck(HoldDir, 'root');
+  if Reason = '' then
+    Reason := NotFilesOnly(HoldDir, True);
+  if Reason <> '' then
+  begin
+    DropTokenStaging(HoldFile, HoldDir);
+    Result := 'The enrollment token staging folder could not be locked to Administrators ' +
+              'and SYSTEM (' + Reason + ').' + #13#10#13#10 + StoppedUntouched;
+    Exit;
+  end;
+  { 4. Stage an EMPTY file: it inherits the locked directory's permissions from
+    the moment it exists, and no secret exists anywhere yet. }
+  if not SaveStringToFile(HoldFile, '', False) then
+  begin
+    DropTokenStaging(HoldFile, HoldDir);
+    Result := 'Could not create a staged enrollment token file.' + #13#10#13#10 +
+              StoppedUntouched;
+    Exit;
+  end;
+  { 5. Make Administrators its owner (deterministic, not whatever the elevated
+    token happens to own) and restrict it to Administrators and SYSTEM, each
+    required to have taken. }
+  Ok := Exec(ExpandConstant('{sys}\icacls.exe'),
+             '"' + HoldFile + '" /setowner *S-1-5-32-544 /L /C /Q',
+             '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not Ok or (ResultCode <> 0) then
+  begin
+    DropTokenStaging(HoldFile, HoldDir);
+    Result := 'The enrollment token file could not be given to Administrators (icacls exit ' +
+              'code ' + IntToStr(ResultCode) + ').' + #13#10#13#10 + StoppedUntouched;
+    Exit;
+  end;
+  { Read the directory back again now that the staged file exists: a real
+    directory, exactly Administrators and SYSTEM, every entry a plain file (no
+    link, no hard link) owned by Administrators or SYSTEM with the inherited
+    pair. The first read-back was of an empty directory in a folder where Users
+    may create entries (#5257); this one covers the state the token is written
+    into. It must run before the file-level grant below, which replaces the
+    inherited pair this check requires. }
+  Reason := RunAclCheck(HoldDir, 'full');
+  if (Reason = '') and not FileExists(HoldFile) then
+    Reason := 'the staged file is missing';
+  if Reason <> '' then
+  begin
+    DropTokenStaging(HoldFile, HoldDir);
+    Result := 'The staged enrollment token file could not be verified (' +
+              Reason + ').' + #13#10#13#10 + StoppedUntouched;
+    Exit;
+  end;
+  Ok := Exec(ExpandConstant('{sys}\icacls.exe'),
+             '"' + HoldFile + '" /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" /L /C /Q',
+             '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not Ok or (ResultCode <> 0) then
+  begin
+    DropTokenStaging(HoldFile, HoldDir);
+    Result := 'The enrollment token file could not be restricted to Administrators and ' +
+              'SYSTEM (icacls exit code ' + IntToStr(ResultCode) + ').' + #13#10#13#10 +
+              StoppedUntouched;
+    Exit;
+  end;
+  { 6. Only now does the secret reach the disk. }
+  SetArrayLength(Lines, 1);
+  Lines[0] := Token;
+  if not SaveStringsToUTF8FileWithoutBOM(HoldFile, Lines, False) then
+  begin
+    DropTokenStaging(HoldFile, HoldDir);
+    Result := 'Could not write the staged enrollment token file.' + #13#10#13#10 +
+              StoppedUntouched;
+    Exit;
+  end;
+  { 7. Replace the previous file only now that its replacement is staged and locked. }
+  if FileExists(Dest) and not DeleteFile(Dest) then
+  begin
+    DropTokenStaging(HoldFile, HoldDir);
+    Result := 'An existing file at that path could not be replaced: ' + Dest + #13#10#13#10 +
+              StoppedUntouched;
+    Exit;
+  end;
+  { 8. Move into place: the same folder, so a rename that keeps the protected
+    permissions, never a copy. }
+  if not RenameFile(HoldFile, Dest) then
+  begin
+    DropTokenStaging(HoldFile, HoldDir);
+    Result := 'The prepared enrollment token file could not be moved into place (something ' +
+              'else already holds the name): ' + Dest + #13#10#13#10 + StoppedUntouched;
+    Exit;
+  end;
+  { 9. The staging directory is empty now. }
+  RemoveDir(HoldDir);
+end;
+
 { True when sc.exe query reports the YuzuAgent service in State (STOPPED,
   STOP_PENDING, START_PENDING or RUNNING). Each program is named by its path
   in the system directory, never looked up on the search path, which includes
@@ -931,6 +1329,8 @@ var
   PriorState: string;
   Stopped: Boolean;
   i: Integer;
+  Token: string;
+  HelperKillCode: Integer;
 begin
   { Establish the OTA trust-anchor directory and prove it, BEFORE any file is
     copied -- and before the service is stopped, so a refusal leaves a running
@@ -939,6 +1339,22 @@ begin
   Result := SecureTrustAnchorDir();
   if Result <> '' then
     Exit;
+  { Resolve and stage the enrollment token the same way, and for the same
+    reason: BEFORE anything is installed or the service stopped, so a refusal
+    (bad /TOKEN_FILE=, both /TOKEN= and /TOKEN_FILE= given, a locked-down
+    destination) leaves a running agent running and nothing installed. }
+  Token := ResolveEnrollmentToken(Result);
+  if Result <> '' then
+    Exit;
+  if Token <> '' then
+  begin
+    Result := EnrollmentTokenShapeProblem(Token);
+    if Result <> '' then
+      Exit;
+    Result := WriteEnrollmentTokenFile(Token);
+    if Result <> '' then
+      Exit;
+  end;
   { Stop existing service before upgrade. #1822: sc stop now actually completes
     (the agent reports SERVICE_STOP_PENDING then SERVICE_STOPPED instead of
     never responding), so poll for STOPPED instead of a blind delay -- bounded
@@ -1015,6 +1431,12 @@ begin
           '(CloseApplications=force will handle a still-locked executable).');
   end;
 
+  { End any user-session helper still running, so no yuzu_agent_core.dll or plugin DLL the file
+    copy replaces is held by one. A helper exits by itself when the stopped service's pipe closes;
+    this is the backstop, run whatever the service state was, and its result is ignored (taskkill
+    exits non-zero when there is no helper, which is the usual case). }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM yuzu-session-helper.exe', '', SW_HIDE,
+       ewWaitUntilTerminated, HelperKillCode);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

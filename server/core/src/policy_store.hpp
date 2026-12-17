@@ -25,8 +25,13 @@
 ///
 /// `create_fragment`/`create_policy` write once — there is no update path for
 /// a fragment or a policy's own detail rows (only `enable_policy`/
-/// `disable_policy` and the entire `policy_status` table mutate after
-/// creation). This is why the backfill IDENTITY/LIFECYCLE partition in
+/// `disable_policy`, the entire `policy_status` table, and three columns of a
+/// fragment, `instruction_pairs` with its `approved_by`/`approved_at`, which
+/// `reapprove_fragment` replaces, mutate after creation). `reapprove_fragment`
+/// is the only writer of those columns
+/// besides `create_fragment`, runs only from an authorised operator route and
+/// never from the evaluator, and leaves the fragment's YAML and every other
+/// column untouched. This is why the backfill IDENTITY/LIFECYCLE partition in
 /// ADR-0056 is unusually clean: five tables are pure write-once IDENTITY, one
 /// column pair (`policies.enabled`/`updated_at`) is LIFECYCLE, and
 /// `policy_status` is fully LIFECYCLE.
@@ -35,12 +40,15 @@
 #include "pg/pg_pool.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace yuzu::server {
@@ -74,6 +82,14 @@ inline std::string_view strip_db_error_prefix(std::string_view msg) {
 
 // ── PolicyStore ──────────────────────────────────────────────────────────────
 
+/// One policy that uses a fragment, as `PolicyStore::policies_using_fragments` answers it: just
+/// the three columns a refusal names, no trigger/input/binding rows.
+struct FragmentUse {
+    std::string fragment_id;
+    std::string policy_id;
+    std::string policy_name; ///< may be empty
+};
+
 class PolicyStore {
 public:
     explicit PolicyStore(pg::PgPool& pool);
@@ -84,13 +100,72 @@ public:
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 
     // ── Fragments ────────────────────────────────────────────────────────
+    /// WP06 F4: `instruction_pairs` and `approved_by` are REQUIRED and have no default, so a new
+    /// storing path cannot forget to say what its author was authorised for, or who that author
+    /// is. `instruction_pairs` is the JSON snapshot described on `PolicyFragment::instruction_pairs`;
+    /// it must cover every instruction the YAML names (a fragment that names none takes ""), and a
+    /// non-empty snapshot is refused without an approver. The approval time is the store's clock.
     [[nodiscard]] std::expected<std::string, std::string>
-    create_fragment(const std::string& yaml_source);
+    create_fragment(const std::string& yaml_source, const std::string& instruction_pairs,
+                    const std::string& approved_by);
+
+    /// What `reapprove_fragment` did.
+    enum class ReapproveOutcome : uint8_t {
+        Updated,   ///< the snapshot was replaced
+        Unchanged, ///< nothing to do: the stored snapshot already equals the new one, or the fragment names no instruction
+        Stale,     ///< the stored snapshot is not the one the caller read: someone else re-approved first
+        NotFound,  ///< no such fragment when it was read (one deleted after the read is `Stale`)
+    };
+
+    /// WP06 F4 (D4, F7): replace a fragment's authorised-pair snapshot. The ONLY way a snapshot
+    /// changes after creation, and never from a tick or the evaluator: it is called by the
+    /// authorised re-approve route, after the approver was authorised for every instruction the
+    /// fragment names and `new_pairs` was built from what they were told. Nothing here backfills.
+    ///
+    /// `new_pairs` must satisfy exactly the rule `create_fragment` enforces (every named instruction
+    /// covered, two non-empty string fields each, never a joined string): a refusal is `unexpected`
+    /// and writes nothing. It is a compare-and-set against `expected_pairs`, the value the caller
+    /// read before it authorised: a snapshot that changed in between is `Stale` and is NOT
+    /// overwritten, so an approver who read an old state cannot clobber a newer approval. Replacing
+    /// a snapshot with an equal one is `Unchanged` and writes nothing, so a repeated call is a
+    /// no-op. The fragment's YAML and every other column are untouched; on an `Updated`,
+    /// `updated_at` and `approved_at` move and `approved_by` becomes the new approver (required);
+    /// an `Unchanged` keeps the previous approver.
+    [[nodiscard]] std::expected<ReapproveOutcome, std::string>
+    reapprove_fragment(const std::string& fragment_id, const std::string& expected_pairs,
+                       const std::string& new_pairs, const std::string& approved_by);
     [[nodiscard]] std::expected<std::vector<PolicyFragment>, PolicyReadError>
     query_fragments(const FragmentQuery& q = {}) const;
     [[nodiscard]] std::expected<std::optional<PolicyFragment>, PolicyReadError>
     get_fragment(const std::string& id) const;
     [[nodiscard]] bool delete_fragment(const std::string& id);
+    /// Ids of the fragments whose check, fix or post-check names `instruction_id` (an instruction
+    /// DEFINITION id), at most `limit` of them. The evaluator resolves those three fields by
+    /// definition id, so a fragment pointing at a deleted definition silently stops maturing
+    /// verdicts. `exclude_ids` are left out INSIDE the query, so an excluded row never takes one
+    /// of the `limit` slots. `kDegraded` = the question could not be answered; it is never an
+    /// empty list.
+    [[nodiscard]] std::expected<std::vector<std::string>, PolicyReadError>
+    fragments_referencing_instruction(
+        const std::string& instruction_id, int limit,
+        const std::unordered_set<std::string>& exclude_ids = {}) const;
+    /// The same question for ANY of `instruction_ids` at once (one read for the whole list); each
+    /// fragment is listed once however many of the ids its three fields name. An empty list
+    /// answers an empty vector without a read. `fragments_referencing_instruction` above is the
+    /// one-element call of this method.
+    [[nodiscard]] std::expected<std::vector<std::string>, PolicyReadError>
+    fragments_referencing_instructions(
+        const std::vector<std::string>& instruction_ids, int limit,
+        const std::unordered_set<std::string>& exclude_ids = {}) const;
+    /// The policies that use any of `fragment_ids`, at most `per_fragment_limit` for each fragment
+    /// (ordered by name, then id as a stable tiebreak; `query_policies` orders by name only), in
+    /// ONE read of the policy rows only (no trigger/input/binding detail is loaded, so a bad
+    /// detail row cannot fail it). A
+    /// fragment no policy uses is simply absent. An empty list answers an empty vector without a
+    /// read. `kDegraded` = the question could not be answered; it is never an empty list.
+    [[nodiscard]] std::expected<std::vector<FragmentUse>, PolicyReadError>
+    policies_using_fragments(const std::vector<std::string>& fragment_ids,
+                             int per_fragment_limit) const;
 
     /// Extract the operator-facing fragment name from a YAML source string
     /// without parsing the entire fragment. Used by route handlers that
@@ -99,6 +174,27 @@ public:
     /// finally falling back to "" if none are present. Defined as a static
     /// helper because route layers should not own YAML parsing themselves.
     static std::string peek_fragment_name(const std::string& yaml_source);
+
+    /// One instruction id a fragment's YAML names, with the section that names it. Two strings,
+    /// so a named struct and not a pair: a swapped (role, id) must not compile quietly.
+    struct PeekedInstruction {
+        std::string role; ///< "check", "fix" or "postCheck"
+        std::string id;
+    };
+
+    /// The instructions a fragment's YAML names, in the order check, fix, postCheck, empty ones
+    /// skipped, without parsing or validating the whole fragment. Used by the authoring routes
+    /// to ask the evaluator whether a pair may be dispatched, and to authorise the author for
+    /// each pair, before the fragment is accepted. `role` names the section for an operator-facing
+    /// refusal; callers that only need the ids (the dispatch seam ignores the role) read `.id`.
+    /// Defined here, beside `peek_fragment_name`, for the same reason: route layers should not
+    /// own YAML parsing.
+    static std::vector<PeekedInstruction> peek_fragment_instructions(const std::string& yaml_source);
+
+    /// The fragment a policy's YAML names (the `fragment:` value `create_policy` reads), or ""
+    /// when it names none. Lets the authoring routes look the fragment up before the policy is
+    /// accepted.
+    static std::string peek_policy_fragment(const std::string& yaml_source);
 
     // ── Policies ─────────────────────────────────────────────────────────
     [[nodiscard]] std::expected<std::string, std::string>
@@ -137,6 +233,108 @@ public:
     update_agent_status(const std::string& policy_id, const std::string& agent_id,
                         const std::string& status, const std::string& check_result = "",
                         std::optional<int64_t> expected_gen = std::nullopt);
+
+    /// What `mark_blocked` did. `changed` is the number of rows whose status or
+    /// `check_result` actually changed (zero when the same refusal is recorded again, even
+    /// though its `last_check_at` is refreshed).
+    /// `fenced_out` is the number of requested targets a FENCED call did not match because
+    /// their claim generation no longer owns the row (a sibling reclaimed it); it is always
+    /// zero for the unfenced check-phase write. The two are separate on purpose: "nothing
+    /// changed" and "lost the fence" must not look the same.
+    struct MarkBlockedResult {
+        int64_t changed{0};
+        int64_t fenced_out{0};
+    };
+
+    /// Records that policy evaluation REFUSED to dispatch `phase`'s pair for `agent_ids`:
+    /// sets their status to `blocked` with a `check_result` of
+    /// `{"phase","result":"blocked","reason","plugin","action"}`. This is the only writer of
+    /// `blocked` (`update_agent_status` rejects it), so a fix or check outcome can never be
+    /// recorded as one by accident.
+    ///
+    /// Change and refresh: `changed` counts the rows that really changed (absent, not yet
+    /// `blocked`, or a different `check_result`), so it is zero in a steady state and is what
+    /// the caller audits. Every target row is also written with a fresh `last_check_at`, so a
+    /// refusal that still applies never ages out of the 24 hour fleet figure, while a row that
+    /// nothing marks again (policy disabled, agent out of scope, agent gone) decays to
+    /// `unknown` like any other status. A fenced call refreshes only the rows that still match
+    /// its fence. `fix_attempt_count` and `last_fix_at` are never touched.
+    ///
+    /// `plugin` and `action` are stored as two fields, never joined (the identifier charset
+    /// includes '.'), and only when `dispatch_pair_well_formed`: an over-length or off-charset
+    /// part is NEVER stored. In that case the row is written with reason
+    /// `dispatch_identifier_invalid` and null plugin and action, whatever `reason` the caller
+    /// passed, so no caller can store text authoring would refuse.
+    ///
+    /// FENCED when `expected_gen` is set (a fix or verify refusal while the claim is held): a
+    /// plain UPDATE guarded on `remediation_claim_gen`, never an INSERT, exactly like
+    /// `update_agent_status`, so a sibling's reclaim is never overwritten. Unfenced (a check
+    /// refusal) it is the UPSERT, since the first refusal for an agent may be its first row.
+    ///
+    /// Ids are written in chunks of at most 500 and the counts summed. A later chunk failing
+    /// returns an error; earlier chunks stay written, and a retry is idempotent. Invalidates
+    /// the fleet compliance cache when a row changed (a refresh alone does not).
+    ///
+    /// PARTIAL PROGRESS (WP06 F4): when `progress` is given it is filled even when a later chunk
+    /// fails, so the caller can tell how many of the distinct targets were NOT written (the
+    /// unwritten-agents gauge counts them). `progress->written` is the number of distinct
+    /// targets whose row this call wrote or matched before it stopped; on success it is the
+    /// number of distinct targets less `fenced_out`. The return value is unchanged.
+    struct MarkBlockedProgress {
+        int64_t distinct{0}; ///< distinct targets after de-duplication
+        int64_t written{0};  ///< distinct targets written before the call returned
+        /// On a failed call: the distinct targets it did not reach (the failed chunk and every
+        /// chunk after it). Empty on success, and when the call failed before it counted.
+        std::vector<std::string> unwritten_ids;
+    };
+    [[nodiscard]] std::expected<MarkBlockedResult, std::string>
+    mark_blocked(const std::string& policy_id, const std::vector<std::string>& agent_ids,
+                 std::string_view phase, std::string_view plugin, std::string_view action,
+                 std::string_view reason, std::optional<int64_t> expected_gen = std::nullopt,
+                 MarkBlockedProgress* progress = nullptr);
+
+    /// What `set_agents_error_status` did, in distinct agent ids.
+    struct ErrorVerdictResult {
+        std::size_t requested{0};  ///< distinct, non-empty ids
+        std::size_t written{0};    ///< rows written
+        std::size_t fenced_out{0}; ///< fenced mode: ids whose claim generation no longer owns the row
+        std::size_t superseded{0}; ///< unfenced mode: ids whose row holds a verdict newer than the call (UP-5)
+        std::size_t failed{0};     ///< ids in chunks that were never written (a store failure)
+        std::size_t retries{0};    ///< connection-class retry attempts (a fresh lease after a failure)
+        std::size_t lease_timeouts{0}; ///< chunks failed because no pool connection came in time (UP-3)
+        std::vector<std::string> failed_ids; ///< the `failed` ids themselves
+    };
+
+    /// Sets the status of every id to `error` with `check_result`, in chunked batches. FENCED when
+    /// `expected_gen` is set (a fix or verify error while the claim is held): a guarded UPDATE,
+    /// never an INSERT, so a sibling's reclaim is never overwritten and a vanished row is not
+    /// created; an id the fence no longer matches is `fenced_out`, not a failure. Unfenced (a check
+    /// error) it is the UPSERT, as `update_agent_status(..., "error", ...)` is, except that a row
+    /// whose verdict is newer than the start of the call is left alone and counted `superseded`
+    /// (a sibling replica wrote it while this call retried). The retry count and
+    /// `last_fix_at` of an existing row are kept either way. `unexpected` is returned only when
+    /// nothing could be attempted (store closed, bad argument); a chunk that fails is counted in
+    /// `failed`, and the next chunk is still attempted while the call's wall-clock budget lasts.
+    [[nodiscard]] std::expected<ErrorVerdictResult, std::string>
+    set_agents_error_status(const std::string& policy_id, const std::vector<std::string>& agent_ids,
+                            const std::string& check_result,
+                            std::optional<int64_t> expected_gen = std::nullopt,
+                            const std::function<bool()>& should_stop = {});
+
+    /// Test seams (null in production). The fault hook is called with a chunk index and the
+    /// attempt number and, when it returns true, that attempt is a failed connection-class write
+    /// (it applies to `set_agents_error_status` and to `mark_blocked`, which fails the chunk).
+    void set_chunk_fault_hook_for_test(std::function<bool(std::size_t, std::size_t)> hook) {
+        chunk_fault_hook_for_test_ = std::move(hook);
+    }
+    /// Called by `reapprove_fragment` after its read and checks, immediately before the
+    /// compare-and-set UPDATE, so a test can change the row in between (qa-3).
+    void set_reapprove_before_write_hook_for_test(std::function<void()> hook) {
+        reapprove_before_write_hook_for_test_ = std::move(hook);
+    }
+    /// Replaces the whole-call wall-clock budget of `set_agents_error_status`.
+    void set_error_verdict_budget_for_test(std::chrono::milliseconds b) { budget_for_test_ = b; }
+
     [[nodiscard]] std::expected<std::optional<PolicyAgentStatus>, PolicyReadError>
     get_agent_status(const std::string& policy_id, const std::string& agent_id) const;
     [[nodiscard]] std::expected<std::vector<PolicyAgentStatus>, PolicyReadError>
@@ -144,6 +342,28 @@ public:
     [[nodiscard]] std::expected<ComplianceSummary, PolicyReadError>
     get_compliance_summary(const std::string& policy_id) const;
     [[nodiscard]] std::expected<FleetCompliance, PolicyReadError> get_fleet_compliance() const;
+    /// Per-policy compliance for EVERY policy with at least one status row, in
+    /// one `GROUP BY policy_id, status` read (replaces an N+1 of
+    /// `get_compliance_summary`; the per-policy counts are the same raw
+    /// `status` tally, so the two agree). Rows come back ordered by
+    /// `policy_id`. Cached for the same 60 s as `get_fleet_compliance` and
+    /// dropped by the same invalidation hook; a degraded read is
+    /// `kDegraded` and never populates the cache.
+    ///
+    /// NOT CONFINED: fleet-wide counts with no management-group scope. Callers
+    /// must gate (fleet read, `scope == nullopt`).
+    ///
+    /// Counts raw `status` rows (so each row equals `get_compliance_summary(id)`),
+    /// NOT the `effective_status` staleness rule `get_fleet_compliance` applies —
+    /// do not sum these rows into a fleet figure. Policies with no status row are
+    /// absent; the caller joins against the policy list.
+    [[nodiscard]] std::expected<std::vector<ComplianceSummary>, PolicyReadError>
+    compliance_by_policy_checked() const;
+
+    /// Test seam: the by-policy cache reads this clock instead of
+    /// `steady_clock::now()` so TTL expiry is testable without sleeping.
+    using CacheClock = std::function<std::chrono::steady_clock::time_point()>;
+    void set_cache_clock_for_test(CacheClock clock) { cache_clock_ = std::move(clock); }
 
     // ── Cache invalidation ───────────────────────────────────────────────
     /// Reset all agent statuses to 'unknown' for a specific policy, forcing
@@ -260,6 +480,9 @@ public:
 private:
     pg::PgPool& pool_;
     bool open_{false};
+    std::function<void()> reapprove_before_write_hook_for_test_;
+    std::function<bool(std::size_t, std::size_t)> chunk_fault_hook_for_test_;
+    std::optional<std::chrono::milliseconds> budget_for_test_;
 
     // Fleet compliance cache (recomputed at most every 60s). A plain mutex
     // (not the SQLite-era shared_mutex) since the pool itself provides real
@@ -268,6 +491,10 @@ private:
     mutable FleetCompliance cached_fleet_compliance_;
     mutable std::chrono::steady_clock::time_point fleet_compliance_last_computed_{};
     static constexpr auto kFleetComplianceCacheTtl = std::chrono::seconds(60);
+    // Same TTL and the same invalidation hook, guarded by cache_mtx_.
+    mutable std::vector<ComplianceSummary> cached_by_policy_;
+    mutable std::chrono::steady_clock::time_point by_policy_last_computed_{};
+    CacheClock cache_clock_; // test seam: set before first use, single-threaded; NOT under cache_mtx_
 
     // ADR-0012 §4 rule 2: invalidate synchronously on the store's OWN writes,
     // after the write lands. Called by every mutator of policy_status

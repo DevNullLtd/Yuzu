@@ -3,6 +3,7 @@
 #include "body_cap_policy.hpp" // kBodyCapTable binding assert below
 #include "evp_raii.hpp"
 #include "http_route_sink.hpp"
+#include "query_int_parse.hpp" // read_json_int_strict (#4644)
 #include "rest_a4_envelope_http.hpp" // detail::a4_error — operator-route A4 envelope
 #include "rest_audit.hpp" // detail::emit_behavioral_audit (Sec-Audit-Failed, #1647)
 #include "upload_grant_parsers.hpp"
@@ -371,10 +372,24 @@ void register_mint(HttpRouteSink& sink, Deps deps) {
         params.expected_sha256 = string_field(body, "expected_sha256");
         params.retention_class = string_field(body, "retention_class");
         params.minted_by = session->username;
+        // Before the mint: its failure row carries the id as target_id, and the store would
+        // refuse a bad id only after that row's text is built from it.
+        if (detail::refuse_unsafe_device_id_a4(res, params.agent_id))
+            return;
         if (auto it = body.find("declared_max_size"); it != body.end() && it->is_number_integer())
             params.declared_max_size = it->get<std::int64_t>();
-        if (auto it = body.find("ttl_secs"); it != body.end() && it->is_number_integer())
-            params.requested_ttl_secs = it->get<std::int64_t>();
+        // ABSENT keeps the server default; a PRESENT ttl_secs must be one JSON integer >= 1 (#4644).
+        // A wrong type, 0 or a negative value used to be ignored and fall to the default, which is
+        // also the MAXIMUM (900 s): a caller asking for a short grant got the longest one. A value
+        // above the maximum still clamps to it, as documented.
+        if (body.contains("ttl_secs")) {
+            const auto ttl = read_json_int_strict(body, "ttl_secs", 0);
+            if (!ttl || *ttl < 1) {
+                send_generic(res, 400, "ttl_secs must be a JSON integer of at least 1");
+                return;
+            }
+            params.requested_ttl_secs = *ttl;
+        }
 
         // The MCP twin enforces `^[0-9a-f]{64}$` on this field through its
         // input schema; REST accepted anything and persisted it verbatim.
@@ -411,6 +426,9 @@ void register_mint(HttpRouteSink& sink, Deps deps) {
                               {"expires_at", minted->expires_at},
                               {"destination_key", minted->destination_key}};
         res.status = 201;
+        // The body carries the raw one-time grant secret: never cached or stored by a proxy.
+        res.set_header("Cache-Control", "no-store, no-cache, must-revalidate");
+        res.set_header("Pragma", "no-cache");
         res.set_content(out.dump(), "application/json");
     });
 }
@@ -436,12 +454,21 @@ void register_list(HttpRouteSink& sink, Deps deps) {
             return;
         }
 
+        // An engine principal has no legacy or service-scoped authority: its only authority is
+        // an explicit RBAC grant (default-deny). The list-admit resolver below is keyed by
+        // username and admits everyone when RBAC is off, so an engine must clear
+        // `require_permission`'s engine branch first (403 RBAC off or no grant, 503 store
+        // unavailable). `require_permission` fails closed when `perm_fn` is unwired. The MCP
+        // `list_upload_grants` twin runs the same check for every caller.
+        if (session->is_engine() && !require_permission(deps, req, res, "UploadGrant", "Read"))
+            return;
+
         if (!require_store(deps, res))
             return;
 
         // UploadGrant:Read list-admit gate — routed through
         // RbacStore::authorize_list_read at the server.cpp wiring site
-        // (ADR-0017), NOT a bare perm_fn check.
+        // (ADR-0017), NOT a bare perm_fn check for a human caller.
         UploadGrantListAuthorization authz =
             deps.list_read_fn ? deps.list_read_fn(session->username) : UploadGrantListAuthorization{};
         if (authz.decision == UploadGrantListDecision::kDenyAll) {

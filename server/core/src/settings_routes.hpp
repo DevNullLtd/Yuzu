@@ -10,11 +10,17 @@
 
 #include "api_token_store.hpp"
 #include "audit_store.hpp"
+#include "deprovision_erasure.hpp"
+#include "dex_read_model.hpp"         // DexAppsModel / DexPolicyInForce (Scoring tab preview seam)
+#include "dex_score_policy_form.hpp"   // DexFormValues / DexScoringView (Scoring tab, pure)
+#include "dex_score_policy_writer.hpp" // DexScorePolicyWriteDeps (Scoring tab)
 #include "engine_principal_store.hpp"
 #include "management_group_store.hpp"
 #include "mfa_step_up.hpp"
 #include "oidc_provider.hpp"
+#include "plugin_signing_helpers.hpp"
 #include "runtime_config_store.hpp"
+#include "settings_model.hpp" // RetentionEnforced
 #include "tag_store.hpp"
 #include "update_registry.hpp"
 
@@ -22,28 +28,45 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server {
 
+/// The in-handler MFA gate for the two factor-credential rows (POST
+/// /api/settings/mfa/recovery-codes and /disable, #6079). Like `StepUpFn`, but it also hands back
+/// the `StepUpAdmission` the gate judged: the account's factor generation at admission, which the
+/// handler passes to the AuthDB mutation so a factor replaced after the gate is refused under the
+/// users row lock. `nullopt` means refused: the response is already written. An unwired gate is a
+/// 503 in the handler.
+using FactorCredentialGateFn = std::function<std::optional<StepUpAdmission>(
+    const httplib::Request&, httplib::Response&, const auth::Session&, const std::string& label)>;
+
+/// The enrol-confirm step-up stamp catch logs its warning for the first hit of a process-wide
+/// counter and then once per this many hits, so a failing auth store cannot become a log storm.
+inline constexpr std::uint64_t kStampThrewLogEvery = 100;
+
 struct Config;
 class RbacStore;
 class AccessReviewStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
+class CollectionSettingsOrphanOwner; // #7274, borrowed (reaps a deleted group's collection settings)
 class DirectorySync;
 class ScimStore;
 
-/// True when an enrollment token's expiry has passed at `now`. Pure: `now` is injected so
-/// the expired branch can be tested without waiting out a TTL. `expires_at` is
-/// `time_point::max()` for a token that never expires (what `list_tokens` maps a NULL expiry
-/// to). Same comparison the consume path enforces in SQL (`expires_at > now()` must hold to
-/// enrol), so a token the server refuses as expired is never listed Active.
-[[nodiscard]] bool enrollment_token_expired(std::chrono::system_clock::time_point expires_at,
-                                            std::chrono::system_clock::time_point now) noexcept;
+/// The plugin-signing panel for a given trust-bundle read, require flag and flag-read health
+/// (see SettingsRoutes::render_plugin_signing_fragment, which gathers them).
+std::string render_plugin_signing_panel(
+    const std::optional<std::expected<plugin_signing::TrustBundleStats, std::string>>& bundle,
+    bool required, bool required_status_unknown);
 
 /// Settings page routes — all /settings, /fragments/settings/*, /api/settings/* routes.
 class SettingsRoutes {
@@ -72,9 +95,10 @@ public:
     /// see `rest_audit.hpp`'s "null/empty audit_fn is not a persistence
     /// failure" contract. Not all 8 sub-areas are wired to it: only the four
     /// judged high/mixed-high sensitivity in #4028's Evidence section
-    /// (tls, https, plugin-signing, analytics) call it; the other four
+    /// (tls, https, plugin-signing, analytics) call it; of the other four
     /// (gateway, server-config, mcp, data-retention — "nothing secret" per
-    /// the same Evidence section) issue no audit call at all, matching the
+    /// the same Evidence section) the READ routes issue no audit call at all (`POST
+    /// /api/settings/mcp` writes its audit-first `attempted` row through it), matching the
     /// unaudited posture the existing `/fragments/settings/*` HTML renderers
     /// for those four already have today.
     using AuditReadFn =
@@ -95,6 +119,117 @@ public:
     /// handlers then persist without the live apply.
     void set_dex_alert_apply_fn(std::function<void()> fn) { dex_alert_apply_fn_ = std::move(fn); }
 
+    /// The DEX Scoring tab's write seam: the SAME deps object RestApiV1 holds for
+    /// PUT/DELETE /api/v1/dex/score-policy (store reader, compare-and-set/remove, provider),
+    /// with `audit` left empty here - each POST binds its own session-stamped audit closure.
+    /// Wired by server.cpp inside the `dex_score_policy_provider_` block, after
+    /// register_routes and before the listener starts; the member is read per request. Left
+    /// unset (no runtime-config store, tests) the tab answers "Config store unavailable".
+    void set_dex_score_policy_writer(DexScorePolicyWriteDeps deps) {
+        dex_score_policy_writer_ = std::move(deps);
+    }
+
+    /// Scores the Apps model (7 days, all platforms) under the policy in force (nullopt: the
+    /// provider's cache, which can trail another replica's write by a refresh interval, used for
+    /// the suggestions only) or under an explicit one (a value; the preview scores both its
+    /// sides this way): the production scorer, never a recomputation here.
+    /// Feeds the image-name suggestions and the pre-save tier-change preview. Set only where
+    /// the signals store exists; with it unset the tab still edits, without suggestions and
+    /// with the preview answering "unavailable".
+    using DexAppsFn = std::function<DexAppsModel(const std::optional<DexPolicyInForce>&)>;
+    void set_dex_apps_fn(DexAppsFn fn) { dex_apps_fn_ = std::move(fn); }
+
+    /// Quiet admin gate for the three auto-loading enrolment GET fragments (tokens, pending,
+    /// auto-approve). The Groups page loads all three on every view and the pending panel
+    /// reloads on every SSE arrival, so the loud `admin_fn` (require_admin) wrote an
+    /// auth.admin_required denial row per panel per view for a non-administrator. server.cpp
+    /// binds `AuthRoutes::probe_admin` here, as it does for the Users page: the same decision,
+    /// the denial row withheld for an interactive cookie session only. Every mutating route
+    /// keeps the loud `admin_fn`. Left unset (tests, other callers) those three GETs fall back
+    /// to `admin_fn`, so an unwired probe can only be louder, never weaker.
+    void set_read_admin_fn(AdminFn fn) { read_admin_fn_ = std::move(fn); }
+
+    /// Quiet permission gate for the auto-loading Engine Principals panel
+    /// (`GET /fragments/settings/engine-principals`, #5882). The panel applies the same
+    /// permission test (`EnginePrincipal:Read`) as its REST twin (`GET /api/v1/engine-principals`);
+    /// its seven differences, none of which admits a caller the route refuses, are listed once,
+    /// in docs/user-manual/upgrading.md, and numbered the same way in the handler comment in
+    /// settings_routes.cpp. It loads on every /settings view, so a caller who lacks the grant
+    /// must not write an `auth.permission_required` row per view. server.cpp binds
+    /// `AuthRoutes::probe_permission` here: the same decision as `perm_fn` with the 401/403 kept
+    /// on the response and the denial row withheld for an interactive cookie session only (a
+    /// token or engine caller keeps it). The panel also asks it for `AuditLog:Read` (the revoke
+    /// Detail), lazily, only when a revoked row exists. Left unset (tests, other callers) the
+    /// panel falls back to `perm_fn`, so an unwired probe can only be louder, never weaker. No
+    /// other route reads it.
+    void set_read_perm_fn(PermFn fn) { read_perm_fn_ = std::move(fn); }
+
+    /// Audit writer for a session the handler already resolved (#6079): the Settings MFA
+    /// disable route writes its intent, denied and error rows through it (its success row is
+    /// written by `MfaDisableOwner` inside the clear's transaction, through the
+    /// `AuditEventForSessionFn` seam below), and the enrol-confirm refusal rows
+    /// (`session_not_durable`, `session_store_unavailable`) use it too, because the cookie may
+    /// be missing or stale and the request-resolving `AuditFn` would stamp an empty
+    /// principal. Same `std::function` type as `AuthRoutes::AuditAsSessionFn`; server.cpp binds
+    /// `AuthRoutes::audit_as_session_fn()`. Left unset (tests, other callers) the handler
+    /// falls back to `AuditFn`.
+    using AuditAsSessionFn = std::function<bool(
+        const httplib::Request&, const auth::Session&, const std::string& principal_role,
+        const std::string& action, const std::string& result, const std::string& target_type,
+        const std::string& target_id, const std::string& detail)>;
+    void set_audit_as_session_fn(AuditAsSessionFn fn) { audit_as_session_fn_ = std::move(fn); }
+
+    /// The identity half of an audit row for a session the handler already resolved, built
+    /// WITHOUT writing it (#6079 PR 2c): `mfa.disable` hands it to `MfaDisableOwner` as the
+    /// outcome-row template, which the owner persists inside its own transaction. Same
+    /// `std::function` type as `AuthRoutes::AuditEventForSessionFn`; server.cpp binds
+    /// `AuthRoutes::audit_event_for_session_fn()`. Left unset the disable route answers 503 and
+    /// changes nothing (the outcome row could not be built, so the clear cannot run).
+    using AuditEventForSessionFn = std::function<AuditEvent(
+        const httplib::Request&, const auth::Session&, const std::string& principal_role,
+        const std::string& action, const std::string& result, const std::string& target_type,
+        const std::string& target_id)>;
+    void set_audit_event_for_session_fn(AuditEventForSessionFn fn) {
+        audit_event_for_session_fn_ = std::move(fn);
+    }
+
+    /// The gate for POST /api/settings/mfa/recovery-codes and POST /api/settings/mfa/disable
+    /// (#6079): they call it INSTEAD of `step_up_fn`, because they need the admitted factor
+    /// generation, not just a verdict. server.cpp wires it from `run_in_handler_step_up` with the
+    /// out-parameter. Left unset the two routes answer 503 (fail closed, never ungated). Set before
+    /// serving.
+    void set_factor_credential_gate_fn(FactorCredentialGateFn fn) {
+        factor_credential_gate_fn_ = std::move(fn);
+    }
+
+    /// Test seam; null in production, and server.cpp never sets it. Fired by the two
+    /// factor-credential routes after the gate returned an admission and before the AuthDB call
+    /// (`route` is "recovery_codes" or "disable"), so a test can rotate the factor in exactly the
+    /// window the admitted generation exists to close. Set before requests are served.
+    void set_factor_credential_barrier_for_test(std::function<void(std::string_view route)> hook) {
+        factor_credential_barrier_ = std::move(hook);
+    }
+
+    /// Test seam like `set_cert_dir_for_test`; null in production, and server.cpp never sets it.
+    /// When set, POST /api/settings/mfa/verify calls it inside the step-up stamp block,
+    /// immediately before `stamp_session_mfa_proof`, so a test can make the stamp throw
+    /// (`AuthManager` is non-virtual). No effect when empty. Set before requests are served.
+    void set_stamp_fault_hook_for_test(std::function<void()> hook) {
+        stamp_fault_hook_ = std::move(hook);
+    }
+
+    /// Test seam: directory the cert-upload / cert-paste routes write into.
+    /// Empty (production) = auth::default_cert_dir().
+    void set_cert_dir_for_test(std::filesystem::path dir) { cert_dir_override_ = std::move(dir); }
+
+    /// Reads the retention windows the stores actually enforce (the stores copy
+    /// their window at construction, so Config can differ). Wired by server.cpp
+    /// before the listener starts; the closure must report `nullopt` for a store
+    /// that is absent or not open. Left empty (tests), every window renders as
+    /// "Unknown" rather than a number nothing verified.
+    using RetentionEnforcedFn = std::function<settings_model::RetentionEnforced()>;
+    void set_retention_enforced_fn(RetentionEnforcedFn fn) { retention_enforced_fn_ = std::move(fn); }
+
     /// Inject the engine-principal store (nullable — a null pointer means
     /// the feature is not yet wired; server.cpp wiring is a separate task
     /// from this one, same deferral pattern as `AuthRoutes::
@@ -104,6 +239,22 @@ public:
     /// ctor param to keep the stacked-PR wiring in server.cpp low-risk.
     void set_engine_principal_store(EnginePrincipalStore* store) {
         engine_principal_store_ = store;
+    }
+
+    /// #6969 - the cross-store grant owner the Access Reviews grants fragment reads the grant
+    /// population through (fleet-wide AND management-group role grants, one statement).
+    /// Borrowed; must outlive this object. Unset (nullptr) = the fragment renders its
+    /// "data unavailable" row, never a fleet-grants-only table.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
+    }
+
+    /// #7274 - the cross-store owner that reaps a deleted management group's collection settings
+    /// and history. The group-delete route calls its post-delete pass AFTER the audit rows, only
+    /// for a delete confirmed committed. Borrowed; must outlive this object. Unset (nullptr) = no
+    /// reap on this surface; the next restart reaps.
+    void set_collection_settings_orphan_owner(CollectionSettingsOrphanOwner* owner) {
+        collection_settings_orphan_owner_ = owner;
     }
 
     /// Inject the RBAC store (nullable — same deferred-wiring pattern as
@@ -140,6 +291,12 @@ public:
     /// `resolve_deprovision_principals_for_username` doc comment.
     void set_scim_store(ScimStore* store) { scim_store_ = store; }
 
+    /// The post-deprovision personal-data erasure hook (`deprovision_erasure.hpp`): run with the
+    /// resolved principal set after `DELETE /api/settings/users/{username}` has deactivated the
+    /// account - never on a refused or failed delete, and it can never change the response.
+    /// Set-once before serving (read per request, unsynchronised); unset = no erasure.
+    void set_on_deprovisioned(DeprovisionedFn fn) { on_deprovisioned_ = std::move(fn); }
+
     /// Register all settings-related routes on the given server.
     /// Production callers use this overload; internally it constructs an
     /// HttplibRouteSink and delegates to the sink-based overload below.
@@ -166,8 +323,14 @@ public:
     /// avoiding httplib::Server's TSan-hostile acceptor thread (#438).
     ///
     /// `step_up_fn` (PR2, optional) — when present, the 2 user-management
-    /// Settings mutations (DELETE user, POST user role) gate behind it
-    /// after admin_fn passes. Empty functor disables the gate entirely.
+    /// Settings mutations (DELETE user, POST user role) gate behind it after admin_fn
+    /// passes (the 2 MFA mutations, POST mfa/recovery-codes and POST mfa/disable, use
+    /// `set_factor_credential_gate_fn` instead), and the 2 API-token mutations (POST, DELETE
+    /// /api/settings/api-tokens) gate behind it after perm_fn and auth_fn
+    /// pass. The MFA step-up chokepoint (`step_up_gate.hpp`) already evaluates
+    /// all six rows before the handler runs and ignores this functor; an empty
+    /// functor only drops the handlers' own second check (defence in depth, which
+    /// PR 2 removes), it does not disable the gate.
     void register_routes(class HttpRouteSink& sink, AuthFn auth_fn, AdminFn admin_fn,
                          PermFn perm_fn, AuditFn audit_fn, Config& cfg, auth::AuthManager& auth_mgr,
                          auth::AutoApproveEngine& auto_approve, ApiTokenStore* api_token_store,
@@ -215,12 +378,19 @@ private:
     /// Optional `otpauth_uri` / `secret_b32` / `recovery_codes` are populated
     /// by the POST handlers for the one-time reveal after enroll / verify /
     /// regenerate. SOC 2 CC6.6 — see docs/auth-mfa-design.md.
-    std::string render_mfa_fragment(const std::string& username,
+    std::string render_mfa_fragment(const auth::Session& session,
                                     const std::string& new_otpauth_uri = {},
                                     const std::string& new_secret_b32 = {},
                                     const std::vector<std::string>& new_recovery_codes = {},
                                     const std::string& enrollment_pending_for_verify = {},
                                     const std::string& error_msg = {});
+
+    /// The 409 answer to `AuthDBError::FactorChanged` on the two factor-credential routes (#6079):
+    /// counts `yuzu_auth_mfa_factor_changed_total{route}`, writes the status, a toast and the MFA
+    /// panel with the reload message. No sign-out and no redirect: after a re-prove the session may
+    /// be legitimate. The caller writes the audit row.
+    void respond_mfa_factor_changed(httplib::Response& res, const auth::Session& session,
+                                    std::string_view route);
 
     std::string render_pending_fragment();
     std::string render_auto_approve_fragment();
@@ -235,9 +405,27 @@ private:
     /// dex_signal_groups() catalogue) + the blast-radius alert-shape trio.
     /// State lives in runtime_config; applied live via dex_alert_apply_fn_.
     std::string render_dex_alerts_fragment();
+    /// The DEX Scoring tab body (no wrapper id; GET adds #dex-scoring-section). `posted`
+    /// non-null re-renders the submitted values (a refusal or a preview) instead of `in_force`.
+    /// `editable` = the caller holds Infrastructure:Write (the REST write gate); false renders every
+    /// control disabled. `suggestions` non-null supplies the image suggestions (the preview path
+    /// already holds the "now" model); null reads them, unless the page is locked (read-only or a
+    /// stale refusal), which has no use for them.
+    std::string render_dex_scoring_section(const DexPolicyInForce& in_force, bool editable,
+                                           const std::string& if_match, const DexFormValues* posted,
+                                           std::optional<DexFormError> error,
+                                           std::optional<DexTierPreview> preview,
+                                           const std::string& refused,
+                                           const std::vector<std::string>* suggestions = nullptr);
+    /// POST /api/settings/dex-scoring/{save,preview,reset} share this body.
+    void dex_scoring_post(const httplib::Request& req, httplib::Response& res,
+                          DexScorePolicyWriteRequest::Op op, bool dry_run);
     std::string render_mcp_fragment();
     std::string render_nvd_fragment();
-    std::string render_directory_fragment();
+    /// The OIDC SSO form. `message` renders INSIDE #oidc-feedback (an out-of-band
+    /// swap into it is destroyed by the main swap, so a save error was never seen).
+    std::string render_directory_fragment(const std::string& message = {},
+                                          bool message_is_error = true);
     /// Plugin code-signing settings — operator-managed trust bundle and
     /// require-signature toggle. The PEM bundle lives in
     /// auth::default_cert_dir() / "plugin-trust-bundle.pem"; the require
@@ -247,14 +435,37 @@ private:
     /// than denormalised, to avoid drift between disk + DB.
     std::string render_plugin_signing_fragment();
     /// Render the Engine Principals admin-console fragment — a table of
-    /// every engine principal (`EnginePrincipalStore::list_all`, including
+    /// every engine principal (`EnginePrincipalStore::list_all_checked`, including
     /// revoked rows) with owner, classification, lifecycle state, and
-    /// active-credential count (`ApiTokenStore::list_active_for_principal`).
-    /// Revoked rows surface the `superseded_by` linkage AND the revocation
-    /// reason explicitly (design doc §3.1) — never a merged history that
-    /// hides that a revocation occurred. Admin-only; a null
-    /// `engine_principal_store_` renders an inert "not configured" panel.
-    std::string render_engine_principals_fragment();
+    /// active-credential count (`ApiTokenStore::list_active_for_principal_checked`).
+    /// A roster that cannot be read renders an "unavailable" notice instead of a
+    /// table; a credential count that cannot be read renders "unavailable" and the
+    /// row offers neither Mint nor Rotate.
+    /// Revoked rows surface the `superseded_by` linkage AND the recorded revoke detail
+    /// explicitly (design doc §3.1), never a merged history that hides that a revocation
+    /// occurred. The detail is the audit trail's text, so it is looked up and shown only when
+    /// `may_read_audit` (the quiet AuditLog:Read probe) answers yes; otherwise the cell says it is
+    /// withheld, hedged as the Access tokens panel hedges it (the probe also answers no when the
+    /// permission read could not be confirmed). `may_read_audit` is called LAZILY, at most once
+    /// and only when a revoked row exists, so a roster with none issues no probe (a token caller
+    /// would otherwise write a denial row for a view with nothing to withhold); an empty one
+    /// means no. The cell is labelled "Detail (earliest retained record)": the oldest committed
+    /// success in the bounded read (`committed_revoke_detail`, shared with the Access tokens
+    /// panel), never a failed attempt or a later retry while an older success survives, but not
+    /// necessarily the revocation's own record (retention can prune it, a failed audit write can
+    /// leave a later retry of the same revoke as the first success, an MCP revoke without a reason
+    /// has an empty detail and reads "(not recorded)").
+    /// It carries that panel's truncation caveat when more than its window of revoke events
+    /// exists. After the first failed audit read the remaining revoked rows are not queried and
+    /// read "(unavailable)".
+    /// `roster_count`, when given, is set to the number of principals rendered ONLY when the
+    /// roster was actually read: the caller writes the `engine_principal.list` success row
+    /// from it, and an absent store or an unreadable roster leaves it empty (no row).
+    /// The route gates the caller (EnginePrincipal:Read); a null `engine_principal_store_` renders an
+    /// inert "not configured" panel.
+    std::string render_engine_principals_fragment(
+        const std::function<bool()>& may_read_audit,
+        std::optional<std::size_t>* roster_count = nullptr);
 
     /// Render the Access Reviews Settings fragment (SOC 2 CC6.2) — a
     /// CONVENIENCE dashboard surface only; the REST endpoints under
@@ -266,7 +477,19 @@ private:
     /// `httplib::Response`, mirroring `dex_routes.cpp`'s `can_execute`
     /// pattern — never gates the whole route on Attest, since a read-only
     /// auditor must still see the table). `req` is needed for that probe.
-    std::string render_access_review_fragment(const httplib::Request& req);
+    ///
+    /// `audit`, when non-null, receives what the read owes the audit trail, set ONLY for a read
+    /// that succeeded (a refused or failed read writes no row, as on the Access page and the REST
+    /// export); the route writes the rows.
+    struct AccessReviewReadAudit {
+        /// The `detail` of the `access_review.exported` row for the grants table; empty = none owed.
+        std::string exported_detail;
+        /// The campaign whose evidentiary state the response carries (a validated id); empty =
+        /// none was served, so no `access_review.get` row is owed.
+        std::string served_campaign_id;
+    };
+    std::string render_access_review_fragment(const httplib::Request& req,
+                                              AccessReviewReadAudit* audit);
 
     /// Render one review campaign's evidentiary state (metadata + frozen
     /// attestation rows) as a sub-fragment — used both for the initial
@@ -276,17 +499,56 @@ private:
     /// buttons and the Close-campaign button are additionally probed against
     /// `AccessReview:Attest` inside this function, same pattern as the top-level
     /// fragment above. Empty `campaign_id` renders an empty container.
+    /// `audit`, when non-null, receives `served_campaign_id` once the campaign was read.
     std::string render_access_review_campaign_fragment(const httplib::Request& req,
-                                                        const std::string& campaign_id);
+                                                        const std::string& campaign_id,
+                                                        AccessReviewReadAudit* audit = nullptr);
 
     // -- Dependency pointers (stored by register_routes) -----------------------
 
     AuthFn auth_fn_;
     AdminFn admin_fn_;
+    AdminFn read_admin_fn_; // see set_read_admin_fn(); empty -> admin_fn_
+    bool read_admin(const httplib::Request& req, httplib::Response& res) const {
+        return read_admin_fn_ ? read_admin_fn_(req, res) : admin_fn_(req, res);
+    }
     PermFn perm_fn_;
+    PermFn read_perm_fn_; // see set_read_perm_fn(); empty -> perm_fn_
+    bool read_perm(const httplib::Request& req, httplib::Response& res, const std::string& type,
+                   const std::string& op) const {
+        return read_perm_fn_ ? read_perm_fn_(req, res, type, op) : perm_fn_(req, res, type, op);
+    }
     AuditFn audit_fn_;
+    AuditAsSessionFn audit_as_session_fn_;
+    AuditEventForSessionFn audit_event_for_session_fn_;
     AuditReadFn audit_read_fn_; // #4028 — fail-closed REST audit hook, see AuditReadFn doc comment
     std::function<void()> dex_alert_apply_fn_; // F1 live-apply hook (may be empty)
+    std::optional<DexScorePolicyWriteDeps> dex_score_policy_writer_; // Scoring tab; see setter
+    DexAppsFn dex_apps_fn_;                                           // Scoring tab; may be empty
+    std::filesystem::path cert_dir_override_;  // test seam; empty = auth::default_cert_dir()
+    std::function<void()> stamp_fault_hook_;   // test seam; empty in production
+    RetentionEnforcedFn retention_enforced_fn_; // may be empty -> every window "Unknown"
+    nlohmann::json retention_view() const;      // build_data_retention_settings + enforced
+    /// The engine-session belt of the Settings fragments (#6744, extending the Engine Principals
+    /// panel's G1 belt): an engine-classed session (`Session::is_engine()`) is refused with a 403
+    /// A4 body and an audited `denied` row (`engine_session_denied`) under `verb`, as the REST
+    /// twins' `deny_engine_session`. `also_mcp_tier` adds the Engine Principals panel's MCP-tier
+    /// refusal (`mcp_session_denied`, #520). Call AFTER the permission gate and the session
+    /// check, BEFORE any store read. ONE copy in this file: extend it, never inline another.
+    /// Returns true (the response is written) when the caller must stop.
+    [[nodiscard]] bool refuse_engine_session(const httplib::Request& req, httplib::Response& res,
+                                             const auth::Session& session, const char* verb,
+                                             const char* securable,
+                                             const std::string& target_id = "",
+                                             bool also_mcp_tier = false) const;
+    /// Same-site gate for a page-called write (`browser_write_is_cross_site`): token callers are
+    /// exempt, a cookie session must name this site in Origin/Referer. Defence in depth: the
+    /// server-wide pre-routing gate answers a cookie-session write first. Call AFTER the
+    /// permission gate and BEFORE the body is parsed. On refusal writes the 403 and a
+    /// `csrf.denied` row and returns true.
+    [[nodiscard]] bool refuse_cross_site(const httplib::Request& req, httplib::Response& res,
+                                         const auth::Session& session,
+                                         const std::string& endpoint) const;
     Config* cfg_{};
     auth::AuthManager* auth_mgr_{};
     auth::AutoApproveEngine* auto_approve_{};
@@ -294,6 +556,8 @@ private:
     // Nullable — see set_engine_principal_store(). Non-owning; lifetime is
     // server.cpp's, which outlives this object.
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
+    CollectionSettingsOrphanOwner* collection_settings_orphan_owner_{nullptr}; // #7274, borrowed
     // Nullable — see set_rbac_store() / set_access_review_store() /
     // set_access_review_directory_sync(). Non-owning; lifetime is
     // server.cpp's, which outlives this object.
@@ -303,6 +567,7 @@ private:
     // Nullable — see set_scim_store(). Non-owning; lifetime is server.cpp's,
     // which outlives this object.
     ScimStore* scim_store_{nullptr};
+    DeprovisionedFn on_deprovisioned_; // see set_on_deprovisioned(); empty = no erasure
     ManagementGroupStore* mgmt_group_store_{};
     TagStore* tag_store_{};
     UpdateRegistry* update_registry_{};
@@ -312,9 +577,16 @@ private:
     GatewaySessionCountFn gateway_session_count_fn_;
     AgentsJsonFn agents_json_fn_;
     std::shared_mutex* oidc_mu_{};
+    /// Serializes POST /api/settings/oidc end to end (stored-secret read, provider build, swap,
+    /// persist) so two saves cannot interleave. Never taken by a sign-in; lock order: this, then
+    /// `*oidc_mu_` (shared or exclusive), never the reverse.
+    std::mutex oidc_save_mu_;
     std::unique_ptr<oidc::OidcProvider>* oidc_provider_{};
     yuzu::MetricsRegistry* metrics_registry_{};
     StepUpFn step_up_fn_;
+    FactorCredentialGateFn factor_credential_gate_fn_; // see set_factor_credential_gate_fn()
+    std::function<void(std::string_view)>
+        factor_credential_barrier_; // test seam; empty in production
 };
 
 } // namespace yuzu::server

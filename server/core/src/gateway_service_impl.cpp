@@ -1,6 +1,9 @@
 #include "gateway_service_impl.hpp"
 
+#include "agent_reregistration_apply.hpp"
+
 #include <algorithm>
+#include <cstdint>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -35,7 +38,11 @@
 #include "software_licensing_store.hpp"
 #include "app_usage_ingestion.hpp"
 #include "app_usage_store.hpp"
+#include "certificate_inventory_ingestion.hpp"
+#include "certificate_inventory_store.hpp"
 #include "peer_ip.hpp"
+
+#include <yuzu/log_token.hpp>
 
 namespace yuzu::server::detail {
 
@@ -213,8 +220,12 @@ void record_directory_desync(yuzu::MetricsRegistry* metrics, std::string_view op
                      "this replica does not hold (outcome={}); no write was attempted. Likely a "
                      "buggy gateway or an agent sending a malformed session_id",
                      count, outcome);
+    } else if (op == "batch_heartbeat" && outcome == "replay_no_delivery_path") {
+        // #5649: an expected, self-healing event, not a guard rejection; counter only, so a
+        // fleet re-announce does not become one warning per session.
     } else if (op == "proxy_register" || op == "session_lookup" ||
-               (op == "notify_stream_status" && outcome == "connected_unverified")) {
+               (op == "notify_stream_status" && outcome == "connected_unverified") ||
+               (op == "announce_connected" && outcome == "session_held_by_other_agent")) {
         // The call site logs these itself, naming the sanitized id.
     } else if (op == "proxy_inventory" && outcome == "unknown_session") {
         spdlog::warn("[gateway] ProxyInventory: presented session matched no directory row and no "
@@ -362,10 +373,16 @@ GatewayUpstreamServiceImpl::GatewayUpstreamServiceImpl(AgentRegistry& registry, 
             "\"malformed_session_id\" is a replayed id that is not the gw-session- plus 32 "
             "lowercase hex shape this server mints, and \"session_held_by_other_agent\" is a "
             "replayed id another agent's row already holds (a forged or colliding id); both are "
-            "refused and both expect zero, so any increase is actionable. "
+            "refused and both expect zero, so any increase is actionable. #5683: "
+            "op=\"announce_connected\" outcome \"session_held_by_other_agent\" is the same "
+            "condition caught on the CONNECTED path when the presenting agent has no directory "
+            "row (the unique session index refused the fallback insert); the placement is "
+            "unpublished and the same alert covers it. "
             "op=\"notify_stream_status\" outcome \"connected_unverified\" is a CONNECTED refused "
-            "because the directory read degraded and this replica holds no matching local "
-            "session (the agent recovers by reconnecting). HA WS-5 lookups: "
+            "because the directory read degraded, regardless of any session this replica holds "
+            "locally (a gateway that includes #5695 resends it and it is accepted once the "
+            "directory reads; an older gateway leaves the agent undispatchable until it "
+            "reconnects). HA WS-5 lookups: "
             "op=\"session_lookup\" outcome=\"ambiguous_session\" means one presented "
             "session_id matched more than one directory row (never trusted; expected zero), "
             "and outcome=\"unknown_session\" under op=\"renew_leases\" or "
@@ -376,7 +393,13 @@ GatewayUpstreamServiceImpl::GatewayUpstreamServiceImpl(AgentRegistry& registry, 
             "(no write is attempted and the id is never echoed in unknown_session_ids); the "
             "expected rate is zero, so a sustained rate means a buggy gateway, or an agent "
             "sending a malformed session_id (the gateway forwards agent heartbeats "
-            "verbatim).",
+            "verbatim). #5649: op=\"proxy_register\" outcome \"replay_noop\" counts a replay of a "
+            "session this replica already held, answered without touching its placement, and "
+            "op=\"batch_heartbeat\" outcome \"replay_no_delivery_path\" counts a session a "
+            "BatchHeartbeat listed for replay because this replica holds it with no delivery "
+            "path; neither is a rejection, both are expected while a second server replica "
+            "converges, and a rise in the second with no rise in outcome \"unknown_session\" "
+            "is the case the renew_leases/unknown_session gate metric cannot see.",
             "counter");
         // PR #4299 review (SHOULD 1, observability-conventions.md:12): seed
         // only the (op,outcome) pairs this file ACTUALLY emits (see the
@@ -417,6 +440,10 @@ GatewayUpstreamServiceImpl::GatewayUpstreamServiceImpl(AgentRegistry& registry, 
         // See gateway_route_store.hpp's "AGENT<->CLUSTER AFFINITY" note.
         metrics_->counter("yuzu_server_gateway_route_desync_total",
                           {{"op", "announce_connected"}, {"outcome", "cluster_affinity_violation"}});
+        // #5683: a CONNECTED whose session id another agent's row already holds
+        // (the unique index refused the fallback INSERT), refused fail-closed.
+        metrics_->counter("yuzu_server_gateway_route_desync_total",
+                          {{"op", "announce_connected"}, {"outcome", "session_held_by_other_agent"}});
         metrics_->counter("yuzu_server_gateway_route_desync_total",
                           {{"op", "notify_stream_status"}, {"outcome", "unknown_session"}});
         // HA WS-4 4.4 post-build adversarial review (PR #4636 FortitudeEtc,
@@ -440,19 +467,32 @@ GatewayUpstreamServiceImpl::GatewayUpstreamServiceImpl(AgentRegistry& registry, 
                           {{"op", "proxy_register"}, {"outcome", "malformed_session_id"}});
         metrics_->counter("yuzu_server_gateway_route_desync_total",
                           {{"op", "proxy_register"}, {"outcome", "session_held_by_other_agent"}});
-        // HA WS-5: CONNECTED refused on a degraded read with no matching local session.
+        // HA WS-5: CONNECTED refused on every degraded directory read (a locally held session does not change this).
         metrics_->counter("yuzu_server_gateway_route_desync_total",
                           {{"op", "notify_stream_status"}, {"outcome", "connected_unverified"}});
         // #1197: BatchHeartbeat's over-length unknown session_id, same shape
         // as malformed_home_id / malformed_cluster_id above.
         metrics_->counter("yuzu_server_gateway_route_desync_total",
                           {{"op", "batch_heartbeat"}, {"outcome", "malformed_session_id"}});
+        // #5649: not a rejection. replay_noop counts a ProxyRegister replay of a session this
+        // replica already held (answered without touching placement); replay_no_delivery_path
+        // counts a session a BatchHeartbeat listed for replay because this replica holds it with
+        // no delivery path. A rise in the second with no rise in unknown_session is exactly the
+        // case the unknown_session gate metric cannot see.
+        metrics_->counter("yuzu_server_gateway_route_desync_total",
+                          {{"op", "proxy_register"}, {"outcome", "replay_noop"}});
+        metrics_->counter("yuzu_server_gateway_route_desync_total",
+                          {{"op", "batch_heartbeat"}, {"outcome", "replay_no_delivery_path"}});
         // HA WS-5: session-keyed RPCs now resolve against the DIRECTORY.
         // `unknown_session` under op=session_lookup/proxy_inventory means
         // unknown to the directory; `ambiguous_session` is a session_id that
-        // more than one directory row carries (session_id is not unique).
+        // more than one directory row carries (unique since v5, #5683, so this
+        // fires only after a hand-dropped index; every match is still returned).
         metrics_->counter("yuzu_server_gateway_route_desync_total",
                           {{"op", "session_lookup"}, {"outcome", "ambiguous_session"}});
+        // #6339: the local session map and the directory row name different agents.
+        metrics_->counter("yuzu_server_gateway_route_desync_total",
+                          {{"op", "session_lookup"}, {"outcome", "agent_mismatch"}});
         metrics_->counter("yuzu_server_gateway_route_desync_total",
                           {{"op", "proxy_inventory"}, {"outcome", "unknown_session"}});
     }
@@ -512,15 +552,17 @@ GatewayUpstreamServiceImpl::resolve_sessions(const std::vector<std::string>& ses
             by_session[*rr.route.session_id].push_back(&rr);
 
     std::size_t ambiguous = 0;
+    std::size_t agent_mismatch = 0;
     std::unordered_set<std::string> lost_race_ids;
-    std::unordered_set<std::string> local_ids;
+    // session_id -> the agent THIS replica's hint map names for it.
+    std::unordered_map<std::string, std::string> local_agent;
     {
         std::lock_guard lock(sessions_mu_);
         for (const auto& id : ids) {
             if (lost_race_sessions_.contains(id))
                 lost_race_ids.insert(id);
-            if (gateway_sessions_.contains(id))
-                local_ids.insert(id);
+            if (auto lit = gateway_sessions_.find(id); lit != gateway_sessions_.end())
+                local_agent.emplace(id, lit->second);
         }
     }
     for (const auto& id : ids) {
@@ -538,10 +580,33 @@ GatewayUpstreamServiceImpl::resolve_sessions(const std::vector<std::string>& ses
                 ++ambiguous;
             continue;
         }
-        out.resolved.emplace(id, it->second.front()->route.agent_id);
+        const auto& row_agent = it->second.front()->route.agent_id;
+        const auto lit = local_agent.find(id);
+        // #6339 (ADR-2002 7f): the local hint map must not name a DIFFERENT agent than the
+        // directory row for the same session id. Believing the row alone would attribute a
+        // heartbeat or inventory report to the row's agent while this replica holds the id for
+        // another, which is how an agent that presents a victim's session id gets the victim's
+        // heartbeat. Refuse it (not resolved, not acted on) and let it fall through to the
+        // callers' unknown handling, which lists it so the gateway replays ProxyRegister and the
+        // register path decides who holds the id.
+        if (lit != local_agent.end() && lit->second != row_agent) {
+            if (out.agent_mismatch.insert(id).second)
+                ++agent_mismatch;
+            continue;
+        }
+        out.resolved.emplace(id, row_agent);
         out.from_store.insert(id);
-        if (!local_ids.contains(id))
+        if (lit == local_agent.end())
             out.store_only.insert(id);
+    }
+    if (agent_mismatch > 0) {
+        if (warn_slot_due("session_agent_mismatch"))
+            spdlog::warn("[gateway] GatewayRouteStore session lookup: {} session id(s) name a "
+                         "different agent in this replica's session map than in the directory; "
+                         "refused and listed for replay (logged at most once per 5s)",
+                         agent_mismatch);
+        record_directory_desync(metrics_, "session_lookup", "agent_mismatch",
+                                static_cast<double>(agent_mismatch));
     }
     if (ambiguous > 0) {
         if (warn_slot_due("ambiguous_session")) {
@@ -599,9 +664,12 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
     // label on the metric is `gateway_proxy` so SRE can see attacks coming
     // through the gateway vs direct-connect agents.
     if (info.agent_id().empty() || info.agent_id().size() > auth::kMaxAgentIdLength) {
-        spdlog::warn(
-            "[gateway] ProxyRegister rejected: agent_id length {} (max {}, empty disallowed)",
-            info.agent_id().size(), auth::kMaxAgentIdLength);
+        // The id is neutralised and capped at 256 bytes by log_id_token, so an over-length id
+        // cannot inflate the line; `size` carries the real length.
+        spdlog::warn("[gateway] ProxyRegister rejected: agent_id length {} (max {}, empty "
+                     "disallowed) for agent {}",
+                     info.agent_id().size(), auth::kMaxAgentIdLength,
+                     ::yuzu::log_id_token(info.agent_id()));
         if (metrics_) {
             metrics_
                 ->counter("yuzu_register_invalid_agent_id_total",
@@ -611,6 +679,38 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                             "agent_id length exceeds 256 chars or empty");
     }
+    // Embedded NUL: same rejection as the direct Register (see AgentServiceImpl::Register).
+    if (info.agent_id().find('\0') != std::string::npos) {
+        spdlog::warn("[gateway] ProxyRegister rejected: agent_id contains an embedded NUL for "
+                     "agent {}",
+                     ::yuzu::log_id_token(info.agent_id()));
+        if (metrics_) {
+            metrics_
+                ->counter("yuzu_register_invalid_agent_id_total",
+                          {{"reason", "nul"}, {"source", "gateway_proxy"}})
+                .increment();
+        }
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            "agent_id contains an embedded NUL");
+    }
+    // As in AgentServiceImpl::Register: log the id neutralised, never raw.
+    const std::string safe_agent_id = ::yuzu::log_id_token(info.agent_id());
+
+    // The refusal of a NEW agent_id outside the charset, shared by the early gate below and
+    // by the row-creating writes (which re-check at creation, see the notes there).
+    const auto reject_new_agent_id_charset = [&]() {
+        spdlog::warn("[gateway] ProxyRegister rejected: agent_id has characters outside "
+                     "[A-Za-z0-9._:-] (or is only dots) for agent {}",
+                     safe_agent_id);
+        if (metrics_) {
+            metrics_
+                ->counter("yuzu_register_invalid_agent_id_total",
+                          {{"reason", "charset"}, {"source", "gateway_proxy"}})
+                .increment();
+        }
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            "agent_id may only contain letters, digits, '.', '_', ':' and '-'");
+    };
 
     // -- Tiered enrollment (same logic as AgentServiceImpl::Register) ----------
     //
@@ -635,20 +735,105 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
     // still add themselves. Per-gateway agent_id
     // scoping/attestation is #1292 (design: #5578, ADR-0066).
 
+    // WP01: an already-enrolled id whose live leaf is not proven re-enrols through the token block
+    // below, as a re-enrolment (single-use token required, older leaf superseded). See
+    // agent_reregistration_gate.hpp; this is the mirror of the direct Register path.
+    bool reenrol_via_token = false;
+    bool reenrolled_with_token = false;
+    // A gRPC status, NEVER accepted=false (a permanent rejection to the agent): the agent keeps
+    // retrying until it holds a good token.
+    const auto reenrol_token_refusal = [&](std::string_view reason) {
+        if (metrics_) {
+            metrics_
+                ->counter("yuzu_register_reenrol_token_refused_total",
+                          {{"reason", std::string(reason)}})
+                .increment();
+        }
+        spdlog::warn("[gateway] Register: re-enrolment token refused for agent {} ({})",
+                     safe_agent_id, reason);
+        return grpc::Status(grpc::StatusCode::UNAUTHENTICATED,
+                            std::string(yuzu::server::kReregistrationRefusalPublicMessage));
+    };
+
+    // Both fields are gateway-authoritative (overwritten unconditionally by the gateway),
+    // so they are read ONLY here; the direct Register ignores them. `attests` is true only when
+    // the gateway's listener can witness a client certificate; a plaintext
+    // listener and TLS without witness_client_cert all report false (no proof can exist).
+    const auto run_reregistration_gate = [&]() {
+        const bool attests = request->gateway_attests_peer_cert();
+        bool cert_proves = false;
+        if (attests && agent_identity_hooks_ && agent_identity_hooks_->attested_leaf_proves &&
+            reregistration_mode_ != yuzu::server::ReregistrationProofMode::Off) {
+            try {
+                cert_proves = agent_identity_hooks_->attested_leaf_proves(
+                    request->gateway_attested_peer_cert_pem(), info.agent_id());
+            } catch (...) {
+                cert_proves = false; // a throw is no proof
+            }
+        }
+        return yuzu::server::apply_reregistration_gate(
+            reregistration_mode_, agent_identity_hooks_.get(), "gateway_proxy", info.agent_id(),
+            safe_agent_id,
+            yuzu::server::ReregistrationEvidence{
+                .cert_proves_identity = cert_proves,
+                .token_presented = !request->enrollment_token().empty(),
+                .transport_can_prove = attests},
+            metrics_,
+            yuzu::server::make_reregistration_audit_sink(
+                audit_store_, "gateway_proxy", info.agent_id(), agent_source_ip,
+                [&](std::string& d) { append_origin_detail(d); /* #1064 */ },
+                /*on_write_failure=*/nullptr, metrics_),
+            agent_source_ip);
+    };
+
     // Fast path: agent already enrolled from a prior connection
     {
         // WS-6 6.2: five-state read — a store ERROR fails closed with UNAVAILABLE,
         // never falls through as "absent" (mirror of the direct Register path).
         auto prior_result = auth_mgr_.get_pending_status(info.agent_id());
         if (!prior_result) {
+            if (prior_result.error() == StoreError::InvalidInput) {
+                // The enrollment store refused the id itself (a control byte other than NUL, or
+                // ','): caller input, not a store outage. Warn and count it like the door
+                // rejections above; the wire status is unchanged (INVALID_ARGUMENT).
+                spdlog::warn("[gateway] ProxyRegister rejected: agent_id refused by the "
+                             "enrollment store (control byte or ',') for agent {}",
+                             safe_agent_id);
+                if (metrics_) {
+                    metrics_
+                        ->counter("yuzu_register_invalid_agent_id_total",
+                                  {{"reason", "control"}, {"source", "gateway_proxy"}})
+                        .increment();
+                }
+                return enrollment_store_status(prior_result.error());
+            }
             spdlog::error("[gateway] Register: enrollment status read failed for agent {}",
-                          info.agent_id());
+                          safe_agent_id);
             return enrollment_store_status(prior_result.error());
         }
         const auto& prior = *prior_result;
         if (prior && *prior == auth::PendingStatus::approved) {
-            spdlog::info("[gateway] Agent {} re-registering (already enrolled)", info.agent_id());
-            goto gw_enrolled;
+            spdlog::info("[gateway] Agent {} re-registering (already enrolled)", safe_agent_id);
+            // WP01: the approved row is not proof of WHO is calling (the agent listener is
+            // verify-none by design, so the gateway relayed an unauthenticated claim). The proof
+            // is the leaf the gateway WITNESSED in the agent's TLS handshake; see
+            // run_reregistration_gate below.
+            const auto verdict = run_reregistration_gate();
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Refuse)
+                return *verdict.refusal;
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::TokenReenrol)
+                reenrol_via_token = true; // fall through to the token block
+            else
+                goto gw_enrolled;
+        }
+        // WP01 / UP-2: the gate keys on the LEAF STATE, not the pending row (see the direct path):
+        // an absent OR pending row runs it; a pending row with no leaf proceeds unchanged.
+        if (!prior || *prior == auth::PendingStatus::pending) {
+            const auto verdict = run_reregistration_gate();
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Refuse)
+                return *verdict.refusal;
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::TokenReenrol)
+                reenrol_via_token = true;
         }
         // #1067: reject an admin-DENIED agent BEFORE consuming any enrollment
         // token — same token-depletion DoS as the direct-connect path (W1.4
@@ -665,13 +850,21 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                               {{"source", "gateway_proxy"}, {"event", "security"}})
                     .increment();
             }
-            spdlog::warn("[gateway] Register rejected: agent {} is admin-denied (no token consumed)",
-                         info.agent_id());
+            spdlog::warn(
+                "[gateway] Register rejected: agent {} is admin-denied (no token consumed)",
+                safe_agent_id);
             response->set_accepted(false);
             response->set_reject_reason("enrollment denied by administrator");
             response->set_enrollment_status("denied");
             return grpc::Status::OK;
         }
+        // Mirror of the direct Register gate: a NEW agent_id (no enrollment row)
+        // must use the agent's own identifier charset; existing rows are exempt. This is the
+        // fast path only: it rests on the single status read above, so each row-creating write
+        // below also passes enforce_new_id_charset and refuses to CREATE a row for such an id
+        // (a legacy row removed after this read would otherwise be re-created).
+        if (!prior && !auth::is_valid_new_agent_id(info.agent_id()))
+            return reject_new_agent_id_charset();
     }
 
     {
@@ -682,7 +875,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
             if (enrollment_token.size() > auth::kMaxEnrollmentTokenLength) {
                 spdlog::warn(
                     "[gateway] Agent {} presented oversize enrollment token ({} chars > {})",
-                    info.agent_id(), enrollment_token.size(), auth::kMaxEnrollmentTokenLength);
+                    safe_agent_id, enrollment_token.size(), auth::kMaxEnrollmentTokenLength);
                 if (metrics_) {
                     metrics_
                         ->counter("yuzu_enrollment_token_rejected_total",
@@ -702,6 +895,8 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                                      {"source", "gateway_proxy"}};
                     analytics_store->emit(std::move(ae));
                 }
+                if (reenrol_via_token)
+                    return reenrol_token_refusal("invalid_input_length");
                 response->set_accepted(false);
                 response->set_reject_reason(
                     std::string(yuzu::server::kEnrollmentTokenRejectionPublicMessage));
@@ -725,7 +920,9 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                           yuzu::server::sanitize_enrollment_text(info.hostname()),
                           yuzu::server::sanitize_enrollment_text(info.platform().os()),
                           yuzu::server::sanitize_enrollment_text(info.platform().arch()),
-                          yuzu::server::sanitize_enrollment_text(info.agent_version()))
+                          yuzu::server::sanitize_enrollment_text(info.agent_version()),
+                          /*enforce_new_id_charset=*/true,
+                          /*require_single_use=*/reenrol_via_token)
                     : std::expected<auth::ConsumeEnrollResult, StoreError>{
                           auth::ConsumeEnrollResult{
                               .kind = auth::ConsumeEnrollResult::Kind::token_rejected,
@@ -733,7 +930,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                               .already_consumed_by = {}}};
             if (!consumed) {
                 spdlog::error("[gateway] Register: enrollment consume failed for agent {}",
-                              info.agent_id());
+                              safe_agent_id);
                 return enrollment_store_status(consumed.error());
             }
             if (consumed->kind == auth::ConsumeEnrollResult::Kind::admin_denied) {
@@ -749,12 +946,16 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                 response->set_enrollment_status("denied");
                 return grpc::Status::OK;
             }
+            if (consumed->kind == auth::ConsumeEnrollResult::Kind::charset_refused) {
+                // The store rolled the token use back and created no row.
+                return reject_new_agent_id_charset();
+            }
             if (consumed->kind == auth::ConsumeEnrollResult::Kind::token_rejected) {
                 auto err = consumed->token_error;
                 auto variant = yuzu::server::enrollment_rejection_variant_name(err);
                 auto metric_name = yuzu::server::enrollment_rejection_metric_name(err);
                 spdlog::warn("[gateway] Agent {} enrollment-token consume rejected: variant={}",
-                             info.agent_id(), variant);
+                             safe_agent_id, variant);
                 if (metrics_) {
                     if (err == auth::EnrollmentTokenError::already_consumed) {
                         metrics_->counter(std::string(metric_name), {}).increment();
@@ -822,6 +1023,9 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                     analytics_store->emit(std::move(ae));
                 }
 
+                if (reenrol_via_token)
+                    return reenrol_token_refusal(consumed->not_single_use ? std::string_view{"multi_use_token"}
+                                                                      : std::string_view{variant});
                 response->set_accepted(false);
                 response->set_reject_reason(
                     std::string(yuzu::server::kEnrollmentTokenRejectionPublicMessage));
@@ -832,8 +1036,15 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
             // transaction, so the success audit row below only describes a
             // completed enrollment.
             const auto& claim = consumed->claim;
+            if (reenrol_via_token) {
+                // WP01 / D5: only a SINGLE-USE token (max_uses == 1) is proof of an existing
+                // identity; a multi-use fleet token is shared by every holder.
+                if (claim.max_uses != 1)
+                    return reenrol_token_refusal("multi_use_token");
+                reenrolled_with_token = true;
+            }
             spdlog::info("[gateway] Agent {} auto-enrolled via enrollment token id={} ({}/{})",
-                         info.agent_id(), claim.token_id, claim.use_count_after,
+                         safe_agent_id, claim.token_id, claim.use_count_after,
                          claim.max_uses == 0 ? -1 : claim.max_uses);
 
             bool enroll_audit_ok = true;
@@ -858,6 +1069,18 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                 ev.source_ip = agent_source_ip; // #1064: agent origin, not gateway IP
                 ev.result = "success";
                 enroll_audit_ok = audit_store_->log(ev);
+                if (reenrolled_with_token) {
+                    AuditEvent re = ev;
+                    re.action = "agent.reenrolled_with_token";
+                    re.target_type = "Agent";
+                    re.target_id = info.agent_id();
+                    re.detail = "token_id=" + claim.token_id + " via=gateway_proxy";
+                    enroll_audit_ok = audit_store_->log(re) && enroll_audit_ok;
+                }
+            } else if (audit_store_) {
+                // A wired but closed store cannot record the enrolment (nor the re-enrolment row):
+                // that is the same dropped-evidence degradation as a failed write, never silence.
+                enroll_audit_ok = false;
             }
             // #1065 / #1063: a dropped SUCCESS audit row is the same
             // evidence-chain degradation as a dropped failure row — was
@@ -889,17 +1112,20 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
 
             auto matched_rule = auto_approve_.evaluate(approval_ctx);
             if (!matched_rule.empty()) {
-                spdlog::info("[gateway] Agent {} auto-approved by policy: {}", info.agent_id(),
+                spdlog::info("[gateway] Agent {} auto-approved by policy: {}", safe_agent_id,
                              matched_rule);
                 auto enrolled_auto = auth_mgr_.ensure_enrolled(
                     info.agent_id(), yuzu::server::sanitize_enrollment_text(info.hostname()),
                     yuzu::server::sanitize_enrollment_text(info.platform().os()),
                     yuzu::server::sanitize_enrollment_text(info.platform().arch()),
                     yuzu::server::sanitize_enrollment_text(info.agent_version()),
-                    yuzu::server::sanitize_enrollment_text("auto-approve:" + matched_rule));
+                    yuzu::server::sanitize_enrollment_text("auto-approve:" + matched_rule),
+                    /*enforce_new_id_charset=*/true);
+                if (!enrolled_auto && enrolled_auto.error() == StoreError::CharsetRefused)
+                    return reject_new_agent_id_charset();
                 if (!enrolled_auto) {
                     spdlog::error("[gateway] Register: auto-approve enroll failed for agent {}",
-                                  info.agent_id());
+                                  safe_agent_id);
                     return enrollment_store_status(enrolled_auto.error());
                 }
                 if (!*enrolled_auto) {
@@ -913,7 +1139,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                 auto pending_result = auth_mgr_.get_pending_status(info.agent_id());
                 if (!pending_result) {
                     spdlog::error("[gateway] Register: pending-status read failed for agent {}",
-                                  info.agent_id());
+                                  safe_agent_id);
                     return enrollment_store_status(pending_result.error());
                 }
                 const auto& pending_status = *pending_result;
@@ -923,10 +1149,13 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                         info.agent_id(), yuzu::server::sanitize_enrollment_text(info.hostname()),
                         yuzu::server::sanitize_enrollment_text(info.platform().os()),
                         yuzu::server::sanitize_enrollment_text(info.platform().arch()),
-                        yuzu::server::sanitize_enrollment_text(info.agent_version()));
+                        yuzu::server::sanitize_enrollment_text(info.agent_version()),
+                        /*enforce_new_id_charset=*/true);
+                    if (!added && added.error() == StoreError::CharsetRefused)
+                        return reject_new_agent_id_charset();
                     if (!added) {
                         spdlog::error("[gateway] Register: add_pending failed for agent {}",
-                                      info.agent_id());
+                                      safe_agent_id);
                         return enrollment_store_status(added.error());
                     }
 
@@ -936,7 +1165,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                     if (!*added)
                         return grpc::Status::OK; // queued concurrently: the winner publishes
                     bus_.publish("pending-agent", info.agent_id());
-                    spdlog::info("[gateway] Agent {} placed in pending queue", info.agent_id());
+                    spdlog::info("[gateway] Agent {} placed in pending queue", safe_agent_id);
                     return grpc::Status::OK;
                 }
 
@@ -952,7 +1181,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                     response->set_enrollment_status("denied");
                     return grpc::Status::OK;
                 case auth::PendingStatus::approved:
-                    spdlog::info("[gateway] Agent {} enrolled (admin-approved)", info.agent_id());
+                    spdlog::info("[gateway] Agent {} enrolled (admin-approved)", safe_agent_id);
                     break;
                 }
             }
@@ -1017,13 +1246,18 @@ gw_enrolled:
 
     std::string session_id; // non-empty here means "adopting an existing session"
     bool store_confirmed_adopt = false; // did renew_leases/reclaim actually touch a row?
+    // #5244 / #5649: true only when the adopt rests on a LIVE row this replica just renewed
+    // (`renew_leases` >= 1), or, with no directory configured, on this replica's own
+    // gateway_sessions_ entry. A reclaim of a tombstoned or absent row is NOT this: it re-arms a
+    // row for a session the registry may hold nothing for, so it must still install one.
+    bool adopt_of_live_session = false;
     if (!presented_session.empty()) {
         if (!is_server_minted_session_id(presented_session)) {
             record_directory_desync(metrics_, "proxy_register", "malformed_session_id");
             spdlog::warn("[gateway] ProxyRegister: presented session id {} for agent {} is not a "
-                        "server-minted session id — refusing the replay so the gateway forces the "
-                        "agent to reconnect fresh",
-                        onbehalf::sanitize_for_log(presented_session, 64), info.agent_id());
+                         "server-minted session id — refusing the replay so the gateway forces the "
+                         "agent to reconnect fresh",
+                         onbehalf::sanitize_for_log(presented_session, 64), safe_agent_id);
             return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
                                 "invalid session id; reconnect");
         }
@@ -1078,8 +1312,9 @@ gw_enrolled:
                 // disconnect-and-force-reconnect path.
                 record_route_store_failure(metrics_, "renew_leases", renew_res.error());
                 spdlog::warn("[gateway] ProxyRegister: degraded renew_leases during replay-adopt "
-                            "decision for agent {} — refusing (fail-closed) rather than adopting "
-                            "an unverified session", info.agent_id());
+                             "decision for agent {} — refusing (fail-closed) rather than adopting "
+                             "an unverified session",
+                             safe_agent_id);
                 return grpc::Status(grpc::StatusCode::UNAVAILABLE,
                                     "routing directory unavailable");
             } else if (*renew_res >= 1) {
@@ -1088,6 +1323,7 @@ gw_enrolled:
                 // known it — either way the store just confirmed it).
                 adopt = true;
                 store_confirmed_adopt = true;
+                adopt_of_live_session = true;
             } else {
                 // Zero rows: no LIVE row under this session. Try to reclaim a
                 // TOMBSTONED (or entirely absent) row — a guarded CAS that
@@ -1102,9 +1338,9 @@ gw_enrolled:
                     record_route_store_failure(metrics_, "reclaim_tombstoned_session",
                                                reclaim_res.error());
                     spdlog::warn("[gateway] ProxyRegister: degraded reclaim_tombstoned_session "
-                                "during replay-adopt decision for agent {} — refusing "
-                                "(fail-closed) rather than adopting an unverified session",
-                                info.agent_id());
+                                 "during replay-adopt decision for agent {} — refusing "
+                                 "(fail-closed) rather than adopting an unverified session",
+                                 safe_agent_id);
                     return grpc::Status(grpc::StatusCode::UNAVAILABLE,
                                         "routing directory unavailable");
                 } else {
@@ -1128,23 +1364,25 @@ gw_enrolled:
             std::lock_guard lock(sessions_mu_);
             auto it = gateway_sessions_.find(presented_session);
             adopt = it != gateway_sessions_.end() && it->second == info.agent_id();
+            adopt_of_live_session = adopt;
         }
 
         if (held_by_other_agent) {
             record_directory_desync(metrics_, "proxy_register", "session_held_by_other_agent");
-            spdlog::warn("[gateway] ProxyRegister: presented session {} for agent {} is already "
-                        "held by a different agent's directory row — refusing the replay (a forged "
-                        "or colliding session id; expected never)",
-                        onbehalf::sanitize_for_log(presented_session, 64), info.agent_id());
+            spdlog::warn(
+                "[gateway] ProxyRegister: presented session {} for agent {} is already "
+                "held by a different agent's directory row — refusing the replay (a forged "
+                "or colliding session id; expected never)",
+                onbehalf::sanitize_for_log(presented_session, 64), safe_agent_id);
             return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
                                 "session held by another agent; reconnect");
         }
         if (!adopt) {
             record_directory_desync(metrics_, "proxy_register", "session_superseded");
             spdlog::warn("[gateway] ProxyRegister: presented session {} for agent {} is "
-                        "superseded by a different live session — refusing the replay so the "
-                        "gateway forces the agent to reconnect fresh",
-                        onbehalf::sanitize_for_log(presented_session, 64), info.agent_id());
+                         "superseded by a different live session — refusing the replay so the "
+                         "gateway forces the agent to reconnect fresh",
+                         onbehalf::sanitize_for_log(presented_session, 64), safe_agent_id);
             return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
                                 "session superseded; reconnect");
         }
@@ -1167,6 +1405,38 @@ gw_enrolled:
         hook();
     }
 
+    // #5244 / #5649: a replay of a session this replica ALREADY HOLDS is idempotent. The decision
+    // above confirmed the session (a live directory row just renewed, or, with no directory
+    // configured, this replica's own gateway_sessions_ memory), and the registry's current session
+    // for this agent is that very session, so there is nothing to install: register_agent would
+    // build a fresh AgentSession and empty its placement (gateway_node, wire capabilities, stream
+    // home) until a re-announce reaches THIS replica, which with several upstream servers it may
+    // not. `session_is` compares under the registry lock and is checked after the interleave hook,
+    // which covers registrations that do not take this agent's registration lock (a direct
+    // Register); same-agent ProxyRegister calls are already serialised by it. Not taken when:
+    //   - the adopt came from a reclaim (the registry may hold nothing for that session);
+    //   - the registry's current session is a different one (a stale replay; the install below
+    //     and the directory decision above already govern that case);
+    //   - a single-use enrolment token was consumed to re-enrol the id, because the leaf issue,
+    //     the older-leaf supersede and the no-leaf count below must still run.
+    // Deliberately skipped, because a same-session replay needs none of them: the #823
+    // device-token revoke sweep (the identity did not change; it does NOT mean the sweep already
+    // ran, since a first-ever registration skips it, and a token minted since is kept: #9199),
+    // the root-group add (idempotent, but a failed first add is no longer repaired by a replay),
+    // the agent-online publish, and the client-leaf signer. The replay carries the stored
+    // RegisterRequest verbatim, so the signer would mint and record a leaf the gateway discards.
+    if (adopt_of_live_session && !reenrolled_with_token &&
+        registry_.session_is(info.agent_id(), session_id)) {
+        response->set_session_id(session_id);
+        response->set_accepted(true);
+        response->set_enrollment_status("enrolled");
+        record_directory_desync(metrics_, "proxy_register", "replay_noop");
+        spdlog::debug("[gateway] ProxyRegister: replay of held session {} for agent {} is a "
+                      "no-op (placement kept)",
+                      ::yuzu::log_key_token(session_id), safe_agent_id);
+        return grpc::Status::OK;
+    }
+
     // #3401 Gap 2: register_agent fails closed if the W1.5/#823 device-token revoke sweep
     // itself errors. Note the peer trust note above already ran — a store fault does not
     // un-trust the gateway peer (that entry has its own TTL eviction, UP-2/UP-3); only the
@@ -1175,8 +1445,8 @@ gw_enrolled:
     // reconnect backoff.
     auto reg_result = registry_.register_agent(info);
     if (!reg_result) {
-        spdlog::error("ProxyRegister: register_agent failed for '{}': {}", info.agent_id(),
-                      reg_result.error());
+        spdlog::error("ProxyRegister: register_agent failed for '{}': {}", safe_agent_id,
+                      ::yuzu::log_key_token(reg_result.error()));
         return grpc::Status(grpc::StatusCode::UNAVAILABLE,
                             "registration temporarily unavailable");
     }
@@ -1193,7 +1463,9 @@ gw_enrolled:
     if (!session_id.empty()) {
         // -- Adopted an existing session (replay path) -------------------------
         //
-        // register_agent above just installed a brand-new AgentSession, so
+        // Reached for a reclaim, a re-enrol, a stale or different-session replay, or when this
+        // replica did not hold the session: a same-session replay of a held live session returned
+        // above. register_agent just installed a brand-new AgentSession, so
         // this session's gateway_node/wire_capabilities/stream_home_id are
         // EMPTY again regardless of what they held a moment ago — that trio
         // is deliberately NOT carried forward here (it would risk publishing
@@ -1214,8 +1486,8 @@ gw_enrolled:
         // tombstoned/zombie row go unnoticed. When no store is configured
         // there is nothing to renew.
         spdlog::debug("[gateway] ProxyRegister: adopted presented session {} for agent {} "
-                     "(store-confirmed={})",
-                     session_id, info.agent_id(), store_confirmed_adopt);
+                      "(store-confirmed={})",
+                      ::yuzu::log_key_token(session_id), safe_agent_id, store_confirmed_adopt);
     } else {
         // -- Fresh registration (unchanged behavior) --------------------------
         session_id =
@@ -1267,7 +1539,7 @@ gw_enrolled:
                 lost_epoch_race = true;
                 spdlog::debug("[gateway] ProxyRegister: register_fresh for agent {} session {} "
                               "lost the epoch race to a newer connection",
-                              info.agent_id(), session_id);
+                              safe_agent_id, ::yuzu::log_key_token(session_id));
             }
         }
     }
@@ -1297,6 +1569,11 @@ gw_enrolled:
     // stops re-enrollment/re-issuance (checked above). The shared signer
     // (sign_agent_csr) carries the per-agent rate-limit + CSR-size cap, so both
     // paths share one issuance chokepoint and cannot drift.
+    std::string_view no_leaf_reason; // set only when NO new leaf is issued below
+    if (request->csr_pem().empty())
+        no_leaf_reason = yuzu::server::kReenrolNoLeafNoCsr;
+    else if (!agent_cert_signer_)
+        no_leaf_reason = yuzu::server::kReenrolNoLeafNoSigner;
     if (!request->csr_pem().empty() && agent_cert_signer_) {
         // #1273 B-2: the signer (sign_agent_csr) runs INSIDE this synchronous gRPC
         // handler and is now reachable over the one-way-TLS gateway edge. An
@@ -1308,22 +1585,50 @@ gw_enrolled:
             issued = agent_cert_signer_(request->csr_pem(), info.agent_id(),
                                         CertIssuanceSource::GatewayProxy);
         } catch (const std::exception& e) {
-            spdlog::error("[gateway] ProxyRegister: signer threw for agent {}: {}",
-                          info.agent_id(), e.what());
+            no_leaf_reason = yuzu::server::kReenrolNoLeafSignerThrew;
+            spdlog::error("[gateway] ProxyRegister: signer threw for agent {}: {}", safe_agent_id,
+                          e.what());
         } catch (...) {
+            no_leaf_reason = yuzu::server::kReenrolNoLeafSignerThrew;
             // Non-std throw (foreign exception across a plugin/.so boundary, etc.)
             // must not escape the sync handler either (gov #1273 Hermes).
             spdlog::error("[gateway] ProxyRegister: signer threw a non-std exception for agent {}",
-                          info.agent_id());
+                          safe_agent_id);
         }
         if (issued) {
             response->set_issued_certificate(issued->first);
             response->set_issued_ca_chain(issued->second);
-            spdlog::info("[gateway] Issued per-agent client cert for {}", info.agent_id());
+            spdlog::info("[gateway] Issued per-agent client cert for {}", safe_agent_id);
+            // WP01 / D4: see the direct path. After the new leaf exists, never before.
+            if (reenrolled_with_token && agent_identity_hooks_ &&
+                agent_identity_hooks_->supersede_older_leaves) {
+                try {
+                    if (!agent_identity_hooks_->supersede_older_leaves(info.agent_id(),
+                                                                       issued->first))
+                        spdlog::warn("agent {}: older leaves not superseded (see "
+                                     "ca.cert.supersede_failed)",
+                                     safe_agent_id);
+                } catch (...) {
+                    spdlog::error("[gateway] ProxyRegister: superseding older leaves threw for "
+                                  "agent {}",
+                                  safe_agent_id);
+                    if (metrics_)
+                        metrics_->counter("yuzu_server_ca_supersede_failed_total").increment();
+                }
+            }
         } else {
             spdlog::warn("[gateway] ProxyRegister: client-cert signing failed for agent {}",
-                         info.agent_id());
+                         safe_agent_id);
+            if (no_leaf_reason.empty())
+                no_leaf_reason = yuzu::server::kReenrolNoLeafSignerFailed;
         }
+    }
+    // WP01: a single-use token was consumed to re-enrol a live-leaf id but NO leaf was issued: the
+    // token is spent and the old leaf stays. Count it (alert YuzuAgentReenrolTokenNoLeaf).
+    if (reenrolled_with_token && !no_leaf_reason.empty()) {
+        yuzu::server::count_reenrol_token_no_leaf(metrics_, no_leaf_reason);
+        spdlog::warn("[gateway] agent {}: re-enrolment token consumed but no leaf issued ({})", safe_agent_id,
+                     no_leaf_reason);
     }
 
     // Store session_id on the AgentSession so session-aware cleanup works.
@@ -1351,8 +1656,8 @@ gw_enrolled:
         }
     }
 
-    spdlog::info("[gateway] ProxyRegister succeeded: agent={}, session={}", info.agent_id(),
-                 session_id);
+    spdlog::info("[gateway] ProxyRegister succeeded: agent={}, session={}", safe_agent_id,
+                 ::yuzu::log_key_token(session_id));
     return grpc::Status::OK;
 }
 
@@ -1412,6 +1717,27 @@ grpc::Status GatewayUpstreamServiceImpl::BatchHeartbeat(grpc::ServerContext* con
             if (resolution.store_only.contains(hb.session_id()) &&
                 hb.session_id().size() <= kMaxGatewaySessionIdLen)
                 replay_ids.insert(hb.session_id());
+            // #5649: a replica that holds the session LOCALLY but never received its CONNECTED
+            // (the replay reached this replica, the re-announce another) has a session with no
+            // placement and nothing else will tell it so. List it so the gateway replays, which is
+            // safe: a replay of a held session is idempotent (ProxyRegister) and triggers a
+            // re-announce. Convergence is probabilistic, not bounded: each round's CONNECTED lands
+            // on a replica the gateway picks. Not done while the directory read is degraded (the
+            // replay's own renew would refuse and the gateway would retry each round), and a
+            // lost-race session is skipped, as in the other branches of this loop.
+            else if (!store_degraded && !resolution.store_only.contains(hb.session_id()) &&
+                     hb.session_id().size() <= kMaxGatewaySessionIdLen &&
+                     registry_.session_is(agent_id, hb.session_id()) &&
+                     registry_.lacks_local_delivery_path(agent_id)) {
+                bool listed = false;
+                {
+                    std::lock_guard lock(sessions_mu_);
+                    if (!lost_race_sessions_.contains(hb.session_id()))
+                        listed = replay_ids.insert(hb.session_id()).second;
+                }
+                if (listed)
+                    record_directory_desync(metrics_, "batch_heartbeat", "replay_no_delivery_path");
+            }
         } else {
             const auto& sid = hb.session_id();
             if (sid.empty()) {
@@ -1421,6 +1747,12 @@ grpc::Status GatewayUpstreamServiceImpl::BatchHeartbeat(grpc::ServerContext* con
                 // Cannot tell (directory degraded) or refused (ambiguous):
                 // NOT unknown. Listing it would make the gateway re-register
                 // a healthy session — a fleet-wide storm on a Postgres blip.
+            } else if (resolution.agent_mismatch.contains(sid)) {
+                // #6339: refused, and listed so the gateway replays ProxyRegister, but NOT an
+                // unknown session (already counted as session_lookup/agent_mismatch), so it goes
+                // to the replay set and is left out of the renew_leases/unknown_session count.
+                if (sid.size() <= kMaxGatewaySessionIdLen)
+                    replay_ids.insert(sid);
             } else if (sid.size() > kMaxGatewaySessionIdLen) {
                 ++malformed_session_ids; // counted below; never echoed or logged in full
             } else {
@@ -1606,6 +1938,12 @@ grpc::Status GatewayUpstreamServiceImpl::BatchHeartbeat(grpc::ServerContext* con
     // deliberately not sorted); omitted ids are typically reported again when
     // those agents next heartbeat (not guaranteed when a batch carries a very
     // large number of distinct unknown ids). No presence marker by design.
+    // #9214: only the directory-unknown ids are evidence that this server lost its state. The
+    // replay-only ids (a session the directory knows, listed so the gateway replays ProxyRegister
+    // for it) are routine with several upstream servers: counting them would make the gateway
+    // replay every agent each heartbeat round. Counted before the listing cap.
+    response->set_directory_unknown_session_count(
+        static_cast<std::uint32_t>(std::min<std::size_t>(unknown_ids.size(), UINT32_MAX)));
     if (!unknown_ids.empty() || !replay_ids.empty()) {
         const auto total = unknown_ids.size() + replay_ids.size();
         const auto cap = static_cast<std::size_t>(kMaxUnknownSessionIdsPerResponse);
@@ -1661,8 +1999,9 @@ grpc::Status GatewayUpstreamServiceImpl::BatchHeartbeat(grpc::ServerContext* con
     }
 
     response->set_acknowledged_count(acked);
-    spdlog::debug("[gateway] BatchHeartbeat from node '{}': {}/{} acked", request->gateway_node(),
-                  acked, request->heartbeats_size());
+    spdlog::debug("[gateway] BatchHeartbeat from node '{}': {}/{} acked",
+                  onbehalf::sanitize_for_log(request->gateway_node(), 64), acked,
+                  request->heartbeats_size());
     if (metrics_) {
         const bool degraded = store_degraded || presence_batch.failed > 0;
         metrics_
@@ -1687,8 +2026,8 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyInventory(grpc::ServerContext* con
     // handle the agent's ProxyRegister. `received=false` is the agent's retry
     // nack. A degraded read with a local hint still resolves (and ingests);
     // an unknown, ambiguous or unhinted-degraded id is nacked. Only `unknown`
-    // is counted as a desync here: ambiguous and degraded were already counted
-    // by resolve_sessions under their own labels.
+    // is counted as a desync here: ambiguous, agent-mismatch and degraded were already
+    // counted by resolve_sessions under their own labels.
     std::string agent_id;
     {
         const auto resolution = resolve_sessions({request->session_id()});
@@ -1702,6 +2041,11 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyInventory(grpc::ServerContext* con
         } else if (resolution.ambiguous.contains(request->session_id())) {
             spdlog::warn("[gateway] ProxyInventory: session {} is ambiguous in the route "
                          "directory; refusing",
+                         onbehalf::sanitize_for_log(request->session_id(), 64));
+        } else if (resolution.agent_mismatch.contains(request->session_id())) {
+            // Counted as agent_mismatch by resolve_sessions; not an unknown session.
+            spdlog::warn("[gateway] ProxyInventory: session {} names a different agent here than "
+                         "in the route directory; refusing",
                          onbehalf::sanitize_for_log(request->session_id(), 64));
         } else {
             record_directory_desync(metrics_, "proxy_inventory", "unknown_session");
@@ -1721,10 +2065,10 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyInventory(grpc::ServerContext* con
 
     // Generic per-source blob persistence (sync-framework baseline; backs the
     // kInventoryQuery scope source + the inventory eval engine). The TYPED sources
-    // (installed_software / app_perf / device_ci / software_licensing) are persisted
-    // via their own normalized stores + shared seams below — skip them here, or they
+    // (kTypedInventorySources, typed_inventory_sources.hpp) are persisted via their
+    // own normalized stores + shared seams below — skip them here, or they
     // double-store into the generic InventoryStore. That generic store is read on
-    // Infrastructure:Read (query_inventory/get_agent_inventory), so a typed source
+    // Inventory:Read (query_inventory/get_agent_inventory), so a typed source
     // leaking into it bypasses its own securable AND breaks direct/gateway parity
     // (the direct ReportInventory path has no generic loop). is_typed_inventory_source
     // is the single skip-list — a new typed source registers there (ADR-0016 §5).
@@ -1826,7 +2170,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyInventory(grpc::ServerContext* con
                          agent_id);
         }
     }
-    // Typed software_licensing via its shared seam (ADR-0024 Decision 5) —
+    // Typed software_licensing via its shared seam (ADR-3018 Decision 5) —
     // byte-identical to the direct ReportInventory path, independently guarded
     // + isolated.
     if (software_licensing_store_ && software_licensing_store_->is_open()) {
@@ -1866,6 +2210,24 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyInventory(grpc::ServerContext* con
                          agent_id);
         }
     }
+    // Typed fleet certificate inventory via its shared seam (slice-2 PR 2a-2a) — byte-identical
+    // to the direct ReportInventory path; the generic loop above skips the source.
+    if (certificate_inventory_store_ && certificate_inventory_store_->is_open()) {
+        try {
+            ingest_certificate_inventory_report(*certificate_inventory_store_, agent_id, *request,
+                                                *response, metrics_);
+        } catch (const std::exception& ex) {
+            cert_ingest_metric::handle_exception(*request, *response, metrics_);
+            spdlog::warn("[gateway] ProxyInventory: certificate_inventory ingest threw for "
+                         "agent={} — nacked: {}",
+                         agent_id, ex.what());
+        } catch (...) {
+            cert_ingest_metric::handle_exception(*request, *response, metrics_);
+            spdlog::warn("[gateway] ProxyInventory: certificate_inventory ingest threw (unknown) "
+                         "for agent={} — nacked",
+                         agent_id);
+        }
+    }
     response->set_received(true);
     return grpc::Status::OK;
 }
@@ -1879,14 +2241,31 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
     // ADR-1005 enforceable seam — see grpc_on_behalf_enforce.hpp.
     if (auto s = onbehalf::enforce(context); !s.ok()) return s;
 
+    // The identifiers below are asserted by the gateway and are compared and stored as text.
+    // A value with an embedded NUL cannot be stored faithfully (the database sees only its
+    // prefix), so the whole notification is refused here, before any lookup, check, publish or
+    // write. Only the field name is logged: the value is externally supplied.
+    for (const auto& [field, value] :
+         {std::pair<std::string_view, const std::string*>{"agent_id", &request->agent_id()},
+          {"session_id", &request->session_id()},
+          {"cluster_id", &request->cluster_id()},
+          {"stream_home_id", &request->stream_home_id()}}) {
+        if (value->find('\0') != std::string::npos) {
+            spdlog::warn("[gateway] NotifyStreamStatus rejected: {} contains an embedded NUL",
+                         field);
+            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                "identifier contains an embedded NUL");
+        }
+    }
+
     const auto& agent_id = request->agent_id();
     const auto& session_id = request->session_id();
 
     // Verify session. The durable directory is the cross-replica truth. The local
     // map is a fallback for a missing/tombstoned row, a lost-race session (which
-    // never owns a row under its own id) and a degraded read; a CONNECTED never
-    // takes it over a row that names a DIFFERENT session, and on a degraded read
-    // a CONNECTED needs this replica's own registry to hold the session too.
+    // never owns a row under its own id); a CONNECTED never takes it over a row
+    // that names a DIFFERENT session, and on a DEGRADED read a CONNECTED is always
+    // refused (no local fallback, #5685 (ii)). The map is never consulted then.
     const bool is_connected = request->event() == gw::StreamStatusNotification::CONNECTED;
     bool session_in_directory = false;
     bool directory_names_other_session = false;
@@ -1895,29 +2274,25 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
         if (!row) {
             record_route_store_failure(metrics_, "session_lookup", row.error());
             if (is_connected) {
-                bool local_hint = false;
-                {
-                    std::lock_guard lock(sessions_mu_);
-                    auto it = gateway_sessions_.find(session_id);
-                    local_hint = it != gateway_sessions_.end() && it->second == agent_id;
+                // HA WS-5 (#5685 (ii), ADR-2002 7f Update 2026-11-13): a CONNECTED on a
+                // degraded directory read is ALWAYS refused. This replica's own session
+                // map is not evidence of the current placement once a second replica can
+                // supersede the session, and nothing exists to tell a one-replica
+                // deployment from a two-replica one, so there is deliberately no
+                // local-hint branch here. The gateway keeps a refused CONNECTED and sends
+                // it again (#5695), so the cost is a delay, not a loss. Do not
+                // reintroduce an acceptance for "the session this replica holds".
+                if (warn_slot_due("connected_unverified")) {
+                    spdlog::warn(
+                        "[gateway] NotifyStreamStatus: CONNECTED for session {} (agent {}) "
+                        "refused — the directory read degraded; the gateway sends the notice "
+                        "again and it is accepted once the directory reads (logged at most "
+                        "once per 5s; see yuzu_server_gateway_route_desync_total)",
+                        onbehalf::sanitize_for_log(session_id, 64), ::yuzu::log_id_token(agent_id));
                 }
-                // Single replica: that local session was directory-verified at
-                // ProxyRegister, and set_gateway_route still rejects a superseded one.
-                if (!local_hint || !registry_.session_is(agent_id, session_id)) {
-                    if (warn_slot_due("connected_unverified")) {
-                        spdlog::warn(
-                            "[gateway] NotifyStreamStatus: CONNECTED for session {} (agent {}) "
-                            "refused — the directory read degraded and this replica holds no "
-                            "matching local session; the agent recovers by reconnecting (logged "
-                            "at most once per 5s; see yuzu_server_gateway_route_desync_total)",
-                            onbehalf::sanitize_for_log(session_id, 64),
-                            onbehalf::sanitize_for_log(agent_id, 64));
-                    }
-                    record_directory_desync(metrics_, "notify_stream_status",
-                                            "connected_unverified");
-                    response->set_acknowledged(false);
-                    return grpc::Status::OK;
-                }
+                record_directory_desync(metrics_, "notify_stream_status", "connected_unverified");
+                response->set_acknowledged(false);
+                return grpc::Status::OK;
             }
         } else {
             const bool has_sid = row->has_value() && (*row)->session_id.has_value();
@@ -1933,7 +2308,7 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
             if (it == gateway_sessions_.end() || it->second != agent_id) {
                 spdlog::warn("[gateway] NotifyStreamStatus: unknown session {} for agent {}",
                              onbehalf::sanitize_for_log(session_id, 64),
-                             onbehalf::sanitize_for_log(agent_id, 64));
+                             ::yuzu::log_id_token(agent_id));
                 // 4.2a #8: systemic desync visibility for a replica that lost its
                 // gateway_sessions_ map or never saw this session's ProxyRegister.
                 record_directory_desync(metrics_, "notify_stream_status", "unknown_session");
@@ -1947,7 +2322,7 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
             spdlog::warn("[gateway] NotifyStreamStatus: CONNECTED for session {} (agent {}) but "
                          "the directory names a different session — rejecting",
                          onbehalf::sanitize_for_log(session_id, 64),
-                         onbehalf::sanitize_for_log(agent_id, 64));
+                         ::yuzu::log_id_token(agent_id));
             record_directory_desync(metrics_, "notify_stream_status", "stale_connected_session");
             response->set_acknowledged(false);
             return grpc::Status::OK;
@@ -2092,7 +2467,8 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
                         "claims cluster_id '{}', which differs from this agent's already-bound "
                         "cluster affinity — REFUSING as a likely cross-cluster identity claim "
                         "(#4669), not publishing this placement anywhere",
-                        agent_id, session_id, cluster_id);
+                        ::yuzu::log_id_token(agent_id), ::yuzu::log_key_token(session_id),
+                        onbehalf::sanitize_for_log(cluster_id, 64));
                     record_directory_desync(metrics_, "announce_connected",
                                             "cluster_affinity_violation");
                     if (audit_store_ && audit_store_->is_open()) {
@@ -2138,11 +2514,29 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
             spdlog::warn("[gateway] NotifyStreamStatus: CONNECTED for session {} (agent {}) is "
                         "no longer the currently-installed session — rejecting the publish "
                         "rather than clobbering a newer registration's placement",
-                        session_id, agent_id);
+                        ::yuzu::log_key_token(session_id), ::yuzu::log_id_token(agent_id));
             record_directory_desync(metrics_, "notify_stream_status", "stale_connected_session");
             response->set_acknowledged(false);
             return grpc::Status::OK;
         }
+        // HA WS-5 #5685 follow-up: the arrival mirror. This runs on whichever replica receives the
+        // CONNECTED (it need not own the session), and drops plugin lists other sessions of this
+        // agent published: hygiene, since a plugin-absence verdict is confirmed against the
+        // directory row and no longer depends on this write. It runs BEFORE
+        // announce_connected, so a CONNECTED the durable write then refuses has still
+        // cleared them (fail-open only: the agent reads as unknown). It is skipped for a session
+        // recorded as having LOST its register_fresh epoch race: the durable row belongs to a
+        // NEWER session, and this session's id would make `session_id <> $2` delete THAT
+        // session's published list.
+        bool lost_race_session = false;
+        {
+            std::lock_guard lock(sessions_mu_);
+            lost_race_session = lost_race_sessions_.contains(session_id);
+        }
+        if (!lost_race_session)
+            mirror_arrival_to_presence(
+                heartbeat_ingestion_ ? heartbeat_ingestion_->offline_endpoint_store() : nullptr,
+                agent_id, session_id);
         // HA WS-4 4.1: mirror the same CONNECTED fact into the durable,
         // cross-replica routing directory (gateway_route_store.hpp). As of
         // 4.2b Task C the directory IS read for dispatch (fallback-only, on a
@@ -2154,12 +2548,16 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
         // RPC now would split the two (memory says connected, directory does
         // not) and risk a routing black hole for no correctness gain. The
         // reader's `routable` trust predicate, not this write, is the integrity
-        // backstop. #4669: the ONE exception is `cluster_affinity_violation`
-        // below — by this point the #4669 pre-check ABOVE has already refused
-        // the common case, so reaching a violation HERE is only the narrow
-        // race window that comment describes; still counted distinctly, but
-        // `set_gateway_route` has already run by then (that race's accepted
-        // cost — see the pre-check's own comment).
+        // backstop. #4669: the exceptions are `cluster_affinity_violation` and
+        // (#5683) `session_held_by_other_agent`, both fail-closed arms
+        // below. They differ in how they are reached. For the AFFINITY arm the
+        // #4669 pre-check ABOVE has already refused the common case, so
+        // reaching it HERE is only the narrow race window that comment
+        // describes (that race's accepted cost: `set_gateway_route` has already
+        // run by then; see the pre-check's own comment). The pre-check does NOT
+        // look at session ownership, so for `session_held_by_other_agent` the
+        // refused no-row fallback insert is the ORDINARY outcome, not a race:
+        // that arm reverts the placement itself (`unpublish_gateway_route`).
         if (gateway_route_store_) {
             // 4.2a #8: a session recorded in lost_race_sessions_ lost its
             // register_fresh epoch race — the durable row already belongs to
@@ -2177,7 +2575,7 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
             if (skip_announce) {
                 spdlog::debug("[gateway] NotifyStreamStatus CONNECTED: session {} lost its "
                              "register_fresh epoch race — skipping directory announce_connected",
-                             session_id);
+                             ::yuzu::log_key_token(session_id));
             } else if (auto res = gateway_route_store_->announce_connected(
                            agent_id, session_id, cluster_id, request->gateway_node(),
                            kGatewayRouteLeaseTtlSecs, stream_home_id);
@@ -2223,7 +2621,7 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
                     spdlog::debug(
                         "[gateway] NotifyStreamStatus: cluster_affinity_violation revert "
                         "no-op for agent {} session {} — session already superseded",
-                        agent_id, session_id);
+                        ::yuzu::log_id_token(agent_id), ::yuzu::log_key_token(session_id));
                 }
                 if (audit_store_ && audit_store_->is_open()) {
                     AuditEvent ev;
@@ -2244,6 +2642,54 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
                     if (!audit_store_->log(ev))
                         signal_grpc_audit_failed(context);
                 }
+            } else if (res->session_held_by_other_agent) {
+                // #5683: the unique session index refused the fallback INSERT:
+                // another agent's row holds this id. Same shape as the affinity
+                // branch above: set_gateway_route already published the
+                // placement in memory, so revert it, and leave a best-effort
+                // audit row.
+                //
+                // Scope: this arm fires only when the presenting agent has NO
+                // directory row (the fallback insert is what the unique index
+                // refuses). An agent that still has a row, including a
+                // tombstone, is not covered: its CONNECTED lands as
+                // session_mismatch and does not unpublish (the tombstoned-victim
+                // residual recorded in ADR-2002 7f "Still open", #5685 area).
+                spdlog::warn("[gateway] NotifyStreamStatus: CONNECTED for agent {} presents "
+                             "session {} that another agent's route already holds (#5683) — "
+                             "refusing, not publishing this placement",
+                             ::yuzu::log_id_token(agent_id), ::yuzu::log_key_token(session_id));
+                record_directory_desync(metrics_, "announce_connected",
+                                        "session_held_by_other_agent");
+                if (has_local_session && !registry_.unpublish_gateway_route(agent_id, session_id)) {
+                    spdlog::debug("[gateway] NotifyStreamStatus: session_held_by_other_agent "
+                                  "revert no-op for agent {} session {} — session already "
+                                  "superseded",
+                                  ::yuzu::log_id_token(agent_id), ::yuzu::log_key_token(session_id));
+                }
+                if (audit_store_ && audit_store_->is_open()) {
+                    AuditEvent ev;
+                    ev.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count();
+                    ev.principal = "gateway_cluster:" + cluster_id;
+                    ev.principal_role = "gateway";
+                    ev.action = "gateway.session_held_by_other_agent";
+                    ev.target_type = "agent";
+                    ev.target_id = agent_id;
+                    // The presented id may be another agent's LIVE session: never
+                    // written into the audit row.
+                    ev.detail = "detected_at=announce_connected_write";
+                    ev.result = "failure";
+                    if (!audit_store_->log(ev))
+                        signal_grpc_audit_failed(context);
+                }
+                // Refused, so say so: not acknowledged, and return before the
+                // common tail logs "stream CONNECTED" for a stream we just
+                // refused (mirrors the pre-check affinity refusal above). The
+                // sibling cluster_affinity_violation arm is #5977's scope.
+                response->set_acknowledged(false);
+                return grpc::Status::OK;
             } else if (!res->matched) {
                 record_directory_desync(metrics_, "announce_connected", "session_mismatch");
             }
@@ -2296,7 +2742,8 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
                              "not in --gateway-cluster-addr's configured map — commands for this "
                              "agent (and any other agent on this cluster) will be dropped as "
                              "unknown_cluster until it is added",
-                             agent_id, cluster_id);
+                             ::yuzu::log_id_token(agent_id),
+                             onbehalf::sanitize_for_log(cluster_id, 64));
             }
             if (cap_reached_transition) {
                 spdlog::warn("[gateway] unmapped cluster_id tracking reached its cap ({} "
@@ -2314,7 +2761,9 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
         }
         spdlog::info("[gateway] Agent {} stream CONNECTED at gateway node '{}' ({} wire "
                      "capabilit{})",
-                     agent_id, request->gateway_node(), request->wire_capabilities_size(),
+                     ::yuzu::log_id_token(agent_id),
+                     onbehalf::sanitize_for_log(request->gateway_node(), 64),
+                     request->wire_capabilities_size(),
                      request->wire_capabilities_size() == 1 ? "y" : "ies");
         break;
     }
@@ -2455,14 +2904,15 @@ GatewayUpstreamServiceImpl::NotifyStreamStatus(grpc::ServerContext* context,
             gateway_sessions_.erase(session_id);
             lost_race_sessions_.erase(session_id);
         }
-        spdlog::info("[gateway] Agent {} stream DISCONNECTED at gateway node '{}'", agent_id,
-                     request->gateway_node());
+        spdlog::info("[gateway] Agent {} stream DISCONNECTED at gateway node '{}'",
+                     ::yuzu::log_id_token(agent_id),
+                     onbehalf::sanitize_for_log(request->gateway_node(), 64));
         break;
     }
 
     default:
         spdlog::warn("[gateway] NotifyStreamStatus: unknown event {} for agent {}",
-                     static_cast<int>(request->event()), agent_id);
+                     static_cast<int>(request->event()), ::yuzu::log_id_token(agent_id));
         response->set_acknowledged(false);
         return grpc::Status::OK;
     }
@@ -2495,7 +2945,7 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
     if (!registry_.get_session(agent_id)) {
         spdlog::debug("[gateway] ForwardGuardianMessage: agent {} not in registry "
                       "(accepting anyway — best-effort)",
-                      agent_id);
+                      ::yuzu::log_id_token(agent_id));
     }
 
     const auto& resp = request->response();
@@ -2507,7 +2957,8 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
         // the RPC). A solicited reply reaching this path is a gateway routing bug.
         spdlog::warn("[gateway] ForwardGuardianMessage: not an unsolicited guardian event "
                      "(plugin='{}', command_id='{}') from agent {} — dropping",
-                     resp.plugin(), resp.command_id(), agent_id);
+                     ::yuzu::log_id_token(resp.plugin()), ::yuzu::log_id_token(resp.command_id()),
+                     ::yuzu::log_id_token(agent_id));
         response->set_acknowledged(true);
         return grpc::Status::OK;
     }
@@ -2519,7 +2970,7 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
     } else {
         spdlog::warn("[gateway] ForwardGuardianMessage: no guaranteed-state store wired — "
                      "dropping event from agent {}",
-                     agent_id);
+                     ::yuzu::log_id_token(agent_id));
     }
 
     response->set_acknowledged(true);

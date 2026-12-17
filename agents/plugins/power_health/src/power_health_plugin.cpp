@@ -41,8 +41,9 @@
  * PowerGetActiveScheme/PowerSetActiveScheme and PDH's PdhCollectQueryData
  * are the calls with real-world hang potential (a stuck driver, a slow WMI-
  * backed provider under the hood of a PDH counter), so each is wrapped in
- * bounded_call_tracked() below — GetSystemPowerStatus/CallNtPowerInformation
- * are fast, bounded-by-construction syscalls and are called directly.
+ * bounded_call_tracked() below — the battery syscalls (GetSystemPowerStatus/
+ * CallNtPowerInformation, in agent core) are fast, bounded-by-construction and
+ * are called directly.
  * bounded_call_tracked() additionally maintains g_outstanding_calls, a
  * plugin-local RAII-guarded counter bracketing each CALLING thread's wait
  * (not the detached thread's own work — see the guard's doc comment for why)
@@ -53,7 +54,9 @@
  * Output is pipe-delimited, one record per line via write_output():
  *   key|field1|field2|...
  *
- * Platform implementations:
+ * Platform implementations. The battery read of every OS lives in agent core
+ * (agents/core/src/battery_read.cpp, yuzu::agent::read_battery), which the
+ * device load check shares; this plugin formats its rows and statuses.
  *   Windows: GetSystemPowerStatus/CallNtPowerInformation (battery), PDH
  *            (thermal), PowrProf (power_plan/set_power_plan) — no WMI, no
  *            powercfg or any subprocess, no COM/CoInitialize* anywhere.
@@ -66,6 +69,7 @@
  *            venue in this run. power_plan is PLANNED, not implemented.
  */
 
+#include <yuzu/agent/battery_read.hpp>
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (plg-H1 precedent)
 
@@ -116,13 +120,12 @@
 // build fails loudly on an undeclared identifier, which is the outcome we want.
 
 #elif defined(__APPLE__)
-// Battery/thermal come from power_health_macos.mm's Objective-C++ boundary
-// (declared below) — no OS headers needed directly in this TU.
+// Thermal comes from power_health_macos.mm's Objective-C++ boundary (declared in
+// power_health_parsers.hpp) — no OS headers needed directly in this TU.
 #else
 #include <dirent.h>
 
 #include <fstream>
-#include <sstream>
 #endif
 
 #ifndef _WIN32
@@ -239,81 +242,28 @@ auto bounded_call_tracked_ex(Fn fn) -> yuzu::shared::BoundedCallResult<Fn> {
 
 // ─────────────────────────────────────────────────────────── battery ──────
 
-#ifdef _WIN32
+// The OS read is agent core's (yuzu::agent::read_battery); this plugin owns the statuses and the wire rows. It
+// does not consult BatteryRead::complete: a partly read set of sources is reported as the sources that were read.
 int do_battery(yuzu::CommandContext& ctx) {
-    SYSTEM_POWER_STATUS sps{};
-    const bool sps_ok = GetSystemPowerStatus(&sps) != 0;
-    if (!sps_ok) {
+    const auto read = yuzu::agent::read_battery();
+    if (!read.ok) { // macOS never fails the read
+#ifdef _WIN32
         ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
                                "GetSystemPowerStatus failed");
-        ctx.write_output(yuzu::power_health::format_battery_row({}));
-        return 0;
-    }
-
-    // CallNtPowerInformation(SystemBatteryState) is a fast, direct syscall
-    // (no PowrProf/PDH-style external provider behind it) — no bounded_call
-    // wrapping needed, per this file's header comment.
-    SYSTEM_BATTERY_STATE nt{};
-    const bool nt_ok = CallNtPowerInformation(SystemBatteryState, nullptr, 0, &nt, sizeof(nt)) == 0;
-
-    yuzu::power_health::WindowsBatteryRaw raw;
-    raw.ac_line_status = sps.ACLineStatus;
-    raw.battery_flag = sps.BatteryFlag;
-    raw.battery_life_percent = sps.BatteryLifePercent;
-    raw.battery_life_time = sps.BatteryLifeTime == 0xFFFFFFFFu ? -1 : static_cast<int32_t>(sps.BatteryLifeTime);
-    raw.nt_info_valid = nt_ok;
-    raw.nt_battery_present = nt_ok && nt.BatteryPresent != 0;
-    raw.nt_charging = nt_ok && nt.Charging != 0;
-    raw.nt_discharging = nt_ok && nt.Discharging != 0;
-
-    ctx.write_output(yuzu::power_health::format_battery_row(yuzu::power_health::classify_windows_battery(raw)));
-    return 0;
-}
-#elif defined(__APPLE__)
-int do_battery(yuzu::CommandContext& ctx) {
-    const auto sources = yuzu::power_health::macos_native::query_battery_sources();
-    if (sources.empty()) {
-        // Honest "no power source enumerated at all" — never fabricated.
-        ctx.write_output(yuzu::power_health::format_battery_row({}));
-        return 0;
-    }
-    for (const auto& v : sources)
-        ctx.write_output(yuzu::power_health::format_battery_row(yuzu::power_health::interpret_iops_source(v)));
-    return 0;
-}
 #else
-int do_battery(yuzu::CommandContext& ctx) {
-    DIR* raw_dir = opendir("/sys/class/power_supply");
-    if (!raw_dir) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                                "/sys/class/power_supply not readable");
+#endif
+    }
+    if (read.rows.empty()) {
+        // Honest "no power source / no Battery-type supply enumerated at all" — never fabricated.
         ctx.write_output(yuzu::power_health::format_battery_row({}));
         return 0;
     }
-    const DirHandle dir{raw_dir}; // ownership taken only after a successful open
-
-    bool any_battery_row = false;
-    struct dirent* entry = nullptr;
-    while ((entry = readdir(dir.get())) != nullptr) {
-        const std::string name = entry->d_name;
-        if (name == "." || name == "..")
-            continue;
-        std::ifstream uevent("/sys/class/power_supply/" + name + "/uevent");
-        if (!uevent)
-            continue;
-        std::ostringstream contents;
-        contents << uevent.rdbuf();
-        if (auto row = yuzu::power_health::parse_linux_power_supply_uevent(contents.str())) {
-            any_battery_row = true;
-            ctx.write_output(yuzu::power_health::format_battery_row(*row));
-        }
-    }
-
-    if (!any_battery_row)
-        ctx.write_output(yuzu::power_health::format_battery_row({})); // no Battery-type supply found
+    for (const auto& row : read.rows)
+        ctx.write_output(yuzu::power_health::format_battery_row(row));
     return 0;
 }
-#endif
 
 // ──────────────────────────────────────────────────────────── thermal ─────
 

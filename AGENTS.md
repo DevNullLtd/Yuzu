@@ -21,7 +21,7 @@ agent** (ADR-0006), and a compiler-stable plugin ABI.
 ## Target architecture
 
 Operators (agentic AI · browser · REST API · automation) → **Yuzu Server** (REST API v1, HTMX
-dashboard — server-rendered and **dark-theme-only**, Instruction Engine, Policy Engine, Response /
+dashboard — server-rendered, **token-themed** (Slate dark by default; Navy, Jade and three light schemes via `html[data-theme]`), Instruction Engine, Policy Engine, Response /
 Scope / RBAC / Audit, Scheduler, `/metrics`, Management Groups) → gRPC/Protobuf/mTLS bidirectional
 streaming → **Yuzu Agent** per endpoint (Plugin Host over a **stable C ABI**, Trigger Engine, SQLite
 KV, hash-verified content distribution, user interaction on Windows, per-plugin metrics).
@@ -48,7 +48,7 @@ Context is the scarce resource. Keep this thread lean; spend file-reading budget
 - **Summarise and hand off proactively** — record files touched, facts learned, open questions, next
   command; then continue or spawn a fresh agent.
 - **For code changes:** owning module → its tests → smallest coherent patch → targeted suite
-  (`meson test -C build-<os> --suite <agent|server|tar>`) before the broad one.
+  (`meson test -C build-<os> --suite <agent|server|echo>`) before the broad one.
 
 ## Agent team & governance
 
@@ -90,9 +90,11 @@ with `git show origin/dev:<path>`, never a working-tree `ls`.
 One row per concern — catastrophic-if-violated invariants, routed doc, loading agents. Split across
 four files solely for the per-file ceiling: the first holds platform/product/data/observability
 concerns, the second auth, access-control, and request-admission chokepoints, the third the
-read-only security-posture plugin rows and the gateway-upstream peer-authorization row, the fourth
-Forensics / per-user-software-data concerns (the third and fourth are the Wave 8 and Wave 10
-splits). Same authority as this file.
+read-only security-posture plugin rows, the gateway rows (upstream peer authorization, origin
+trust, mgmt-plane peer authorization), the mutating `registry` rows, the same-site write-gate row,
+the registered-CRL-source row and the approval read-tier row, the fourth Forensics /
+per-user-software-data concerns (the third and fourth are the Wave 8 and Wave 10 splits). Same
+authority as this file.
 
 **OPEN AND READ ALL FOUR FILES — they are not auto-loaded on this leg:**
 
@@ -159,7 +161,7 @@ Provisioning a native runner: `deploy/windows/README.md`.
 Every test target carries a `suite:` label so `--suite` filters directly:
 
 ```bash
-meson test -C build-linux --suite <server|agent|tar> --print-errorlogs   # omit --suite for everything
+meson test -C build-linux --suite <server|agent|echo> --print-errorlogs   # omit --suite for everything
 ```
 
 Tests need `-Dbuild_tests=true`. Catch2 tag filtering and the per-component symlinks are in
@@ -216,7 +218,7 @@ Per-package rationale — OpenSSL required on every platform including Windows, 
 
 ## CI architecture
 
-Three tiers: Tier 1 PR fast-path (`ci.yml`, <10 min), Tier 2 push to dev/main (full matrix), Tier 3
+Three tiers: Tier 1 PR fast-path (`ci.yml`, <10 min), Tier 2 push to main (full matrix) / dev (debug legs; release legs run daily via `release-legs-daily.yml`), Tier 3
 nightly (sanitizers + coverage; failure auto-opens `nightly-broken` and **no merge to main while it
 is open**). `workflow_dispatch`/cron fire only once the workflow file is on `main`. Full reference:
 `docs/ci-architecture.md`; `build-ci` owns the matrix, `cross-platform` the Windows/macOS specifics.
@@ -258,11 +260,11 @@ Full contract: **`docs/testing/unit-test-conventions.md`**. The rules most often
 ## Product UI and plugin scope
 
 **`frontend-design` is marketing-only.** Its varied light/dark aesthetic fits a standalone pitch
-surface, not the **dark-theme-only** product. Use it on the Cedar & Vale deck
+surface, not the **token-themed** product. Use it on the Cedar & Vale deck
 (`deploy/docker/cedar-vale/app/`) and future marketing pages. **Never on product UI** —
 `server/core/src/*_ui.cpp`, `server/core/static/*`, including in-product fleet viz (`viz_*_ui.cpp`,
 `yuzu-viz*.js` — product despite the name). Product UI stays HTMX-first, server-rendered,
-dark-theme-only.
+token-themed (colours come from the `--mds-*` tokens in `yuzu.css`, never hard-coded per page). The former dark-theme-only rule was retired by owner ruling on 2026-10-15 (six schemes: three dark, three light).
 
 **No htmx `hx-on`.** Dashboard CSP is `script-src 'self' 'unsafe-inline'` (no `unsafe-eval`); htmx
 compiles `hx-on:*` with `new Function()`, which CSP **blocks at runtime — the handler silently does

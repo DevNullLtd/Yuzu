@@ -26,8 +26,10 @@
 #include "agent.grpc.pb.h"
 #include "guaranteed_state.pb.h"
 #include "guardian_arm_heartbeat.hpp" // GuardianArmStats complete type (rung 9c PR-3)
+#include "guardian_boot_epoch.hpp"    // claim_guardian_boot_epoch, kGuardianBootEpochKey (UP-14)
 #include "guardian_legacy_sink_executor.hpp" // LegacySendOutcome (EventSink's return type, #4783)
 
+#include "fake_journal_store.hpp"
 #include "test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -36,9 +38,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <system_error>
@@ -297,6 +301,38 @@ TEST_CASE("full_sync clears the prior rule set but PRESERVES a persisted baselin
     CHECK_FALSE(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r1"));
 }
 
+TEST_CASE("full_sync PRESERVES the persisted boot-epoch claim (meta:boot_epoch)",
+          "[guardian][engine][full_sync][emit_seq]") {
+    // UP-14: the epoch lives in the engine's own namespace beside the rule: keys. full_sync's
+    // sweep is rule-prefix scoped; a sweep that took it would reset every later boot's floor
+    // to the wall-clock term alone, which a backward clock step can then undercut.
+    GuardianFixture f;
+    const auto claim = yuzu::agent::claim_guardian_boot_epoch(f.kv.get(), 1'790'000'000);
+    REQUIRE(claim.boot_epoch != 0);
+    // Same namespace as the rule: keys, which is the premise of this test.
+    REQUIRE(GuardianEngine::kv_namespace() == yuzu::agent::kGuardianBootEpochNamespace);
+    const std::string expected = std::to_string(claim.boot_epoch);
+    const auto epoch_row = [&] {
+        return f.kv->get_entry(yuzu::agent::kGuardianBootEpochNamespace,
+                               yuzu::agent::kGuardianBootEpochKey);
+    };
+    REQUIRE(epoch_row().has_value());
+    REQUIRE(epoch_row()->has_value());
+    REQUIRE(**epoch_row() == expected);
+
+    f.engine->apply_rules(
+        GuardianFixture::make_push({GuardianFixture::make_rule("r1", "r1")}, /*full_sync=*/true));
+    REQUIRE(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r1"));
+    f.engine->apply_rules(GuardianFixture::make_push({GuardianFixture::make_rule("other", "other")},
+                                                     /*full_sync=*/true));
+    // The sweep did run (r1 is gone) ...
+    CHECK_FALSE(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r1"));
+    // ... and left the epoch row alone, byte for byte.
+    REQUIRE(epoch_row().has_value());
+    REQUIRE(epoch_row()->has_value());
+    CHECK(**epoch_row() == expected);
+}
+
 TEST_CASE("a full_sync that DOES re-arm the baselined rule seeds it from the persisted "
           "record, not from current disk content",
           "[guardian][engine][baseline][full_sync]") {
@@ -408,6 +444,105 @@ TEST_CASE("persist writes normally over a malformed existing record (self-heals)
     CHECK(*seeded == hash);
 }
 
+// ── failed re-check read (#9077) ────────────────────────────────────────────
+//
+// When the persist-side re-read of the record FAILS (a KV read error, not absence), the write is
+// refused: the seed read and the re-check both failing is exactly the case the overwrite guard
+// exists for. The outcome must be "failed" (the Spark persister keeps a Failed capture staged and
+// retries; a "refused" would be erased). FakeJournalStore fails ONE key's read while set() keeps
+// working, which no KvStore seam can do.
+
+namespace {
+void fail_baseline_reads(yuzu::test::FakeJournalStore& store, bool& armed) {
+    store.on_get_entry = [&armed](std::string_view, std::string_view key)
+        -> std::optional<yuzu::test::FakeJournalStore::ReadResult> {
+        if (armed && key == "baseline:r1")
+            return std::unexpected(yuzu::agent::KvStoreError{"injected read failure"});
+        return std::nullopt;
+    };
+}
+
+std::string good_record(const std::string& fp, const std::string& hash) {
+    nlohmann::json j;
+    j["schema"] = 1;
+    j["fingerprint"] = fp;
+    j["hash"] = hash;
+    return j.dump();
+}
+} // namespace
+
+TEST_CASE("persist keeps a good record when its re-check read fails (#9077)",
+          "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    const std::string good(64, 'a');
+    const std::string drifted(64, 'b');
+    REQUIRE(store.set(GuardianEngine::kv_namespace(), "baseline:r1", good_record(fp, good)));
+    bool fault = true;
+    fail_baseline_reads(store, fault);
+
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, drifted) ==
+          "failed");
+
+    fault = false;
+    auto seeded = yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp);
+    REQUIRE(seeded.has_value());
+    CHECK(*seeded == good); // NOT overwritten with the drifted capture
+}
+
+TEST_CASE("persist defers, not drops, an absent record's capture on a failed re-check read (#9077)",
+          "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    const std::string hash(64, 'c');
+    bool fault = true;
+    fail_baseline_reads(store, fault);
+
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, hash) ==
+          "failed");
+    fault = false;
+    CHECK_FALSE(yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp).has_value());
+
+    // Once the store reads again the same capture is written: deferred, never lost.
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, hash) ==
+          "written");
+    auto seeded = yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp);
+    REQUIRE(seeded.has_value());
+    CHECK(*seeded == hash);
+}
+
+TEST_CASE("a failed seed read and a failed re-check read leave the good baseline intact (#9077)",
+          "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    const std::string good(64, 'a');
+    const std::string drifted(64, 'b');
+    REQUIRE(store.set(GuardianEngine::kv_namespace(), "baseline:r1", good_record(fp, good)));
+    bool fault = true;
+    fail_baseline_reads(store, fault);
+
+    // The issue's correlated case: arm-time seed fails (arms fresh), then the persist re-check fails.
+    CHECK_FALSE(yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp).has_value());
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, drifted) ==
+          "failed");
+
+    fault = false; // a later re-arm seeds from the intact record, so the drift still reports
+    auto seeded = yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp);
+    REQUIRE(seeded.has_value());
+    CHECK(*seeded == good);
+}
+
+TEST_CASE("persist outcome names: written, refused (#9077)", "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp,
+                                                                  std::string(64, 'a')) ==
+          "written");
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp,
+                                                                  std::string(64, 'b')) ==
+          "refused");
+}
+
 // ── schema-version mismatch (Gate 3 quality-engineer follow-up) ────────────
 //
 // Pins the exact scenario the 7451b67df fingerprint/schema-version-separation
@@ -476,6 +611,42 @@ TEST_CASE("GuardianEngine: start_local on fresh KV reports zero rules",
     CHECK(f.engine->policy_generation() == 0);
 }
 
+TEST_CASE("GuardianEngine: a stored policy generation loads only as a whole unsigned decimal",
+          "[guardian][engine][start][generation]") {
+    // A value that is not a whole in-range unsigned decimal is treated as absent (0); "007"
+    // is accepted as 7, matching parse_guardian_decimal's behaviour for the boot epoch. The KV
+    // read returns a C string, so a stored "5\0" reads back as "5": only a value that begins
+    // with NUL (an empty read) can be pinned through the store.
+    // The embedded-NUL cases are covered by the direct parse_guardian_decimal test in
+    // test_guardian_boot_epoch.cpp.
+    struct Case {
+        std::string_view stored;
+        std::uint64_t expected;
+    };
+    const Case cases[] = {
+        {"5", 5},
+        {"007", 7},
+        {"18446744073709551615", 18446744073709551615ULL},
+        {"5abc", 0},
+        {"", 0},
+        {"+5", 0},
+        {"-5", 0},
+        {" 5", 0},
+        {"5 ", 0},
+        {"18446744073709551616", 0},
+        {std::string_view("\0", 1), 0},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.stored);
+        GuardianFixture f;
+        REQUIRE(f.kv->set(GuardianEngine::kv_namespace(), "meta:policy_generation",
+                          std::string(c.stored)));
+        GuardianEngine reloaded(f.kv.get(), "agent-test");
+        REQUIRE(reloaded.start_local().has_value());
+        CHECK(reloaded.policy_generation() == c.expected);
+    }
+}
+
 TEST_CASE("GuardianEngine: apply_rules persists rules and bumps generation",
           "[guardian][engine][apply]") {
     GuardianFixture f;
@@ -523,6 +694,114 @@ TEST_CASE("GuardianEngine: full_sync replaces the prior rule set",
     CHECK(f.engine->policy_generation() == 99);
     CHECK_FALSE(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r-1"));
     CHECK(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r-99"));
+}
+
+// #5611: a full_sync labelled below the held generation is refused whole, before any teardown.
+TEST_CASE("GuardianEngine: a full_sync below the held generation is refused and changes nothing",
+          "[guardian][engine][apply][full_sync][generation]") {
+    GuardianFixture f;
+    {
+        gpb::GuaranteedStatePush p;
+        p.set_full_sync(true);
+        p.set_policy_generation(5);
+        *p.add_rules() = GuardianFixture::make_rule("r-held", "held");
+        REQUIRE(f.engine->apply_rules(p).has_value());
+    }
+    REQUIRE(f.engine->policy_generation() == 5);
+    REQUIRE(f.engine->rule_count() == 1);
+    REQUIRE(f.engine->lower_generation_refusals() == 0);
+
+    // Older label, DIFFERENT content: applying it would replace the rule set with older
+    // content while the agent keeps reporting generation 5.
+    gpb::GuaranteedStatePush older;
+    older.set_full_sync(true);
+    older.set_policy_generation(4);
+    *older.add_rules() = GuardianFixture::make_rule("r-old", "older");
+    auto refused = f.engine->apply_rules(older);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("below the held generation") != std::string::npos);
+    CHECK(f.engine->lower_generation_refusals() == 1);
+    CHECK(f.engine->policy_generation() == 5);
+    CHECK(f.engine->rule_count() == 1);
+    CHECK(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r-held"));
+    CHECK_FALSE(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r-old"));
+
+    // An unlabelled (generation 0) full_sync is below 5 as well.
+    gpb::GuaranteedStatePush unlabelled;
+    unlabelled.set_full_sync(true);
+    *unlabelled.add_rules() = GuardianFixture::make_rule("r-zero", "zero");
+    REQUIRE_FALSE(f.engine->apply_rules(unlabelled).has_value());
+    CHECK(f.engine->lower_generation_refusals() == 2);
+    CHECK(f.engine->rule_count() == 1);
+}
+
+TEST_CASE("GuardianEngine: a malformed stored generation leaves the stale-full_sync window open",
+          "[guardian][engine][apply][full_sync][generation]") {
+    GuardianFixture f;
+    REQUIRE(f.kv->set(GuardianEngine::kv_namespace(), "meta:policy_generation", "5abc"));
+    GuardianEngine reloaded(f.kv.get(), "agent-test");
+    REQUIRE(reloaded.start_local().has_value());
+    REQUIRE(reloaded.policy_generation() == 0);
+
+    // Treated as absent: a full_sync at generation 3 is accepted, not refused as below 5.
+    gpb::GuaranteedStatePush p;
+    p.set_full_sync(true);
+    p.set_policy_generation(3);
+    *p.add_rules() = GuardianFixture::make_rule("r-3", "three");
+    REQUIRE(reloaded.apply_rules(p).has_value());
+    CHECK(reloaded.policy_generation() == 3);
+    CHECK(reloaded.lower_generation_refusals() == 0);
+}
+
+TEST_CASE("GuardianEngine: a full_sync at the held generation is still applied, a higher one too",
+          "[guardian][engine][apply][full_sync][generation]") {
+    GuardianFixture f;
+    {
+        gpb::GuaranteedStatePush p;
+        p.set_full_sync(true);
+        p.set_policy_generation(5);
+        *p.add_rules() = GuardianFixture::make_rule("r-a", "a");
+        REQUIRE(f.engine->apply_rules(p).has_value());
+    }
+    // Equal generation: the #5513 boot catch-up is a same-generation full_sync.
+    {
+        gpb::GuaranteedStatePush p;
+        p.set_full_sync(true);
+        p.set_policy_generation(5);
+        *p.add_rules() = GuardianFixture::make_rule("r-b", "b");
+        REQUIRE(f.engine->apply_rules(p).has_value());
+    }
+    CHECK(f.engine->policy_generation() == 5);
+    CHECK(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r-b"));
+    CHECK_FALSE(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r-a"));
+    {
+        gpb::GuaranteedStatePush p;
+        p.set_full_sync(true);
+        p.set_policy_generation(6);
+        *p.add_rules() = GuardianFixture::make_rule("r-c", "c");
+        REQUIRE(f.engine->apply_rules(p).has_value());
+    }
+    CHECK(f.engine->policy_generation() == 6);
+    CHECK(f.engine->lower_generation_refusals() == 0);
+}
+
+TEST_CASE("GuardianEngine: a delta push below the held generation is not covered by the refusal",
+          "[guardian][engine][apply][delta][generation]") {
+    GuardianFixture f;
+    {
+        gpb::GuaranteedStatePush p;
+        p.set_full_sync(true);
+        p.set_policy_generation(5);
+        *p.add_rules() = GuardianFixture::make_rule("r-a", "a");
+        REQUIRE(f.engine->apply_rules(p).has_value());
+    }
+    gpb::GuaranteedStatePush delta;
+    delta.set_full_sync(false);
+    delta.set_policy_generation(3);
+    *delta.add_rules() = GuardianFixture::make_rule("r-delta", "delta");
+    CHECK(f.engine->apply_rules(delta).has_value());
+    CHECK(f.engine->lower_generation_refusals() == 0);
+    CHECK(f.engine->policy_generation() == 5);  // the generation only ever advances
 }
 
 TEST_CASE("GuardianEngine: delta merge keeps prior rules and updates overlap",
@@ -741,7 +1020,7 @@ TEST_CASE("GuardianEngine: a rejected push does not latch the ack ledger against
           "[guardian][engine][apply][validation]") {
     // The #4665 pre-validation pass deliberately does NOT call
     // ack_ledger_->latch_failure() on rejection (it runs before
-    // begin_application(), so there is no current application to latch a
+    // begin_*_application(), so there is no current application to latch a
     // failure against). This proves that choice leaves nothing "stuck" -
     // a rejected push followed by a genuinely valid push at a higher
     // generation must apply and advance normally.
@@ -1259,7 +1538,7 @@ TEST_CASE("GuardianEngine: stop() is sticky - a later start_local() does not res
 
 // ---------------------------------------------------------------------------
 // rung 9c PR-3, Check A (~/.claude/plans/spark-rung9c-pr3-telemetry-KICKOFF-v2.md):
-// GuardianEngine::apply_rules() calls GuardianArmAckLedger::begin_application()
+// GuardianEngine::apply_rules() calls GuardianArmAckLedger::begin_*_application()
 // UNCONDITIONALLY, regardless of prefer_spark_ - so a naive arm_stats() gated
 // only on "is there a current application" would read every default
 // (prefer_spark_=false) agent as a live, empty {pending:0, failed:0} snapshot,
@@ -1275,7 +1554,7 @@ TEST_CASE("GuardianEngine::arm_stats(): default prefer_spark_=false stays "
     // BEFORE any push: no current application at all.
     CHECK_FALSE(f.engine->arm_stats().has_value());
 
-    // A real push runs apply_rules(), which calls begin_application()
+    // A real push runs apply_rules(), which calls begin_*_application()
     // unconditionally - the exact trap Check A names. If arm_stats() were
     // gated on "current application exists" alone, this would now read
     // present {0, 0} instead of nullopt.
@@ -1627,6 +1906,37 @@ TEST_CASE("GuardianEngine #5513: a second restart while unresolved re-derives th
     }
 }
 
+TEST_CASE("GuardianEngine #5513: an unresolved boot re-arm does not weaken the lower-generation "
+          "refusal, and the report stays 0",
+          "[guardian][engine][boot_rearm][generation]") {
+    // While a boot re-arm is unresolved the agent REPORTS generation 0, but the refusal of a
+    // full_sync below the held generation compares against the real held generation (the
+    // persisted kG), not the reported 0. A full_sync labelled kG - 1 must therefore still be
+    // refused whole, and the refusal must not clear the unresolved state or move the report.
+    constexpr std::uint64_t kG = 6;
+    yuzu::test::TempDbFile db{unique_kv_path()};
+    seed_persisted_generation(db.path, kG, two_registry_rules());
+
+    BootedEngine b{db.path};
+    b.start(exhaust_on("r1"));
+    REQUIRE(b.engine->boot_rearm_unresolved());
+    REQUIRE(b.engine->policy_generation() == 0);
+    REQUIRE(b.engine->rule_count() == 2);
+    REQUIRE(b.engine->lower_generation_refusals() == 0);
+
+    auto refused = b.engine->apply_rules(
+        push_at(kG - 1, {GuardianFixture::make_registry_rule("r3", "audit")}, /*full_sync=*/true));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(b.engine->lower_generation_refusals() == 1);
+    CHECK(b.engine->rule_count() == 2); // nothing was torn down or replaced
+    CHECK(b.engine->boot_rearm_unresolved());
+    CHECK(b.engine->policy_generation() == 0);
+    const auto report = b.engine->generation_report();
+    CHECK(report.reported == 0);
+    CHECK(report.boot_rearm_unresolved);
+    CHECK(b.engine->get_status().policy_generation() == kG);
+}
+
 TEST_CASE("GuardianEngine #5513: generation 0 and a never-pushed boot never confuse the "
           "report",
           "[guardian][engine][boot_rearm]") {
@@ -1766,4 +2076,74 @@ TEST_CASE("GuardianEngine #5513: a non-std::exception throw at boot is contained
     // reached after r2 threw), which holds on every host.
     if (const auto armed = b.engine->armed_guard_count(); armed != 0)
         CHECK(armed == 2);
+}
+
+// #5718 A3.9. The legacy path (prefer_spark=false, the production default) ignores emit_verdicts.
+//
+// Legacy File and Registry guards do not arm off Windows. The Linux legacy Service guard (systemd)
+// does arm and re-emits drift, but never emits guard.compliant (systemd_decide_emit returns
+// CompliantSilent). Legacy re-emission of a compliant verdict is Windows-only and is a code-read
+// claim, not measured here.
+//
+// So this case does not claim to observe a re-emitted verdict. What it pins is the structure the
+// flag must not change: a delta push re-arms the rule (the legacy arm withdraws and rebuilds on
+// ANY push), observed through the config-build step that runs on every OS (the persisted baseline
+// seed is read again at each arm, so a baseline changed between the pushes shows in
+// last_file_expected_hash_for_test). The flagged and the unflagged delta must leave identical
+// observables, and the flagged one must log `marked=0, path=legacy` with no mark.
+TEST_CASE("GuardianEngine #5718: on the legacy path a flagged delta re-arms exactly as an unflagged "
+          "one, marks nothing and logs path=legacy",
+          "[guardian][engine][baseline][5718]") {
+    const std::string first(64, 'a');
+    const std::string second(64, 'b');
+    const auto run = [&](bool flagged) {
+        GuardianFixture f;
+        REQUIRE_FALSE(f.engine->prefer_spark()); // the premise: the legacy path
+        const auto write_baseline = [&f](const std::string& hash) {
+            nlohmann::json j;
+            j["schema"] = 1;
+            j["fingerprint"] = "file-hash-equals|/tmp/x";
+            j["hash"] = hash;
+            REQUIRE(f.kv->set(GuardianEngine::kv_namespace(), "baseline:r1", j.dump()));
+        };
+        write_baseline(first);
+        {
+            gpb::GuaranteedStatePush p = GuardianFixture::make_push(
+                {GuardianFixture::make_file_hash_rule("r1", "/tmp/x")}, /*full_sync=*/true);
+            auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(*f.engine, p.SerializeAsString());
+            REQUIRE(dr.exit_code == 0);
+        }
+        REQUIRE(f.engine->last_file_expected_hash_for_test() == first); // armed once, seeded
+        REQUIRE(f.engine->census_resync_line_count_for_test() == 0);
+        write_baseline(second); // only a re-arm can read this
+
+        gpb::GuaranteedStatePush p = GuardianFixture::make_push(
+            {GuardianFixture::make_file_hash_rule("r1", "/tmp/x")}, /*full_sync=*/false);
+        p.set_emit_verdicts(flagged);
+        auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(*f.engine, p.SerializeAsString());
+        REQUIRE(dr.exit_code == 0);
+        struct Seen {
+            std::string seed;
+            std::size_t marked;
+            std::uint64_t lines;
+            std::string line;
+            std::size_t rules;
+        };
+        return Seen{f.engine->last_file_expected_hash_for_test(),
+                    f.engine->last_verdict_resync_marked_for_test(),
+                    f.engine->census_resync_line_count_for_test(),
+                    f.engine->last_census_resync_line_for_test(), f.engine->rule_count()};
+    };
+
+    const auto flagged = run(true);
+    const auto unflagged = run(false);
+    CHECK(flagged.seed == second);   // the legacy arm ran again and re-read the seed
+    CHECK(unflagged.seed == second); // identical to the unflagged push
+    CHECK(flagged.rules == unflagged.rules);
+    CHECK(flagged.marked == 0);
+    CHECK(flagged.lines == 1);
+    CHECK(flagged.line == "Guardian: census resync requested (marked=0, full_sync=false, path=legacy)");
+    CHECK(unflagged.marked == 0);
+    CHECK(unflagged.lines == 0);
+    CHECK(unflagged.line.empty());
 }

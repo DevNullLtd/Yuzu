@@ -126,6 +126,13 @@ used as-is — they aren't renames, so they create no split-brain.
      state); it drives the server-side compliance census (`guardian_agent_rule_status`):
      `guard.compliant` and `drift.remediated` set compliant, `drift.detected` sets
      drifted, and `remediation.failed`, `guard.unhealthy` and `guard.errored` set errored.
+     Which of two events becomes a census row's verdict is decided by the server's census
+     ordering, not by arrival (the flagged recoveries apply by arrival: a re-base of a stale
+     pair clock, and an unpaired event once the clock is stale; a paired event over a row that holds no
+     pair applies whatever the unpaired verdict's key or arrival, flagged): the agent's `(boot_epoch, emit_seq)` pair between two events
+     that both carry one, the agent stamp (limited to receipt plus 300 s) and then ingest
+     order between two that do not; see `docs/yuzu-guardian-design-v1.1.md` section 7.1 and
+     the Guaranteed State guide.
    - The agent reports **observation-only** fields (`rule_id`/guard id, `event_type`,
      `guard_type`, `guard_category`, `detected_value`, `expected_value`,
      `detection_latency_us`, agent-stamped `timestamp`; + `remediation_*` on remediate
@@ -282,6 +289,9 @@ used as-is — they aren't renames, so they create no split-brain.
 - **Two-person integrity / approval workflow for *enforce* Baselines** (design §11.1)
   — **essential for the product, explicitly not in this MVP.** Alert-only bypasses
   approval anyway; grill the approval contract at the **remediate phase**.
+  *Pointer:* a separate, later "four-eyes MVP" (epic #6060) plans this gate, as amended by
+  `docs/adr/1009-four-eyes-mvp-bound-approval.md` (proposed). "This MVP" in the line above is the
+  Guardian MVP of this document; the gate is still not built and not part of it.
 - **Single unified platform scope engine** — acknowledged future consolidation, not
   scheduled (memory `project-single-scope-engine`). MVP reuses the existing engine.
 - **M:N Baseline-membership UX** and **per-Baseline `enforcement_mode` override**

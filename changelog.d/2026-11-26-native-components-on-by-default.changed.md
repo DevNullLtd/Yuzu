@@ -1,0 +1,1 @@
+- **Breaking —** Native library collection is on by default. The `components` `native` action ships switched on: no `components.native` row exists unless an operator sets one. To keep native libraries off, set the kill switch with `action=native` on the server before any agent of this build connects.

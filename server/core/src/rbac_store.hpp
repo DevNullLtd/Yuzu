@@ -46,6 +46,7 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -70,11 +71,26 @@ class ManagementGroupStore; // forward declaration
 /// cannot be answered. They are a CONTRACT with `authz::ceiling_degrade_reason`
 /// (authz_gates.cpp), which maps a failed ceiling read to a `yuzu_server_rbac_read_degrade_total`
 /// reason label by matching these prefixes: every producer and that mapping use these
-/// constants, never a re-typed literal. A failed query is `"query failed: "` followed by the
+/// constants, never a re-typed literal. (`kRbacErrMgmtGroupReadDegraded` below is the one
+/// exception: that mapping never sees it.) A failed query is `"query failed: "` followed by the
 /// libpq message and has no constant (it is the label mapping's fallthrough).
 inline constexpr std::string_view kRbacErrStoreNotOpen = "rbac store not open";
 inline constexpr std::string_view kRbacErrPoolAcquireTimeout = "pool acquire timeout";
 inline constexpr std::string_view kRbacErrCircuitBreakerOpen = "circuit breaker open";
+/// The enforcement state itself could not be confirmed (a stale cached-disabled view). Two
+/// producers: `engine_grant_checked`, which then attempts no grant read, and
+/// `schedule_arming_permitted` (schedule_arming_check.hpp), which reads the grant and returns this
+/// when the principal holds none.
+inline constexpr std::string_view kRbacErrEnforcementUnconfirmed =
+    "rbac enforcement state unconfirmed";
+/// `check_scoped_permission_checked` (#3739): the scoped decision needed the management-group
+/// store (`get_assignments_for_principal` via `resolve_perm_groups`, `get_agent_groups`,
+/// `get_ancestor_ids`) and that read degraded (ADR-0042). The exact reason (`store_not_open` /
+/// `pool_acquire_timeout` / `query_error`) is carried by
+/// `yuzu_server_mgmt_group_read_degrade_total{reason}`, not by this text. NOT consumed by
+/// `authz::ceiling_degrade_reason` (the ceiling path never reaches the scoped check); its only
+/// consumer is the audit-source label in `AuthRoutes::require_scoped_permission`.
+inline constexpr std::string_view kRbacErrMgmtGroupReadDegraded = "management group read degraded";
 
 struct RbacRole {
     std::string name;
@@ -117,7 +133,7 @@ struct ReconcileResult {
 /// Discriminated result of `RbacStore::authorize_list_read` — the ADR-0017
 /// admit-then-filter list gate for per-agent list/fan-out reads.
 enum class ListReadDecision {
-    DenyAll,     ///< no grant anywhere — 403 (REST) / empty (dashboard)
+    DenyAll,     ///< no grant anywhere — 403 (REST) / empty (dashboard); or a failed read (see read_failed)
     AdmitAll,    ///< global grant, or RBAC loaded-and-disabled → unfiltered read
     AdmitScoped, ///< management-group-confined — read ONLY `visible_agents`
 };
@@ -127,6 +143,14 @@ struct ListReadAuthorization {
     /// Populated ONLY for `AdmitScoped`; the management-group-visible agent set
     /// (possibly empty ⇒ zero rows, INV-2). Left empty for Deny/AdmitAll.
     std::vector<std::string> visible_agents;
+    /// True ONLY when `decision` is `DenyAll` because a READ failed (the global-grant read, the
+    /// permission-group resolution, the subtree expansion, or a store that is not wired or not
+    /// open), as opposed to a
+    /// genuine "no grant". It is still `DenyAll` (INV-1/INV-5: a failed read never admits); the
+    /// flag lets a caller answer a retryable 503 instead of a 403 it cannot tell from "this
+    /// caller holds no grant" - and, above all, never SERVE a list to a caller the check did
+    /// not clear. A caller that ignores it behaves exactly as before.
+    bool read_failed{false};
 };
 
 /// Result of a successful `RbacStore::set_rbac_enforcement` call.
@@ -155,6 +179,15 @@ enum class RbacRegimeAuthority {
 namespace auth {
 enum class Role; // yuzu/server/auth.hpp (the column values 'user' / 'admin')
 }
+
+/// How `RbacStore::deactivate_account` treats the durable session write-generation. There is
+/// deliberately no default: every caller states it, so a deactivation can never silently skip
+/// telling the session caches that an account went inactive.
+enum class SessionGenerationMode {
+    kBumpSessionGeneration, ///< bump `session_store.session_meta` `write_generation` in the
+                            ///< deactivation transaction (a `SessionStore` is wired)
+    kNoSessionStore,        ///< touch no `session_store` object (no `SessionStore` is wired)
+};
 
 /// Outcome of `RbacStore::deactivate_account` (#4966). A closed answer, never a flag pair.
 struct AccountDeactivationResult {
@@ -217,7 +250,8 @@ struct RbacEnforcementError {
 };
 
 /// Production bound on every lock wait inside the #4966 account-lifecycle transactions
-/// (`deactivate_account` / `set_local_role`), installed as a transaction-local `lock_timeout`.
+/// (`deactivate_account` / `set_local_role`) and the user Administrator `unassign_role`, installed
+/// as a transaction-local `lock_timeout`.
 /// `RbacStore`'s constructor takes it as a parameter so a test can shorten it; nothing in
 /// production passes anything but this default.
 inline constexpr std::chrono::milliseconds kDefaultLifecycleLockTimeout{2000};
@@ -236,8 +270,9 @@ public:
     /// `is_open()` is false if the lease was empty or the migration failed
     /// (fail-closed, every authz read then DENIES, the right posture for the
     /// authorization substrate). `lifecycle_lock_timeout` bounds the lock waits of the
-    /// account-lifecycle guard (#4966); the default is the production value and is a constructor
-    /// parameter, never a mutable member, so it is fixed for the store's lifetime. The value is
+    /// account-lifecycle guard (#4966) and of the user Administrator `unassign_role`; the default
+    /// is the production value and is a constructor parameter, never a mutable member, so it is
+    /// fixed for the store's lifetime. The value is
     /// clamped into [`kMinLifecycleLockTimeout`, `kMaxLifecycleLockTimeout`] (1 ms to 60000 ms):
     /// below the floor Postgres would read 0 as "no bound" or reject a negative value, above the
     /// ceiling it would reject a value over 2^31-1 ms.
@@ -360,7 +395,16 @@ public:
     [[nodiscard]] bool rbac_enabled_view_degraded() const;
 
     // ── Roles CRUD ───────────────────────────────────────────────────────
+    /// LEGACY fail-soft: `list_roles_checked().value_or({})`. A degrade reads as
+    /// an empty vector, indistinguishable from "no roles". Prefer the checked read.
     std::vector<RbacRole> list_roles() const;
+
+    /// Authoritative variant: `unexpected(msg)` = closed store, pool-acquire
+    /// timeout or query error (the last two bump
+    /// `yuzu_server_rbac_read_degrade_total{reason}`); a value, possibly empty,
+    /// is a fully-read result.
+    std::expected<std::vector<RbacRole>, std::string> list_roles_checked() const;
+
     std::optional<RbacRole> get_role(const std::string& name) const;
     std::expected<void, std::string> create_role(const RbacRole& role);
     std::expected<void, std::string> update_role(const std::string& name,
@@ -522,9 +566,12 @@ public:
     /// same order.) Every other
     /// role/principal_type combination — including both existing
     /// engine-only callers (the engine-principal unassign in `rest_api_v1.cpp`
-    /// and `mcp_server.cpp`) — is unaffected: a pure idempotent DELETE, exactly as
+    /// and `mcp_server.cpp`) — is unaffected by this guard and touches no `session_store`
+    /// object: a pure idempotent DELETE, exactly as
     /// before (an Administrator grant held by a non-user principal still runs the
-    /// candidate lock query but is never counted). The
+    /// candidate lock query but is never counted). The user Administrator removal alone
+    /// ALSO ends the target's elevations in the same transaction: see
+    /// `unassign_role_detailed` below. The
     /// refusal's error string always contains `kRbacLastAdminRefusalMarker`
     /// (below) — callers that need to distinguish this business-rule
     /// refusal from a genuine store/query failure match on that constant
@@ -533,7 +580,11 @@ public:
     /// Returns `true` iff a row was actually removed (idempotent — an
     /// unassign of a role the principal never held returns `false`, not an
     /// error) — surfaced so a caller's audit trail can distinguish an actual
-    /// revoke from a no-op, rather than auditing both identically.
+    /// revoke from a no-op, rather than auditing both identically. This bool form delegates to
+    /// `unassign_role_detailed`, so a user Administrator removal through it runs the same
+    /// transaction (including the durable elevation clear) and the same post-commit local drop;
+    /// only the cleared count is not returned. The production routes that must audit that count
+    /// call `unassign_role_detailed`.
     ///
     /// Same caller-identity contract as `assign_role` above: takes none of
     /// its own, so a REST/MCP handler acting on behalf of a human operator
@@ -541,6 +592,67 @@ public:
     std::expected<bool, std::string> unassign_role(const std::string& principal_type,
                                                     const std::string& principal_id,
                                                     const std::string& role_name);
+
+    /// What `unassign_role_detailed` reports on a committed unassign.
+    struct UnassignResult {
+        bool removed{false};         ///< a row was actually removed (same as `unassign_role`)
+        int elevations_cleared{0};   ///< durable session rows whose elevation this unassign cleared
+    };
+
+    /// `unassign_role`, plus the number of durable elevations the transaction cleared (see below).
+    /// `unassign_role` delegates here and keeps its bool-only signature.
+    ///
+    /// REMOVING A USER'S `Administrator` GRANT ENDS THAT USER'S LIVE JIT ELEVATION in the SAME
+    /// transaction (the grant removal and the durable clear commit together or not at all; a
+    /// clear/bump failure rolls the removal back and this returns the store error: fail closed).
+    /// The durable clear is the DEFAULT; the only opt-out is
+    /// `use_no_session_store_for_test()`. It does NOT stop a later re-elevation (`/elevate` checks
+    /// eligibility, not the grant).
+    ///
+    /// The clear runs only when the DELETE removed a grant row (`removed`). Unassigning an
+    /// Administrator grant the user does not hold is an idempotent no-op: it answers success with
+    /// `removed == false` and `elevations_cleared == 0`, ends no elevation, and does not run the
+    /// local drop. A user whose elevated access rests on eligibility alone (no grant) is not
+    /// affected by this call; revoking elevation eligibility is what ends that access. (Pinned by
+    /// the no-op unassign case in tests/unit/server/test_rbac_account_lifecycle_guard.cpp.)
+    ///
+    /// After a confirmed commit that removed a row, or after a failure with an empty error text
+    /// (see the comment at the call site: that includes, but is wider than, a lost COMMIT
+    /// acknowledgement), of a user Administrator unassign, the local-drop callback installed by
+    /// `set_local_session_drop` runs once, OUTSIDE the transaction and with no lease held. A
+    /// throw from the callback is caught here, logged and counted (`local_session_drop_failures`)
+    /// and never changes the result. The production callback
+    /// (`AuthManager::drop_local_sessions_of_user`) is `noexcept` and swallows and logs its own
+    /// exceptions, so in production this catch is a defensive backstop that the production
+    /// callback cannot reach; it is exercised by tests with a throwing callback.
+    std::expected<UnassignResult, std::string>
+    unassign_role_detailed(const std::string& principal_type, const std::string& principal_id,
+                           const std::string& role_name);
+
+    /// Install the in-process callback that drops this replica's cached sessions of one user
+    /// (called with the username) after a user Administrator unassign, so the local cache does
+    /// not keep serving the ended elevation until the next generation poll. Set ONCE during
+    /// single-threaded startup before serving, read without synchronisation on serving
+    /// threads (the `set_metrics` precedent); a second non-empty set is refused (returns false,
+    /// first one stays). It is NEVER cleared at teardown: the callee must outlive every request
+    /// thread. The callback must not block or call back into this store.
+    bool set_local_session_drop(std::function<void(const std::string& username)> fn);
+
+    /// Number of times the local-drop callback threw (the unassign still succeeded). A test and
+    /// defence signal: it is not exported as a metric, and the production callback cannot move it
+    /// (see `unassign_role_detailed`).
+    [[nodiscard]] std::uint64_t local_session_drop_failures() const noexcept {
+        return local_session_drop_failures_.load(std::memory_order_relaxed);
+    }
+
+    /// TEST-ONLY opt-out of the durable elevation clear: switches the unassign to
+    /// `SessionGenerationMode::kNoSessionStore`, which issues no `session_store` SQL (for
+    /// fixtures that have no `session_store` schema). Production code MUST NEVER call this
+    /// (tests/test_session_account_gate_wiring.py pins it): a production store without the
+    /// durable clear would answer success while the elevation survives.
+    void use_no_session_store_for_test() noexcept {
+        session_mode_ = SessionGenerationMode::kNoSessionStore;
+    }
 
     /// Fresh-install RBAC-safe-by-default bootstrap (third
     /// `RbacAdminAuthorityOwner` consumer, same delegation shape as
@@ -571,8 +683,10 @@ public:
     /// last member of a protected population; it does NOT prove anyone can still sign in
     /// (lockout, MFA, sso-only accounts and IdP state are outside it). Applies no cache
     /// generation: no `principal_roles` / `rbac_meta` row changes. The caller (AuthManager)
-    /// owns the post-commit session wipe and cache erase.
-    [[nodiscard]] AccountDeactivationResult deactivate_account(const std::string& username);
+    /// owns the post-commit session wipe and cache erase. `session_mode` has no default: the
+    /// caller states whether a `SessionStore` is wired (`SessionGenerationMode`).
+    [[nodiscard]] AccountDeactivationResult deactivate_account(const std::string& username,
+                                                               SessionGenerationMode session_mode);
 
     /// #4966: the guarded role-column write behind `AuthManager::update_role_checked` (the
     /// demotion twin of `deactivate_account`). Thin delegation to
@@ -611,6 +725,17 @@ public:
     std::optional<std::vector<std::string>>
     find_local_groups_with_prefix(const std::string& prefix) const;
     std::vector<std::string> get_group_members(const std::string& group_name) const;
+
+    /// Authoritative group names `username` is a member of (the `group_members` rows; IdP
+    /// memberships are reconciled into the same table at login). Unlike `get_group_members`, which
+    /// collapses a failed read into an empty vector, a failure is an `unexpected` the caller MUST
+    /// fail closed on, never read as "not a member". Breaker-gated, `kAuthzAcquireTimeout` budget:
+    /// every call feeds the replica's RBAC breaker and a failure bumps
+    /// `yuzu_server_rbac_read_degrade_total` (the ADR-0017 admit-then-filter chokepoint's read,
+    /// also used by the attestation separation-of-duties gate). Errors: `kRbacErrStoreNotOpen`,
+    /// `kRbacErrCircuitBreakerOpen`, `kRbacErrPoolAcquireTimeout`, `"query failed: ..."`.
+    [[nodiscard]] std::expected<std::vector<std::string>, std::string>
+    user_rbac_group_names_checked(const std::string& username) const;
     std::expected<void, std::string> add_group_member(const std::string& group_name,
                                                       const std::string& username);
     std::expected<void, std::string> remove_group_member(const std::string& group_name,
@@ -631,15 +756,50 @@ public:
                               const std::vector<std::pair<std::string, std::string>>& asserted);
 
     // ── Authorization check ──────────────────────────────────────────────
-    /// FAIL-CLOSED: false (deny) on store-not-open / pool timeout / query error.
+    /// FAIL-CLOSED: false (deny) on store-not-open / pool timeout / query error. This is the
+    /// Boolean compatibility wrapper over `check_permission_checked` (`value_or(false)`), so every
+    /// existing caller keeps the same fail-closed answer.
     bool check_permission(const std::string& username, const std::string& securable_type,
                           const std::string& operation) const;
 
+    /// The same decision with an unavailable authorization read told apart from a definitive
+    /// denial: `true` = granted, `false` = definitively denied (no allow, an explicit deny, or a
+    /// healthy EMPTY role set), `unexpected(msg)` = the answer could not be determined (extend,
+    /// never fork; mirrors `role_permission_allowed_checked`). The error text is
+    /// `kRbacErrStoreNotOpen`, `kRbacErrCircuitBreakerOpen`, `kRbacErrPoolAcquireTimeout`, or
+    /// `"query failed: ..."` (the role read or the permission read). A cache hit is answered first,
+    /// before the breaker, exactly as for `check_permission`. A real role-query failure is counted
+    /// under `yuzu_server_rbac_read_degrade_total{reason="query_error"}` and booked as a breaker
+    /// FAILURE; a healthy empty role set is neither. Only a caller that can act on "unavailable"
+    /// differently from "denied" (the Forensics-tier resolver and the software collection settings
+    /// per-group routes, both through `AuthRoutes::probe_permission_unavailable_aware`) should use
+    /// this; every other caller uses
+    /// the Boolean wrapper. The list-read gates (`authorize_list_read`, via
+    /// `ListReadAuthorization::read_failed`) and `engine_grant_checked` also use it.
+    [[nodiscard]] std::expected<bool, std::string>
+    check_permission_checked(const std::string& username, const std::string& securable_type,
+                             const std::string& operation) const;
+
     /// Scoped permission check: first tries global, then checks group-scoped
-    /// roles. FAIL-CLOSED: false on any store error.
+    /// roles. FAIL-CLOSED: false on any store error. Boolean compatibility wrapper over
+    /// `check_scoped_permission_checked` (`value_or(false)`), like `check_permission`.
     bool check_scoped_permission(const std::string& username, const std::string& securable_type,
                                  const std::string& operation, const std::string& agent_id,
                                  const ManagementGroupStore* mgmt_store) const;
+
+    /// The same decision with a degrade-driven denial told apart from a definitive one (#3739):
+    /// `true` = granted, `false` = definitively denied (no grant among the reads that completed,
+    /// an explicit deny-group hit, an empty reachable set, or no mgmt store / agent id wired AND
+    /// no earlier read failed), `unexpected(msg)` = the answer is a deny BECAUSE a read failed.
+    /// `msg` is `kRbacErrMgmtGroupReadDegraded` when the FIRST failed read belonged to the
+    /// management-group store (the assignments, member or ancestor reads), otherwise the
+    /// RBAC-side error text (`kRbacErr*` or `"query failed: ..."`). An ALLOW and an explicit
+    /// deny-group hit are returned as such even if an earlier read degraded. The decision itself
+    /// is identical to the Boolean wrapper's.
+    [[nodiscard]] std::expected<bool, std::string>
+    check_scoped_permission_checked(const std::string& username, const std::string& securable_type,
+                                    const std::string& operation, const std::string& agent_id,
+                                    const ManagementGroupStore* mgmt_store) const;
 
     // ── ADR-0017 admit-then-filter list gate ─────────────────────────────
     /// The single chokepoint for list/fan-out reads of per-agent data under
@@ -689,6 +849,19 @@ public:
     std::vector<std::string> list_securable_types() const;
     std::vector<std::string> list_operations() const;
 
+    /// Test hook: age THIS instance's local steady-clock readings by `elapsed`, so a
+    /// test crosses the refresh gate, the stale-serve bound or the breaker's probe
+    /// cooldown without sleeping. Moves `refresh_started_ms_` and
+    /// `last_successful_refresh_ms_` (under `cache_mtx_`), then
+    /// `breaker_last_probe_started_ms_` (under `breaker_mtx_`) `elapsed` into the
+    /// past — two sequential lock scopes, never nested. It ages only the object it is
+    /// called on (a second replica sharing the database is a separate instance with
+    /// its own readings), and it never touches `generation_valid_`: aging that would
+    /// turn a "stale by elapsed time" case into an "invalid view" case and hide the
+    /// #2703 bound logic the case exists to prove. Production code MUST NOT call
+    /// this — no caller in `server/core/src/**` references it.
+    void age_refresh_state_for_test(std::chrono::milliseconds elapsed);
+
 private:
     /// Breaker-gated, `kAuthzAcquireTimeout` read of the one `role_permissions` row for a
     /// (role, securable, operation) triple, for request-path callers
@@ -702,17 +875,29 @@ private:
                                          const std::string& operation) const;
 
     // #2703 Gate 7 item 3 — same shape as PreflightRoutesTestAccess /
-    // DashboardResultsColumnsTestAccess: user_rbac_group_names/role_effects_for
-    // are legitimately private (internal helpers `resolve_perm_groups` shares),
-    // but their OWN degrade-emission sites are what this fix adds, and
-    // resolve_perm_groups short-circuits on the FIRST failure — so a black-box
-    // test through the public `authorize_list_read()` chokepoint can only ever
-    // exercise user_rbac_group_names's sites, never role_effects_for's. The
-    // friend seam lets the test drive each directly.
+    // DashboardResultsColumnsTestAccess: role_effects_for is legitimately private (an
+    // internal helper `resolve_perm_groups` shares; its sibling
+    // user_rbac_group_names_checked is public since the attestation gate reads it), but its
+    // OWN degrade-emission sites are what this fix adds, and resolve_perm_groups
+    // short-circuits on the FIRST failure, so a black-box test through the public
+    // `authorize_list_read()` chokepoint can only ever exercise
+    // user_rbac_group_names_checked's sites, never role_effects_for's. The friend seam lets
+    // the test drive it directly.
     friend struct RbacStoreTestAccess;
 
     pg::PgPool& pool_;
     const std::chrono::milliseconds lifecycle_lock_timeout_;
+    /// Durable-clear mode of the Administrator unassign. Default = the durable clear (a missing
+    /// `session_store` schema then fails the statement and the unassign rolls back). Only
+    /// `use_no_session_store_for_test()` changes it, before the store is shared across threads.
+    /// This is a member, unlike `deactivate_account` / `set_local_role`, which take their
+    /// `SessionGenerationMode` per call from `AuthManager`: the REST and MCP unassign handlers
+    /// call this store directly, so a per-call argument would have to be threaded through both
+    /// and could be forgotten. The member's default is the safe direction (the clear runs), and
+    /// the single opt-out is the test-only setter.
+    SessionGenerationMode session_mode_{SessionGenerationMode::kBumpSessionGeneration};
+    std::function<void(const std::string&)> local_session_drop_; ///< set-once, never cleared
+    std::atomic<std::uint64_t> local_session_drop_failures_{0};
     bool open_{false};
     yuzu::MetricsRegistry* metrics_{nullptr};
     // Cached by set_metrics() — see that method's doc comment. Null whenever
@@ -749,9 +934,17 @@ private:
     [[nodiscard]] bool load_enabled_flag();
 
     /// Collect all role names for a principal (direct user grant + via group
-    /// membership + direct engine-principal grant, §4.1) using `conn`. Returns
-    /// empty on a query error (fail-closed: an empty role set denies).
-    std::vector<std::string> collect_roles(void* conn, const std::string& username) const;
+    /// membership + direct engine-principal grant, §4.1) using `conn`. A healthy query that finds
+    /// no role is `expected(empty)`; a failed query is `unexpected("query failed: ...")`, never
+    /// an empty set. Does no accounting: use `collect_roles_accounted`.
+    std::expected<std::vector<std::string>, std::string> collect_roles(void* conn,
+                                                                        const std::string& username) const;
+
+    /// `collect_roles` plus the failure accounting every caller needs: a failed read bumps
+    /// `yuzu_server_rbac_read_degrade_total{reason="query_error"}`, logs (sampled) and is noted as
+    /// a breaker failure. The success (including an empty set) is left for the caller to book.
+    std::expected<std::vector<std::string>, std::string>
+    collect_roles_accounted(void* conn, const std::string& username) const;
 
     // ── ADR-0017 shared list-gate resolver (INV-7) ───────────────────────
     struct PermGroups {
@@ -764,9 +957,6 @@ private:
 
     std::expected<std::vector<std::string>, std::string>
     expand_visible_set(const PermGroups& pg, const ManagementGroupStore* mgmt_store) const;
-
-    std::expected<std::vector<std::string>, std::string>
-    user_rbac_group_names(const std::string& username) const;
 
     std::expected<std::unordered_map<std::string, int>, std::string>
     role_effects_for(const std::string& securable_type, const std::string& operation) const;
@@ -954,6 +1144,18 @@ private:
 /// where consumers satisfying this test are tracked, not a hardcoded count
 /// in this comment.
 ///
+/// ONE EXCEPTION to that test and to the one-snapshot condition:
+/// `AuthRoutes::stream_authorities` (in its `read_stream_scope`), the recheck of an already open
+/// SSE stream (#7815). It samples the label before AND after the fleet-read gate, and if either
+/// sample is `kDegraded` it turns a `Forbidden` into `Degraded` and marks a narrowed admit as from
+/// a stale view
+/// (`authz::stale_view_unreliable`). So it DOES change what is acted on: a marked admit equal to
+/// the attach-time scope confirms the stream, and a different one is not acted on. It adds no admit
+/// at attach. Its effect on an open stream with a different answer is to CONTINUE it, with the
+/// scope it attached with (possibly wider than that narrowed answer), until the grace runs out:
+/// about 40 s from the last good refresh (the 5 s stale bound, then `kStreamRecheckGrace` 30 s
+/// and `kStreamRecheckGraceJitterMax` up to 5 s).
+///
 /// PRIMARY use: an AUDIT-FACING label for export/evidence surfaces
 /// (`access_review_model.cpp`, A3, the Periodic Access Review export, SOC 2
 /// CC6.2). An auditor reading an evidence export needs the distinction a
@@ -1005,6 +1207,36 @@ enum class RbacEnforcementLabel {
 /// (#2703 addressed the cached-*disabled* direction only), not a new gap
 /// this reconciliation introduces.
 [[nodiscard]] RbacEnforcementLabel rbac_enforcement_label(const RbacStore* store) noexcept;
+
+/// The ONE grant decision of the checked-read engine arms: `AuthRoutes::require_list_read`,
+/// the fleet-read gate and (#4990) `AuthRoutes::require_permission`. An engine principal's only
+/// authority is an explicit RBAC grant, so it is never admitted on a fresh disabled view. (A
+/// cached-ENABLED view that is stale still reads the grant: the documented fail-closed
+/// asymmetry above, not covered here.) The engine arm of `require_scoped_permission` alone is
+/// deliberately plain deny-on-degrade (ADR-0041, #6437) and does not use this. The
+/// username-keyed visibility resolvers (`engine_aware_visibility.hpp`,
+/// `RbacStore::authorize_list_read`, `compose_exec_visible`)
+/// keep `rbac_enforcement_in_effect()` (#6204): they only narrow or decide dispatch
+/// permission, and they are not changed here. The arming check (`schedule_arming_permitted`,
+/// schedule_arming_check.hpp) takes one `rbac_enforcement_label()` snapshot: on `kDegraded` it
+/// reads the grant, a `true` permits and a `false` is `kRbacErrEnforcementUnconfirmed`, so a
+/// missing grant is never recorded as a denial while RBAC may be off.
+///
+/// One `rbac_enforcement_label()` snapshot decides: `kEnabled` returns
+/// `check_permission_checked()` (a failed read is the error); `kDisabled` returns `false`
+/// (a genuine "no": RBAC is off and the view is fresh); `kDegraded` returns an error (the
+/// enforcement state could not be confirmed, a stale cached-disabled view included), so the
+/// caller answers a retryable 503 instead of a terminal 403 (`require_permission` answers
+/// the 503 only under its opt-in mapping and keeps the 403 by default). It admits exactly when the
+/// raw `is_rbac_enabled()` accessor did and the grant read succeeds, so the SET OF INPUTS
+/// THAT ADMIT is unchanged; only which non-admitting answer is given differs (the
+/// admission-input-set test that the `RbacEnforcementLabel` doc above sets for a new
+/// consumer). Do NOT replace the label with
+/// `rbac_enforcement_in_effect()` here: that is `true` for a degraded view, and the grant read
+/// would then admit an engine while RBAC may be genuinely off.
+[[nodiscard]] std::expected<bool, std::string>
+engine_grant_checked(const RbacStore* store, const std::string& username,
+                     const std::string& securable_type, const std::string& operation);
 
 /// "enabled" | "disabled" | "degraded" — the wire/DB string form of
 /// `RbacEnforcementLabel`, used verbatim as the access-review export's

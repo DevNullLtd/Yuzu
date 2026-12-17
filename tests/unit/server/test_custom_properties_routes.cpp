@@ -502,6 +502,41 @@ TEST_CASE("custom_properties_routes: GET properties degrades to 503 (never a fal
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// #7811: the id reaches the scoped gate's denial audit and `target_id` on every row of the
+// property routes, so an over-long or control-byte id is refused with a 400 before the gate, the
+// store and any audit row. The store stays null and the gate admits every device, so a 400 with no
+// gate call proves the id check runs first (a late refusal would 503 on the null store). The
+// store's own bound on agent ids is covered by test_custom_properties_store.cpp.
+TEST_CASE("custom_properties_routes: an unsafe agent id answers 400 before the scoped gate, the "
+          "store or any audit row (GET/PUT/DELETE properties)",
+          "[server][routes][custom_properties_routes][audit]") {
+    Harness h;
+    h.wire();
+
+    const std::vector<std::string> bad = {std::string(257, 'a'), std::string("dev\0A", 5),
+                                          "dev\r\nA", "dev\nA", "dev\tA"};
+    for (const auto& id : bad) {
+        INFO(id.substr(0, 16));
+        const std::string path = "/api/agents/" + id + "/properties";
+        auto get = h.sink.Get(path);
+        auto put = h.sink.Put(path + "/role", R"({"value":"web"})");
+        auto del = h.sink.Delete(path + "/role");
+        for (const auto* res : {&get, &put, &del}) {
+            REQUIRE(*res);
+            CHECK((*res)->status == 400);
+            CHECK(body((*res)->body)["error"]["message"] == "Invalid device id.");
+        }
+    }
+    CHECK(h.last_scoped_type.empty()); // the gate was never asked
+    CHECK(h.audits.empty());
+
+    // A 256-byte printable id is safe: it reaches the gate (then 503s on the null store).
+    auto edge = h.sink.Get("/api/agents/" + std::string(256, 'a') + "/properties");
+    REQUIRE(edge);
+    CHECK(edge->status == 503);
+    CHECK(h.last_scoped_agent_id.size() == 256);
+}
+
 // Wiring tripwire: every case above proves register_custom_properties_routes'
 // OWN handlers are correct, but nothing above reads server.cpp — a future
 // edit that drops the production `register_custom_properties_routes(...)`

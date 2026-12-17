@@ -13,8 +13,10 @@ __declspec(allocate(".CRT$XCB")) [[maybe_unused]] static void(__cdecl* p_diag_in
 #include <yuzu/agent/updater.hpp>
 #include <yuzu/agent/update_signature_mode.hpp>
 #include <yuzu/agent/agent.hpp>
+#include <yuzu/agent/enrollment_token_file.hpp>
 #include <yuzu/agent/env_util.hpp>
 #include <yuzu/agent/identity_store.hpp>
+#include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/json_log_formatter.hpp>
 #include <yuzu/version.hpp>
 
@@ -32,9 +34,17 @@ __declspec(allocate(".CRT$XCB")) [[maybe_unused]] static void(__cdecl* p_diag_in
 #include <csignal>
 #ifdef _WIN32
 #include <win_sc_handle.hpp> // shared yuzu::win SC_HANDLE RAII owner (#1822)
+#include <win_str.hpp>       // yuzu::win::from_wide (the session task's helper path)
+#include "session_bridge_win_rules.hpp" // service_sid
+#include "win_session_task.hpp"         // register_session_task / unregister_session_task
 #else
 #include <fcntl.h>  // O_CLOEXEC / O_NONBLOCK / FD_CLOEXEC on the shutdown self-pipe
 #include <unistd.h>
+#endif
+#ifdef __linux__
+#include <linux/capability.h> // capget/capset structs (no libcap dependency)
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 
 #include <cerrno>
@@ -42,6 +52,8 @@ __declspec(allocate(".CRT$XCB")) [[maybe_unused]] static void(__cdecl* p_diag_in
 #include <thread>
 #include <sqlite3.h>
 
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -326,7 +338,52 @@ static std::unique_ptr<yuzu::agent::Agent> make_agent(yuzu::agent::Config cfg) {
     return yuzu::agent::Agent::create(std::move(cfg));
 }
 
+#ifdef __linux__
+// Drop the inheritable and ambient capability sets so exec'd children do not inherit
+// what the packaged unit grants the agent (CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE, see
+// yuzu-agent.service).
+// The agent keeps its permitted/effective sets for its own in-process reads.
+//
+// Guarantee: after execve of a binary without file capabilities, a non-root child has
+// no capabilities (P' = (I & F_I) | A' = 0 once I and A are empty). Exceptions: between
+// fork and execve the child is still agent code and holds the agent's sets; a host
+// binary carrying its own file capabilities gets those; setuid-root cannot elevate
+// under NoNewPrivileges. In-process plugin code could re-add inheritable/ambient
+// capabilities, but plugins are trusted code that already holds the effective set.
+//
+// Capability sets are per-thread and new threads inherit from their creator, so this
+// must run before any thread exists: it is the first statement of main().
+//
+// Returns the effective mask on success, nullopt on failure (the caller exits).
+static std::optional<std::uint64_t> clear_child_capabilities() noexcept {
+    // EINVAL = the kernel has no ambient capability support, so there is nothing to clear.
+    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0 && errno != EINVAL)
+        return std::nullopt;
+
+    __user_cap_header_struct hdr{};
+    hdr.version = _LINUX_CAPABILITY_VERSION_3;
+    hdr.pid = 0; // calling thread
+    __user_cap_data_struct data[2]{};
+    if (syscall(SYS_capget, &hdr, data) != 0)
+        return std::nullopt;
+    data[0].inheritable = 0;
+    data[1].inheritable = 0;
+    if (syscall(SYS_capset, &hdr, data) != 0)
+        return std::nullopt;
+    return (static_cast<std::uint64_t>(data[1].effective) << 32) | data[0].effective;
+}
+#endif
+
 int main(int argc, char* argv[]) {
+#ifdef __linux__
+    // Fail closed: if the child-inheritable capabilities cannot be cleared, do not run.
+    const auto effective_caps = clear_child_capabilities();
+    if (!effective_caps) {
+        std::fputs("yuzu-agent: cannot clear inheritable/ambient capabilities; refusing to start\n",
+                   stderr);
+        return EXIT_FAILURE;
+    }
+#endif
     CLI::App app{"Yuzu Agent", "yuzu-agent"};
     app.set_version_flag("--version",
                          std::format("{}  ({})", yuzu::kFullVersionString, yuzu::kGitCommitHash));
@@ -396,6 +453,16 @@ int main(int argc, char* argv[]) {
     app.add_option("--enrollment-token", cfg.enrollment_token,
                    "Pre-shared enrollment token for server registration")
         ->envname("YUZU_ENROLLMENT_TOKEN");
+    // Deliberately NOT ->excludes(--enrollment-token): the Windows installer puts this
+    // option on every service command line, so an upgraded service whose machine
+    // environment still carries YUZU_ENROLLMENT_TOKEN must keep starting (CLI11 counts
+    // an env-sourced value toward `excludes` and exits 108). Precedence is explicit
+    // instead — see resolve_enrollment_token below.
+    app.add_option("--enrollment-token-file", cfg.enrollment_token_file,
+                   "File holding the enrollment token (first line); a token read from it "
+                   "takes precedence over --enrollment-token; removed after the first "
+                   "accepted registration or when the server refuses the token")
+        ->envname("YUZU_ENROLLMENT_TOKEN_FILE");
     app.add_flag("--debug", "Enable debug mode (diagnostic features)")
         ->each([&cfg](const std::string&) { cfg.debug_mode = true; });
     app.add_flag("--verbose", "Enable verbose logging")->each([&cfg](const std::string&) {
@@ -427,6 +494,14 @@ int main(int argc, char* argv[]) {
                  "Reject plugins that have no .sig sibling file (default: allow unsigned "
                  "if --plugin-trust-bundle is set, for transitional rollouts)")
         ->envname("YUZU_PLUGIN_REQUIRE_SIGNATURE");
+    // Packaging-time verifier (deploy/packaging/macos/build-pkg.sh, build-app.py):
+    // checks one plugin's CMS sidecar against --plugin-trust-bundle with the agent's
+    // own verifier, then exits. Hidden from --help; it returns before make_agent(),
+    // so no agent, Spark or Guardian state is ever constructed on this path.
+    std::filesystem::path plugin_signature_to_verify;
+    app.add_option("--verify-plugin-signature", plugin_signature_to_verify,
+                   "Verify one plugin CMS sidecar with --plugin-trust-bundle and exit")
+        ->group("");
     app.add_option("--update-trust-bundle", cfg.update_trust_bundle,
                    "PEM CA bundle for verifying the code-signing certificate on OTA update "
                    "binaries (#416). Place it at install time, NOT over the update channel: a "
@@ -447,10 +522,30 @@ int main(int argc, char* argv[]) {
         ->default_val(21600)
         ->envname("YUZU_UPDATE_CHECK_INTERVAL");
 
+    app.add_option("--container-runtime-endpoint", cfg.container_runtime_endpoint,
+                   "Absolute path of ONE operator-provided read-only unix socket in front of a "
+                   "container runtime (virtualization.runtime_posture, Linux). Default empty: the "
+                   "plugin never opens a socket. Never the runtime's own default socket; the "
+                   "plugin refuses those and reports why.")
+        ->envname("YUZU_AGENT_CONTAINER_RUNTIME_ENDPOINT");
+
+    app.add_flag("--allow-loopback-destinations", cfg.allow_loopback_destinations,
+                 "Let the caller-named network sinks (netprobe icmp/tcp, network_actions.ping, "
+                 "wol.check, content_dist.stage, discovery.scan_subnet) reach a loopback address. "
+                 "Default off. Never opens link-local, cloud-metadata, unspecified, multicast or "
+                 "reserved addresses.")
+        ->envname("YUZU_AGENT_ALLOW_LOOPBACK_DESTINATIONS");
+
     app.add_flag("--dex-disable", cfg.dex_disable,
                  "Disable the Guardian DEX crash recorder (collect no process-crash "
                  "telemetry). Deploy-time opt-out; not a server-side runtime toggle.")
         ->envname("YUZU_AGENT_DEX_DISABLE");
+
+    app.add_flag("--clock-offset-disable", cfg.clock_offset_disable,
+                 "Stop measuring this endpoint's clock offset against the heartbeat "
+                 "responder: compute nothing and send no yuzu.clock_* heartbeat tag. "
+                 "Deploy-time opt-out; not a server-side runtime toggle.")
+        ->envname("YUZU_AGENT_CLOCK_OFFSET_DISABLE");
 
     app.add_flag("--inventory-disable", cfg.inventory_disable,
                  "Disable the daily installed-software inventory sync (ADR-0016): collect "
@@ -458,6 +553,12 @@ int main(int argc, char* argv[]) {
                  "jurisdictions / works-council agreements that require it off; not a "
                  "server-side runtime toggle.")
         ->envname("YUZU_AGENT_INVENTORY_DISABLE");
+
+    app.add_flag("--spark-fix-disable", cfg.spark_fix_disable,
+                 "Stop the Guardian Spark detection path from fixing: an enforce rule it "
+                 "detects is reported as drift and nothing is written. Rules run by the "
+                 "legacy guards are not affected. Boot-time only.")
+        ->envname("YUZU_AGENT_SPARK_FIX_DISABLE");
 
     app.add_flag("--spark-disable", cfg.spark_disable,
                  "Disable the SparkEngine detection engine (ADR-0021 Stage-2): it is never "
@@ -469,7 +570,71 @@ int main(int argc, char* argv[]) {
                  "unaffected. Not a server-side runtime toggle.")
         ->envname("YUZU_AGENT_SPARK_DISABLE");
 
-    // SLE (ADR-0024 Decision 11): how the software_licensing source records a
+    app.add_option("--spark-file-path-verify-interval", cfg.spark_file_path_verify_interval_s,
+                   "Windows only (accepted and ignored elsewhere; the File spark is not "
+                   "enabled in production): how often, in seconds, the File spark re-opens "
+                   "each idle watched directory by path to confirm it is still the directory "
+                   "the watch follows. Default 5. 0 switches off the periodic check only; the "
+                   "parent-directory watch has no setting, opens each watched directory's "
+                   "parent at any interval including 0 (Security-log audit cost unmeasured), "
+                   "and only --spark-disable removes it; where the parent watch is not armed "
+                   "(more causes than a network share or a parent the agent may not list) "
+                   "nothing but the periodic check (which needs a directory file id) applies, "
+                   "and a shelter has only a 300 s re-confirmation. The setting covers every File watch on this agent. Each "
+                   "check opens every idle watched directory by path, and on a directory with an "
+                   "auditing SACL an open can write a Security-log event. 1..4 is raised to 5; "
+                   "maximum 86400; refused otherwise, also with --spark-disable. Boot-time "
+                   "only; rollback is to set it back or unset it and restart (nothing "
+                   "persists). An empty environment value means the default (on), not off. "
+                   "Env: YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL.")
+        ->default_val(5)
+        // The range is checked after the parse, NOT with ->check(CLI::Range): CLI11 runs
+        // an option's validators on an ENVIRONMENT value and silently drops a value that
+        // fails them, so an out-of-range env setting would be ignored without a word.
+        ->envname("YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL");
+
+    app.add_option("--spark-registry-path-verify-interval",
+                   cfg.spark_registry_path_verify_interval_s,
+                   "Windows only (accepted and ignored elsewhere; the Registry spark is not "
+                   "enabled in any shipped agent today: no Registry spark watch is armed, so "
+                   "this setting currently changes nothing): how often, in seconds, the "
+                   "Registry spark checks each watched key for a parent that was renamed "
+                   "away (otherwise the watch stays healthy and silent). 0 (default) = OFF. "
+                   "Each check re-opens the key by path, duplicates the held handle and reads "
+                   "both canonical names; a watch whose target key does not exist yet (it "
+                   "holds the nearest existing ancestor) re-walks its path instead, one open "
+                   "per level. Three checks in a row that cannot decide fault the watch "
+                   "(\"registry watch unverifiable\"; the retry then re-opens the path). On a "
+                   "key with an auditing SACL a check writes Security-log events (measured "
+                   "once, on one key: 1 per check with Registry auditing alone, 6 with Handle "
+                   "Manipulation also on; a walk of an absent target opens once per level, "
+                   "not measured), and an open per key "
+                   "per interval can evict older events. With the check on, every "
+                   "establishment, re-arm and retry of a non-root Target watch whose first "
+                   "name read succeeds also opens the key a second time to confirm its name "
+                   "(derived, not measured: one more event, four with Handle Manipulation "
+                   "on); with it off there is no second open. A positive value also arms "
+                   "the ancestor event chain (not for HKCR watches or root keys): a "
+                   "name-only change notification on each ancestor of the path that can "
+                   "be opened and registered, so a rename away and back CAN be noticed "
+                   "through those ancestors (a partial chain and a spent wait are not "
+                   "covered; see guaranteed-state.md); it adds up to K-1 opens (K path "
+                   "components) at every establishment, re-arm, retry, event verification "
+                   "and fire of the watched key, and at the periodic check of an "
+                   "Ancestor-mode or partial-chain watch, up to one event verification "
+                   "per watch per 5 seconds whatever the interval; its Security-log cost "
+                   "on audited keys is not measured; there is no switch for the chain "
+                   "alone (0 turns it off with the check). Leave it at 0 "
+                   "where SACLs audit object access. 1..4 is raised to 5; maximum 86400. Boot-time "
+                   "only; rollback is to unset it or set 0 and restart (nothing persists). "
+                   "Env: YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL.")
+        ->default_val(0)
+        // The range is checked after the parse, NOT with ->check(CLI::Range): CLI11 runs
+        // an option's validators on an ENVIRONMENT value and silently drops a value that
+        // fails them, so an out-of-range env setting would be ignored without a word.
+        ->envname("YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL");
+
+    // SLE (ADR-3018 Decision 11): how the software_licensing source records a
     // detected per-user licence's local profile name. hash (default) = a
     // per-agent keyed pseudonym HMAC-SHA256(k_agent, profile)/16-hex; collect =
     // the raw profile name (opt-in); omit = no identifier (user_scope still marks
@@ -488,6 +653,16 @@ int main(int argc, char* argv[]) {
     bool service_mode = false;
     app.add_flag("--install-service", install_service, "Install as Windows service and exit");
     app.add_flag("--remove-service", remove_service, "Remove Windows service and exit");
+    // The scheduled task the agent starts in a signed-in user's session to run the user-session
+    // helper (yuzu-session-helper.exe, next to this program). The installer runs these beside
+    // --install-service / --remove-service.
+    bool register_session_task = false;
+    bool unregister_session_task = false;
+    app.add_flag("--register-session-task", register_session_task,
+                 "Register the scheduled task that starts the user-session helper (Windows) and "
+                 "exit");
+    app.add_flag("--unregister-session-task", unregister_session_task,
+                 "Remove the user-session helper's scheduled task (Windows) and exit");
     // Internal marker set by --install-service on the service binPath (and by the
     // installer) so the process knows to run under the SCM instead of as a console
     // program. Hidden from --help via the empty group; not meant for interactive use.
@@ -501,6 +676,39 @@ int main(int argc, char* argv[]) {
     cfg.tls_allow_system_trust = yuzu::agent::env_truthy(std::getenv("YUZU_TLS_SYSTEM_ROOTS"));
 
     CLI11_PARSE(app, argc, argv);
+
+    // See the File option's comment: refuse an out-of-range value from either source loudly.
+    if (cfg.spark_file_path_verify_interval_s < 0 ||
+        cfg.spark_file_path_verify_interval_s > 86400) {
+        std::cerr << "--spark-file-path-verify-interval (or "
+                     "YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL) must be between 0 and "
+                     "86400 seconds, got "
+                  << cfg.spark_file_path_verify_interval_s << '\n';
+        return EXIT_FAILURE;
+    }
+
+    // See the option's comment: refuse an out-of-range value from either source loudly.
+    if (cfg.spark_registry_path_verify_interval_s < 0 ||
+        cfg.spark_registry_path_verify_interval_s > 86400) {
+        std::cerr << "--spark-registry-path-verify-interval (or "
+                     "YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL) must be between 0 and "
+                     "86400 seconds, got "
+                  << cfg.spark_registry_path_verify_interval_s << '\n';
+        return EXIT_FAILURE;
+    }
+
+    if (!plugin_signature_to_verify.empty()) {
+        if (cfg.plugin_trust_bundle.empty()) {
+            std::cerr << "--verify-plugin-signature requires --plugin-trust-bundle\n";
+            return EXIT_FAILURE;
+        }
+        if (auto error = yuzu::agent::verify_plugin_signature(plugin_signature_to_verify,
+                                                              cfg.plugin_trust_bundle)) {
+            std::cerr << "Plugin signature rejected: " << *error << '\n';
+            return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
+    }
 
     // Fail closed on a combination that would silently fail OPEN.
     //
@@ -524,6 +732,54 @@ int main(int argc, char* argv[]) {
     }
 
 #ifdef _WIN32
+    if (register_session_task || unregister_session_task) {
+        namespace session_task = yuzu::agent::win;
+        if (register_session_task && unregister_session_task) {
+            std::cerr << "--register-session-task and --unregister-session-task cannot be used "
+                         "together\n";
+            return EXIT_FAILURE;
+        }
+        session_task::SessionTaskResult result;
+        if (register_session_task) {
+            wchar_t exe_path[MAX_PATH];
+            const DWORD exe_path_len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+            if (exe_path_len == 0 || exe_path_len == MAX_PATH) {
+                std::cerr << "Failed to resolve the agent's own executable path\n";
+                return EXIT_FAILURE;
+            }
+            const std::filesystem::path helper =
+                std::filesystem::path{exe_path}.parent_path() / L"yuzu-session-helper.exe";
+            std::error_code ec;
+            if (!std::filesystem::exists(helper, ec)) {
+                std::cerr << "yuzu-session-helper.exe not found next to the agent\n";
+                return EXIT_FAILURE;
+            }
+            const std::string sid = yuzu::agent::service_sid(
+                yuzu::win::from_wide(yuzu::agent::win::kServiceName));
+            if (sid.empty()) {
+                std::cerr << "Failed to derive the service's security identifier\n";
+                return EXIT_FAILURE;
+            }
+            result = session_task::register_session_task(
+                yuzu::win::from_wide(helper.c_str()), sid,
+                session_task::kSessionTaskRegisterDeadline);
+        } else {
+            result = session_task::unregister_session_task(
+                session_task::kSessionTaskRegisterDeadline);
+        }
+        if (result.status == yuzu::agent::BoundedStatus::Completed && result.hresult >= 0) {
+            std::cout << (register_session_task ? "Session helper task registered\n"
+                                                : "Session helper task removed\n");
+            return EXIT_SUCCESS;
+        }
+        std::cerr << "Failed to " << (register_session_task ? "register" : "remove")
+                  << " the session helper task ("
+                  << (result.status == yuzu::agent::BoundedStatus::Completed
+                          ? std::format("hresult 0x{:08x}", static_cast<std::uint32_t>(result.hresult))
+                          : std::string{yuzu::agent::bounded_cause(result.status)})
+                  << ")\n";
+        return EXIT_FAILURE;
+    }
     if (install_service || remove_service) {
         yuzu::win::ScHandle scm;
         scm.reset(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS));
@@ -678,6 +934,9 @@ int main(int argc, char* argv[]) {
         .data_dir = cfg.data_dir,
     };
     const auto log_opts = yuzu::agent::make_log_handoff_options(log_cli);
+    // WP06 F55: publish the RESOLVED log path to the plugins (the filesystem plugin refuses it).
+    if (log_opts.log_file)
+        cfg.log_file = *log_opts.log_file;
 
     auto created_log_handoff = yuzu::agent::LogHandoff::create(log_opts);
     if (!created_log_handoff) {
@@ -723,9 +982,24 @@ int main(int argc, char* argv[]) {
     }
 
     spdlog::info("Yuzu Agent v{} ({})", yuzu::kFullVersionString, yuzu::kGitCommitHash);
-    // SLE (ADR-0024 D11): echo the effective user_ref mode ONCE at startup — the
+#ifdef __linux__
+    spdlog::info("Linux capabilities: effective {:#x}; inheritable and ambient cleared so "
+                 "exec'd child processes do not inherit them",
+                 *effective_caps);
+#endif
+    // SLE (ADR-3018 D11): echo the effective user_ref mode ONCE at startup — the
     // per-agent HMAC key (k_agent) is NEVER logged (roadmap R16), only the mode.
     spdlog::info("software_licensing user_ref mode: {}", cfg.license_scan_user_ref);
+    spdlog::info("outbound destination guard: loopback destinations {}",
+                 cfg.allow_loopback_destinations
+                     ? "allowed (operator opt-in)"
+                     : "refused (start the agent with --allow-loopback-destinations to allow)");
+#ifdef __linux__
+    // virtualization.runtime_posture: record the opt-in ONCE at startup, never the path and no I/O
+    // (the plugin validates the value and reports a refusal on its own endpoint row).
+    spdlog::info("container runtime endpoint: {}",
+                 cfg.container_runtime_endpoint.empty() ? "unset" : "configured");
+#endif
     // #5249: say which OTA update-signature mode this process actually loaded
     // (off / bundle / bundle+require) and the bundle path, and warn on any
     // YUZU_UPDATE_* variable this agent does not read (a misspelt name is
@@ -742,6 +1016,59 @@ int main(int argc, char* argv[]) {
     yuzu::agent::log_update_signature_startup_report(
         yuzu::agent::UpdateConfig{.signature_trust_bundle = cfg.update_trust_bundle,
                                   .require_signature = cfg.update_require_signature});
+
+    // --enrollment-token-file: resolved ONCE, here -- after the log hand-off is installed
+    // (a Windows service logs to its file only from that point, so any earlier warning is
+    // lost) and before make_agent(). resolve_enrollment_token owns the decision (a token
+    // read from the file wins over --enrollment-token / YUZU_ENROLLMENT_TOKEN, and the
+    // path is cleared unless a token was consumed from it, so neither the first accepted
+    // registration nor a refusal of the token removes a path the agent took no token
+    // from; the removal is by path, so an object placed there before either goes too);
+    // this block only logs the outcome. The read stays before the SCM hand-off so its
+    // warnings reach the log file, but it is NOT unbounded: the reader runs under a 5 s deadline on
+    // yuzu::shared::bounded_call's detached worker, so an open that never returns (an
+    // oplock held on a file another account placed there) costs this start five seconds
+    // and a tokenless run, never the 30 s START_PENDING hint (error 1053). It opens the
+    // leaf without following a link, never blocks on a FIFO, refuses a UNC, device or
+    // non-fixed-drive path without opening it (Windows), and accepts only a file owned
+    // by SYSTEM/root, Administrators or this process's own account (and, on POSIX, not
+    // group/other-writable). The token itself is never logged.
+    {
+        using yuzu::agent::TokenFileOutcome;
+        // Captured BEFORE resolve_enrollment_token clears cfg.enrollment_token_file,
+        // so the log lines below still name the file.
+        const std::string path = cfg.enrollment_token_file.string();
+        const auto resolved =
+            yuzu::agent::resolve_enrollment_token(cfg.enrollment_token, cfg.enrollment_token_file);
+        if (resolved.file_outcome) {
+            switch (*resolved.file_outcome) {
+            case TokenFileOutcome::ok:
+                break;
+            case TokenFileOutcome::absent:
+                spdlog::debug("No enrollment token file at {}", path);
+                break;
+            case TokenFileOutcome::not_regular:
+                spdlog::warn("Enrollment token file {} is not a regular file; ignored", path);
+                break;
+            case TokenFileOutcome::too_large:
+                spdlog::warn("Enrollment token file {} is larger than {} bytes; ignored", path,
+                             yuzu::agent::kEnrollmentTokenFileCap);
+                break;
+            case TokenFileOutcome::unreadable:
+                spdlog::warn("Enrollment token file {} could not be read ({}); ignored", path,
+                             resolved.file_detail);
+                break;
+            case TokenFileOutcome::untrusted_owner:
+                spdlog::warn("Enrollment token file {} is not trusted ({}); ignored", path,
+                             resolved.file_detail);
+                break;
+            case TokenFileOutcome::no_token:
+                spdlog::warn("Enrollment token file {} does not hold a token; ignored", path);
+                break;
+            }
+        }
+        spdlog::info("Enrollment token source: {}", resolved.source);
+    }
 
 #ifdef _WIN32
     // #1822: hand off to the SCM ServiceMain dispatcher instead of running the
@@ -761,7 +1088,7 @@ int main(int argc, char* argv[]) {
     // (which no-ops when g_agent is null) never silently swallows a Ctrl-C/
     // SIGTERM that arrives during make_agent()'s work (a SQLite open/write in
     // resolve_agent_id() plus a trivial in-memory Agent construction -- the
-    // actual heavy work, plugin load and KV/TAR store open, happens later
+    // actual heavy work, plugin load and KV/Echo store open, happens later
     // inside agent->run() below, which was already covered by this
     // registration point before make_agent() existed). Installing the
     // handlers any earlier -- e.g. before calling make_agent() -- would

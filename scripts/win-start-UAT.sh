@@ -27,6 +27,16 @@ BUILDDIR="$YUZU_ROOT/builddir"
 GATEWAY_DIR="$YUZU_ROOT/gateway"
 UAT_DIR="$YUZU_ROOT/.uat"
 
+# Grafana admin password (#4817). deploy/docker/docker-compose.uat.yml requires
+# YUZU_GRAFANA_ADMIN_PASSWORD for every command, `down` and `ps` included. `start`
+# generates it once, keeps it here (0600 where the filesystem honours it) and
+# reuses it; an exported YUZU_GRAFANA_ADMIN_PASSWORD takes precedence and is
+# saved. `stop` and `status` only read it. It is never exported (the helper
+# un-exports it), so the native server, gateway and agent this script starts do
+# not inherit it (scripts/lib/uat-grafana-password.sh).
+GRAFANA_PASSWORD_FILE="$UAT_DIR/grafana-admin-password"
+. "$YUZU_ROOT/scripts/lib/uat-grafana-password.sh"
+
 ADMIN_USER="admin"
 ADMIN_PASS='YuzuUatAdmin1!'
 
@@ -90,8 +100,10 @@ kill_native() {
 
 kill_docker() {
     echo "Stopping Docker containers..."
+    uat_grafana_password_for_compose "$GRAFANA_PASSWORD_FILE"
     cd "$YUZU_ROOT/deploy/docker"
-    docker compose -f docker-compose.uat.yml down -v 2>/dev/null && ok "Containers stopped" || ok "No containers running"
+    YUZU_GRAFANA_ADMIN_PASSWORD="$UAT_GRAFANA_ADMIN_PASSWORD" \
+        docker compose -f docker-compose.uat.yml down -v 2>/dev/null && ok "Containers stopped" || ok "No containers running"
     cd "$YUZU_ROOT"
 }
 
@@ -110,13 +122,15 @@ show_status() {
     done
     echo ""
     echo "Docker containers:"
+    uat_grafana_password_for_compose "$GRAFANA_PASSWORD_FILE"
     cd "$YUZU_ROOT/deploy/docker"
-    docker compose -f docker-compose.uat.yml ps 2>/dev/null || echo "  (compose not running)"
+    YUZU_GRAFANA_ADMIN_PASSWORD="$UAT_GRAFANA_ADMIN_PASSWORD" \
+        docker compose -f docker-compose.uat.yml ps 2>/dev/null || echo "  (compose not running)"
     cd "$YUZU_ROOT"
     echo ""
     echo "Endpoints:"
     echo "  Dashboard:   http://localhost:8080"
-    echo "  Grafana:     http://localhost:3000 (admin/admin)"
+    printf "  Grafana:     http://localhost:3000 (%s)\n" "$(uat_grafana_password_describe "$GRAFANA_PASSWORD_FILE")"
     echo "  Prometheus:  http://localhost:9090"
     echo "  ClickHouse:  http://localhost:8123 (HTTP) / localhost:9000 (native)"
     echo "  GW Health:   http://localhost:8081/readyz"
@@ -265,14 +279,24 @@ start_all() {
     ok "Preflight checks passed"
 
     # ── Clean state ───────────────────────────────────────────────────────
+    # Refuse a bad exported Grafana password before anything is stopped (#4817).
+    uat_grafana_password_preflight
     kill_native
     kill_docker
+    # Read the saved Grafana password before the rm -rf below deletes it, so a
+    # restart keeps the same login (#4817).
+    local grafana_prev=""
+    grafana_prev="$(uat_grafana_password_stored "$GRAFANA_PASSWORD_FILE")" || grafana_prev=""
     rm -rf "$UAT_DIR"
     mkdir -p "$UAT_DIR/agent-data" "$UAT_DIR/dashboards"
 
     # ── Generate credentials ──────────────────────────────────────────────
     generate_config
     ok "Generated server config ($ADMIN_USER / $ADMIN_PASS)"
+    # Save the Grafana password again (an exported one wins, then the one read
+    # before the rm -rf) or generate the first one.
+    uat_grafana_password "$GRAFANA_PASSWORD_FILE" "$grafana_prev"
+    ok "Grafana admin password in $GRAFANA_PASSWORD_FILE"
 
     # ── Prepare dashboards for Grafana provisioning ───────────────────────
     prepare_dashboards
@@ -282,7 +306,9 @@ start_all() {
     echo ""
     echo "[1/4] Starting Prometheus + Grafana + ClickHouse (Docker)..."
     cd "$YUZU_ROOT/deploy/docker"
-    UAT_DASHBOARDS="$UAT_DIR/dashboards" docker compose -f docker-compose.uat.yml up -d 2>&1 | tail -5
+    YUZU_GRAFANA_ADMIN_PASSWORD="$UAT_GRAFANA_ADMIN_PASSWORD" \
+    UAT_DASHBOARDS="$UAT_DIR/dashboards" \
+        docker compose -f docker-compose.uat.yml up -d 2>&1 | tail -5
     cd "$YUZU_ROOT"
 
     if ! wait_for_http "http://localhost:9090/-/ready" "Prometheus" 30; then
@@ -298,7 +324,7 @@ start_all() {
     if ! wait_for_http "http://localhost:3000/api/health" "Grafana" 45; then
         warn "Grafana may still be starting (installing ClickHouse plugin...)"
     else
-        ok "Grafana up at http://localhost:3000 (admin/admin)"
+        ok "Grafana up at http://localhost:3000 (admin / $UAT_GRAFANA_ADMIN_PASSWORD)"
     fi
 
     # ── 2. Server ─────────────────────────────────────────────────────────
@@ -366,7 +392,8 @@ start_all() {
     local token_html
     token_html=$(curl -s -b "$UAT_DIR/cookies.txt" \
         -X POST http://localhost:8080/api/settings/enrollment-tokens \
-        -d "label=uat-auto&max_uses=1000&ttl=86400")
+        -H "Origin: http://localhost:8080" \
+        -d "label=uat-auto&max_uses=1000&ttl_hours=24")
     local enroll_token
     enroll_token=$(echo "$token_html" | python -c "import sys,re; m=re.search(r'[a-f0-9]{64}', sys.stdin.read()); print(m.group() if m else '')" 2>/dev/null || true)
 
@@ -383,6 +410,7 @@ start_all() {
     "$BUILDDIR/agents/core/yuzu-agent.exe" \
         --server localhost:50051 \
         --no-tls \
+        --allow-loopback-destinations \
         --data-dir "$UAT_DIR/agent-data" \
         --plugin-dir "$BUILDDIR/agents/plugins" \
         --log-level info \
@@ -401,7 +429,13 @@ start_all() {
         fi
     done
     local session_id
-    session_id=$(grep "Registered with server" "$UAT_DIR/agent.log" | python -c "import sys,re; lines=sys.stdin.read(); m=re.findall(r'session=[^ ,)]+', lines); print(m[-1] if m else 'unknown')" 2>/dev/null || echo "unknown")
+    # The agent log carries only a session_fp (#8159); the id comes from the server's own
+    # "ProxyRegister succeeded" line, joined on the fingerprint.
+    # shellcheck source=lib/agent-session-fp.sh
+    # shellcheck disable=SC1091
+    . "$YUZU_ROOT/scripts/lib/agent-session-fp.sh"
+    session_id=$(resolve_agent_session "$UAT_DIR/agent.log" "$UAT_DIR/server.log") \
+        || { fail "Cannot resolve the agent session (see message above)"; exit 1; }
     ok "Agent up ($session_id)"
 
     if echo "$session_id" | grep -q "gw-session"; then
@@ -525,6 +559,7 @@ except: print(0)
     local cmd_resp
     cmd_resp=$(curl -s -m 10 -b "$UAT_DIR/cookies.txt" \
         -X POST http://localhost:8080/api/command \
+        -H "Origin: http://localhost:8080" \
         -H "Content-Type: application/json" \
         -d '{"plugin":"os_info","action":"os_name"}' 2>/dev/null)
     local cmd_id
@@ -598,7 +633,7 @@ for r in d.get('responses',[]):
     echo ""
     echo "  Dashboard:   http://localhost:8080"
     printf "  Login:       %s / %s\n" "$ADMIN_USER" "$ADMIN_PASS"
-    echo "  Grafana:     http://localhost:3000 (admin/admin)"
+    printf "  Grafana:     http://localhost:3000 (admin / %s)\n" "$UAT_GRAFANA_ADMIN_PASSWORD"
     echo "  Prometheus:  http://localhost:9090"
     echo "  ClickHouse:  http://localhost:8123"
     echo ""

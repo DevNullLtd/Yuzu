@@ -128,7 +128,7 @@ void count_poison_close_failed(yuzu::MetricsRegistry* metrics) {
 
 // SSE is a line protocol: a newline in `event_type` would terminate the field and
 // let the rest of the string forge SSE lines. `data` is safe (format_sse re-prefixes
-// every line), but the type is not — strip rather than trust. The producer seam
+// every line, breaking on LF, CR and CRLF alike), but the type is not — strip rather than trust. The producer seam
 // (`publish`) is the only way a type reaches the wire.
 std::string sanitize_event_type(std::string type) {
     for (char& c : type) {
@@ -1008,91 +1008,6 @@ std::size_t McpStreamState::frame_bytes(const McpStreamEvent& ev) {
     return ev.event_type.size() + ev.data.size();
 }
 
-// ── RevalidateGrace ─────────────────────────────────────────────────────────
-
-RevalidateGrace::Outcome RevalidateGrace::on_verdict(StreamRevalidate verdict) {
-    switch (verdict) {
-    case StreamRevalidate::kRevoked:
-        // Authoritative revocation — an immediate kill, no grace.
-        return Outcome::kCloseCredentialRevoked;
-    case StreamRevalidate::kIndeterminate:
-        // The auth backend is unreachable — that is NOT a revocation. Ride it out for a bounded
-        // grace window rather than cutting every live stream on the fleet at the same instant.
-        // The deadline carries a per-stream jitter chosen ONCE here (Config::jitter_max).
-        if (!grace_deadline_.has_value()) {
-            // #2367: the budget is measured from the last AUTHORITATIVE confirmation, not from
-            // this tick. A credential re-check served from a cache (kValidStale below) keeps the
-            // stream alive without re-confirming anything, so starting the clock here would let
-            // cache residency and the grace window ADD — the stream rides the cache, then
-            // collects a full fresh grace window on top. Backdating keeps total survival past a
-            // real confirmation bounded by `grace`, however much of it was spent on cached
-            // answers.
-            grace_start_ = last_authoritative_ok_;
-            std::chrono::milliseconds jitter{0};
-            if (cfg_.jitter_max.count() > 0) {
-                // A per-stream offset in [0, jitter_max]. thread_local RNG seeded once per worker;
-                // non-cryptographic — this only decorrelates timers, it guards nothing.
-                static thread_local std::minstd_rand rng{static_cast<std::uint32_t>(
-                    std::chrono::steady_clock::now().time_since_epoch().count())};
-                // The modulo is done in the int64 (chrono::rep) domain and the span is clamped to
-                // a sane ceiling FIRST. If the knob ever becomes operator-controlled, a raw
-                // static_cast<uint32>(count()) + 1 could wrap to 0 (div-by-zero) on a 32-bit
-                // result_type, or silently truncate a > UINT32_MAX-ms value. Contain it here.
-                constexpr std::int64_t kMaxJitterMs = 3600 * 1000; // one hour is plenty
-                const std::int64_t span =
-                    std::min<std::int64_t>(cfg_.jitter_max.count(), kMaxJitterMs);
-                jitter = std::chrono::milliseconds{static_cast<std::int64_t>(rng()) % (span + 1)};
-            }
-            grace_deadline_ = *grace_start_ + cfg_.grace + jitter;
-        }
-        // Expiry is tested below, after the switch (kValidStale can clear a deadline, so the test
-        // must run once the verdict is known, not inline here).
-        break;
-    case StreamRevalidate::kValid:
-        // An AUTHORITATIVE confirmation: the store was asked and answered.
-        last_authoritative_ok_ = now();
-        clear_grace_deadline_();
-        break;
-    case StreamRevalidate::kValidStale:
-        // Valid, but nothing was asked of the store on this tick — the answer came from a cache
-        // with a known maximum age. Advance the floor: without using the cache entry (positive
-        // evidence the store confirmed this principal within max_staleness),
-        // last_authoritative_ok_ would only refresh on the tick that happens to MISS. A principal
-        // with several concurrent streams refreshes the shared entry from whichever stream ticks
-        // first, so every OTHER stream would ride cached answers far longer than the TTL and then
-        // face a deadline already in the past the instant the store blipped: zero grace, all at
-        // once. Clamping to now - max_staleness bounds that to one cache window per stream and
-        // can only ever move the floor FORWARD (never past now), so it cannot extend a life.
-        // Then CLEAR the deadline exactly as kValid does — a cache hit is as much a confirmation
-        // as a read-through (the entry cannot exist unless an authoritative read succeeded within
-        // the window, and a revoke erases it synchronously). Leaving a deadline armed here was
-        // the round-1 defect: two streams on one principal, the outage ends, the first re-reads
-        // and warms the shared entry, and the second then rides hits with an outage-era deadline
-        // still counting down — closing auth_unavailable against a reachable store and an Active
-        // principal, contradicting CH-4's recovered-backend invariant.
-        if (cfg_.max_staleness.count() > 0) {
-            last_authoritative_ok_ = std::max(last_authoritative_ok_, now() - cfg_.max_staleness);
-        }
-        clear_grace_deadline_();
-        break;
-    default:
-        // Fail CLOSED on an enumerator this state machine does not know, matching
-        // auth_routes.cpp's `return R::kRevoked` fall-out: falling out of the switch would leave
-        // the stream RUNNING on an auth answer nobody interpreted.
-        return Outcome::kCloseAuthUnavailable;
-    }
-
-    // Fire a backdated kIndeterminate deadline on its OWN arming tick. Only the kIndeterminate arm
-    // leaves a deadline armed past this point (kValid and kValidStale both cleared it above); its
-    // deadline is backdated to last_authoritative_ok_, so it can already be in the past when first
-    // armed, and the pre-#2367 "arm now, test next tick" shape would grant an extra tick of life
-    // to a stream whose budget was already spent.
-    if (grace_deadline_.has_value() && now() > *grace_deadline_) {
-        return Outcome::kCloseAuthUnavailable;
-    }
-    return Outcome::kContinue;
-}
-
 // ── McpStreamPump ───────────────────────────────────────────────────────────
 
 McpStreamPump::McpStreamPump(std::shared_ptr<McpStreamSink> sink,
@@ -1661,11 +1576,15 @@ bool McpPostPump::pump_once_impl(const WriteFn& write) {
 // ── GET tail ────────────────────────────────────────────────────────────────
 
 void handle_get_tail(const httplib::Request& req, httplib::Response& res,
-                     const std::string& principal, McpSessionRegistry& sessions,
+                     const McpSessionBinding& binding, McpSessionRegistry& sessions,
                      sse_bus::StreamBudget* budget, const StreamRevalidateFn& revalidate,
                      yuzu::MetricsRegistry* metrics, const StreamAuditFn& audit_fn,
                      std::size_t per_principal_cap, StreamAuditPrincipal audit_principal,
                      const StreamPrincipalAuditFn& principal_audit_fn) {
+    // Everything below that is per-principal (the StreamBudget lease, the per-tick
+    // revalidation) keys on the username alone; the credential class only gates the
+    // session lookups.
+    const std::string& principal = binding.principal;
     const auto cid = yuzu::server::detail::make_correlation_id();
     const auto audit = [&](const char* action, const char* result, const std::string& target_id,
                            const std::string& detail) {
@@ -1703,11 +1622,17 @@ void handle_get_tail(const httplib::Request& req, httplib::Response& res,
              "initialize first, then send the returned Mcp-Session-Id on GET", std::nullopt, sid);
         return;
     }
-    if (sessions.validate_and_touch(sid, principal) != McpSessionRegistry::ValidateResult::kValid) {
-        // Unknown / expired / bound to another principal — one answer for all three
-        // (no cross-principal existence oracle, Decision 15(a) / CH-8).
-        deny(404, kMcpUnknownSession, "Unknown or expired session", "unknown_session",
-             "re-initialize to mint a new session", std::nullopt, sid);
+    const auto validated = sessions.validate_and_touch(sid, binding);
+    if (validated != McpSessionRegistry::ValidateResult::kValid) {
+        // Unknown / expired / bound to another principal / minted under another credential
+        // class: one WIRE answer for all four (no cross-principal existence oracle,
+        // Decision 15(a) / CH-8). Only the same-principal class mismatch is told apart, in
+        // the audit row and the reject counter, because it is the signal that a weaker (or
+        // otherwise different) credential of the owner is probing the session (#4754).
+        // The registry left the owner's session untouched.
+        deny(404, kMcpUnknownSession, "Unknown or expired session",
+             session_reject_reason(validated), "re-initialize to mint a new session",
+             std::nullopt, sid);
         return;
     }
     if (!transport::accept_wants_sse(req.get_header_value("Accept"))) {
@@ -1721,7 +1646,7 @@ void handle_get_tail(const httplib::Request& req, httplib::Response& res,
     const std::uint64_t last_event_id =
         parse_last_event_id(req.get_header_value("Last-Event-ID"));
 
-    auto stream = sessions.stream_for(sid, principal);
+    auto stream = sessions.stream_for(sid, binding);
     if (!stream) {
         deny(404, kMcpUnknownSession, "Unknown or expired session", "unknown_session",
              "re-initialize to mint a new session", std::nullopt, sid);
@@ -1733,7 +1658,7 @@ void handle_get_tail(const httplib::Request& req, httplib::Response& res,
         // The cursor's frames are gone. Terminate the session so the client's next
         // POST 404s too — one coherent "re-initialize" signal, and no abandoned
         // session lingering against the session cap.
-        (void)sessions.terminate(sid, principal);
+        (void)sessions.terminate(sid, binding);
         (void)audit("mcp.session.close", "success",
                     yuzu::server::detail::sanitize_detail_value(sid.substr(0, 8)),
                     "reason=replay_window_exceeded cid=" + cid);
@@ -1850,8 +1775,8 @@ void handle_get_tail(const httplib::Request& req, httplib::Response& res,
     // `sessions` is a ServerImpl member; stop() joins the web workers before any member
     // destructs, so no provider can outlive it.
     auto* registry = &sessions;
-    auto session_alive = [registry, sid, principal]() {
-        return registry->validate_and_touch(sid, principal) ==
+    auto session_alive = [registry, sid, binding]() {
+        return registry->validate_and_touch(sid, binding) ==
                McpSessionRegistry::ValidateResult::kValid;
     };
     // Production config: spread the indeterminate-grace deadline by up to half the grace

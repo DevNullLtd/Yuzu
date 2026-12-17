@@ -9,12 +9,14 @@
 #include "bundle_service.hpp"
 #include "pg/pg_pool.hpp"
 #include "response_store.hpp"
+#include "test_forensics_tier_fixture.hpp" // #4990
 
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -47,6 +49,7 @@ struct FakeDispatch {
         bool principal_is_admin = false;
         yuzu::server::ApprovalProvenance approval_provenance =
             yuzu::server::ApprovalProvenance::None;
+        bool service_scoped = false; // #9162
     };
     std::vector<Call> calls;
     int sent = 1; // agents_reached returned for every step
@@ -60,7 +63,7 @@ struct FakeDispatch {
             -> yuzu::server::ConfinedDispatchOutcome {
             calls.push_back(Call{plugin, action, correlation, agent_ids, caller.exec_visible,
                                  caller.principal, caller.principal_is_admin,
-                                 caller.approval_provenance});
+                                 caller.approval_provenance, caller.service_scoped});
             return {.sent = sent, .command_id = "cmd-" + plugin + "-" + action};
         };
     }
@@ -76,9 +79,20 @@ BundleOrchestrator::AuditSink null_audit() {
               const std::string&) {};
 }
 
+// A caller holding a global Forensics:Read (every row visible) and one holding none.
+ResponseTierFilter open_tier() {
+    return ResponseTierFilter::exclude(yuzu::server::test::forensics_plugin_set(), std::nullopt);
+}
+ResponseTierFilter non_holder_tier() {
+    return ResponseTierFilter::exclude(yuzu::server::test::forensics_plugin_set(),
+                                       yuzu::server::authz::deny_all());
+}
+
 void put_response(ResponseStore& store, const std::string& correlation,
-                  const std::string& command_id, int status, const std::string& output) {
+                  const std::string& command_id, int status, const std::string& output,
+                  const std::string& plugin = {}) {
     StoredResponse r;
+    r.plugin = plugin;
     r.execution_id = correlation;  // stamped with the bundle correlation id
     r.instruction_id = command_id; // == the dispatched command_id
     r.agent_id = "agent-1";
@@ -159,6 +173,49 @@ TEST_CASE("orchestrator threads the caller's exec_visible into DispatchFn unchan
     }
 }
 
+TEST_CASE("orchestrator audits a step the dispatch chokepoint refused as denied, not no_agents (#9164 review)",
+          "[pg][bundle][orchestrator][9162]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    // Step 1 is refused by the chokepoint (a missing grant or a service-token ceiling); step 2 simply
+    // reaches no device. Only the first is a denial.
+    BundleOrchestrator orch(
+        [](const std::string&, const std::string& action, const std::vector<std::string>&,
+           const std::string&, const std::unordered_map<std::string, std::string>&,
+           const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            yuzu::server::ConfinedDispatchOutcome o;
+            if (action == two_steps()[0].action)
+                o.denied = yuzu::server::detail::DispatchDenial{
+                    yuzu::server::detail::DispatchDenialReason::Forbidden, "UserManagement",
+                    yuzu::server::authz::Operation::Read};
+            return o;
+        },
+        &store, fixed_id("deny"));
+    std::vector<std::pair<std::string, std::string>> rows; // verb, result|detail
+    BundleOrchestrator::AuditSink sink = [&](const std::string& verb, const std::string& result,
+                                             const std::string&, const std::string&,
+                                             const std::string& detail) {
+        rows.emplace_back(verb, result + "|" + detail);
+    };
+    (void)orch.dispatch("agent-1", two_steps(), "alice", sink);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].second.rfind("denied|", 0) == 0);
+    CHECK(rows[0].second.find("reason=forbidden") != std::string::npos);
+    CHECK(rows[0].second.find("service_scoped") == std::string::npos); // an ordinary caller's refusal
+    // The same refusal for a service-scoped token says so: the cause may be the ceiling.
+    rows.clear();
+    (void)orch.dispatch("agent-1", two_steps(), "alice", sink, std::nullopt, false,
+                        yuzu::server::ApprovalProvenance::None, /*service_scoped=*/true);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].second.find("service_scoped=true") != std::string::npos);
+    CHECK(rows[1].second.find("service_scoped") == std::string::npos); // no denial, no marker
+    CHECK(rows[1].second.rfind("no_agents|", 0) == 0);
+    CHECK(rows[1].second.find("reason=") == std::string::npos);
+}
+
 TEST_CASE("orchestrator threads principal_is_admin and approval_provenance into DispatchFn "
           "unchanged (#1398, adversarial-review finding)",
           "[pg][bundle][orchestrator][1398]") {
@@ -198,6 +255,23 @@ TEST_CASE("orchestrator threads principal_is_admin and approval_provenance into 
             CHECK_FALSE(call.principal_is_admin);
             CHECK(call.approval_provenance == yuzu::server::ApprovalProvenance::Ticket);
         }
+    }
+    SECTION("a service-scoped caller reaches every step flagged (#9162)") {
+        auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit(), std::nullopt,
+                                 /*principal_is_admin=*/false,
+                                 yuzu::server::ApprovalProvenance::None,
+                                 /*service_scoped=*/true);
+        CHECK(res.expected == 2);
+        REQUIRE(fd.calls.size() == 2);
+        for (const auto& call : fd.calls)
+            CHECK(call.service_scoped);
+    }
+    SECTION("the default leaves the flag off") {
+        auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit(), std::nullopt);
+        CHECK(res.expected == 2);
+        REQUIRE(fd.calls.size() == 2);
+        for (const auto& call : fd.calls)
+            CHECK_FALSE(call.service_scoped);
     }
     SECTION("neither admin nor ticket — defaults preserved, matching pre-#1398 behavior for an "
             "ungated pair") {
@@ -239,7 +313,7 @@ TEST_CASE("orchestrator collate groups responses in request order", "[pg][bundle
     auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit());
 
     // Before any response: not complete.
-    auto a0 = orch.collate(res.correlation_id, "alice", /*is_admin=*/false);
+    auto a0 = orch.collate(res.correlation_id, "alice", /*is_admin=*/false, open_tier());
     REQUIRE(a0.has_value());
     CHECK_FALSE(a0->complete);
     CHECK(a0->received == 0);
@@ -248,7 +322,7 @@ TEST_CASE("orchestrator collate groups responses in request order", "[pg][bundle
     put_response(store, "bundle-abc", "cmd-os_info-os_name", 1, "os_name|Win");
     put_response(store, "bundle-abc", "cmd-os_info-uptime", 1, "up 3d");
 
-    auto a1 = orch.collate(res.correlation_id, "alice", false);
+    auto a1 = orch.collate(res.correlation_id, "alice", false, open_tier());
     REQUIRE(a1.has_value());
     CHECK(a1->complete);
     CHECK(a1->received == 2);
@@ -269,7 +343,7 @@ TEST_CASE("orchestrator: a step that reached no agent is dispatch-failed (termin
     BundleOrchestrator orch(fd.fn(), &store, fixed_id("abc"));
 
     auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit());
-    auto a = orch.collate(res.correlation_id, "alice", false);
+    auto a = orch.collate(res.correlation_id, "alice", false, open_tier());
     REQUIRE(a.has_value());
     CHECK(a->complete); // dispatch-failed steps are terminal, don't hold it open
     CHECK(a->received == 0);
@@ -288,11 +362,11 @@ TEST_CASE("orchestrator collate enforces ownership (IDOR guard)", "[pg][bundle][
     auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit());
 
     // Wrong principal, not admin → nullopt (indistinguishable from not-found).
-    CHECK_FALSE(orch.collate(res.correlation_id, "mallory", /*is_admin=*/false).has_value());
+    CHECK_FALSE(orch.collate(res.correlation_id, "mallory", /*is_admin=*/false, open_tier()).has_value());
     // Admin override is allowed.
-    CHECK(orch.collate(res.correlation_id, "mallory", /*is_admin=*/true).has_value());
+    CHECK(orch.collate(res.correlation_id, "mallory", /*is_admin=*/true, open_tier()).has_value());
     // Owner is allowed.
-    CHECK(orch.collate(res.correlation_id, "alice", false).has_value());
+    CHECK(orch.collate(res.correlation_id, "alice", false, open_tier()).has_value());
 }
 
 TEST_CASE("orchestrator collate of an unknown correlation id is nullopt", "[pg][bundle][orchestrator]") {
@@ -302,7 +376,7 @@ TEST_CASE("orchestrator collate of an unknown correlation id is nullopt", "[pg][
     ResponseStore store(pool);
     REQUIRE(store.is_open());
     BundleOrchestrator orch(fd.fn(), &store, fixed_id("abc"));
-    auto agg = orch.collate("bundle-nope", "alice", false);
+    auto agg = orch.collate("bundle-nope", "alice", false, open_tier());
     CHECK_FALSE(agg.has_value());
     CHECK(agg.error() == CollateError::kNotFoundOrDenied);
 }
@@ -322,7 +396,7 @@ TEST_CASE("orchestrator collate distinguishes a degraded store read from not-fou
     BundleOrchestrator orch(fd.fn(), &bad_store, fixed_id("abc"));
 
     auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit());
-    auto agg = orch.collate(res.correlation_id, "alice", /*is_admin=*/false);
+    auto agg = orch.collate(res.correlation_id, "alice", /*is_admin=*/false, open_tier());
     CHECK_FALSE(agg.has_value());
     CHECK(agg.error() == CollateError::kDegraded); // NOT kNotFoundOrDenied
 }
@@ -335,7 +409,7 @@ TEST_CASE("orchestrator collate with an unwired response store is a degrade not 
     FakeDispatch fd;
     BundleOrchestrator orch(fd.fn(), /*response_store=*/nullptr, fixed_id("abc"));
     auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit());
-    auto agg = orch.collate(res.correlation_id, "alice", /*is_admin=*/false);
+    auto agg = orch.collate(res.correlation_id, "alice", /*is_admin=*/false, open_tier());
     CHECK_FALSE(agg.has_value());
     CHECK(agg.error() == CollateError::kDegraded);
 }
@@ -369,7 +443,7 @@ TEST_CASE("orchestrator: a throwing dispatch step is isolated, manifest still st
     BundleOrchestrator::DispatchResult res;
     REQUIRE_NOTHROW(res = orch.dispatch("agent-1", *specs, "alice", null_audit()));
 
-    auto agg = orch.collate(res.correlation_id, "alice", /*is_admin=*/false);
+    auto agg = orch.collate(res.correlation_id, "alice", /*is_admin=*/false, open_tier());
     REQUIRE(agg.has_value()); // not orphaned
     REQUIRE(agg->steps.size() == 3);
     CHECK(agg->steps[1].state == BundleStepState::DispatchFailed); // the throwing step
@@ -395,12 +469,12 @@ TEST_CASE("orchestrator: a single boundary poll does not self-evict; polling sli
     // CH-3: first/only poll exactly at created_at + ttl + 1 still serves it
     // (collate finds BEFORE sweeping).
     clock = 1000 + ttl + 1;
-    CHECK(orch.collate(res.correlation_id, "alice", false).has_value());
+    CHECK(orch.collate(res.correlation_id, "alice", false, open_tier()).has_value());
 
     // CH-4: that poll slid the window — a poll within ttl of the LAST poll works,
     // even though it is far past the original created_at.
     clock += ttl;
-    CHECK(orch.collate(res.correlation_id, "alice", false).has_value());
+    CHECK(orch.collate(res.correlation_id, "alice", false, open_tier()).has_value());
 }
 
 TEST_CASE("orchestrator: an abandoned (un-polled) bundle is eventually swept",
@@ -423,7 +497,7 @@ TEST_CASE("orchestrator: an abandoned (un-polled) bundle is eventually swept",
     // a fresh dispatch triggers the sweep that drops it.
     clock = 1000 + ttl + 31000;
     orch.dispatch("agent-1", two_steps(), "alice", null_audit());
-    CHECK_FALSE(orch.collate(abandoned.correlation_id, "alice", false).has_value());
+    CHECK_FALSE(orch.collate(abandoned.correlation_id, "alice", false, open_tier()).has_value());
 }
 
 TEST_CASE("orchestrator: an empty principal can never collate (sec-M2/CH-7)",
@@ -436,9 +510,9 @@ TEST_CASE("orchestrator: an empty principal can never collate (sec-M2/CH-7)",
     BundleOrchestrator orch(fd.fn(), &store, fixed_id("abc"));
     auto res = orch.dispatch("agent-1", two_steps(), /*principal=*/"", null_audit());
     // Even the (empty) dispatcher cannot collate — empty principal never owns.
-    CHECK_FALSE(orch.collate(res.correlation_id, "", /*is_admin=*/false).has_value());
+    CHECK_FALSE(orch.collate(res.correlation_id, "", /*is_admin=*/false, open_tier()).has_value());
     // Admin break-glass still works.
-    CHECK(orch.collate(res.correlation_id, "", /*is_admin=*/true).has_value());
+    CHECK(orch.collate(res.correlation_id, "", /*is_admin=*/true, open_tier()).has_value());
 }
 
 TEST_CASE("orchestrator: cap eviction drops the oldest manifest (QE-S3)",
@@ -458,7 +532,48 @@ TEST_CASE("orchestrator: cap eviction drops the oldest manifest (QE-S3)",
     auto a = orch.dispatch("agent-1", two_steps(), "alice", null_audit());
     auto b = orch.dispatch("agent-1", two_steps(), "alice", null_audit());
     auto c = orch.dispatch("agent-1", two_steps(), "alice", null_audit()); // cap → evict oldest (a)
-    CHECK_FALSE(orch.collate(a.correlation_id, "alice", false).has_value());
-    CHECK(orch.collate(b.correlation_id, "alice", false).has_value());
-    CHECK(orch.collate(c.correlation_id, "alice", false).has_value());
+    CHECK_FALSE(orch.collate(a.correlation_id, "alice", false, open_tier()).has_value());
+    CHECK(orch.collate(b.correlation_id, "alice", false, open_tier()).has_value());
+    CHECK(orch.collate(c.correlation_id, "alice", false, open_tier()).has_value());
+}
+
+TEST_CASE("orchestrator collate: a Forensics step's output is the caller's Forensics tier, not the "
+          "dispatcher's (#4990)",
+          "[pg][bundle][orchestrator][forensics_tier]") {
+    FakeDispatch fd;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    BundleOrchestrator orch(fd.fn(), &store, fixed_id("abc"));
+
+    const std::string forensic = yuzu::server::test::kForensicsPlugin;
+    auto steps = validate_bundle_steps(
+        R"([{"plugin":"browser_inventory","action":"profiles"},{"plugin":"os_info","action":"uptime"}])");
+    REQUIRE(steps.has_value());
+    auto res = orch.dispatch("agent-1", *steps, "alice", null_audit());
+    put_response(store, "bundle-abc", "cmd-browser_inventory-profiles", 1, "marker-4990-bundle",
+                 forensic);
+    put_response(store, "bundle-abc", "cmd-os_info-uptime", 1, "up 3d", "os_info");
+
+    SECTION("a non-holder: the Forensics step has no output, the ordinary step is unchanged") {
+        auto agg = orch.collate(res.correlation_id, "alice", /*is_admin=*/true, non_holder_tier());
+        REQUIRE(agg.has_value());
+        REQUIRE(agg->steps.size() == 2);
+        CHECK(agg->steps[0].output.empty());
+        CHECK(agg->steps[1].output == "up 3d");
+        CHECK(agg->received == 1);
+    }
+    SECTION("a holder sees both") {
+        auto agg = orch.collate(res.correlation_id, "alice", false, open_tier());
+        REQUIRE(agg.has_value());
+        CHECK(agg->steps[0].output == "marker-4990-bundle");
+        CHECK(agg->steps[1].output == "up 3d");
+    }
+    SECTION("an unwired plugin set refuses every row") {
+        auto agg = orch.collate(res.correlation_id, "alice", false,
+                                ResponseTierFilter::refuse_unwired());
+        REQUIRE(agg.has_value());
+        CHECK(agg->received == 0);
+    }
 }

@@ -1,19 +1,31 @@
 #include "workflow_routes.hpp"
+#include "model_param_helpers.hpp"
 
 #include "command_capability.hpp"        // CommandCapability / ClassificationError / CommandCapabilityRegistry
 #include "compliance_eval.hpp"
+#include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
+#include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /sse/executions/{id}
+#include "dispatch_denial_text.hpp" // describe_dispatch_denial: the shared wording of a build-time denial (ADR-3011)
+#include "dispatch_secrets.hpp"     // secret_reference_refusal: the one reference check (ADR-3011)
 #include "dispatch_destructive_gate.hpp" // BR-001: evaluate_destructive_targeting / requires_explicit_targets
 #include "dispatch_target_shape.hpp" // check_targeting_shape — the omitted-vs-supplied rule (#2500)
+#include "dispatch_zero_reach.hpp"   // #2673: the shared no-targets wording
 #include "event_bus.hpp"
+#include "json_value_budget.hpp" // json_exceeds_value_count: the JSON-form body breadth bound
+#include "forensics_read_audit.hpp" // #4990: response.forensics.read
 #include "executions_page_render.hpp" // Operate O1: view=page renderers
+#include "workflows_page_render.hpp" // Operate WF-A: workflows + schedules page renderers
 #include "execution_event_bus.hpp"
 #include "execution_event_scope.hpp"
 #include "execution_scope_rules.hpp" // execution_visible / confined_projection (shared with GET /api/v1/executions)
 #include "http_route_sink.hpp"
+#include "instruction_execute.hpp" // instruction_execute::definition_needs_approval (#7110 post-row recheck)
 #include "instruction_param_schema.hpp" // ParamValidatorCache: stored parameter_schema enforcement
 #include "name_lookup_memo.hpp"  // Operate O1: one render's definition-name lookups
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
+#include "mcp_policy.hpp"  // mcp::requires_approval (approval_gated_hint)
 #include "principal_quota_gate.hpp" // detail::adopt_quota_slot_into_stream (UP-1)
+#include "principal_class.hpp" // principal_class_resolved: the attach-time class of the close row (#7815)
 #include "product_pack_model.hpp" // #4029: shared row/detail builders + error classifiers
 #include "rest_a4_envelope.hpp"     // detail::error_json_a4, make_correlation_id
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial (deny_service_scoped_scope_estimate) —
@@ -23,30 +35,149 @@
 #include "web_utils.hpp"
 #include "schedule_model.hpp" // ADR-0031 WS-A4 (seventh family): schedule_row_json, split out of workflow_model.hpp
 #include "workflow_execution_list_model.hpp" // shared REST+MCP parser/row builder for the run list
+#include "workflow_execute_routes.hpp" // #2146 batch B: POST /api/v1/workflows/{id}/execute
 #include "workflow_model.hpp" // #4030: shared workflow/workflow-execution row builders
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <yuzu/log_token.hpp> // log_token (the post-row recheck's audit detail and log lines)
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <chrono>
 #include <cstring>
 #include <expected>
 #include <format>
+#include <limits>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace yuzu::server {
 
 namespace {
+/// The most structural JSON values of the JSON form of `POST /api/workflows` and `POST
+/// /api/product-packs` (`{"yaml_source": "..."}`, one field): the central body-cap stage does not
+/// scan these two classes because their other form is raw YAML, not JSON.
+constexpr std::size_t kYamlEnvelopeMaxJsonValues = 1'000;
 constexpr const char* kParamRejectRoute = "instruction_execute";
 constexpr const char* kParamRejectReasons[] = {"shape", "violation", "schema_invalid"};
+
+// A status the server decided itself when it gave up on a device (#2673), even if an answer
+// arrived later. Only `ExecutionTracker::overlay_server_outcomes` puts one in a list; the
+// drawer shows no exit code or duration for it.
+[[nodiscard]] bool drawer_server_outcome(std::string_view status) {
+    return status == "timed_out" || status == "unknown";
+}
+
+// What the executions drawer colours and counts as failed.
+[[nodiscard]] bool drawer_counts_as_failed(std::string_view status) {
+    return status == "failure" || status == "timeout" || status == "rejected" ||
+           drawer_server_outcome(status);
+}
+
+// The Workflows page fragments answer every refusal and degrade as a 200 note (htmx drops
+// 4xx/5xx bodies); nothing from the gate's own body reaches the fragment.
+void fragment_note(httplib::Response& res, const char* attr, std::string_view text) {
+    res.status = 200;
+    res.headers.erase("Retry-After");
+    res.set_content(std::string("<div class=\"empty-state\" data-") + attr + "=\"true\">" +
+                        html_escape(std::string(text)) + "</div>",
+                    "text/html; charset=utf-8");
+}
+
+// A render hint must not become a denial. A supervised-tier MCP token holds the grant yet is
+// approval-gated on every non-MCP transport (mcp::requires_approval, the predicate
+// AuthRoutes::require_tier_policy applies), so probing it through the gate would write one
+// auth.approval_required row per probe per render. This answers from the session alone: no gate
+// call, no row. A hint only; the action routes keep their own gate.
+[[nodiscard]] bool approval_gated_hint(const std::optional<auth::Session>& session,
+                                       std::string_view securable_type, std::string_view operation) {
+    return session && !session->mcp_tier.empty() &&
+           mcp::requires_approval(session->mcp_tier, securable_type, operation);
+}
+
+// Operate Executions page (`detail?view=page`): the collapsed responses list of the devices
+// slot. The drawer keeps its own inline copy of this lookup in the detail route; the two
+// must stay in step (primary query by execution id, legacy window fallback for rows
+// without one, then the caller's scope filter once over the merged set). Returns at most
+// `kDeviceResponsesCap` rows plus the pre-cap total, so a large run does not re-send every
+// output on each live refresh.
+struct PageResponses {
+    std::vector<operate_pages::DeviceResponse> rows;
+    std::size_t total{0};
+    operate_pages::ResponsesState state{operate_pages::ResponsesState::kOk};
+    ForensicsServed forensics; // #4990: the Forensics-tier rows among `rows` (the served ones)
+};
+
+/// What the drawer may show of the responses section (#4990): see `Deps::response_probe_fn`.
+enum class ResponseAccess { kGranted, kDenied, kUnknown };
+
+PageResponses collect_page_responses(ResponseStore* store, ResponseAccess access,
+                                     const ResponseTierFilter& tier,
+                                     const ForensicsPluginSet* forensics_plugins,
+                                     const Execution& exec,
+                                     const std::vector<AgentExecStatus>& visible_agents,
+                                     const authz::VisibleSet& scope) {
+    PageResponses out;
+    // #4990: no Response:Read, or an unconfirmed check => no store read, no rows and no count (the
+    // section says which).
+    if (access == ResponseAccess::kDenied) {
+        out.state = operate_pages::ResponsesState::kNeedsResponseRead;
+        return out;
+    }
+    if (access == ResponseAccess::kUnknown) {
+        out.state = operate_pages::ResponsesState::kPermissionUnconfirmed;
+        return out;
+    }
+    if (!store || !store->is_open()) {
+        out.state = operate_pages::ResponsesState::kUnavailable;
+        return out;
+    }
+    ResponseQuery rq;
+    rq.since = exec.dispatched_at;
+    rq.until = exec.completed_at > 0 ? exec.completed_at : now_epoch_seconds();
+    rq.limit = 500;
+    auto primary = store->query_by_execution(exec.id, tier, rq);
+    bool degraded = !primary.has_value();
+    auto responses = primary.value_or(std::vector<StoredResponse>{});
+    if (responses.empty()) {
+        auto legacy = store->query(exec.definition_id, tier, rq);
+        degraded = degraded || !legacy.has_value();
+        std::unordered_map<std::string, bool> in_set;
+        for (const auto& a : visible_agents)
+            in_set[a.agent_id] = true;
+        for (auto& r : legacy.value_or(std::vector<StoredResponse>{})) {
+            if (r.execution_id.empty() && in_set.count(r.agent_id))
+                responses.push_back(std::move(r));
+        }
+    }
+    if (degraded)
+        out.state = operate_pages::ResponsesState::kDegraded;
+    std::vector<operate_pages::DeviceResponse> rows;
+    for (auto& r : responses) {
+        if (scope && !authz::in_scope(scope, r.agent_id))
+            continue;
+        ++out.total;
+        if (out.rows.size() < operate_pages::kDeviceResponsesCap) {
+            // A degraded read renders the degraded notice, never these rows, so they are not
+            // "served" and must not be counted for the response.forensics.read row.
+            if (!degraded)
+                out.forensics.note(r.plugin, forensics_plugins);
+            out.rows.push_back({std::move(r.agent_id), std::move(r.output),
+                                std::move(r.error_detail), static_cast<int>(r.status), r.timestamp,
+                                r.received_at_ms});
+        }
+    }
+    return out;
+}
 } // namespace
 
 void seed_instruction_param_rejected_metrics(yuzu::MetricsRegistry& metrics) {
@@ -57,9 +188,12 @@ void seed_instruction_param_rejected_metrics(yuzu::MetricsRegistry& metrics) {
                      "(HTTP 400). reason=schema_invalid: the stored schema cannot be prepared, so "
                      "the call fails closed (HTTP 500).",
                      "counter");
-    for (const char* reason : kParamRejectReasons)
-        metrics.counter("yuzu_server_instruction_param_rejected_total",
-                        {{"route", kParamRejectRoute}, {"reason", reason}});
+    // The v1 REST twin shares the legacy route's label (same capability); the MCP twin
+    // (execute_instruction_definition) uses the `mcp` label. See instruction_execute.hpp.
+    for (const char* route : {kParamRejectRoute, "mcp"})
+        for (const char* reason : kParamRejectReasons)
+            metrics.counter("yuzu_server_instruction_param_rejected_total",
+                            {{"route", route}, {"reason", reason}});
 }
 
 // #4029: `product_pack_error_status`/`product_pack_client_message` moved to
@@ -79,8 +213,12 @@ void seed_instruction_param_rejected_metrics(yuzu::MetricsRegistry& metrics) {
 // unavailability, not "this item doesn't exist"; using the tolerated not_found prefix here
 // would let the caller (ProductPackStore::uninstall()/install()'s compensation path) proceed
 // as if the item were already gone while it's still live underneath. PolicyFragment/Policy's
-// origin stores are still bool-only — `false` there maps to a tolerated not_found, matching
-// pre-ADR-0058 behaviour for those kinds.
+// origin stores are still bool-only: `delete_fragment`/`delete_policy` answer a bare `false` for
+// "absent", for "a policy still uses this fragment" (a refusal) and for a database fault alike. A
+// `false` is therefore read back (get_fragment/get_policy, and for a fragment the policies that
+// use it) so only the first two stay a tolerated not_found; a fault, or a read that cannot tell,
+// is a db_error and aborts the uninstall before the pack is tombstoned. Without the read-back a
+// lost lease on the fragment delete answered 200 and left a fragment naming a deleted definition.
 static ItemUninstallFn make_item_delete_fn(InstructionStore* instruction_store,
                                            PolicyStore* policy_store,
                                            WorkflowEngine* workflow_engine) {
@@ -93,13 +231,40 @@ static ItemUninstallFn make_item_delete_fn(InstructionStore* instruction_store,
                                        "instruction store unavailable");
             return instruction_store->delete_definition(item_id);
         } else if (kind == "PolicyFragment") {
-            if (policy_store && policy_store->delete_fragment(item_id))
+            if (!policy_store)
+                return std::unexpected("not_found: policy fragment '" + item_id + "'");
+            if (policy_store->delete_fragment(item_id))
                 return {};
-            return std::unexpected("not_found: policy fragment '" + item_id + "'");
+            const auto db_error = [&](const char* why) {
+                return std::unexpected(std::string(kProductPackDbErrorPrefix) +
+                                       "policy fragment '" + item_id + "' " + why);
+            };
+            const auto present = policy_store->get_fragment(item_id);
+            if (!present)
+                return db_error("could not be confirmed after a failed delete");
+            if (!*present)
+                return std::unexpected("not_found: policy fragment '" + item_id + "'");
+            const auto used = policy_store->query_policies(
+                PolicyQuery{.fragment_filter = item_id, .limit = 1});
+            if (!used)
+                return db_error("could not be checked for policies that use it");
+            if (!used->empty())
+                return std::unexpected("not_found: policy fragment '" + item_id +
+                                       "' is still used by a policy");
+            return db_error("was not deleted and no policy uses it");
         } else if (kind == "Policy") {
-            if (policy_store && policy_store->delete_policy(item_id))
+            if (!policy_store)
+                return std::unexpected("not_found: policy '" + item_id + "'");
+            if (policy_store->delete_policy(item_id))
                 return {};
-            return std::unexpected("not_found: policy '" + item_id + "'");
+            const auto present = policy_store->get_policy(item_id);
+            if (!present)
+                return std::unexpected(std::string(kProductPackDbErrorPrefix) + "policy '" +
+                                       item_id + "' could not be confirmed after a failed delete");
+            if (!*present)
+                return std::unexpected("not_found: policy '" + item_id + "'");
+            return std::unexpected(std::string(kProductPackDbErrorPrefix) + "policy '" + item_id +
+                                   "' was not deleted");
         } else if (kind == "Workflow") {
             if (!workflow_engine)
                 return std::unexpected(std::string(kProductPackDbErrorPrefix) +
@@ -139,8 +304,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     auto perm_fn = std::move(deps.perm_fn);
     // #1712 / #3290 Phase 2 — see WorkflowRoutes::FleetReadFn's doc comment.
     auto fleet_read_fn = std::move(deps.fleet_read_fn);
+    auto response_probe_fn = std::move(deps.response_probe_fn); // #4990: quiet Response:Read probe
     auto audit_fn = std::move(deps.audit_fn);
+    auto persist_audit_fn = std::move(deps.persist_audit_fn); // #4990
+    auto probe_perm_fn = std::move(deps.probe_perm_fn);
     auto emit_fn = std::move(deps.emit_fn);
+    auto emit_event_fn = std::move(deps.emit_event_fn);
     auto scope_fn = std::move(deps.scope_fn);
     auto* workflow_engine = deps.workflow_engine;
     auto* execution_tracker = deps.execution_tracker;
@@ -149,8 +318,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     auto* product_pack_store = deps.product_pack_store;
     auto* instruction_store = deps.instruction_store;
     auto* policy_store = deps.policy_store;
+    auto referrers_fn = deps.referrers_fn; // M2: the pack uninstall's definition-referrer guard
     auto* approval_manager = deps.approval_manager;
     auto* response_store = deps.response_store;
+    const auto* forensics_plugins = deps.forensics_plugins; // #4990
+    auto forensics_visibility_fn = deps.forensics_visibility_fn; // #4990
     auto* execution_event_bus = deps.execution_event_bus;
     auto* metrics = deps.metrics;
     auto* capability_registry = deps.capability_registry; // BR-001
@@ -188,9 +360,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // Confinement (ADR-0017): the SOLE gate is `fleet_read_fn`
     // (require_fleet_read) -- never stacked with perm_fn on the same
     // (Execution, Read) pair. A confined caller gets the SAME owner-or-visible
-    // view as the v1 twin GET /api/v1/executions, except service-scoped
-    // sessions, which get visible-only (the owner rule would expose the
-    // minter's identity; #5557): the admission predicate is pushed into SQL
+    // view as the v1 twin GET /api/v1/executions; a service-scoped session's
+    // owner key is empty (execution_owner_key), so it is visible-only on every
+    // execution surface (#5557): the admission predicate is pushed into SQL
     // BEFORE the LIMIT (a page of 50 invisible rows must not starve the
     // visible ones), each surviving row's counters and error preview are
     // recomputed from the in-scope agent rows only (so neither the preview
@@ -298,6 +470,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
         ExecutionScope scope_arg; // nullopt = unrestricted
         std::string username;
+        ExecutionOwnerKey owner; // empty unless a confined, resolved session
         if (gate.scope) {
             auto session = auth_fn(req, res);
             if (!session)
@@ -313,19 +486,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                         "Contact an administrator if this persists.");
                 return;
             }
-            // A service-scoped token's session username is its MINTER's identity, so the
-            // owner disjunct (dispatched_by == username) would list every execution the
-            // minter dispatched, outside the token's service tag scope (ADR-1006: the
-            // token must never see more than its tag scope). Suppress the owner disjunct
-            // for such a session, in SQL and in the per-row check below: it sees only
-            // executions that touched an in-scope agent. The other execution surfaces
-            // still carry the minter-keyed disjunct for service tokens (tracked in #5557).
-            if (!session->token_scope_service.empty())
-                username.clear();
-            ExecutionListScope s;
-            s.owner = username;
-            s.visible_agents.assign(gate.scope->begin(), gate.scope->end());
-            scope_arg = std::move(s);
+            // #5557: the owner key is empty for a service-scoped session (its username is the
+            // MINTER's identity, so a minter-keyed disjunct would list every execution the minter
+            // dispatched outside the token's service tag scope, ADR-1006). Such a session sees
+            // only executions that touched an in-scope agent, in SQL and in the per-row check.
+            owner = execution_owner_key(*session);
+            scope_arg = confined_list_scope(owner, gate.scope);
         }
 
         auto execs_opt = execution_tracker->query_executions_checked(q, scope_arg);
@@ -349,15 +515,23 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 degraded("tracker", "Execution tracker degraded, retry shortly.");
                 return;
             }
+            // #2673: visibility is decided on the agent rows; counts also include the
+            // outcomes the server decided itself.
+            auto counted = *statuses_opt;
+            if (!execution_tracker->overlay_server_outcomes(counted, ids,
+                    std::vector<std::string>(gate.scope->begin(), gate.scope->end()))) {
+                degraded("tracker", "Execution tracker degraded, retry shortly.");
+                return;
+            }
             static const std::vector<AgentExecStatus> kEmptyStatuses;
             std::vector<Execution> projected;
             projected.reserve(execs.size());
             for (const auto& e : execs) {
                 auto it = statuses_opt->find(e.id);
                 const auto& statuses = it != statuses_opt->end() ? it->second : kEmptyStatuses;
-                if (!execution_visible(e, statuses, gate.scope, username))
+                if (!execution_visible(e, statuses, gate.scope, owner))
                     continue;
-                auto counts = confined_projection(statuses, gate.scope);
+                auto counts = confined_projection(counted[e.id], gate.scope);
                 Execution row = e;
                 row.agents_targeted = counts.agents_targeted;
                 row.agents_responded = counts.agents_responded;
@@ -398,7 +572,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 row.dispatched_at = e.dispatched_at;
                 view.rows.push_back(std::move(row));
             }
-            res.set_content(operate_pages::render_exec_list(view), "text/html; charset=utf-8");
+            // Fleet-wide figures never reach a confined view; a store failure omits the strip
+            // rather than printing zeros. The list route does not audit, so neither does this.
+            std::string strip;
+            if (!gate.scope && execution_tracker) {
+                if (auto fs = execution_tracker->get_fleet_summary_checked(std::nullopt, false)) {
+                    strip = operate_pages::render_stats_strip(
+                        {fs->executions_today, fs->total_executions, fs->overall_success_rate,
+                         fs->avg_duration_seconds});
+                }
+            }
+            res.set_content(strip + operate_pages::render_exec_list(view),
+                            "text/html; charset=utf-8");
             return;
         }
         std::string html;
@@ -443,7 +628,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             int failed = e.agents_failure;
             int responded = e.agents_responded;
             int targeted = e.agents_targeted;
-            int pending = targeted > responded ? (targeted - responded) : 0;
+            // #2673: final = succeeded + failed; a timed-out device has not responded.
+            int pending = targeted > succeeded + failed ? (targeted - succeeded - failed) : 0;
             int running = 0; // distinguishable only in the detail drawer
 
             // Definition name (or fallback to truncated id), memoized per request.
@@ -506,7 +692,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "\" "
                     "onclick=\"toggleExecDetail(this)\" "
                     "onkeydown=\"if(event.key==='Enter'||event.key===' ')"
-                    "{event.preventDefault();toggleExecDetail(this);}\" "
+                    "{event.preventDefault();if(!event.repeat)this.click();}\" "
                     "hx-get=\"/fragments/executions/" +
                     html_escape(e.id) +
                     "/detail\" "
@@ -560,8 +746,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // to exact `execution_id` correlation transparently).
     sink.Get(
         R"(/fragments/executions/([A-Za-z0-9_-]{1,128})/detail)",
-        [auth_fn, fleet_read_fn, audit_fn, execution_tracker, instruction_store,
-         response_store](const httplib::Request& req, httplib::Response& res) {
+        [auth_fn, fleet_read_fn, response_probe_fn, audit_fn, persist_audit_fn, probe_perm_fn,
+         execution_tracker, instruction_store, response_store, forensics_plugins,
+         forensics_visibility_fn](
+            const httplib::Request& req, httplib::Response& res) {
             // #1712 / #3290 Phase 2 — migrated onto require_fleet_read
             // (fleet_read_fn), mirroring query_installed_software / the REST
             // /api/v1/inventory/software twin exactly: the gate is now the
@@ -591,6 +779,50 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             auto session = auth_fn(req, res);
             if (!session)
                 return;
+            // #4990: the gate above is Execution:Read, a lower tier than the Response:Read the
+            // stored output needs. The responses section is therefore served only to a caller who
+            // also holds Response:Read, decided by a QUIET probe (`Deps::response_probe_fn`: no
+            // denial row for a cookie session, a 503 told apart from a refusal), and then only the
+            // rows the Forensics filter permits. The Execution:Read gate.scope keeps driving the
+            // confined-projection redaction and the row scope filter below, met with the
+            // Response:Read scope, so the effective row scope is the meet. An unwired probe is
+            // "not proven" = no responses section.
+            ResponseAccess response_access = ResponseAccess::kDenied;
+            authz::VisibleSet response_scope; // nullopt = Response:Read is unconfined
+            if (response_probe_fn) {
+                httplib::Response probe_res; // scratch: the probe's own 401/403/503 body
+                const auto response_gate = response_probe_fn(req, probe_res, "Response", "Read");
+                if (response_gate.admitted) {
+                    response_access = ResponseAccess::kGranted;
+                    response_scope = response_gate.scope;
+                } else if (probe_res.status == 503) {
+                    response_access = ResponseAccess::kUnknown;
+                }
+            }
+            // Not derived when the section is withheld: nothing below reads the store then. An
+            // Unknown Forensics answer reads nothing either and renders the unconfirmed notice (not
+            // "no responses"), so the filter below is only ever used for a resolved answer.
+            const auto tier_resolved =
+                response_access == ResponseAccess::kGranted
+                    ? tier_filter_for(req, forensics_visibility_fn, forensics_plugins)
+                    : std::expected<ResponseTierFilter, ForensicsUnknown>{
+                          ResponseTierFilter::refuse_unwired()};
+            if (response_access == ResponseAccess::kGranted && !tier_resolved)
+                response_access = ResponseAccess::kUnknown;
+            const ResponseTierFilter tier =
+                tier_resolved ? *tier_resolved : ResponseTierFilter::refuse_unwired();
+            const authz::VisibleSet row_scope = authz::meet(gate.scope, response_scope);
+            // #4990: the drawer's `response.forensics.read` row, written only when the rendered
+            // responses include a Forensics-tier plugin's. Set-and-proceed: a failed persist sets
+            // `Sec-Audit-Failed` and the drawer still renders. Both render branches call it.
+            auto emit_drawer_forensics_audit = [&](const ForensicsServed& served,
+                                                   const httplib::Request& r,
+                                                   httplib::Response& out, const std::string& id,
+                                                   ForensicsSurface surface) {
+                if (!served.any())
+                    return;
+                (void)emit_forensics_read_audit(persist_audit_fn, r, out, served, id, surface);
+            };
             if (!execution_tracker) {
                 res.status = 503;
                 res.set_content("<div class=\"empty-state\">Tracker not available</div>",
@@ -641,8 +873,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 for (const auto& a : agents)
                     has_visible_agent = authz::in_scope(gate.scope, a.agent_id) || has_visible_agent;
             }
+            // #5557: the owner KEY, never the raw username (a service-scoped session's username
+            // is its minter's).
             const bool owns_execution =
-                exec_opt && exec_opt->dispatched_by == session->username;
+                exec_opt && execution_owner_key(*session).owns(*exec_opt);
             if (!exec_opt || (gate.scope && !owns_execution && !has_visible_agent)) {
                 // #1634 (governance Gate 6 compliance-officer finding): a
                 // suppressed cross-operator read attempt is CC7.2-evidence-worthy
@@ -717,7 +951,16 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 row.agents_success = exec.agents_success;
                 row.agents_failure = exec.agents_failure;
                 if (gate.scope) {
-                    const auto c = confined_projection(agents, gate.scope);
+                    auto counted = agents; // #2673: plus the outcomes the server decided
+                    if (!execution_tracker->overlay_server_outcomes(exec.id, counted,
+                    std::vector<std::string>(gate.scope->begin(), gate.scope->end()))) {
+                        res.status = 503;
+                        res.set_content("<div class=\"empty-state\">Execution tracker degraded "
+                                        "— retry shortly.</div>",
+                                        "text/html; charset=utf-8");
+                        return;
+                    }
+                    const auto c = confined_projection(counted, gate.scope);
                     row.agents_targeted = c.agents_targeted;
                     row.agents_responded = c.agents_responded;
                     row.agents_success = c.agents_success;
@@ -728,23 +971,64 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 view.parameter_values =
                     gate.scope ? "(redacted - confined view)" : exec.parameter_values;
                 view.completed_at = exec.completed_at;
-                res.set_content(operate_pages::render_exec_selected(view),
+                // Render hint for the Cancel button only (the cancel route re-gates on
+                // Execution:Execute + Execution:Read). One probe, only for a live row;
+                // unwired probe = not probed = attribute omitted.
+                if (probe_perm_fn && (exec.status == "running" || exec.status == "pending"))
+                    view.can_cancel = probe_perm_fn(req, "Execution", "Execute") ? 1 : 0;
+                // The "Device results" slot rides in the same response (one fetch, one audit
+                // row). `agents` is already scope-filtered above; a confined caller gets no
+                // dispatched-device count (it would subtract to an out-of-scope number).
+                operate_pages::ExecDevicesView devs;
+                devs.execution_id = exec.id;
+                devs.definition_name = def_name;
+                if (!gate.scope)
+                    devs.targeted = exec.agents_targeted;
+                devs.rows.reserve(agents.size());
+                for (const auto& a : agents)
+                    devs.rows.push_back({a.agent_id, a.status, a.error_detail, a.exit_code,
+                                         a.dispatched_at, a.completed_at});
+                auto pr = collect_page_responses(response_store, response_access, tier,
+                                                 forensics_plugins, exec, agents, row_scope);
+                devs.responses = std::move(pr.rows);
+                devs.responses_total = pr.total;
+                devs.responses_state = pr.state;
+                res.set_content(operate_pages::render_exec_selected(view) +
+                                    operate_pages::render_exec_devices(devs),
                                 "text/html; charset=utf-8");
+                emit_drawer_forensics_audit(pr.forensics, req, res, exec.id,
+                                            ForensicsSurface::kExecutionsPage);
                 // Same forensic-read audit row as the drawer below: one per selection.
                 audit_fn(req, "execution.detail.view", "success", "Execution", exec.id, "");
                 return;
+            }
+
+            // #2673/#3844: the deadline sweep writes no agent row for a device it gave up on.
+            // Add those outcomes before counting, as the include=agents reads do, or the
+            // re-read that follows `execution-completed` drops them. `agents` keeps the stored
+            // rows for the responses section below.
+            auto shown = agents;
+            bool given_up_unread = false;
+            {
+                std::optional<std::vector<std::string>> visible;
+                if (gate.scope)
+                    visible.emplace(gate.scope->begin(), gate.scope->end());
+                // On failure `shown` keeps the stored rows and the drawer says so. A 503 here
+                // would not be swapped in, and the row's one-time load would stay "Loading…".
+                given_up_unread =
+                    !execution_tracker->overlay_server_outcomes(exec.id, shown, visible);
             }
 
             // -- Per-agent metrics: bucket counts + duration vector ----------
             int succeeded = 0, failed = 0, running = 0, pending = 0;
             int64_t max_dur_ms = 0;
             std::vector<int64_t> durations_ms;
-            durations_ms.reserve(agents.size());
+            durations_ms.reserve(shown.size());
             bool any_running = false;
-            for (const auto& a : agents) {
+            for (const auto& a : shown) {
                 if (a.status == "success")
                     ++succeeded;
-                else if (a.status == "failure" || a.status == "timeout" || a.status == "rejected")
+                else if (drawer_counts_as_failed(a.status))
                     ++failed;
                 else if (a.status == "running") {
                     ++running;
@@ -752,9 +1036,13 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 } else
                     ++pending;
 
+                // A given-up device may have answered later; its row shows no duration, so
+                // it feeds no duration figure either. The REST and MCP KPI figures
+                // (`compute_execution_kpi`) DO include that late device's duration, so the
+                // drawer's p50/p95 can differ from theirs for the same run.
                 int64_t dispatched = a.dispatched_at;
                 int64_t completed = a.completed_at;
-                if (dispatched > 0 && completed > dispatched) {
+                if (!drawer_server_outcome(a.status) && dispatched > 0 && completed > dispatched) {
                     int64_t dur = (completed - dispatched) * 1000; // → ms
                     durations_ms.push_back(dur);
                     if (dur > max_dur_ms)
@@ -787,6 +1075,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
             std::string html;
             html.reserve(8192);
+            if (given_up_unread)
+                html += "<div class=\"empty-state result-degrade-banner\" "
+                        "data-given-up-unread=\"true\"><b>Figures may be incomplete.</b> "
+                        "The outcomes for the devices the server gave up on could not be "
+                        "read, so only stored device results are counted. Reload the page and "
+                        "open the run again.</div>";
             html += "<div class=\"exec-detail-grid\">";
 
             // KPI strip — id-tagged for the SSE drawer (#exec-kpi-{id}). PR 3
@@ -806,7 +1100,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // guards against by recomputing total_agent_count post-filter.
             html += std::format("<div class=\"exec-kpi\"><div class=\"exec-kpi-value\">{}</div>"
                                 "<div class=\"exec-kpi-label\">Total</div></div>",
-                                gate.scope ? agents.size() : static_cast<std::size_t>(exec.agents_targeted));
+                                gate.scope ? shown.size()
+                                           : static_cast<std::size_t>(exec.agents_targeted));
             html += std::format(
                 "<div class=\"exec-kpi\"><div class=\"exec-kpi-value exec-kpi-value--ok\">{}</div>"
                 "<div class=\"exec-kpi-label\">Succeeded</div></div>",
@@ -829,7 +1124,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             html += "<div class=\"agent-grid\" id=\"agent-grid-" + html_escape(exec.id) + "\">";
 
             constexpr std::size_t kBucketThreshold = 1024;
-            if (agents.size() > kBucketThreshold) {
+            if (shown.size() > kBucketThreshold) {
                 // Decile bucketing — render 10 buckets per status.
                 // Keeps DOM bounded for huge fan-outs while preserving the
                 // proportional-area read.
@@ -837,15 +1132,14 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     int succeeded{0}, failed{0}, running{0}, pending{0};
                 };
                 Bucket buckets[10] = {};
-                for (std::size_t i = 0; i < agents.size(); ++i) {
-                    std::size_t b = i * 10 / agents.size();
+                for (std::size_t i = 0; i < shown.size(); ++i) {
+                    std::size_t b = i * 10 / shown.size();
                     if (b >= 10)
                         b = 9;
-                    const auto& a = agents[i];
+                    const auto& a = shown[i];
                     if (a.status == "success")
                         ++buckets[b].succeeded;
-                    else if (a.status == "failure" || a.status == "timeout" ||
-                             a.status == "rejected")
+                    else if (drawer_counts_as_failed(a.status))
                         ++buckets[b].failed;
                     else if (a.status == "running")
                         ++buckets[b].running;
@@ -868,12 +1162,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                     dom_status, html_escape(label), html_escape(label), total);
                 }
             } else {
-                for (const auto& a : agents) {
+                for (const auto& a : shown) {
                     std::string dom_status;
                     if (a.status == "success")
                         dom_status = "succeeded";
-                    else if (a.status == "failure" || a.status == "timeout" ||
-                             a.status == "rejected")
+                    else if (drawer_counts_as_failed(a.status))
                         dom_status = "failed";
                     else if (a.status == "running")
                         dom_status = "running";
@@ -884,7 +1177,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     if (a.dispatched_at > 0 && a.completed_at > a.dispatched_at) {
                         dur_ms = (a.completed_at - a.dispatched_at) * 1000;
                     }
-                    auto title = std::format("{} · {} · {} ms", a.agent_id, a.status, dur_ms);
+                    const auto title =
+                        drawer_server_outcome(a.status)
+                            ? std::format("{} · {}", a.agent_id, a.status)
+                            : std::format("{} · {} · {} ms", a.agent_id, a.status, dur_ms);
                     // Bind agent_id and exec_id via data-* attributes rather
                     // than interpolating into a JS string literal in an
                     // onclick handler. html_escape converts ' to &#39; which
@@ -911,11 +1207,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "<th>Agent</th><th>Status</th><th>Exit</th><th>Duration</th>"
                     "<th>Error</th></tr></thead><tbody>";
 
-            std::vector<AgentExecStatus> sorted_agents = agents;
+            std::vector<AgentExecStatus> sorted_agents = shown;
             std::sort(sorted_agents.begin(), sorted_agents.end(),
                       [](const AgentExecStatus& l, const AgentExecStatus& r) {
                           auto rank = [](const std::string& s) {
-                              if (s == "failure" || s == "timeout" || s == "rejected")
+                              if (drawer_counts_as_failed(s))
                                   return 0;
                               if (s == "running")
                                   return 1;
@@ -926,18 +1222,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                           int rl = rank(l.status), rr = rank(r.status);
                           if (rl != rr)
                               return rl < rr;
-                          int64_t dl = (l.dispatched_at > 0 && l.completed_at > l.dispatched_at)
-                                           ? (l.completed_at - l.dispatched_at)
-                                           : -1;
-                          int64_t dr = (r.dispatched_at > 0 && r.completed_at > r.dispatched_at)
-                                           ? (r.completed_at - r.dispatched_at)
-                                           : -1;
-                          return dl > dr;
+                          auto shown_duration = [](const AgentExecStatus& a) -> int64_t {
+                              return !drawer_server_outcome(a.status) && a.dispatched_at > 0 &&
+                                             a.completed_at > a.dispatched_at
+                                         ? a.completed_at - a.dispatched_at
+                                         : -1;
+                          };
+                          return shown_duration(l) > shown_duration(r);
                       });
 
             for (const auto& a : sorted_agents) {
-                // Wire vocabulary for `a.status`: success / failure /
-                // timeout / rejected / running / pending. DOM/CSS
+                // Wire vocabulary for `a.status`: success / failure / timeout / rejected /
+                // running / pending, plus the server's own timed_out / unknown. DOM/CSS
                 // vocabulary is a separate set: succeeded / failed /
                 // running / pending. Previous code emitted
                 // `"status-" + a.status` — producing `.status-success` /
@@ -955,7 +1251,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 std::string dom_status;
                 if (a.status == "success")
                     dom_status = "succeeded";
-                else if (a.status == "failure" || a.status == "timeout" || a.status == "rejected")
+                else if (drawer_counts_as_failed(a.status))
                     dom_status = "failed";
                 else if (a.status == "running")
                     dom_status = "running";
@@ -985,19 +1281,40 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 // status-class on this span without re-rendering the row.
                 html += "<td><span class=\"status-badge per-agent-status " + status_cls + "\">" +
                         html_escape(a.status) + "</span></td>";
-                html +=
-                    "<td class=\"per-agent-exit-code\">" + std::to_string(a.exit_code) + "</td>";
-                html += "<td>" + render_duration_bar_html(dur_ms, max_dur_ms, dom_status) +
-                        std::format(" <span class=\"duration-text\">{} ms</span>", dur_ms) +
-                        "</td>";
+                // No exit code or duration for a server-decided outcome, even if an answer
+                // arrived later. Where none did, a "0" would read as a clean exit.
+                if (drawer_server_outcome(a.status)) {
+                    html += "<td class=\"per-agent-exit-code\">—</td><td>—</td>";
+                } else {
+                    html += "<td class=\"per-agent-exit-code\">" + std::to_string(a.exit_code) +
+                            "</td>";
+                    html += "<td>" + render_duration_bar_html(dur_ms, max_dur_ms, dom_status) +
+                            std::format(" <span class=\"duration-text\">{} ms</span>", dur_ms) +
+                            "</td>";
+                }
                 html += "<td title=\"" + html_escape(a.error_detail) + "\">" +
                         html_escape(err_short) + "</td></tr>";
             }
             html += "</tbody></table></div>";
 
             // -- Responses (collapsed) ---------------------------------------
+            ForensicsServed inline_forensics; // #4990: filled when Forensics-tier rows are rendered
             html += "<div class=\"per-agent-responses-wrap\">";
-            if (response_store && response_store->is_open()) {
+            if (response_access == ResponseAccess::kDenied) {
+                // #4990: no rows, no count, and no store read.
+                html += "<details class=\"per-agent-responses\"><summary>Responses</summary>"
+                        "<div class=\"empty-state\">Viewing responses requires the "
+                        "<b>Response:Read</b> permission.</div></details>";
+            } else if (response_access == ResponseAccess::kUnknown) {
+                // #4990: the permission check could not be completed: no rows, no count, no store
+                // read, and a sentence that is neither a refusal nor "no responses".
+                html += "<details class=\"per-agent-responses\"><summary>Responses</summary>"
+                        "<div class=\"empty-state result-degrade-banner\" "
+                        "data-responses-permission-unconfirmed=\"true\">"
+                        "<b>Responses unavailable.</b> The permission check for this view could "
+                        "not be completed. This is <b>not</b> \"no responses\"; try again "
+                        "shortly.</div></details>";
+            } else if (response_store && response_store->is_open()) {
                 ResponseQuery rq;
                 rq.since = exec.dispatched_at;
                 rq.until = exec.completed_at > 0 ? exec.completed_at : now_epoch_seconds();
@@ -1015,11 +1332,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 // informational drawer, not a gate), but `store_degraded`
                 // stays distinguishable through to the render below so a
                 // failed read doesn't print "No responses recorded."
-                auto primary_opt = response_store->query_by_execution(exec.id, rq);
+                auto primary_opt = response_store->query_by_execution(exec.id, tier, rq);
                 bool store_degraded = !primary_opt.has_value();
                 auto responses = primary_opt.value_or(std::vector<StoredResponse>{});
                 if (responses.empty()) {
-                    auto legacy_opt = response_store->query(exec.definition_id, rq);
+                    auto legacy_opt = response_store->query(exec.definition_id, tier, rq);
                     store_degraded = store_degraded || !legacy_opt.has_value();
                     auto legacy = legacy_opt.value_or(std::vector<StoredResponse>{});
                     // Filter to agents that appear in this execution's
@@ -1046,16 +1363,19 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 // filter covers both fetch paths. nullopt (TOP) ⇒ unfiltered
                 // — byte-identical to the pre-#1712 path for that caller
                 // class.
-                if (gate.scope) {
+                if (row_scope) {
                     std::vector<StoredResponse> visible;
                     visible.reserve(filtered.size());
                     for (auto& r : filtered) {
-                        if (authz::in_scope(gate.scope, r.agent_id))
+                        if (authz::in_scope(row_scope, r.agent_id))
                             visible.push_back(std::move(r));
                     }
                     filtered.swap(visible);
                 }
 
+                // #4990: every row of `filtered` is rendered below.
+                if (!store_degraded)
+                    inline_forensics = summarize_forensics_served(filtered, forensics_plugins);
                 html += std::format("<details class=\"per-agent-responses\">"
                                     "<summary>Show responses ({})</summary>",
                                     filtered.size());
@@ -1131,6 +1451,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
             html += "</div>"; // exec-detail-grid
             res.set_content(html, "text/html; charset=utf-8");
+            emit_drawer_forensics_audit(inline_forensics, req, res, exec.id,
+                                        ForensicsSurface::kDrawer);
 
             // sec-M2: emit audit on the forensic-data read so SOC 2 can
             // answer "who viewed execution X's per-agent error data and
@@ -1174,11 +1496,24 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // first-load remains on /fragments/executions/{id}/detail's
     // `execution.detail.view`.
     auto* stream_budget = deps.stream_budget;
+    const auto stream_authority_api = deps.stream_authority_api;
+    const auto audit_as_session = deps.audit_as_session_fn;
     sink.Get(R"(/sse/executions/([A-Za-z0-9_-]{1,128}))",
              [auth_fn, fleet_read_fn, audit_fn, execution_tracker, execution_event_bus,
-              stream_budget](const httplib::Request& req, httplib::Response& res) {
+              stream_budget, stream_authority_api,
+              audit_as_session](const httplib::Request& req, httplib::Response& res) {
                  if (!fleet_read_fn) {
                      spdlog::error("/sse/executions/{{id}}: fleet_read_fn unwired");
+                     res.status = 503;
+                     res.set_content("live updates not available", "text/plain; charset=utf-8");
+                     return;
+                 }
+                 // #7815: the stream authority seam is the only thing that ends this stream when
+                 // the caller's authority changes. An unwired seam must not mean "never
+                 // rechecked": refuse before the gate, the lease and the bus subscription (a
+                 // lexical test pins this check).
+                 if (!stream_authority_api) {
+                     spdlog::error("/sse/executions/{{id}}: stream_authority_api unwired");
                      res.status = 503;
                      res.set_content("live updates not available", "text/plain; charset=utf-8");
                      return;
@@ -1186,9 +1521,32 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  auto gate = fleet_read_fn(req, res, "Execution", "Read");
                  if (!gate.admitted)
                      return;
-                 auto session = auth_fn(req, res);
-                 if (!session)
+                 // One credential for the whole attach: ownership, audit, lease and recheck use
+                 // the session the gate admitted. The second lookup only confirms it: a
+                 // credential that died in between must not be replaced by another one.
+                 const std::optional<auth::Session>& session = gate.session;
+                 const auto confirmed = auth_fn(req, res);
+                 if (!confirmed)
                      return;
+                 if (!session || !stream_attach::same_credential(*session, *confirmed)) {
+                     spdlog::warn("/sse/executions/{{id}}: the credential changed during attach");
+                     res.status = 503;
+                     res.set_header("Retry-After", "5");
+                     res.set_content("live updates unavailable, retry shortly",
+                                     "text/plain; charset=utf-8");
+                     return;
+                 }
+                 const auto stream_audit = [&](const std::string& result,
+                                               const std::string& target_id,
+                                               const std::string& detail) {
+                     if (audit_as_session)
+                         (void)audit_as_session(
+                             req, *session, auth::role_to_string(auth::effective_role(*session)),
+                             "execution.live_subscribe", result, "Execution", target_id, detail);
+                     else
+                         audit_fn(req, "execution.live_subscribe", result, "Execution", target_id,
+                                  detail);
+                 };
                  if (!execution_tracker) {
                      res.status = 503;
                      res.set_content("tracker not available", "text/plain; charset=utf-8");
@@ -1245,8 +1603,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                          has_visible_agent =
                              authz::in_scope(gate.scope, a.agent_id) || has_visible_agent;
                  }
+                 // #5557: the owner KEY, never the raw username.
                  const bool owns_execution =
-                     exec_opt && exec_opt->dispatched_by == session->username;
+                     exec_opt && execution_owner_key(*session).owns(*exec_opt);
                  if (!exec_opt || (gate.scope && !owns_execution && !has_visible_agent)) {
                      // #1634 (governance Gate 6 compliance-officer finding): a
                      // suppressed cross-operator subscribe attempt is
@@ -1257,8 +1616,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      // matching its success row below), but uses the SAME
                      // non-distinguishing detail text so no enumeration oracle
                      // is reopened via query_audit_log.
-                     (void)audit_fn(req, "execution.live_subscribe", "denied", "Execution",
-                                    exec_id, "not found or outside caller's fleet-read scope");
+                     stream_audit("denied", exec_id,
+                                  "not found or outside caller's fleet-read scope");
                      res.status = 404;
                      res.set_content("execution not found", "text/plain; charset=utf-8");
                      return;
@@ -1276,7 +1635,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // Audit every successful subscribe. Dedup is deferred per
                  // governance Deferred-5 / #700; the comment block above this
                  // route registration explains the contract.
-                 audit_fn(req, "execution.live_subscribe", "success", "Execution", exec_id, "");
+                 stream_audit("success", exec_id, "");
 
                  res.set_header("Cache-Control", "no-cache");
                  res.set_header("X-Accel-Buffering", "no");
@@ -1309,16 +1668,47 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  }
 
                  auto sink_state = std::make_shared<detail::SseSinkState>();
+
+                 // #7815: the stream authority watch and the close facts, captured now while the
+                 // credential is still good. Built AFTER the lease (a throw here returns it) and
+                 // BEFORE the bus subscription (nothing below can then leak a listener: a
+                 // subscription pins its channel against GC until the releaser unsubscribes it,
+                 // and the releaser exists only once the provider is installed).
+                 //
+                 // The provider outlives this handler, so it rechecks with its OWN copy of the
+                 // request (credential headers). Never read `matches` on the copy: its iterators
+                 // point into the original request's path.
+                 auto attach_request = std::make_shared<const httplib::Request>(req);
+                 auto watch = std::make_shared<stream_revalidate::StreamAuthorityWatch>(
+                     stream_revalidate::make_stream_watch(
+                         stream_authority_api, attach_request, session->username,
+                         {{"Execution", "Read"}},
+                         std::vector<stream_revalidate::ScopeSet>{gate.scope}, {},
+                         stream_attach::credential_id(*session)));
+                 stream_revalidate::StreamCloseInfo close_info;
+                 close_info.surface = detail::SseSurface::kDashboardExec;
+                 close_info.request = attach_request;
+                 close_info.principal = {session->username,
+                                         auth::role_to_string(auth::effective_role(*session)),
+                                         std::string(principal_class_resolved(req))};
+                 close_info.target_type = "Execution";
+                 close_info.target_id = exec_id; // raw id, as execution.live_subscribe names it
+                 close_info.correlation_id = detail::ensure_correlation_id(res);
+                 // The close ends the body cleanly (done() then true), and the socket must close
+                 // with it rather than idle in keep-alive holding a worker no lease counts.
+                 res.set_header("Connection", "close");
+
                  // Replay ring-buffer events newer than the client's
                  // Last-Event-ID header (browser EventSource sets this on
-                 // auto-reconnect). 0 = no header / first connect → no replay.
+                 // auto-reconnect). No header = cursor 0 = the whole ring buffer is
+                 // replayed (every id is > 0), so a late joiner sees recent history.
                  std::uint64_t since_id = 0;
                  if (req.has_header("Last-Event-ID")) {
-                     try {
-                         since_id = std::stoull(req.get_header_value("Last-Event-ID"));
-                     } catch (...) {
-                         since_id = 0;
-                     }
+                     // Strict cursor (stoull accepted "-1", wrapping past every event, and
+                     // "5abc" as 5). A MALFORMED header is served LIVE ONLY: see
+                     // sse_cursor_from_header, whose maximum cursor replays nothing; a cursor
+                     // of 0 would replay the whole ring buffer instead.
+                     since_id = sse_cursor_from_header(req.get_header_value("Last-Event-ID")).since_id;
                  }
                  auto* bus = execution_event_bus;
                  // Install the listener and replay atomically, using one scope
@@ -1339,15 +1729,24 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                              detail::SseEvent sse;
                              sse.event_type = served->event_type;
                              sse.data = std::to_string(served->id) + "\n" + served->data;
-                             {
-                                 std::lock_guard<std::mutex> lk(sink_state->mu);
-                                 sink_state->queue.push_back(std::move(sse));
-                             }
+                             // Bounded, drop-oldest, by count and bytes: the provider writes
+                             // with the connection mutex released, so a slow client's queue is
+                             // what grows, and the bounds stop it. A replay longer than the
+                             // count cap loses its oldest frames and the provider reports the
+                             // gap with an `events-dropped` frame.
+                             detail::enqueue_bounded(sink_state, std::move(sse));
                              sink_state->cv.notify_one();
                          } catch (...) {
                              // A projection failure drops the event for this stream.
                          }
                      });
+                 // Until the releaser below is installed, a throw must not leave the listener
+                 // on the bus.
+                 detail::UnwindGuard undo_subscribe{[&]() noexcept {
+                     try {
+                         bus->unsubscribe(exec_id, sink_state->sub_id);
+                     } catch (...) {}
+                 }};
                  std::string captured_exec_id = exec_id;
 
                  // UP-1: adopt any pending engine QuotaSlot into this
@@ -1357,88 +1756,132 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // adopt_quota_slot_into_stream in principal_quota_gate.hpp).
                  res.set_chunked_content_provider(
                      "text/event-stream",
-                     [sink_state, stream_budget](size_t offset, httplib::DataSink& s) -> bool {
+                     [sink_state, stream_budget, watch, stream_authority_api, close_info,
+                      captured_exec_id](size_t offset, httplib::DataSink& s) -> bool {
                          // Re-implement the existing sse_content_provider in-line
                          // with id-aware framing. We can't reuse `format_sse`
                          // verbatim because it doesn't emit `id:`; the prefixed
                          // `<id>\n<data>` payload we queued above carries the id
                          // we need to peel off here.
-                         std::unique_lock<std::mutex> lk(sink_state->mu);
-                         // #2703 Gate 7 item 2: shutdown close-signal, same
-                         // predicate shape as the /events and /api/v1/events
-                         // siblings — see StreamBudget::closing()'s doc comment.
-                         sink_state->cv.wait_for(lk, std::chrono::seconds(3), [&] {
-                             return !sink_state->queue.empty() || sink_state->closed.load() ||
-                                    (stream_budget && stream_budget->closing());
-                         });
-                         if (sink_state->closed.load() ||
-                             (stream_budget && stream_budget->closing()))
+                         //
+                         // #7815: drain-swap. The queue is swapped out under the sink mutex and
+                         // everything after (the authority recheck, the audit row, every socket
+                         // write) runs with it released, so a stalled reader or a slow auth store
+                         // never blocks a publisher (publishers take the bus mutex, then this
+                         // one). The wait is shortened to the watch's next check.
+                         // A close is final. httplib does not call a provider again after it
+                         // has ended the body, but a second call must still write nothing and
+                         // audit nothing (one close, one row, one count). Checked first, like the
+                         // /api/v1/events route, before anything is taken from the queue.
+                         if (watch->closed())
                              return false;
-                         while (!sink_state->queue.empty()) {
-                             auto ev = std::move(sink_state->queue.front());
-                             sink_state->queue.pop_front();
+                         std::deque<detail::SseEvent> batch;
+                         std::uint64_t dropped_now = 0;
+                         {
+                             std::unique_lock<std::mutex> lk(sink_state->mu);
+                             // #2703 Gate 7 item 2: shutdown close-signal, same
+                             // predicate shape as the /events and /api/v1/events
+                             // siblings — see StreamBudget::closing()'s doc comment.
+                             sink_state->cv.wait_for(
+                                 lk, watch->wait_hint(std::chrono::seconds(3)), [&] {
+                                     return !sink_state->queue.empty() ||
+                                            sink_state->dropped_total.load() > 0 ||
+                                            sink_state->closed.load() ||
+                                            (stream_budget && stream_budget->closing());
+                                 });
+                             if (sink_state->closed.load() ||
+                                 (stream_budget && stream_budget->closing()))
+                                 return false;
+                             dropped_now = sink_state->dropped_total.exchange(0);
+                             // Swaps the queue out, clears its byte count and releases `lk`.
+                             batch = detail::take_queued_events(lk, *sink_state);
+                         }
+                         stream_revalidate::note_frames_dropped(*stream_authority_api,
+                                                                detail::SseSurface::kDashboardExec,
+                                                                dropped_now);
 
-                             // Split <id>\n<data>
-                             std::string id_part, data_part;
-                             if (auto nl = ev.data.find('\n'); nl != std::string::npos) {
-                                 id_part = ev.data.substr(0, nl);
-                                 data_part = ev.data.substr(nl + 1);
-                             } else {
-                                 data_part = std::move(ev.data);
-                             }
-                             std::string out = "id: " + id_part + "\n" + "event: " + ev.event_type +
-                                               "\n" + "data: " + data_part + "\n\n";
-                             const char* p = out.data();
-                             std::size_t rem = out.size();
-                             constexpr std::size_t kMaxSlice = 8192;
-                             while (rem > 0) {
-                                 auto n = std::min(rem, kMaxSlice);
-                                 if (!s.write(p, n))
-                                     return false;
-                                 p += n;
-                                 rem -= n;
-                             }
+                         // The recheck, only when due, with NO mutex held. A close for lost or
+                         // unconfirmed authority discards the swapped frames unwritten: they
+                         // were projected under the authority that has just been lost or
+                         // changed. They stay in the bus ring, so a reconnect that is still
+                         // authorised replays them under its own scope. A lifetime close found
+                         // nothing wrong, and a reconnect after the execution finished gets 410,
+                         // so it writes them first, for as long as no recheck falls due.
+                         const auto write_pending =
+                             [&](const std::function<bool()>& stop) -> detail::SseBatchWrite {
+                             if (dropped_now > 0 &&
+                                 !detail::write_sse_slices(s, detail::format_dropped_marker(
+                                                                  dropped_now, captured_exec_id)))
+                                 return {false, 0};
+                             return detail::write_sse_batch(s, batch,
+                                                            detail::format_id_prefixed_sse, stop);
+                         };
+                         auto& authority = *watch;
+                         const auto decision = authority.on_pass();
+                         if (decision.action ==
+                             stream_revalidate::StreamAuthorityWatch::Action::kClose) {
+                             // By REASON: auth_unavailable is also a stream-renew.
+                             if (decision.reason ==
+                                 stream_revalidate::StreamCloseReason::kLifetimeExpired)
+                                 (void)write_pending([&] { return authority.authority_due(); });
+                             return stream_revalidate::close_stream(s, *stream_authority_api,
+                                                                    close_info, decision);
+                         }
+
+                         const auto done = write_pending([&] { return authority.due(); });
+                         if (!done.ok) {
+                             stream_revalidate::note_client_disconnect(
+                                 *stream_authority_api, detail::SseSurface::kDashboardExec);
+                             return false;
+                         }
+                         if (done.next < batch.size()) {
+                             // The watch is due: go straight back to it.
+                             detail::requeue_bounded(sink_state, batch, done.next);
+                             return true;
                          }
                          static const char* keepalive = "event: heartbeat\ndata: \n\n";
-                         if (!s.write(keepalive, std::strlen(keepalive)))
+                         if (!s.write(keepalive, std::strlen(keepalive))) {
+                             stream_revalidate::note_client_disconnect(
+                                 *stream_authority_api, detail::SseSurface::kDashboardExec);
                              return false;
+                         }
                          (void)offset;
                          return true;
                      },
                      detail::adopt_quota_slot_into_stream(
-                         [sink_state, bus, captured_exec_id,
-                          lease](bool /*success*/) noexcept {
+                         [sink_state, bus, captured_exec_id, lease](bool /*success*/) noexcept {
                              // noexcept + catch-all: runs from ~Response, a DESTRUCTOR,
                              // so an escaping exception is std::terminate whatever
                              // httplib does (#2037's class). The lock_guard below is
                              // the throw site that made the guard necessary. Matches
                              // the MCP sibling.
                              try {
-                             {
-                                 // Under the sink mutex — `closed` is the provider's wait
-                                 // predicate, and a store between its check and its atomic
-                                 // release-and-block is a lost wakeup. Matches the shared
-                                 // sse_resource_release in event_bus.hpp.
-                                 std::lock_guard<std::mutex> lk(sink_state->mu);
-                                 sink_state->closed.store(true);
-                             }
-                             sink_state->cv.notify_all();
-                             // unsubscribe stays OUTSIDE the sink lock (publishers take the bus mutex
-                             // then the sink mutex, so unsubscribing under `mu` inverts that order) and
-                             // in its OWN try so that unsubscribe's OWN throw cannot skip the steps
-                             // after it (the metrics decrement / lease return). A leaked subscription
-                             // pins the sink for the life of the process; contain it, do not propagate
-                             // it out of this ~Response-invoked releaser.
-                             try {
-                                 bus->unsubscribe(captured_exec_id, sink_state->sub_id);
-                             } catch (...) {
-                             }
-                             // The lease dies with this lambda, returning the worker to the
-                             // one budget every streaming surface shares (ADR-0034).
+                                 {
+                                     // Under the sink mutex — `closed` is the provider's wait
+                                     // predicate, and a store between its check and its atomic
+                                     // release-and-block is a lost wakeup. Matches the shared
+                                     // sse_resource_release in event_bus.hpp.
+                                     std::lock_guard<std::mutex> lk(sink_state->mu);
+                                     sink_state->closed.store(true);
+                                 }
+                                 sink_state->cv.notify_all();
+                                 // unsubscribe stays OUTSIDE the sink lock (publishers take the bus
+                                 // mutex then the sink mutex, so unsubscribing under `mu` inverts
+                                 // that order) and in its OWN try so that unsubscribe's OWN throw
+                                 // cannot skip the steps after it (the metrics decrement / lease
+                                 // return). A leaked subscription pins the sink for the life of the
+                                 // process; contain it, do not propagate it out of this
+                                 // ~Response-invoked releaser.
+                                 try {
+                                     bus->unsubscribe(captured_exec_id, sink_state->sub_id);
+                                 } catch (...) {}
+                                 // The lease dies with this lambda, returning the worker to the
+                                 // one budget every streaming surface shares (ADR-0034).
                              } catch (...) {
                                  // Contained — see the note above.
                              }
                          }));
+                 undo_subscribe.dismiss();
              });
 
     // guardian-confinement-2298: fleet-wide schedule list has no single
@@ -1493,23 +1936,42 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     };
 
     // GET /fragments/schedules -- schedule list HTMX fragment
-    sink.Get("/fragments/schedules", [perm_fn, schedule_api,
+    sink.Get("/fragments/schedules", [auth_fn, perm_fn, probe_perm_fn, schedule_api,
                                       deny_service_scoped_schedule_list](
                                          const httplib::Request& req, httplib::Response& res) {
+        // `view=page` (Operate Workflows page) serves the same rows through
+        // operate_pages::render_schedules_page behind the SAME two-stage gate and the same
+        // seam call; only the output differs. The default view below is the Schedules tab on
+        // /instructions and stays byte-identical (pinned by test_workflows_page_routes.cpp).
+        // htmx drops 4xx/5xx bodies, so in the page view a 403 becomes a 200 note.
+        const bool view_page = req.get_param_value("view") == "page";
+        auto page_note = [&res](const char* attr, std::string_view text) {
+            fragment_note(res, attr, text);
+        };
         // deny_service_scoped_schedule_list already resolved (and validated)
         // the session via auth_fn — a second auth_fn call here would be
         // redundant, matching the original handler's only use of `session`
         // (the existence check; the body never read the session itself).
-        if (deny_service_scoped_schedule_list(req, res))
+        if (deny_service_scoped_schedule_list(req, res)) {
+            if (view_page && res.status == 403)
+                page_note("denied", operate_pages::kSchedulesDeniedNote);
             return;
+        }
         // sec-M1-style gate (mirrors /fragments/executions immediately above):
         // the LIST exposes every schedule's name/frequency/enabled state/
         // execution count fleet-wide — previously reachable by ANY
         // authenticated session with no RBAC check at all (guardian-
         // confinement-2298 hardening sweep).
-        if (!perm_fn(req, res, "Schedule", "Read"))
+        if (!perm_fn(req, res, "Schedule", "Read")) {
+            if (view_page && res.status == 403)
+                page_note("denied", operate_pages::kSchedulesDeniedNote);
             return;
+        }
         if (!schedule_api) {
+            if (view_page) {
+                page_note("degraded", operate_pages::kSchedulesDegradedNote);
+                return;
+            }
             res.set_content("<div class=\"empty-state\">Not available</div>", "text/html");
             return;
         }
@@ -1536,6 +1998,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // value is intentionally discarded, never rendered (the fixed
             // banner text below is the only thing sent to the client).
             (void)yuzu::server::genericize_db_error("list_schedules", result.error());
+            if (view_page) {
+                page_note("degraded", operate_pages::kSchedulesDegradedNote);
+                return;
+            }
             res.set_content(
                 "<div class=\"empty-state\">Schedule list temporarily unavailable &mdash; "
                 "retry shortly.</div>",
@@ -1543,6 +2009,55 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             return;
         }
         const auto& scheds = result->schedules;
+        if (view_page) {
+            // The owner flag is computed HERE from the session and only that boolean reaches
+            // the page. The expression, interval, approval flag and parameter count are in no
+            // read that carries a non-owner's schedule (REST v1, MCP), so they are filled in
+            // for a row the caller created and left at their defaults for every other row;
+            // created_by is never copied. An empty created_by is nobody's (the #4131 gap).
+            auto session = auth_fn(req, res);
+            if (!session)
+                return;
+            operate_pages::ScheduleListView view;
+            view.truncated = result->truncated;
+            // Render hints, probed once per render and never a gate (an unwired probe offers
+            // no control). Each refused grant writes one auth.permission_required audit row,
+            // except a supervised-tier token's approval-gated pairs, which are decided from the
+            // session without probing (approval_gated_hint) and so write none.
+            auto probe = [&](const char* type, const char* op) {
+                return !approval_gated_hint(session, type, op) && probe_perm_fn &&
+                       probe_perm_fn(req, type, op);
+            };
+            view.can_write = probe("Schedule", "Write");
+            view.can_enable = probe("Execution", "Execute");
+            view.can_delete = probe("Schedule", "Delete");
+            view.rows.reserve(scheds.size());
+            for (const auto& sc : scheds) {
+                operate_pages::ScheduleRowView row;
+                row.id = sc.id;
+                row.name = sc.name;
+                row.definition_id = sc.definition_id;
+                row.frequency_type = sc.frequency_type;
+                row.enabled = sc.enabled;
+                row.next_execution_at = sc.next_execution_at;
+                row.last_executed_at = sc.last_executed_at;
+                row.execution_count = sc.execution_count;
+                row.targeted = !sc.scope_expression.empty();
+                row.owner = !sc.created_by.empty() && sc.created_by == session->username;
+                if (row.owner) {
+                    row.interval_minutes = sc.interval_minutes;
+                    row.scope_expression = sc.scope_expression;
+                    row.requires_approval = sc.requires_approval;
+                    const auto params = nlohmann::json::parse(sc.parameter_values, nullptr, false);
+                    row.parameter_count =
+                        params.is_object() ? static_cast<int>(params.size()) : 0;
+                }
+                view.rows.push_back(std::move(row));
+            }
+            res.set_content(operate_pages::render_schedules_page(view),
+                            "text/html; charset=utf-8");
+            return;
+        }
         std::string html;
         // adversarial-review-kimi round (Codex C1 / Kimi K1, both independently):
         // schedule_api.hpp's own contract says "every caller (REST, MCP, and the
@@ -1587,6 +2102,278 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
         html += "</section>";
         res.set_content(html, "text/html; charset=utf-8");
+    });
+
+    // GET /fragments/workflows -- the Workflows page's definitions list (Operate WF-A).
+    //
+    // SINGLE gate: perm_fn(Workflow, Read), exactly the one GET /api/v1/workflows uses. It is
+    // never stacked with fleet_read_fn (a definition carries no agent axis, and a stacked
+    // pair on one tuple is the BLOCKING defect FleetReadFn's doc comment names). Step labels
+    // and instruction ids come from the workflow's own definition: there is NO instruction
+    // name lookup, because that read needs InstructionDefinition:Read, which Workflow:Read
+    // does not imply. Reads one past the 100 shown so truncation is known, not guessed.
+    // list_workflows loads every row's yaml_source and steps (one query per row under one
+    // lease), so the page limit stays at 101 and the YAML is never rendered.
+    sink.Get("/fragments/workflows", [auth_fn, perm_fn, probe_perm_fn, instruction_store, workflow_api](
+                                         const httplib::Request& req, httplib::Response& res) {
+        // htmx drops 4xx/5xx bodies: every refusal and degrade is a 200 note, and nothing from
+        // the gate's own body (reason, role or permission names) reaches the fragment.
+        auto note = [&res](const char* attr, std::string_view text) {
+            fragment_note(res, attr, text);
+        };
+        if (!perm_fn(req, res, "Workflow", "Read")) {
+            if (res.status == 403)
+                note("denied", operate_pages::kWorkflowsDeniedNote);
+            return;
+        }
+        if (!workflow_api) {
+            note("degraded", operate_pages::kWorkflowsDegradedNote);
+            return;
+        }
+        operate_pages::WorkflowListView view;
+        WorkflowQuery q;
+        q.limit = view.page_cap + 1;
+        auto result = workflow_api->list_workflows(q);
+        if (!result) {
+            // Called for its logging side effect only; the fixed note is all that is sent.
+            (void)yuzu::server::genericize_db_error("list_workflows", result.error());
+            note("degraded", operate_pages::kWorkflowsDegradedNote);
+            return;
+        }
+        const auto shown = std::min<std::size_t>(result->size(),
+                                                 static_cast<std::size_t>(view.page_cap));
+        view.truncated = result->size() > shown;
+        // Render hints, probed once per render and never a gate (every write route keeps its
+        // own perm_fn). An unwired probe cannot decide, so no control is offered. The probe
+        // writes one auth.permission_required audit row per refused grant (disclosed), except a
+        // supervised-tier token's approval-gated pairs (Execute, Delete): those are decided from
+        // the session without probing (approval_gated_hint) and write no auth.approval_required
+        // row per render. Run then says why it is off: the token needs the MCP ticket flow.
+        std::optional<auth::Session> session;
+        if (auth_fn) {
+            httplib::Response scratch; // perm_fn already authenticated; nothing here is sent
+            session = auth_fn(req, scratch);
+        }
+        auto probe = [&](const char* type, const char* op) {
+            return !approval_gated_hint(session, type, op) && probe_perm_fn &&
+                   probe_perm_fn(req, type, op);
+        };
+        view.run_approval_gated = approval_gated_hint(session, "Workflow", "Execute");
+        view.can_run = probe("Workflow", "Execute");
+        view.can_write = probe("Workflow", "Write");
+        view.can_delete = probe("Workflow", "Delete");
+        // Instruction names are a second securable: Workflow:Read does not imply
+        // InstructionDefinition:Read, so the lookup runs only behind its own probe.
+        const bool may_name = shown > 0 && probe("InstructionDefinition", "Read");
+        operate_pages::NameLookupMemo names(
+            may_name ? operate_pages::instruction_name_resolver(instruction_store)
+                     : operate_pages::NameLookupMemo::Resolver{});
+        view.rows.reserve(shown);
+        for (std::size_t i = 0; i < shown; ++i) {
+            const auto& w = (*result)[i];
+            operate_pages::WorkflowRowView row;
+            row.id = w.id;
+            row.name = w.name;
+            row.description = w.description;
+            row.steps.reserve(w.steps.size());
+            for (const auto& st : w.steps) {
+                operate_pages::WorkflowStepView sv;
+                sv.index = st.index;
+                sv.instruction_id = st.instruction_id;
+                if (may_name) {
+                    // label() answers the id itself when unresolved: that is no name.
+                    auto n = names.label(st.instruction_id);
+                    if (n != st.instruction_id)
+                        sv.instruction_name = std::move(n);
+                }
+                sv.label = st.label;
+                sv.condition = st.condition;
+                sv.foreach_source = st.foreach_source;
+                sv.on_failure = st.on_failure;
+                sv.retry_count = st.retry_count;
+                sv.retry_delay_seconds = st.retry_delay_seconds;
+                row.steps.push_back(std::move(sv));
+            }
+            view.rows.push_back(std::move(row));
+        }
+        res.set_content(operate_pages::render_workflows_list(view), "text/html; charset=utf-8");
+    });
+
+    // The two run fragments answer every refusal and degrade as a 200 note (htmx drops 4xx
+    // bodies) and never forward text from the gate's own body.
+    auto run_note = fragment_note;
+
+    // GET /fragments/workflow-runs -- run rows for the Workflows page (Operate WF-A, WF-2):
+    // each workflow's newest run (`latest_per_workflow=true`) and one workflow's recent runs.
+    //
+    // SOLE gate: fleet_read_fn(Workflow, Read), the gate GET /api/v1/workflow-executions uses;
+    // never stacked with perm_fn on the same tuple. Its scope goes to the store, which applies
+    // it before ORDER BY/LIMIT, so a confined caller's rows are exactly the runs it may see.
+    // Parameters are forwarded only if they are one of workflow_id, status, limit,
+    // latest_per_workflow, and the shared strict parser then refuses repeats and bad values;
+    // a refusal is a fixed 200 note that never echoes the caller's text. No audit row on a
+    // list, as the v1 route.
+    sink.Get("/fragments/workflow-runs", [fleet_read_fn, workflow_api, run_note](
+                                             const httplib::Request& req,
+                                             httplib::Response& res) {
+        if (!fleet_read_fn) {
+            run_note(res, "degraded", operate_pages::kRunsDegradedNote);
+            return;
+        }
+        auto gate = fleet_read_fn(req, res, "Workflow", "Read");
+        if (!gate.admitted) {
+            if (res.status == 403)
+                run_note(res, "denied", operate_pages::kRunsDeniedNote);
+            return;
+        }
+        static constexpr std::string_view kKnown[] = {"workflow_id", "status", "limit",
+                                                      "latest_per_workflow"};
+        std::vector<RawParam> raw;
+        raw.reserve(req.params.size());
+        for (const auto& kv : model_detail::to_params(req.params)) {
+            if (std::find(std::begin(kKnown), std::end(kKnown), kv.first) == std::end(kKnown)) {
+                run_note(res, "invalid", operate_pages::kRunsInvalidNote);
+                return;
+            }
+            raw.emplace_back(kv.first, kv.second);
+        }
+        auto query = parse_workflow_execution_list_params(raw);
+        if (!query) {
+            run_note(res, "invalid", operate_pages::kRunsInvalidNote);
+            return;
+        }
+        if (!workflow_api) {
+            run_note(res, "degraded", operate_pages::kRunsDegradedNote);
+            return;
+        }
+        auto page = workflow_api->list_workflow_executions(*query, gate.scope);
+        if (!page) {
+            (void)yuzu::server::genericize_db_error("list_workflow_executions", page.error());
+            run_note(res, "degraded", operate_pages::kRunsDegradedNote);
+            return;
+        }
+        operate_pages::RunListView view;
+        view.confined = gate.scope.has_value();
+        view.truncated = page->truncated_by_cap;
+        view.rows.reserve(page->rows.size());
+        for (const auto& r : page->rows) {
+            operate_pages::RunRowView row;
+            row.id = r.id;
+            row.workflow_id = r.workflow_id;
+            row.workflow_name = r.workflow_name;
+            row.workflow_deleted = r.workflow_deleted;
+            row.status = r.status;
+            row.started_at = r.started_at;
+            row.completed_at = r.completed_at;
+            view.rows.push_back(std::move(row));
+        }
+        res.set_content(operate_pages::render_runs_list(view), "text/html; charset=utf-8");
+    });
+
+    // GET /fragments/workflow-runs/{id} -- one run's step table (Operate WF-A, WF-2).
+    //
+    // The twin of GET /api/v1/workflow-executions/{id}: the same sole fleet_read_fn gate, the
+    // same record-level visibility check, the same confined projections of the step results and
+    // agent ids, and the same audit rows (success and denied). A run the caller may not see and
+    // an id that does not exist answer with the SAME status and body (the fixed-empty-
+    // correlation body of the legacy route; the per-request id rides the header only), so the
+    // route is no existence oracle. Step titles come from the workflow's own definition (label,
+    // else the step's instruction id); no instruction-name lookup, as the definitions fragment.
+    sink.Get(R"(/fragments/workflow-runs/([^/]+))",
+             [fleet_read_fn, audit_fn, probe_perm_fn, instruction_store, workflow_api,
+              run_note](const httplib::Request& req, httplib::Response& res) {
+        if (!fleet_read_fn) {
+            run_note(res, "degraded", operate_pages::kRunsDegradedNote);
+            return;
+        }
+        auto gate = fleet_read_fn(req, res, "Workflow", "Read");
+        if (!gate.admitted) {
+            if (res.status == 403)
+                run_note(res, "denied", operate_pages::kRunsDeniedNote);
+            return;
+        }
+        if (!workflow_api) {
+            run_note(res, "degraded", operate_pages::kRunsDegradedNote);
+            return;
+        }
+        auto not_found = [&res]() {
+            res.status = 404;
+            detail::ensure_correlation_id(res);
+            res.set_content(detail::error_json_a4(404, "execution not found", ""),
+                            "application/json");
+        };
+        const std::string id = req.matches[1].str();
+        auto exec_result = workflow_api->get_workflow_execution(id);
+        if (!exec_result) {
+            (void)yuzu::server::genericize_db_error("get_execution", exec_result.error());
+            run_note(res, "degraded", operate_pages::kRunsDegradedNote);
+            return;
+        }
+        if (!*exec_result) {
+            not_found();
+            return;
+        }
+        const auto& exec = **exec_result;
+        if (!workflow_execution_visible(exec, gate.scope)) {
+            if (audit_fn)
+                audit_fn(req, "workflow_execution.detail.fetch", "denied", "WorkflowExecution",
+                         exec.id,
+                         "not found or outside caller's fleet-read scope "
+                         "(management-group confinement)");
+            not_found();
+            return;
+        }
+        if (audit_fn)
+            audit_fn(req, "workflow_execution.detail.fetch", "success", "WorkflowExecution",
+                     exec.id, "");
+
+        const bool confined = gate.scope.has_value();
+        operate_pages::RunDetailView view;
+        view.id = exec.id;
+        view.workflow_id = exec.workflow_id;
+        view.status = exec.status;
+        view.started_at = exec.started_at;
+        view.completed_at = exec.completed_at;
+        view.confined = confined;
+        auto agents = confined_workflow_agent_ids_json(exec.agent_ids_json, gate.scope);
+        if (agents.is_array())
+            view.device_count = static_cast<int>(agents.size());
+        // A truncated stored copy undercounts an unconfined viewer's run: show what it named.
+        if (!confined)
+            if (const auto total = stored_agent_ids_total(exec.agent_ids_json))
+                view.device_count = static_cast<int>(
+                    std::min<std::int64_t>(*total, std::numeric_limits<int>::max()));
+
+        // The definition supplies step labels and the workflow name; a deleted or unreadable
+        // definition just leaves the instruction ids.
+        std::map<int, std::string> labels;
+        if (auto wf = workflow_api->get_workflow(exec.workflow_id); wf && *wf) {
+            view.workflow_name = (*wf)->name;
+            for (const auto& st : (*wf)->steps)
+                if (!st.label.empty())
+                    labels[st.index] = st.label;
+        }
+        // The instruction's name is a second securable (InstructionDefinition:Read): looked up
+        // only behind its own probe, else the instruction id stays the fallback title.
+        const bool may_name = !exec.step_results.empty() && probe_perm_fn &&
+                              probe_perm_fn(req, "InstructionDefinition", "Read");
+        operate_pages::NameLookupMemo names(
+            may_name ? operate_pages::instruction_name_resolver(instruction_store)
+                     : operate_pages::NameLookupMemo::Resolver{});
+        view.steps.reserve(exec.step_results.size());
+        for (const auto& sr : exec.step_results) {
+            operate_pages::RunStepView sv;
+            sv.index = sr.step_index;
+            auto it = labels.find(sr.step_index);
+            sv.title = it != labels.end() ? it->second : names.label(sr.instruction_id);
+            sv.status = sr.status;
+            sv.started_at = sr.started_at;
+            sv.completed_at = sr.completed_at;
+            sv.result_json = confined_workflow_step_result_json(sr.result_json, confined).dump();
+            view.steps.push_back(std::move(sv));
+        }
+        detail::ensure_correlation_id(res);
+        res.set_content(operate_pages::render_run_detail(view), "text/html; charset=utf-8");
     });
 
     // -- Scope estimate API ----------------------------------------------------
@@ -1688,7 +2475,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             q.name_filter = req.get_param_value("name");
         try {
             if (req.has_param("limit"))
-                q.limit = std::stoi(req.get_param_value("limit"));
+                q.limit = strict_stoi(req.get_param_value("limit"));
         } catch (const std::exception&) {
             res.status = 400;
             res.set_content(detail::a4_error(res, "invalid numeric query parameter"),
@@ -1750,6 +2537,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         std::string yaml_source;
         if (req.get_header_value("Content-Type").find("application/json") != std::string::npos) {
             try {
+                // The JSON form is a one-field envelope; the central body-cap stage does not scan
+                // this class (the raw-YAML form is not JSON), so the breadth bound lives here.
+                if (json_exceeds_value_count(req.body, kYamlEnvelopeMaxJsonValues))
+                    throw std::invalid_argument("too many JSON values");
                 auto j = nlohmann::json::parse(req.body);
                 yaml_source = j.value("yaml_source", "");
             } catch (const std::exception&) {
@@ -1876,7 +2667,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                     workflow_engine, instruction_store,
                                                     cmd_dispatch, cmd_dispatch_concurrency,
                                                     caller_fn, approval_manager,
-                                                    capability_registry, metrics](  // BR2-001/BR3-001
+                                                    capability_registry, metrics,
+                                                    stream_budget = deps.stream_budget,
+                                                    draining = deps.draining,
+                                                    run_budget = deps.workflow_run_budget](  // BR2-001/BR3-001
                                                         const httplib::Request& req,
                                                         httplib::Response& res) {
         if (!perm_fn(req, res, "Workflow", "Execute"))
@@ -1920,6 +2714,32 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             caller_fn ? caller_fn(req)
                       : yuzu::server::DispatchCaller{
                             .exec_visible = yuzu::server::authz::deny_all()};
+
+        // The run's clock starts here (everything below, the reads included, counts against it).
+        const auto run_deadline = std::chrono::steady_clock::now() +
+            run_budget.value_or(std::chrono::milliseconds{yuzu::server::kWorkflowSyncBudget});
+
+        // ADMISSION (#2146 op-3): this handler holds a worker for the whole synchronous run, so it
+        // takes the SAME lease through the SAME admit_workflow_run() as POST /api/v1/workflows/
+        // {id}/execute and MCP execute_workflow, keyed by the same principal: walking to this route
+        // must not escape the per-principal or global cap, or a draining server's refusal. Placed
+        // before the workflow and instruction reads below. A stack local, so every return and a
+        // throw release it. A refusal wrote and read nothing: no audit row (the counter is its
+        // record), nothing dispatched.
+        auto admission = yuzu::server::admit_workflow_run(stream_budget, draining,
+                                                          caller.principal, metrics);
+        if (admission.refusal) {
+            const auto& refused = *admission.refusal;
+            res.status = refused.status == yuzu::server::WorkflowExecuteStatus::kDraining ? 503 : 429;
+            res.set_header(
+                "Retry-After",
+                std::to_string((yuzu::server::kWorkflowRunCapRetryAfterMs + 999) / 1000));
+            detail::A4ErrorOpts opts;
+            opts.retry_after_ms = yuzu::server::kWorkflowRunCapRetryAfterMs;
+            opts.remediation = refused.remediation;
+            res.set_content(detail::a4_error(res, refused.message, opts), "application/json");
+            return;
+        }
 
         // --- Pre-validate approval gates on all workflow steps ---------------
         // If any instruction in the workflow requires approval, reject the
@@ -2137,7 +2957,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             [instruction_store, &cmd_dispatch, &cmd_dispatch_concurrency, caller,
              capability_registry, &late_targeting_denied, &late_targeting_reason](  // BR2-001/BR4-001
                 const std::string& instruction_id, const std::string& agent_ids_json,
-                const std::string& parameters_json) -> std::expected<std::string, std::string> {
+                const std::string& parameters_json)
+            -> std::expected<std::string, yuzu::server::StepDispatchError> {
             // Look up the instruction definition to get plugin + action
             if (!instruction_store || !instruction_store->is_open())
                 return std::unexpected<std::string>("instruction store not available");
@@ -2232,14 +3053,17 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     // see the capture-site comment above).
                     late_targeting_denied = true;
                     late_targeting_reason = std::string(gate.refusal_reason);
-                    return std::unexpected<std::string>(std::string(gate.refusal_message));
+                    // Permanent: a targeting refusal repeats on every retry, so the engine
+                    // records the step failed without the retry sleeps.
+                    return std::unexpected(yuzu::server::StepDispatchError{
+                        std::string(gate.refusal_message), /*permanent=*/true});
                 }
             }
 
             // Dispatch via gRPC. PR 2: workflow-step dispatch path
             // does not yet wire execution_id correlation (CONSIST-2 /
             // sec-M2 — PR 2.x will close); pass empty execution_id so
-            // record_execution_id is skipped and responses arrive with
+            // the dispatch record carries an empty execution id and responses arrive with
             // the legacy sentinel (legacy fallback in detail handler
             // covers the rendering).
             // ADR-1007: per-device concurrency gate, when wired — falls back
@@ -2271,7 +3095,25 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             return evaluate_compliance_bool(expression, fields);
         };
 
-        auto result = workflow_engine->execute(workflow_id, agent_ids, dispatch_fn, condition_fn);
+        // Bounded like the v1 twin: no dispatch attempt starts at or after the deadline and no
+        // retry delay runs past it; the engine then closes the execution `failed` (remaining steps
+        // skipped). Nothing else of the v1 sequence applies here (no prepare split, no
+        // reauthorize, no sleep precheck); the hook only records that the bound was what stopped
+        // the run, so the audit row can say so.
+        bool deadline_hit = false;
+        yuzu::server::WorkflowRunControl control;
+        control.deadline = run_deadline;
+        control.stored_copy_first = [&caller](const std::string& id) {
+            return authz::in_scope(caller.exec_visible, id);
+        };
+        control.before_attempt = [&deadline_hit, run_deadline] {
+            if (std::chrono::steady_clock::now() < run_deadline)
+                return true;
+            deadline_hit = true;
+            return false;
+        };
+        auto result = workflow_engine->execute(workflow_id, agent_ids, dispatch_fn, condition_fn,
+                                               control);
 
         if (!result) {
             if (yuzu::server::is_generic_db_error(result.error())) {
@@ -2317,7 +3159,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      "reason=" + late_targeting_reason + " (late; execution_id=" + *result + ")");
         } else {
             audit_fn(req, "workflow.execute", "success", "workflow", workflow_id,
-                     "execution_id=" + *result);
+                     "execution_id=" + *result +
+                         (deadline_hit ? " (run stopped: deadline_exceeded)" : ""));
         }
         emit_fn("workflow.executed", req);
         res.set_header(
@@ -2327,6 +3170,39 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         res.set_content(nlohmann::json({{"execution_id", *result}, {"status", "running"}}).dump(),
                         "application/json");
     });
+
+    // POST /api/v1/workflows/:id/execute -- the REST v1 twin of the route above (#2146 batch B).
+    // Its own file: a different, fail-closed sequence shared with MCP `execute_workflow`
+    // (workflow_execute.hpp); nothing above is routed through it.
+    register_workflow_execute_v1_route(
+        sink,
+        WorkflowExecuteRouteDeps{
+            .perm_fn = perm_fn,
+            .audit_fn = audit_fn,
+            .persist_audit_fn = persist_audit_fn,
+            .workflow_api = workflow_api,
+            .workflow_run = deps.workflow_run,
+            .workflow_idempotency_lookup = deps.workflow_idempotency_lookup,
+            .instruction_store_open =
+                [instruction_store] { return instruction_store && instruction_store->is_open(); },
+            .approval_gate_available = [approval_manager] { return approval_manager != nullptr; },
+            .lookup = make_instruction_lookup(instruction_store),
+            .classify =
+                capability_registry
+                    ? WorkflowClassifyFn{[capability_registry](std::string_view plugin,
+                                                               std::string_view action) {
+                          return capability_registry->classify(plugin, action);
+                      }}
+                    : WorkflowClassifyFn{},
+            .authorize = deps.authorize_dispatch,
+            .revalidate = deps.revalidate,
+            .command_dispatch_fn = cmd_dispatch,
+            .command_dispatch_fn_concurrency = cmd_dispatch_concurrency,
+            .caller_fn = caller_fn,
+            .metrics = metrics,
+            .stream_budget = deps.stream_budget,
+            .draining = deps.draining,
+            .emit_event_fn = emit_event_fn});
 
     // GET /api/workflow-executions/:id -- get execution status
     sink.Get(R"(/api/workflow-executions/([^/]+))", [fleet_read_fn,
@@ -2415,17 +3291,17 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                  {"attempt", sr.attempt}});
         }
 
-        res.set_content(nlohmann::json({{"id", exec.id},
-                                        {"workflow_id", exec.workflow_id},
-                                        {"status", exec.status},
-                                        {"agent_ids", confined_workflow_agent_ids_json(
-                                                          exec.agent_ids_json, gate.scope)},
-                                        {"current_step", exec.current_step},
-                                        {"started_at", exec.started_at},
-                                        {"completed_at", exec.completed_at},
-                                        {"steps", steps_arr}})
-                            .dump(),
-                        "application/json");
+        nlohmann::json detail({{"id", exec.id},
+                               {"workflow_id", exec.workflow_id},
+                               {"status", exec.status},
+                               {"agent_ids", confined_workflow_agent_ids_json(exec.agent_ids_json,
+                                                                              gate.scope)},
+                               {"current_step", exec.current_step},
+                               {"started_at", exec.started_at},
+                               {"completed_at", exec.completed_at},
+                               {"steps", steps_arr}});
+        add_agent_ids_bound(detail, exec.agent_ids_json, static_cast<bool>(gate.scope));
+        res.set_content(detail.dump(), "application/json");
     });
 
     // -- REST v1 twins (#4030: executions/workflows/schedules read-twin programme) --
@@ -2464,7 +3340,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             q.name_filter = req.get_param_value("name");
         try {
             if (req.has_param("limit"))
-                q.limit = std::stoi(req.get_param_value("limit"));
+                q.limit = strict_stoi(req.get_param_value("limit"));
         } catch (const std::exception&) {
             res.status = 400;
             res.set_content(detail::a4_error(res, "invalid numeric query parameter"),
@@ -2570,7 +3446,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 auto gate = fleet_read_fn(req, res, "Workflow", "Read");
                 if (!gate.admitted)
                     return; // gate already wrote the response.
-                std::vector<RawParam> raw(req.params.begin(), req.params.end());
+                const auto sorted_params = model_detail::to_params(req.params);
+                std::vector<RawParam> raw(sorted_params.begin(), sorted_params.end());
                 auto query = parse_workflow_execution_list_params(raw);
                 if (!query) {
                     res.status = 400;
@@ -2804,6 +3681,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
     // POST /api/instructions/:id/execute — dispatch a single instruction definition
     sink.Post(R"(/api/instructions/([^/]+)/execute)", [auth_fn, perm_fn, audit_fn, emit_fn,
+                                                       csrf_trusted = deps.csrf_trusted_origins,
                                                        instruction_store, cmd_dispatch,
                                                        cmd_dispatch_concurrency, caller_fn,
                                                        execution_tracker, approval_manager,
@@ -2921,6 +3799,19 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
             if (j.contains("scope") && j["scope"].is_string())
                 scope_expr = j["scope"].get<std::string>();
+            if (j.contains("params")) {
+                // sg10 / UP-1: the shared ingress check (never a second copy of the rule).
+                if (const auto bad = check_params_key_shape(j["params"])) {
+                    count_param_key_invalid(metrics, "instruction_execute");
+                    if (audit_fn)
+                        audit_fn(req, "instruction.execute", "denied", "instruction", def_id,
+                                 std::string("reason=") + std::string(kReasonParamKeyInvalid));
+                    res.status = 400;
+                    res.set_content(detail::a4_error(res, std::string(bad->reason) + ": " + bad->message),
+                                    "application/json");
+                    return;
+                }
+            }
             if (j.contains("params") && j["params"].is_object()) {
                 for (auto& [k, v] : j["params"].items())
                     params[k] = v.is_string() ? v.get<std::string>() : v.dump();
@@ -2935,6 +3826,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         auto session = auth_fn(req, res);
         if (!session)
             return;
+        // A dispatch authorised by a session cookie must come from this site (token callers
+        // are exempt): the dashboard is the only cookie caller, and it always sends Origin.
+        if (browser_write_is_cross_site(session->auth_source, req.get_header_value("Host"),
+                                        req.get_header_value("Origin"),
+                                        req.get_header_value("Referer"), csrf_trusted)) {
+            (void)audit_fn(req, "csrf.denied", "denied", "Endpoint", "instruction.execute",
+                           "cross-site or header-less browser write refused");
+            res.status = 403;
+            res.set_content(detail::a4_error(res, "cross-site request refused"),
+                            "application/json");
+            return;
+        }
 
         // -- Stored parameter_schema enforcement (strict) ---------------------------
         // Validates the RAW typed `params` against the definition's stored schema
@@ -2998,6 +3901,46 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                          "instruction's parameter schema and "
                                                          "re-call; nothing was dispatched and no "
                                                          "approval ticket was created."}),
+                        "application/json");
+                    return;
+                }
+            }
+        }
+
+        // A value typed into the row's secret-reference field is stored nowhere unless it is a
+        // well-formed reference (ADR-3011): judged BEFORE the approval gate and the execution
+        // row, which carry the parameters. The refusal names the class, never the value. An
+        // unwired registry is answered 503 below, after the gate, as for every other pair.
+        if (capability_registry) {
+            if (const auto cap = capability_registry->classify(def.plugin, def.action)) {
+                if (const auto refused = detail::secret_reference_refusal(*cap, params)) {
+                    const auto text = describe_dispatch_denial(
+                        refused->reason, def.plugin, def.action, *refused, DenialSurface::kRest);
+                    const std::string_view reason_label = detail::to_string(refused->reason);
+                    // Counted and logged as the chokepoint would count and log it, so the
+                    // refusal reads the same here as on every other execute surface; the line
+                    // names the pair, the reason and the caller, never a parameter value.
+                    spdlog::warn("dispatch denied: {}:{} reason={} securable={} caller={}",
+                                 audit_token(def.plugin), audit_token(def.action), reason_label,
+                                 audit_token(refused->securable), audit_token(session->username));
+                    if (metrics) {
+                        try {
+                            metrics
+                                ->counter("yuzu_server_dispatch_denied_total",
+                                          {{"reason", std::string(reason_label)}})
+                                .increment();
+                        } catch (...) { // NOLINT(bugprone-empty-catch)
+                            // observability must never fail the request
+                        }
+                    }
+                    if (audit_fn)
+                        audit_fn(req, "instruction.execute", "denied", "instruction", def_id,
+                                 "reason=" + std::string(reason_label));
+                    res.status = denial_http_status(text.cls);
+                    res.set_content(
+                        detail::a4_error(res, text.message,
+                                         {.remediation = text.remediation,
+                                          .reason = detail::to_string(refused->reason)}),
                         "application/json");
                     return;
                 }
@@ -3201,7 +4144,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // loopback agent could reply before a post-dispatch
         // register-mapping call landed. cmd_dispatch registers the
         // mapping (HA WS-1(1b): PG-backed via
-        // `ExecutionTracker::record_command_execution`) BEFORE any RPC is
+        // `ExecutionTracker::record_command_dispatch`) BEFORE any RPC is
         // sent so the response handler always finds the entry.
         // agents_targeted is updated below once dispatch confirms `sent`.
         std::string execution_id;
@@ -3216,10 +4159,36 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             exec.parameter_values =
                 nlohmann::json(redact_sensitive_instruction_params(params)).dump();
             exec.dispatched_by = session->username;
+            exec.response_window_s = def.gather_ttl_seconds;
+            exec.expects_targets = true; // #2673: dispatched through the confined seam
             if (auto created = execution_tracker->create_execution(exec); created.has_value()) {
                 execution_id = *created;
             }
         }
+        // Closes the row above for a command that was never sent (a recheck refusal, a
+        // dispatch that threw, a dispatch that reached nobody); a failed cancel is logged and
+        // counted like every other mark_cancelled failure (#4982 Fix 5). A throwing cancel is a
+        // failed cancel, as on the v1 twins: this lambda also runs inside the dispatch catch
+        // below, where a second throw would escape the handler and leave the row `running`.
+        const auto cancel_execution_row = [&] {
+            if (!execution_tracker || execution_id.empty())
+                return;
+            bool cancelled = false;
+            try {
+                cancelled = execution_tracker->mark_cancelled(execution_id, session->username);
+            } catch (...) {
+                cancelled = false;
+            }
+            if (cancelled)
+                return;
+            spdlog::error("workflow_routes: mark_cancelled failed for execution_id={}",
+                          execution_id);
+            if (metrics)
+                metrics
+                    ->counter("yuzu_exec_tracker_bookkeeping_failed_total",
+                              {{"op", "mark_cancelled"}, {"surface", "workflow"}})
+                    .increment();
+        };
 
         // Dispatch
         std::string command_id;
@@ -3238,7 +4207,14 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // #5294: mirrors unknown_plugin_count for the per-OS kill-switch filter.
         std::size_t kill_switched_os_count = 0;
         bool os_gate_unreadable = false;
+        // #2673: see ConfinedDispatchOutcome's fields of the same names.
+        std::optional<std::size_t> intended_count;
+        bool resolution_failed = false;
         std::optional<std::string> scope_parse_error;
+        // ADR-3011: mirrors the fields above. The chokepoint refused at BUILD time (a secret
+        // reference that is not configured, a secret that could not be read); this cascade used
+        // to read that as the generic no-agents answer below.
+        std::optional<detail::DispatchDenial> build_denial;
         try {
             // #2500: NAME the broadcast rather than expressing it as "both
             // fields happen to be empty". The shape check above guarantees that
@@ -3249,14 +4225,72 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             const std::string dispatch_scope = (agent_ids.empty() && scope_expr.empty())
                                                    ? std::string(kBroadcastScope)
                                                    : scope_expr;
+            // #7110: the execution row above is this route's last own write before the send,
+            // and the route gate and the definition's `approval_mode` were decided on the
+            // entry session; a grant, or the administrator standing a `role-gated` definition
+            // requires (a JIT elevation), can lapse while that row is written. The chokepoint
+            // re-decides only the pair's own gate on `caller`, so decide both again here on the
+            // fresh caller, with the predicate the v1 twins use (instruction_execute.cpp 8b).
+            // The row exists, so a refusal closes it; it never queues an approval. A grant
+            // moving inside the chokepoint's own provenance write is not caught here (the
+            // recorded limit of the dispatch chokepoint, docs/user-manual/rest-api.md
+            // 'Refused after the audit row').
+            // The `denied` row is a raw `audit_fn` call on purpose: this file's AuditFn is
+            // void-returning (see the #4030 note on the detail route above), the handler
+            // writes no `requested` row, and every other row it writes is the same raw
+            // call, so there is no `Sec-Audit-Failed` posture here to keep.
+            const auto refuse_after_row = [&](const std::string& gate) {
+                if (audit_fn)
+                    audit_fn(req, "instruction.execute", "denied", "instruction", def_id,
+                             "reason=permission_revoked gate=" + gate +
+                                 " execution_id=" + execution_id);
+                cancel_execution_row();
+                res.status = 403;
+                res.set_content(
+                    detail::a4_error(res, "permission revoked after the request was recorded",
+                                     {.remediation = "this request was not dispatched; the "
+                                                     "permission or administrator standing it "
+                                                     "needs was withdrawn while it was being "
+                                                     "recorded. Retrying will not help until it "
+                                                     "is granted again"}),
+                    "application/json");
+            };
             // K-R7-02 / PLAN-006: confine to AND identify the operator via the
             // shared dispatch_confined seam. `session` is already resolved
             // above; re-derive from the request (fail CLOSED on visibility if
             // the callback is unwired — present-empty set → reaches nobody).
-            const yuzu::server::DispatchCaller caller =
-                caller_fn ? caller_fn(req)
-                          : yuzu::server::DispatchCaller{
-                                .exec_visible = yuzu::server::authz::deny_all()};
+            // The derivation and both decisions are one recheck: a throw inside any of
+            // them (a store fault) is a withdrawn permission, refused like the twins
+            // (`gate=exception` on the row), never the generic 500 of the dispatch catch
+            // below, which would close the row with no audit row. Only the decisions sit
+            // in this try (the refusal is written after it, as the twins do), so a fault
+            // while writing the refusal is not re-labelled `gate=exception` and written twice.
+            std::optional<std::string> withdrawn_gate; // the gate that refused; empty == both held
+            yuzu::server::DispatchCaller caller;
+            try {
+                caller = caller_fn ? caller_fn(req)
+                                   : yuzu::server::DispatchCaller{
+                                         .exec_visible = yuzu::server::authz::deny_all()};
+                if (!perm_fn(req, res, "Execution", "Execute"))
+                    withdrawn_gate = "route";
+                else if (instruction_execute::definition_needs_approval(
+                             def.approval_mode, caller.principal_is_admin))
+                    withdrawn_gate = "approval_mode mode=" + ::yuzu::log_token(def.approval_mode);
+            } catch (const std::exception& e) {
+                spdlog::error("instruction execute: the post-row recheck threw for '{}' "
+                              "execution_id={}; refused as permission_revoked: {}",
+                              ::yuzu::log_token(def_id), execution_id, e.what());
+                withdrawn_gate = "exception";
+            } catch (...) {
+                spdlog::error("instruction execute: the post-row recheck threw for '{}' "
+                              "execution_id={}; refused as permission_revoked: unknown exception",
+                              ::yuzu::log_token(def_id), execution_id);
+                withdrawn_gate = "exception";
+            }
+            if (withdrawn_gate) {
+                refuse_after_row(*withdrawn_gate);
+                return;
+            }
             // ADR-1007: per-device concurrency gate, when wired.
             const auto dispatch_outcome =
                 cmd_dispatch_concurrency
@@ -3273,7 +4307,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             unknown_plugin_count = dispatch_outcome.unknown_plugin_count;
             kill_switched_os_count = dispatch_outcome.kill_switched_os_count;
             os_gate_unreadable = dispatch_outcome.os_gate_unreadable;
+            intended_count = dispatch_outcome.intended_count;
+            resolution_failed = dispatch_outcome.resolution_failed;
             scope_parse_error = dispatch_outcome.scope_parse_error;
+            build_denial = dispatch_outcome.denied;
         } catch (const std::exception& e) {
             spdlog::error("instruction dispatch failed: {}", e.what());
             // Pattern C / hardening regression close: the pre-created
@@ -3281,36 +4318,14 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // forever on dispatch failure. mark_cancelled records the
             // attempt for forensic audit instead of orphaning it as a
             // phantom in-flight run that the LIST handler keeps showing.
-            if (execution_tracker && !execution_id.empty() &&
-                !execution_tracker->mark_cancelled(execution_id, session->username)) {
-                spdlog::error("workflow_routes: mark_cancelled failed for execution_id={}",
-                              execution_id);
-                // #4982 fix round 2 (Fix 5): log-only swallowed the failure with
-                // no observable signal — count it alongside the log line,
-                // matching Part A's REST/MCP instrumentation pattern.
-                if (metrics)
-                    metrics
-                        ->counter("yuzu_exec_tracker_bookkeeping_failed_total",
-                                  {{"op", "mark_cancelled"}, {"surface", "workflow"}})
-                        .increment();
-            }
+            cancel_execution_row();
             res.status = 500;
             res.set_content(detail::a4_error(res, "dispatch failed"), "application/json");
             return;
         }
 
         if (sent == 0) {
-            if (execution_tracker && !execution_id.empty() &&
-                !execution_tracker->mark_cancelled(execution_id, session->username)) {
-                spdlog::error("workflow_routes: mark_cancelled failed for execution_id={}",
-                              execution_id);
-                // #4982 fix round 2 (Fix 5)
-                if (metrics)
-                    metrics
-                        ->counter("yuzu_exec_tracker_bookkeeping_failed_total",
-                                  {{"op", "mark_cancelled"}, {"surface", "workflow"}})
-                        .increment();
-            }
+            cancel_execution_row();
             // #881/#3424/#3511: "no agents reached" covers several distinct
             // causes this route did not used to discriminate — every target
             // withheld by quarantine, the containment gate failing closed
@@ -3323,6 +4338,30 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // excluded by an already-open concurrency claim rather than being
             // unreachable at all — check yuzu_server_dispatch_concurrency_skipped_total
             // too, same as before, folded into the generic catch-all below.
+            if (build_denial) {
+                // The shared classifier's entry 0 (`dispatch_zero_reach.hpp`): worded by
+                // describe_dispatch_denial, never by hand, with the machine-readable reason. A
+                // failed read is retryable; every other reason is a refusal that will not change.
+                const auto text = describe_dispatch_denial(build_denial->reason, def.plugin,
+                                                           def.action, *build_denial,
+                                                           DenialSurface::kRest);
+                const bool internal = zero_reach_denial(build_denial->reason).retryable;
+                const int denial_status = denial_http_status(text.cls);
+                res.status = denial_status;
+                res.set_content(
+                    nlohmann::json(
+                        {{"error",
+                          {{"code", denial_status},
+                           {"message", text.message},
+                           {"remediation", text.remediation},
+                           {"reason", std::string(detail::to_string(build_denial->reason))},
+                           {"retry_after_ms", internal ? nlohmann::json(5000) : nlohmann::json(nullptr)},
+                           {"correlation_id", detail::ensure_correlation_id(res)}}},
+                         {"meta", {{"api_version", "v1"}}}})
+                        .dump(),
+                    "application/json");
+                return;
+            }
             if (scope_parse_error) {
                 // #3424/#3511 PR review fix round: this route accepts a
                 // scope expression (dispatch_scope, above) and reaches the
@@ -3361,7 +4400,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // scope_parse_error branch above — hand-built, not
             // `detail::a4_error`, to keep `reason` alongside the A4-required
             // `correlation_id`.
-            if (containment_unreadable) {
+            if (resolution_failed) {
+                res.set_content(
+                    nlohmann::json(
+                        {{"error", {{"code", 503},
+                                   {"message", std::string(kTargetResolutionFailedMessage)},
+                                   {"reason", "target_resolution_failed"},
+                                   {"retry_after_ms", 5000},
+                                   {"correlation_id", detail::ensure_correlation_id(res)}}},
+                         {"meta", {{"api_version", "v1"}}}})
+                        .dump(),
+                    "application/json");
+            } else if (containment_unreadable) {
                 res.set_content(
                     nlohmann::json(
                         {{"error", {{"code", 503},
@@ -3446,6 +4496,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                          {"meta", {{"api_version", "v1"}}}})
                         .dump(),
                     "application/json");
+            } else if (intended_count && *intended_count == 0) {
+                res.status = 422;
+                res.set_content(
+                    nlohmann::json(
+                        {{"error", {{"code", 422},
+                                   {"message", std::string(kNoTargetsMessage)},
+                                   {"reason", "no_targets"},
+                                   {"retry_after_ms", nullptr},
+                                   {"correlation_id", detail::ensure_correlation_id(res)}}},
+                         {"meta", {{"api_version", "v1"}}}})
+                        .dump(),
+                    "application/json");
             } else {
                 res.set_content(
                     detail::a4_error(
@@ -3462,7 +4524,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // count and refresh agents_responded counters now that dispatch
         // has confirmed how many agents the command went to.
         if (execution_tracker && !execution_id.empty()) {
-            if (!execution_tracker->set_agents_targeted(execution_id, sent)) {
+            const bool targeted = execution_tracker->set_agents_targeted(execution_id, sent);
+            // #2673: every reply may already be in, and only a recount finishes the run.
+            if (targeted)
+                execution_tracker->refresh_counts(execution_id);
+            if (!targeted) {
                 spdlog::error("workflow_routes: set_agents_targeted failed for execution_id={}",
                               execution_id);
                 // #4982 fix round 2 (Fix 5)
@@ -3518,7 +4584,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             q.name_filter = req.get_param_value("name");
         try {
             if (req.has_param("limit"))
-                q.limit = std::stoi(req.get_param_value("limit"));
+                q.limit = strict_stoi(req.get_param_value("limit"));
         } catch (const std::exception&) {
             res.status = 400;
             res.set_content(detail::a4_error(res, "invalid numeric query parameter"),
@@ -3547,8 +4613,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     });
 
     // POST /api/product-packs -- install product pack from YAML bundle
-    sink.Post("/api/product-packs", [perm_fn, audit_fn, emit_fn, product_pack_store,
-                                     instruction_store, policy_store, workflow_engine](
+    sink.Post("/api/product-packs", [auth_fn, perm_fn, audit_fn, emit_fn, product_pack_store,
+                                     instruction_store, policy_store, workflow_engine,
+                                     authorize_instruction_fn = deps.authorize_instruction_fn,
+                                     policy_binding_refusal_fn = deps.policy_binding_refusal_fn](
                                         const httplib::Request& req, httplib::Response& res) {
         if (!perm_fn(req, res, "ProductPack", "Write"))
             return;
@@ -3562,6 +4630,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         std::string yaml_bundle;
         if (req.get_header_value("Content-Type").find("application/json") != std::string::npos) {
             try {
+                // As for the workflow create: the JSON form is a one-field envelope.
+                if (json_exceeds_value_count(req.body, kYamlEnvelopeMaxJsonValues))
+                    throw std::invalid_argument("too many JSON values");
                 auto j = nlohmann::json::parse(req.body);
                 yaml_bundle = j.value("yaml_source", "");
             } catch (const std::exception&) {
@@ -3587,8 +4658,20 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         // Install callback: delegate each document to the appropriate store
+        // comp-2: a fragment's snapshot is stored in the name of the installing principal. With
+        // no session lookup wired the installer stays empty: a pack with no snapshot installs as
+        // before, and the store refuses any fragment snapshot that has no approver (fail closed),
+        // never a call through an empty function.
+        std::string installer;
+        if (auth_fn) {
+            if (const auto sess = auth_fn(req, res))
+                installer = sess->username;
+            else
+                return; // auth_fn answered 401
+        }
         auto install_fn =
-            [instruction_store, policy_store, workflow_engine](
+            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn,
+             policy_binding_refusal_fn, &audit_fn, &installer, &req](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -3626,10 +4709,121 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             } else if (kind == "PolicyFragment") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
-                return policy_store->create_fragment(yaml_source);
+                // WP06 F4: a pack's PolicyFragment is authorized exactly like
+                // POST /api/policy-fragments: the installing principal must be authorized for the
+                // pair of every instruction it names (resolved NOW, so an instruction that exists
+                // is seen), and the answers are stored as the snapshot, two fields each. Unwired
+                // is refused. The error's prefix carries the HTTP class through the pack's
+                // string-typed error (product_pack_error_status): 403 refused, 503 unavailable,
+                // and an UNKNOWN instruction (400) is a plain validation error, never 403.
+                nlohmann::json pairs = nlohmann::json::object();
+                const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
+                // Every refused fragment leaves its own audit row, named by the fragment, with the
+                // same result and reason token the fragment route records (an outage is `error`,
+                // never `denied`). The pack's own row only counts the failures.
+                const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                    if (audit_fn)
+                        audit_fn(req, "policy_fragment.create", std::string(result),
+                                 "policy_fragment", PolicyStore::peek_fragment_name(yaml_source),
+                                 detail + " source=product_pack");
+                };
+                if (!named.empty() && !authorize_instruction_fn) {
+                    audit_refused("error", "reason=authorize_unwired");
+                    return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                           "instruction authorization is not available");
+                }
+                for (const auto& n : named) {
+                    if (pairs.contains(n.id))
+                        continue; // one id named by two sections is authorized once
+                    const auto a = authorize_instruction_fn(req, n.id);
+                    if (!a.ok) {
+                        const std::string what =
+                            "policy fragment " + n.role + " instruction " + n.id;
+                        const std::string reason = a.message.empty() ? "refused" : a.message;
+                        const auto cls = classify_authority_refusal(a.status == 0 ? 403 : a.status);
+                        std::string detail =
+                            "reason=" + std::string(cls.reason) + " role=" + n.role;
+                        if (!a.denial_reason.empty())
+                            detail += " dispatch_reason=" + audit_token(a.denial_reason);
+                        audit_refused(cls.result, detail);
+                        if (a.status == 503)
+                            return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                                   what + " could not be authorized: " + reason);
+                        if (a.status == 400) // unknown instruction: validation, not authorization
+                            return std::unexpected(what + ": " + reason);
+                        // fjarvis-3: word the refusal by its dispatch reason. Only `forbidden`
+                        // (or no reason) is about the installer's grants; a gate refusal is not.
+                        const char* why = " is not authorized for the installing principal: ";
+                        if (a.denial_reason == "approval_required")
+                            why = " needs an approval this install does not carry: ";
+                        else if (a.denial_reason == "kill_switched")
+                            why = " is switched off by its kill switch: ";
+                        else if (a.denial_reason == "unclassified" || a.denial_reason == "ambiguous")
+                            why = " is not an action policy evaluation can dispatch: ";
+                        return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what +
+                                               why + reason);
+                    }
+                    if (a.plugin.empty() || a.action.empty()) {
+                        audit_refused("error", "reason=authorize_no_pair role=" + n.role);
+                        return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                               "instruction authorization returned no plugin and "
+                                               "action for " + n.id);
+                    }
+                    pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
+                }
+                return policy_store->create_fragment(yaml_source,
+                                                     pairs.empty() ? std::string{} : pairs.dump(),
+                                                     installer);
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
+                // #9402: a Policy document is asked the same Forensics:Read decision as
+                // POST /api/policies, over its fragment's stored pair snapshot, before it is stored.
+                // An unreadable fragment and an unwired function refuse, and an unknown fragment
+                // is refused as the store would answer it, never left to create_policy (a fragment
+                // committed after this lookup would be bound with no decision asked). Each refusal
+                // but the unknown fragment leaves one `policy.create` audit row with the route's
+                // result and reason tokens.
+                if (const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
+                    !fragment_ref.empty()) {
+                    const auto name = PolicyStore::peek_fragment_name(yaml_source);
+                    const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                        if (audit_fn)
+                            audit_fn(req, "policy.create", std::string(result), "policy", name,
+                                     detail + " source=product_pack");
+                    };
+                    const auto frag = policy_store->get_fragment(fragment_ref);
+                    if (!frag) {
+                        audit_refused("error", "reason=authorization_unavailable");
+                        return std::unexpected(std::string(kProductPackDbErrorPrefix) +
+                                               "policy " + name + ": its fragment could not be read");
+                    }
+                    if (!*frag)
+                        return std::unexpected("fragment '" + fragment_ref + "' not found");
+                    if (!(*frag)->instruction_pairs.empty()) {
+                        if (!policy_binding_refusal_fn) {
+                            audit_refused("error", "reason=authorize_unwired");
+                            return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                                   "policy authorization is not available");
+                        }
+                        if (const auto refusal =
+                                policy_binding_refusal_fn(req, (*frag)->instruction_pairs)) {
+                            const auto cls = classify_authority_refusal(refusal->status);
+                            std::string detail = "reason=" + std::string(cls.reason);
+                            if (!refusal->denial_reason.empty())
+                                detail += " dispatch_reason=" + audit_token(refusal->denial_reason);
+                            audit_refused(cls.result, detail);
+                            if (refusal->status == 503)
+                                return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                                       "policy " + name + " could not be authorized: " +
+                                                       refusal->message);
+                            return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) +
+                                                   "policy " + name +
+                                                   " is not authorized for the installing principal: " +
+                                                   refusal->message);
+                        }
+                    }
+                }
                 return policy_store->create_policy(yaml_source);
             } else if (kind == "Workflow") {
                 // kProductPackDbErrorPrefix-tagged (ADR-0064 governance fix): a null/unopen
@@ -3676,13 +4870,22 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // "denied" even on an infrastructure failure, misclassifying an outage as an
             // access decision (the exact vocabulary bug commit 849cf6a34 fixed at 7 other
             // sites, missed here).
-            audit_fn(req, "product_pack.install",
-                     yuzu::server::is_generic_db_error(result.error()) ? "error" : "denied",
+            // WP06 F4: an authoriser outage is an `error` too, never an access decision.
+            const bool outage =
+                yuzu::server::is_generic_db_error(result.error()) ||
+                std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix) ||
+                std::string_view(result.error()).starts_with(kProductPackAuthzMisconfiguredPrefix);
+            audit_fn(req, "product_pack.install", outage ? "error" : "denied",
                      "ProductPack", "",
                      yuzu::server::genericize_db_error("product_pack.install", result.error()));
             res.status = product_pack_error_status(result.error());
-            res.set_content(detail::a4_error(res, product_pack_client_message(
-                                                       "POST /api/product-packs", result.error())),
+            detail::A4ErrorOpts opts;
+            if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix))
+                opts.retry_after_ms = kAuthorizationRetryAfterMs;
+            res.set_content(detail::a4_error(res,
+                                             product_pack_client_message("POST /api/product-packs",
+                                                                         result.error()),
+                                             opts),
                             "application/json");
             return;
         }
@@ -3757,9 +4960,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
     // DELETE /api/product-packs/:id -- uninstall product pack
     sink.Delete(R"(/api/product-packs/([^/]+))", [perm_fn, audit_fn, emit_fn, product_pack_store,
-                                                  instruction_store, policy_store,
-                                                  workflow_engine](const httplib::Request& req,
-                                                                   httplib::Response& res) {
+                                                  instruction_store, policy_store, workflow_engine,
+                                                  referrers_fn](const httplib::Request& req,
+                                                                httplib::Response& res) {
         if (!perm_fn(req, res, "ProductPack", "Delete"))
             return;
         if (!product_pack_store) {
@@ -3770,10 +4973,144 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
         auto id = req.matches[1].str();
 
+        // M2: refuse BEFORE the first item is deleted (uninstall() deletes items one at a time, so
+        // a refusal part-way would leave a pack with some items gone and the rest left). A pack
+        // whose InstructionDefinition is still named by a schedule, a workflow or a policy
+        // fragment is not uninstalled; the pack's OWN workflow items and the own policy fragments
+        // no policy uses do not count, they are removed by this same uninstall. A pack that
+        // carries no InstructionDefinition item skips the lookup. Advisory-not-transactional: a
+        // schedule created after the check is not seen.
+        {
+            auto pack = product_pack_store->get(id);
+            if (!pack) {
+                // Same classification and audit as the uninstall's own read failure below; the
+                // check could not run, so nothing is deleted.
+                const std::string client_msg = product_pack_client_message(
+                    "DELETE /api/product-packs/:id", pack.error());
+                audit_fn(req, "product_pack.uninstall", "denied", "ProductPack", id, client_msg);
+                res.status = product_pack_error_status(pack.error());
+                // Nothing has been deleted yet, so a 503 here (a database or lease failure) is a
+                // transient a caller can retry as is.
+                detail::A4ErrorOpts opts;
+                if (res.status == 503)
+                    opts.retry_after_ms = 5000;
+                res.set_content(detail::a4_error(res, client_msg, opts), "application/json");
+                return;
+            }
+            if (*pack) {
+                std::unordered_set<std::string> own_workflows, own_fragments;
+                bool has_definition = false;
+                for (const auto& item : (*pack)->items) {
+                    if (item.kind == "Workflow")
+                        own_workflows.insert(item.item_id);
+                    else if (item.kind == "PolicyFragment")
+                        own_fragments.insert(item.item_id);
+                    else if (item.kind == "InstructionDefinition")
+                        has_definition = true;
+                }
+                std::vector<DefinitionReferrer> blocking;
+                // `retry`: the failure is a read fault the caller can retry (nothing was
+                // deleted, so a retry is safe), so the answer carries `retry_after_ms`. An unwired
+                // check never gets it (that is `referrer_check_unwired`, decided before the
+                // lookup), but a null store INSIDE the batch closure reaches this site through
+                // the same error channel as a failed read and so carries it too; that case is
+                // unreachable in production (the closure is built over live stores), and a typed
+                // error that separates it is #7921 item 2.
+                const auto refuse = [&](int status, const char* audit_result,
+                                        const char* audit_detail, std::string_view message,
+                                        bool retry = false) {
+                    audit_fn(req, "product_pack.uninstall", audit_result, "ProductPack", id,
+                             audit_detail);
+                    // An unwired lookup is a server wiring fault, not a transient: say so in the
+                    // log (a fixed text, no request data), since the 503 reads like any other.
+                    if (std::string_view(audit_detail) == "referrer_check_unwired")
+                        spdlog::error("DELETE /api/product-packs/:id refused: the definition "
+                                      "reference check is not wired (a server wiring fault)");
+                    res.status = status;
+                    detail::A4ErrorOpts opts;
+                    if (retry)
+                        opts.retry_after_ms = 5000;
+                    res.set_content(detail::a4_error(res, message, opts), "application/json");
+                };
+                if (has_definition) {
+                    if (!referrers_fn)
+                        return refuse(503, "error", "referrer_check_unwired",
+                                      "definition reference check not configured; the pack was "
+                                      "not uninstalled");
+                    // The pack's own items are left out of the lookup INSIDE its capped queries
+                    // (a filter applied to the capped answer would let a pack with many own
+                    // workflows fill the window and hide a foreign referrer). Workflows go in the
+                    // same uninstall (a soft delete that never refuses). A fragment does NOT when
+                    // a policy still uses it (PolicyStore::delete_fragment refuses and the
+                    // uninstall tolerates that), so it stays live and is counted like any other
+                    // referrer; a policy read that fails is a 503, never "unreferenced".
+                    //
+                    // The reads are BOUNDED: one batched read of the policies that use any own
+                    // fragment, then (for the real lookup, which has a batch form) at most one read
+                    // per referrer source for ALL the pack's definitions together
+                    // (`lookup_many`), stopping once the list is longer than the refusal shows.
+                    // Neither grows with the pack's item count. A lookup without a batch form
+                    // (a test double) is asked once per definition, still stopping at that point.
+                    DefinitionReferrerExclusions exclusions;
+                    exclusions.workflow_ids = std::move(own_workflows);
+                    // fragment id -> the policies that use it (id and name), for the 409 text
+                    std::unordered_map<std::string, std::vector<HeldByPolicy>> policy_held;
+                    if (!own_fragments.empty()) {
+                        if (!policy_store)
+                            return refuse(503, "error", "referrer_check_unwired",
+                                          "definition reference check not configured; the pack was "
+                                          "not uninstalled");
+                        const std::vector<std::string> own_fragment_ids(own_fragments.begin(),
+                                                                        own_fragments.end());
+                        auto used = policy_store->policies_using_fragments(
+                            own_fragment_ids, static_cast<int>(kMaxHeldByPoliciesNamed) + 1);
+                        if (!used)
+                            return refuse(503, "error", "referrer_check_unavailable",
+                                          "definition reference check unavailable; the pack was "
+                                          "not uninstalled",
+                                          /*retry=*/true);
+                        for (const auto& use : *used)
+                            policy_held[use.fragment_id].push_back({use.policy_id, use.policy_name});
+                        for (const auto& fragment_id : own_fragments)
+                            if (!policy_held.contains(fragment_id))
+                                exclusions.fragment_ids.insert(fragment_id);
+                    }
+                    std::vector<std::string> definition_ids;
+                    for (const auto& item : (*pack)->items)
+                        if (item.kind == "InstructionDefinition")
+                            definition_ids.push_back(item.item_id);
+                    // No definition has an empty id, and the referrer sources treat an empty id as
+                    // "no filter" (they would answer unrelated schedules and fragments); the
+                    // lookup leaves a corrupt empty-id item out. A foreign referrer that names
+                    // two of the pack's definitions is listed (and counted) once, and the list
+                    // stops at one more than the refusal names.
+                    auto referrers = referrers_fn.lookup_many(definition_ids, exclusions,
+                                                              kMaxReferrersListed + 1);
+                    if (!referrers)
+                        return refuse(503, "error", "referrer_check_unavailable",
+                                      "definition reference check unavailable; the pack was "
+                                      "not uninstalled",
+                                      /*retry=*/true);
+                    for (auto& r : *referrers) {
+                        if (r.kind == "policy fragment") {
+                            if (const auto held = policy_held.find(r.id); held != policy_held.end())
+                                r.held_by = held->second;
+                        }
+                        blocking.push_back(std::move(r));
+                    }
+                }
+                if (!blocking.empty())
+                    return refuse(409, "denied", "referenced",
+                                  describe_pack_uninstall_blockers(blocking));
+            }
+        }
+
         // Uninstall callback: delegate to the appropriate store (same dispatch install's
         // compensate_fn uses — see make_item_delete_fn's doc comment for the per-kind
-        // db_error/not_found split, currently unreachable here since instruction_store_ and
-        // product_pack_store_ share one boot latch, kept as defense-in-depth).
+        // db_error/not_found split: reachable for PolicyFragment and Policy items (a failed
+        // delete is read back), unreachable for InstructionDefinition and Workflow items since
+        // instruction_store_ and product_pack_store_ share one boot latch, kept as
+        // defense-in-depth).
         auto uninstall_fn = make_item_delete_fn(instruction_store, policy_store, workflow_engine);
 
         auto result = product_pack_store->uninstall(id, uninstall_fn);

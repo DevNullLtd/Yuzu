@@ -10,13 +10,17 @@
 #include <yuzu/server/auth_db.hpp>
 
 #include "rbac_store.hpp"
+#include "session_store.hpp"
+#include "totp.hpp"
 #include "test_auth_db_pg_helper.hpp"
+#include "../test_log_capture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -130,6 +134,43 @@ TEST_CASE("string_to_role", "[auth][role]") {
     REQUIRE(string_to_role("admin") == Role::admin);
     REQUIRE(string_to_role("user") == Role::user);
     REQUIRE(string_to_role("unknown") == Role::user); // default
+}
+
+TEST_CASE("string_to_role logs unrecognized values and stays silent for valid ones",
+          "[auth][role]") {
+    // #4072: fail-safe floor to Role::user is unchanged; the drift must be visible.
+    yuzu::test::LogCapture cap;
+    CHECK(string_to_role("admin") == Role::admin);
+    CHECK(string_to_role("user") == Role::user);
+    cap.stop();
+    CHECK(cap.text().empty());
+
+    yuzu::test::LogCapture cap2;
+    CHECK(string_to_role("superadmin") == Role::user);
+    CHECK(string_to_role("Admin") == Role::user); // case-sensitive: never promotes
+    CHECK(string_to_role("") == Role::user);
+    cap2.stop();
+    const auto out = cap2.text();
+    CHECK(out.find("superadmin") != std::string::npos);
+    CHECK(out.find("Admin") != std::string::npos);
+    CHECK(out.find("unrecognized role value") != std::string::npos);
+    // The empty string is also drift (a NULL/blank column) and must name itself: the
+    // value is logged between quotes, so an empty role reads "value ''".
+    CHECK(out.find("value ''") != std::string::npos);
+
+    // CWE-117: a stored value carrying a line break must not forge a second log line,
+    // and an over-long value must be length-capped rather than logged verbatim.
+    yuzu::test::LogCapture cap3;
+    CHECK(string_to_role("evil\nrole") == Role::user);
+    CHECK(string_to_role(std::string(10000, 'x')) == Role::user);
+    cap3.stop();
+    const auto out3 = cap3.text();
+    CHECK(out3.find("evil_role") != std::string::npos);
+    CHECK(out3.find("evil\nrole") == std::string::npos);
+    CHECK(out3.size() < 2000);
+    // The logged value is capped at 256 bytes (log_key_token; the exact head/tail split
+    // is pinned in test_log_token.cpp), so no run of 257 identical bytes may survive.
+    CHECK(out3.find(std::string(257, 'x')) == std::string::npos);
 }
 
 TEST_CASE("pending_status_to_string", "[auth][role]") {
@@ -365,12 +406,12 @@ TEST_CASE("remove_user still succeeds and clears sessions on a warm cache",
     REQUIRE(mgr.upsert_user("dana", "password1234", Role::user));
     auto token = mgr.authenticate("dana", "password1234");
     REQUIRE(token.has_value());
-    REQUIRE(mgr.validate_session(*token).has_value());
+    REQUIRE(mgr.validate_session(*token, SessionTouch::kSlide).has_value());
 
     REQUIRE(mgr.remove_user("dana"));
 
     // Sessions belonging to the removed user are invalidated (CHAOS-T1-001).
-    REQUIRE_FALSE(mgr.validate_session(*token).has_value());
+    REQUIRE_FALSE(mgr.validate_session(*token, SessionTouch::kSlide).has_value());
     REQUIRE_FALSE(auth_db->get_user("dana").has_value());
 }
 
@@ -457,13 +498,13 @@ TEST_CASE("update_role still succeeds and clears sessions on a warm cache",
     REQUIRE(mgr.upsert_user("dana", "password1234", Role::user));
     auto token = mgr.authenticate("dana", "password1234");
     REQUIRE(token.has_value());
-    REQUIRE(mgr.validate_session(*token).has_value());
+    REQUIRE(mgr.validate_session(*token, SessionTouch::kSlide).has_value());
 
     REQUIRE(mgr.update_role("dana", Role::admin));
 
     // Sessions belonging to the role-changed user are invalidated so the
     // stale session role can't grant old privileges.
-    REQUIRE_FALSE(mgr.validate_session(*token).has_value());
+    REQUIRE_FALSE(mgr.validate_session(*token, SessionTouch::kSlide).has_value());
     REQUIRE(mgr.get_user_role("dana") == Role::admin);
     auto entry = auth_db->get_user("dana");
     REQUIRE(entry.has_value());
@@ -509,7 +550,7 @@ TEST_CASE("authenticate succeeds for a cold-cache DB hit (#4020)",
 
     auto token = cold_mgr.authenticate("cora", "password1234");
     REQUIRE(token.has_value());
-    auto session = cold_mgr.validate_session(*token);
+    auto session = cold_mgr.validate_session(*token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     REQUIRE(session->username == "cora");
     REQUIRE(session->role == Role::admin);
@@ -736,6 +777,8 @@ TEST_CASE("get_user_role reflects a cross-manager removal immediately, no re-log
     REQUIRE(mgr_b.remove_user("cora"));
 
     REQUIRE_FALSE(mgr_a.get_user_role("cora").has_value());
+    // #4068: a genuine miss reports NotFound on the error channel, never DbError.
+    REQUIRE(mgr_a.get_user_role("cora").error() == AuthManager::GetUserRoleError::NotFound);
     // A genuine UserNotFound is NOT a store error - must not fire the
     // store-error counter (Gate 5 CH-3 re-review follow-up: this discrimination
     // is exactly what would drown the real signal if it ever regressed).
@@ -745,11 +788,13 @@ TEST_CASE("get_user_role reflects a cross-manager removal immediately, no re-log
     // username is a rejected-shape input, not a store health signal - #4020's
     // own get_user()/is_valid_principal fix, bucketed with UserNotFound).
     REQUIRE_FALSE(mgr_a.get_user_role(std::string("cor") + '\0' + "a").has_value());
+    CHECK(mgr_a.get_user_role(std::string("cor") + '\0' + "a").error() ==
+          AuthManager::GetUserRoleError::NotFound);
     CHECK(metrics.counter("yuzu_auth_get_user_role_store_error_total").value() == 0);
 }
 
 TEST_CASE("get_user_role fails closed (not cached-admin) when AuthDB is pool-saturated",
-          "[pg][auth][cold_cache]") {
+          "[pg][auth][cold_cache][store-error]") {
     // The critical negative case: a DB-backed manager must NEVER fall back to
     // a stale cached role on a store error - that would silently reopen the
     // exact gap this fix closes, at the one moment (a degraded store) it
@@ -770,7 +815,10 @@ TEST_CASE("get_user_role fails closed (not cached-admin) when AuthDB is pool-sat
         held.push_back(std::move(lease));
     }
 
-    REQUIRE_FALSE(mgr.get_user_role("cora").has_value()); // NOT Role::admin from cache
+    const auto saturated = mgr.get_user_role("cora"); // ONE call: each one bumps the counter
+    REQUIRE_FALSE(saturated.has_value());             // NOT Role::admin from cache
+    // #4068: and the error channel says WHY - a store error, not "not found".
+    CHECK(saturated.error() == AuthManager::GetUserRoleError::DbError);
     // Gate 5 chaos-injector CH-3/UP-6 follow-up: the ONE caller-visible signal
     // that a legacy-token-authenticated request is about to be floored to
     // Role::user must fire, not just a log line invisible under load.
@@ -788,6 +836,7 @@ TEST_CASE("get_user_role stays cache-only in config-file (no AuthDB) mode",
     mgr->upsert_user("alice", "secret123456", Role::admin);
     REQUIRE(mgr->get_user_role("alice") == Role::admin);
     REQUIRE_FALSE(mgr->get_user_role("nobody").has_value());
+    CHECK(mgr->get_user_role("nobody").error() == AuthManager::GetUserRoleError::NotFound);
 }
 
 TEST_CASE("authenticate mints a session at the CURRENT role after a cross-manager demotion "
@@ -824,7 +873,7 @@ TEST_CASE("authenticate mints a session at the CURRENT role after a cross-manage
     // mgr_a's cache still says admin at this point; the fix must not trust it.
     auto token = mgr_a.authenticate("cora", "password1234");
     REQUIRE(token.has_value());
-    auto session = mgr_a.validate_session(*token);
+    auto session = mgr_a.validate_session(*token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     REQUIRE(session->role == Role::user); // NOT the stale cached admin
 
@@ -1036,7 +1085,7 @@ TEST_CASE("a demote that completed before the recheck starts is correctly "
 
     CHECK(cold_mgr.cached_role_for_test("cora") == Role::user);
     CHECK(cold_mgr.get_user_role("cora") == Role::user);
-    auto session = cold_mgr.validate_session(*token);
+    auto session = cold_mgr.validate_session(*token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     CHECK(session->role == Role::user);
 }
@@ -1085,7 +1134,7 @@ TEST_CASE("recheck never trusts a stale in-process cache value, only its own "
 
     CHECK(cold_mgr.cached_role_for_test("cora") == Role::user);
     CHECK(cold_mgr.get_user_role("cora") == Role::user);
-    auto session = cold_mgr.validate_session(*token);
+    auto session = cold_mgr.validate_session(*token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     CHECK(session->role == Role::user);
 }
@@ -1248,7 +1297,7 @@ TEST_CASE("the row lock genuinely blocks a concurrent update_role() until "
     // holding an admin session - that's the property this block proves,
     // not a specific outcome of the (a)/(b) split.
     if (token.has_value()) {
-        auto session = cold_mgr.validate_session(*token);
+        auto session = cold_mgr.validate_session(*token, SessionTouch::kSlide);
         CHECK((!session.has_value() || session->role != Role::admin));
     } else {
         SUCCEED("post_mint_role_recheck denied the mint outright - the stronger of the "
@@ -1538,7 +1587,7 @@ TEST_CASE("validate_session returns correct user info", "[auth][session]") {
     auto token = mgr->authenticate("alice", "secret123456");
     REQUIRE(token.has_value());
 
-    auto session = mgr->validate_session(*token);
+    auto session = mgr->validate_session(*token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     REQUIRE(session->username == "alice");
     REQUIRE(session->role == Role::admin);
@@ -1552,63 +1601,144 @@ TEST_CASE("invalidate_session destroys session", "[auth][session]") {
     REQUIRE(token.has_value());
 
     CHECK(mgr->invalidate_session(*token)); // legacy in-memory: always true
-    REQUIRE_FALSE(mgr->validate_session(*token).has_value());
+    REQUIRE_FALSE(mgr->validate_session(*token, SessionTouch::kSlide).has_value());
 }
 
 // ── Idle (inactivity) session timeout — SOC 2 CC6.3 ──────────────────────────
-// The window is a real steady_clock interval, so these use a short (1-2s)
-// window + sleeps and are tagged [slow] (excludable with ~[slow]), matching the
-// account-lockout expiry test.
+// The window is a real clock interval, so each case ages the session's idle
+// anchor with AuthManager::idle_session_for_test (a store-less cache entry, as
+// make_temp_auth builds) instead of sleeping past a short (1-2s) window.
 
 TEST_CASE("idle timeout disabled by default: a session survives inactivity",
-          "[auth][session][idle][slow]") {
+          "[auth][session][idle]") {
     auto mgr = make_temp_auth();
     mgr->upsert_user("alice", "secret123456", Role::admin);
     auto token = mgr->authenticate("alice", "secret123456");
     REQUIRE(token.has_value());
     // session_inactivity_ defaults to 0 (disabled) — a pause does not
     // invalidate the session (only the absolute 8h lifetime applies).
-    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-    CHECK(mgr->validate_session(*token).has_value());
+    mgr->idle_session_for_test(*token, std::chrono::milliseconds(1200));
+    CHECK(mgr->validate_session(*token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("idle timeout invalidates and evicts an inactive session",
-          "[auth][session][idle][slow]") {
+          "[auth][session][idle]") {
     auto mgr = make_temp_auth();
     mgr->set_session_inactivity(std::chrono::seconds(1));
     mgr->upsert_user("alice", "secret123456", Role::admin);
     auto token = mgr->authenticate("alice", "secret123456");
     REQUIRE(token.has_value());
-    CHECK(mgr->validate_session(*token).has_value()); // active immediately
+    CHECK(mgr->validate_session(*token, SessionTouch::kSlide).has_value()); // active immediately
 
-    // Idle past the 1s window (1.6s for calendar-second margin / runner I/O).
-    std::this_thread::sleep_for(std::chrono::milliseconds(1600));
-    CHECK_FALSE(mgr->validate_session(*token).has_value());
+    // Idle past the 1s window: the idle anchor moves 1.6s into the past.
+    mgr->idle_session_for_test(*token, std::chrono::milliseconds(1600));
+    CHECK_FALSE(mgr->validate_session(*token, SessionTouch::kSlide).has_value());
     // Evicted, not merely rejected — a replayed cookie cannot be re-touched
     // back to life; a second check is still nullopt.
-    CHECK_FALSE(mgr->validate_session(*token).has_value());
+    CHECK_FALSE(mgr->validate_session(*token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("idle timeout slides forward on activity (active session stays alive)",
-          "[auth][session][idle][slow]") {
+          "[auth][session][idle]") {
     auto mgr = make_temp_auth();
     mgr->set_session_inactivity(std::chrono::seconds(2));
     mgr->upsert_user("alice", "secret123456", Role::admin);
     auto token = mgr->authenticate("alice", "secret123456");
     REQUIRE(token.has_value());
 
-    // Validate every 0.7s for ~3.5s total. Each touch is within the 2s window,
-    // so the session lives well past the original 2s-from-creation mark — the
-    // window slides on every authenticated request.
+    // Five validations, each after the idle anchor has been moved 1.5s into the
+    // past. Each gap is inside the 2s window, so the session lives through 7.5s
+    // of simulated time — well past the original 2s-from-creation mark — because
+    // the window slides on every authenticated request.
     for (int i = 0; i < 5; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(700));
-        REQUIRE(mgr->validate_session(*token).has_value());
+        mgr->idle_session_for_test(*token, std::chrono::milliseconds(1500));
+        REQUIRE(mgr->validate_session(*token, SessionTouch::kSlide).has_value());
     }
-    // Stop touching it; after > 2s idle it expires. 2.7s (vs the 2s window)
-    // leaves a full 700ms margin over the touch cadence so a starved CI runner
-    // can't dip the measured steady_clock gap below the eviction threshold.
-    std::this_thread::sleep_for(std::chrono::milliseconds(2700));
-    CHECK_FALSE(mgr->validate_session(*token).has_value());
+    // Stop touching it; after > 2s idle it expires. 2.7s is a full 700ms past the
+    // 2s window.
+    mgr->idle_session_for_test(*token, std::chrono::milliseconds(2700));
+    CHECK_FALSE(mgr->validate_session(*token, SessionTouch::kSlide).has_value());
+}
+
+// ── SessionTouch (#7815): a recheck adjudicates like a request but never records activity ──
+
+TEST_CASE("SessionTouch::kNone does not slide the idle window, kSlide does (in-memory path)",
+          "[auth][session][idle][touch][7815]") {
+    auto mgr = make_temp_auth();
+    mgr->set_session_inactivity(std::chrono::seconds(2));
+    mgr->upsert_user("alice", "secret123456", Role::admin);
+    auto token = mgr->authenticate("alice", "secret123456");
+    REQUIRE(token.has_value());
+
+    // The idle anchor sits 1.5 s in the past: inside the 2 s window, and older than the
+    // touch granularity (a quarter of the window), so an ordinary request WOULD slide it.
+    mgr->idle_session_for_test(*token, std::chrono::milliseconds(1500));
+    const auto aged = mgr->validate_session(*token, SessionTouch::kNone);
+    REQUIRE(aged.has_value());
+    const auto age_of = [](const Session& s) {
+        return std::chrono::system_clock::now() - s.last_activity_at;
+    };
+    CHECK(age_of(*aged) >= std::chrono::milliseconds(1400));
+
+    // Any number of kNone reads leaves the anchor where it was.
+    for (int i = 0; i < 5; ++i) {
+        auto again = mgr->validate_session(*token, SessionTouch::kNone);
+        REQUIRE(again.has_value());
+        CHECK(again->last_activity_at == aged->last_activity_at);
+    }
+
+    // The control: an ordinary request slides it, and a later kNone read sees the slide.
+    const auto slid = mgr->validate_session(*token, SessionTouch::kSlide);
+    REQUIRE(slid.has_value());
+    CHECK(age_of(*slid) < std::chrono::milliseconds(500));
+    const auto after = mgr->validate_session(*token, SessionTouch::kNone);
+    REQUIRE(after.has_value());
+    CHECK(after->last_activity_at == slid->last_activity_at);
+}
+
+TEST_CASE("SessionTouch::kNone reads cannot keep an idle session alive (in-memory path)",
+          "[auth][session][idle][touch][7815]") {
+    auto mgr = make_temp_auth();
+    mgr->set_session_inactivity(std::chrono::seconds(2));
+    mgr->upsert_user("alice", "secret123456", Role::admin);
+    auto token = mgr->authenticate("alice", "secret123456");
+    REQUIRE(token.has_value());
+
+    // 1.5 s idle, rechecked without sliding, then another 1.0 s idle: 2.5 s since the last real
+    // activity, past the 2 s window. Had the recheck slid the window the session would live.
+    mgr->idle_session_for_test(*token, std::chrono::milliseconds(1500));
+    REQUIRE(mgr->validate_session(*token, SessionTouch::kNone).has_value());
+    mgr->idle_session_for_test(*token, std::chrono::milliseconds(1000));
+    CHECK_FALSE(mgr->validate_session(*token, SessionTouch::kNone).has_value());
+    // The idle verdict evicts under both modes.
+    CHECK_FALSE(mgr->validate_session(*token, SessionTouch::kSlide).has_value());
+}
+
+TEST_CASE("SessionTouch: expiry and idle verdicts are identical in both modes (in-memory path)",
+          "[auth][session][idle][touch][7815]") {
+    for (const auto touch : {SessionTouch::kSlide, SessionTouch::kNone}) {
+        auto mgr = make_temp_auth();
+        mgr->set_session_inactivity(std::chrono::seconds(2));
+        mgr->upsert_user("alice", "secret123456", Role::admin);
+
+        // Absolute expiry.
+        auto expiring = mgr->authenticate("alice", "secret123456");
+        REQUIRE(expiring.has_value());
+        REQUIRE(mgr->validate_session(*expiring, touch).has_value());
+        mgr->expire_session_for_test(*expiring, std::chrono::seconds(3600 * 24));
+        CHECK_FALSE(mgr->validate_session(*expiring, touch).has_value());
+
+        // Idle expiry.
+        auto idle = mgr->authenticate("alice", "secret123456");
+        REQUIRE(idle.has_value());
+        mgr->idle_session_for_test(*idle, std::chrono::milliseconds(2700));
+        CHECK_FALSE(mgr->validate_session(*idle, touch).has_value());
+
+        // Unknown, empty and over-long tokens.
+        CHECK_FALSE(mgr->validate_session("no-such-session", touch).has_value());
+        CHECK_FALSE(mgr->validate_session("", touch).has_value());
+        CHECK_FALSE(mgr->validate_session(std::string(65, 'a'), touch).has_value());
+    }
 }
 
 TEST_CASE("invalidate_user_sessions wipes every session for a user (multi-token)",
@@ -1636,11 +1766,11 @@ TEST_CASE("invalidate_user_sessions wipes every session for a user (multi-token)
     REQUIRE(result.db_persisted);
 
     // bob's session unaffected.
-    REQUIRE(mgr->validate_session(*b1).has_value());
+    REQUIRE(mgr->validate_session(*b1, SessionTouch::kSlide).has_value());
     // Every alice token rejected.
-    REQUIRE_FALSE(mgr->validate_session(*a1).has_value());
-    REQUIRE_FALSE(mgr->validate_session(*a2).has_value());
-    REQUIRE_FALSE(mgr->validate_session(*a3).has_value());
+    REQUIRE_FALSE(mgr->validate_session(*a1, SessionTouch::kSlide).has_value());
+    REQUIRE_FALSE(mgr->validate_session(*a2, SessionTouch::kSlide).has_value());
+    REQUIRE_FALSE(mgr->validate_session(*a3, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("invalidate_user_sessions returns 0 for unknown user",
@@ -1655,7 +1785,7 @@ TEST_CASE("invalidate_user_sessions returns 0 for unknown user",
     REQUIRE(result.db_persisted);
 
     // Existing alice session still valid.
-    REQUIRE(mgr->validate_session(*a).has_value());
+    REQUIRE(mgr->validate_session(*a, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("invalidate_user_sessions is idempotent",
@@ -1675,7 +1805,7 @@ TEST_CASE("invalidate_user_sessions is idempotent",
 
 TEST_CASE("validate_session fails for garbage token", "[auth][session]") {
     auto mgr = make_temp_auth();
-    REQUIRE_FALSE(mgr->validate_session("not-a-real-token").has_value());
+    REQUIRE_FALSE(mgr->validate_session("not-a-real-token", SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("validate_session rejects overly-long tokens (DoS protection #630)", "[auth][session]") {
@@ -1689,13 +1819,13 @@ TEST_CASE("validate_session rejects overly-long tokens (DoS protection #630)", "
 
     // 65 chars — should be rejected
     std::string too_long_65 = *valid_token + "x";
-    REQUIRE_FALSE(mgr->validate_session(too_long_65).has_value());
+    REQUIRE_FALSE(mgr->validate_session(too_long_65, SessionTouch::kSlide).has_value());
 
     // 128 chars — should be rejected
-    REQUIRE_FALSE(mgr->validate_session(std::string(128, 'a')).has_value());
+    REQUIRE_FALSE(mgr->validate_session(std::string(128, 'a'), SessionTouch::kSlide).has_value());
 
     // 1000 chars — should be rejected (DoS attempt)
-    REQUIRE_FALSE(mgr->validate_session(std::string(1000, 'b')).has_value());
+    REQUIRE_FALSE(mgr->validate_session(std::string(1000, 'b'), SessionTouch::kSlide).has_value());
 }
 
 // ── Enrollment tokens + pending agents (WS-6 6.2) ────────────────────────────
@@ -1870,7 +2000,7 @@ TEST_CASE("consume_and_enroll: an admin-denied agent is refused and the use is r
     EnrollFixture f;
     auto t = mint(f.mgr, "once", 1, std::chrono::hours(1));
     REQUIRE(f.mgr.add_pending_agent("evil", "h", "linux", "x86_64", "0.1.0").value());
-    REQUIRE(f.mgr.deny_pending_agent("evil", "admin").value());
+    REQUIRE(f.mgr.deny_pending_agent("evil", "admin").value() == PendingTransitionOutcome::changed);
 
     auto r = consume(f.mgr, t.raw_token, "evil");
     REQUIRE(r.has_value());
@@ -1978,7 +2108,7 @@ TEST_CASE("enrollment state survives AuthManager re-construction over the same P
         REQUIRE(claim->kind == ConsumeEnrollResult::Kind::enrolled);
         REQUIRE(mgr_a.add_pending_agent("queued", "h", "linux", "x86_64", "0.1.0").value());
         REQUIRE(mgr_a.add_pending_agent("refused", "h", "linux", "x86_64", "0.1.0").value());
-        REQUIRE(mgr_a.deny_pending_agent("refused", "admin").value());
+        REQUIRE(mgr_a.deny_pending_agent("refused", "admin").value() == PendingTransitionOutcome::changed);
     }
     AuthManager mgr_b;
     mgr_b.set_auth_db(db.get());
@@ -2010,18 +2140,74 @@ TEST_CASE("pending agent lifecycle", "[auth][pending][pg]") {
     REQUIRE(status->has_value());
     REQUIRE(**status == PendingStatus::pending);
 
-    REQUIRE(f.mgr.approve_pending_agent("agent-1", "alice").value());
+    REQUIRE(f.mgr.approve_pending_agent("agent-1", "alice").value() == PendingTransitionOutcome::changed);
     status = f.mgr.get_pending_status("agent-1");
     REQUIRE(status.has_value());
     REQUIRE(status->has_value());
     REQUIRE(**status == PendingStatus::approved);
-    CHECK_FALSE(f.mgr.approve_pending_agent("ghost", "alice").value());
+    CHECK(f.mgr.approve_pending_agent("ghost", "alice").value() == PendingTransitionOutcome::not_found);
+}
+
+// The store hands back epoch milliseconds. The legacy .cfg import allows an expiry to year 9999
+// (253402300799000 ms); a bare time_point{milliseconds{ms}} wraps negative for it on a clock that
+// counts nanoseconds in an int64 (libstdc++, limit about year 2262), so the token read back as
+// Expired while the SQL consume path still accepted it. The conversion saturates instead.
+TEST_CASE("epoch_ms_to_time_point saturates instead of wrapping", "[auth][enrollment]") {
+    using Clock = std::chrono::system_clock;
+    using std::chrono::duration_cast;
+    using std::chrono::milliseconds;
+    constexpr auto kMax = (std::numeric_limits<std::int64_t>::max)();
+    constexpr auto kMin = (std::numeric_limits<std::int64_t>::min)();
+
+    // Exact where the clock can hold it.
+    CHECK(epoch_ms_to_time_point(0) == Clock::time_point{});
+    CHECK(duration_cast<milliseconds>(epoch_ms_to_time_point(1'800'000'000'000).time_since_epoch())
+              .count() == 1'800'000'000'000);
+    CHECK(duration_cast<milliseconds>(epoch_ms_to_time_point(-86'400'000).time_since_epoch())
+              .count() == -86'400'000);
+
+    // The exact edges, derived from the clock so they hold on every tick size: the limit
+    // converts exactly, one millisecond past it saturates, and the same on the negative side.
+    // (lim is the number of whole milliseconds the clock holds, so lim + 1 and -lim - 1 cannot
+    // overflow the int64 for any clock coarser than a nanosecond.)
+    constexpr std::int64_t lim =
+        duration_cast<milliseconds>((Clock::duration::max)()).count();
+    static_assert(lim < kMax - 1 && lim > 0);
+    CHECK(duration_cast<milliseconds>(epoch_ms_to_time_point(lim).time_since_epoch()).count() ==
+          lim);
+    CHECK(epoch_ms_to_time_point(lim + 1) == (Clock::time_point::max)());
+    CHECK(duration_cast<milliseconds>(epoch_ms_to_time_point(-lim).time_since_epoch()).count() ==
+          -lim);
+    CHECK(epoch_ms_to_time_point(-lim - 1) == (Clock::time_point::min)());
+
+    // Far past the range: the max / min sentinel, never a negative or a wrapped value.
+    CHECK(epoch_ms_to_time_point(kMax) == (Clock::time_point::max)());
+    CHECK(epoch_ms_to_time_point(kMin) == (Clock::time_point::min)());
+
+    // Year 9999 (253402300799000 ms) and year 2286 (9999999999000 ms): whatever the clock's tick,
+    // the result is either that exact instant or the max sentinel, and in every case it is
+    // still in the future. It is never a wrapped, past instant.
+    for (const std::int64_t ms : {std::int64_t{253'402'300'799'000}, std::int64_t{9'999'999'999'000}}) {
+        INFO("ms=" << ms);
+        const auto tp = epoch_ms_to_time_point(ms);
+        CHECK(tp > Clock::now());
+        CHECK((tp == (Clock::time_point::max)() ||
+               duration_cast<milliseconds>(tp.time_since_epoch()).count() == ms));
+    }
+    // Monotonic across the saturation edge: a later input is never an earlier instant.
+    std::int64_t prev_ms = 1'000'000'000'000;
+    auto prev = epoch_ms_to_time_point(prev_ms);
+    for (std::int64_t ms = prev_ms; ms <= kMax / 3; ms *= 3) {
+        const auto tp = epoch_ms_to_time_point(ms);
+        CHECK(tp >= prev);
+        prev = tp;
+    }
 }
 
 TEST_CASE("deny pending agent", "[auth][pending][pg]") {
     EnrollFixture f;
     f.mgr.add_pending_agent("agent-2", "host2", "windows", "x86_64", "0.1.0").value();
-    REQUIRE(f.mgr.deny_pending_agent("agent-2", "bob").value());
+    REQUIRE(f.mgr.deny_pending_agent("agent-2", "bob").value() == PendingTransitionOutcome::changed);
     auto status = f.mgr.get_pending_status("agent-2");
     REQUIRE(status.has_value());
     REQUIRE(status->has_value());
@@ -2044,7 +2230,7 @@ TEST_CASE("remove pending agent", "[auth][pending][pg]") {
 TEST_CASE("remove pending agent refuses a denied or approved row", "[auth][pending][pg]") {
     EnrollFixture f;
     f.mgr.add_pending_agent("agent-4", "host4", "linux", "arm64", "0.1.0").value();
-    REQUIRE(f.mgr.deny_pending_agent("agent-4", "alice").value());
+    REQUIRE(f.mgr.deny_pending_agent("agent-4", "alice").value() == PendingTransitionOutcome::changed);
     // Removing the DENIED row is refused — the denial holds (governance
     // Finding 1: it would otherwise delete the guard kEnrollUpsertSql's
     // `WHERE status <> 'denied'` depends on, with no audit trail).
@@ -2055,7 +2241,7 @@ TEST_CASE("remove pending agent refuses a denied or approved row", "[auth][pendi
     REQUIRE(**status == PendingStatus::denied);
 
     f.mgr.add_pending_agent("agent-5", "host5", "linux", "arm64", "0.1.0").value();
-    REQUIRE(f.mgr.approve_pending_agent("agent-5", "alice").value());
+    REQUIRE(f.mgr.approve_pending_agent("agent-5", "alice").value() == PendingTransitionOutcome::changed);
     // Removing the APPROVED row is refused too — no silent deregistration.
     REQUIRE(f.mgr.remove_pending_agent("agent-5").value() == RemovePendingOutcome::wrong_status);
     status = f.mgr.get_pending_status("agent-5");
@@ -2097,6 +2283,8 @@ TEST_CASE("enrollment/pending methods fail CLOSED with no AuthDB attached",
     CHECK(unavailable(mgr.remove_pending_agent("a")));
     CHECK(yuzu::server::is_store_unavailable(StoreError::Unavailable));
     CHECK_FALSE(yuzu::server::is_store_unavailable(StoreError::InvalidInput));
+    CHECK_FALSE(yuzu::server::is_store_unavailable(StoreError::CharsetRefused));
+    CHECK(yuzu::server::is_store_unavailable(StoreError::QueryFailed));
 }
 
 TEST_CASE("enrollment store failures are counted in yuzu_auth_enrollment_store_degrade_total",
@@ -2163,4 +2351,348 @@ TEST_CASE("save and reload config preserves users", "[auth][config]") {
     }
 
     fs::remove(tmp);
+}
+
+// ── #6079: factor-bound MFA proofs, S1 rechecks ──────────────────────────────────────────────────
+//
+// The AuthManager side of the factor-generation binding: the proof a verifier produced
+// ({factor generation, DB instant}) is stored as given, the post-mint recheck refuses a mint whose
+// factor has since been replaced, and the post-stamp recheck clears a stamp whose factor has since
+// been replaced. Store-only cases (no AuthDB) live in test_auth_session_store.cpp.
+
+namespace {
+
+struct BindingFixture {
+    yuzu::test::AuthDbPg db;
+    yuzu::server::SessionStore store{db.pool()};
+    yuzu::MetricsRegistry metrics;
+    AuthManager mgr;
+
+    BindingFixture() {
+        REQUIRE(store.is_open());
+        mgr.set_auth_db(db.get());
+        mgr.set_session_store(&store);
+        mgr.set_metrics_registry(&metrics);
+    }
+    ~BindingFixture() { mgr.set_session_store(nullptr); }
+
+    void add_user(const std::string& name, Role role = Role::admin) {
+        REQUIRE(mgr.upsert_user(name, "password1234", role));
+    }
+    void enroll(const std::string& user) {
+        auto init = db->mfa_init_enrollment(user, "Yuzu", std::nullopt);
+        REQUIRE(init.has_value());
+        auto bytes = yuzu::server::mfa::base32_decode(init->secret_base32);
+        REQUIRE(bytes.has_value());
+        const std::string raw(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+        const auto code = yuzu::server::mfa::generate(
+            raw, yuzu::server::mfa::current_counter(std::chrono::system_clock::now()));
+        REQUIRE(db->mfa_verify_enrollment(user, code, std::nullopt).has_value());
+    }
+    /// Replace the factor: clear and enrol afresh. The generation changes to a new value.
+    void rotate(const std::string& user) {
+        REQUIRE(db->mfa_disable(user).has_value());
+        enroll(user);
+    }
+    yuzu::server::AuthDB::MfaStatus status(const std::string& user) {
+        auto st = db->mfa_status(user);
+        REQUIRE(st.has_value());
+        return *st;
+    }
+    std::string anchor(const std::string& user) {
+        auto vc = mgr.verify_password(user, "password1234");
+        REQUIRE(vc.has_value());
+        return vc->hash_hex;
+    }
+    yuzu::server::SessionRow row(const std::string& token) {
+        auto found = store.find(AuthManager::sha256_hex(token));
+        REQUIRE(found.has_value());
+        REQUIRE(found->has_value());
+        return found->value().row;
+    }
+    std::int64_t session_count(const std::string& user) {
+        auto lease = db.pool().acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(), "SELECT count(*) FROM session_store.sessions WHERE username = $1",
+            std::vector<std::string>{user});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        return std::strtoll(PQgetvalue(r.get(), 0, 0), nullptr, 10);
+    }
+    /// `auth.users.mfa_enrolled_at` as epoch milliseconds, read from the column (0 = not enrolled).
+    std::int64_t enrolled_ms(const std::string& user) {
+        auto lease = db.pool().acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "SELECT COALESCE((extract(epoch from mfa_enrolled_at)*1000)::bigint, 0) "
+            "FROM auth.users WHERE username = $1",
+            std::vector<std::string>{user});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(r.get()) == 1);
+        return std::strtoll(PQgetvalue(r.get(), 0, 0), nullptr, 10);
+    }
+    double counter(const std::string& name, const yuzu::Labels& labels = {}) {
+        return labels.empty() ? metrics.counter(name).value()
+                              : metrics.counter(name, labels).value();
+    }
+};
+
+} // namespace
+
+TEST_CASE_METHOD(BindingFixture,
+                 "create_local_session_for_test binds the proof to the live factor identity",
+                 "[pg][auth][session][mfa_binding]") {
+    add_user("alice");
+    enroll("alice");
+    add_user("bob", Role::user); // never enrolled
+
+    const auto alice = status("alice");
+    REQUIRE(alice.enrolled);
+    REQUIRE(alice.factor_gen > 0);
+    auto at = mgr.create_local_session_for_test("alice", Role::admin, /*mfa_verified=*/true);
+    REQUIRE_FALSE(at.empty());
+    const auto arow = row(at);
+    CHECK(arow.mfa_factor_gen == alice.factor_gen);
+    CHECK(arow.mfa_verified_ms >= enrolled_ms("alice")); // enrol-then-approve keeps passing
+    CHECK(arow.mfa_verified_ms <= status("alice").db_now_ms);
+    const auto durable = mgr.read_durable_mfa_proof(at, "alice");
+    REQUIRE(durable.source == DurableMfaProof::Source::kRow);
+    CHECK(durable.mfa_factor_gen == alice.factor_gen);
+
+    // An un-enrolled user holds an UNBOUND proof at the database clock.
+    auto bt = mgr.create_local_session_for_test("bob", Role::user, true);
+    REQUIRE_FALSE(bt.empty());
+    const auto brow = row(bt);
+    CHECK(brow.mfa_factor_gen == 0);
+    CHECK(brow.mfa_verified_ms > 0);
+
+    // mfa_verified == false carries nothing.
+    auto none = mgr.create_local_session_for_test("alice", Role::admin, false);
+    REQUIRE_FALSE(none.empty());
+    CHECK(row(none).mfa_verified_ms == 0);
+    CHECK(row(none).mfa_factor_gen == 0);
+
+    // A test that enrols AFTER minting holds an unbound proof by design.
+    auto early = mgr.create_local_session_for_test("bob", Role::user, true);
+    enroll("bob");
+    CHECK(row(early).mfa_factor_gen == 0);
+}
+
+TEST_CASE_METHOD(BindingFixture,
+                 "post-mint recheck refuses a mint whose factor was replaced "
+                 "after it was verified",
+                 "[pg][auth][session][mfa_binding]") {
+    add_user("alice");
+    enroll("alice");
+    const auto hash = anchor("alice");
+    const std::int64_t g = status("alice").factor_gen;
+    const std::int64_t verified = status("alice").db_now_ms - 1'000;
+
+    // Control: the verified generation is still the account's: the mint stands, bound.
+    AuthManager::MintDenial why = AuthManager::MintDenial::kPersistFailed;
+    auto ok = mgr.create_local_session("alice", Role::admin, hash, {g, verified}, &why);
+    REQUIRE_FALSE(ok.empty());
+    CHECK(why == AuthManager::MintDenial::kNone);
+    CHECK(row(ok).mfa_factor_gen == g);
+    CHECK(row(ok).mfa_verified_ms == verified);
+
+    // The factor is replaced (clear + re-enrol) after the verification and before the mint
+    // completes: denied, no token, nothing left behind, counted by cause.
+    rotate("alice");
+    REQUIRE(status("alice").factor_gen > 0);
+    REQUIRE(status("alice").factor_gen != g);
+    why = AuthManager::MintDenial::kNone;
+    auto denied = mgr.create_local_session("alice", Role::admin, hash, {g, verified}, &why);
+    CHECK(denied.empty());
+    CHECK(why == AuthManager::MintDenial::kFactorChanged);
+    CHECK(session_count("alice") ==
+          0); // the recheck revokes the account's sessions, as for a role change
+    CHECK(counter("yuzu_auth_role_recheck_post_mint_denied_total", {{"reason", "factor"}}) == 1.0);
+
+    // A proof for the CURRENT generation mints again; an UNBOUND proof is never rechecked.
+    const std::int64_t g2 = status("alice").factor_gen;
+    CHECK_FALSE(mgr.create_local_session("alice", Role::admin, hash, {g2, verified}).empty());
+    CHECK_FALSE(mgr.create_local_session("alice", Role::admin, hash, {0, verified}).empty());
+}
+
+TEST_CASE_METHOD(BindingFixture,
+                 "post-mint recheck still denies a role change and a credential "
+                 "change, and labels them",
+                 "[pg][auth][session][mfa_binding]") {
+    add_user("alice", Role::user);
+    enroll("alice");
+    const auto hash = anchor("alice");
+    const std::int64_t g = status("alice").factor_gen;
+    const std::int64_t verified = status("alice").db_now_ms - 1'000;
+
+    // A stale role (admin claimed, user stored).
+    AuthManager::MintDenial why = AuthManager::MintDenial::kNone;
+    CHECK(mgr.create_local_session("alice", Role::admin, hash, {g, verified}, &why).empty());
+    CHECK(why == AuthManager::MintDenial::kRoleChanged);
+    CHECK(counter("yuzu_auth_role_recheck_post_mint_denied_total", {{"reason", "role"}}) == 1.0);
+
+    // A stale credential anchor.
+    why = AuthManager::MintDenial::kNone;
+    CHECK(mgr.create_local_session("alice", Role::user, "not-the-stored-hash", {g, verified}, &why)
+              .empty());
+    CHECK(why == AuthManager::MintDenial::kCredentialChanged);
+    CHECK(counter("yuzu_auth_role_recheck_post_mint_denied_total", {{"reason", "credential"}}) ==
+          1.0);
+}
+
+TEST_CASE_METHOD(BindingFixture, "post-stamp recheck clears a stamp whose factor was replaced",
+                 "[pg][auth][session][mfa_binding]") {
+    add_user("alice");
+    enroll("alice");
+    const std::int64_t g = status("alice").factor_gen;
+    const std::int64_t verified = status("alice").db_now_ms - 1'000;
+
+    // Control: the verified generation is current: the stamp stands and is bound.
+    auto good = mgr.create_local_session_for_test("alice", Role::admin, false);
+    REQUIRE_FALSE(good.empty());
+    CHECK(mgr.stamp_session_mfa_proof(good, {g, verified}) ==
+          AuthManager::MfaStampOutcome::kStamped);
+    CHECK(row(good).mfa_factor_gen == g);
+    CHECK(row(good).mfa_verified_ms == verified);
+    auto live = mgr.validate_session(good, SessionTouch::kSlide);
+    REQUIRE(live.has_value());
+    CHECK(live->steady_mfa_verified.time_since_epoch().count() != 0);
+
+    // The factor is replaced after the verification: the stamp is refused and cleared, the
+    // session itself survives, and this replica's cache holds no proof.
+    auto token = mgr.create_local_session_for_test("alice", Role::admin, false);
+    REQUIRE_FALSE(token.empty());
+    rotate("alice");
+    CHECK(mgr.stamp_session_mfa_proof(token, {g, verified}) ==
+          AuthManager::MfaStampOutcome::kFactorChanged);
+    CHECK_FALSE(mgr.mark_session_mfa_verified(token, {g, verified}));
+    const auto r = row(token);
+    CHECK(r.mfa_verified_ms == 0);
+    CHECK(r.mfa_factor_gen == 0);
+    auto s = mgr.validate_session(token, SessionTouch::kSlide);
+    REQUIRE(s.has_value());
+    CHECK(s->steady_mfa_verified.time_since_epoch().count() == 0);
+    CHECK(counter("yuzu_auth_mfa_stamp_denied_total", {{"reason", "factor_changed"}}) == 2.0);
+
+    // An unbound stamp is not rechecked (there is no generation to compare).
+    CHECK(mgr.stamp_session_mfa_proof(token, {0, verified}) ==
+          AuthManager::MfaStampOutcome::kStamped);
+}
+
+TEST_CASE_METHOD(BindingFixture,
+                 "a stamp whose cleanup fails leaves a proof bound to the OLD generation",
+                 "[pg][auth][session][mfa_binding]") {
+    add_user("alice");
+    enroll("alice");
+    const std::int64_t g = status("alice").factor_gen;
+    const std::int64_t verified = status("alice").db_now_ms - 1'000;
+    auto token = mgr.create_local_session_for_test("alice", Role::admin, false);
+    REQUIRE_FALSE(token.empty());
+    // Prime the generation view: the first validate on a fresh manager refreshes it and drops
+    // the whole cache, which would hide whether the stamp path dropped its own entry.
+    REQUIRE(mgr.validate_session(token, SessionTouch::kSlide).has_value());
+    const auto primed = std::chrono::steady_clock::now();
+
+    // Make ONLY the cleanup (an update that zeroes an existing proof) fail.
+    {
+        auto lease = db.pool().acquire();
+        REQUIRE(lease);
+        for (const char* sql :
+             {"CREATE FUNCTION session_store.yuzu_test_refuse_clear() RETURNS trigger LANGUAGE "
+              "plpgsql AS $$ BEGIN IF NEW.mfa_verified_ms = 0 AND OLD.mfa_verified_ms <> 0 THEN "
+              "RAISE EXCEPTION 'clear refused'; END IF; RETURN NEW; END $$",
+              "CREATE TRIGGER yuzu_test_refuse_clear BEFORE UPDATE ON session_store.sessions FOR "
+              "EACH ROW EXECUTE FUNCTION session_store.yuzu_test_refuse_clear()"}) {
+            auto res = yuzu::server::pg::exec_params(lease.get(), sql, std::vector<std::string>{});
+            INFO(PQresultErrorMessage(res.get()));
+            REQUIRE(res.status() == PGRES_COMMAND_OK);
+        }
+    }
+    rotate("alice");
+    CHECK(mgr.stamp_session_mfa_proof(token, {g, verified}) ==
+          AuthManager::MfaStampOutcome::kFactorChanged);
+
+    // The stored proof is still there, but bound to the generation the account no longer has:
+    // exactly what a binding gate refuses by equality. It is never an admissible proof.
+    const auto durable = mgr.read_durable_mfa_proof(token, "alice");
+    REQUIRE(durable.source == DurableMfaProof::Source::kRow);
+    CHECK(durable.mfa_verified_ms == verified);
+    CHECK(durable.mfa_factor_gen == g);
+    CHECK(durable.mfa_factor_gen != status("alice").factor_gen);
+    // What this replica's cache holds afterwards depends on whether the one-second generation poll
+    // has come due since it was primed (a slow or sanitized run takes longer than that).
+    SECTION("inside the poll window the stamp path drops its own cache entry") {
+        const bool inside_window =
+            std::chrono::steady_clock::now() - primed < std::chrono::milliseconds(900);
+        auto s = mgr.validate_session(token, SessionTouch::kSlide);
+        REQUIRE(s.has_value());
+        if (inside_window) {
+            CHECK(s->steady_mfa_verified.time_since_epoch().count() == 0);
+        }
+        // Otherwise the poll fired on its own and this is the poll-due section's case.
+    }
+    SECTION("once the generation poll is due the cache is rebuilt from the refused-to-clear row") {
+        mgr.expire_session_generation_poll_for_test();
+        auto s = mgr.validate_session(token, SessionTouch::kSlide);
+        REQUIRE(s.has_value());
+        // The durable row still holds the proof, bound to the OLD generation, so the rebuilt
+        // entry carries a non-zero monotonic anchor. That anchor is never an admissible proof:
+        // the binding gate compares the durable generation first (checked above) and refuses it.
+        CHECK(s->steady_mfa_verified.time_since_epoch().count() != 0);
+        CHECK(durable.mfa_factor_gen != status("alice").factor_gen);
+    }
+}
+
+TEST_CASE_METHOD(BindingFixture,
+                 "post-stamp recheck fails closed when the generation cannot be read",
+                 "[pg][auth][session][mfa_binding]") {
+    add_user("alice");
+    enroll("alice");
+    const std::int64_t g = status("alice").factor_gen;
+    const std::int64_t verified = status("alice").db_now_ms - 1'000;
+    auto token = mgr.create_local_session_for_test("alice", Role::admin, false);
+    REQUIRE_FALSE(token.empty());
+
+    // Hold the account's row lock from a separate connection: the recheck's bounded
+    // lock_timeout fires, which is a store error, not a verdict.
+    yuzu::server::pg::PgConn holder{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    REQUIRE(
+        yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+        PGRES_COMMAND_OK);
+    REQUIRE(yuzu::server::pg::exec_params(holder.get(),
+                                          "SELECT 1 FROM auth.users WHERE username = $1 FOR UPDATE",
+                                          std::vector<std::string>{"alice"})
+                .status() == PGRES_TUPLES_OK);
+
+    const auto outcome = mgr.stamp_session_mfa_proof(token, {g, verified});
+    yuzu::server::pg::exec_params(holder.get(), "ROLLBACK", std::vector<std::string>{});
+
+    CHECK(outcome == AuthManager::MfaStampOutcome::kStoreError);
+    CHECK(row(token).mfa_verified_ms == 0); // cleared: nothing admitted on an unverifiable stamp
+    CHECK(row(token).mfa_factor_gen == 0);
+    CHECK(counter("yuzu_auth_mfa_stamp_denied_total", {{"reason", "unverifiable"}}) == 1.0);
+}
+
+TEST_CASE_METHOD(BindingFixture,
+                 "a future-dated carried proof is refused with an AuthDB attached too",
+                 "[pg][auth][session][mfa_binding]") {
+    add_user("alice");
+    enroll("alice");
+    const std::int64_t g = status("alice").factor_gen;
+    const std::int64_t future = status("alice").db_now_ms + 60'000;
+    const auto hash = anchor("alice");
+
+    AuthManager::MintDenial why = AuthManager::MintDenial::kNone;
+    CHECK(mgr.create_local_session("alice", Role::admin, hash, {g, future}, &why).empty());
+    CHECK(why == AuthManager::MintDenial::kVerificationFutureDated);
+    CHECK(session_count("alice") == 0);
+
+    auto token = mgr.create_local_session("alice", Role::admin, hash);
+    REQUIRE_FALSE(token.empty());
+    CHECK(mgr.stamp_session_mfa_proof(token, {g, future}) ==
+          AuthManager::MfaStampOutcome::kFutureDated);
+    CHECK(row(token).mfa_verified_ms == 0);
+    CHECK(counter("yuzu_auth_mfa_verification_future_dated_total") == 2.0);
 }

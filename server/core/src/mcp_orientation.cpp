@@ -25,7 +25,15 @@ std::string_view about_text() {
            "owner engine principals, plus a no-admin audit) is a supervised-tier, "
            "human-admin-only surface for provisioning the durable identities behind "
            "autonomous use-case-engine modules — engine-classed sessions are structurally "
-           "barred from calling it, and every mutation is approval-gated.";
+           "barred from calling it, and every mutation is approval-gated.\n\n"
+           "Deciding an approval ticket is a human act: approve/reject run from the "
+           "dashboard or REST under an interactive login whose account has an enrolled "
+           "MFA factor with a proof no older than the approver window (at most 300 s) "
+           "(#6079); the REST route enforces that, not the MCP tools. "
+           "The MCP tools approve_request and reject_request are registered but always "
+           "refuse on the session class with approver_assurance_required:* (#6061); an "
+           "MCP caller can list pending "
+           "approvals and must ask a human to decide them.";
 }
 
 std::string_view operating_model_text() {
@@ -38,18 +46,27 @@ std::string_view operating_model_text() {
 
 // ── Tool-family enumeration ──────────────────────────────────────────────────
 //
-// The union of every family's `tools` list is exactly the kTools[] set. This is
+// The union of every family's `tools` list is exactly the served set: the legacy
+// kTools[] entries plus the registry records (mcp_tools_<domain>.cpp). This is
 // asserted mechanically by the family-tether test against the live tools/list
 // output, so a new tool with no family assignment (or a family dropped from the
-// blob) is a test FAILURE, not a review miss. Keep names in kTools[] order.
+// blob) is a test FAILURE, not a review miss. The test compares sets, so order is
+// not enforced; tools/list is served in tool-name order, and the order of names
+// within a family is only a readability convention.
 
 namespace {
 
-constexpr std::string_view kFleet[] = {"list_agents", "get_agent_details"};
+constexpr std::string_view kFleet[] = {"list_agents", "get_agent_details", "get_device_live"};
 constexpr std::string_view kTags[] = {"get_tags", "search_agents_by_tag", "set_tag", "delete_tag"};
 // #4029: export_definition joins the family — same domain, same securable.
-constexpr std::string_view kDefinitions[] = {"list_definitions", "get_definition",
-                                             "export_definition", "list_schedules"};
+// #2146 batch C: the nine authoring twins (definition create/update/delete/import/YAML save and
+// validate, instruction-set list/create/delete) join the family - same domain, same securables.
+constexpr std::string_view kDefinitions[] = {
+    "list_definitions",        "get_definition",         "export_definition",
+    "list_schedules",          "create_definition",      "update_definition",
+    "delete_definition",       "import_definition",      "save_definition_yaml",
+    "validate_definition_yaml", "list_instruction_sets", "create_instruction_set",
+    "delete_instruction_set"};
 // #4029: product packs are a distinct catalog domain (installed bundles of
 // InstructionDefinition/PolicyFragment/Policy/Workflow documents), own
 // securable (ProductPack), own family.
@@ -57,12 +74,41 @@ constexpr std::string_view kProductPacks[] = {"list_product_packs", "get_product
 constexpr std::string_view kResponses[] = {"query_responses", "aggregate_responses"};
 // #2146 A2-R1: get_execution_children joins the family - same securable
 // (Execution:Read), same domain as get_execution_status/list_executions.
+// #2146 batch B: cancel_execution and record_execution_rerun join the family - same securable
+// pair (Execution:Execute) as dispatch, but tracker-record-only: neither sends anything to a device.
 constexpr std::string_view kExecutionsAudit[] = {"get_execution_status", "get_execution_children",
-                                                 "list_executions", "query_audit_log"};
+                                                 "get_execution_targets", "list_executions",
+                                                 "query_audit_log", "cancel_execution",
+                                                 "record_execution_rerun"};
 constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_tables",
                                            "get_agent_inventory", "query_installed_software",
                                            "query_software_licenses", "get_agent_app_usage",
-                                           "query_software_catalogue", "get_software_versions"};
+                                           "query_software_catalogue", "get_software_versions",
+                                           "get_crypto_libraries", "list_crypto_library_devices",
+                                           "export_crypto_cbom", "list_hardware_ci",
+                                           "get_hardware_ci", "list_hardware_ci_records",
+                                           "list_device_removals", "bump_device_removals_epoch",
+                                           // SAM-35: the installed-software v3 reads and the
+                                           // collection settings (read, set, per-device effective).
+                                           "list_software_hosts", "get_software_host",
+                                           "list_software_changes", "get_software_summary",
+                                           "get_software_plugin_health",
+                                           "list_software_collection_settings",
+                                           "get_software_collection_settings",
+                                           "set_software_collection_settings",
+                                           "get_software_host_collection_settings",
+                                           // SAM-29: the lifecycle-rule and normalisation
+                                           // curation twins (three reads, five writes).
+                                           "list_software_lifecycle_rules",
+                                           "import_software_lifecycle_rules",
+                                           "delete_software_lifecycle_rules",
+                                           "get_software_normalization_status",
+                                           "list_software_curation_queue",
+                                           "curate_software_alias",
+                                           "reject_software_curation",
+                                           "replace_software_normalization_pack",
+                                           // SAM-21: the components lookup twin.
+                                           "query_software_components"};
 constexpr std::string_view kCompliance[] = {
     "list_policies",    "get_compliance_summary",       "get_fleet_compliance",
     "get_guardian_schemas", "get_policy", "list_policy_fragments",
@@ -89,18 +135,30 @@ constexpr std::string_view kDexSignals[] = {
     "get_dex_device_score",   "get_dex_app",              "list_dex_apps",
     "get_dex_catalogue",      // ADR-0031 WS-A4 PR-1
     "get_dex_catalogue_group", "get_dex_device_history",  "get_dex_observation",
-    "get_dex_health",         "get_dex_trends",           "get_dex_overview"};
+    "get_dex_health",         "get_dex_trends",           "get_dex_overview",
+    "get_dex_score_policy",   "set_dex_score_policy",     "reset_dex_score_policy",
+    "get_dex_apps_usage"};
 constexpr std::string_view kDexPerf[] = {"get_dex_perf_fleet",   "get_dex_perf_cohorts",
                                          "get_dex_perf_cohort_diff", "list_dex_perf_devices",
                                          "list_dex_perf_apps",   "get_dex_app_perf",
                                          "list_dex_app_perf_devices",
                                          "get_dex_group_app_perf",   "get_dex_tag_app_perf",
                                          "compare_app_perf_versions",
-                                         "get_dex_device_app_perf"};
-constexpr std::string_view kNetwork[] = {"get_network_fleet", "list_network_devices"};
-constexpr std::string_view kExecution[] = {"execute_instruction", "execute_bundle",
-                                           "get_bundle_result"};
-constexpr std::string_view kRemediation[] = {"quarantine_device"};
+                                         "get_dex_device_app_perf",
+                                         "get_dex_device_perf_live",
+                                         "get_dex_device_procperf_live"};
+constexpr std::string_view kNetwork[] = {"get_network_fleet", "list_network_devices",
+                                        "list_discovered_devices"};
+constexpr std::string_view kExecution[] = {"execute_instruction", "execute_instruction_definition",
+                                           "execute_bundle", "get_bundle_result",
+                                           "sync_hardware_software",
+                                           "get_software_sync_status", // SAM-21
+                                           "create_file_search_job", "get_file_search_job",
+                                           "cancel_file_search_job", "get_file_search_job_results",
+                                           // #2146: the read that names what a device can be
+                                           // asked to run; it dispatches nothing.
+                                           "list_device_actions"};
+constexpr std::string_view kRemediation[] = {"quarantine_device", "list_quarantined_devices"};
 // gap-matrix #10 (ADR-1005 A5 parity): issue_code_signing_cert joins the
 // family — same Security securable domain, same "Certificates" mental model.
 // B5 (api-parity #2146): export_ca_root_csr joins too — same PKI/CA domain,
@@ -122,6 +180,10 @@ constexpr std::string_view kPluginConfig[] = {
     "get_plugin_config",    "list_plugin_config",      "set_plugin_config",
     "delete_plugin_config", "set_plugin_secret",       "delete_plugin_secret",
     "get_plugin_kill_switch", "set_plugin_kill_switch"};
+// Server runtime configuration: the effective values and stored overrides, and the one-key write.
+// Separate from plugin config, which is per-plugin keys and secrets; this is the server's own
+// settings (heartbeat timeout, retention windows, log level).
+constexpr std::string_view kRuntimeConfig[] = {"get_runtime_config", "set_runtime_config"};
 // Upload grants are separate from plugin config: they are a short-lived
 // CREDENTIAL surface, not configuration, and the agent-side session endpoints
 // they authorize deliberately have no MCP twin at all.
@@ -160,36 +222,55 @@ constexpr std::string_view kDiscovery[] = {"discover_permissions", "discover_ins
 // views; list_guardian_events is the __observation__/enforcement event feed
 // (confined, not denied — see its kToolSecurityRows comment);
 // get_guardian_device_guards is the per-device all-guards census.
+// #5690: get_guardian_status, get_guardian_agent_status, get_guardian_rule_status and
+// get_guardian_device_guards report order_uncertain / projection_pending per row and
+// uncertain_rules per rollup; a clean value never proves freshness or completeness.
+// #7217: get_guardian_device_compliance carries the per-guard flags and uncertain_guards too, and
+// both per-device reads (it and get_guardian_device_guards) report unrepresented_pending_guards.
+// UP-14: get_guardian_status reports unordered_agents / unordered_agent_ids and
+// get_guardian_device_guards reports its ordering block (the agent's emit-order pair clock and
+// counters, which the census ordering decides by).
 // #2146 Batch B1 extends this family with the rule CRUD/push mutations
 // (create/get/update/delete_guardian_rule, push_guardian_rules) and the two
 // per-agent reads #4037 deliberately deferred (get_guardian_agent_status,
 // get_guardian_device_compliance) — same live-enforcement-state family, not
 // a new one; the schema-catalog/live-state distinction this family's
 // description draws still holds.
+// raise_guardian_policy_generation (recovery of a restored policy-generation
+// counter) joins this family: it acts on the same live rule-set state the push
+// tool distributes, and get_guardian_policy_generation is its read-only twin.
+// list_guardian_baselines / get_guardian_baseline read the Baseline catalogue and one Baseline's
+// raw census; the census can differ from the dashboard percentage.
 constexpr std::string_view kGuardian[] = {
     "get_guardian_status",         "list_guardian_rules",
     "get_guardian_rule_status",    "list_guardian_events",
     "get_guardian_device_guards",  "create_guardian_rule",
     "get_guardian_rule",           "update_guardian_rule",
     "delete_guardian_rule",        "push_guardian_rules",
-    "get_guardian_agent_status",   "get_guardian_device_compliance"};
+    "get_guardian_agent_status",   "get_guardian_device_compliance",
+    "raise_guardian_policy_generation", "get_guardian_policy_generation",
+    "list_guardian_baselines",      "get_guardian_baseline"};
 // #4036 (api-parity Batch A) — the /auto pre-flight ASSESS + deploy ACT
 // stages' read twins. Own family, distinct from Fleet & agents / Live
 // execution: these are owner-scoped readiness/preview reads over the
 // operator's OWN saved runs, not fleet-wide agent data or dispatch.
-constexpr std::string_view kPreflightDeploy[] = {"list_preflight_runs", "get_deployment_preview"};
+constexpr std::string_view kPreflightDeploy[] = {"list_preflight_runs", "get_deployment_preview",
+                                                 "list_deployments", "get_deployment"};
 // #4030: WorkflowEngine's multi-step orchestration — its own family, distinct
 // from both "Instructions & schedules" (single InstructionDefinitions) and
 // "Executions & audit" (ExecutionTracker's single-instruction fan-out): a
 // Workflow composes multiple steps, and its execution record is a different
 // data model from an Execution (see get_workflow_execution's tool doc).
+// #2146 batch B: execute_workflow joins the family - same securable (Workflow), the run side of
+// the read tools beside it.
 constexpr std::string_view kWorkflows[] = {"list_workflows", "get_workflow",
-                                           "list_workflow_executions", "get_workflow_execution"};
-// #4027 — TAR (Timeline / Activity Recorder) had zero MCP presence before this
+                                           "list_workflow_executions", "get_workflow_execution",
+                                           "execute_workflow"};
+// #4027 — Echo (Timeline / Activity Recorder) had zero MCP presence before this
 // read-twin batch; its own family rather than folding into an unrelated one.
-constexpr std::string_view kTar[] = {"list_tar_process_tree_devices",
-                                     "list_tar_capture_sources_devices",
-                                     "list_tar_retention_paused"};
+constexpr std::string_view kEcho[] = {"list_echo_process_tree_devices",
+                                     "list_echo_capture_sources_devices",
+                                     "list_echo_retention_paused"};
 // #4031: AD/Entra directory-sync user listing + directory-sync status (last
 // sync time/health, NOT OIDC SSO config — that lives at REST-only
 // GET /api/v1/settings/oidc, deliberately with no MCP twin per #520) — both
@@ -207,7 +288,7 @@ constexpr std::string_view kDirectory[] = {"list_directory_users", "get_director
 constexpr std::string_view kResultSets[] = {"list_result_sets",
                                             "create_result_set",
                                             "create_result_set_from_inventory_query",
-                                            "create_result_set_from_tar_query",
+                                            "create_result_set_from_echo_query",
                                             "create_result_set_from_instruction_result",
                                             "reevaluate_result_set",
                                             "get_result_set",
@@ -232,8 +313,12 @@ constexpr std::string_view kFleetVisualization[] = {"get_fleet_topology", "get_h
 // B4 (#2146 API-parity) — no existing family covers a self-check "can I do X"
 // RBAC read; own family, distinct from Discovery's discover_permissions (the
 // whole catalog + role grid) and from Engine principals' assign/unassign/
-// list_engine_roles (grant AUTHORING, not a self-check).
-constexpr std::string_view kRbacCheck[] = {"check_permission"};
+// list_engine_roles (grant AUTHORING, not a self-check). get_me (twin of
+// GET /api/v1/me) joins it: the same kind of read, a self-description of the
+// CALLING principal that cannot name another one. get_rbac_enforcement (twin of
+// GET /api/v1/rbac/enforcement, #6033) does too: whether enforcement is on and whether the
+// caller could administer RBAC, again about the caller alone.
+constexpr std::string_view kRbacCheck[] = {"check_permission", "get_me", "get_rbac_enforcement"};
 // A2 (delivery plan §2) — global human role assignment/unassignment. Own
 // family, distinct from RBAC self-check above (a read, not an authoring
 // action) and from Engine principals' assign/unassign_engine_role (a
@@ -280,38 +365,67 @@ constexpr std::string_view kLicense[] = {"get_platform_license", "activate_platf
 constexpr std::string_view kSoftwareDeployments[] = {
     "list_software_deployments", "create_software_deployment",
     "rollback_software_deployment", "cancel_software_deployment"};
+// /crypto dashboard widgets (ADR-0070 D13): the catalogue, the caller's own layout, and the
+// Yuzu-issued certificate counts. The library reads stay in kInventory; the rows behind a
+// Yuzu-issued count are list_issued_certs' filtered form (the CA family).
+constexpr std::string_view kCryptoDashboard[] = {
+    "list_crypto_widgets", "get_crypto_dashboard_layout", "set_crypto_dashboard_layout",
+    "get_crypto_ca_stats"};
 
-constexpr std::array<ToolFamily, 40> kFamilies{{
+// ADR-0070 R1 (slice 2b-1a): registered CRL sources - a CA plus the CRL URLs the server may fetch.
+// Admin-only in both RBAC states (not grantable). Registration only: nothing is fetched yet.
+constexpr std::string_view kRevocationSources[] = {
+    "list_revocation_sources", "get_revocation_source", "register_revocation_source",
+    "update_revocation_source", "remove_revocation_source", "reset_revocation_source_high_water"};
+
+constexpr std::array<ToolFamily, 43> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},
     {"Tags", "read and write agent tags, and find agents by tag", kTags},
-    {"Instructions & schedules", "instruction definitions, their full export, and recurring "
-                                 "schedules",
+    {"Instructions & schedules", "instruction definitions (read, create, edit, delete, import, "
+                                 "YAML save and validate), instruction sets, their full export, "
+                                 "and recurring schedules",
      kDefinitions},
     {"Product packs", "installed bundles of instruction/policy/workflow content", kProductPacks},
     {"Command responses", "query and aggregate stored command/instruction responses", kResponses},
-    {"Executions & audit", "execution status/history and the who-did-what audit log",
+    {"Executions & audit",
+     "execution status/history, cancelling an execution record or recording a rerun (neither "
+     "sends anything to a device), and the who-did-what audit log",
      kExecutionsAudit},
-    {"Inventory & software", "collected inventory tables, installed software, and licenses",
+    {"Inventory & software",
+     "collected inventory tables, installed software, hardware CI records, and licenses",
      kInventory},
     {"Policy & compliance", "policies, per-device and fleet compliance, Guardian schemas",
      kCompliance},
     {"Scope targeting", "validate a scope expression and preview the devices it selects", kScope},
     {"Result sets", "create, inspect, pin, and re-evaluate named scope-walking device sets "
-                    "(from a pre-computed list, an inventory query, a TAR SQL dispatch, or an "
+                    "(from a pre-computed list, an inventory query, an Echo SQL dispatch, or an "
                     "instruction-result dispatch); walk their lineage",
      kResultSets},
     {"Management groups",
      "the hierarchical device grouping used for access scoping — list/create/get/update groups, "
      "manage static membership, and delegate group-scoped Operator/Viewer roles",
      kMgmtGroups},
-    {"Approvals", "list pending approvals and approve/reject maker-checker tickets", kApprovals},
-    {"DEX signals", "digital-employee-experience reliability signals and their scope/detail",
+    {"Approvals", "list pending approvals; approve_request/reject_request always refuse "
+                  "(approver_assurance_required:*) -- deciding a ticket is a dashboard/REST act",
+     kApprovals},
+    {"DEX signals",
+     "digital-employee-experience reliability signals and their scope/detail, plus the customer "
+     "score policy (get_dex_score_policy; set_dex_score_policy and reset_dex_score_policy are "
+     "supervised-tier writes, reset also approval-gated), and fleet application usage "
+     "(get_dex_apps_usage: Forensics:Read as well, audited before the read)",
      kDexSignals},
-    {"DEX performance", "fleet, cohort, device, and per-app performance over time", kDexPerf},
-    {"Network quality", "fleet and per-device network-quality posture", kNetwork},
+    {"DEX performance",
+     "fleet, cohort, device, and per-app performance over time; two members "
+     "(get_dex_device_perf_live, get_dex_device_procperf_live) dispatch a command to one device and wait for its answer",
+     kDexPerf},
+    {"Network quality", "fleet and per-device network-quality posture, and hosts found by "
+                      "discovery scans",
+     kNetwork},
     {"Live execution", "dispatch plugin actions or bundles to endpoints and collect results",
      kExecution},
-    {"Device remediation", "quarantine a device (destructive, approval-gated)", kRemediation},
+    {"Device remediation",
+     "quarantine a device (destructive, approval-gated) and list active quarantines",
+     kRemediation},
     {"Certificates",
      "list issued agent certificates, revoke one, and issue a code-signing certificate via "
      "CSR custody",
@@ -322,6 +436,9 @@ constexpr std::array<ToolFamily, 40> kFamilies{{
     {"Plugin configuration", "per-plugin config keys, write-only secrets, and the per-action "
                              "kill switch",
      kPluginConfig},
+    {"Runtime configuration", "the server's own settings: effective values, stored overrides, "
+                              "and the one-key write",
+     kRuntimeConfig},
     {"Upload grants", "mint, list and revoke the one-time grants that authorize an agent to "
                       "upload a file northbound",
      kUploadGrants},
@@ -337,18 +454,19 @@ constexpr std::array<ToolFamily, 40> kFamilies{{
      kAgenticHelpers},
     {"Discovery", "enumerate permissions, instructions, routes, scope kinds, and plugins",
      kDiscovery},
-    {"Guardian", "live Guardian rule/event state and per-device guard status (not the schema "
-                "catalog -- see Policy & compliance for that)",
+    {"Guardian", "live Guardian rule/event state, per-device guard status and recovery of the "
+                "policy generation (not the schema catalog -- see Policy & compliance for that)",
      kGuardian},
-    {"Pre-flight & deploy", "owner-scoped saved pre-flight runs and the deploy-config go/warn "
-                            "preview for one of them",
+    {"Pre-flight & deploy", "owner-scoped saved pre-flight runs, the deploy-config go/warn "
+                            "preview for one of them, and the caller's deployments and their "
+                            "device grids",
      kPreflightDeploy},
     {"Workflows", "multi-step workflow definitions and their per-step execution records",
      kWorkflows},
-    {"TAR process-tree & retention", "operator-scoped device pickers for the TAR process-tree "
+    {"Echo process-tree & retention", "operator-scoped device pickers for the Echo process-tree "
                                      "and capture-sources frames, and the caller's own "
                                      "retention-paused source scan",
-     kTar},
+     kEcho},
     {"Directory & identity", "AD/Entra directory-synced users and directory-sync status",
      kDirectory},
     {"Execution statistics", "fleet-wide, per-agent, and per-definition execution "
@@ -358,16 +476,19 @@ constexpr std::array<ToolFamily, 40> kFamilies{{
                             "connections, and listening sockets, fleet-wide or per-host",
      kFleetVisualization},
     {"RBAC self-check", "check whether the calling principal itself holds a specific RBAC "
-                        "permission",
+                        "permission, describe the calling session (identity, role, tier, "
+                        "direct RBAC role names), and read whether RBAC enforcement is on and "
+                        "whether the caller could administer it",
      kRbacCheck},
-    {"RBAC administration", "grant or revoke one of the 6 fleet-wide-assignable built-in RBAC "
+    {"RBAC administration", "grant or revoke one of the 7 fleet-wide-assignable built-in RBAC "
                             "roles to a human user, and switch RBAC enforcement on/off "
                             "(Administrator-gated, not a plain permission check)",
      kRbacAdministration},
-    {"RBAC role assignments", "fleet-wide listing of every current RBAC role assignment -- "
+    {"RBAC role assignments", "fleet-wide listing of the RBAC role assignments held fleet-wide (not roles held "
+                              "through a management group; the access review export lists those) -- "
                               "who currently holds which role, across every principal type",
      kRbacAssignmentsList},
-    {"Account lockout", "clear a local account's failed-login lockout counter (SOC 2 CC6.3)",
+    {"Account lockout", "clear a local account's failed-login lockout and its MFA failure lock (SOC 2 CC6.3)",
      kAccountLockout},
     {"Offload targets", "configure event-forwarding webhook targets and inspect their delivery "
                         "history",
@@ -377,6 +498,13 @@ constexpr std::array<ToolFamily, 40> kFamilies{{
     {"Software deployments", "software-package fleet deployment lifecycle (list, create, "
                              "rollback, cancel)",
      kSoftwareDeployments},
+    {"Crypto dashboard", "the /crypto widget catalogue, your own widget layout, and counts of "
+                         "certificates issued by Yuzu's own CA (fixed windows, with as_of)",
+     kCryptoDashboard},
+    {"Revocation sources", "administrator-only registry of CRL sources: the CAs and the CRL URLs "
+                           "the server may fetch for them (registration only; nothing is fetched "
+                           "or judged yet)",
+     kRevocationSources},
 }};
 
 }  // namespace

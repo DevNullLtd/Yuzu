@@ -52,6 +52,7 @@
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
 #include "oidc_provider.hpp"
 #include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp" // PgConn / PgResult for the drop-table fault seam
 #include "rbac_store.hpp"
 #include "schedule_engine.hpp"
 #include <yuzu/server/auth.hpp>
@@ -59,7 +60,10 @@
 
 #include "../test_helpers.hpp"
 
+#include <yuzu/metrics.hpp>
+
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
@@ -108,6 +112,9 @@ struct MockHarness {
     bool audit_succeeds{true};
     std::vector<AuditRow> audits;
 
+    /// Definition lookup for the secret-reference check (ADR-3011). Empty = unwired.
+    schedule::DefinitionLookupFn lookup;
+
     yuzu::server::test::TestRouteSink sink;
 
     void wire() {
@@ -131,6 +138,7 @@ struct MockHarness {
             audits.push_back({a, r, tt, ti, d});
             return audit_succeeds;
         };
+        deps.secret_ref_lookup_fn = lookup;
         schedule::register_schedule_routes(sink, deps);
     }
 };
@@ -286,6 +294,7 @@ yuzu::test::PgTestTemplate schedule_rbac_tpl{
 /// only way to observe audit rows here, matching every other #2542 module's
 /// convention).
 struct ScheduleRouteHarness {
+    yuzu::MetricsRegistry metrics; // declared first: outlives the registered handlers
     Config cfg{};
     auth::AuthManager auth_mgr{};
     // rbac_db/rbac_pool must outlive rbac (declaration order = destruction
@@ -315,9 +324,15 @@ struct ScheduleRouteHarness {
 
     std::vector<AuditRow> audits;
 
+    /// What the definition lookup answers (ADR-3011). Default: the definition exists and its
+    /// (plugin, action) is not in the catalogue, so no secret-reference field exists.
+    schedule::ScheduleDefinitionLookup lookup_result{
+        schedule::ScheduleDefinitionLookup::Result::kFound, std::nullopt};
+    int lookup_calls{0};
+
     yuzu::server::test::TestRouteSink sink; // LAST — see file header.
 
-    ScheduleRouteHarness() {
+    explicit ScheduleRouteHarness(bool wire_lookup = true) {
         // Manual equivalent of YUZU_REQUIRE_PG_DB_TPL (test_helpers.hpp) —
         // the macro declares a local, non-movable PostgresTestDb, so it
         // can't be used directly to populate a data member; emplace()
@@ -370,6 +385,12 @@ struct ScheduleRouteHarness {
             return true;
         };
         deps.schedule_engine = schedule_engine.get();
+        if (wire_lookup)
+            deps.secret_ref_lookup_fn = [this](const std::string&) {
+                ++lookup_calls;
+                return lookup_result;
+            };
+        deps.metrics = &metrics;
         schedule::register_schedule_routes(sink, deps);
     }
 
@@ -488,8 +509,8 @@ TEST_CASE("POST /api/schedules: Schedule:Write + Execution:Execute together crea
     REQUIRE_FALSE(body.is_discarded());
     CHECK(body.value("id", "") == scheds[0].id);
 
-    // AUDIT ASYMMETRY: success is audited; body/param-validation 400s and
-    // store-level failures are not (see schedule_routes.hpp file header).
+    // Success is audited; body/param-validation 400s are not. A store-level failure writes a
+    // `failure` row (pinned by the store-failure case below).
     REQUIRE(h.audits.size() == 1);
     CHECK(h.audits[0].action == "schedule.create");
     CHECK(h.audits[0].result == "success");
@@ -780,18 +801,650 @@ TEST_CASE("POST /api/schedules/:id/enable: a non-owner's Schedule:Write grant do
     auto res = h.sink.dispatch("POST", "/api/schedules/" + *created + "/enable",
                                R"({"enabled":true})", "application/json", headers);
     REQUIRE(res);
-    CHECK(res->status == 200); // route itself never 403s here -- set_enabled just no-ops
+    // A schedule the caller does not own answers exactly like an absent one: 404, never the
+    // requested state.
+    CHECK(res->status == 404);
     auto body = json::parse(res->body, nullptr, false);
     REQUIRE_FALSE(body.is_discarded());
-    // The body unconditionally echoes the REQUESTED value (parse_schedule_enabled's
-    // result), not the actual post-state -- confirm the store itself was untouched
-    // instead of trusting the response body for that.
-    CHECK(body["enabled"] == true);
+    CHECK_FALSE(body.contains("enabled"));
+    CHECK(body["error"]["code"] == 404);
 
     auto scheds = h.schedule_engine->query_schedules();
     REQUIRE(scheds.size() == 1);
     CHECK(scheds[0].enabled == false); // still disabled -- the non-owner's request was a no-op
     CHECK(h.audits.empty()); // no-op enable is unaudited, matching DELETE's M-01 shape
+}
+
+namespace {
+
+/// Seeds one schedule owned by `owner` and returns its id.
+std::string seed_owned_schedule(ScheduleRouteHarness& h, const std::string& owner, bool enabled) {
+    InstructionSchedule sched;
+    sched.name = "nightly-scan";
+    sched.definition_id = "def-1";
+    sched.frequency_type = "daily";
+    sched.enabled = enabled;
+    sched.created_by = owner;
+    auto created = h.schedule_engine->create_schedule(sched);
+    REQUIRE(created.has_value());
+    return *created;
+}
+
+/// Drops the schedules table on a second connection so every later store call fails.
+void drop_schedules_table(ScheduleRouteHarness& h) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(h.rbac_db->dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult d{
+        PQexec(conn.get(), "DROP TABLE schedule_engine.schedules CASCADE")};
+    REQUIRE(d.ok());
+}
+
+} // namespace
+
+TEST_CASE("POST /api/schedules/:id/enable: an unknown id answers 404 in both directions, "
+          "never 200 with the requested state, and writes no audit row",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    auto headers = h.session_headers_for("sched-owner", "ScheduleEnabler3",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+    for (const char* body : {R"({"enabled":true})", R"({"enabled":false})"}) {
+        INFO(body);
+        auto res = h.sink.dispatch("POST", "/api/schedules/no-such-schedule/enable", body,
+                                   "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        auto parsed = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        CHECK_FALSE(parsed.contains("enabled"));
+        CHECK(parsed["error"]["code"] == 404);
+    }
+    CHECK(h.audits.empty());
+}
+
+TEST_CASE("POST /api/schedules/:id/enable: a store failure answers 503 with one failure row "
+          "and no success row, in both directions",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    const auto id = seed_owned_schedule(h, "sched-owner", /*enabled=*/true);
+    auto headers = h.session_headers_for("sched-owner", "ScheduleEnabler4",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+    drop_schedules_table(h);
+
+    const struct {
+        const char* body;
+        const char* action;
+    } cases[] = {{R"({"enabled":false})", "schedule.disable"},
+                 {R"({"enabled":true})", "schedule.enable"}};
+    for (const auto& c : cases) {
+        INFO(c.body);
+        h.audits.clear();
+        auto res = h.sink.dispatch("POST", "/api/schedules/" + id + "/enable", c.body,
+                                   "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        auto parsed = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        CHECK_FALSE(parsed.contains("enabled"));
+        CHECK(parsed["error"]["code"] == 503);
+
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].action == c.action);
+        CHECK(h.audits[0].result == "failure");
+        CHECK(h.audits[0].target_id == id);
+        CHECK(h.audits[0].detail == "store_error");
+    }
+}
+
+TEST_CASE("DELETE /api/schedules/:id: an unknown id keeps its 200 deleted:false answer, "
+          "unaudited, and a store failure answers 503 with one failure row and no success row",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    const auto id = seed_owned_schedule(h, "sched-owner", /*enabled=*/true);
+    auto headers =
+        h.session_headers_for("sched-owner", "ScheduleDeleter3", {{"Schedule", "Delete"}});
+
+    auto missing = h.sink.dispatch("DELETE", "/api/schedules/no-such-schedule", "",
+                                   "application/json", headers);
+    REQUIRE(missing);
+    CHECK(missing->status == 200);
+    auto missing_body = json::parse(missing->body, nullptr, false);
+    REQUIRE_FALSE(missing_body.is_discarded());
+    CHECK(missing_body["deleted"] == false);
+    CHECK(h.audits.empty());
+
+    drop_schedules_table(h);
+    auto res = h.sink.dispatch("DELETE", "/api/schedules/" + id, "", "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    auto body = json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    CHECK_FALSE(body.contains("deleted"));
+    CHECK(body["error"]["code"] == 503);
+
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "schedule.delete");
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].target_id == id);
+    CHECK(h.audits[0].detail == "store_error");
+}
+
+TEST_CASE("POST /api/schedules: a store failure answers 503 with one failure row and no "
+          "success row; a request-validation failure stays 400",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute2",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+    drop_schedules_table(h);
+
+    auto res = h.sink.dispatch("POST", "/api/schedules",
+                               R"({"name":"nightly-scan","definition_id":"def-1",)"
+                               R"("frequency_type":"daily"})",
+                               "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    auto body = json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    CHECK_FALSE(body.contains("id"));
+    CHECK(body["error"]["code"] == 503);
+
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "schedule.create");
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].detail == "store_error");
+
+    // The engine's own validation text still answers 400 and writes no row.
+    h.audits.clear();
+    auto bad = h.sink.dispatch("POST", "/api/schedules",
+                               R"({"definition_id":"def-1","frequency_type":"daily"})",
+                               "application/json", headers);
+    REQUIRE(bad);
+    CHECK(bad->status == 400);
+    CHECK(h.audits.empty());
+}
+
+TEST_CASE("schedule routes: a NUL or control byte in the path id answers 400 with one denied "
+          "row, and nothing changes",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    const auto id = seed_owned_schedule(h, "sched-owner", /*enabled=*/true);
+    auto headers = h.session_headers_for(
+        "sched-owner", "ScheduleAll",
+        {{"Schedule", "Write"}, {"Schedule", "Delete"}, {"Execution", "Execute"}});
+
+    for (const std::string& bad : {std::string("a\0b", 3), std::string("a\tb"),
+                                  std::string("a\x1b" "b")}) {
+        INFO("id length " << bad.size());
+        const struct {
+            const char* method;
+            std::string path;
+            std::string body;
+            const char* action;
+        } cases[] = {
+            {"POST", "/api/schedules/" + bad + "/enable", R"({"enabled":false})",
+             "schedule.disable"},
+            {"POST", "/api/schedules/" + bad + "/enable", R"({"enabled":true})",
+             "schedule.enable"},
+            {"DELETE", "/api/schedules/" + bad, "", "schedule.delete"},
+        };
+        for (const auto& c : cases) {
+            INFO(c.action);
+            h.audits.clear();
+            auto res = h.sink.dispatch(c.method, c.path, c.body, "application/json", headers);
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            auto parsed = json::parse(res->body, nullptr, false);
+            REQUIRE_FALSE(parsed.is_discarded());
+            CHECK(parsed["error"]["code"] == 400);
+
+            REQUIRE(h.audits.size() == 1);
+            CHECK(h.audits[0].action == c.action);
+            CHECK(h.audits[0].result == "denied");
+            CHECK(h.audits[0].target_id.empty());
+            CHECK(h.audits[0].detail == "invalid_schedule_id");
+        }
+    }
+
+    // The seeded schedule is untouched.
+    auto scheds = h.schedule_engine->query_schedules();
+    REQUIRE(scheds.size() == 1);
+    CHECK(scheds[0].id == id);
+    CHECK(scheds[0].enabled == true);
+}
+
+namespace {
+
+/// Runs one SQL statement on a second connection (fault-injection seam for the tests below).
+void exec_sql(ScheduleRouteHarness& h, const char* sql) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(h.rbac_db->dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult r{PQexec(conn.get(), sql)};
+    REQUIRE(r.ok());
+}
+
+/// A trigger on `schedule_engine.schedules` that raises for the given event ("UPDATE" or
+/// "DELETE"), so the write fails while the owned row stays readable.
+void block_schedule_writes(ScheduleRouteHarness& h, const char* event) {
+    exec_sql(h, "CREATE FUNCTION schedule_engine.yuzu_test_block() RETURNS trigger "
+                "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'write blocked'; END $$");
+    const std::string trg = std::string("CREATE TRIGGER yuzu_test_block BEFORE ") + event +
+                            " ON schedule_engine.schedules FOR EACH ROW EXECUTE FUNCTION "
+                            "schedule_engine.yuzu_test_block()";
+    exec_sql(h, trg.c_str());
+}
+
+/// Seeds `n` schedules owned by `owner`; returns the id of the last one.
+std::string seed_many_schedules(ScheduleRouteHarness& h, const std::string& owner, int n) {
+    std::string last;
+    for (int i = 0; i < n; ++i) {
+        InstructionSchedule sched;
+        sched.name = "bulk-" + std::to_string(i);
+        sched.definition_id = "def-1";
+        sched.frequency_type = "daily";
+        sched.created_by = owner;
+        auto created = h.schedule_engine->create_schedule(sched);
+        REQUIRE(created.has_value());
+        last = *created;
+    }
+    return last;
+}
+
+} // namespace
+
+TEST_CASE("schedule engine: owned_schedule_exists_checked answers Exists, Absent and Unreadable "
+          "by point read",
+          "[server][schedule_engine][pg][validation]") {
+    ScheduleRouteHarness h;
+    const auto id = seed_owned_schedule(h, "sched-owner", /*enabled=*/true);
+
+    CHECK(h.schedule_engine->owned_schedule_exists_checked(id, "sched-owner") ==
+          OwnedScheduleLookup::Exists);
+    CHECK(h.schedule_engine->owned_schedule_exists_checked(id, "someone-else") ==
+          OwnedScheduleLookup::Absent);
+    CHECK(h.schedule_engine->owned_schedule_exists_checked("no-such-schedule", "sched-owner") ==
+          OwnedScheduleLookup::Absent);
+
+    drop_schedules_table(h);
+    CHECK(h.schedule_engine->owned_schedule_exists_checked(id, "sched-owner") ==
+          OwnedScheduleLookup::Unreadable);
+}
+
+TEST_CASE("schedule routes: with more than 100 schedules an unknown id still answers 404 on "
+          "enable/disable and 200 deleted:false on delete, with no audit row; a store failure "
+          "still answers 503",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    const auto last = seed_many_schedules(h, "sched-owner", 101);
+    REQUIRE(h.schedule_engine->query_schedules_checked().value().truncated);
+    auto headers = h.session_headers_for(
+        "sched-owner", "ScheduleBulk",
+        {{"Schedule", "Write"}, {"Schedule", "Delete"}, {"Execution", "Execute"}});
+
+    for (const char* body : {R"({"enabled":true})", R"({"enabled":false})"}) {
+        INFO(body);
+        auto res = h.sink.dispatch("POST", "/api/schedules/no-such-schedule/enable", body,
+                                   "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        auto parsed = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        CHECK_FALSE(parsed.contains("enabled"));
+    }
+    auto missing = h.sink.dispatch("DELETE", "/api/schedules/no-such-schedule", "",
+                                   "application/json", headers);
+    REQUIRE(missing);
+    CHECK(missing->status == 200);
+    auto missing_body = json::parse(missing->body, nullptr, false);
+    REQUIRE_FALSE(missing_body.is_discarded());
+    CHECK(missing_body["deleted"] == false);
+    CHECK(h.audits.empty());
+
+    // A schedule beyond the listing cap is still deletable.
+    auto owned = h.sink.dispatch("DELETE", "/api/schedules/" + last, "", "application/json",
+                                 headers);
+    REQUIRE(owned);
+    CHECK(owned->status == 200);
+    CHECK(json::parse(owned->body)["deleted"] == true);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "success");
+
+    // A store failure is still a 503 with one failure row and no success row.
+    h.audits.clear();
+    drop_schedules_table(h);
+    auto failed = h.sink.dispatch("POST", "/api/schedules/" + last + "/enable",
+                                  R"({"enabled":false})", "application/json", headers);
+    REQUIRE(failed);
+    CHECK(failed->status == 503);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "schedule.disable");
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].detail == "store_error");
+}
+
+TEST_CASE("schedule routes: a write that fails on an owned, readable row answers 503 with one "
+          "failure row and no success row, and the row is unchanged",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    SECTION("enable") {
+        ScheduleRouteHarness h;
+        const auto id = seed_owned_schedule(h, "sched-owner", /*enabled=*/false);
+        auto headers = h.session_headers_for("sched-owner", "ScheduleEnabler5",
+                                             {{"Schedule", "Write"}, {"Execution", "Execute"}});
+        block_schedule_writes(h, "UPDATE");
+
+        auto res = h.sink.dispatch("POST", "/api/schedules/" + id + "/enable",
+                                   R"({"enabled":true})", "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        auto parsed = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        CHECK_FALSE(parsed.contains("enabled"));
+        CHECK(parsed["error"]["code"] == 503);
+
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].action == "schedule.enable");
+        CHECK(h.audits[0].result == "failure");
+        CHECK(h.audits[0].target_id == id);
+        CHECK(h.audits[0].detail == "store_error");
+
+        auto scheds = h.schedule_engine->query_schedules();
+        REQUIRE(scheds.size() == 1);
+        CHECK(scheds[0].enabled == false);
+    }
+    SECTION("delete") {
+        ScheduleRouteHarness h;
+        const auto id = seed_owned_schedule(h, "sched-owner", /*enabled=*/true);
+        auto headers =
+            h.session_headers_for("sched-owner", "ScheduleDeleter4", {{"Schedule", "Delete"}});
+        block_schedule_writes(h, "DELETE");
+
+        auto res = h.sink.dispatch("DELETE", "/api/schedules/" + id, "", "application/json",
+                                   headers);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        auto parsed = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        CHECK_FALSE(parsed.contains("deleted"));
+        CHECK(parsed["error"]["code"] == 503);
+
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].action == "schedule.delete");
+        CHECK(h.audits[0].result == "failure");
+        CHECK(h.audits[0].target_id == id);
+        CHECK(h.audits[0].detail == "store_error");
+
+        CHECK(h.schedule_engine->query_schedules().size() == 1);
+    }
+}
+
+TEST_CASE("schedule routes: the 503 answers carry the shared retry_after_ms hint",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    const auto id = seed_owned_schedule(h, "sched-owner", /*enabled=*/true);
+    auto headers = h.session_headers_for(
+        "sched-owner", "ScheduleRetry",
+        {{"Schedule", "Write"}, {"Schedule", "Delete"}, {"Execution", "Execute"}});
+    drop_schedules_table(h);
+
+    auto del = h.sink.dispatch("DELETE", "/api/schedules/" + id, "", "application/json", headers);
+    REQUIRE(del);
+    REQUIRE(del->status == 503);
+    CHECK(json::parse(del->body)["error"]["retry_after_ms"] == 5000);
+
+    auto create = h.sink.dispatch("POST", "/api/schedules",
+                                  R"({"name":"nightly-scan","definition_id":"def-1",)"
+                                  R"("frequency_type":"daily"})",
+                                  "application/json", headers);
+    REQUIRE(create);
+    REQUIRE(create->status == 503);
+    CHECK(json::parse(create->body)["error"]["retry_after_ms"] == 5000);
+}
+
+TEST_CASE("POST /api/schedules: a NUL byte in name or scope_expression answers 400 with one "
+          "denied row, stores nothing and writes no failure row",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute3",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    for (const char* body :
+         {R"({"name":"a\u0000b","definition_id":"def-1","frequency_type":"daily"})",
+          R"({"name":"nightly-scan","definition_id":"def-1","frequency_type":"daily",)"
+          R"("scope_expression":"tag:a\u0000b"})"}) {
+        INFO(body);
+        h.audits.clear();
+        auto res = h.sink.dispatch("POST", "/api/schedules", body, "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        auto parsed = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        CHECK_FALSE(parsed.contains("id"));
+
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].action == "schedule.create");
+        CHECK(h.audits[0].result == "denied");
+        CHECK(h.audits[0].target_id.empty());
+        CHECK(h.audits[0].detail == "field_contains_nul");
+    }
+    CHECK(h.schedule_engine->query_schedules().empty());
+}
+
+TEST_CASE("POST /api/schedules: invalid UTF-8 in a text field answers 400 with no failure row "
+          "and stores nothing",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute4",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    const std::string body = std::string(R"({"name":"a)") + "\xff" +
+                             R"(b","definition_id":"def-1","frequency_type":"daily"})";
+    auto res = h.sink.dispatch("POST", "/api/schedules", body, "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    // The error body is serialisable and carries a text, never the offending byte.
+    auto parsed = json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(parsed.is_discarded());
+    CHECK_FALSE(parsed.contains("id"));
+    REQUIRE(parsed.contains("error"));
+    CHECK(parsed["error"].is_string());
+    for (const auto& a : h.audits)
+        CHECK(a.result != "failure");
+    CHECK(h.schedule_engine->query_schedules().empty());
+}
+
+TEST_CASE("POST /api/schedules: a body that is not valid JSON answers 400 with a fixed error "
+          "text, writes no audit row and stores nothing",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute7",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    const std::string invalid_utf8 = std::string(R"({"name":"a)") + "\xff" + R"(b"})";
+    for (const std::string& body : {std::string(R"({"name":)"), std::string("not json"),
+                                    invalid_utf8}) {
+        INFO(body);
+        h.audits.clear();
+        auto res = h.sink.dispatch("POST", "/api/schedules", body, "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        auto parsed = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        REQUIRE(parsed.contains("error"));
+        CHECK(parsed["error"] == "invalid JSON in request body");
+        CHECK(h.audits.empty());
+    }
+    CHECK(h.schedule_engine->query_schedules().empty());
+}
+
+namespace {
+
+/// A BEFORE INSERT trigger on `schedule_engine.schedules` that raises with the given SQLSTATE
+/// ("23514" check_violation, "22003" numeric_value_out_of_range, "P0001" plain RAISE), so the
+/// insert is refused by the store with a controlled error class.
+void refuse_schedule_inserts(ScheduleRouteHarness& h, const std::string& sqlstate) {
+    exec_sql(h, "CREATE FUNCTION schedule_engine.yuzu_test_refuse() RETURNS trigger "
+                "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'insert refused' "
+                "USING ERRCODE = TG_ARGV[0]; END $$");
+    const std::string trg = "CREATE TRIGGER yuzu_test_refuse BEFORE INSERT ON "
+                            "schedule_engine.schedules FOR EACH ROW EXECUTE FUNCTION "
+                            "schedule_engine.yuzu_test_refuse('" +
+                            sqlstate + "')";
+    exec_sql(h, trg.c_str());
+}
+
+} // namespace
+
+TEST_CASE("POST /api/schedules: a value the store refuses (SQLSTATE class 22 or 23) answers "
+          "400 with one denied invalid_field_value row; any other store error stays 503 with a "
+          "failure row",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    const std::string sqlstate = GENERATE(as<std::string>{}, "23514", "22003", "P0001");
+    INFO(sqlstate);
+    ScheduleRouteHarness h;
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute8",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+    refuse_schedule_inserts(h, sqlstate);
+
+    auto res = h.sink.dispatch("POST", "/api/schedules",
+                               R"({"name":"nightly-scan","definition_id":"def-1",)"
+                               R"("frequency_type":"daily"})",
+                               "application/json", headers);
+    REQUIRE(res);
+    auto parsed = json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(parsed.is_discarded());
+    CHECK_FALSE(parsed.contains("id"));
+
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "schedule.create");
+    CHECK(h.audits[0].target_id.empty());
+    if (sqlstate == "P0001") {
+        CHECK(res->status == 503);
+        CHECK(h.audits[0].result == "failure");
+        CHECK(h.audits[0].detail == "store_error");
+    } else {
+        CHECK(res->status == 400);
+        CHECK(h.audits[0].result == "denied");
+        CHECK(h.audits[0].detail == "invalid_field_value");
+    }
+    CHECK(h.schedule_engine->query_schedules().empty());
+}
+
+namespace {
+
+/// A DEFERRED constraint trigger that raises when the transaction commits: the INSERT itself
+/// succeeds and then the COMMIT fails. It is the nearest controllable stand-in for a commit whose
+/// answer never arrived: in both cases the caller learns only that the transaction did not report
+/// success after its statement had run.
+void fail_schedule_commits(ScheduleRouteHarness& h) {
+    exec_sql(h, "CREATE FUNCTION schedule_engine.yuzu_test_fail_commit() RETURNS trigger "
+                "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'commit refused' "
+                "USING ERRCODE = 'P0001'; END $$");
+    exec_sql(h, "CREATE CONSTRAINT TRIGGER yuzu_test_fail_commit AFTER INSERT ON "
+                "schedule_engine.schedules DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+                "EXECUTE FUNCTION schedule_engine.yuzu_test_fail_commit()");
+}
+
+} // namespace
+
+TEST_CASE("POST /api/schedules: a fault after the insert ran answers 503 with an unknown "
+          "outcome and no retry hint; a fault before any write keeps the hint",
+          "[server][routes][schedule_routes][rest][pg][validation]") {
+    ScheduleRouteHarness h;
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute9",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+    const std::string body = R"({"name":"nightly-scan","definition_id":"def-1",)"
+                             R"("frequency_type":"daily"})";
+
+    // The statement ran and the commit failed: the write may or may not have landed, so the
+    // answer must not tell the client to retry.
+    fail_schedule_commits(h);
+    auto unknown = h.sink.dispatch("POST", "/api/schedules", body, "application/json", headers);
+    REQUIRE(unknown);
+    CHECK(unknown->status == 503);
+    auto parsed = json::parse(unknown->body, nullptr, false);
+    REQUIRE_FALSE(parsed.is_discarded());
+    CHECK_FALSE(parsed.contains("id"));
+    REQUIRE(parsed.contains("error"));
+    CHECK(parsed["error"]["code"] == 503);
+    CHECK(parsed["error"]["outcome"] == "unknown");
+    CHECK_FALSE(parsed["error"].contains("retry_after_ms"));
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "schedule.create");
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].target_id.empty());
+    CHECK(h.audits[0].detail == "outcome_unknown");
+
+    // Control: with the table gone no write was attempted, a retry is safe, and the hint stays.
+    h.audits.clear();
+    exec_sql(h, "DROP TRIGGER yuzu_test_fail_commit ON schedule_engine.schedules");
+    drop_schedules_table(h);
+    auto before_write =
+        h.sink.dispatch("POST", "/api/schedules", body, "application/json", headers);
+    REQUIRE(before_write);
+    CHECK(before_write->status == 503);
+    auto control = json::parse(before_write->body, nullptr, false);
+    REQUIRE_FALSE(control.is_discarded());
+    CHECK(control["error"]["retry_after_ms"] == 5000);
+    CHECK_FALSE(control["error"].contains("outcome"));
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].detail == "store_error");
+}
+
+TEST_CASE("schedule engine: create_schedule reports an unknown outcome when the transaction "
+          "fails after the insert ran",
+          "[server][schedule_engine][pg][validation]") {
+    ScheduleRouteHarness h;
+    InstructionSchedule clean;
+    clean.name = "nightly-scan";
+    clean.definition_id = "def-1";
+    clean.frequency_type = "daily";
+
+    fail_schedule_commits(h);
+    auto unknown = h.schedule_engine->create_schedule(clean);
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error() == kScheduleCreateOutcomeUnknownError);
+    CHECK(unknown.error() != kScheduleCreateInsertFailedError);
+    CHECK(h.schedule_engine->query_schedules().empty());
+}
+
+TEST_CASE("schedule engine: create_schedule tells a refused field value from a store failure",
+          "[server][schedule_engine][pg][validation]") {
+    ScheduleRouteHarness h;
+
+    InstructionSchedule nul_name;
+    nul_name.name = std::string("a\0b", 3);
+    nul_name.definition_id = "def-1";
+    nul_name.frequency_type = "daily";
+    auto nul = h.schedule_engine->create_schedule(nul_name);
+    REQUIRE_FALSE(nul.has_value());
+    CHECK(nul.error() == kScheduleCreateValueRefusedError);
+
+    InstructionSchedule bad_utf8 = nul_name;
+    bad_utf8.name = "a\xff" "b";
+    auto utf8 = h.schedule_engine->create_schedule(bad_utf8);
+    REQUIRE_FALSE(utf8.has_value());
+    CHECK(utf8.error() == kScheduleCreateValueRefusedError);
+    CHECK(h.schedule_engine->query_schedules().empty());
+
+    // An integrity violation (class 23) is a refusal of the request's values too; an error of
+    // any other class is a store failure.
+    InstructionSchedule clean = nul_name;
+    clean.name = "nightly-scan";
+    refuse_schedule_inserts(h, "23514");
+    auto integrity = h.schedule_engine->create_schedule(clean);
+    REQUIRE_FALSE(integrity.has_value());
+    CHECK(integrity.error() == kScheduleCreateValueRefusedError);
+    exec_sql(h, "DROP TRIGGER yuzu_test_refuse ON schedule_engine.schedules");
+    exec_sql(h, "CREATE TRIGGER yuzu_test_refuse BEFORE INSERT ON schedule_engine.schedules "
+                "FOR EACH ROW EXECUTE FUNCTION schedule_engine.yuzu_test_refuse('P0001')");
+    auto other = h.schedule_engine->create_schedule(clean);
+    REQUIRE_FALSE(other.has_value());
+    CHECK(other.error() == kScheduleCreateInsertFailedError);
+    exec_sql(h, "DROP TRIGGER yuzu_test_refuse ON schedule_engine.schedules");
+
+    // With the table gone the same clean request fails as a store failure, not a refusal.
+    drop_schedules_table(h);
+    auto failed = h.schedule_engine->create_schedule(clean);
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error() == kScheduleCreateInsertFailedError);
 }
 
 // ── Interim service-scoped-token deny (guardian-confinement-2298) ─────────
@@ -890,15 +1543,197 @@ TEST_CASE("schedule routes: a service-scoped token is denied on all 4 routes eve
 // boolean field — used to silently fall through to the "absent" default
 // (true), inverting the request and defeating the disable-always-reachable
 // kill switch (H-01). Pure function, no harness needed.
-TEST_CASE("parse_schedule_enabled: accepts real JSON booleans, not just strings",
+TEST_CASE("parse_schedule_enabled: accepts real JSON booleans and the integers 0 and 1",
           "[server][routes][schedule_routes][guardian-confinement]") {
     CHECK(schedule::parse_schedule_enabled(R"({"enabled":true})") == true);
     CHECK(schedule::parse_schedule_enabled(R"({"enabled":false})") == false); // the inversion bug
-    CHECK(schedule::parse_schedule_enabled(R"({"enabled":"true"})") == true);
+    CHECK(schedule::parse_schedule_enabled(R"({"enabled":1})") == true);
+    CHECK(schedule::parse_schedule_enabled(R"({"enabled":0})") == false); // used to ARM it
+    // The exact strings keep the kill switch reachable for clients that send text.
     CHECK(schedule::parse_schedule_enabled(R"({"enabled":"false"})") == false);
-    CHECK(schedule::parse_schedule_enabled(R"({})") == true);           // missing key -> default
-    CHECK(schedule::parse_schedule_enabled("not json") == true);        // malformed -> default
-    CHECK(schedule::parse_schedule_enabled(R"({"enabled":null})") == true); // non-bool/string -> default
+    CHECK(schedule::parse_schedule_enabled(R"({"enabled":"true"})") == true);
+    CHECK(schedule::parse_schedule_enabled(R"({})") == true);  // missing key -> default
+    CHECK(schedule::parse_schedule_enabled("") == true);       // no body -> default
+    // A whitespace-only body is blank too (like the rotate and enrollment readers), not a 400.
+    for (const char* blank : {"\n", "  ", " \t\r\n"}) {
+        INFO("blank body of " << std::string(blank).size() << " bytes");
+        CHECK(schedule::parse_schedule_enabled(blank) == true);
+    }
+    // Everything else is refused (#4644), never inferred as "arm": any other string (case variants
+    // included), other numbers, null, containers, and a truncated or non-object document.
+    for (const char* bad :
+         {R"({"enabled":"True"})", R"({"enabled":"FALSE"})", R"({"enabled":"0"})",
+          R"({"enabled":""})", R"({"enabled":null})", R"({"enabled":2})", R"({"enabled":-1})",
+          R"({"enabled":1.0})", R"({"enabled":5.5})", R"({"enabled":1e3})",
+          R"({"enabled":4294967297})", R"({"enabled":9223372036854775808})",
+          R"({"enabled":18446744073709551615})", R"({"enabled":[]})", R"({"enabled":{}})",
+          R"({"enabled":fals)", "not json", "[]", "5", "null", R"("x")"}) {
+        INFO(bad);
+        CHECK_FALSE(schedule::parse_schedule_enabled(bad).has_value());
+    }
+}
+
+// #4644: a schedule's numeric fields were read with `body.value(k, int)`, a plain static_cast, so
+// 4294967297 minutes became an EVERY-MINUTE schedule that fires unattended against the fleet, 5.5
+// became 5, and a string or null threw nlohmann's text back. Each is now a strict JSON integer in
+// its documented range, and a 400 creates nothing.
+TEST_CASE("POST /api/schedules: interval_minutes, day_of_week and day_of_month are strict "
+          "integers in range; a bad value creates nothing (#4644)",
+          "[server][routes][schedule_routes][numeric_params][rest][pg]") {
+    ScheduleRouteHarness h;
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    struct Field {
+        const char* key;
+        const char* frequency;
+        std::vector<std::string> extra_bad; ///< range violations specific to the field
+    };
+    const std::vector<Field> fields = {
+        // 35791394 = floor(INT32_MAX / 60) is the largest value the advance SQL can multiply by 60.
+        {"interval_minutes", "interval", {"0", "35791395", "2147483647", "2147483648"}},
+        {"day_of_week", "weekly", {"7", "2147483648"}},
+        {"day_of_month", "monthly", {"0", "29", "2147483648"}},
+    };
+    const std::vector<std::string> common_bad = {
+        "4294967297",           "9223372036854775808", "18446744073709551615",
+        "-1",                   "1e3",                 "5.5",
+        "\"7\"",                "\"\"",                 "null",
+        "true",                 "[]",                  "{}"};
+
+    for (const auto& f : fields) {
+        std::vector<std::string> bad = common_bad;
+        bad.insert(bad.end(), f.extra_bad.begin(), f.extra_bad.end());
+        for (const auto& v : bad) {
+            const std::string body = std::string(R"({"name":"s","definition_id":"def-1",)") +
+                                     "\"frequency_type\":\"" + f.frequency + "\",\"" + f.key +
+                                     "\":" + v + "}";
+            INFO(body);
+            auto res = h.sink.dispatch("POST", "/api/schedules", body, "application/json", headers);
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(res->body.find(f.key) != std::string::npos); // names the offending key
+            CHECK(h.schedule_engine->query_schedules().empty());
+        }
+        // A truncated body is refused too.
+        const std::string truncated = std::string(R"({"name":"s","definition_id":"def-1",)") +
+                                      "\"frequency_type\":\"" + f.frequency + "\",\"" + f.key +
+                                      "\":6";
+        auto res = h.sink.dispatch("POST", "/api/schedules", truncated, "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(h.schedule_engine->query_schedules().empty());
+    }
+    CHECK(h.audits.empty()); // every refusal is pre-store and unaudited, like the other 400s
+
+    // The documented values still create, including the boundaries.
+    const std::vector<std::string> ok_bodies = {
+        R"({"name":"a","definition_id":"d","frequency_type":"interval","interval_minutes":1})",
+        R"({"name":"b","definition_id":"d","frequency_type":"interval","interval_minutes":35791394})",
+        R"({"name":"c","definition_id":"d","frequency_type":"weekly","day_of_week":0})",
+        R"({"name":"d","definition_id":"d","frequency_type":"weekly","day_of_week":6})",
+        R"({"name":"e","definition_id":"d","frequency_type":"monthly","day_of_month":1})",
+        R"({"name":"f","definition_id":"d","frequency_type":"monthly","day_of_month":28})",
+        R"({"name":"g","definition_id":"d","frequency_type":"daily"})"};
+    for (const auto& body : ok_bodies) {
+        INFO(body);
+        auto res = h.sink.dispatch("POST", "/api/schedules", body, "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
+    auto scheds = h.schedule_engine->query_schedules();
+    CHECK(scheds.size() == ok_bodies.size());
+    for (const auto& sc : scheds) {
+        if (sc.name == "b")
+            CHECK(sc.interval_minutes == 35791394);
+        if (sc.name == "d")
+            CHECK(sc.day_of_week == 6);
+        if (sc.name == "f")
+            CHECK(sc.day_of_month == 28);
+    }
+}
+
+// #4644: `{"enabled":0}` (or any number, "no", null) used to ARM the schedule, since only the
+// exact string "false" disarmed it. A refused value now changes nothing in either direction.
+TEST_CASE("POST /api/schedules/:id/enable: enabled must be a boolean or the integer 0 or 1; a "
+          "refused value arms and changes nothing (#4644)",
+          "[server][routes][schedule_routes][numeric_params][rest][pg]") {
+    ScheduleRouteHarness h;
+    auto headers = h.session_headers_for("sched-owner", "ScheduleEnabler",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    const auto make = [&h](bool enabled) {
+        InstructionSchedule sched;
+        sched.name = "nightly-scan";
+        sched.definition_id = "def-1";
+        sched.frequency_type = "daily";
+        sched.enabled = enabled;
+        sched.created_by = "sched-owner";
+        auto created = h.schedule_engine->create_schedule(sched);
+        REQUIRE(created.has_value());
+        return *created;
+    };
+    const auto state = [&h](const std::string& id) {
+        for (const auto& sc : h.schedule_engine->query_schedules())
+            if (sc.id == id)
+                return sc.enabled;
+        FAIL("schedule vanished");
+        return false;
+    };
+
+    const std::vector<std::string> bad = {
+        R"({"enabled":"True"})", R"({"enabled":"FALSE"})", R"({"enabled":"0"})",
+        R"({"enabled":"no"})",   R"({"enabled":""})",      R"({"enabled":null})",
+        R"({"enabled":2})",      R"({"enabled":-1})",      R"({"enabled":1.0})",
+        R"({"enabled":5.5})",    R"({"enabled":1e3})",     R"({"enabled":4294967297})",
+        R"({"enabled":9223372036854775808})", R"({"enabled":18446744073709551615})",
+        R"({"enabled":[]})",     R"({"enabled":{}})",      R"({"enabled":tru)",
+        "not json",              "[]",                     "5"};
+
+    // Armed schedule must stay armed, disarmed must stay disarmed, whatever the refused value.
+    const auto armed = make(true);
+    const auto disarmed = make(false);
+    for (const auto& body : bad) {
+        INFO(body);
+        for (const auto& id : {armed, disarmed}) {
+            auto res = h.sink.dispatch("POST", "/api/schedules/" + id + "/enable", body,
+                                       "application/json", headers);
+            REQUIRE(res);
+            CHECK(res->status == 400);
+        }
+        CHECK(state(armed) == true);
+        CHECK(state(disarmed) == false);
+    }
+    CHECK(h.audits.empty()); // no enable/disable audit row for a refused request
+
+    // The accepted encodings, both directions.
+    const struct {
+        const char* body;
+        bool want;
+    } good[] = {{R"({"enabled":false})", false}, {R"({"enabled":true})", true},
+                {R"({"enabled":0})", false},     {R"({"enabled":1})", true},
+                {R"({"enabled":"false"})", false}, {R"({"enabled":"true"})", true}};
+    for (const auto& g : good) {
+        INFO(g.body);
+        auto res = h.sink.dispatch("POST", "/api/schedules/" + armed + "/enable", g.body,
+                                   "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(state(armed) == g.want);
+    }
+
+    // A whitespace-only body is blank (the bare enable action), like the rotate and enrollment
+    // readers, not a 400.
+    for (const char* blank : {"", "\n", "  "}) {
+        auto res = h.sink.dispatch("POST", "/api/schedules/" + disarmed + "/enable", blank,
+                                   "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(state(disarmed) == true);
+        (void)h.sink.dispatch("POST", "/api/schedules/" + disarmed + "/enable",
+                              R"({"enabled":false})", "application/json", headers);
+        CHECK(state(disarmed) == false);
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -920,4 +1755,280 @@ TEST_CASE("schedule_routes: wiring -- server.cpp still calls register_schedule_r
     REQUIRE(in.is_open());
     std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     CHECK(src.find("register_schedule_routes(") != std::string::npos);
+}
+
+// sg10 / UP-1: a parameters key the agent would truncate is a 400 with ONE denied row and the counter,
+// nothing is stored.
+TEST_CASE("POST /api/schedules: a parameters key with a NUL or control byte answers 400, is audited "
+          "and counted, and stores nothing (sg10)",
+          "[server][routes][schedule_routes][rest][pg][validation][sg10]") {
+    ScheduleRouteHarness h;
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute5",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+    for (const char* body :
+         {R"({"name":"s","definition_id":"def-1","frequency_type":"daily","parameters":{"targets\u0000x":"h"}})",
+          R"({"name":"s","definition_id":"def-1","frequency_type":"daily","parameters":{"a\u0007b":"h"}})"}) {
+        INFO(body);
+        h.audits.clear();
+        auto res = h.sink.dispatch("POST", "/api/schedules", body, "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].action == "schedule.create");
+        CHECK(h.audits[0].result == "denied");
+        CHECK(h.audits[0].detail == "reason=param_key_invalid");
+    }
+    CHECK(h.metrics
+              .counter("yuzu_server_dispatch_target_rejected_total",
+                       {{"route", "schedule"}, {"reason", "param_key_invalid"}})
+              .value() == 2.0);
+    CHECK(h.schedule_engine->query_schedules().empty());
+}
+
+// The persistence-layer backstop: a direct create_schedule (not through the route) refuses the same.
+TEST_CASE("ScheduleEngine::create_schedule: a parameter_values key with a NUL or control byte is refused "
+          "(sg10 backstop)",
+          "[server][schedule_routes][pg][sg10]") {
+    ScheduleRouteHarness h;
+    InstructionSchedule s;
+    s.name = "bad";
+    s.definition_id = "def-1";
+    s.frequency_type = "daily";
+    s.created_by = "tester";
+    for (const char* raw : {R"({"targets\u0000x":"h"})", R"({"a\u0007b":"h"})", R"({"k":"v\u0000w"})"}) {
+        s.parameter_values = raw;
+        auto r = h.schedule_engine->create_schedule(s);
+        CHECK_FALSE(r.has_value());
+    }
+    CHECK(h.schedule_engine->query_schedules().empty());
+}
+
+// ── A literal typed into a secret-reference field is stored nowhere (ADR-3011) ──────────────
+
+namespace {
+
+constexpr CommandCapability kScheduleSecretRow{
+    .plugin = "certificates",
+    .action = "scan",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Security",
+    .operation = authz::Operation::Read,
+    .risk_tier = authz::RiskTier::Medium,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::AdminOrApproval,
+    .param_escalation_key = "keystore_secret_ref",
+    .param_escalation_securable = "PluginSecret",
+    .secret_param = "keystore_secret_ref",
+};
+constexpr CommandCapability kScheduleOrdinaryRow{
+    .plugin = "os_info",
+    .action = "os_version",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Inventory",
+    .operation = authz::Operation::Read,
+    .risk_tier = authz::RiskTier::Low,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::None,
+};
+
+using Lookup = schedule::ScheduleDefinitionLookup;
+using Verdict = schedule::ScheduleReferenceDecision::Verdict;
+
+schedule::DefinitionLookupFn answers(Lookup result) {
+    return [result](const std::string&) { return result; };
+}
+
+constexpr const char* kScheduleLiteral = "Hunter2 Sentinel-LITERAL";
+
+std::string schedule_body_with(const std::string& parameters_json) {
+    return R"({"name":"nightly-scan","definition_id":"def-1","frequency_type":"daily","parameters":)" +
+           parameters_json + "}";
+}
+
+} // namespace
+
+TEST_CASE("decide_schedule_reference: every outcome of the decision",
+          "[server][schedule_routes][dispatch_secrets]") {
+    const std::string bad = R"({"keystore_secret_ref":"Has Space"})";
+    const std::string good = R"({"keystore_secret_ref":"it_ks"})";
+    const Lookup secret{Lookup::Result::kFound, kScheduleSecretRow};
+    const Lookup ordinary{Lookup::Result::kFound, kScheduleOrdinaryRow};
+    const Lookup uncatalogued{Lookup::Result::kFound, std::nullopt};
+    const Lookup absent{Lookup::Result::kAbsent, std::nullopt};
+    const Lookup fault{Lookup::Result::kStoreFault, std::nullopt};
+
+    SECTION("a malformed reference is refused with the dispatch's own reason") {
+        const auto d = schedule::decide_schedule_reference(bad, "def-1", answers(secret));
+        CHECK(d.verdict == Verdict::kRefused);
+        REQUIRE(d.denial);
+        CHECK(d.denial->reason == detail::DispatchDenialReason::SecretNotConfigured);
+        CHECK(d.plugin == "certificates");
+        CHECK(d.action == "scan");
+    }
+    SECTION("a well-formed reference passes") {
+        CHECK(schedule::decide_schedule_reference(good, "def-1", answers(secret)).verdict ==
+              Verdict::kAdmit);
+    }
+    SECTION("a row with no secret_param, or a pair outside the catalogue, passes whatever the "
+            "value is") {
+        CHECK(schedule::decide_schedule_reference(bad, "def-1", answers(ordinary)).verdict ==
+              Verdict::kAdmit);
+        CHECK(schedule::decide_schedule_reference(bad, "def-1", answers(uncatalogued)).verdict ==
+              Verdict::kAdmit);
+    }
+    SECTION("empty parameters pass whatever the lookup says, and the lookup is not asked") {
+        int calls = 0;
+        const schedule::DefinitionLookupFn counting = [&](const std::string&) {
+            ++calls;
+            return fault;
+        };
+        for (const char* empty : {"", "{}"})
+            CHECK(schedule::decide_schedule_reference(empty, "def-1", counting).verdict ==
+                  Verdict::kAdmit);
+        CHECK(calls == 0);
+    }
+    SECTION("an absent definition with parameters is refused, with no denial") {
+        const auto d = schedule::decide_schedule_reference(good, "def-1", answers(absent));
+        CHECK(d.verdict == Verdict::kRefused);
+        CHECK_FALSE(d.denial);
+    }
+    SECTION("a store fault, undecodable parameters and an unwired lookup are unavailable") {
+        CHECK(schedule::decide_schedule_reference(good, "def-1", answers(fault)).verdict ==
+              Verdict::kUnavailable);
+        CHECK(schedule::decide_schedule_reference("[1,2", "def-1", answers(secret)).verdict ==
+              Verdict::kUnavailable);
+        CHECK(schedule::decide_schedule_reference("[1]", "def-1", answers(secret)).verdict ==
+              Verdict::kUnavailable);
+        CHECK(schedule::decide_schedule_reference(good, "def-1", {}).verdict ==
+              Verdict::kUnavailable);
+        CHECK(schedule::decide_schedule_reference("{}", "def-1", {}).verdict ==
+              Verdict::kUnavailable);
+    }
+}
+
+TEST_CASE("POST /api/schedules: a malformed secret reference is refused 400 and stored nowhere",
+          "[server][routes][schedule_routes][dispatch_secrets][rest][pg]") {
+    ScheduleRouteHarness h;
+    h.lookup_result = {Lookup::Result::kFound, kScheduleSecretRow};
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    auto res = h.sink.dispatch(
+        "POST", "/api/schedules",
+        schedule_body_with(std::string(R"({"keystore_secret_ref":")") + kScheduleLiteral + R"("})"),
+        "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(json::parse(res->body)["reason"] == "secret_not_configured");
+    CHECK(h.schedule_engine->query_schedules().empty()); // create_schedule never ran
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "denied");
+    CHECK(h.audits[0].detail == "reason=secret_not_configured");
+    for (const auto& a : h.audits) {
+        CHECK(a.detail.find("Hunter2") == std::string::npos);
+        CHECK(a.target_id.find("Hunter2") == std::string::npos);
+    }
+}
+
+TEST_CASE("POST /api/schedules: a well-formed secret reference is stored, and the stored blob holds "
+          "the reference only",
+          "[server][routes][schedule_routes][dispatch_secrets][rest][pg]") {
+    ScheduleRouteHarness h;
+    h.lookup_result = {Lookup::Result::kFound, kScheduleSecretRow};
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    auto res = h.sink.dispatch("POST", "/api/schedules",
+                               schedule_body_with(R"({"keystore_secret_ref":"it_ks"})"),
+                               "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto scheds = h.schedule_engine->query_schedules();
+    REQUIRE(scheds.size() == 1);
+    CHECK(json::parse(scheds[0].parameter_values) == json{{"keystore_secret_ref", "it_ks"}});
+    CHECK(h.lookup_calls == 1);
+}
+
+TEST_CASE("POST /api/schedules: an absent definition is 400 with parameters and accepted without",
+          "[server][routes][schedule_routes][dispatch_secrets][rest][pg]") {
+    ScheduleRouteHarness h;
+    h.lookup_result = {Lookup::Result::kAbsent, std::nullopt};
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    auto refused = h.sink.dispatch("POST", "/api/schedules",
+                                   schedule_body_with(R"({"keystore_secret_ref":"it_ks"})"),
+                                   "application/json", headers);
+    REQUIRE(refused);
+    CHECK(refused->status == 400);
+    CHECK(json::parse(refused->body)["reason"] == "definition_unknown");
+    CHECK(h.schedule_engine->query_schedules().empty());
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "denied");
+    CHECK(h.audits[0].detail == "reason=definition_unknown");
+
+    auto accepted = h.sink.dispatch("POST", "/api/schedules", schedule_body_with("{}"),
+                                    "application/json", headers);
+    REQUIRE(accepted);
+    CHECK(accepted->status == 200);
+    CHECK(h.schedule_engine->query_schedules().size() == 1);
+}
+
+TEST_CASE("POST /api/schedules: a definition store fault is 503 and stores nothing",
+          "[server][routes][schedule_routes][dispatch_secrets][rest][pg]") {
+    ScheduleRouteHarness h;
+    h.lookup_result = {Lookup::Result::kStoreFault, std::nullopt};
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    auto res = h.sink.dispatch("POST", "/api/schedules",
+                               schedule_body_with(R"({"keystore_secret_ref":"it_ks"})"),
+                               "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(h.schedule_engine->query_schedules().empty());
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].detail == "reason=parameters_unchecked");
+}
+
+TEST_CASE("POST /api/schedules: an unwired definition lookup is 503 and stores nothing",
+          "[server][routes][schedule_routes][dispatch_secrets][rest][pg]") {
+    ScheduleRouteHarness h(/*wire_lookup=*/false);
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    auto res = h.sink.dispatch("POST", "/api/schedules",
+                               schedule_body_with(R"({"keystore_secret_ref":"it_ks"})"),
+                               "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(h.schedule_engine->query_schedules().empty());
+}
+
+// #7815: the create route resolves the caller again after its gates; when that yields nothing it
+// creates no schedule, so none exists with an empty `created_by`.
+TEST_CASE("POST /api/schedules creates nothing when the caller no longer resolves",
+          "[server][routes][schedule_routes][7815][rest][pg]") {
+    ScheduleRouteHarness h;
+    MockHarness gates_pass; // gates admit; the session look-up yields nothing
+    gates_pass.schedule_engine = h.schedule_engine.get();
+    // Wired, so the parameter check before the caller look-up admits an empty body.
+    gates_pass.lookup = [](const std::string&) {
+        return schedule::ScheduleDefinitionLookup{
+            schedule::ScheduleDefinitionLookup::Result::kAbsent, std::nullopt};
+    };
+    gates_pass.wire();
+
+    auto res = gates_pass.sink.Post(
+        "/api/schedules",
+        R"({"name":"nightly-scan","definition_id":"def-1","frequency_type":"daily"})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("unable to resolve caller identity") != std::string::npos);
+    CHECK(h.schedule_engine->query_schedules().empty());
 }

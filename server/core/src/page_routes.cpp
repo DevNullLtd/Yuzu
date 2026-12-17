@@ -1,8 +1,10 @@
 #include "page_routes.hpp"
 
 #include "agent_registry.hpp"  // real yuzu::server::detail::AgentRegistry definition
+#include "home_ui.hpp"         // sign_in_location: a signed-out page request goes to the landing page
 #include "http_route_sink.hpp"
 #include "result_sets_ui.hpp" // yuzu::server::kResultSetsPageHtml
+#include "echo_timeline_page_ui.hpp"
 
 #include <string>
 #include <string_view>
@@ -12,10 +14,12 @@ extern const char* const kDashboardIndexHtml;
 
 // Help and Instruction management pages (separate TUs).
 extern const char* const kHelpHtml;
+extern const char* const kSwaggerPageHtml;
 extern const char* const kInstructionPageHtml;
 extern const char* const kApprovalsPageHtml; // server/core/src/approvals_ui.cpp (Operate O1)
 extern const char* const kExecutionsPageHtml; // server/core/src/executions_ui.cpp (Operate O1)
-extern const char* const kTarPageHtml;
+extern const char* const kWorkflowsPageHtml; // server/core/src/workflows_ui.cpp (Operate WF-A)
+extern const char* const kEchoPageHtml;
 extern const char* const kVizFleetPageHtml; // server/core/src/viz_page_ui.cpp (PR 5)
 extern const char* const kVizHostPageHtml;  // server/core/src/viz_host_page_ui.cpp (PR 9-pre)
 
@@ -34,6 +38,13 @@ extern const std::string
     kYuzuVizJs; // server/core/src/yuzu_viz_js_bundle.cpp (PR 5 fleet renderer module)
 extern const std::string kYuzuVizHostJs; // server/core/src/yuzu_viz_host_js_bundle.cpp (PR 9-pre)
 extern const std::string kYuzuOperateJs; // server/core/src/yuzu_operate_js_bundle.cpp (Operate O1)
+extern const std::string kYuzuDialogJs;  // server/core/src/yuzu_dialog_js_bundle.cpp (shared dialog)
+extern const std::string kYuzuOperateExtrasJs; // server/core/static/yuzu-operate-extras.js
+extern const std::string kYuzuEchoTimelineJs; // yuzu_echo_timeline_js_bundle.cpp (hidden timeline page)
+extern const std::string kYuzuEstateJs;  // server/core/src/yuzu_estate_js_bundle.cpp (containment controls)
+extern const std::string kYuzuDeviceDataJs; // yuzu_device_data_js_bundle.cpp (Hardware record controls)
+extern const std::string kYuzuSystemJs;      // yuzu_system_js_bundle.cpp (System pages write helper)
+extern const std::string kYuzuDeveloperJs;   // yuzu_developer_js_bundle.cpp (Developer load generator)
 extern const std::string kCytoscapeJs;   // Cytoscape.js 3.33.3 ESM (MIT)
 // server/core/vendor/ibm-plex/*.woff2 (SIL OFL)
 extern const std::string_view kIbmPlexSans400Woff2;
@@ -133,12 +144,44 @@ void register_page_routes(HttpRouteSink& sink, Deps deps) {
         res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
         res.set_content(yuzu::server::kYuzuVizHostJs, "application/javascript; charset=utf-8");
     });
-    // Operate O1: the Executions / Approvals page controller. It is coupled to the fragment
-    // markup the same release serves, so it is never cached (a 24 h cache would skew a page
-    // against its fragment after an upgrade).
+    // Operate O1/WF-A: the Executions / Approvals / Workflows page controller. It is coupled to
+    // the fragment markup the same release serves, so it is never cached (a 24 h cache would
+    // skew a page against its fragment after an upgrade).
     sink.Get("/static/yuzu-operate.js", [](const httplib::Request&, httplib::Response& res) {
         res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
         res.set_content(yuzu::server::kYuzuOperateJs, "application/javascript; charset=utf-8");
+    });
+    // Shared modal dialog + request helper, loaded before the page controller that uses it.
+    // Same no-cache treatment as yuzu-operate.js: page markup and module move together.
+    sink.Get("/static/yuzu-dialog.js", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
+        res.set_content(yuzu::server::kYuzuDialogJs, "application/javascript; charset=utf-8");
+    });
+    // Operate extras page controllers (Instructions, Dashboard, Result sets). Our own code, so
+    // it revalidates like the other operate scripts.
+    sink.Get("/static/yuzu-operate-extras.js", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
+        res.set_content(yuzu::server::kYuzuOperateExtrasJs, "application/javascript; charset=utf-8");
+    });
+    sink.Get("/static/yuzu-estate.js", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
+        res.set_content(yuzu::server::kYuzuEstateJs, "application/javascript; charset=utf-8");
+    });
+
+    // Hardware record tag / property controls; moves with the lens markup, so never cached.
+    sink.Get("/static/yuzu-device-data.js", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
+        res.set_content(yuzu::server::kYuzuDeviceDataJs, "application/javascript; charset=utf-8");
+    });
+    // System pages: the shared write helper and the page controllers. Each moves
+    // with the panel markup they bind, so neither is cached.
+    sink.Get("/static/yuzu-system.js", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
+        res.set_content(yuzu::server::kYuzuSystemJs, "application/javascript; charset=utf-8");
+    });
+    sink.Get("/static/yuzu-developer.js", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
+        res.set_content(yuzu::server::kYuzuDeveloperJs, "application/javascript; charset=utf-8");
     });
     sink.Get("/static/cytoscape.min.js", [](const httplib::Request&,
                                             httplib::Response& res) {
@@ -261,20 +304,67 @@ void register_page_routes(HttpRouteSink& sink, Deps deps) {
         res.set_content(kHelpHtml, "text/html; charset=utf-8");
     });
 
-    // -- TAR dashboard page (Phase 15.A — issue #547) --------------------
+    // -- API reference (/swagger) ----------------------------------------
+    // Renders GET /api/v1/openapi.json?guides=true in the browser. No store, no audit (the
+    // spec route itself is unaudited). The page carries the same Infrastructure:Read gate as
+    // that route and shows no more than it returns, so a denied operator gets the 403 here
+    // rather than a shell whose only fetch would fail. No nav entry. The signed-out redirect
+    // below is home_ui::sign_in_location, the same one the pre-routing gate and the other
+    // pages registered in this file use; with no nav entry it resolves to plain /home. Pages
+    // registered in other files (device, DEX, network, access tokens, compliance) redirect to
+    // a literal /login instead, which forwards to the same landing page.
+    sink.Get("/swagger", [deps](const httplib::Request& req, httplib::Response& res) {
+        auto session = deps.auth_fn(req, res);
+        if (!session) {
+            res.set_redirect(home_ui::sign_in_location(req.path));
+            return;
+        }
+        if (!deps.perm_fn(req, res, "Infrastructure", "Read"))
+            return;
+        res.set_content(kSwaggerPageHtml, "text/html; charset=utf-8");
+    });
+
+    // -- Echo dashboard page (Phase 15.A — issue #547) --------------------
     // Auth required because the page makes HTMX calls to retention-paused
     // and (later) SQL fragment endpoints that themselves require auth +
     // RBAC; loading the page unauthenticated would just produce a blank
     // shell that immediately redirects on first fragment request. Mirror
     // the /instructions pattern.
-    sink.Get("/tar", [deps](const httplib::Request& req, httplib::Response& res) {
+    sink.Get("/echo", [deps](const httplib::Request& req, httplib::Response& res) {
         auto session = deps.auth_fn(req, res);
         if (!session) {
-            res.set_redirect("/login");
+            res.set_redirect(home_ui::sign_in_location(req.path));
             return;
         }
-        res.set_content(kTarPageHtml, "text/html; charset=utf-8");
+        res.set_content(kEchoPageHtml, "text/html; charset=utf-8");
     });
+
+    // -- Echo timeline page (hidden): not registered at all while the flag is off. --
+    if (deps.echo_timeline_ui) {
+        sink.Get("/echo/timeline", [deps](const httplib::Request& req, httplib::Response& res) {
+            auto session = deps.auth_fn(req, res);
+            if (!session) {
+                // /echo/timeline is not in the nav, so ask for its family screen by route: the
+                // landing page then says "Sign in to open Echo".
+                res.set_redirect(home_ui::sign_in_location("/echo"));
+                return;
+            }
+            res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
+            const std::string id = req.get_param_value("id");
+            if (id.empty()) {
+                res.status = 400;
+                res.set_content("missing id", "text/plain; charset=utf-8");
+                return;
+            }
+            res.set_content(render_echo_timeline_page(id, req.get_param_value("at")),
+                            "text/html; charset=utf-8");
+        });
+        // Moves with the page markup, so never cached.
+        sink.Get("/static/yuzu-echo-timeline.js", [](const httplib::Request&, httplib::Response& res) {
+            res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
+            res.set_content(yuzu::server::kYuzuEchoTimelineJs, "application/javascript; charset=utf-8");
+        });
+    }
 
     // ── Result Sets (scope walking — capability §30) ─────────────────
     // Page shell + HTML fragment routes. Per-operator, owner-scoped: every
@@ -284,14 +374,14 @@ void register_page_routes(HttpRouteSink& sink, Deps deps) {
              [deps](const httplib::Request& req, httplib::Response& res) {
                  auto session = deps.auth_fn(req, res);
                  if (!session) {
-                     res.set_redirect("/login");
+                     res.set_redirect(home_ui::sign_in_location(req.path));
                      return;
                  }
                  res.set_content(kResultSetsPageHtml, "text/html; charset=utf-8");
              });
 
     // PR 5 of feat/viz-engine: Fleet visualization page. Auth-gated
-    // (same posture as /tar) but the per-request RBAC check happens
+    // (same posture as /echo) but the per-request RBAC check happens
     // inside VizRoutes when the page's JS hits /api/v1/viz/fleet/topology.
     // The page itself is just the renderer scaffold + nav chrome -- no
     // per-machine data is rendered server-side; the JSON fetch on the
@@ -315,7 +405,7 @@ void register_page_routes(HttpRouteSink& sink, Deps deps) {
     sink.Get("/viz/fleet", [deps](const httplib::Request& req, httplib::Response& res) {
         auto session = deps.auth_fn(req, res);
         if (!session) {
-            res.set_redirect("/login");
+            res.set_redirect(home_ui::sign_in_location(req.path));
             return;
         }
         // Gate 7 sec-L1 / cons-N1 — honour the kill switch on the page
@@ -349,7 +439,7 @@ void register_page_routes(HttpRouteSink& sink, Deps deps) {
         R"(/viz/host/([^/]+))", [deps](const httplib::Request& req, httplib::Response& res) {
             auto session = deps.auth_fn(req, res);
             if (!session) {
-                res.set_redirect("/login");
+                res.set_redirect(home_ui::sign_in_location(req.path));
                 return;
             }
             // Gate 7 sec-L1 / cons-N1 — kill switch on the host
@@ -387,7 +477,7 @@ void register_page_routes(HttpRouteSink& sink, Deps deps) {
              [deps](const httplib::Request& req, httplib::Response& res) {
                  auto session = deps.auth_fn(req, res);
                  if (!session) {
-                     res.set_redirect("/login");
+                     res.set_redirect(home_ui::sign_in_location(req.path));
                      return;
                  }
                  res.set_content(kInstructionPageHtml, "text/html; charset=utf-8");
@@ -397,7 +487,7 @@ void register_page_routes(HttpRouteSink& sink, Deps deps) {
     sink.Get("/approvals", [deps](const httplib::Request& req, httplib::Response& res) {
         auto session = deps.auth_fn(req, res);
         if (!session) {
-            res.set_redirect("/login");
+            res.set_redirect(home_ui::sign_in_location(req.path));
             return;
         }
         res.set_content(kApprovalsPageHtml, "text/html; charset=utf-8");
@@ -407,10 +497,20 @@ void register_page_routes(HttpRouteSink& sink, Deps deps) {
     sink.Get("/executions", [deps](const httplib::Request& req, httplib::Response& res) {
         auto session = deps.auth_fn(req, res);
         if (!session) {
-            res.set_redirect("/login");
+            res.set_redirect(home_ui::sign_in_location(req.path));
             return;
         }
         res.set_content(kExecutionsPageHtml, "text/html; charset=utf-8");
+    });
+
+    // -- Workflows page (Operate WF-A; the third child of Instructions in the shell) -------
+    sink.Get("/workflows", [deps](const httplib::Request& req, httplib::Response& res) {
+        auto session = deps.auth_fn(req, res);
+        if (!session) {
+            res.set_redirect(home_ui::sign_in_location(req.path));
+            return;
+        }
+        res.set_content(kWorkflowsPageHtml, "text/html; charset=utf-8");
     });
 }
 

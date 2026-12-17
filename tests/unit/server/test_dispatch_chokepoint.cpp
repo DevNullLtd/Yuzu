@@ -33,6 +33,7 @@
 
 #include "agent_registry.hpp"
 #include "capability_decls/core_dispatch_capabilities.hpp"
+#include "capability_decls/plugin_action_catalogue_file_search.hpp"
 #include "command_capability.hpp"
 #include "command_capability_parsers.hpp"
 #include "dispatch_caller.hpp"
@@ -45,7 +46,11 @@
 #include "agent.pb.h"
 
 #include <array>
+#include <chrono>
+#include <cstdint>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -127,7 +132,7 @@ TEST_CASE("ClassifiedCommand: only the test-only door can mint one outside Serve
     // has a real, linkable path to construct one.
     agent_pb::CommandRequest cmd;
     cmd.set_command_id("door-test");
-    cmd.set_plugin("tar");
+    cmd.set_plugin("echo");
     cmd.set_action("fleet_snapshot");
     cmd.set_dispatch_tag(
         encode_dispatch_tag(DispatchClass::ReadOnly, Mutability::None, std::string(32, 'a')));
@@ -197,7 +202,7 @@ inline constexpr std::array<CommandCapability, 4> kOperatorFixture{{
         .execute_gate = ExecuteGate::None,
     },
     {
-        .plugin = "tar",
+        .plugin = "echo",
         .action = "query",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -272,7 +277,7 @@ TEST_CASE("classify_and_authorize_dispatch: an ambiguous plugin.action is reject
     // per plugin.action, not a registry-wide poison (mirrors
     // test_command_capability.cpp's own equivalent assertion on `classify`
     // itself, one layer down).
-    auto other = classify_and_authorize_dispatch(registry, caller, "tar", "query", always_allow);
+    auto other = classify_and_authorize_dispatch(registry, caller, "echo", "query", always_allow);
     REQUIRE(other.has_value());
 }
 
@@ -389,10 +394,10 @@ TEST_CASE("classify_and_authorize_dispatch: a non-authorized operator principal 
     }
 
     SECTION("schedule-shaped: a scheduled bundle firing under its creating operator's recovered "
-            "principal, dispatching tar.query") {
+            "principal, dispatching echo.query") {
         DispatchCaller caller{.principal = "carol", .principal_role = "operator"};
         auto result =
-            classify_and_authorize_dispatch(registry, caller, "tar", "query", always_deny);
+            classify_and_authorize_dispatch(registry, caller, "echo", "query", always_deny);
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error().reason == DispatchDenialReason::Forbidden);
         CHECK(result.error().securable == "Infrastructure");
@@ -438,7 +443,7 @@ inline constexpr std::array<CommandCapability, 3> kGateFixture{{
         .execute_gate = ExecuteGate::AlwaysApproval,
     },
     {
-        .plugin = "tar",
+        .plugin = "echo",
         .action = "sql",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -544,7 +549,7 @@ TEST_CASE("classify_and_authorize_dispatch: ExecuteGate::None never gates, regar
           "[server][dispatch][chokepoint][1398]") {
     CommandCapabilityRegistry registry{std::span<const CommandCapability>(kGateFixture)};
     DispatchCaller caller{.principal = "alice", .principal_is_admin = false};
-    auto result = classify_and_authorize_dispatch(registry, caller, "tar", "sql", always_allow);
+    auto result = classify_and_authorize_dispatch(registry, caller, "echo", "sql", always_allow);
     REQUIRE(result.has_value());
 }
 
@@ -605,10 +610,10 @@ TEST_CASE("classify_and_authorize_dispatch: the three system dispatches succeed 
         std::span<const CommandCapability>(capdecls::core_dispatch_capabilities())};
     const DispatchCaller system_caller{.system = true};
 
-    SECTION("tar.fleet_snapshot") {
+    SECTION("echo.fleet_snapshot") {
         // has_permission ALWAYS DENIES — proves success is the STRUCTURAL
         // system-arm rule, not an accidental RBAC pass.
-        auto result = classify_and_authorize_dispatch(registry, system_caller, "tar",
+        auto result = classify_and_authorize_dispatch(registry, system_caller, "echo",
                                                        "fleet_snapshot", always_deny);
         REQUIRE(result.has_value());
         CHECK(result->securable == "Response");
@@ -642,11 +647,11 @@ TEST_CASE("classify_and_authorize_dispatch: the three system dispatches are deni
         std::span<const CommandCapability>(capdecls::core_dispatch_capabilities())};
     const DispatchCaller operator_caller{.principal = "alice", .system = false};
 
-    SECTION("tar.fleet_snapshot") {
+    SECTION("echo.fleet_snapshot") {
         // has_permission ALWAYS ALLOWS — proves the denial is the
         // system_reserved rule, not a missing RBAC grant an operator could
         // otherwise be given.
-        auto result = classify_and_authorize_dispatch(registry, operator_caller, "tar",
+        auto result = classify_and_authorize_dispatch(registry, operator_caller, "echo",
                                                        "fleet_snapshot", always_allow);
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error().reason == DispatchDenialReason::Forbidden);
@@ -676,7 +681,7 @@ TEST_CASE("compute_dispatch_tag: decodes to the classification supplied, and its
           "matches compute_plan_hash over the same inputs",
           "[server][dispatch][chokepoint]") {
     constexpr CommandCapability cap{
-        .plugin = "tar",
+        .plugin = "echo",
         .action = "fleet_snapshot",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -687,25 +692,25 @@ TEST_CASE("compute_dispatch_tag: decodes to the classification supplied, and its
     };
     const std::map<std::string, std::string> params{{"a", "1"}, {"b", "2"}};
 
-    auto tag = compute_dispatch_tag(cap, "tar", "fleet_snapshot", params, "ids", "exec-1");
+    auto tag = compute_dispatch_tag(cap, "echo", "fleet_snapshot", params, "ids", "exec-1");
 
     auto decoded = decode_dispatch_tag(tag);
     REQUIRE(decoded.has_value());
     CHECK(decoded->dispatch_class == DispatchClass::ReadOnly);
     CHECK(decoded->mutability == Mutability::None);
     CHECK(decoded->plan_hash ==
-          compute_plan_hash("tar", "fleet_snapshot", params, "ids", "exec-1"));
+          compute_plan_hash("echo", "fleet_snapshot", params, "ids", "exec-1"));
 
     // Two dispatches differing ONLY in how targets were selected (target_arm)
     // mint distinct plan identities — the property build_classified_command
     // relies on `target_arm` for (spec item 1).
     auto tag_other_arm =
-        compute_dispatch_tag(cap, "tar", "fleet_snapshot", params, "scope", "exec-1");
+        compute_dispatch_tag(cap, "echo", "fleet_snapshot", params, "scope", "exec-1");
     CHECK(tag_other_arm != tag);
 
     // Likewise for execution_id.
     auto tag_other_exec =
-        compute_dispatch_tag(cap, "tar", "fleet_snapshot", params, "ids", "exec-2");
+        compute_dispatch_tag(cap, "echo", "fleet_snapshot", params, "ids", "exec-2");
     CHECK(tag_other_exec != tag);
 }
 
@@ -723,8 +728,8 @@ TEST_CASE("compute_dispatch_tag: decodes to the classification supplied, and its
 
 namespace {
 
-constexpr CommandCapability kTarPurgeCap{
-    .plugin = "tar",
+constexpr CommandCapability kEchoPurgeCap{
+    .plugin = "echo",
     .action = "purge_source",
     .dispatch_class = DispatchClass::Mutating,
     .mutability = Mutability::Reversible,
@@ -742,7 +747,7 @@ TEST_CASE("finalize_classified_command: the per-action kill switch refuses AFTER
     yuzu::server::detail::KillSwitchFn switch_off =
         [](std::string_view, std::string_view) { return std::nullopt; };
 
-    auto result = finalize_classified_command(kTarPurgeCap, switch_off, "tar", "purge_source",
+    auto result = finalize_classified_command(kEchoPurgeCap, switch_off, "echo", "purge_source",
                                                "cmd-1", {}, {}, 0, 0, {}, {});
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().reason == DispatchDenialReason::KillSwitched);
@@ -757,17 +762,17 @@ TEST_CASE("finalize_classified_command: the kill switch is consulted on the CLAS
           "not the caller's raw spelling",
           "[server][dispatch][chokepoint]") {
     // A callback that only recognizes the canonical spelling — if
-    // finalize_classified_command consulted the caller's raw "TAR"/"PURGE_SOURCE"
+    // finalize_classified_command consulted the caller's raw "Echo"/"PURGE_SOURCE"
     // instead of cap.plugin/cap.action, this would (wrongly) refuse.
     yuzu::server::detail::KillSwitchFn canonical_only =
         [](std::string_view plugin,
            std::string_view action) -> std::optional<std::unordered_set<std::string>> {
-        if (plugin == "tar" && action == "purge_source")
+        if (plugin == "echo" && action == "purge_source")
             return std::unordered_set<std::string>{};
         return std::nullopt;
     };
 
-    auto result = finalize_classified_command(kTarPurgeCap, canonical_only, "TAR", "PURGE_SOURCE",
+    auto result = finalize_classified_command(kEchoPurgeCap, canonical_only, "Echo", "PURGE_SOURCE",
                                                "cmd-2", {}, {}, 0, 0, {}, {});
     REQUIRE(result.has_value());
 }
@@ -777,7 +782,7 @@ TEST_CASE("finalize_classified_command: an unwired kill-switch callback is legac
           "[server][dispatch][chokepoint]") {
     yuzu::server::detail::KillSwitchFn unwired; // empty — no store wired
 
-    auto result = finalize_classified_command(kTarPurgeCap, unwired, "tar", "purge_source", "cmd-3",
+    auto result = finalize_classified_command(kEchoPurgeCap, unwired, "echo", "purge_source", "cmd-3",
                                                {}, {}, 0, 0, {}, {});
     REQUIRE(result.has_value());
     CHECK(result->kill_switched_os().empty());
@@ -791,7 +796,7 @@ TEST_CASE("finalize_classified_command: a per-OS switch OFF is carried on the cl
         return std::unordered_set<std::string>{"windows"};
     };
 
-    auto result = finalize_classified_command(kTarPurgeCap, per_os, "tar", "purge_source", "cmd-os",
+    auto result = finalize_classified_command(kEchoPurgeCap, per_os, "echo", "purge_source", "cmd-os",
                                                {}, {}, 0, 0, {}, {});
     REQUIRE(result.has_value());
     CHECK(result->kill_switched_os() == std::unordered_set<std::string>{"windows"});
@@ -806,12 +811,12 @@ TEST_CASE("finalize_classified_command: BR-009 — the wire command carries the 
         };
 
     // Caller dispatched with a differently-cased spelling — classify() is
-    // case-insensitive so this would have been authorized against kTarPurgeCap,
+    // case-insensitive so this would have been authorized against kEchoPurgeCap,
     // but the agent matches the wire fields case-SENSITIVELY.
-    auto result = finalize_classified_command(kTarPurgeCap, switch_on, "TAR", "Purge_Source",
+    auto result = finalize_classified_command(kEchoPurgeCap, switch_on, "Echo", "Purge_Source",
                                                "cmd-4", {}, {}, 0, 0, {}, {});
     REQUIRE(result.has_value());
-    CHECK(result->wire().plugin() == "tar");
+    CHECK(result->wire().plugin() == "echo");
     CHECK(result->wire().action() == "purge_source");
     CHECK(result->wire().command_id() == "cmd-4");
 }
@@ -827,7 +832,7 @@ TEST_CASE("finalize_classified_command: parameters, payload, stagger and delay r
     const std::unordered_map<std::string, std::string> params{{"path", "/var/log"}};
 
     auto result =
-        finalize_classified_command(kTarPurgeCap, switch_on, "TAR", "purge_source", "cmd-5",
+        finalize_classified_command(kEchoPurgeCap, switch_on, "Echo", "purge_source", "cmd-5",
                                     params, "payload-bytes", 5, 10, "ids", "exec-9");
     REQUIRE(result.has_value());
     CHECK(result->wire().parameters().at("path") == "/var/log");
@@ -838,11 +843,74 @@ TEST_CASE("finalize_classified_command: parameters, payload, stagger and delay r
     const std::map<std::string, std::string> ordered_params{{"path", "/var/log"}};
     auto decoded = decode_dispatch_tag(result->wire().dispatch_tag());
     REQUIRE(decoded.has_value());
-    // Composed over "TAR" (the raw caller spelling this test passed), the
+    // Composed over "Echo" (the raw caller spelling this test passed), the
     // SAME asymmetry build_classified_command has always had: the wire
     // fields are canonicalized, the plan-hash inputs are not.
     CHECK(decoded->plan_hash ==
-          compute_plan_hash("TAR", "purge_source", ordered_params, "ids", "exec-9"));
+          compute_plan_hash("Echo", "purge_source", ordered_params, "ids", "exec-9"));
+}
+
+namespace {
+
+const std::string kBindingA(64, 'a');
+const std::string kBindingB(64, 'b');
+const yuzu::server::detail::KillSwitchFn kSwitchOn = [](std::string_view, std::string_view) {
+    return std::optional<std::unordered_set<std::string>>{std::unordered_set<std::string>{}};
+};
+
+} // namespace
+
+TEST_CASE("finalize_classified_command: a covered row carries the server's approval binding and "
+          "never a caller-typed one",
+          "[server][dispatch][chokepoint][approval_binding]") {
+    const auto& row = capdecls::detail::kPluginActionCatalogueFileSearch[0];
+    const std::unordered_map<std::string, std::string> typed{{"root", "/data"},
+                                                             {"approval_binding", "attacker"}};
+
+    auto bound = finalize_classified_command(row, kSwitchOn, "file_search", "search", "cmd-b1",
+                                             typed, {}, 0, 0, {}, {}, {}, kBindingA);
+    REQUIRE(bound.has_value());
+    CHECK(bound->wire().parameters().at("approval_binding") == kBindingA);
+    CHECK(bound->wire().parameters().at("root") == "/data");
+
+    // No binding from the caller derivation: the typed value is still erased, and none is set.
+    auto unbound = finalize_classified_command(row, kSwitchOn, "file_search", "search", "cmd-b2",
+                                               typed, {}, 0, 0, {}, {});
+    REQUIRE(unbound.has_value());
+    CHECK(unbound->wire().parameters().count("approval_binding") == 0);
+    CHECK(unbound->wire().parameters().at("root") == "/data");
+}
+
+TEST_CASE("finalize_classified_command: an uncovered row reaches the wire byte for byte and "
+          "ignores a binding",
+          "[server][dispatch][chokepoint][approval_binding]") {
+    const std::unordered_map<std::string, std::string> params{{"approval_binding", "typed"},
+                                                              {"path", "/var/log"}};
+    auto result = finalize_classified_command(kEchoPurgeCap, kSwitchOn, "echo", "purge_source",
+                                              "cmd-b3", params, {}, 0, 0, {}, {}, {}, kBindingA);
+    REQUIRE(result.has_value());
+    CHECK(result->wire().parameters().size() == 2);
+    CHECK(result->wire().parameters().at("approval_binding") == "typed");
+    CHECK(result->wire().parameters().at("path") == "/var/log");
+}
+
+TEST_CASE("finalize_classified_command: the dispatch tag is computed over the bound parameters",
+          "[server][dispatch][chokepoint][approval_binding]") {
+    const auto& row = capdecls::detail::kPluginActionCatalogueFileSearch[0];
+    const std::unordered_map<std::string, std::string> params{{"root", "/data"}};
+    auto a = finalize_classified_command(row, kSwitchOn, "file_search", "search", "cmd-b4", params,
+                                         {}, 0, 0, {}, {}, {}, kBindingA);
+    auto b = finalize_classified_command(row, kSwitchOn, "file_search", "search", "cmd-b5", params,
+                                         {}, 0, 0, {}, {}, {}, kBindingB);
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    CHECK(a->wire().dispatch_tag() != b->wire().dispatch_tag());
+
+    const std::map<std::string, std::string> ordered{{"approval_binding", kBindingA},
+                                                     {"root", "/data"}};
+    auto decoded = decode_dispatch_tag(a->wire().dispatch_tag());
+    REQUIRE(decoded.has_value());
+    CHECK(decoded->plan_hash == compute_plan_hash("file_search", "search", ordered, {}, {}));
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -862,7 +930,7 @@ agent_pb::AgentInfo make_agent_info(const std::string& id) {
 agent_pb::CommandRequest make_well_formed_cmd(const std::string& command_id) {
     agent_pb::CommandRequest cmd;
     cmd.set_command_id(command_id);
-    cmd.set_plugin("tar");
+    cmd.set_plugin("echo");
     cmd.set_action("fleet_snapshot");
     cmd.set_dispatch_tag(
         encode_dispatch_tag(DispatchClass::ReadOnly, Mutability::None, std::string(32, 'a')));
@@ -881,7 +949,7 @@ TEST_CASE("AgentRegistry::send_to: the defensive tag check rejects an empty/malf
 
     agent_pb::CommandRequest cmd;
     cmd.set_command_id("bad-tag-cmd");
-    cmd.set_plugin("tar");
+    cmd.set_plugin("echo");
     cmd.set_action("fleet_snapshot");
     // dispatch_tag left unset — decode_dispatch_tag("") fails (empty hash field).
     auto classified = ClassifiedCommandTestAccess::make(cmd);
@@ -906,7 +974,7 @@ TEST_CASE("AgentRegistry::send_to_all: the defensive tag check is evaluated once
 
     agent_pb::CommandRequest cmd;
     cmd.set_command_id("bad-tag-broadcast");
-    cmd.set_plugin("tar");
+    cmd.set_plugin("echo");
     cmd.set_action("fleet_snapshot");
     auto classified = ClassifiedCommandTestAccess::make(cmd);
 
@@ -1129,4 +1197,209 @@ TEST_CASE("AgentRegistry: clear_gateway_wire_capabilities drops the advertised s
     registry.clear_gateway_wire_capabilities("dev-A");
 
     CHECK_FALSE(registry.gateway_has_wire_capability("dev-A", "cap_a"));
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-3011 — a secret-bearing command is sent ONLY to a direct stream that proved the agent.
+// Gateway-routed targets, the directory route and an unbound direct stream are refused, counted
+// and never written; a command with no secrets is unchanged on every path.
+// ═════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+/// A direct stream that records what is written to it.
+class RecordingStream final : public AgentCommandStream {
+public:
+    void SendInitialMetadata() override {}
+    bool NextMessageSize(std::uint32_t*) override { return false; }
+    bool Read(agent_pb::CommandResponse*) override { return false; }
+    bool Write(const agent_pb::CommandRequest& msg, grpc::WriteOptions) override {
+        ++writes;
+        last = msg;
+        return true;
+    }
+    int writes = 0;
+    agent_pb::CommandRequest last;
+};
+
+agent_pb::CommandRequest make_secret_cmd(const std::string& command_id) {
+    auto cmd = make_well_formed_cmd(command_id);
+    auto* s = cmd.add_secrets();
+    s->set_key("it_a");
+    s->set_value("the-secret-value");
+    return cmd;
+}
+
+double refused(yuzu::MetricsRegistry& m, const char* reason) {
+    return m.counter("yuzu_server_secret_delivery_refused_total", {{"reason", reason}}).value();
+}
+
+} // namespace
+
+TEST_CASE("secret delivery: a gateway-routed session is refused, counted gateway_route, and nothing "
+          "is queued, even when the gateway advertised the tag capability",
+          "[server][dispatch][chokepoint][dispatch_secrets]") {
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    (void)registry.register_agent(make_agent_info("dev-gw"));
+    REQUIRE(registry.set_gateway_route("dev-gw", /*session_id=*/{}, "gw-node-1",
+                                       {std::string(kGatewayWireCapabilityDispatchTagV1)}));
+
+    auto classified = ClassifiedCommandTestAccess::make(make_secret_cmd("secret-gw"));
+    CHECK_FALSE(registry.send_to("dev-gw", classified));
+    CHECK(registry.drain_gateway_pending().empty());
+    CHECK(refused(metrics, "gateway_route") == 1);
+    CHECK(refused(metrics, "unbound_stream") == 0);
+    // GOV-B4: the refusal is tallied on the command, for the dispatch site's ONE audit row.
+    CHECK(classified.secret_refusals() == 1);
+
+    // A command without secrets still goes through the same session.
+    auto plain = ClassifiedCommandTestAccess::make(make_well_formed_cmd("plain-gw"));
+    CHECK(registry.send_to("dev-gw", plain));
+    CHECK(registry.drain_gateway_pending().size() == 1);
+    CHECK(refused(metrics, "gateway_route") == 1);
+    CHECK(plain.secret_refusals() == 0);
+    // A copy shares the tally (the sinks copy the command): the refusal counted through it shows.
+    const auto copy = classified;
+    CHECK_FALSE(registry.send_to("dev-gw", copy));
+    CHECK(classified.secret_refusals() == 2);
+    CHECK(copy.secret_refusals() == 2);
+}
+
+TEST_CASE("secret delivery: send_via_directory refuses with no local session and with a session that "
+          "has no stream and no gateway, queueing nothing (class 17)",
+          "[server][dispatch][chokepoint][dispatch_secrets]") {
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+
+    auto classified = ClassifiedCommandTestAccess::make(make_secret_cmd("secret-dir"));
+    // No local session: the directory route to another replica.
+    CHECK_FALSE(registry.send_via_directory("nobody", classified, "cluster-a"));
+    CHECK(registry.drain_gateway_pending().empty());
+    CHECK(refused(metrics, "gateway_route") == 1);
+    CHECK(classified.secret_refusals() == 1);
+
+    // A local session with no stream and no gateway: the fall-through queue.
+    (void)registry.register_agent(make_agent_info("dev-local"));
+    CHECK_FALSE(registry.send_via_directory("dev-local", classified, "cluster-a"));
+    CHECK(registry.drain_gateway_pending().empty());
+    CHECK(refused(metrics, "gateway_route") == 2);
+    CHECK(classified.secret_refusals() == 2); // both directory-route queue sites tally
+
+    // Unchanged for a command with no secrets: both still queue.
+    auto plain = ClassifiedCommandTestAccess::make(make_well_formed_cmd("plain-dir"));
+    CHECK(registry.send_via_directory("nobody", plain, "cluster-a"));
+    CHECK(registry.send_via_directory("dev-local", plain, "cluster-a"));
+    CHECK(registry.drain_gateway_pending().size() == 2);
+    CHECK(refused(metrics, "gateway_route") == 2);
+}
+
+TEST_CASE("secret delivery: a direct stream attached without the identity flag is refused before any "
+          "Write, and a plain command still reaches it (R1)",
+          "[server][dispatch][chokepoint][dispatch_secrets]") {
+    using namespace std::chrono_literals;
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics, 0ms);
+    (void)registry.register_agent(make_agent_info("dev-direct"));
+    RecordingStream stream;
+    // set_stream's default is unbound: every existing caller stays fail-closed.
+    auto session = registry.set_stream("dev-direct", &stream);
+    REQUIRE(session);
+
+    auto secret = ClassifiedCommandTestAccess::make(make_secret_cmd("secret-unbound"));
+    CHECK_FALSE(registry.send_to("dev-direct", secret));
+    CHECK(stream.writes == 0);
+    CHECK(refused(metrics, "unbound_stream") == 1);
+    CHECK(refused(metrics, "gateway_route") == 0);
+    CHECK(secret.secret_refusals() == 1);
+
+    // The broadcast path judges each recipient the same way.
+    CHECK(registry.send_to_all(secret) == 0);
+    CHECK(stream.writes == 0);
+    CHECK(refused(metrics, "unbound_stream") == 2);
+    CHECK(secret.secret_refusals() == 2);
+
+    auto plain = ClassifiedCommandTestAccess::make(make_well_formed_cmd("plain-unbound"));
+    CHECK(registry.send_to("dev-direct", plain));
+    CHECK(stream.writes == 1);
+    CHECK(stream.last.secrets_size() == 0);
+    CHECK(refused(metrics, "unbound_stream") == 2);
+    CHECK(plain.secret_refusals() == 0); // a command with no secret never tallies
+    registry.detach_stream(session, &stream);
+}
+
+TEST_CASE("secret delivery: an identity-bound direct stream receives the command with its secrets",
+          "[server][dispatch][chokepoint][dispatch_secrets]") {
+    using namespace std::chrono_literals;
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics, 0ms);
+    (void)registry.register_agent(make_agent_info("dev-direct"));
+    RecordingStream stream;
+    auto session = registry.set_stream("dev-direct", &stream, nullptr, {}, {}, /*identity_bound=*/true);
+    REQUIRE(session);
+
+    auto secret = ClassifiedCommandTestAccess::make(make_secret_cmd("secret-bound"));
+    CHECK(registry.send_to("dev-direct", secret));
+    REQUIRE(stream.writes == 1);
+    REQUIRE(stream.last.secrets_size() == 1);
+    CHECK(stream.last.secrets(0).key() == "it_a");
+    CHECK(stream.last.secrets(0).value() == "the-secret-value");
+    CHECK(refused(metrics, "unbound_stream") == 0);
+    registry.detach_stream(session, &stream);
+}
+
+TEST_CASE("secret delivery: the flag follows the current stream, and a gone stream leaves it false",
+          "[server][dispatch][chokepoint][dispatch_secrets]") {
+    using namespace std::chrono_literals;
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics, 0ms);
+    (void)registry.register_agent(make_agent_info("dev-direct"));
+    auto secret = ClassifiedCommandTestAccess::make(make_secret_cmd("secret-follow"));
+    const auto flag = [](const std::shared_ptr<AgentSession>& s) {
+        std::lock_guard lk(s->stream_mu);
+        return s->stream_identity_bound;
+    };
+
+    RecordingStream first;
+    auto session = registry.set_stream("dev-direct", &first, nullptr, {}, {}, true);
+    REQUIRE(session);
+    CHECK(flag(session));
+    CHECK(registry.send_to("dev-direct", secret));
+    CHECK(first.writes == 1);
+
+    // Detached: the flag goes with the stream.
+    registry.detach_stream(session, &first);
+    CHECK_FALSE(flag(session));
+    CHECK_FALSE(registry.send_to("dev-direct", secret));
+
+    // Re-attached UNBOUND (a certificate-less reconnect): refused, though the last stream was bound.
+    RecordingStream second;
+    REQUIRE(registry.set_stream("dev-direct", &second));
+    CHECK_FALSE(flag(session));
+    CHECK_FALSE(registry.send_to("dev-direct", secret));
+    CHECK(second.writes == 0);
+
+    // clear_stream leaves it false, even after a bound attach.
+    REQUIRE(registry.set_stream("dev-direct", &second, nullptr, {}, {}, true));
+    CHECK(flag(session));
+    registry.clear_stream("dev-direct");
+    CHECK_FALSE(flag(session));
+
+    // clear_stream_if_session runs clear_connection_fields, the plan's third clearing path: a
+    // bound attach, then the session-keyed clear, leaves the flag false and a secret refused.
+    RecordingStream third;
+    REQUIRE(registry.set_stream("dev-direct", &third, nullptr, {}, {}, true));
+    CHECK(flag(session));
+    registry.clear_stream_if_session("dev-direct", "not-this-session"); // a stale id changes nothing
+    CHECK(flag(session));
+    registry.clear_stream_if_session("dev-direct", session->session_id);
+    CHECK_FALSE(flag(session));
+    CHECK_FALSE(registry.send_to("dev-direct", secret));
+    CHECK(third.writes == 0);
+    registry.detach_stream(session, &second);
 }

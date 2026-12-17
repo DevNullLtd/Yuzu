@@ -2,6 +2,7 @@
 
 #include "http_route_sink.hpp"
 #include "json_extract.hpp"
+#include "rest_audit.hpp" // detail::refuse_unsafe_device_id_a4: the device-id audit floor
 #include "tag_store.hpp"
 
 #include <nlohmann/json.hpp>
@@ -78,6 +79,11 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
             return;
         }
 
+        // Before the service-tag guard, the scoped gate and any audit row: the id reaches
+        // target_id (agent_id:key) on every row of this route.
+        if (detail::refuse_unsafe_device_id_a4(res, agent_id))
+            return;
+
         if (!TagStore::validate_key(key)) {
             res.status = 400;
             res.set_content(
@@ -90,10 +96,9 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
         // lowercase BEFORE anything downstream compares against them —
         // mirrors the REST v1 twin (rest_api_v1.cpp), which already did
         // this. Without it, a caller writing `key="Service"` (capital)
-        // stored the tag under the wrong case and silently skipped the
-        // `ensure_service_management_group` side effect below (a
-        // case-sensitive literal comparison), even though it isn't a
-        // security issue — the #3289 guard's own key check is already
+        // stored the tag under the wrong case, where an exact-match read of
+        // the `service` key could miss it, even though it isn't a security
+        // issue — the #3289 guard's own key check is already
         // case-insensitive regardless of this normalization. Uses
         // `kCategoryKeys` (the same constant the tag-push block 40 lines
         // below already reads) rather than a second hardcoded literal
@@ -133,8 +138,11 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
 
         // Surface the write result (#3097 classification): db_error →
         // 503, caller/validation error → 400 — a swallowed failed write
-        // used to report "Tag updated" over nothing written.
-        if (auto set_res = deps.store->set_tag(agent_id, key, value, "api"); !set_res) {
+        // used to report "Tag updated" over nothing written. Uses the
+        // checked setter, like the REST v1 and MCP twins, so a category
+        // with a closed value set (environment: Dev, UAT, Production) is
+        // refused here too instead of being stored verbatim.
+        if (auto set_res = deps.store->set_tag_checked(agent_id, key, value, "api"); !set_res) {
             const bool db_error = set_res.error().starts_with(kTagDbErrorPrefix);
             (void)deps.audit_fn(req, "tag.set", "failure", "tag", agent_id + ":" + key,
                                 set_res.error());
@@ -148,8 +156,6 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
                             "application/json");
             return;
         }
-        if (key == "service")
-            deps.ensure_service_management_group_fn(value);
         // Push updated tags to agent if a structured category changed
         // Case-insensitive: API may receive "Role" but kCategoryKeys are lowercase
         {
@@ -191,6 +197,16 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
                 "application/json");
             return;
         }
+
+        // Before the service-tag guard, the scoped gate and any audit row: the id reaches
+        // target_id (agent_id:key) on every row of this route.
+        if (detail::refuse_unsafe_device_id_a4(res, agent_id))
+            return;
+        // Same for the key: the `not_found` row below carries it in target_id. Size and
+        // control bytes only (`/api/tags/set` runs `validate_key`; a delete must still reach a
+        // stored key `validate_key` would refuse).
+        if (detail::refuse_unsafe_tag_key_a4(res, key))
+            return;
 
         // Gate 4/#3289 hardening round: normalize category keys to
         // lowercase, matching the /api/tags/set twin above — without

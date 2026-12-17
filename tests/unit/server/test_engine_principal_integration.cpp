@@ -18,6 +18,8 @@
 #include "engine_principal_store.hpp"
 
 #include "api_token_store.hpp"
+#include "audit_store.hpp"
+#include "authz_gates.hpp"
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — shared PG-backed ApiTokenStore helper
 #include "management_group_store.hpp"
 #include "oidc_provider.hpp"
@@ -26,6 +28,7 @@
 
 #include "test_auth_db_pg_helper.hpp"
 
+#include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/auth_db.hpp>
 #include <yuzu/server/server.hpp>
@@ -225,6 +228,9 @@ TEST_CASE("Engine session synthesis: active principal + engine token -> engine s
         CHECK(session->auth_source == "engine_token");
         CHECK(session->role == auth::Role::user);
         CHECK(session->principal_kind == "engine");
+        // The two engine markers are set together; routes that key on `is_engine()` (the
+        // upload-grants list gate) and gates that key on `principal_kind` must agree.
+        CHECK(session->is_engine());
     }
 
     SECTION("revoked engine principal -> no session (fail-closed, terminal)") {
@@ -337,10 +343,15 @@ TEST_CASE("Engine stream re-validation end-to-end: first tick authoritative, nex
 
     using R = auth::CredentialCheck;
 
+    // Taken BEFORE the first read, so every entry the outer body warms below expires strictly
+    // after it. A SECTION that freezes the store's clock here sees the entry live however long the
+    // process was stalled since (a loaded or sanitizer box), instead of racing the real ~12 s TTL.
+    const auto before_warm = std::chrono::steady_clock::now();
+
     // First tick: cold cache, so the engine gate reads through to Postgres.
     // An authoritative confirmation is plain kValid — NOT kValidStale. This is
     // what lets a stream pump reset its grace budget.
-    CHECK(ar.revalidate_stream(req, expected) == R::kValid);
+    CHECK(ar.revalidate_stream(req, expected, auth::CredentialReadMode::kCached) == R::kValid);
 
     // Later ticks within the TTL are served from the liveness cache, and the
     // caller MUST see kValidStale so the pump does not treat a cached answer as
@@ -348,7 +359,7 @@ TEST_CASE("Engine stream re-validation end-to-end: first tick authoritative, nex
     // untested: kValidStale reaching a consumer through the real auth path
     // rather than a hand-written verdict lambda.
     for (int i = 0; i < 4; ++i)
-        CHECK(ar.revalidate_stream(req, expected) == R::kValidStale);
+        CHECK(ar.revalidate_stream(req, expected, auth::CredentialReadMode::kCached) == R::kValidStale);
 
     SECTION("a revoke cuts the stream on the next tick, cache notwithstanding") {
         auto revoked = engine_store->revoke("engine:reval");
@@ -356,7 +367,35 @@ TEST_CASE("Engine stream re-validation end-to-end: first tick authoritative, nex
         REQUIRE(*revoked);
         // revoke() invalidated the cache synchronously, so the very next tick
         // reads through and sees the dead principal — not a stale cached Active.
-        CHECK(ar.revalidate_stream(req, expected) == R::kRevoked);
+        CHECK(ar.revalidate_stream(req, expected, auth::CredentialReadMode::kCached) == R::kRevoked);
+    }
+
+    SECTION("the authoritative read ignores the 15 s liveness cache") {
+        // The outer body warmed the entry, so the cached read says kValidStale. The authoritative
+        // read asks Postgres: kValid, never kValidStale.
+        CHECK(ar.revalidate_stream(req, expected, auth::CredentialReadMode::kAuthoritative) ==
+              R::kValid);
+        // A principal revoked behind the cache (a second replica's write: the cache is not told)
+        // is still "valid" to the cached read and revoked to the authoritative one.
+        REQUIRE(api_tokens->validate_token(*raw).has_value());
+        // Freeze the liveness clock at the pre-warm instant: the cached read below is then
+        // "inside the TTL" by construction, not by being quick. (By value, restored on exit.)
+        engine_store->set_clock_for_test([before_warm] { return before_warm; });
+        {
+            auto lease = ep_integ_shared().pool->acquire();
+            REQUIRE(lease);
+            auto r = yuzu::server::pg::exec_params(
+                lease.get(),
+                "UPDATE engine_principal_store.engine_principals SET lifecycle_state = 'revoked' "
+                "WHERE principal_id = $1",
+                std::vector<std::string>{expected});
+            REQUIRE(r.status() == PGRES_COMMAND_OK);
+        }
+        CHECK(ar.revalidate_stream(req, expected, auth::CredentialReadMode::kCached) ==
+              R::kValidStale);
+        CHECK(ar.revalidate_stream(req, expected, auth::CredentialReadMode::kAuthoritative) ==
+              R::kRevoked);
+        engine_store->set_clock_for_test({});
     }
 
     SECTION("an expired entry reverts to an authoritative kValid") {
@@ -369,8 +408,8 @@ TEST_CASE("Engine stream re-validation end-to-end: first tick authoritative, nex
         auto fake_now = std::chrono::steady_clock::now();
         engine_store->set_clock_for_test([&] { return fake_now; });
         fake_now += std::chrono::seconds(30); // well past the ~12-15 s TTL
-        CHECK(ar.revalidate_stream(req, expected) == R::kValid);      // expired -> read through
-        CHECK(ar.revalidate_stream(req, expected) == R::kValidStale); // re-warmed under fake clock
+        CHECK(ar.revalidate_stream(req, expected, auth::CredentialReadMode::kCached) == R::kValid);      // expired -> read through
+        CHECK(ar.revalidate_stream(req, expected, auth::CredentialReadMode::kCached) == R::kValidStale); // re-warmed under fake clock
         // fake_now is a SECTION-scoped local captured by-ref in the store's
         // clock_; restore the default before it dies so the borrowed reference
         // can never dangle (the store outlives this scope).
@@ -438,7 +477,7 @@ TEST_CASE("RBAC engine resolution: assignment, default-deny, and the admin bar",
     // F2 (Hermes pass-2 MEDIUM, worst finding): an 'engine:'-prefixed
     // principal_id must only ever be assigned under principal_type=="engine"
     // — otherwise a caller could mint a shadow ('user','engine:x',role) row
-    // that collect_roles_locked's user arm would match, silently attributing
+    // that collect_roles's user arm would match, silently attributing
     // an engine identity's permissions to a "user" lookup.
     SECTION("assign_role rejects an 'engine:'-prefixed principal_id under principal_type=='user'") {
         auto r = store.assign_role({"user", "engine:vuln", "EngineReader"});
@@ -953,6 +992,8 @@ TEST_CASE("require_list_read — engine principal denied (503) when the RBAC sto
     auto gate = ar.require_list_read(req, res, "GuaranteedState", "Read");
     CHECK_FALSE(gate.admitted);
     CHECK(res.status == 503);
+    // A5: a transient store outage tells an agent when to retry.
+    CHECK(res.body.find("\"retry_after_ms\":5000") != std::string::npos);
 }
 
 TEST_CASE("require_list_read — engine principal with an explicit global RBAC assignment "
@@ -1076,6 +1117,400 @@ TEST_CASE("require_fleet_read — engine principal with an explicit global RBAC 
     REQUIRE_FALSE(result2.has_value());
     CHECK(result2.error() == authz::GateFailure::Forbidden); // Write denied structurally (Read-only gate)
     CHECK(res2.status == 403);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 6c-1. A service-scoped session never receives unrestricted fleet-read authority
+//       (#5557). Minting refuses a service-scoped engine token, so the only way to
+//       reach the gate with one is a corrupted row: this rig mints a VALID engine token,
+//       then sets its stored `scope_service` by direct SQL (DML on the shared clone).
+//       The refusal is the FIRST statement of the gate's engine branch, so the grant
+//       and the RBAC on/off state must not matter.
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+/// Set the stored `scope_service` of every token minted for `principal_id`: the corrupted-row
+/// shape `ApiTokenStore::create_token` refuses to mint.
+void corrupt_token_scope_service(const std::string& dsn, const std::string& principal_id,
+                                 const std::string& scope_service) {
+    yuzu::server::pg::PgConn c{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+    auto r = yuzu::server::pg::exec_params(
+        c.get(), "UPDATE api_token_store.api_tokens SET scope_service = $1 WHERE principal_id = $2",
+        std::vector<std::string>{scope_service, principal_id});
+    REQUIRE(r.status() == PGRES_COMMAND_OK);
+    REQUIRE(std::string(PQcmdTuples(r.get())) == "1");
+}
+
+/// A real AuthRoutes over a real RbacStore, a real AuditStore and a metrics registry, with the
+/// engine `engine:vuln` minted, optionally granted `GuaranteedState:Read`, and its token's
+/// stored `scope_service` set to `scope` (empty = a clean engine). Member order is the
+/// destruction-safe order: `metrics` is first because `fix.auth_mgr` keeps a raw pointer to it.
+struct ServiceScopedEngineRig {
+    yuzu::MetricsRegistry metrics;
+    EngineRbacGateFixture fix;
+    yuzu::test::RbacStorePg rbac_bundle;
+    RbacStore& rbac = *rbac_bundle;
+    yuzu::server::pg::PgPool audit_pool;
+    AuditStore audit_store;
+    std::unique_ptr<AuthRoutes> ar;
+
+    ServiceScopedEngineRig(bool rbac_on, bool grant, const std::string& scope)
+        : audit_pool{{.conninfo = rbac_bundle.dsn(), .size = 2}}, audit_store{audit_pool} {
+        REQUIRE(rbac.is_open());
+        REQUIRE(audit_store.is_open());
+        rbac.set_rbac_enabled(rbac_on);
+        if (grant) {
+            REQUIRE(rbac.create_role({.name = "EngineReader", .description = "d"}).has_value());
+            REQUIRE(rbac.set_permission({"EngineReader", "GuaranteedState", "Read", "allow"})
+                        .has_value());
+            REQUIRE(rbac.assign_role({"engine", "engine:vuln", "EngineReader"}).has_value());
+        }
+        if (!scope.empty())
+            corrupt_token_scope_service(fix.api_tokens.dsn(), "engine:vuln", scope);
+        fix.auth_mgr.set_metrics_registry(&metrics);
+        ar = std::make_unique<AuthRoutes>(fix.cfg, fix.auth_mgr, &rbac, fix.api_tokens.get(),
+                                          &audit_store, /*mgmt_group_store=*/nullptr,
+                                          /*tag_store=*/nullptr, /*analytics_store=*/nullptr,
+                                          fix.oidc_mu, fix.oidc_provider);
+        ar->set_engine_principal_store(fix.engine_store.get());
+    }
+
+    double refused(const char* gate, const char* site) {
+        return metrics
+            .counter("yuzu_server_authz_service_scope_unrestricted_refused_total",
+                     {{"gate", gate}, {"site", site}})
+            .value();
+    }
+
+    /// Sum of the four fixed series: "nothing was refused" is exactly 0.
+    double refused_total() {
+        double t = 0;
+        for (const char* gate : {"fleet_read", "list_read"})
+            for (const char* site : {"engine_entry", "postcondition"})
+                t += refused(gate, site);
+        return t;
+    }
+};
+
+/// The shared assertions for a refused corrupted-engine request on either gate: the A4 body
+/// names the permission in its message but NEVER carries a `permission` field (clause 5, no
+/// grant would admit this caller), has no retry hint, and does not echo the scope value; the
+/// audit trail has exactly one `denied` row with the gate's own action and the fixed text.
+void check_corrupted_engine_refused(ServiceScopedEngineRig& rig, const httplib::Response& res,
+                                    const std::string& audit_action) {
+    CHECK(res.status == 403);
+    CHECK(res.body.find("permission denied: GuaranteedState:Read") != std::string::npos);
+    CHECK(res.body.find("\"permission\"") == std::string::npos);
+    CHECK(res.body.find("\"retry_after_ms\":null") != std::string::npos);
+    CHECK(res.body.find("scope_service") == std::string::npos);
+    auto rows = rig.audit_store.query({});
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].action == audit_action);
+    CHECK((*rows)[0].result == "denied");
+    CHECK((*rows)[0].detail ==
+          "engine principal denied: corrupted scope_service on engine session");
+    CHECK((*rows)[0].principal == "engine:vuln");
+}
+
+} // namespace
+
+TEST_CASE("require_fleet_read: a service-scoped engine session is refused 403 even WITH a "
+          "global grant (RBAC on), counted and audited, the body names no permission",
+          "[pg][engine_principal][integration][auth_routes][rbac][service_scope]") {
+    ServiceScopedEngineRig rig(/*rbac_on=*/true, /*grant=*/true, "A");
+    auto req = rig.fix.request();
+    httplib::Response res;
+    auto result = rig.ar->require_fleet_read(req, res, "GuaranteedState", "Read");
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == authz::GateFailure::Forbidden);
+    check_corrupted_engine_refused(rig, res, "auth.fleet_read_required");
+    CHECK(rig.refused("fleet_read", "engine_entry") == 1.0);
+    CHECK(rig.refused_total() == 1.0); // the other three series did not move
+}
+
+TEST_CASE("require_fleet_read: a service-scoped engine session is refused identically when "
+          "RBAC is off (not the legacy-open path, not a different text)",
+          "[pg][engine_principal][integration][auth_routes][rbac][service_scope]") {
+    ServiceScopedEngineRig rig(/*rbac_on=*/false, /*grant=*/true, "A");
+    auto req = rig.fix.request();
+    httplib::Response res;
+    auto result = rig.ar->require_fleet_read(req, res, "GuaranteedState", "Read");
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == authz::GateFailure::Forbidden);
+    check_corrupted_engine_refused(rig, res, "auth.fleet_read_required");
+    CHECK(rig.refused("fleet_read", "engine_entry") == 1.0);
+    CHECK(rig.refused_total() == 1.0);
+}
+
+TEST_CASE("require_fleet_read: a service-scoped engine session with NO grant gets the "
+          "corrupted-row refusal, proving the entry refusal and not the grant check fired",
+          "[pg][engine_principal][integration][auth_routes][rbac][service_scope]") {
+    ServiceScopedEngineRig rig(/*rbac_on=*/true, /*grant=*/false, "A");
+    auto req = rig.fix.request();
+    httplib::Response res;
+    auto result = rig.ar->require_fleet_read(req, res, "GuaranteedState", "Read");
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == authz::GateFailure::Forbidden);
+    check_corrupted_engine_refused(rig, res, "auth.fleet_read_required");
+    CHECK(rig.refused("fleet_read", "engine_entry") == 1.0);
+}
+
+TEST_CASE("require_fleet_read: a clean engine with the same grant is unchanged: admitted TOP, "
+          "no refusal counted, no audit row (the refusal, not the grant, is what denied above)",
+          "[pg][engine_principal][integration][auth_routes][rbac][service_scope]") {
+    ServiceScopedEngineRig rig(/*rbac_on=*/true, /*grant=*/true, /*scope=*/"");
+    auto req = rig.fix.request();
+    httplib::Response res;
+    auto result = rig.ar->require_fleet_read(req, res, "GuaranteedState", "Read");
+    REQUIRE(result.has_value());
+    CHECK(result->unfiltered());
+    CHECK(rig.refused_total() == 0.0);
+    auto rows = rig.audit_store.query({});
+    REQUIRE(rows.has_value());
+    CHECK(rows->empty());
+}
+
+TEST_CASE("require_fleet_read: a clean engine without the grant keeps the ordinary 403 "
+          "(permission named, as today), with no refusal counted",
+          "[pg][engine_principal][integration][auth_routes][rbac][service_scope]") {
+    ServiceScopedEngineRig rig(/*rbac_on=*/true, /*grant=*/false, /*scope=*/"");
+    auto req = rig.fix.request();
+    httplib::Response res;
+    auto result = rig.ar->require_fleet_read(req, res, "GuaranteedState", "Read");
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == authz::GateFailure::Forbidden);
+    CHECK(res.status == 403);
+    CHECK(res.body.find("\"permission\":\"GuaranteedState:Read\"") != std::string::npos);
+    CHECK(rig.refused_total() == 0.0);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 6c-2. The same refusal on the list-read gate (#5557): require_list_read's engine branch
+//       also admitted a service-scoped (corrupted) engine session unfiltered. Same rig, same
+//       shared responder; the audit action is the gate's own, `auth.permission_required`.
+// ═══════════════════════════════════════════════════════════════════════════
+
+TEST_CASE("require_list_read: a service-scoped engine session is refused 403 even WITH a "
+          "global grant (RBAC on), counted and audited, the body names no permission",
+          "[pg][engine_principal][integration][auth_routes][rbac][adr0017][service_scope]") {
+    ServiceScopedEngineRig rig(/*rbac_on=*/true, /*grant=*/true, "A");
+    auto req = rig.fix.request();
+    httplib::Response res;
+    auto gate = rig.ar->require_list_read(req, res, "GuaranteedState", "Read");
+    CHECK_FALSE(gate.admitted);
+    CHECK_FALSE(gate.scope.has_value());
+    check_corrupted_engine_refused(rig, res, "auth.permission_required");
+    CHECK(rig.refused("list_read", "engine_entry") == 1.0);
+    CHECK(rig.refused_total() == 1.0); // the other three series did not move
+}
+
+TEST_CASE("require_list_read: a service-scoped engine session is refused identically when "
+          "RBAC is off",
+          "[pg][engine_principal][integration][auth_routes][rbac][adr0017][service_scope]") {
+    ServiceScopedEngineRig rig(/*rbac_on=*/false, /*grant=*/true, "A");
+    auto req = rig.fix.request();
+    httplib::Response res;
+    auto gate = rig.ar->require_list_read(req, res, "GuaranteedState", "Read");
+    CHECK_FALSE(gate.admitted);
+    check_corrupted_engine_refused(rig, res, "auth.permission_required");
+    CHECK(rig.refused("list_read", "engine_entry") == 1.0);
+    CHECK(rig.refused_total() == 1.0);
+}
+
+TEST_CASE("require_list_read: a service-scoped engine session with NO grant gets the "
+          "corrupted-row refusal, proving the entry refusal and not the grant check fired",
+          "[pg][engine_principal][integration][auth_routes][rbac][adr0017][service_scope]") {
+    ServiceScopedEngineRig rig(/*rbac_on=*/true, /*grant=*/false, "A");
+    auto req = rig.fix.request();
+    httplib::Response res;
+    auto gate = rig.ar->require_list_read(req, res, "GuaranteedState", "Read");
+    CHECK_FALSE(gate.admitted);
+    check_corrupted_engine_refused(rig, res, "auth.permission_required");
+    CHECK(rig.refused("list_read", "engine_entry") == 1.0);
+}
+
+TEST_CASE("require_list_read: a clean engine with the same grant is unchanged: admitted "
+          "unfiltered, no refusal counted, no audit row",
+          "[pg][engine_principal][integration][auth_routes][rbac][adr0017][service_scope]") {
+    ServiceScopedEngineRig rig(/*rbac_on=*/true, /*grant=*/true, /*scope=*/"");
+    auto req = rig.fix.request();
+    httplib::Response res;
+    auto gate = rig.ar->require_list_read(req, res, "GuaranteedState", "Read");
+    CHECK(gate.admitted);
+    CHECK_FALSE(gate.scope.has_value());
+    CHECK(rig.refused_total() == 0.0);
+    auto rows = rig.audit_store.query({});
+    REQUIRE(rows.has_value());
+    CHECK(rows->empty());
+}
+
+TEST_CASE("require_list_read: a service-scoped HUMAN token keeps the existing blanket deny "
+          "(its own text and audit detail), the new refusal does not shadow it",
+          "[pg][engine_principal][integration][auth_routes][rbac][adr0017][service_scope]") {
+    ServiceScopedEngineRig rig(/*rbac_on=*/true, /*grant=*/true, /*scope=*/"");
+    REQUIRE(rig.fix.auth_mgr.upsert_user("alice", "password1234", auth::Role::admin));
+    auto raw = rig.fix.api_tokens->create_token("svc-human", "alice", now_epoch() + 3600, "A");
+    REQUIRE(raw.has_value());
+    httplib::Request req;
+    req.headers.emplace("Authorization", "Bearer " + *raw);
+    httplib::Response res;
+    auto gate = rig.ar->require_list_read(req, res, "GuaranteedState", "Read");
+    CHECK_FALSE(gate.admitted);
+    CHECK(res.status == 403);
+    CHECK(res.body.find("service-scoped tokens cannot read the fleet-wide status rollup") !=
+          std::string::npos);
+    CHECK(res.body.find("\"permission\"") == std::string::npos);
+    auto rows = rig.audit_store.query({});
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].detail.find("service-scoped token 'A' cannot read the fleet-wide") !=
+          std::string::npos);
+    CHECK(rig.refused_total() == 0.0);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 6d. A FAILED engine grant read is a retryable 503, never the 403 of "no grant"
+//     Both engine arms read the grant with check_permission_checked.
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+void drop_principal_roles(const std::string& dsn) {
+    yuzu::server::pg::PgConn c{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult dr{PQexec(c.get(), "DROP TABLE rbac_store.principal_roles CASCADE")};
+    REQUIRE(dr.ok());
+}
+} // namespace
+
+TEST_CASE("engine gates — a failed grant read is 503 without a permission, a genuine no-grant is 403",
+          "[pg][engine_principal][integration][auth_routes][rbac][read_failed]") {
+    EngineRbacGateFixture fix;
+    yuzu::test::RbacStorePg rbac_bundle;
+    RbacStore& rbac_store = *rbac_bundle;
+    REQUIRE(rbac_store.is_open());
+    rbac_store.set_rbac_enabled(true);
+    REQUIRE(rbac_store.create_role({.name = "EngineReader", .description = "d"}).has_value());
+    REQUIRE(
+        rbac_store.set_permission({"EngineReader", "GuaranteedState", "Read", "allow"}).has_value());
+
+    AuthRoutes ar(fix.cfg, fix.auth_mgr, &rbac_store, fix.api_tokens.get(),
+                 /*audit_store=*/nullptr, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
+                 /*analytics_store=*/nullptr, fix.oidc_mu, fix.oidc_provider);
+    ar.set_engine_principal_store(fix.engine_store.get());
+    auto req = fix.request();
+
+    // Genuine no-grant (healthy store, nothing assigned): 403 on both gates.
+    {
+        httplib::Response res;
+        auto result = ar.require_fleet_read(req, res, "GuaranteedState", "Read");
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == authz::GateFailure::Forbidden);
+        CHECK(res.status == 403);
+        httplib::Response res2;
+        auto gate = ar.require_list_read(req, res2, "GuaranteedState", "Read");
+        CHECK_FALSE(gate.admitted);
+        CHECK(res2.status == 403);
+    }
+
+    // The grant exists but its read fails: nothing was queried for the engine before, so the
+    // first read is the failing one (no cached verdict, no breaker shed).
+    REQUIRE(rbac_store.assign_role({"engine", "engine:vuln", "EngineReader"}).has_value());
+    drop_principal_roles(rbac_bundle.dsn());
+
+    httplib::Response res;
+    auto result = ar.require_fleet_read(req, res, "GuaranteedState", "Read");
+    REQUIRE_FALSE(result.has_value());
+    CHECK(res.status == 503);
+    CHECK(res.body.find("\"retry_after_ms\":5000") != std::string::npos);
+    CHECK(res.body.find("\"permission\"") == std::string::npos);
+
+    httplib::Response res2;
+    auto gate = ar.require_list_read(req, res2, "GuaranteedState", "Read");
+    CHECK_FALSE(gate.admitted);
+    CHECK(res2.status == 503);
+    CHECK(res2.body.find("\"retry_after_ms\":5000") != std::string::npos);
+    CHECK(res2.body.find("\"permission\"") == std::string::npos);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 6e. A stale cached-DISABLED enforcement view is a retryable 503 through both engine arms
+//     (adversarial review, CDX-1): a replica that cached RBAC as disabled, whose refresh then
+//     fails past the stale-serve bound while another replica enabled RBAC and granted the
+//     engine, must not answer the terminal 403 of "RBAC is off".
+// ═══════════════════════════════════════════════════════════════════════════
+
+TEST_CASE("engine gates - a stale cached-disabled enforcement view is 503, a fresh disabled view "
+          "is still 403",
+          "[pg][engine_principal][integration][auth_routes][rbac][read_failed]") {
+    EngineRbacGateFixture fix;
+    yuzu::test::RbacStorePg rbac_bundle;
+    RbacStore& replica_a = *rbac_bundle;
+    REQUIRE(replica_a.is_open());
+    REQUIRE_FALSE(replica_a.is_rbac_enabled());
+
+    // "Replica B": its own size-1 pool against the same database, so it can be starved alone.
+    yuzu::server::pg::PgPool pool_b{{.conninfo = rbac_bundle.dsn(), .size = 1}};
+    REQUIRE(pool_b.valid());
+    RbacStore replica_b{pool_b};
+    REQUIRE(replica_b.is_open());
+    REQUIRE_FALSE(replica_b.is_rbac_enabled());
+
+    AuthRoutes ar(fix.cfg, fix.auth_mgr, &replica_b, fix.api_tokens.get(),
+                  /*audit_store=*/nullptr, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
+                  /*analytics_store=*/nullptr, fix.oidc_mu, fix.oidc_provider);
+    ar.set_engine_principal_store(fix.engine_store.get());
+    auto req = fix.request();
+
+    // Replica A grants the engine principal first (a grant can exist while RBAC is off), so the
+    // control below proves a fresh disabled view is 403 even WITH a grant, then enables RBAC.
+    REQUIRE(replica_a.create_role({.name = "EngineReader", .description = "d"}).has_value());
+    REQUIRE(replica_a.set_permission({"EngineReader", "GuaranteedState", "Read", "allow"})
+                .has_value());
+    REQUIRE(replica_a.assign_role({"engine", "engine:vuln", "EngineReader"}).has_value());
+
+    // Control: a FRESH disabled view is a genuine "RBAC is off": 403 on both gates, grant or not.
+    {
+        httplib::Response res;
+        auto result = ar.require_fleet_read(req, res, "GuaranteedState", "Read");
+        REQUIRE_FALSE(result.has_value());
+        CHECK(res.status == 403);
+        httplib::Response res2;
+        auto gate = ar.require_list_read(req, res2, "GuaranteedState", "Read");
+        CHECK_FALSE(gate.admitted);
+        CHECK(res2.status == 403);
+    }
+
+    // Replica A durably enables RBAC.
+    replica_a.set_rbac_enabled(true);
+
+    // Starve replica B's pool and age its readings past the stale-serve bound (the same
+    // sequence as the rbac_store stale-view test): the first failed refresh is inside the
+    // bound, the second is past it.
+    replica_b.age_refresh_state_for_test(std::chrono::milliseconds(1100));
+    auto held = pool_b.acquire();
+    REQUIRE(held);
+    REQUIRE_FALSE(rbac_enforcement_in_effect(&replica_b));
+    replica_b.age_refresh_state_for_test(std::chrono::milliseconds(4200));
+    // Precondition: the raw flag is still false but enforcement is degraded.
+    REQUIRE_FALSE(replica_b.is_rbac_enabled());
+    REQUIRE(rbac_enforcement_label(&replica_b) == RbacEnforcementLabel::kDegraded);
+
+    httplib::Response res;
+    auto result = ar.require_fleet_read(req, res, "GuaranteedState", "Read");
+    REQUIRE_FALSE(result.has_value());
+    CHECK(res.status == 503);
+    CHECK(res.body.find("\"retry_after_ms\":5000") != std::string::npos);
+    CHECK(res.body.find("\"permission\"") == std::string::npos);
+
+    httplib::Response res2;
+    auto gate = ar.require_list_read(req, res2, "GuaranteedState", "Read");
+    CHECK_FALSE(gate.admitted);
+    CHECK(res2.status == 503);
+    CHECK(res2.body.find("\"retry_after_ms\":5000") != std::string::npos);
+    CHECK(res2.body.find("\"permission\"") == std::string::npos);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

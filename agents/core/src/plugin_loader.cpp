@@ -3,9 +3,14 @@
 #include <yuzu/agent/detached_signature.hpp>
 
 #include <yuzu/agent/file_hash.hpp> // sha256_from_fd / sha256_from_handle (#807, extracted)
+#include <yuzu/agent/scoped_fd.hpp>
+
+#include "session_bridge_route.hpp" // session_declarations / validate_session_declarations
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdint> // std::uintmax_t (sha256_file bounded-read counter, used before the #ifdef)
 #include <cstring>
@@ -203,22 +208,45 @@ std::optional<std::string> verify_plugin_signature(const std::filesystem::path& 
     return std::string{prefix} + ": " + err->detail;
 }
 
-std::unordered_map<std::string, std::string>
-load_plugin_allowlist(const std::filesystem::path& allowlist_path) {
-    std::unordered_map<std::string, std::string> result;
-    if (allowlist_path.empty() || !std::filesystem::exists(allowlist_path))
-        return result;
+PluginAllowlistLoad load_plugin_allowlist(const std::filesystem::path& allowlist_path) {
+    PluginAllowlistLoad out;
+    if (allowlist_path.empty())
+        return out; // NotConfigured
+
+    // error_code overloads only: the throwing exists() raised filesystem_error on a
+    // permission fault in a parent directory, which escaped run() as a crash.
+    std::error_code ec;
+    const auto st = std::filesystem::status(allowlist_path, ec);
+    if (st.type() == std::filesystem::file_type::not_found) {
+        out.status = AllowlistStatus::Missing;
+        out.detail = "file not found";
+        return out;
+    }
+    if (ec || st.type() != std::filesystem::file_type::regular) {
+        out.status = AllowlistStatus::Unreadable;
+        out.detail = ec ? ec.message() : "not a regular file";
+        return out;
+    }
 
     std::ifstream f(allowlist_path);
     if (!f) {
-        spdlog::error("Cannot open plugin allowlist: {}", allowlist_path.string());
-        return result;
+        out.status = AllowlistStatus::Unreadable;
+        out.detail = "cannot open file";
+        return out;
     }
 
+    auto& result = out.entries;
     std::string line;
     int lineno = 0;
     while (std::getline(f, line)) {
         ++lineno;
+        // A UTF-8 BOM (Windows editors / PowerShell) would otherwise glue itself to the first
+        // hash, so the first real entry fails the shape check and its plugin is refused.
+        if (lineno == 1 && line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF)
+            line.erase(0, 3);
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back(); // CRLF file
         if (line.empty() || line[0] == '#')
             continue;
         // Format: "hash  filename" or "hash filename" (sha256sum compatible)
@@ -228,18 +256,76 @@ load_plugin_allowlist(const std::filesystem::path& allowlist_path) {
             spdlog::warn("Allowlist line {} malformed, skipping: {}", lineno, line);
             continue;
         }
+        // sha256sum "binary mode" marks the filename with a leading '*'.
+        if (!filename.empty() && filename.front() == '*')
+            filename.erase(0, 1);
         // Normalize hash to lowercase
         for (auto& c : hash)
             c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        // A SHA-256 is exactly 64 hex digits. Anything else (a wrong-format file, a different
+        // digest, junk) can never match a plugin, so it is NOT an entry: counting it would turn
+        // a bad file into "enforcement on, every plugin refused, agent healthy with no plugins".
+        const bool hex64 = hash.size() == 64 &&
+                           std::all_of(hash.begin(), hash.end(), [](unsigned char c) {
+                               return std::isxdigit(c) != 0;
+                           });
+        if (!hex64 || filename.empty()) {
+            spdlog::warn("Allowlist line {} is not '<64-hex sha256>  <filename>', skipping", lineno);
+            continue;
+        }
         // Strip path prefix if present — match on filename only
         auto fname = std::filesystem::path(filename).filename().string();
+        if (fname.empty()) {
+            spdlog::warn("Allowlist line {} names no file, skipping", lineno);
+            continue;
+        }
         result[fname] = hash;
         spdlog::debug("Allowlist entry: {} -> {}", fname, hash);
     }
+    if (f.bad()) {
+        // A mid-read I/O fault: a truncated map must not enforce as if it were complete.
+        out.status = AllowlistStatus::Unreadable;
+        out.detail = "read error";
+        out.entries.clear();
+        return out;
+    }
 
+    if (result.empty()) {
+        out.status = AllowlistStatus::NoValidEntries;
+        out.detail = "no valid entries (empty, comments only, or every line malformed)";
+        return out;
+    }
+    out.status = AllowlistStatus::Loaded;
     spdlog::info("Loaded {} plugin allowlist entries from {}", result.size(),
                  allowlist_path.string());
-    return result;
+    return out;
+}
+
+std::optional<std::string> evaluate_allowlist_startup(const std::filesystem::path& configured_path,
+                                                      const PluginAllowlistLoad& load) {
+    if (configured_path.empty())
+        return std::nullopt; // not configured: nothing to enforce
+    if (load.status == AllowlistStatus::Loaded && !load.entries.empty())
+        return std::nullopt;
+    const char* cause = "no valid entries";
+    switch (load.status) {
+    case AllowlistStatus::Missing:
+        cause = "file is missing";
+        break;
+    case AllowlistStatus::Unreadable:
+        cause = "file is unreadable";
+        break;
+    case AllowlistStatus::NoValidEntries:
+        cause = "file has no valid entries";
+        break;
+    default:
+        break;
+    }
+    std::string reason = "--plugin-allowlist '" + configured_path.string() + "' is configured but " +
+                         cause;
+    if (!load.detail.empty())
+        reason += " (" + load.detail + ")";
+    return reason;
 }
 
 // ── PluginHandle ──────────────────────────────────────────────────────────────
@@ -261,7 +347,8 @@ YUZU_EXPORT std::size_t gated_action_descriptor_count(const YuzuPluginDescriptor
 }
 
 PluginHandle::PluginHandle(PluginHandle&& o) noexcept
-    : handle_{o.handle_}, descriptor_{o.descriptor_}, path_{std::move(o.path_)} {
+    : handle_{o.handle_}, descriptor_{o.descriptor_}, path_{std::move(o.path_)},
+      source_path_{std::move(o.source_path_)}, sha256_{std::move(o.sha256_)} {
     o.handle_ = nullptr;
     o.descriptor_ = nullptr;
 }
@@ -273,6 +360,8 @@ PluginHandle& PluginHandle::operator=(PluginHandle&& o) noexcept {
         handle_ = o.handle_;
         descriptor_ = o.descriptor_;
         path_ = std::move(o.path_);
+        source_path_ = std::move(o.source_path_);
+        sha256_ = std::move(o.sha256_);
         o.handle_ = nullptr;
         o.descriptor_ = nullptr;
     }
@@ -287,9 +376,21 @@ PluginHandle::~PluginHandle() {
 }
 
 std::expected<PluginHandle, LoadError> PluginHandle::load(const std::filesystem::path& so_path) {
+    return load_via(so_path, so_path, /*never_unmap=*/false);
+}
+
+std::expected<PluginHandle, LoadError>
+PluginHandle::load_via(const std::filesystem::path& so_path,
+                       const std::filesystem::path& dlopen_path, bool never_unmap) {
     spdlog::debug("Loading plugin: {}", so_path.string());
 
-    void* handle = YUZU_DLOPEN(so_path);
+#ifdef _WIN32
+    (void)never_unmap; // a library held by a handle is not unmapped under its users here
+    void* handle = YUZU_DLOPEN(dlopen_path);
+#else
+    void* handle =
+        dlopen(dlopen_path.c_str(), RTLD_LAZY | RTLD_LOCAL | (never_unmap ? RTLD_NODELETE : 0));
+#endif
     if (!handle) {
 #ifdef _WIN32
         auto err = GetLastError();
@@ -339,15 +440,364 @@ std::expected<PluginHandle, LoadError> PluginHandle::load(const std::filesystem:
     ph.handle_ = handle;
     ph.descriptor_ = desc;
     ph.path_ = so_path.string();
+    ph.source_path_ = so_path;
     return ph;
 }
 
 // ── PluginLoader ──────────────────────────────────────────────────────────────
 
+// W2.2 / #807 follow-up — glibc dlopen path cache.
+//
+// The /proc/self/fd/N path that the Linux branch passes to dlopen is
+// CACHED by glibc keyed on the path string. If we close the fd at
+// end-of-file and the next file's open() recycles the
+// number (almost always true — fd allocation is lowest-available),
+// every subsequent dlopen of /proc/self/fd/<reused-number> returns
+// the FIRST plugin's cached handle. Symptom: every plugin's
+// descriptor reports the name of the FIRST plugin loaded.
+//
+// Fix: stash each per-plugin fd into a vector with the scope of the
+// whole load pass (one scan() or load_listed() call), so fd numbers don't
+// recycle within it and each /proc/self/fd/N stays unique while glibc
+// resolves the path. Closed when the pass ends; the dlopen()-mapped .so
+// stays loaded independently. A process makes one load pass.
+struct PluginLoader::LoadState {
+    std::unordered_set<std::string> seen_names;
+    std::vector<int> linux_fd_keepalive; // Linux only
+#ifndef _WIN32
+    // macOS held-descriptor load: the descriptors a pass has loaded through, kept for the same
+    // reason as the Linux keepalive (a recycled fd number must not name a loaded file's path).
+    std::vector<ScopedFd> held_fds;
+#endif
+    /// Set by load_listed only: a file is loaded through the descriptor its hash was taken from,
+    /// never through its path, and is never unmapped (macOS).
+    bool held_fd_only{false};
+    const std::function<void()>* after_hash{nullptr}; ///< load_listed_for_test: runs before the load
+
+#ifdef __linux__
+    LoadState() = default;
+    LoadState(const LoadState&) = delete;
+    LoadState& operator=(const LoadState&) = delete;
+    ~LoadState() {
+        // Plugins are all dlopen'd and the dynamic linker has its own
+        // mapping for each .so — safe to release the keepalive fds now.
+        // No further dlopen of /proc/self/fd/N is issued after the pass.
+        for (int fd : linux_fd_keepalive) {
+            if (fd >= 0)
+                ::close(fd);
+        }
+    }
+#endif
+};
+
+void PluginLoader::load_file(const std::filesystem::path& file,
+                             const std::unordered_map<std::string, std::string>* allowlist,
+                             const PluginSigningPolicy& signing, LoadState& state,
+                             ScanResult& result) {
+    // W2.2 / #807: pin the inode by opening ONCE.
+    //
+    // POSIX: open with O_NOFOLLOW + O_CLOEXEC. The previous flow
+    //   sha256_file(path) → is_symlink(path) → dlopen(path)
+    // did three independent path resolutions, each racy against a writer
+    // in the plugin directory. We now hash via the held fd, and on Linux
+    // load via `/proc/self/fd/N` so dlopen sees the same inode the hash
+    // covered. On macOS a listed load goes through `/dev/fd/N` the same way;
+    // scan() there loads by path, so its race window narrows (no separate
+    // symlink stat) but is not fully eliminated. Documented residual on darwin.
+    //
+    // Windows (cross-platform-debt closure): CreateFileW with
+    // FILE_SHARE_READ only (no SHARE_WRITE, no SHARE_DELETE) — while we
+    // hold the handle nothing can write to, delete, or rename our file,
+    // so the directory entry at this path cannot be re-pointed at a
+    // different inode. LoadLibraryW(path) therefore loads the same inode
+    // we hashed. FILE_FLAG_OPEN_REPARSE_POINT opens reparse points raw
+    // (matching POSIX O_NOFOLLOW) so we can refuse symlinks/junctions
+    // via the reparse-point attribute check.
+#ifdef _WIN32
+    struct ScopedHandle {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ScopedHandle() = default;
+        ~ScopedHandle() {
+            if (h != INVALID_HANDLE_VALUE)
+                CloseHandle(h);
+        }
+        ScopedHandle(const ScopedHandle&) = delete;
+        ScopedHandle& operator=(const ScopedHandle&) = delete;
+        ScopedHandle(ScopedHandle&&) = delete;
+        ScopedHandle& operator=(ScopedHandle&&) = delete;
+    } guard;
+    guard.h = CreateFileW(file.wstring().c_str(), GENERIC_READ,
+                          FILE_SHARE_READ, // path-swap blocked while held
+                          nullptr, OPEN_EXISTING,
+                          FILE_FLAG_OPEN_REPARSE_POINT, // don't follow symlinks
+                          nullptr);
+    if (guard.h == INVALID_HANDLE_VALUE) {
+        auto err = GetLastError();
+        spdlog::error("Plugin {} CreateFileW failed: {}", file.string(), err);
+        result.errors.push_back(LoadError{
+            file.string(), "CreateFileW failed with error " + std::to_string(err)});
+        return;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(guard.h, &info)) {
+        auto err = GetLastError();
+        spdlog::error("Plugin {} GetFileInformationByHandle failed: {}", file.string(),
+                      err);
+        result.errors.push_back(
+            LoadError{file.string(),
+                      "GetFileInformationByHandle failed with error " + std::to_string(err)});
+        return;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        spdlog::warn("Plugin {} is a reparse point (symlink/junction) — skipping",
+                     file.string());
+        result.errors.push_back(
+            LoadError{file.string(), "symlinks not allowed in plugin directory"});
+        return;
+    }
+#else
+    struct ScopedFd {
+        int fd = -1;
+        ~ScopedFd() {
+            if (fd >= 0)
+                ::close(fd);
+        }
+    } guard;
+    guard.fd = ::open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (guard.fd < 0) {
+        if (errno == ELOOP) {
+            spdlog::warn("Plugin {} is a symlink — skipping", file.string());
+            result.errors.push_back(
+                LoadError{file.string(), "symlinks not allowed in plugin directory"});
+        } else {
+            spdlog::error("Plugin {} open failed: {}", file.string(),
+                          std::strerror(errno));
+            result.errors.push_back(LoadError{
+                file.string(), std::string{"open failed: "} + std::strerror(errno)});
+        }
+        return;
+    }
+#endif
+
+    // Allowlist verification: hash the file BEFORE dlopen (on POSIX,
+    // hash from the fd we already hold, so the swap-after-hash TOCTOU
+    // is closed).
+    if (allowlist != nullptr) {
+        auto fname = file.filename().string();
+        auto it = allowlist->find(fname);
+        if (it == allowlist->end()) {
+            spdlog::warn("Plugin {} not in allowlist — skipping", fname);
+            result.errors.push_back(
+                LoadError{file.string(), "not in plugin allowlist"});
+            return;
+        }
+
+#ifdef _WIN32
+        auto actual_hash = sha256_from_handle(guard.h);
+#else
+        auto actual_hash = sha256_from_fd(guard.fd);
+#endif
+        if (actual_hash.empty()) {
+            result.errors.push_back(
+                LoadError{file.string(), "failed to compute SHA-256 hash"});
+            return;
+        }
+
+        if (actual_hash != it->second) {
+            spdlog::error("Plugin {} hash mismatch: expected={}, actual={}", fname, it->second,
+                          actual_hash);
+            result.errors.push_back(LoadError{file.string(),
+                                              "SHA-256 hash mismatch (expected " + it->second +
+                                                  ", got " + actual_hash + ")"});
+            return;
+        }
+        spdlog::debug("Plugin {} hash verified: {}", fname, actual_hash);
+    }
+
+    // Code-signing verification — runs after allowlist (cheap-fail-first)
+    // and before dlopen so a malformed/sig-bad library is never mapped.
+    // Two-mode contract:
+    //   * require_signature=true  → no sig OR bad sig = reject
+    //   * require_signature=false → no sig is allowed (transitional);
+    //     a sig file present must still verify or the plugin is
+    //     rejected (defence against attacker-supplied malicious .sig).
+    //
+    // Note: signature verification re-reads the plugin file from path
+    // (CMS_verify wants a BIO). A swap between the held-fd hash and
+    // this verify would cause CMS_verify to fail (digest mismatch over
+    // tampered content), so the race window here is self-protecting
+    // via the cryptographic check.
+    if (signing.enabled()) {
+        auto sig_path = file;
+        sig_path += ".sig";
+        const bool sig_present = std::filesystem::exists(sig_path);
+        if (!sig_present && !signing.require_signature) {
+            spdlog::debug("Plugin {} has no signature (require=false), allowing",
+                          file.filename().string());
+        } else {
+            auto err = verify_plugin_signature(file, signing.trust_bundle_path);
+            if (err) {
+                spdlog::error("Plugin {} signature rejected: {}", file.string(), *err);
+                result.errors.push_back(LoadError{file.string(), std::move(*err)});
+                return;
+            }
+            spdlog::info("Plugin {} signature verified", file.filename().string());
+        }
+    }
+
+#ifndef _WIN32
+    const int held_fd = guard.fd; // stays open until this function returns, or in the keepalive
+#endif
+
+    if (state.after_hash != nullptr && *state.after_hash)
+        (*state.after_hash)();
+
+#ifdef _WIN32
+    // Symlinks were refused at handle-open time via FILE_FLAG_OPEN_REPARSE_POINT
+    // + FILE_ATTRIBUTE_REPARSE_POINT check — no separate is_symlink stat
+    // needed (and using one would re-introduce a path resolution race).
+    // LoadLibraryW(path) is safe here even though it is path-based: the
+    // FILE_SHARE_READ-only handle we still hold in `guard` prevents any
+    // other party from writing to, deleting, or renaming our file, so the
+    // directory entry at this path cannot be re-pointed at a different
+    // inode while LoadLibrary resolves it.
+    auto loaded = PluginHandle::load(file);
+#elif defined(__linux__)
+    // Linux: load via /proc/self/fd/N — the kernel resolves this to the
+    // open file description we hold, so the same inode the hash covered
+    // is the one dlopen maps. Full TOCTOU close.
+    //
+    // After dlopen, transfer fd ownership to the pass-scoped keepalive
+    // vector so the fd number does NOT recycle into the next file's open
+    // (see LoadState above for the glibc-path-cache rationale). guard.fd
+    // is set to -1 to disarm this call's ScopedFd destructor.
+    std::filesystem::path fd_path{"/proc/self/fd/"};
+    fd_path += std::to_string(guard.fd);
+    auto loaded = PluginHandle::load(fd_path);
+    state.linux_fd_keepalive.push_back(guard.fd);
+    guard.fd = -1;
+#else
+    // macOS: no /proc/self/fd, but dyld loads `/dev/fd/N` from the held inode.
+    //
+    // A listed load (the session helper's only load) goes through the descriptor the hash was
+    // taken from, so a swap of the path after the hash check loads nothing else; there is no
+    // fallback to the path, and a failed load is a LoadError. The image is never unmapped: the
+    // helper's plugin queues blocks to the main queue and owns AppKit objects that the main
+    // thread may run or release after the plugin's shutdown call.
+    //
+    // scan() keeps the path load: the residual race window runs from the held-fd hash through
+    // dlopen's own open (the fd keeps the original inode alive, so a writer can rotate the path
+    // entry but not remove our inode).
+    const auto load_by_descriptor = [&] {
+        std::filesystem::path fd_path{"/dev/fd/"};
+        fd_path += std::to_string(guard.fd);
+        auto held = PluginHandle::load_via(file, fd_path, /*never_unmap=*/true);
+        state.held_fds.emplace_back(guard.fd); // the pass owns it from here
+        guard.fd = -1;
+        return held;
+    };
+    auto loaded = state.held_fd_only ? load_by_descriptor() : PluginHandle::load(file);
+#endif
+    if (loaded) {
+        // The descriptor name is plugin-self-declared and crosses the C ABI
+        // as a bare `const char*`. Validate it before constructing a
+        // std::string_view from it — the string_view(const char*) ctor calls
+        // strlen, which is UB on a null pointer that a malformed C plugin
+        // could set — and before any reserved-name / dispatch comparison, so
+        // a crafted name cannot diverge between this security check and a
+        // downstream C-string consumer of descriptor->name (#822).
+        const char* raw_name = loaded->descriptor()->name;
+        if (raw_name == nullptr || !is_valid_plugin_name(raw_name)) {
+            // Do NOT echo raw_name: it may carry NUL/control/newline bytes
+            // that would forge log lines or corrupt the error channel. The
+            // on-disk entry path is operator-controlled and safe to log.
+            spdlog::error("Plugin {} declares an invalid name — rejecting (a "
+                          "plugin name must be a non-empty [A-Za-z0-9_] "
+                          "identifier of at most {} bytes)",
+                          file.string(), kMaxPluginNameLen);
+            result.errors.push_back(
+                LoadError{file.string(), std::string{kInvalidNameReason}});
+            return;
+        }
+        const std::string_view plugin_name{raw_name};
+        if (is_reserved_plugin_name(plugin_name)) {
+            // #453: prevent a compromised plugin author from shadowing
+            // the Guardian (__guard__) or other reserved dispatch names.
+            // The handle destructs here and dlcloses the library.
+            spdlog::error("Plugin {} declares reserved name '{}' — rejecting to protect "
+                          "internal dispatch",
+                          file.string(), plugin_name);
+            result.errors.push_back(
+                LoadError{file.string(), std::string{kReservedNameReason} + ": '" +
+                                                     std::string{plugin_name} + "'"});
+            return;
+        }
+        if (is_retired_plugin_name(plugin_name)) {
+            // Pre-rename install guard (kept while a stale tar plugin can still exist): a stale
+            // pre-rename plugin beside the renamed one must not load. The handle destructs
+            // here and dlcloses the library.
+            spdlog::error("Plugin {} declares the retired pre-rename name '{}' - rejecting; "
+                          "install the renamed plugin and remove this file",
+                          file.string(), plugin_name);
+            result.errors.push_back(
+                LoadError{file.string(), std::string{kRetiredNameReason} + ": '" +
+                                                     std::string{plugin_name} + "'"});
+            return;
+        }
+        if (const auto invalid = validate_session_declarations(loaded->descriptor())) {
+            // The detail is one of a fixed set of strings: nothing the plugin supplied is echoed.
+            spdlog::error("Plugin {} has an invalid session declaration ({}) — rejecting",
+                          file.string(), *invalid);
+            result.errors.push_back(LoadError{
+                file.string(), std::string{kInvalidSessionDeclarationReason} + ": " + *invalid});
+            return;
+        }
+        if (!state.seen_names.insert(std::string{plugin_name}).second) {
+            // The handle destructs here and dlcloses the library (first file wins).
+            spdlog::warn("Plugin {} declares name '{}' already loaded from another file in "
+                         "this scan — rejecting (first file wins)",
+                         file.string(), plugin_name);
+            result.errors.push_back(
+                LoadError{file.string(), std::string{kDuplicateNameReason} + ": '" +
+                                                     std::string{plugin_name} + "'"});
+            return;
+        }
+        // Log with the on-disk entry path, not loaded->path(): on Linux
+        // the latter is `/proc/self/fd/N` (our race-free dlopen handle)
+        // which is useless in operator logs.
+        spdlog::info("Loaded plugin: {} v{} from {}", loaded->descriptor()->name,
+                     loaded->descriptor()->version, file.string());
+        std::error_code abs_ec;
+        const auto on_disk = std::filesystem::absolute(file, abs_ec);
+        loaded->source_path_ = abs_ec ? file : on_disk;
+        if (has_host_session_entry(session_declarations(loaded->descriptor()))) {
+            // Hashed under the handle held since before the load: what the session helper must
+            // find on disk. An empty hash is never listed to a helper.
+#ifdef _WIN32
+            loaded->sha256_ = sha256_from_handle(guard.h);
+#else
+            loaded->sha256_ = sha256_from_fd(held_fd);
+#endif
+            if (loaded->sha256_.empty())
+                spdlog::warn("Plugin {} could not be hashed: its session actions will not be "
+                             "reachable",
+                             file.string());
+        }
+        result.loaded.push_back(std::move(*loaded));
+    } else {
+        spdlog::error("Failed to load plugin {}: {}", file.string(),
+                      loaded.error().reason);
+        // Rewrite the error path to the on-disk entry path so the
+        // operator-visible error string isn't `/proc/self/fd/N`.
+        loaded.error().path = file.string();
+        result.errors.push_back(std::move(loaded.error()));
+    }
+}
+
 PluginLoader::ScanResult
 PluginLoader::scan(const std::filesystem::path& plugin_dir,
                    const std::unordered_map<std::string, std::string>& allowlist,
-                   const PluginSigningPolicy& signing) {
+                   const PluginSigningPolicy& signing, bool allowlist_required) {
     ScanResult result;
 
     if (!std::filesystem::is_directory(plugin_dir)) {
@@ -355,299 +805,62 @@ PluginLoader::scan(const std::filesystem::path& plugin_dir,
         return result;
     }
 
-    // W2.2 / #807 follow-up — glibc dlopen path cache.
-    //
-    // The /proc/self/fd/N path that the Linux branch passes to dlopen is
-    // CACHED by glibc keyed on the path string. If we close the fd at
-    // end-of-iteration and the next iteration's open() recycles the
-    // number (almost always true — fd allocation is lowest-available),
-    // every subsequent dlopen of /proc/self/fd/<reused-number> returns
-    // the FIRST plugin's cached handle. Symptom: every plugin's
-    // descriptor reports the name of the FIRST plugin loaded.
-    //
-    // Fix: stash each per-plugin fd into a vector with scope of the
-    // whole scan(), so fd numbers don't recycle across iterations and
-    // each /proc/self/fd/N stays unique while glibc resolves the path.
-    // Closed automatically at the end of scan() via vector destruction;
-    // the dlopen()-mapped .so stays loaded independently.
-    std::vector<int> linux_fd_keepalive; // POSIX-only; empty on macOS, no fd flow there
-
-    const bool enforce_allowlist = !allowlist.empty();
-    const bool enforce_signing = signing.enabled();
+    const bool enforce_allowlist = allowlist_required || !allowlist.empty();
     if (enforce_allowlist) {
         spdlog::info("Plugin allowlist enforcement active ({} entries)", allowlist.size());
     }
-    if (enforce_signing) {
+    if (signing.enabled()) {
         spdlog::info("Plugin code-signing enforcement active (trust bundle '{}', require={})",
                      signing.trust_bundle_path.string(), signing.require_signature);
     }
 
-    std::unordered_set<std::string> seen_names;
+    LoadState state;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(plugin_dir)) {
         if (!entry.is_regular_file())
             continue;
         if (entry.path().extension() != YUZU_SO_EXT)
             continue;
-
-            // W2.2 / #807: pin the inode by opening ONCE.
-            //
-            // POSIX: open with O_NOFOLLOW + O_CLOEXEC. The previous flow
-            //   sha256_file(path) → is_symlink(path) → dlopen(path)
-            // did three independent path resolutions, each racy against a writer
-            // in the plugin directory. We now hash via the held fd, and on Linux
-            // load via `/proc/self/fd/N` so dlopen sees the same inode the hash
-            // covered. On macOS there is no /proc/self/fd → dlopen bridge, so we
-            // close the fd and fall back to a path-based dlopen; the race window
-            // narrows (no separate symlink stat) but is not fully eliminated.
-            // Documented residual on darwin.
-            //
-            // Windows (cross-platform-debt closure): CreateFileW with
-            // FILE_SHARE_READ only (no SHARE_WRITE, no SHARE_DELETE) — while we
-            // hold the handle nothing can write to, delete, or rename our file,
-            // so the directory entry at this path cannot be re-pointed at a
-            // different inode. LoadLibraryW(path) therefore loads the same inode
-            // we hashed. FILE_FLAG_OPEN_REPARSE_POINT opens reparse points raw
-            // (matching POSIX O_NOFOLLOW) so we can refuse symlinks/junctions
-            // via the reparse-point attribute check.
-#ifdef _WIN32
-        struct ScopedHandle {
-            HANDLE h = INVALID_HANDLE_VALUE;
-            ScopedHandle() = default;
-            ~ScopedHandle() {
-                if (h != INVALID_HANDLE_VALUE)
-                    CloseHandle(h);
-            }
-            ScopedHandle(const ScopedHandle&) = delete;
-            ScopedHandle& operator=(const ScopedHandle&) = delete;
-            ScopedHandle(ScopedHandle&&) = delete;
-            ScopedHandle& operator=(ScopedHandle&&) = delete;
-        } guard;
-        guard.h = CreateFileW(entry.path().wstring().c_str(), GENERIC_READ,
-                              FILE_SHARE_READ, // path-swap blocked while held
-                              nullptr, OPEN_EXISTING,
-                              FILE_FLAG_OPEN_REPARSE_POINT, // don't follow symlinks
-                              nullptr);
-        if (guard.h == INVALID_HANDLE_VALUE) {
-            auto err = GetLastError();
-            spdlog::error("Plugin {} CreateFileW failed: {}", entry.path().string(), err);
-            result.errors.push_back(LoadError{
-                entry.path().string(), "CreateFileW failed with error " + std::to_string(err)});
-            continue;
-        }
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(guard.h, &info)) {
-            auto err = GetLastError();
-            spdlog::error("Plugin {} GetFileInformationByHandle failed: {}", entry.path().string(),
-                          err);
-            result.errors.push_back(
-                LoadError{entry.path().string(),
-                          "GetFileInformationByHandle failed with error " + std::to_string(err)});
-            continue;
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-            spdlog::warn("Plugin {} is a reparse point (symlink/junction) — skipping",
-                         entry.path().string());
-            result.errors.push_back(
-                LoadError{entry.path().string(), "symlinks not allowed in plugin directory"});
-            continue;
-        }
-#else
-        struct ScopedFd {
-            int fd = -1;
-            ~ScopedFd() {
-                if (fd >= 0)
-                    ::close(fd);
-            }
-        } guard;
-        guard.fd = ::open(entry.path().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (guard.fd < 0) {
-            if (errno == ELOOP) {
-                spdlog::warn("Plugin {} is a symlink — skipping", entry.path().string());
-                result.errors.push_back(
-                    LoadError{entry.path().string(), "symlinks not allowed in plugin directory"});
-            } else {
-                spdlog::error("Plugin {} open failed: {}", entry.path().string(),
-                              std::strerror(errno));
-                result.errors.push_back(LoadError{
-                    entry.path().string(), std::string{"open failed: "} + std::strerror(errno)});
-            }
-            continue;
-        }
-#endif
-
-        // Allowlist verification: hash the file BEFORE dlopen (on POSIX,
-        // hash from the fd we already hold, so the swap-after-hash TOCTOU
-        // is closed).
-        if (enforce_allowlist) {
-            auto fname = entry.path().filename().string();
-            auto it = allowlist.find(fname);
-            if (it == allowlist.end()) {
-                spdlog::warn("Plugin {} not in allowlist — skipping", fname);
-                result.errors.push_back(
-                    LoadError{entry.path().string(), "not in plugin allowlist"});
-                continue;
-            }
-
-#ifdef _WIN32
-            auto actual_hash = sha256_from_handle(guard.h);
-#else
-            auto actual_hash = sha256_from_fd(guard.fd);
-#endif
-            if (actual_hash.empty()) {
-                result.errors.push_back(
-                    LoadError{entry.path().string(), "failed to compute SHA-256 hash"});
-                continue;
-            }
-
-            if (actual_hash != it->second) {
-                spdlog::error("Plugin {} hash mismatch: expected={}, actual={}", fname, it->second,
-                              actual_hash);
-                result.errors.push_back(LoadError{entry.path().string(),
-                                                  "SHA-256 hash mismatch (expected " + it->second +
-                                                      ", got " + actual_hash + ")"});
-                continue;
-            }
-            spdlog::debug("Plugin {} hash verified: {}", fname, actual_hash);
-        }
-
-        // Code-signing verification — runs after allowlist (cheap-fail-first)
-        // and before dlopen so a malformed/sig-bad library is never mapped.
-        // Two-mode contract:
-        //   * require_signature=true  → no sig OR bad sig = reject
-        //   * require_signature=false → no sig is allowed (transitional);
-        //     a sig file present must still verify or the plugin is
-        //     rejected (defence against attacker-supplied malicious .sig).
-        //
-        // Note: signature verification re-reads the plugin file from path
-        // (CMS_verify wants a BIO). A swap between the held-fd hash and
-        // this verify would cause CMS_verify to fail (digest mismatch over
-        // tampered content), so the race window here is self-protecting
-        // via the cryptographic check.
-        if (enforce_signing) {
-            auto sig_path = entry.path();
-            sig_path += ".sig";
-            const bool sig_present = std::filesystem::exists(sig_path);
-            if (!sig_present && !signing.require_signature) {
-                spdlog::debug("Plugin {} has no signature (require=false), allowing",
-                              entry.path().filename().string());
-            } else {
-                auto err = verify_plugin_signature(entry.path(), signing.trust_bundle_path);
-                if (err) {
-                    spdlog::error("Plugin {} signature rejected: {}", entry.path().string(), *err);
-                    result.errors.push_back(LoadError{entry.path().string(), std::move(*err)});
-                    continue;
-                }
-                spdlog::info("Plugin {} signature verified", entry.path().filename().string());
-            }
-        }
-
-#ifdef _WIN32
-        // Symlinks were refused at handle-open time via FILE_FLAG_OPEN_REPARSE_POINT
-        // + FILE_ATTRIBUTE_REPARSE_POINT check — no separate is_symlink stat
-        // needed (and using one would re-introduce a path resolution race).
-        // LoadLibraryW(path) is safe here even though it is path-based: the
-        // FILE_SHARE_READ-only handle we still hold in `guard` prevents any
-        // other party from writing to, deleting, or renaming our file, so the
-        // directory entry at this path cannot be re-pointed at a different
-        // inode while LoadLibrary resolves it.
-        auto loaded = PluginHandle::load(entry.path());
-#elif defined(__linux__)
-        // Linux: load via /proc/self/fd/N — the kernel resolves this to the
-        // open file description we hold, so the same inode the hash covered
-        // is the one dlopen maps. Full TOCTOU close.
-        //
-        // After dlopen, transfer fd ownership to the scan-scoped keepalive
-        // vector so the fd number does NOT recycle into the next iteration
-        // (see the keepalive declaration above for the glibc-path-cache
-        // rationale). guard.fd is set to -1 to disarm the per-iteration
-        // ScopedFd destructor.
-        std::filesystem::path fd_path{"/proc/self/fd/"};
-        fd_path += std::to_string(guard.fd);
-        auto loaded = PluginHandle::load(fd_path);
-        linux_fd_keepalive.push_back(guard.fd);
-        guard.fd = -1;
-#else
-        // macOS: no /proc/self/fd. Fall back to path-based dlopen. The
-        // residual race window is from the moment of the held-fd hash
-        // through dlopen's internal open. The fd holds the original inode
-        // open, so a writer who replaces the path entry can rotate the
-        // inode but cannot remove ours from disk while we hold it — that
-        // narrows but does not eliminate the race. Tracked as follow-up
-        // for a Darwin-specific fix (likely via private dyld API).
-        auto loaded = PluginHandle::load(entry.path());
-#endif
-        if (loaded) {
-            // The descriptor name is plugin-self-declared and crosses the C ABI
-            // as a bare `const char*`. Validate it before constructing a
-            // std::string_view from it — the string_view(const char*) ctor calls
-            // strlen, which is UB on a null pointer that a malformed C plugin
-            // could set — and before any reserved-name / dispatch comparison, so
-            // a crafted name cannot diverge between this security check and a
-            // downstream C-string consumer of descriptor->name (#822).
-            const char* raw_name = loaded->descriptor()->name;
-            if (raw_name == nullptr || !is_valid_plugin_name(raw_name)) {
-                // Do NOT echo raw_name: it may carry NUL/control/newline bytes
-                // that would forge log lines or corrupt the error channel. The
-                // on-disk entry path is operator-controlled and safe to log.
-                spdlog::error("Plugin {} declares an invalid name — rejecting (a "
-                              "plugin name must be a non-empty [A-Za-z0-9_] "
-                              "identifier of at most {} bytes)",
-                              entry.path().string(), kMaxPluginNameLen);
-                result.errors.push_back(
-                    LoadError{entry.path().string(), std::string{kInvalidNameReason}});
-                continue;
-            }
-            const std::string_view plugin_name{raw_name};
-            if (is_reserved_plugin_name(plugin_name)) {
-                // #453: prevent a compromised plugin author from shadowing
-                // the Guardian (__guard__) or other reserved dispatch names.
-                // The handle destructs here and dlcloses the library.
-                spdlog::error("Plugin {} declares reserved name '{}' — rejecting to protect "
-                              "internal dispatch",
-                              entry.path().string(), plugin_name);
-                result.errors.push_back(
-                    LoadError{entry.path().string(), std::string{kReservedNameReason} + ": '" +
-                                                         std::string{plugin_name} + "'"});
-                continue;
-            }
-            if (!seen_names.insert(std::string{plugin_name}).second) {
-                // The handle destructs here and dlcloses the library (first file wins).
-                spdlog::warn("Plugin {} declares name '{}' already loaded from another file in "
-                             "this scan — rejecting (first file wins)",
-                             entry.path().string(), plugin_name);
-                result.errors.push_back(
-                    LoadError{entry.path().string(), std::string{kDuplicateNameReason} + ": '" +
-                                                         std::string{plugin_name} + "'"});
-                continue;
-            }
-            // Log with the on-disk entry path, not loaded->path(): on Linux
-            // the latter is `/proc/self/fd/N` (our race-free dlopen handle)
-            // which is useless in operator logs.
-            spdlog::info("Loaded plugin: {} v{} from {}", loaded->descriptor()->name,
-                         loaded->descriptor()->version, entry.path().string());
-            result.loaded.push_back(std::move(*loaded));
-        } else {
-            spdlog::error("Failed to load plugin {}: {}", entry.path().string(),
-                          loaded.error().reason);
-            // Rewrite the error path to the on-disk entry path so the
-            // operator-visible error string isn't `/proc/self/fd/N`.
-            loaded.error().path = entry.path().string();
-            result.errors.push_back(std::move(loaded.error()));
-        }
+        load_file(entry.path(), enforce_allowlist ? &allowlist : nullptr, signing, state, result);
     }
 
-#ifdef __linux__
-    // Plugins are all dlopen'd and the dynamic linker has its own
-    // mapping for each .so — safe to release the keepalive fds now.
-    // The path-cache collision risk is gone the moment we move past
-    // the scan loop, since no further dlopen of /proc/self/fd/N will
-    // be issued.
-    for (int fd : linux_fd_keepalive) {
-        if (fd >= 0)
-            ::close(fd);
-    }
-#endif
+    return result;
+}
 
+PluginLoader::ScanResult PluginLoader::load_listed(std::span<const ListedPlugin> listed) {
+    return load_listed_hooked(listed, nullptr);
+}
+
+PluginLoader::ScanResult
+PluginLoader::load_listed_for_test(std::span<const ListedPlugin> listed,
+                                   const std::function<void()>& after_hash) {
+    return load_listed_hooked(listed, &after_hash);
+}
+
+PluginLoader::ScanResult
+PluginLoader::load_listed_hooked(std::span<const ListedPlugin> listed,
+                                 const std::function<void()>* after_hash) {
+    ScanResult result;
+    LoadState state;
+    state.held_fd_only = true;
+    state.after_hash = after_hash;
+    for (const auto& item : listed) {
+        std::error_code ec;
+        if (!item.path.is_absolute() || item.path.extension() != YUZU_SO_EXT) {
+            result.errors.push_back(
+                LoadError{item.path.string(),
+                          "a listed plugin path must be absolute and end in " YUZU_SO_EXT});
+            continue;
+        }
+        if (!std::filesystem::is_regular_file(item.path, ec)) {
+            result.errors.push_back(
+                LoadError{item.path.string(), "listed plugin is not a regular file"});
+            continue;
+        }
+        // The listed hash is a one-entry allowlist: checked under the held handle, before the load.
+        const std::unordered_map<std::string, std::string> expected{
+            {item.path.filename().string(), item.sha256}};
+        load_file(item.path, &expected, PluginSigningPolicy{}, state, result);
+    }
     return result;
 }
 

@@ -11,19 +11,24 @@
 // This sink lets each route owner's `register_routes(HttpRouteSink&, ...)`
 // overload be exercised in-process. Single-threaded, no sockets, nothing
 // for TSan's interceptors to fight with.
+// Concurrent dispatch() calls from several threads are safe only while the registered handlers
+// use const routes/state (dispatch() reads routes_ and builds its Request/Response locally; none
+// of it locks, and add() must not run after registration) - test_health_routes.cpp's
+// scrape-vs-publish cases (#7098) rely on that.
 //
 // WHAT THIS SINK MODELS, AND WHAT IT DOES NOT (#1786).
 // It reproduces httplib::Server's REQUEST PARSING for the handful of fields
 // handlers actually read: the path, the query string, an
 // `application/x-www-form-urlencoded` body (both into the same `req.params`
-// multimap, query first so query values win — httplib's own precedence),
+// ordered multimap, query first so query values win — httplib's own precedence),
 // headers, and the regex captures in `req.matches`. Anything else is NOT
 // modelled, and a test must not be read as evidence about it:
 //   - no percent-decoding of the path (httplib routes on
 //     `decode_path_component`), so `%2E`-encoded paths behave differently;
 //   - no multipart and no chunked transfer-encoding;
-//   - `extra_headers` is a map, so DUPLICATE headers (the classic
-//     `Origin:`-twice CSRF desync probe) cannot be synthesized at all, and
+//   - no 256-byte path limit for regex routes (httplib 0.59 answers 404 for a longer path);
+//   - `extra_headers` is a map, so it cannot carry DUPLICATE headers (the classic
+//     `Origin:`-twice CSRF desync probe); `repeated_headers` can, and
 //     `Request::set_header` SILENTLY DROPS any value failing `is_field_value`
 //     (e.g. one padded with whitespace, which httplib trims on the wire before
 //     it ever reaches set_header) — so a header a test sets may simply not be
@@ -31,7 +36,12 @@
 //   - none of the request PIPELINE runs — no pre-routing chokepoint
 //     (on-behalf-of rejection, quotas, rate limiting), no post-routing
 //     handler (security headers). A gate that moves into pre-routing will
-//     leave every sink test green while the route-level gate is gone.
+//     leave every sink test green while the route-level gate is gone;
+//   - no post-read stage: this sink never consults `PostReadStageRegistry`,
+//     never records into `RouteInventory`, and never refuses an unclassified
+//     route once sealed, so the body cap, the step-up chokepoint and the
+//     fail-closed registration refusal are all absent here (a socket test
+//     with `PostReadStageScope`, post_read_stage_test_support.hpp, covers them).
 // A fixture that needs any of the above needs a live socket, not this sink.
 //
 // TWO INVARIANTS FOR FIXTURES USING THIS SINK:
@@ -48,15 +58,18 @@
 //     branch. That is exactly the false-green #1786 fixed; it is re-armable
 //     by omitting the argument.
 //
-// `httplib::detail::` is an INTERNAL httplib API (pinned to 0.37.x here:
+// `httplib::detail::` is an INTERNAL httplib API (compiled against 0.59.0 here:
 // `parse_query_text`, `extract_media_type`). That dependency predates this
 // file's current form and is deliberate — no public equivalent exists, and
 // the failure mode of an httplib bump is a loud compile error in a test-only
 // header, never silent misbehaviour.
 
 #include "http_route_sink.hpp"
+#include "request_credential_pin.hpp"
 
 #include <httplib.h>
+
+#include <functional>
 
 #include <memory>
 #include <regex>
@@ -127,11 +140,24 @@ public:
                 httplib::detail::parse_query_text(query_text, req.params);
             if (!content_type.empty())
                 req.set_header("Content-Type", content_type);
+            // Headers every request from this sink carries (e.g. a browser's same-site
+            // Origin); per-call extra_headers below still win.
+            for (const auto& [name, value] : default_headers) {
+                req.set_header(name, value);
+            }
             // Inject test-supplied headers. Done AFTER Content-Type so a
             // test that explicitly overrides Content-Type via the map
             // wins (rare, but a valid scenario).
+            // httplib keeps header duplicates (an insertion-ordered multimap) and a read
+            // returns the first one: erase the existing value so the per-call header wins.
             for (const auto& [name, value] : extra_headers) {
+                req.headers.erase(name);
                 req.set_header(name, value);
+            }
+            // Repeated field lines, which the map above cannot carry: each pair is added as
+            // another occurrence, in order, as a client sending the header twice would.
+            for (const auto& [name, value] : repeated_headers) {
+                req.headers.emplace(name, value);
             }
 
             // httplib::Server parses an `application/x-www-form-urlencoded` body
@@ -164,11 +190,28 @@ public:
 
             auto res = std::make_unique<httplib::Response>();
             res->status = 200;
+            // As in the server: one credential for the whole request (pre-routing to
+            // post-routing), and none carried to the next one.
+            const yuzu::server::request_pin::RequestScope pin_scope;
+            if (pre_routing)
+                pre_routing(req);
             route.handler(req, *res);
             return res;
         }
         return nullptr;
     }
+
+    /// Runs inside the request's pin scope, before the handler: stands in for what the server's
+    /// pre-routing resolved.
+    std::function<void(const httplib::Request&)> pre_routing;
+
+    /// Sent with every dispatch before per-call headers (which override by name).
+    std::unordered_map<std::string, std::string> default_headers;
+
+    /// Request header lines added to every dispatch AFTER the per-call headers, one occurrence
+    /// per pair and never replacing one already set, so a test can send the same field twice.
+    /// Clear it when the case is done.
+    std::vector<std::pair<std::string, std::string>> repeated_headers;
 
     /// Convenience wrappers for common verbs.
     auto Get(const std::string& path) { return dispatch("GET", path); }
@@ -222,5 +265,80 @@ private:
 
     std::vector<Route> routes_;
 };
+
+
+/// Drive a response's chunked content provider ONCE with a capturing DataSink and return what it wrote.
+/// The sink hands back the real `httplib::Response`; an SSE provider writes only through
+/// `DataSink::write`, drains the subscription queue (replayed + live events) and ends with a
+/// heartbeat, so one invocation yields the frames queued so far. Precondition: the response has a
+/// chunked provider (`res.content_provider_` set) and at least one frame is already queued, otherwise
+/// the provider waits out its own 3 s idle timeout. Not modelled: transfer-encoding framing, a second
+/// invocation, or a slow reader.
+inline std::string drain_chunked_provider_once(httplib::Response& res) {
+    std::string out;
+    httplib::DataSink sink;
+    sink.write = [&out](const char* d, size_t n) {
+        out.append(d, n);
+        return true;
+    };
+    sink.is_writable = [] { return true; };
+    sink.done = [] {};
+    if (res.content_provider_)
+        res.content_provider_(0, 0, sink);
+    return out;
+}
+
+/// What one invocation of a chunked content provider did: the bytes it wrote, the bool it
+/// returned, and whether it called `sink.done()`. `drain_chunked_provider_once` discards the last
+/// two, which are exactly how a provider ends a body: `done()` then `true` is a clean chunked
+/// terminator, `false` without `done()` is a truncated body (`Error::Canceled`), and `true`
+/// without `done()` keeps the body open for another call.
+struct ChunkedProviderRun {
+    std::string body;
+    bool returned{false};   ///< the provider's return value
+    bool done_called{false}; ///< whether it called `sink.done()`
+};
+
+/// As `drain_chunked_provider_once`, but also reports the provider's return value and whether it
+/// called `done()`. Same preconditions and the same unmodelled behaviour (transfer-encoding
+/// framing, a second invocation, a slow reader). A response with no chunked provider reports
+/// `returned == false` and an empty body.
+inline ChunkedProviderRun drive_chunked_provider_once(httplib::Response& res) {
+    ChunkedProviderRun run;
+    httplib::DataSink sink;
+    sink.write = [&run](const char* d, size_t n) {
+        run.body.append(d, n);
+        return true;
+    };
+    sink.is_writable = [] { return true; };
+    sink.done = [&run] { run.done_called = true; };
+    if (res.content_provider_)
+        run.returned = res.content_provider_(0, 0, sink);
+    return run;
+}
+
+/// As `drive_chunked_provider_once`, with `after_write(n)` run after the n-th sink write: what a
+/// slow socket looks like from the stream authority watch's side.
+inline ChunkedProviderRun
+drive_chunked_provider_with_hook(httplib::Response& res,
+                                 const std::function<void(int)>& after_write) {
+    ChunkedProviderRun run;
+    int writes = 0;
+    httplib::DataSink sink;
+    sink.write = [&](const char* d, size_t n) {
+        run.body.append(d, n);
+        after_write(++writes);
+        return true;
+    };
+    sink.is_writable = [] {
+        return true;
+    };
+    sink.done = [&run] {
+        run.done_called = true;
+    };
+    if (res.content_provider_)
+        run.returned = res.content_provider_(0, 0, sink);
+    return run;
+}
 
 } // namespace yuzu::server::test

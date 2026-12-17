@@ -11,7 +11,8 @@
 
 #include <yuzu/agent/spark.hpp>
 
-#include "test_helpers.hpp" // yuzu::test::spin_until
+#include "test_bounded_return.hpp" // yuzu::test::must_return_within
+#include "test_helpers.hpp"       // yuzu::test::spin_until
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -19,13 +20,20 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <variant>
+#include <vector>
 
 using namespace yuzu::agent;
 namespace gpb = ::yuzu::guardian::v1;
@@ -225,6 +233,10 @@ gpb::GuaranteedStatePush one_rule_push(const std::string& rule_id, const std::st
 
 using RD = GuardianArmAckLedger::RetryDecision;
 using RT = GuardianSparkRuntime;
+using OB = GuardianArmAckLedger::ObligationForTest;
+using BFS = GuardianArmAckLedger::BeginFaultSite;
+using DFS = GuardianArmAckLedger::DrainFaultSite;
+using NamedRules = std::set<std::string, std::less<>>;
 
 /// #5459 (option D) rig: a real GuardianSparkRuntime + real GuardianArmAckLedger over the
 /// file's FakeBackend, with deterministic, sleep-free wedge creation. The runtime's
@@ -326,8 +338,42 @@ struct Rig5459 {
         REQUIRE(yuzu::test::spin_until([&] { return rt->claim_queue_depth_for_test(key_of(path)) == 0; },
                                        std::chrono::seconds(10)));
     }
-    void open_app(std::size_t applied = 1) { ledger.begin_application(1, digest, false, applied); }
+    void open_app(std::size_t applied = 1) { ledger.begin_delta_application(1, digest, applied, {"r1"}); }
     [[nodiscard]] RD retry() { return ledger.decide_retry(1, digest, false, *rt); }
+    /// #5547: a delta application (full_sync == false, so retry() matches it) naming `named`.
+    void open_delta(const NamedRules& named = {}, std::size_t applied = 1) {
+        ledger.begin_delta_application(1, digest, applied, named);
+    }
+    /// #5547: a full-sync application (Application::full_sync == true, so it matches
+    /// retry_full(), not retry()).
+    void open_full(std::size_t applied = 1) { ledger.begin_full_application(1, digest, applied); }
+    [[nodiscard]] RD retry_full() { return ledger.decide_retry(1, digest, true, *rt); }
+    /// arm_stats().failed, i.e. resolved_failed.
+    [[nodiscard]] std::size_t failed_gauge() const {
+        const auto s = ledger.arm_stats();
+        REQUIRE(s.has_value());
+        return static_cast<std::size_t>(s->failed);
+    }
+    /// Invariant: resolved_failed == failed_receipts.size() + failed_ids.size().
+    [[nodiscard]] bool counts_consistent() const {
+        return failed_gauge() ==
+               ledger.failed_receipt_count_for_test() + ledger.failed_id_count_for_test();
+    }
+    /// The late success of a Pending arm: released, adopted/committed, receipt terminal.
+    void commit(const RT::ArmReceipt& receipt, const std::string& path) {
+        b->release_path(path);
+        REQUIRE(yuzu::test::spin_until([&] { return rt->is_terminal(receipt); },
+                                       std::chrono::seconds(10)));
+    }
+    /// Everything exact about the current application, for before/after equality.
+    [[nodiscard]] auto snapshot() const {
+        return std::make_tuple(
+            ledger.pending_generation(), ledger.applied_count(), ledger.pending_count_for_test(),
+            ledger.failed_receipt_count_for_test(), ledger.failed_id_count_for_test(),
+            ledger.sync_failed_count_for_test(), ledger.boot_origin_count_for_test(),
+            ledger.boot_claim_count_for_test(), failed_gauge(), ledger.latched_failure_for_test(),
+            ledger.inherited_latch_for_test(), ledger.wedge_suppress_count_for_test());
+    }
 };
 
 } // namespace
@@ -382,14 +428,14 @@ TEST_CASE("GuardianArmAckLedger: a superseded application's stale receipt cannot
     auto rt = make_rt(r, b, GuardianSparkRuntime::Config{.backend_op_deadline = std::chrono::seconds(30)});
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(/*generation=*/1, "content-a", /*full_sync=*/false, /*applied=*/1);
+    ledger.begin_delta_application(/*generation=*/1, "content-a", /*applied=*/1, {"r1"});
     auto r1 = accept(*rt, "r1", "/a");
     ledger.add_pending("r1", r1);
     CHECK_FALSE(ledger.can_advance()); // r1 still pending
 
     // A higher-generation application supersedes it before r1 ever resolves - r1's own
     // claim is NOT re-added to generation 2; generation 2 gets its own, different rule.
-    ledger.begin_application(/*generation=*/2, "content-b", /*full_sync=*/false, /*applied=*/1);
+    ledger.begin_delta_application(/*generation=*/2, "content-b", /*applied=*/1, {"r1"});
     auto r2 = accept(*rt, "r2", "/b");
     ledger.add_pending("r2", r2);
     CHECK_FALSE(ledger.can_advance()); // r2 still pending - not vacuously true
@@ -427,7 +473,7 @@ TEST_CASE("GuardianArmAckLedger: can_advance() is false with zero pending, zero 
     REQUIRE(rt->receipt_status(receipt) == GuardianSparkRuntime::ReceiptStatus::Failed);
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, "content", false, 0);
+    ledger.begin_delta_application(1, "content", 0, {"r1"});
     ledger.add_pending("r1", receipt);
     ledger.drain_locked(*rt, 10);
     CHECK(ledger.can_advance() == false);
@@ -442,7 +488,7 @@ TEST_CASE("GuardianArmAckLedger: a latched teardown failure holds the generation
     auto rt = make_rt(r, b, GuardianSparkRuntime::Config{.backend_op_deadline = std::chrono::seconds(30)});
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, "content", false, 0);
+    ledger.begin_delta_application(1, "content", 0, {"r1"});
     ledger.latch_failure(); // e.g. this generation's full_sync kv sweep failed
     auto receipt = accept(*rt, "r1");
     ledger.add_pending("r1", receipt);
@@ -475,7 +521,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): identical (generation, content,
     const std::string content_y(64, 'b');
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(5, content_x, false, 3);
+    ledger.begin_delta_application(5, content_x, 3, {"r1"});
     ledger.add_pending("r1", accept(*rt, "r1"));
     REQUIRE(b->wait_entered_hang(std::chrono::seconds(30)));
 
@@ -510,7 +556,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): once a pending receipt resolves
     const std::string content_x(64, 'a'); // see the sibling Suppress test above for why
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(5, content_x, false, 1);
+    ledger.begin_delta_application(5, content_x, 1, {"r1"});
     auto receipt = accept(*rt, "r1");
     ledger.add_pending("r1", receipt);
     REQUIRE(b->wait_entered_hang(std::chrono::seconds(30)));
@@ -532,7 +578,7 @@ TEST_CASE("GuardianArmAckLedger::drain_locked(): bounded per call - 3 pending "
     auto rt = make_rt(r, b, GuardianSparkRuntime::Config{.backend_op_deadline = std::chrono::seconds(30)});
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, "content", false, 3);
+    ledger.begin_delta_application(1, "content", 3, {"r1"});
     // 3 DISTINCT keys (paths) - same-key siblings would queue behind one shared
     // arm instead of each dispatching (and parking) their own, per R5.2.
     auto r1 = accept(*rt, "r1", "/a");
@@ -566,7 +612,7 @@ TEST_CASE("GuardianArmAckLedger::retire(): drops the current application without
     auto rt = make_rt(r, b, GuardianSparkRuntime::Config{.backend_op_deadline = std::chrono::seconds(30)});
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, "content", false, 1);
+    ledger.begin_delta_application(1, "content", 1, {"r1"});
     ledger.add_pending("r1", accept(*rt, "r1"));
     REQUIRE(b->wait_entered_hang(std::chrono::seconds(30)));
 
@@ -602,7 +648,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): no pending receipts and no reta
     GuardianArmAckLedger ledger;
     // Nothing was ever Accepted this application (the ordinary case at
     // prefer_spark_=false) - pending stays empty for its whole lifetime.
-    ledger.begin_application(5, content, false, 3);
+    ledger.begin_delta_application(5, content, 3, {"r1"});
     CHECK(ledger.can_advance()); // trivially true - nothing to hold the generation
 
     // TARGET (sec-1/arch-1): before the fix, an identical (generation, content,
@@ -631,7 +677,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): default-path pin - with nothing
     Rig5459 f;
     CHECK(f.retry() == RD::Reapply); // no current application at all
 
-    f.ledger.begin_application(5, f.digest, false, 3); // nothing is ever add_pending()ed
+    f.ledger.begin_delta_application(5, f.digest, 3, {"r1"}); // nothing is ever add_pending()ed
     CHECK(f.ledger.decide_retry(5, f.digest, false, *f.rt) == RD::Reapply); // identical retry
     CHECK(f.ledger.decide_retry(6, f.digest, false, *f.rt) == RD::Reapply);
     CHECK(f.ledger.decide_retry(5, std::string(64, 'b'), false, *f.rt) == RD::Reapply);
@@ -646,7 +692,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): default-path pin - with nothing
     // A sentinel content_id on the OPEN application never matches either, even against
     // itself, and even with an outstanding wedge in it.
     auto w = f.wedge("r1", "/a");
-    f.ledger.begin_application(5, "", false, 1);
+    f.ledger.begin_delta_application(5, "", 1, {"r1"});
     f.ledger.add_pending("r1", w);
     CHECK(f.ledger.drain_locked(*f.rt, 10) == 1);
     CHECK(f.ledger.decide_retry(5, "", false, *f.rt) == RD::Reapply);
@@ -654,7 +700,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): default-path pin - with nothing
     // An EMPTY application (nothing add_pending()ed) is Reapply even while the runtime
     // itself holds a live outstanding wedge: the ledger only reasons about receipts ITS
     // application accepted, so a wedge it never saw can never turn a decision into Suppress.
-    f.ledger.begin_application(7, f.digest, false, 1);
+    f.ledger.begin_delta_application(7, f.digest, 1, {"r1"});
     CHECK(f.rt->receipt_recovery_status(w) == RT::RecoveryStatus::WedgeEligible);
     CHECK(f.ledger.decide_retry(7, f.digest, false, *f.rt) == RD::Reapply);
     CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
@@ -675,7 +721,7 @@ TEST_CASE("GuardianArmAckLedger::drain_locked(): failed_out feeds an async arm "
     auto rt = make_rt(r, b, GuardianSparkRuntime::Config{.backend_op_deadline = std::chrono::seconds(30)});
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, std::string(64, 'd'), false, 1);
+    ledger.begin_delta_application(1, std::string(64, 'd'), 1, {"r1"});
     auto receipt = accept(*rt, "r1");
     ledger.add_pending("r1", receipt);
     REQUIRE(b->wait_entered_hang(std::chrono::seconds(30)));
@@ -715,7 +761,7 @@ TEST_CASE("GuardianArmAckLedger::drain_locked(): failed_out feeds an async arm "
     b->hang_next_arm.store(true);
     yuzu::test::ScopeExit release_guard{[&] { b->release_hang(); }};
     GuardianArmAckLedger ledger2;
-    ledger2.begin_application(2, std::string(64, 'e'), false, 1);
+    ledger2.begin_delta_application(2, std::string(64, 'e'), 1, {"r1"});
     auto receipt2 = accept(*rt, "r2");
     ledger2.add_pending("r2", receipt2);
     REQUIRE(b->wait_entered_hang(std::chrono::seconds(30)));
@@ -787,7 +833,7 @@ TEST_CASE("GuardianArmAckLedger::arm_stats(): a live empty application reads a "
           "PRESENT {0, 0} - the common case, not the same as no application at all",
           "[spark][ack][arm_stats]") {
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, "content", false, 0);
+    ledger.begin_delta_application(1, "content", 0, {"r1"});
     const auto s = ledger.arm_stats();
     REQUIRE(s.has_value());
     CHECK(s->pending == 0);
@@ -806,7 +852,7 @@ TEST_CASE("GuardianArmAckLedger::arm_stats(): an accepted receipt increases pend
     REQUIRE(b->wait_entered_hang(std::chrono::seconds(30)));
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, "content", false, 1);
+    ledger.begin_delta_application(1, "content", 1, {"r1"});
     ledger.add_pending("r1", receipt);
     {
         const auto s = ledger.arm_stats();
@@ -826,7 +872,7 @@ TEST_CASE("GuardianArmAckLedger::arm_stats(): an accepted receipt increases pend
 }
 
 TEST_CASE("GuardianArmAckLedger::arm_stats(): a Failed drain increases failed; "
-          "RED-FIRST - replacing the application via begin_application() (the "
+          "RED-FIRST - replacing the application via begin_delta_application() (the "
           "same path decide_retry()'s Reapply takes on an ordinary retry) "
           "brings a PRESENT failed back to 0",
           "[spark][ack][arm_stats]") {
@@ -851,7 +897,7 @@ TEST_CASE("GuardianArmAckLedger::arm_stats(): a Failed drain increases failed; "
     REQUIRE(rt->receipt_status(receipt) == GuardianSparkRuntime::ReceiptStatus::Failed);
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, "content", false, 1);
+    ledger.begin_delta_application(1, "content", 1, {"r1"});
     ledger.add_pending("r1", receipt);
     ledger.drain_locked(*rt, 10);
 
@@ -866,7 +912,7 @@ TEST_CASE("GuardianArmAckLedger::arm_stats(): a Failed drain increases failed; "
     // NEXT push for a generation decide_retry() sent to Reapply because
     // resolved_failed > 0 (see the "identical (generation, content, full_sync) is
     // Suppress" test above, which pins that Reapply trigger).
-    ledger.begin_application(2, "content-2", false, 0);
+    ledger.begin_delta_application(2, "content-2", 0, {"r1"});
     const auto s = ledger.arm_stats();
     REQUIRE(s.has_value()); // PRESENT zero, not merely "no longer 1", and not absent
     CHECK(s->pending == 0);
@@ -903,7 +949,7 @@ TEST_CASE("GuardianArmAckLedger::drain_locked(): a Wedged receipt (timed out whi
     REQUIRE(rt->receipt_status(receipt) == GuardianSparkRuntime::ReceiptStatus::Wedged);
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, "content", false, 1);
+    ledger.begin_delta_application(1, "content", 1, {"r1"});
     ledger.add_pending("r1", receipt);
 
     std::size_t failed_out = 0;
@@ -951,7 +997,7 @@ TEST_CASE("GuardianArmAckLedger::drain_locked(): concern 2 (rung 9c PR-5d) - a W
     // #5459: a real SHA-256-shaped content_id (decide_retry() never trusts a sentinel).
     const std::string digest(64, 'a');
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, digest, false, 1);
+    ledger.begin_delta_application(1, digest, 1, {"r1"});
     ledger.add_pending("r1", receipt);
 
     // First drain: resolves Wedged as an ordinary failure, exactly like the sibling
@@ -1030,7 +1076,7 @@ TEST_CASE("GuardianArmAckLedger::drain_locked(): concern 2 - a Wedged receipt th
 
     const std::string digest(64, 'a');
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, digest, false, 1);
+    ledger.begin_delta_application(1, digest, 1, {"r1"});
     ledger.add_pending("r1", receipt);
     std::size_t failed_out = 0;
     CHECK(ledger.drain_locked(*rt, /*max_per_tick=*/10, &failed_out) == 1);
@@ -1124,7 +1170,7 @@ TEST_CASE("GuardianArmAckLedger::drain_locked(): a CongestionExpired receipt (ti
     REQUIRE(rt->receipt_status(r2_receipt) == GuardianSparkRuntime::ReceiptStatus::CongestionExpired);
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, "content", false, 2);
+    ledger.begin_delta_application(1, "content", 2, {"r1"});
     ledger.add_pending("r1", r1_receipt);
     ledger.add_pending("r2", r2_receipt);
 
@@ -1178,8 +1224,9 @@ TEST_CASE("GuardianArmAckLedger::can_advance(): never acknowledges an outstandin
 
     // The old waiver acknowledged after 3 identical re-applies. There is none now: six
     // identical re-applications, each re-observing the same retained claim, never
-    // acknowledge. (Each begin_application() replaces the application wholesale, so each
-    // starts with fresh accounting and a fresh suppression budget.)
+    // acknowledge. (Each open_app() names r1, the only rule in play, so the delta drops r1's
+    // old entry and each application starts with fresh accounting and a fresh suppression
+    // budget.)
     for (int i = 1; i <= 6; ++i) {
         f.open_app();
         f.ledger.add_pending("r1", accept(*f.rt, "r1", "/a")); // Reobserved: same underlying claim
@@ -1196,7 +1243,7 @@ TEST_CASE("GuardianArmAckLedger::can_advance(): never acknowledges an outstandin
     }
 
     // A DISTINCT push (different content) is a fresh application with clean accounting.
-    f.ledger.begin_application(1, std::string(64, 'b'), false, 1);
+    f.ledger.begin_delta_application(1, std::string(64, 'b'), 1, {"r1"});
     CHECK(f.ledger.failed_receipt_count_for_test() == 0); // no leak
     CHECK(f.ledger.can_advance()); // trivially true - nothing pending or failed YET
 }
@@ -1356,7 +1403,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): a wedge plus an UNDRAINED ordin
 
 TEST_CASE("GuardianArmAckLedger::decide_retry(): safety valve - kWedgeSuppressMaxDecisions "
           "wedge Suppresses, then Reapply; Pending-only suppression never spends the "
-          "budget; only begin_application()/retire() reset it (#5459)",
+          "budget; only begin_*_application()/retire() reset it (#5459)",
           "[spark][ack][5459]") {
     Rig5459 f;
     auto w = f.wedge("r1", "/a");
@@ -1398,13 +1445,59 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): safety valve - kWedgeSuppressMa
         CHECK(g.retry() == RD::Suppress);
 }
 
-// The operator docs (user manual and flip gate) state the valve as "10 suppressions, about
-// 330 s at the 30 s heartbeat". Pin the number itself so a change to the constant is a
-// decision that has to touch those docs, not an accident (the budget tests below are written
-// in terms of the constant and would follow it silently).
+TEST_CASE("GuardianArmAckLedger::decide_retry(): safety valve - a push kWedgeSuppressMaxAge "
+          "after the application opened is a Reapply whatever the count (#10432)",
+          "[spark][ack][5459]") {
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    Rig5459 f; // after `now`: its ledger's clock refers to it
+    f.ledger.set_clock_for_test([&now] { return now; });
+    auto w = f.wedge("r1", "/a");
+    f.open_app();
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+
+    now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1};
+    CHECK(f.retry() == RD::Suppress);
+    now += std::chrono::nanoseconds{1};
+    CHECK(f.retry() == RD::Reapply);
+    CHECK_FALSE(f.ledger.can_advance()); // the valve forces a re-apply, never an ack
+
+    // The application that Reapply opens starts a new age.
+    f.open_app();
+    f.ledger.add_pending("r1", accept(*f.rt, "r1", "/a"));
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    CHECK(f.retry() == RD::Suppress);
+
+    // A full-sync application is stamped too: young means Suppress, old means Reapply.
+    Rig5459 h;
+    h.ledger.set_clock_for_test([&now] { return now; });
+    auto hw = h.wedge("r1", "/a");
+    h.open_full();
+    h.ledger.add_pending("r1", hw);
+    REQUIRE(h.ledger.drain_locked(*h.rt, 10) == 1);
+    CHECK(h.retry_full() == RD::Suppress);
+    now += kWedgeSuppressMaxAge;
+    CHECK(h.retry_full() == RD::Reapply);
+
+    // Pending-only suppression is not bounded by age either.
+    Rig5459 g;
+    g.ledger.set_clock_for_test([&now] { return now; });
+    auto p = g.pending_sibling("r1", "/a");
+    g.open_app();
+    g.ledger.add_pending("r1", p);
+    now += 10 * kWedgeSuppressMaxAge;
+    CHECK(g.retry() == RD::Suppress);
+}
+
+// The operator docs state the valve as 10 suppressions or 270 s. Pin both numbers so a change
+// to either is a decision that has to touch those docs, not an accident (the budget tests below
+// are written in terms of the constants and would follow them silently).
+static_assert(kWedgeSuppressMaxAge == std::chrono::seconds{270},
+              "the operator docs state the wedge-suppression age bound as 270 s: update them in "
+              "the same change");
 static_assert(kWedgeSuppressMaxDecisions == 10,
-              "the operator docs state the wedge-suppression valve as 10 decisions (~330 s at a "
-              "30 s heartbeat): update them in the same change");
+              "the operator docs state the wedge-suppression valve as 10 decisions: update "
+              "them in the same change");
 
 TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve bounds EVERY wedge Suppress "
           "branch - a retained compensating wedge, and an outstanding wedge (hung or "
@@ -1412,7 +1505,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve bounds EVERY w
           "[spark][ack][5459]") {
     // Exhausts the budget through whatever branch the rig set up: exactly
     // kWedgeSuppressMaxDecisions Suppresses, then Reapply, and the budget does not come
-    // back (a Reapply decision is not a reset, only begin_application()/retire() are).
+    // back (a Reapply decision is not a reset, only begin_*_application()/retire() are).
     auto exhaust = [](Rig5459& f) {
         for (std::size_t i = 0; i < kWedgeSuppressMaxDecisions; ++i)
             REQUIRE(f.retry() == RD::Suppress);
@@ -1619,7 +1712,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): identity is checked BEFORE any 
     SECTION("a sentinel on the OPEN application never matches, even against a sentinel") {
         Rig5459 f;
         auto w = f.wedge("r1", "/a");
-        f.ledger.begin_application(1, not_hex, false, 1);
+        f.ledger.begin_delta_application(1, not_hex, 1, {"r1"});
         f.ledger.add_pending("r1", w);
         REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
         CHECK(f.ledger.decide_retry(1, not_hex, false, *f.rt) == RD::Reapply);
@@ -1774,7 +1867,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): a Blocking failed_receipts entr
     CHECK(f.retry() == RD::Reapply);
 }
 
-TEST_CASE("GuardianArmAckLedger::begin_application(): a fresh application starts with clean "
+TEST_CASE("GuardianArmAckLedger::begin_*_application(): a fresh application starts with clean "
           "failure accounting and a fresh suppression budget; retire() likewise (#5459)",
           "[spark][ack][5459]") {
     Rig5459 f;
@@ -1795,7 +1888,7 @@ TEST_CASE("GuardianArmAckLedger::begin_application(): a fresh application starts
     establish(false);
     exhaust_budget();
 
-    // An identical begin_application() (what the forced Reapply does): no stale failure
+    // An identical begin_delta_application() (what the forced Reapply does): no stale failure
     // state leaks, and an application with nothing outstanding is a Reapply.
     f.open_app();
     CHECK(f.ledger.failed_receipt_count_for_test() == 0);
@@ -1851,7 +1944,7 @@ TEST_CASE("GuardianArmAckLedger::drain_locked(): a genuinely dispatched claim th
     REQUIRE(rt->receipt_wedge_k_eligible(receipt)); // genuinely outstanding right now
 
     GuardianArmAckLedger ledger;
-    ledger.begin_application(1, std::string(64, '2'), false, 1);
+    ledger.begin_delta_application(1, std::string(64, '2'), 1, {"r1"});
     ledger.add_pending("r1", receipt);
     CHECK(ledger.drain_locked(*rt, 10) == 1);
     CHECK(ledger.failed_receipt_count_for_test() == 1); // retained - genuinely eligible right now
@@ -2122,4 +2215,1921 @@ TEST_CASE("GuardianSparkRuntime::receipt_status_wedge_aware(): a real concurrent
     CHECK_FALSE(saw_both_wedge_flags.load(std::memory_order_relaxed));
     CHECK(rt->receipt_status(receipt) == GuardianSparkRuntime::ReceiptStatus::Wedged); // still sticky
     CHECK_FALSE(rt->receipt_wedge_k_eligible(receipt));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// #5547: a delta push that omits an unresolved rule must not drop its retry
+// obligation. begin_delta_application() carries each unresolved per-rule outcome of the
+// open application for a rule the delta does not name; begin_full_application() carries
+// only the unattributed legacy latch. Every test below asserts the EXACT carried state
+// (which set holds which rule, the failed gauge, the counts) and not only can_advance(),
+// which alone would stay green for the wrong reason.
+// ═══════════════════════════════════════════════════════════════════════════
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): a still-PENDING receipt of an "
+          "omitted rule is carried and is later resolved by a drain (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto p = f.pending_sibling("r1", "/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", p);
+    REQUIRE(f.ledger.obligation_for_test("r1") == OB::Pending);
+
+    f.open_delta({"r2"}, 5); // names only r2: r1 is omitted
+    CHECK(f.ledger.obligation_for_test("r1") == OB::Pending);
+    CHECK(f.ledger.pending_count_for_test() == 1);
+    CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+    CHECK(f.ledger.failed_id_count_for_test() == 0);
+    CHECK(f.failed_gauge() == 0);
+    CHECK(f.ledger.applied_count() == 5); // per-push, never carried
+    CHECK_FALSE(f.ledger.can_advance());
+    CHECK(f.retry() == RD::Suppress); // still genuinely in flight: nothing to re-arm
+    {
+        const auto s = f.ledger.arm_stats();
+        REQUIRE(s.has_value());
+        CHECK(s->pending == 1);
+    }
+
+    // Its late success resolves the carried receipt and only then does the generation advance.
+    f.commit(p, "/a");
+    CHECK(f.ledger.drain_locked(*f.rt, 10) == 1);
+    CHECK(f.ledger.obligation_for_test("r1") == OB::None);
+    CHECK(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): a retained eligible wedge of an "
+          "omitted rule is carried with its failure count and is still Suppressed (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto w = f.wedge("r1", "/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+
+    f.open_delta({"r2"});
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+    CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+    CHECK(f.ledger.failed_id_count_for_test() == 0);
+    CHECK(f.ledger.pending_count_for_test() == 0);
+    CHECK(f.failed_gauge() == 1);
+    CHECK(f.counts_consistent());
+    CHECK_FALSE(f.ledger.can_advance()); // the old application's hold survives the replacement
+    CHECK(f.retry() == RD::Suppress);    // counts equal and the wedge is live: suppress, not re-arm
+    CHECK_FALSE(f.ledger.can_advance());
+
+    // The hung arm finally succeeds: the carried handle sees the recovery.
+    f.b->release_path("/a");
+    REQUIRE(
+        yuzu::test::spin_until([&] { return f.rt->rule_count() == 1; }, std::chrono::seconds(10)));
+    CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+    CHECK(f.ledger.obligation_for_test("r1") == OB::None);
+    CHECK(f.failed_gauge() == 0);
+    CHECK(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): a compensation-pending wedge of an "
+          "omitted rule is carried, Suppressed, then becomes a Reapply-forcing failed id (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto w = f.wedge("r1", "/a");
+    f.start_compensation("/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+
+    f.open_delta({"r2"});
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+    CHECK(f.failed_gauge() == 1);
+    CHECK(f.counts_consistent());
+    CHECK(f.retry() == RD::Suppress);
+    CHECK_FALSE(f.ledger.can_advance());
+
+    f.finish_compensation("/a"); // the claim pops; nothing re-armed the rule
+    CHECK(f.retry() == RD::Reapply);
+    CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+    // The recovery scan's Blocking arm moves the entry; it is NOT erased and not uncounted.
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+    CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+    CHECK(f.failed_gauge() == 1);
+    CHECK(f.counts_consistent());
+    CHECK(f.retry() == RD::Reapply);
+    CHECK_FALSE(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): a Recovered wedge of an omitted "
+          "rule is carried and acknowledged by the next recovery scan (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto w = f.wedge("r1", "/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    f.b->release_path("/a"); // nobody withdrew r1: the late success is adopted
+    REQUIRE(
+        yuzu::test::spin_until([&] { return f.rt->rule_count() == 1; }, std::chrono::seconds(10)));
+    REQUIRE(f.rt->receipt_recovery_status(w) == RT::RecoveryStatus::Recovered);
+
+    f.open_delta({"r2"}); // before any drain has recorded the recovery
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+    CHECK(f.failed_gauge() == 1);
+    CHECK_FALSE(f.ledger.can_advance());
+    CHECK(f.retry() == RD::Suppress); // tearing it down would undo the recovery
+    CHECK(f.rt->rule_active_for_test("r1") == std::optional<bool>{true});
+
+    CHECK(f.ledger.drain_locked(*f.rt, 10) == 0); // the recovery scan on the carried handle
+    CHECK(f.ledger.obligation_for_test("r1") == OB::None);
+    CHECK(f.failed_gauge() == 0);
+    CHECK(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): an ordinary async failure of an "
+          "omitted rule is carried by id, holds the generation and forces Reapply (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto bad = f.failed_sibling("r1", "/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", bad);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedId);
+
+    f.open_delta({"r2"});
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+    CHECK(f.ledger.failed_id_count_for_test() == 1);
+    CHECK(f.ledger.failed_receipt_count_for_test() == 0); // the receipt itself is not kept
+    CHECK(f.ledger.pending_count_for_test() == 0);
+    CHECK(f.failed_gauge() == 1);
+    CHECK(f.counts_consistent());
+    CHECK_FALSE(f.ledger.can_advance());
+    CHECK(f.retry() == RD::Reapply);
+    // A repeat delta that still omits it keeps carrying it.
+    f.open_delta({"r3"});
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+    CHECK(f.failed_gauge() == 1);
+    CHECK_FALSE(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::note_sync_failure(): a synchronous per-rule failure holds the "
+          "generation, is carried past an omitting delta, and is outside the failed gauge "
+          "(#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    f.open_delta({"r1"});
+    f.ledger.note_sync_failure("r1", false);
+    CHECK(f.ledger.obligation_for_test("r1") == OB::SyncFailed);
+    CHECK(f.ledger.sync_failed_count_for_test() == 1);
+    CHECK_FALSE(f.ledger.latched_failure_for_test()); // per-rule, not the application-wide latch
+    CHECK_FALSE(f.ledger.can_advance());
+
+    f.open_delta({"r2"});
+    CHECK(f.ledger.obligation_for_test("r1") == OB::SyncFailed);
+    CHECK(f.ledger.sync_failed_count_for_test() == 1);
+    CHECK(f.failed_gauge() == 0); // arm_stats().failed counts accepted-receipt failures only
+    CHECK_FALSE(f.ledger.boot_origin_for_test("r1"));
+    CHECK_FALSE(f.ledger.can_advance());
+    CHECK(f.retry() == RD::Reapply);
+
+    // A delta that NAMES the rule supersedes the entry.
+    f.open_delta({"r1"});
+    CHECK(f.ledger.obligation_for_test("r1") == OB::None);
+    CHECK(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::note_sync_failure(): with no current application it is a no-op, "
+          "and the boot tag rides with the carried entry (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    f.ledger.note_sync_failure("r1", true); // no application yet
+    CHECK(f.ledger.sync_failed_count_for_test() == 0);
+    CHECK(f.ledger.boot_origin_count_for_test() == 0);
+
+    f.open_delta({"r1"});
+    f.ledger.note_sync_failure("r1", true);
+    CHECK(f.ledger.boot_origin_for_test("r1"));
+    f.open_delta({"r2"});
+    CHECK(f.ledger.obligation_for_test("r1") == OB::SyncFailed);
+    CHECK(f.ledger.boot_origin_for_test("r1"));
+    CHECK(f.ledger.boot_origin_count_for_test() == 1);
+}
+
+TEST_CASE("GuardianArmAckLedger: the application-wide latch is inherited by a replacing delta "
+          "as a debt distinct from the new application's own latch (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    f.open_delta({"r1"});
+    f.ledger.latch_failure();
+    REQUIRE(f.ledger.latched_failure_for_test());
+
+    f.open_delta({"r2"});
+    CHECK(f.ledger.inherited_latch_for_test());
+    CHECK_FALSE(f.ledger.latched_failure_for_test()); // this application has raised nothing
+    CHECK_FALSE(f.ledger.can_advance());
+    CHECK(f.retry() == RD::Reapply);
+
+    f.open_delta({"r3"}); // a second replacement keeps the debt
+    CHECK(f.ledger.inherited_latch_for_test());
+    CHECK_FALSE(f.ledger.can_advance());
+
+    // A failure raised by THIS application is separate: discharging the inherited debt
+    // leaves it in force, and a clean application's discharge opens the gate.
+    f.ledger.latch_failure();
+    f.ledger.discharge_inherited_latch();
+    CHECK_FALSE(f.ledger.inherited_latch_for_test());
+    CHECK(f.ledger.latched_failure_for_test());
+    CHECK_FALSE(f.ledger.can_advance());
+    CHECK(f.retry() == RD::Reapply);
+
+    f.open_delta({"r4"}); // the own latch becomes inherited in turn
+    CHECK(f.ledger.inherited_latch_for_test());
+    f.ledger.discharge_inherited_latch();
+    CHECK_FALSE(f.ledger.inherited_latch_for_test());
+    CHECK_FALSE(f.ledger.latched_failure_for_test());
+    CHECK(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::discharge_inherited_latch(): a no-op with no current "
+          "application; never touches per-rule outcomes (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    f.ledger.discharge_inherited_latch(); // must not crash with no application
+    CHECK_FALSE(f.ledger.can_advance());
+
+    f.open_delta({"r1"});
+    f.ledger.note_sync_failure("r1", false);
+    f.ledger.latch_failure();
+    f.open_delta({"r2"});
+    f.ledger.discharge_inherited_latch();
+    CHECK_FALSE(f.ledger.inherited_latch_for_test());
+    CHECK(f.ledger.obligation_for_test("r1") == OB::SyncFailed); // untouched
+    CHECK_FALSE(f.ledger.can_advance());
+}
+
+// ── Drop rules ────────────────────────────────────────────────────────────
+
+namespace {
+/// Builds, in one application naming r1..r4, every carried kind: r1 retained wedge,
+/// r2 still pending, r3 ordinary failure (failed id), r4 synchronous failure; plus the
+/// application-wide latch. Returns the receipts so the runtime objects outlive the test.
+struct AllKinds {
+    RT::ArmReceipt wedge, pend, bad;
+};
+AllKinds build_all_kinds(Rig5459& f) {
+    AllKinds k;
+    k.wedge = f.wedge("r1", "/a");
+    k.bad = f.failed_sibling("r3", "/c");
+    k.pend = f.pending_sibling("r2", "/b");
+    f.open_delta({"r1", "r2", "r3", "r4"}, 4);
+    f.ledger.add_pending("r1", k.wedge);
+    f.ledger.add_pending("r2", k.pend);
+    f.ledger.add_pending("r3", k.bad);
+    f.ledger.note_sync_failure("r4", false);
+    f.ledger.latch_failure();
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 2); // r1 (wedge) + r3 (failed); r2 stays Pending
+    REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+    REQUIRE(f.ledger.obligation_for_test("r2") == OB::Pending);
+    REQUIRE(f.ledger.obligation_for_test("r3") == OB::FailedId);
+    REQUIRE(f.ledger.obligation_for_test("r4") == OB::SyncFailed);
+    return k;
+}
+} // namespace
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): every kind is carried together, "
+          "one source per id, with exact counts (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    const auto keep_alive = build_all_kinds(f);
+    (void)keep_alive;
+    f.open_delta({"r9"}, 7);
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+    CHECK(f.ledger.obligation_for_test("r2") == OB::Pending);
+    CHECK(f.ledger.obligation_for_test("r3") == OB::FailedId);
+    CHECK(f.ledger.obligation_for_test("r4") == OB::SyncFailed);
+    CHECK(f.ledger.pending_count_for_test() == 1);
+    CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+    CHECK(f.ledger.failed_id_count_for_test() == 1);
+    CHECK(f.ledger.sync_failed_count_for_test() == 1);
+    CHECK(f.failed_gauge() == 2);
+    CHECK(f.counts_consistent());
+    CHECK(f.ledger.applied_count() == 7);
+    CHECK(f.ledger.inherited_latch_for_test()); // the latch of the old application
+    CHECK_FALSE(f.ledger.latched_failure_for_test());
+    CHECK_FALSE(f.ledger.can_advance());
+    CHECK(f.ledger.drain_locked(*f.rt, 10) ==
+          0); // r2 is still Pending; the carried r1 stays retained
+    CHECK(f.counts_consistent());
+}
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): drop rules - a rule the delta "
+          "NAMES (enabled or disabled alike) is covered by the new application and not "
+          "carried; unnamed rules still are (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    const auto keep_alive = build_all_kinds(f);
+    (void)keep_alive;
+
+    // Names r1 (wedge) and r3 (failed id) only. A disabled rule is named in the push but
+    // gets no add_pending(): at this seam "named" and "named and disabled" are the same
+    // thing, so there is nothing further to distinguish.
+    f.open_delta({"r1", "r3"});
+    CHECK(f.ledger.obligation_for_test("r1") == OB::None);
+    CHECK(f.ledger.obligation_for_test("r3") == OB::None);
+    CHECK(f.ledger.obligation_for_test("r2") == OB::Pending);
+    CHECK(f.ledger.obligation_for_test("r4") == OB::SyncFailed);
+    CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+    CHECK(f.ledger.failed_id_count_for_test() == 0);
+    CHECK(f.failed_gauge() == 0);
+    CHECK(f.counts_consistent());
+    CHECK_FALSE(f.ledger.can_advance()); // r2, r4 and the inherited latch remain
+
+    // Naming everything drops every per-rule obligation; only the inherited latch is left.
+    f.open_delta({"r2", "r4"});
+    CHECK(f.ledger.obligation_for_test("r2") == OB::None);
+    CHECK(f.ledger.obligation_for_test("r4") == OB::None);
+    CHECK(f.ledger.pending_count_for_test() == 0);
+    CHECK(f.ledger.sync_failed_count_for_test() == 0);
+    CHECK(f.ledger.inherited_latch_for_test());
+    CHECK_FALSE(f.ledger.can_advance());
+    f.ledger.discharge_inherited_latch();
+    CHECK(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): a disabled rule that is named but "
+          "never add_pending()ed leaves no obligation behind (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto bad = f.failed_sibling("r1", "/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", bad);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    REQUIRE_FALSE(f.ledger.can_advance());
+    f.open_delta({"r1"}); // re-pushed, now disabled: reconcile adds nothing for it
+    CHECK(f.ledger.obligation_for_test("r1") == OB::None);
+    CHECK(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::begin_full_application(): carries no per-rule obligation, "
+          "only the inherited latch (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    const auto keep_alive = build_all_kinds(f);
+    (void)keep_alive;
+    f.open_full(3);
+    for (const char* id : {"r1", "r2", "r3", "r4"})
+        CHECK(f.ledger.obligation_for_test(id) == OB::None);
+    CHECK(f.ledger.pending_count_for_test() == 0);
+    CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+    CHECK(f.ledger.failed_id_count_for_test() == 0);
+    CHECK(f.ledger.sync_failed_count_for_test() == 0);
+    CHECK(f.ledger.boot_origin_count_for_test() == 0);
+    CHECK(f.failed_gauge() == 0);
+    CHECK(f.ledger.applied_count() == 3);
+    CHECK(f.ledger.inherited_latch_for_test()); // the one thing a full sync carries
+    CHECK_FALSE(f.ledger.latched_failure_for_test());
+    CHECK_FALSE(f.ledger.can_advance());  // until the full sync completes cleanly
+    CHECK(f.retry_full() == RD::Reapply); // full_sync identity matches; the debt forces it
+    f.ledger.discharge_inherited_latch();
+    CHECK(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::begin_full_application(): a wedge omitted by a full sync is not "
+          "carried - the full sync detaches it (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto w = f.wedge("r1", "/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    REQUIRE_FALSE(f.ledger.can_advance());
+    f.open_full();
+    CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+    CHECK(f.failed_gauge() == 0);
+    CHECK(f.ledger.can_advance()); // no latch was set, so nothing is inherited
+}
+
+TEST_CASE("GuardianArmAckLedger: a recovery drops the carried obligation and its boot tag; "
+          "retire() drops everything and nothing is inherited afterwards (#5547)",
+          "[spark][ack][5547]") {
+    SECTION("recovery") {
+        Rig5459 f;
+        auto w = f.wedge("r1", "/a");
+        f.open_delta({"r1"});
+        f.ledger.add_pending("r1", w, /*boot_origin=*/true);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+        f.open_delta({"r2"});
+        REQUIRE(f.ledger.boot_origin_for_test("r1"));
+        f.b->release_path("/a");
+        REQUIRE(yuzu::test::spin_until([&] { return f.rt->rule_count() == 1; },
+                                       std::chrono::seconds(10)));
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.obligation_for_test("r1") == OB::None);
+        CHECK_FALSE(f.ledger.boot_origin_for_test("r1")); // tag subset of the live obligations
+        CHECK(f.ledger.boot_origin_count_for_test() == 0);
+        CHECK(f.failed_gauge() == 0);
+        CHECK(f.ledger.can_advance());
+    }
+    SECTION("retire") {
+        Rig5459 f;
+        const auto keep_alive = build_all_kinds(f);
+        (void)keep_alive;
+        f.ledger.retire();
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.sync_failed_count_for_test() == 0);
+        CHECK(f.ledger.obligation_for_test("r1") == OB::None);
+        CHECK_FALSE(f.ledger.can_advance());
+        f.open_delta({"r9"}); // nothing is inherited from a retired application
+        CHECK_FALSE(f.ledger.inherited_latch_for_test());
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.pending_count_for_test() == 0);
+        CHECK(f.ledger.can_advance());
+    }
+}
+
+// ── decide_retry arithmetic ───────────────────────────────────────────────
+
+TEST_CASE("GuardianArmAckLedger::decide_retry(): a carried failed id or sync failure beside a "
+          "live wedge forces Reapply instead of letting the wedge Suppress (#5547)",
+          "[spark][ack][5547]") {
+    SECTION("sync failure beside a retained wedge (counts alone are equal)") {
+        Rig5459 f;
+        auto w = f.wedge("r1", "/a");
+        f.open_delta({"r1", "r2"});
+        f.ledger.add_pending("r1", w);
+        f.ledger.note_sync_failure("r2", false);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+        REQUIRE(f.failed_gauge() == f.ledger.failed_receipt_count_for_test()); // 1 == 1
+        CHECK(f.retry() == RD::Reapply);
+        f.open_delta({"r3"});
+        CHECK(f.retry() == RD::Reapply);                      // and again after the carry
+        CHECK(f.ledger.wedge_suppress_count_for_test() == 0); // the budget was never spent
+    }
+    SECTION("failed id beside a retained wedge") {
+        Rig5459 f;
+        auto w = f.wedge("r1", "/a");
+        auto bad = f.failed_sibling("r2", "/b");
+        f.open_delta({"r1", "r2"});
+        f.ledger.add_pending("r1", w);
+        f.ledger.add_pending("r2", bad);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 2);
+        f.open_delta({"r3"});
+        CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+        CHECK(f.ledger.obligation_for_test("r2") == OB::FailedId);
+        CHECK(f.retry() == RD::Reapply);
+        CHECK(f.ledger.wedge_suppress_count_for_test() == 0);
+    }
+    SECTION("inherited latch beside a retained wedge") {
+        Rig5459 f;
+        auto w = f.wedge("r1", "/a");
+        f.open_delta({"r1"});
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+        REQUIRE(f.retry() == RD::Suppress);
+        f.ledger.latch_failure();
+        f.open_delta({"r2"});
+        CHECK(f.ledger.inherited_latch_for_test());
+        CHECK(f.retry() == RD::Reapply); // would be Suppress without the inherited-latch test
+    }
+}
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): the suppress budget restarts at "
+          "zero on replacement (AC-11 (4)) (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto w = f.wedge("r1", "/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    for (std::size_t i = 0; i < kWedgeSuppressMaxDecisions; ++i)
+        REQUIRE(f.retry() == RD::Suppress);
+    REQUIRE(f.retry() == RD::Reapply);
+    REQUIRE(f.ledger.wedge_suppress_count_for_test() == kWedgeSuppressMaxDecisions);
+
+    f.open_delta({"r2"}); // carries the still-hung wedge
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+    CHECK(f.ledger.wedge_suppress_count_for_test() == 0);
+    for (std::size_t i = 0; i < kWedgeSuppressMaxDecisions; ++i)
+        CHECK(f.retry() == RD::Suppress); // a full fresh budget
+    CHECK(f.retry() == RD::Reapply);
+}
+
+// ── Build before replace ──────────────────────────────────────────────────
+
+TEST_CASE("GuardianArmAckLedger: a throw while building a replacement leaves the open "
+          "application, every obligation and the suppress budget untouched (#5547)",
+          "[spark][ack][5547]") {
+    SECTION("every kind of obligation, at each fault site, delta and full") {
+        Rig5459 f;
+        const auto keep_alive = build_all_kinds(f);
+        (void)keep_alive;
+        f.ledger.note_sync_failure("r4", true); // boot-tagged
+        const auto before = f.snapshot();
+        REQUIRE(f.ledger.boot_origin_count_for_test() == 1);
+
+        for (const auto site : {BFS::MidCarry, BFS::BeforePublish}) {
+            f.ledger.set_begin_fault_hook_for_test([site](BFS reached) {
+                if (reached == site)
+                    throw std::runtime_error("injected");
+            });
+            CHECK_THROWS_AS(f.ledger.begin_delta_application(2, std::string(64, 'b'), 9, {"r9"}),
+                            std::runtime_error);
+            CHECK(f.snapshot() == before);
+            CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+            CHECK(f.ledger.obligation_for_test("r2") == OB::Pending);
+            CHECK(f.ledger.obligation_for_test("r3") == OB::FailedId);
+            CHECK(f.ledger.obligation_for_test("r4") == OB::SyncFailed);
+            CHECK(f.ledger.latched_failure_for_test()); // still the OLD application's own latch
+            CHECK_FALSE(f.ledger.inherited_latch_for_test());
+        }
+        // The full entry point has no carry loop, so only BeforePublish applies to it.
+        f.ledger.set_begin_fault_hook_for_test([](BFS reached) {
+            if (reached == BFS::BeforePublish)
+                throw std::runtime_error("injected");
+        });
+        CHECK_THROWS_AS(f.ledger.begin_full_application(2, std::string(64, 'b'), 9),
+                        std::runtime_error);
+        CHECK(f.snapshot() == before);
+
+        // With the fault removed the same call succeeds and carries.
+        f.ledger.set_begin_fault_hook_for_test({});
+        f.ledger.begin_delta_application(2, std::string(64, 'b'), 9, {"r9"});
+        CHECK(f.ledger.pending_generation() == 2);
+        CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+        CHECK(f.ledger.obligation_for_test("r4") == OB::SyncFailed);
+        CHECK(f.ledger.boot_origin_for_test("r4"));
+    }
+    SECTION("the identity and the remaining suppress budget survive") {
+        Rig5459 f;
+        auto w = f.wedge("r1", "/a");
+        f.open_delta({"r1"});
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+        for (int i = 0; i < 3; ++i)
+            REQUIRE(f.retry() == RD::Suppress);
+        REQUIRE(f.ledger.wedge_suppress_count_for_test() == 3);
+
+        f.ledger.set_begin_fault_hook_for_test([](BFS) { throw std::runtime_error("injected"); });
+        CHECK_THROWS_AS(f.ledger.begin_delta_application(2, std::string(64, 'b'), 1, {"r2"}),
+                        std::runtime_error);
+        CHECK(f.ledger.pending_generation() == 1);
+        CHECK(f.ledger.wedge_suppress_count_for_test() == 3);
+        CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+        f.ledger.set_begin_fault_hook_for_test({});
+        // Exactly the remaining seven Suppress decisions are left, then the valve opens.
+        for (std::size_t i = 3; i < kWedgeSuppressMaxDecisions; ++i)
+            CHECK(f.retry() == RD::Suppress);
+        CHECK(f.retry() == RD::Reapply);
+    }
+}
+
+// ── Transactional drain ───────────────────────────────────────────────────
+
+TEST_CASE("GuardianArmAckLedger::drain_locked(): a throw after a receipt's accounting leaves it "
+          "in `pending`, and the re-drain does not count it a second time (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto ra = f.failed_sibling("r1", "/a");
+    auto rb = f.failed_sibling("r2", "/b");
+    f.open_delta({"r1", "r2"}, 2);
+    f.ledger.add_pending("r1", ra);
+    f.ledger.add_pending("r2", rb);
+    f.ledger.set_drain_fault_hook_for_test([](DFS site, std::string_view id) {
+        if (site == DFS::AfterAccounting && id == "r1")
+            throw std::runtime_error("injected");
+    });
+
+    std::size_t failed_out = 0;
+    bool boot_failed = false;
+    CHECK_THROWS_AS(f.ledger.drain_locked(*f.rt, 10, &failed_out, &boot_failed),
+                    std::runtime_error);
+    // r1's accounting committed before the throw and is visible to the caller...
+    CHECK(failed_out == 1);
+    CHECK(f.failed_gauge() == 1);
+    CHECK(f.ledger.failed_id_count_for_test() == 1);
+    CHECK_FALSE(boot_failed);
+    // ...but the receipt was not erased, and r2 was never reached.
+    CHECK(f.ledger.pending_count_for_test() == 2);
+
+    f.ledger.set_drain_fault_hook_for_test({});
+    CHECK(f.ledger.drain_locked(*f.rt, 10, &failed_out, &boot_failed) == 2);
+    CHECK(failed_out == 2);       // r1 NOT counted again
+    CHECK(f.failed_gauge() == 2); // resolved_failed matches the two ids
+    CHECK(f.ledger.failed_id_count_for_test() == 2);
+    CHECK(f.ledger.pending_count_for_test() == 0);
+    CHECK(f.counts_consistent());
+    CHECK(f.ledger.resolved_statuses_for_test().size() == 2); // one diagnostic per distinct failure
+}
+
+TEST_CASE("GuardianArmAckLedger::drain_locked(): a boot-origin failure committed before a "
+          "sibling's throw is still reported through the out-param (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto ra = f.failed_sibling("r1", "/a");
+    auto rb = f.failed_sibling("r2", "/b");
+    f.open_delta({"r1", "r2"}, 2);
+    f.ledger.add_pending("r1", ra, /*boot_origin=*/true);
+    f.ledger.add_pending("r2", rb, /*boot_origin=*/false);
+    f.ledger.set_drain_fault_hook_for_test([](DFS site, std::string_view id) {
+        if (site == DFS::AfterAccounting && id == "r2")
+            throw std::runtime_error("injected");
+    });
+    std::size_t failed_out = 0;
+    bool boot_failed = false;
+    CHECK_THROWS_AS(f.ledger.drain_locked(*f.rt, 10, &failed_out, &boot_failed),
+                    std::runtime_error);
+    CHECK(boot_failed); // r1 is no longer pending: this is the only chance to learn of it
+    CHECK(failed_out == 2);
+    CHECK(f.failed_gauge() == 2);
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+    CHECK(f.ledger.boot_origin_for_test("r1"));
+    CHECK_FALSE(f.ledger.boot_origin_for_test("r2"));
+
+    // The re-drain neither double-counts nor loses the tag.
+    f.ledger.set_drain_fault_hook_for_test({});
+    bool boot_again = false;
+    CHECK(f.ledger.drain_locked(*f.rt, 10, &failed_out, &boot_again) == 1);
+    CHECK_FALSE(boot_again); // r2 is not boot-origin; r1 was already reported
+    CHECK(failed_out == 2);
+    CHECK(f.failed_gauge() == 2);
+}
+
+TEST_CASE("GuardianArmAckLedger::drain_locked(): the boot out-param follows the tag only, and a "
+          "committed boot rule drops its tag (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto bad = f.failed_sibling("r1", "/a");
+    auto ok = f.committed_sibling("r2", "/b");
+    f.open_delta({"r1", "r2"}, 2);
+    f.ledger.add_pending("r1", bad, false);
+    f.ledger.add_pending("r2", ok, true);
+    REQUIRE(f.ledger.boot_origin_for_test("r2"));
+    bool boot_failed = false;
+    CHECK(f.ledger.drain_locked(*f.rt, 10, nullptr, &boot_failed) == 2);
+    CHECK_FALSE(boot_failed);                         // the only failure is not boot-origin
+    CHECK_FALSE(f.ledger.boot_origin_for_test("r2")); // committed: no longer an obligation
+    CHECK(f.ledger.boot_origin_count_for_test() == 0);
+}
+
+TEST_CASE("GuardianArmAckLedger::drain_locked(): the recovery scan's Blocking arm inserts into "
+          "failed_ids BEFORE erasing from failed_receipts, so a throwing insert loses nothing "
+          "(#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto w = f.wedge("r1", "/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+    f.late_failure("/a"); // popped without adoption: the entry now reads Blocking
+
+    f.ledger.set_drain_fault_hook_for_test([](DFS site, std::string_view id) {
+        if (site == DFS::BeforeBlockingInsert && id == "r1")
+            throw std::runtime_error("injected");
+    });
+    CHECK_THROWS_AS(f.ledger.drain_locked(*f.rt, 10), std::runtime_error);
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt); // not lost
+    CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+    CHECK(f.ledger.failed_id_count_for_test() == 0);
+    CHECK(f.failed_gauge() == 1);
+    CHECK(f.counts_consistent());
+    CHECK_FALSE(f.ledger.can_advance());
+
+    f.ledger.set_drain_fault_hook_for_test({});
+    CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+    CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+    CHECK(f.failed_gauge() == 1); // moved, not recounted and not dropped
+    CHECK(f.counts_consistent());
+    CHECK_FALSE(f.ledger.can_advance());
+}
+
+TEST_CASE("GuardianArmAckLedger::drain_locked(): a Wedged receipt that is neither wedge-eligible "
+          "nor compensation-pending (popped before its first drain) is a counted failed id, "
+          "not retained (#5547; the AC-15 shape stays as documented)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto w = f.wedge("r1", "/a");
+    f.start_compensation("/a");
+    f.finish_compensation("/a"); // popped, nothing adopted it, before the ledger ever drained it
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", w);
+    CHECK(f.ledger.drain_locked(*f.rt, 10) == 1);
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+    CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+    CHECK(f.failed_gauge() == 1);
+    CHECK(f.counts_consistent());
+    f.open_delta(
+        {"r2"}); // carried like any ordinary failure: repaired by a full sync or a naming push
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+    CHECK(f.retry() == RD::Reapply);
+    f.open_full();
+    CHECK(f.ledger.obligation_for_test("r1") == OB::None);
+}
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): an id left in two sets by a throwing "
+          "drain is carried from exactly one, by a stated priority (#5547)",
+          "[spark][ack][5547]") {
+    SECTION("failed id over pending") {
+        Rig5459 f;
+        auto bad = f.failed_sibling("r1", "/a");
+        auto other = f.failed_sibling("r2", "/b");
+        f.open_delta({"r1", "r2"});
+        f.ledger.add_pending("r1", bad);
+        f.ledger.add_pending("r2", other);
+        f.ledger.set_drain_fault_hook_for_test([](DFS site, std::string_view id) {
+            if (site == DFS::AfterAccounting && id == "r1")
+                throw std::runtime_error("injected");
+        });
+        CHECK_THROWS_AS(f.ledger.drain_locked(*f.rt, 10), std::runtime_error);
+        REQUIRE(f.ledger.pending_count_for_test() == 2); // r1 is in failed_ids AND pending
+
+        f.open_delta({"r9"});
+        CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.ledger.pending_count_for_test() == 1); // r2 only
+        CHECK(f.ledger.obligation_for_test("r2") == OB::Pending);
+        CHECK(f.failed_gauge() == 1);
+        CHECK(f.counts_consistent());
+    }
+    SECTION("retained wedge over pending") {
+        Rig5459 f;
+        auto w = f.wedge("r1", "/a");
+        f.open_delta({"r1"});
+        f.ledger.add_pending("r1", w);
+        f.ledger.set_drain_fault_hook_for_test([](DFS site, std::string_view id) {
+            if (site == DFS::AfterAccounting && id == "r1")
+                throw std::runtime_error("injected");
+        });
+        CHECK_THROWS_AS(f.ledger.drain_locked(*f.rt, 10), std::runtime_error);
+        REQUIRE(f.ledger.pending_count_for_test() == 1);
+        REQUIRE(f.ledger.failed_receipt_count_for_test() == 1);
+
+        f.open_delta({"r9"});
+        CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+        CHECK(f.ledger.pending_count_for_test() == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK(f.failed_gauge() == 1);
+        CHECK(f.counts_consistent());
+        CHECK(f.retry() == RD::Suppress);
+    }
+}
+
+// ── boot_claims: boot provenance across re-observation ────────────────────
+
+TEST_CASE("GuardianArmAckLedger::add_pending(): a named re-observation of the SAME boot claim "
+          "keeps its boot tag, so its later failure is reported as boot-origin (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto p = f.pending_sibling("r1", "/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", p, /*boot_origin=*/true);
+    REQUIRE(f.ledger.boot_origin_for_test("r1"));
+
+    f.open_delta({"r1"}); // names r1: the obligation is dropped, the claim identity is not
+    CHECK(f.ledger.obligation_for_test("r1") == OB::None);
+    CHECK(f.ledger.boot_origin_count_for_test() == 0);
+    CHECK(f.ledger.boot_claim_count_for_test() == 1);
+    auto again = accept(*f.rt, "r1", "/a");
+    REQUIRE(again.claim == p.claim); // PR-A: an identical pending arm re-observes the same claim
+    f.ledger.add_pending("r1", again, /*boot_origin=*/false);
+    CHECK(f.ledger.boot_origin_for_test("r1"));
+    CHECK(f.ledger.obligation_for_test("r1") == OB::Pending);
+
+    f.b->fail_arm.store(true);
+    f.b->release_path("/a");
+    REQUIRE(yuzu::test::spin_until([&] { return f.rt->is_terminal(p); }, std::chrono::seconds(10)));
+    bool boot_failed = false;
+    CHECK(f.ledger.drain_locked(*f.rt, 10, nullptr, &boot_failed) == 1);
+    CHECK(boot_failed);
+    CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+    CHECK(f.ledger.boot_origin_for_test("r1"));
+}
+
+TEST_CASE("GuardianArmAckLedger::add_pending(): a genuinely NEW attempt for a boot rule is not "
+          "tagged merely because the rule id matches, and its stale claim entry is dropped "
+          "(#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto w = f.wedge("r1", "/a");
+    f.open_delta({"r1"});
+    f.ledger.add_pending("r1", w, /*boot_origin=*/true);
+    REQUIRE(f.ledger.boot_claim_count_for_test() == 1);
+    f.late_failure("/a"); // the boot claim pops; the next arm is a different claim
+
+    f.open_delta({"r1"});
+    auto fresh = f.hang("r1", "/a");
+    REQUIRE_FALSE(fresh.claim == w.claim);
+    f.ledger.add_pending("r1", fresh, /*boot_origin=*/false);
+    CHECK_FALSE(f.ledger.boot_origin_for_test("r1"));
+    CHECK(f.ledger.boot_origin_count_for_test() == 0);
+    CHECK(f.ledger.boot_claim_count_for_test() == 0); // pruned
+    CHECK(f.ledger.obligation_for_test("r1") == OB::Pending);
+}
+
+TEST_CASE("GuardianArmAckLedger: boot tags ride with carried obligations; boot_claims is copied "
+          "by BOTH entry points as identity only (#5547)",
+          "[spark][ack][5547]") {
+    Rig5459 f;
+    auto w = f.wedge("r1", "/a");
+    auto bad = f.failed_sibling("r2", "/b");
+    f.open_delta({"r1", "r2"});
+    f.ledger.add_pending("r1", w, true);
+    f.ledger.add_pending("r2", bad, false);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 2);
+
+    f.open_delta({"r3"}); // omits both
+    CHECK(f.ledger.boot_origin_for_test("r1"));
+    CHECK_FALSE(f.ledger.boot_origin_for_test("r2"));
+    CHECK(f.ledger.boot_origin_count_for_test() == 1);
+    CHECK(f.ledger.boot_claim_count_for_test() == 1);
+
+    f.open_delta({"r1"}); // names the boot rule: tag dropped with the obligation, identity kept
+    CHECK(f.ledger.boot_origin_count_for_test() == 0);
+    CHECK(f.ledger.boot_claim_count_for_test() == 1);
+    CHECK(f.ledger.obligation_for_test("r2") == OB::FailedId);
+
+    f.open_full(); // a full sync carries no obligation and no tag, but keeps the identity
+    CHECK(f.ledger.boot_origin_count_for_test() == 0);
+    CHECK(f.ledger.obligation_for_test("r2") == OB::None);
+    CHECK(f.ledger.boot_claim_count_for_test() == 1);
+
+    f.ledger.retire();
+    f.open_delta({"r1"});
+    CHECK(f.ledger.boot_claim_count_for_test() == 0); // retire() drops everything
+}
+
+TEST_CASE("GuardianArmAckLedger::drain_locked(): a Withdrawn or a Stopped receipt is an ordinary "
+          "failure kept in failed_ids, its receipt discarded (#5547)",
+          "[spark][ack][5547]") {
+    // Both statuses share the ordinary-failure arm of drain_locked() with Failed: only the rule id
+    // is kept, in failed_ids. Mutation: either status removed from that case label (the receipt is
+    // dropped from pending without being counted: drain_locked() still returns 1, failed_ids stays
+    // empty and resolved_failed stays 0).
+    {
+        Rig5459 f;
+        f.open_delta({"r1"});
+        auto p = f.pending_sibling("r1", "/a");
+        f.ledger.add_pending("r1", p);
+        f.rt->detach_rule("r1"); // the rule is detached while its arm is in flight
+        REQUIRE(f.rt->receipt_status(p) == RT::ReceiptStatus::Withdrawn);
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 1);
+        CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.pending_count_for_test() == 0);
+        CHECK_FALSE(f.ledger.can_advance());
+    }
+    {
+        Rig5459 f;
+        f.open_delta({"r1"});
+        auto p = f.pending_sibling("r1", "/a");
+        f.ledger.add_pending("r1", p);
+        f.rt->begin_stop(); // the runtime stops while the arm is in flight
+        f.b->release_path("/a");
+        REQUIRE(yuzu::test::spin_until([&] { return f.rt->is_terminal(p); }, std::chrono::seconds(10)));
+        REQUIRE(f.rt->receipt_status(p) == RT::ReceiptStatus::Stopped);
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 1);
+        CHECK(f.ledger.obligation_for_test("r1") == OB::FailedId);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.pending_count_for_test() == 0);
+        CHECK_FALSE(f.ledger.can_advance());
+    }
+}
+
+// ── #5550: a late outcome landed at an exact instant ──────────────────────────────────────
+//
+// Three deterministic landings (no thread, no race): inside begin_delta_application()'s carry,
+// inside a drain, and between two receipt reads. The third needs the runtime's one-shot
+// receipt-read test seam (GuardianSparkRuntime::set_receipt_read_hook_for_test()).
+
+namespace {
+
+/// Which late outcome a hook lands for the wedged r1 on "/a".
+enum class Landing { AdoptedSuccess, LateFailure, CompensationFinishes };
+
+/// Lands `kind` and waits (liveness bound only) until the runtime shows it. Runs inside a test
+/// hook on the case thread: no Catch2 macro, never throws. Success: nobody withdrew r1, so the
+/// late success is ADOPTED (rule_count() 1). Failure: the arm refuses and the claim is popped
+/// with nothing adopted. Compensation: the parked compensating disarm finishes and pops the
+/// claim (callers run Rig5459::start_compensation() first, on the case thread).
+bool land_late_outcome(Rig5459& f, Landing kind) {
+    const auto popped = [&] {
+        return f.rt->claim_queue_depth_for_test(Rig5459::key_of("/a")) == 0;
+    };
+    switch (kind) {
+    case Landing::AdoptedSuccess:
+        f.b->release_path("/a");
+        return yuzu::test::spin_until([&] { return f.rt->rule_count() == 1; },
+                                      std::chrono::seconds(10));
+    case Landing::LateFailure: {
+        f.b->fail_arm.store(true);
+        f.b->release_path("/a");
+        const bool ok = yuzu::test::spin_until(popped, std::chrono::seconds(10));
+        f.b->fail_arm.store(false);
+        return ok;
+    }
+    case Landing::CompensationFinishes:
+        f.b->release_disarm();
+        return yuzu::test::spin_until(popped, std::chrono::seconds(10));
+    }
+    return false;
+}
+
+const char* site_name(int site) {
+    switch (site) {
+    case static_cast<int>(RT::ReceiptReadSite::RecoveryStatus):
+        return "RecoveryStatus";
+    case static_cast<int>(RT::ReceiptReadSite::Recovered):
+        return "Recovered";
+    case static_cast<int>(RT::ReceiptReadSite::Status):
+        return "Status";
+    case static_cast<int>(RT::ReceiptReadSite::StatusWedgeAware):
+        return "StatusWedgeAware";
+    default:
+        return "none";
+    }
+}
+
+/// State a receipt-read hook writes. Declare it BEFORE the rig so it outlives every callback
+/// (the hook is stored in the runtime, which the rig owns).
+struct SeamProbe {
+    std::atomic<bool> fired{false};
+    std::atomic<bool> landed_ok{false};
+    std::atomic<int> site{-1};
+};
+
+/// Arms the one-shot receipt-read hook: on the first hooked accessor exit it records the site,
+/// lands `kind` and waits for the landing. ARM LAST (the very line before the operation): any
+/// hooked accessor the test itself calls after this consumes the hook early, and
+/// Rig5459::wedge() calls receipt_status().
+void arm_landing(Rig5459& f, SeamProbe& probe, Landing kind) {
+    f.rt->set_receipt_read_hook_for_test([&f, &probe, kind](RT::ReceiptReadSite s) {
+        // Runs on the thread that made the consuming call, with registry_mu_ released. It calls
+        // only the backend and non-receipt runtime accessors: never the ledger, a receipt accessor
+        // or a Catch2 macro.
+        probe.site.store(static_cast<int>(s));
+        probe.fired.store(true);
+        probe.landed_ok.store(land_late_outcome(f, kind));
+    });
+}
+
+/// The operation under the hook must return: a hook that waits for a landing that cannot happen
+/// would otherwise hang to the meson timeout. Ends the process with a named message on expiry.
+template <typename F> void under_bound(const char* what, F&& op) {
+    yuzu::test::must_return_within(std::chrono::seconds{30} * yuzu::test::kSpinScale, what,
+                                   std::forward<F>(op));
+}
+
+} // namespace
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): a late outcome landing INSIDE the "
+          "carry is read live from the carried handle, never baked into a verdict (#5550)",
+          "[spark][ack][5459][5550][5550carry]") {
+    // The carry copies the retained receipt (a handle) and makes no runtime call, so an outcome
+    // landing inside it must be seen by the next live read, not lost or pre-judged. Deadlock
+    // argument: the hook runs on the case thread inside a ledger call that holds no lock
+    // (guardian_arm_ack.cpp's MidCarry site is outside every runtime accessor), the completion
+    // needs only registry_mu_, and there is no engine (so no mtx_).
+    std::atomic<bool> fired{false};
+    std::atomic<bool> landed_ok{false};
+    Rig5459 f;
+    // Declared after the rig, so it runs first on every exit path: the hook captures this case's
+    // locals by reference and must not outlive a failing REQUIRE.
+    const yuzu::test::ScopeExit clear_hook{[&f] { f.ledger.set_begin_fault_hook_for_test({}); }};
+    auto w = f.wedge("r1", "/a");
+    f.open_app();
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+
+    const auto run_carry = [&](Landing kind) {
+        f.ledger.set_begin_fault_hook_for_test([&](BFS site) {
+            if (site != BFS::MidCarry || fired.exchange(true))
+                return;
+            landed_ok.store(land_late_outcome(f, kind));
+        });
+        f.open_delta({"r2"}); // names only r2: r1 is omitted, so its obligation is carried
+        f.ledger.set_begin_fault_hook_for_test({});
+        REQUIRE(fired.load());
+        REQUIRE(landed_ok.load());
+        // Carried as the handle (a FailedReceipt), not as a verdict.
+        CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.counts_consistent());
+    };
+
+    SECTION("adopted success") {
+        run_carry(Landing::AdoptedSuccess);
+        CHECK(f.retry() == RD::Suppress); // read live BEFORE any drain: Recovered
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.counts_consistent());
+        CHECK(f.ledger.can_advance());
+        CHECK(f.rt->rule_count() == 1);
+    }
+    SECTION("late failure") {
+        run_carry(Landing::LateFailure);
+        CHECK(f.retry() == RD::Reapply); // read live BEFORE any drain: Blocking (a Blocking read here is permanent)
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.counts_consistent());
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.retry() == RD::Reapply);
+        CHECK(f.rt->rule_count() == 0);
+    }
+    SECTION("compensation finishes") {
+        f.start_compensation("/a"); // on the case thread, before the hook is set
+        REQUIRE(f.retry() == RD::Suppress);
+        run_carry(Landing::CompensationFinishes);
+        CHECK(f.retry() == RD::Reapply); // read live BEFORE any drain: Blocking
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.counts_consistent());
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.retry() == RD::Reapply);
+        CHECK(f.rt->rule_count() == 0);
+    }
+}
+
+TEST_CASE("GuardianArmAckLedger::drain_locked(): a retained wedge's late success landing "
+          "INSIDE a drain (at a sibling's AfterAccounting) is recovered by the NEXT drain "
+          "and the generation stays held until then (#5550)",
+          "[spark][ack][5459][5550][5550middrain]") {
+    // The sibling must be a SECOND wedge: an ordinary failure goes to failed_ids and
+    // decide_retry() answers Reapply before it reads anything live. Naming only r2 in the
+    // second delta carries r1 (a named rule is excluded from the carry).
+    std::atomic<bool> fired{false};
+    std::atomic<bool> landed_ok{false};
+    Rig5459 f;
+    // Declared after the rig, so it runs first on every exit path (see [5550carry]).
+    const yuzu::test::ScopeExit clear_hook{[&f] { f.ledger.set_drain_fault_hook_for_test({}); }};
+    auto w1 = f.wedge("r1", "/a");
+    f.open_app();
+    f.ledger.add_pending("r1", w1);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    auto w2 = f.wedge("r2", "/b"); // age_out() touches only the Pending r2 claim
+    f.open_delta({"r2"});
+    f.ledger.add_pending("r2", w2);
+    REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+    REQUIRE(f.ledger.obligation_for_test("r2") == OB::Pending);
+    REQUIRE(f.ledger.failed_id_count_for_test() == 0);
+
+    f.ledger.set_drain_fault_hook_for_test([&](DFS site, std::string_view id) {
+        if (site != DFS::AfterAccounting || id != "r2" || fired.exchange(true))
+            return;
+        landed_ok.store(land_late_outcome(f, Landing::AdoptedSuccess)); // r1's "/a" success
+    });
+    // The scan passes r1 while it is still hung (WedgeEligible), the pending loop retains r2
+    // and fires the hook, r1 is then adopted: both entries are retained, one of them stale.
+    CHECK(f.ledger.drain_locked(*f.rt, 10) == 1);
+    f.ledger.set_drain_fault_hook_for_test({});
+    REQUIRE(fired.load());
+    REQUIRE(landed_ok.load());
+    CHECK(f.ledger.failed_receipt_count_for_test() == 2); // stale by design
+    CHECK(f.ledger.failed_id_count_for_test() == 0);
+    CHECK(f.ledger.pending_count_for_test() == 0);
+    CHECK(f.counts_consistent());
+    CHECK_FALSE(f.ledger.can_advance());
+    CHECK(f.retry() == RD::Suppress); // r1 reads Recovered live, r2 still WedgeEligible
+    CHECK(f.rt->rule_count() == 1);
+
+    CHECK(f.ledger.drain_locked(*f.rt, 10) == 0); // the scan records r1's recovery
+    CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+    CHECK(f.ledger.failed_id_count_for_test() == 0);
+    CHECK(f.counts_consistent());
+    CHECK_FALSE(f.ledger.can_advance()); // r2 still holds the generation
+    CHECK(f.retry() == RD::Suppress);
+}
+
+TEST_CASE("GuardianArmAckLedger: a late outcome landing BETWEEN two receipt reads is read once "
+          "and never split (#5550 receipt-read seam)",
+          "[spark][ack][5459][5550][5550seam]") {
+    // The runtime's receipt-read hook fires after the FIRST hooked accessor's read and before
+    // whatever the ledger does next. Each section lands the outcome at exactly that instant, so
+    // a ledger that splits a classification into two reads sees a state that never existed.
+    // The hook runs on the case thread, outside registry_mu_ and outside every ledger lock (the
+    // rig has no engine): the landing needs only registry_mu_ and the backend gate the hook
+    // itself releases, so it cannot deadlock. This case proves tolerance of this instant, not how
+    // often production lands there.
+    SeamProbe probe;
+    Rig5459 f;
+    RT* const rt = f.rt.get();
+    // Declared after the rig, so it runs first on every exit path: an unfired hook must never
+    // run against dead locals (and never call anything that can throw).
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
+
+    const auto report = [&](const char* section) {
+        std::fprintf(stderr, "[5550seam] %s fired=%d landed_ok=%d site=%s\n", section,
+                     probe.fired.load() ? 1 : 0, probe.landed_ok.load() ? 1 : 0,
+                     site_name(probe.site.load()));
+    };
+    // S1..S4 prefix: r1 wedged and retained by a first drain (still hung), hook NOT yet armed.
+    const auto retain_wedge = [&](bool compensating) {
+        auto w = f.wedge("r1", "/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+        REQUIRE(f.ledger.failed_receipt_count_for_test() == 1);
+        REQUIRE(f.ledger.failed_id_count_for_test() == 0);
+        REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+        REQUIRE_FALSE(f.ledger.can_advance());
+        if (compensating)
+            f.start_compensation("/a");
+    };
+
+    SECTION("S1 recovery scan, adopted success") {
+        retain_wedge(false);
+        std::size_t drained = 99;
+        arm_landing(f, probe, Landing::AdoptedSuccess); // ARM LAST
+        under_bound("[5550seam] S1 drain_locked", [&] { drained = f.ledger.drain_locked(*f.rt, 10); });
+        report("S1");
+        REQUIRE(probe.fired.load());
+        REQUIRE(probe.landed_ok.load());
+        // The first hooked read of this operation is the one the hook consumed.
+        CHECK(std::string{site_name(probe.site.load())} == "RecoveryStatus");
+        CHECK(drained == 0);
+        // The scan read the PRE-landing state (WedgeEligible): retained, stale by design.
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.rt->rule_count() == 1);
+        CHECK(f.counts_consistent());
+        CHECK(f.retry() == RD::Suppress); // read live: Recovered
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.can_advance());
+    }
+    SECTION("S2 decide_retry, adopted success") {
+        retain_wedge(false);
+        RD decision = RD::Reapply;
+        arm_landing(f, probe, Landing::AdoptedSuccess); // ARM LAST
+        under_bound("[5550seam] S2 decide_retry", [&] { decision = f.retry(); });
+        report("S2");
+        REQUIRE(probe.fired.load());
+        REQUIRE(probe.landed_ok.load());
+        // The first hooked read of this operation is the one the hook consumed.
+        CHECK(std::string{site_name(probe.site.load())} == "RecoveryStatus");
+        // Suppress holds whichever side of the landing the read is on, so this section does not
+        // pin read ORDER (a split read also answers Suppress here); it pins that one read is one decision.
+        CHECK(decision == RD::Suppress);
+        CHECK(f.ledger.wedge_suppress_count_for_test() == 1);
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.can_advance());
+    }
+    SECTION("S3 recovery scan, late failure") {
+        retain_wedge(false);
+        arm_landing(f, probe, Landing::LateFailure); // ARM LAST
+        under_bound("[5550seam] S3 drain_locked", [&] { (void)f.ledger.drain_locked(*f.rt, 10); });
+        report("S3");
+        REQUIRE(probe.fired.load());
+        REQUIRE(probe.landed_ok.load());
+        // The first hooked read of this operation is the one the hook consumed.
+        CHECK(std::string{site_name(probe.site.load())} == "RecoveryStatus");
+        // The hook fires after the scan's first read (WedgeEligible), so the first drain
+        // retains the entry: (1, 0), never the (0, 1) a read that already saw the pop would give.
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.counts_consistent());
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.retry() == RD::Reapply);
+        CHECK(f.rt->rule_count() == 0);
+    }
+    SECTION("S4 recovery scan, compensation finishes") {
+        retain_wedge(true);
+        arm_landing(f, probe, Landing::CompensationFinishes); // ARM LAST
+        under_bound("[5550seam] S4 drain_locked", [&] { (void)f.ledger.drain_locked(*f.rt, 10); });
+        report("S4");
+        REQUIRE(probe.fired.load());
+        REQUIRE(probe.landed_ok.load());
+        // The first hooked read of this operation is the one the hook consumed.
+        CHECK(std::string{site_name(probe.site.load())} == "RecoveryStatus");
+        // The hook fires after the scan's first read (WedgeEligible), so the first drain
+        // retains the entry: (1, 0), never the (0, 1) a read that already saw the pop would give.
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.counts_consistent());
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.retry() == RD::Reapply);
+        CHECK(f.rt->rule_count() == 0);
+    }
+    SECTION("S5 pending loop, adopted success") {
+        // No earlier drain: the wedge is still in `pending`, so the first hooked accessor exit
+        // of the drain is the pending loop's own read (the recovery scan's set is empty).
+        auto w = f.wedge("r1", "/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.pending_count_for_test() == 1);
+        REQUIRE(f.ledger.failed_receipt_count_for_test() == 0);
+        REQUIRE(f.ledger.failed_id_count_for_test() == 0);
+        std::size_t drained = 99;
+        arm_landing(f, probe, Landing::AdoptedSuccess); // ARM LAST
+        under_bound("[5550seam] S5 drain_locked", [&] { drained = f.ledger.drain_locked(*f.rt, 10); });
+        report("S5");
+        REQUIRE(probe.fired.load());
+        REQUIRE(probe.landed_ok.load());
+        // The first hooked read of this operation is the one the hook consumed.
+        CHECK(std::string{site_name(probe.site.load())} == "StatusWedgeAware");
+        CHECK(drained == 1);
+        // The loop read the PRE-landing state (Wedged and eligible, both flags from one read):
+        // retained, never a failed id. A split that took the flags from a later read would
+        // record an ordinary failure here and force a Reapply.
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK(f.ledger.pending_count_for_test() == 0);
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.rt->rule_count() == 1);
+        CHECK(f.counts_consistent());
+        CHECK(f.retry() == RD::Suppress);
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0); // the scan reads Recovered
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.can_advance());
+    }
+}
+
+// ── #5550: the receipt-read seam's own contract ([5550seamcontract]) ──────────────────────
+//
+// What the seam promises, per hooked accessor, independent of the ledger: the hook fires exactly
+// once, reports the site that consumed it, runs with registry_mu_ already released, and the call
+// returns the value read BEFORE the hook ran; a second call fires nothing; an empty receipt
+// consumes nothing; a hook that throws is consumed and its exception reaches the caller; a hook
+// that calls a receipt accessor sees the hook already consumed. Each phase has its own rig. The
+// hooks call only atomics, runtime accessors and (in the nested phase) receipt accessors, never
+// the ledger or a Catch2 macro.
+
+namespace {
+
+/// What a contract hook records. Declared BEFORE the rig so it outlives the hook.
+struct ContractProbe {
+    std::atomic<int> count{0};
+    std::atomic<int> site{-1};
+    std::atomic<int> rule_count_in_hook{-1};
+    std::atomic<bool> landed_ok{false};
+    std::atomic<int> nested_calls{0};
+};
+
+/// One hooked accessor. `call` returns the accessor's value encoded as an int.
+struct SeamContractSite {
+    const char* name;
+    RT::ReceiptReadSite site;
+    bool pending_receipt;  // the receipt of a Pending arm (is_terminal needs a value that changes)
+    bool second_differs;   // the accessor's own value differs once the late success has landed
+    std::function<int(RT&, const RT::ArmReceipt&)> call;
+};
+
+const std::vector<SeamContractSite>& seam_contract_sites() {
+    static const std::vector<SeamContractSite> sites = {
+        {"receipt_recovery_status", RT::ReceiptReadSite::RecoveryStatus, false, true,
+         [](RT& rt, const RT::ArmReceipt& r) { return static_cast<int>(rt.receipt_recovery_status(r)); }},
+        {"receipt_recovered", RT::ReceiptReadSite::Recovered, false, true,
+         [](RT& rt, const RT::ArmReceipt& r) { return rt.receipt_recovered(r) ? 1 : 0; }},
+        // receipt_status() stays Wedged after the adoption, and a late failure leaves the wedged
+        // claim's end unchanged as well, so the value this accessor returns never differs across
+        // the landing and `got == before` is not a value-level check here.
+        // The is_terminal row (a Pending receipt, whose value does change) carries the
+        // value-level proof for the Status site; this row proves the call, the site, the consumed
+        // hook and the landing (rule_count()).
+        {"receipt_status", RT::ReceiptReadSite::Status, false, false,
+         [](RT& rt, const RT::ArmReceipt& r) { return static_cast<int>(rt.receipt_status(r)); }},
+        {"is_terminal", RT::ReceiptReadSite::Status, true, true,
+         [](RT& rt, const RT::ArmReceipt& r) { return rt.is_terminal(r) ? 1 : 0; }},
+        {"receipt_status_wedge_aware", RT::ReceiptReadSite::StatusWedgeAware, false, true,
+         [](RT& rt, const RT::ArmReceipt& r) {
+             const auto st = rt.receipt_status_wedge_aware(r);
+             return static_cast<int>(st.status) * 4 + (st.wedge_eligible ? 2 : 0) +
+                    (st.compensation_pending ? 1 : 0);
+         }},
+    };
+    return sites;
+}
+
+RT::ArmReceipt contract_receipt(Rig5459& f, const SeamContractSite& sc) {
+    return sc.pending_receipt ? f.hang("r1", "/a") : f.wedge("r1", "/a");
+}
+
+/// Landing phase: the hook fires once, at the right site, with registry_mu_ released, and the
+/// call returns the pre-hook value although the late success landed inside the hook.
+void contract_landing(const SeamContractSite& sc) {
+    ContractProbe probe;
+    Rig5459 f;
+    RT* const rt = f.rt.get();
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
+    const auto w = contract_receipt(f, sc);
+    const int before = sc.call(*rt, w); // no hook armed yet: the no-hook baseline
+    // ARM LAST: the next hooked accessor call is the one under test.
+    rt->set_receipt_read_hook_for_test([&f, &probe, rt](RT::ReceiptReadSite s) {
+        probe.count.fetch_add(1);
+        probe.site.store(static_cast<int>(s));
+        // rule_count() takes registry_mu_: it would self-deadlock if the accessor still held it.
+        probe.rule_count_in_hook.store(static_cast<int>(rt->rule_count()));
+        probe.landed_ok.store(land_late_outcome(f, Landing::AdoptedSuccess));
+    });
+    int got = -1;
+    REQUIRE(probe.count.load() == 0); // armed but unfired: nothing has consumed the hook yet
+    under_bound("[5550seamcontract] landing call", [&] { got = sc.call(*rt, w); });
+    REQUIRE(probe.count.load() == 1);
+    CHECK(std::string{site_name(probe.site.load())} == site_name(static_cast<int>(sc.site)));
+    CHECK(probe.rule_count_in_hook.load() == 0); // read before the landing, so before the adoption
+    REQUIRE(probe.landed_ok.load());
+    CHECK(got == before); // the value read BEFORE the hook ran, never re-read
+    CHECK(rt->rule_count() == 1); // the landing took effect after that read
+    const int after = sc.call(*rt, w);
+    CHECK(probe.count.load() == 1); // a second call fires nothing
+    if (sc.second_differs)
+        CHECK(after != before);
+}
+
+/// Empty-receipt phase: an empty receipt reads nothing and consumes nothing, on every accessor.
+void contract_empty_receipt(const SeamContractSite& sc) {
+    ContractProbe probe;
+    Rig5459 f;
+    RT* const rt = f.rt.get();
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
+    const auto w = contract_receipt(f, sc);
+    // ARM LAST for the real call; the empty-receipt calls below must not consume it.
+    rt->set_receipt_read_hook_for_test([&probe](RT::ReceiptReadSite s) {
+        probe.count.fetch_add(1);
+        probe.site.store(static_cast<int>(s));
+    });
+    const RT::ArmReceipt empty{};
+    for (const auto& other : seam_contract_sites()) {
+        INFO("empty receipt on " << other.name);
+        (void)other.call(*rt, empty);
+        CHECK(probe.count.load() == 0);
+    }
+    under_bound("[5550seamcontract] real call after the empty ones", [&] { (void)sc.call(*rt, w); });
+    CHECK(probe.count.load() == 1); // still armed: the real call fires it
+    CHECK(std::string{site_name(probe.site.load())} == site_name(static_cast<int>(sc.site)));
+}
+
+/// Throwing phase: the exception reaches the caller, the hook is consumed, and the runtime
+/// is still usable (registry_mu_ is not left held).
+void contract_throwing_hook(const SeamContractSite& sc) {
+    ContractProbe probe;
+    Rig5459 f;
+    RT* const rt = f.rt.get();
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
+    const auto w = contract_receipt(f, sc);
+    rt->set_receipt_read_hook_for_test([&probe](RT::ReceiptReadSite s) {
+        probe.count.fetch_add(1);
+        probe.site.store(static_cast<int>(s));
+        throw std::runtime_error("yuzu_test receipt-read hook failure");
+    });
+    const auto throwing_call = [&] {
+        under_bound("[5550seamcontract] throwing hook call", [&] { (void)sc.call(*rt, w); });
+    };
+    REQUIRE_THROWS_AS(throwing_call(), std::runtime_error);
+    CHECK(probe.count.load() == 1);
+    CHECK(rt->rule_count() == 0); // callable: the lock was released before the hook ran
+    under_bound("[5550seamcontract] call after the throwing hook", [&] { (void)sc.call(*rt, w); });
+    CHECK(probe.count.load() == 1); // consumed: a further call fires nothing
+}
+
+/// Nested phase: a hook that calls a receipt accessor (every one of them) does not recurse; it
+/// sees the hook already consumed.
+void contract_nested_accessor(const SeamContractSite& sc) {
+    ContractProbe probe;
+    Rig5459 f;
+    RT* const rt = f.rt.get();
+    const auto w = contract_receipt(f, sc);
+    // Declared AFTER `w`, which the hook captures by reference, so it runs first on every exit
+    // path and the hook never outlives the receipt it reads.
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
+    rt->set_receipt_read_hook_for_test([&probe, rt, &w](RT::ReceiptReadSite s) {
+        probe.count.fetch_add(1);
+        probe.site.store(static_cast<int>(s));
+        for (const auto& other : seam_contract_sites()) {
+            (void)other.call(*rt, w);
+            probe.nested_calls.fetch_add(1);
+        }
+    });
+    under_bound("[5550seamcontract] nested accessor call", [&] { (void)sc.call(*rt, w); });
+    CHECK(probe.count.load() == 1);
+    CHECK(probe.nested_calls.load() == static_cast<int>(seam_contract_sites().size()));
+}
+
+} // namespace
+
+TEST_CASE("GuardianSparkRuntime: the receipt-read hook fires once per accessor, after the lock is "
+          "released, and returns the value read before it (#5550 seam contract)",
+          "[spark][ack][5459][5550][5550seamcontract]") {
+    for (const auto& sc : seam_contract_sites()) {
+        SECTION(sc.name) {
+            INFO("accessor " << sc.name);
+            // Each phase builds its own rig, so every leaf section starts from a fresh one.
+            SECTION("landing") {
+                contract_landing(sc);
+            }
+            SECTION("empty receipt") {
+                contract_empty_receipt(sc);
+            }
+            SECTION("throwing hook") {
+                contract_throwing_hook(sc);
+            }
+            SECTION("nested accessor") {
+                contract_nested_accessor(sc);
+            }
+        }
+    }
+}
+
+// ── #5550: the ledger raced against a real late outcome ([5550race]) ─────────────────────────────
+//
+// Real threads, real scheduling, the runtime's own completion worker. Per iteration a heartbeat
+// actor hammers the ledger (and only the heartbeat touches it while the actors run) and a
+// releaser actor lands the outcome once the heartbeat has seen the pre-state. The case thread
+// builds the pre-state before any thread starts and reads the actors' records only after both
+// joins. No Catch2 macro runs on an actor thread, no actor sleeps (the waits yield, they never
+// call spin_until), and nothing here hooks the
+// runtime: the deterministic split-read kills live in [5550seam]. What this adds is the
+// per-observation invariants under genuine interleaving, the lock topology, and a body for the
+// ThreadSanitizer run.
+
+namespace {
+
+enum class RaceScenario { AdoptedSuccess, LateFailure, CompensationFinishes };
+enum class RaceLoop { Drain, Decide, Mixed };
+
+/// Cross-thread control flags. Declared BEFORE the rig so they outlive every actor.
+struct RaceShared {
+    std::atomic<bool> abort{false};
+    std::atomic<bool> observed_pre{false};
+    std::atomic<bool> landed{false};
+    std::atomic<bool> land_timed_out{false};
+    std::atomic<bool> heart_done{false};
+};
+
+/// What the heartbeat saw. Owned by the heartbeat while it runs; the case thread reads it only
+/// after the join.
+struct HeartbeatRecord {
+    bool saw_pre = false;
+    bool saw_landed = false;
+    bool timed_out = false;
+    std::uint64_t rounds = 0;
+    std::uint64_t rounds_when_landed = 0;
+    std::uint64_t violations = 0;
+    // The pre-repair snapshot: the state after the promised two post-landing rounds, taken
+    // before any final drain or helper.
+    bool can_advance = false;
+    std::size_t receipts = 0;
+    std::size_t ids = 0;
+    bool decided = false;
+    RD last_decision = RD::Reapply;
+    std::vector<std::string> notes; // capped: the first few violations, for the failure report
+};
+
+constexpr const char* kCompensationClause = "reads compensation_finished while still in flight";
+constexpr std::size_t kMaxRaceNotes = 4;
+
+void note_violation(HeartbeatRecord& rec, const char* what) {
+    ++rec.violations;
+    if (rec.notes.size() < kMaxRaceNotes)
+        rec.notes.emplace_back(std::string{what} + " (round " + std::to_string(rec.rounds + 1) + ")");
+}
+
+/// The heartbeat's tight loop. No sleep, no spin_until, no Catch2 macro, never throws out (the
+/// caller wraps it). Ends two rounds after it sees `landed`, on `abort`, when the releaser gave
+/// up, or at a wall-clock liveness deadline (checked every 1024 rounds so the clock read does
+/// not dilute the loop): never a round-count cap.
+void heartbeat_loop(GuardianArmAckLedger& ledger, RT& rt, const std::string& digest, RaceLoop loop,
+                    RaceShared& sh, HeartbeatRecord& rec) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10} * yuzu::test::kSpinScale;
+    std::uint64_t decisions = 0;
+    const auto round = [&] {
+        std::size_t receipts = 0;
+        std::size_t ids = 0;
+        bool pre_ok = true;
+        switch (loop) {
+        case RaceLoop::Drain: {
+            (void)ledger.drain_locked(rt, 10);
+            const bool can = ledger.can_advance();
+            receipts = ledger.failed_receipt_count_for_test();
+            ids = ledger.failed_id_count_for_test();
+            if (ids != 0)
+                note_violation(rec, "(a)/Drain: a failed id was recorded for an adopted success");
+            if (can && rt.rule_count() != 1)
+                note_violation(rec, "(a)/Drain: can_advance() before the rule was live");
+            rec.can_advance = can;
+            break;
+        }
+        case RaceLoop::Decide: {
+            const auto d = ledger.decide_retry(1, digest, false, rt);
+            rec.decided = true;
+            rec.last_decision = d;
+            if (d != RD::Suppress) {
+                note_violation(rec, "(a)/Decide: an answer other than Suppress while the budget is unspent");
+                pre_ok = false;
+            }
+            // The replacing delta restarts the suppress budget: keep every decision inside
+            // the window where Suppress is mandatory. 8 decisions is below kWedgeSuppressMaxDecisions.
+            if (++decisions % 8 == 0)
+                ledger.begin_delta_application(1, digest, 1, NamedRules{});
+            receipts = ledger.failed_receipt_count_for_test();
+            ids = ledger.failed_id_count_for_test();
+            rec.can_advance = ledger.can_advance();
+            break;
+        }
+        case RaceLoop::Mixed: {
+            (void)ledger.drain_locked(rt, 10);
+            rec.last_decision = ledger.decide_retry(1, digest, false, rt);
+            rec.decided = true;
+            const bool can = ledger.can_advance();
+            receipts = ledger.failed_receipt_count_for_test();
+            ids = ledger.failed_id_count_for_test();
+            if (can)
+                note_violation(rec, "(b)/(c): can_advance() while a failure is owed");
+            const auto stats = ledger.arm_stats();
+            if (!stats || static_cast<std::size_t>(stats->failed) != receipts + ids)
+                note_violation(rec, "(b)/(c): resolved_failed != failed_receipts + failed_ids");
+            for (const auto& line : rt.invariant_violations_for_test(/*allow_orphans=*/true))
+                if (line.find(kCompensationClause) != std::string::npos)
+                    note_violation(rec, "(c): a claim reads compensation_finished while in flight");
+            rec.can_advance = can;
+            break;
+        }
+        }
+        rec.receipts = receipts;
+        rec.ids = ids;
+        if (rec.rounds == 0)
+            rec.saw_pre = pre_ok && receipts == 1 && ids == 0;
+    };
+
+    for (;;) {
+        round();
+        ++rec.rounds;
+        if (rec.rounds == 1)
+            sh.observed_pre.store(true);
+        if (sh.abort.load() || sh.land_timed_out.load())
+            break;
+        if (!rec.saw_landed && sh.landed.load()) {
+            rec.saw_landed = true;
+            rec.rounds_when_landed = rec.rounds;
+        }
+        if (rec.saw_landed && rec.rounds >= rec.rounds_when_landed + 2)
+            break;
+        if ((rec.rounds & 1023U) == 0 && std::chrono::steady_clock::now() >= deadline) {
+            rec.timed_out = true;
+            break;
+        }
+    }
+}
+
+/// The releaser: waits for the heartbeat to have seen the pre-state, then lands the outcome with
+/// raw backend calls and waits (liveness bound only) until the runtime shows it. Never calls a
+/// Rig5459 helper, never touches the ledger.
+void releaser_body(FakeBackend& b, RT& rt, const std::string& key, RaceScenario scenario, RaceShared& sh) {
+    while (!sh.observed_pre.load() && !sh.abort.load() && !sh.heart_done.load())
+        std::this_thread::yield();
+    if (!sh.observed_pre.load() || sh.abort.load()) {
+        sh.land_timed_out.store(true);
+        return;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10} * yuzu::test::kSpinScale;
+    const auto wait_for = [&](auto pred) {
+        while (!pred()) {
+            if (sh.abort.load() || std::chrono::steady_clock::now() >= deadline)
+                return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+    bool ok = false;
+    switch (scenario) {
+    case RaceScenario::AdoptedSuccess:
+        b.release_path("/a");
+        ok = wait_for([&] { return rt.rule_count() == 1; });
+        break;
+    case RaceScenario::LateFailure: // fail_arm was set by the case thread before any thread started
+        b.release_path("/a");
+        ok = wait_for([&] { return rt.claim_queue_depth_for_test(key) == 0; });
+        break;
+    case RaceScenario::CompensationFinishes:
+        b.release_disarm();
+        ok = wait_for([&] { return rt.claim_queue_depth_for_test(key) == 0; });
+        break;
+    }
+    (ok ? sh.landed : sh.land_timed_out).store(true);
+}
+
+struct RaceTotals {
+    int iterations = 0;
+    int violating_iterations = 0;
+    std::uint64_t violations = 0;
+    int actor_exceptions = 0;
+    int pre_unobserved = 0;
+    int not_landed = 0;
+    int land_timed_out = 0;
+    int heartbeat_timed_out = 0;
+    int snapshot_bad = 0;
+    int end_bad = 0;
+    // The first iteration whose landing or loop stalled ends this run (-1: none stalled) and,
+    // through g_race_stalled_5550, every later run of the case: a stall costs a 10 s liveness wait
+    // per iteration, so continuing would run for minutes.
+    int stalled_at = -1;
+    std::string stalled_why;
+    std::vector<std::uint64_t> rounds_before_landing; // capped at 64
+    std::vector<std::string> notes;                   // capped
+};
+
+/// Set by the first run that stalls and never reset, so every LATER section of the case fails at
+/// once instead of waiting out another liveness bound. Catch2 re-enters the case body once per
+/// leaf SECTION, so a flag reset at the top of the body would be cleared by every re-entry and
+/// would never carry from one section to the next; a process-lifetime flag survives them. It is
+/// correct because the case runs once per process (a fresh process starts clear) and no other
+/// case calls run_ledger_race().
+std::atomic<bool> g_race_stalled_5550{false};
+
+/// The reason the FIRST stall gave (scenario, iteration, which condition held, and the text of any
+/// actor exception of that iteration), kept so a later section's failure names the cause instead of
+/// only saying that an earlier one stalled. Process-lifetime like the flag, for the same reason.
+/// Written once, on the case thread, in run_ledger_race() just before it sets the flag, and read
+/// only on the case thread in report_and_check_race(): the actors are joined before either, so it
+/// needs no synchronisation (the flag stays an atomic only for its own, unchanged, semantics).
+std::string g_race_first_stall_5550;
+
+/// The text of an actor's exception, so the failure report names the cause instead of dropping it.
+std::string describe_exception(const std::exception_ptr& ep) {
+    try {
+        std::rethrow_exception(ep);
+    } catch (const std::exception& e) {
+        return e.what();
+    } catch (...) {
+        return "a non-standard exception";
+    }
+}
+
+const char* race_name(RaceScenario s, RaceLoop l) {
+    switch (s) {
+    case RaceScenario::AdoptedSuccess:
+        return l == RaceLoop::Drain ? "(a)/Drain" : "(a)/Decide";
+    case RaceScenario::LateFailure:
+        return "(b)/Mixed";
+    case RaceScenario::CompensationFinishes:
+        return "(c)/Mixed";
+    }
+    return "?";
+}
+
+void add_note(RaceTotals& t, std::string s) {
+    if (t.notes.size() < 8)
+        t.notes.push_back(std::move(s));
+}
+
+/// Joins both actors on every exit path. Declared AFTER the rig (so it runs first) and BEFORE
+/// either thread is launched, so a throw from the second thread constructor still unwinds
+/// through a guard that joins the first. Sets abort and releases every gate, then joins.
+struct RaceGuard {
+    RaceShared& sh;
+    FakeBackend& b;
+    std::thread& heart;
+    std::thread& release;
+    ~RaceGuard() {
+        sh.abort.store(true);
+        b.release_disarm();
+        b.release_hang();
+        if (heart.joinable())
+            heart.join();
+        if (release.joinable())
+            release.join();
+    }
+};
+
+RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations) {
+    RaceTotals t;
+    const bool expect_failure = scenario != RaceScenario::AdoptedSuccess;
+    for (int i = 0; i < iterations; ++i) {
+        INFO("scenario " << race_name(scenario, loop) << " iteration " << i);
+        RaceShared sh;
+        HeartbeatRecord rec;
+        std::exception_ptr heart_err;
+        std::exception_ptr release_err;
+        Rig5459 f;
+        RT* const rt = f.rt.get(); // taken once, on the case thread
+        const std::string key = Rig5459::key_of("/a");
+
+        // Pre-state, on the case thread, with the REQUIRE-bearing helpers, before any thread.
+        auto w = f.wedge("r1", "/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.drain_locked(*rt, 10) == 1);
+        REQUIRE(f.ledger.failed_receipt_count_for_test() == 1);
+        REQUIRE(f.ledger.failed_id_count_for_test() == 0);
+        REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+        REQUIRE_FALSE(f.ledger.can_advance());
+        if (scenario == RaceScenario::CompensationFinishes)
+            f.start_compensation("/a");
+        if (scenario == RaceScenario::LateFailure)
+            f.b->fail_arm.store(true); // a fresh rig per iteration, so it never leaks onward
+
+        // Launch through both joins is one bounded exercise: a lock inversion would otherwise
+        // hang to the meson timeout, and a deadline cannot interrupt a blocked mutex.
+        yuzu::test::must_return_within(
+            std::chrono::seconds{60} * yuzu::test::kSpinScale, "#5550 ledger race iteration", [&] {
+                std::thread heart;
+                std::thread release;
+                RaceGuard guard{sh, *f.b, heart, release};
+                heart = std::thread([&] {
+                    try {
+                        heartbeat_loop(f.ledger, *rt, f.digest, loop, sh, rec);
+                    } catch (...) {
+                        heart_err = std::current_exception();
+                    }
+                    sh.heart_done.store(true);
+                });
+                release = std::thread([&] {
+                    try {
+                        releaser_body(*f.b, *rt, key, scenario, sh);
+                    } catch (...) {
+                        release_err = std::current_exception();
+                        sh.land_timed_out.store(true);
+                    }
+                });
+                heart.join();
+                release.join();
+            });
+
+        // Join first, then read. A harness failure is never counted as a detector observation.
+        ++t.iterations;
+        std::string actor_text; // the actors' exception text, kept for a stall's reason below
+        const std::string tag = std::string{race_name(scenario, loop)} + " iteration " + std::to_string(i);
+        if (heart_err || release_err) {
+            ++t.actor_exceptions;
+            if (heart_err) {
+                actor_text += "the heartbeat actor threw: " + describe_exception(heart_err);
+                add_note(t, tag + ": the heartbeat actor threw: " + describe_exception(heart_err));
+            }
+            if (release_err) {
+                if (!actor_text.empty())
+                    actor_text += "; ";
+                actor_text += "the releaser actor threw: " + describe_exception(release_err);
+                add_note(t, tag + ": the releaser actor threw: " + describe_exception(release_err));
+            }
+        }
+        if (!rec.saw_pre) {
+            ++t.pre_unobserved;
+            add_note(t, tag + ": the first round did not see the pre-state");
+        }
+        if (!rec.saw_landed || !sh.landed.load()) {
+            ++t.not_landed;
+            add_note(t, tag + ": the landing was not seen inside the loop");
+        }
+        if (sh.land_timed_out.load()) {
+            ++t.land_timed_out;
+            add_note(t, tag + ": the releaser's landing wait ran out");
+        }
+        if (rec.timed_out) {
+            ++t.heartbeat_timed_out;
+            add_note(t, tag + ": the heartbeat hit its liveness deadline");
+        }
+        if (rec.violations != 0) {
+            ++t.violating_iterations;
+            t.violations += rec.violations;
+            for (const auto& n : rec.notes)
+                add_note(t, tag + ": " + n);
+        }
+        if (t.rounds_before_landing.size() < 64 && rec.saw_landed)
+            t.rounds_before_landing.push_back(rec.rounds_when_landed);
+        if (rec.timed_out || sh.land_timed_out.load() || !rec.saw_landed || !sh.landed.load()) {
+            t.stalled_at = i;
+            const auto add_why = [&](const char* word) {
+                if (!t.stalled_why.empty())
+                    t.stalled_why += ' ';
+                t.stalled_why += word;
+            };
+            if (rec.timed_out)
+                add_why("heartbeat_timed_out");
+            if (sh.land_timed_out.load())
+                add_why("land_timed_out");
+            if (!rec.saw_landed || !sh.landed.load())
+                add_why("not_landed");
+            g_race_first_stall_5550 = tag + ": " + t.stalled_why;
+            if (!actor_text.empty())
+                g_race_first_stall_5550 += " (" + actor_text + ")";
+            g_race_stalled_5550.store(true);
+            break; // fail fast: the repair and end-state checks below add nothing to a stall
+        }
+
+        // The pre-repair snapshot FIRST: what the loop itself reached, before any final drain.
+        // Decide never drains, so its retained entry is still counted (stale by design) and the
+        // answer it saw is Suppress; the others have reached the settled end state in the loop.
+        const bool snap_ok =
+            loop == RaceLoop::Drain
+                ? (rec.can_advance && rec.receipts == 0 && rec.ids == 0)
+                : loop == RaceLoop::Decide
+                      ? (!rec.can_advance && rec.receipts == 1 && rec.ids == 0 && rec.decided &&
+                         rec.last_decision == RD::Suppress)
+                      : (!rec.can_advance && rec.receipts == 0 && rec.ids == 1 && rec.decided &&
+                         rec.last_decision == RD::Reapply);
+        const std::size_t rules_after = rt->rule_count();
+        const std::size_t depth_after = rt->claim_queue_depth_for_test(key);
+        if (!snap_ok || rules_after != (expect_failure ? 0U : 1U) || depth_after != 0) {
+            ++t.snapshot_bad;
+            add_note(t, tag + ": pre-repair snapshot can_advance=" + std::to_string(rec.can_advance) +
+                            " receipts=" + std::to_string(rec.receipts) + " ids=" + std::to_string(rec.ids) +
+                            " rule_count=" + std::to_string(rules_after) +
+                            " claim_depth=" + std::to_string(depth_after));
+        }
+
+        // Only now one final drain, which confirms the same end state and produces none of it.
+        (void)f.ledger.drain_locked(*rt, 10);
+        const auto stats = f.ledger.arm_stats();
+        const std::size_t receipts = f.ledger.failed_receipt_count_for_test();
+        const std::size_t ids = f.ledger.failed_id_count_for_test();
+        const bool counts_ok = stats && static_cast<std::size_t>(stats->failed) == receipts + ids;
+        const bool end_ok =
+            counts_ok && receipts == 0 &&
+            (expect_failure ? (ids == 1 && !f.ledger.can_advance() && f.retry() == RD::Reapply &&
+                               f.rt->rule_count() == 0)
+                            : (ids == 0 && f.ledger.can_advance() && f.rt->rule_count() == 1 &&
+                               f.b->next.load() == 2));
+        if (!end_ok) {
+            ++t.end_bad;
+            add_note(t, tag + ": end state receipts=" + std::to_string(receipts) + " ids=" + std::to_string(ids) +
+                            " can_advance=" + std::to_string(f.ledger.can_advance()));
+        }
+    }
+    return t;
+}
+
+/// One explicit stderr line per scenario (Catch2 INFO prints only on failure, so it is not a
+/// success-run report), then the assertions. The totals are asserted AFTER the loop so a bad
+/// iteration never stops collection early. No hit-rate figure is asserted anywhere.
+void report_and_check_race(RaceScenario scenario, RaceLoop loop, int iterations) {
+    if (g_race_stalled_5550.load())
+        FAIL("an earlier section stalled: " << g_race_first_stall_5550 << "; not waiting again");
+    auto t = run_ledger_race(scenario, loop, iterations);
+    std::sort(t.rounds_before_landing.begin(), t.rounds_before_landing.end());
+    const unsigned long long rmin = t.rounds_before_landing.empty() ? 0 : t.rounds_before_landing.front();
+    const unsigned long long rmed =
+        t.rounds_before_landing.empty() ? 0 : t.rounds_before_landing[t.rounds_before_landing.size() / 2];
+    std::fprintf(stderr,
+                 "[5550race] scenario=%s iterations=%d rounds_before_landing_min=%llu median=%llu "
+                 "violations=%llu violating_iterations=%d actor_exceptions=%d pre_unobserved=%d "
+                 "not_landed=%d land_timed_out=%d heartbeat_timed_out=%d snapshot_bad=%d end_bad=%d\n",
+                 race_name(scenario, loop), t.iterations, rmin, rmed,
+                 static_cast<unsigned long long>(t.violations), t.violating_iterations, t.actor_exceptions,
+                 t.pre_unobserved, t.not_landed, t.land_timed_out, t.heartbeat_timed_out, t.snapshot_bad,
+                 t.end_bad);
+    for (const auto& n : t.notes) {
+        std::fprintf(stderr, "[5550race]   %s\n", n.c_str());
+        UNSCOPED_INFO(n);
+    }
+    if (t.stalled_at >= 0) {
+        INFO("scenario " << race_name(scenario, loop) << " stalled at iteration " << t.stalled_at
+                         << " of " << iterations << ": " << t.stalled_why);
+        FAIL("#5550 ledger race stalled (the late outcome never landed or the heartbeat hit its "
+             "liveness deadline); the run stopped at the first stalled iteration");
+    }
+    CHECK(t.iterations == iterations);
+    CHECK(t.actor_exceptions == 0);
+    CHECK(t.pre_unobserved == 0);
+    CHECK(t.not_landed == 0);
+    CHECK(t.land_timed_out == 0);
+    CHECK(t.heartbeat_timed_out == 0);
+    CHECK(t.violations == 0);
+    CHECK(t.snapshot_bad == 0);
+    CHECK(t.end_bad == 0);
+}
+
+} // namespace
+
+TEST_CASE("GuardianArmAckLedger: the ack ledger raced against a real late outcome keeps its "
+          "per-observation invariants (#5550 light race)",
+          "[spark][ack][5459][5550][5550race]") {
+    // Light case only. Sensitivity lives in (a): a retained entry can read only WedgeEligible
+    // (before) or Recovered (after), so one Blocking reading is a permanent, visible violation.
+    // (b) and (c) are raced for the never-can_advance() invariant, the end state and the
+    // sanitizer exposure (a late failure or a finished compensation reads Blocking either side
+    // of the pop). The Mixed loop also asks the runtime's own invariant accessor for the
+    // compensation clause. (a)/Decide re-opens the application every 8 decisions (a replacing
+    // delta that omits the rule restarts the suppress budget), never ordinary identical retries.
+    // The landing can be at most observed to fall during the loop, not inside a single ledger
+    // call: the deterministic straddle is [5550seam].
+    SECTION("(a) adopted success, Drain loop") {
+        report_and_check_race(RaceScenario::AdoptedSuccess, RaceLoop::Drain, 25);
+    }
+    SECTION("(a) adopted success, Decide loop") {
+        report_and_check_race(RaceScenario::AdoptedSuccess, RaceLoop::Decide, 25);
+    }
+    SECTION("(b) late failure, Mixed loop") {
+        report_and_check_race(RaceScenario::LateFailure, RaceLoop::Mixed, 10);
+    }
+    SECTION("(c) compensation finishes, Mixed loop") {
+        report_and_check_race(RaceScenario::CompensationFinishes, RaceLoop::Mixed, 10);
+    }
 }

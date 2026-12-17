@@ -22,15 +22,21 @@
 /// Three row kinds, three tables, one schema:
 ///   - `configs`       — plain `<plugin>.<key>` -> value. Freely readable.
 ///   - `secrets`       — sealed `<plugin>.<key>` -> `SecretCodec` envelope.
-///     WRITE-ONLY: no method on this store, anywhere, returns a secret's
-///     plaintext — `set_secret`'s own return value is metadata
-///     (`SecretMeta`, which structurally has no value field), never an echo
-///     of what it just sealed.
+///     WRITE-ONLY on the REST and MCP surface: `set_secret`'s own return value
+///     is metadata (`SecretMeta`, which structurally has no value field), never
+///     an echo of what it just sealed. The ONE method that returns plaintext is
+///     `open_secret_for_dispatch`, for the dispatch chokepoint alone (ADR-3011).
 ///   - `kill_switches` — `<plugin>[.<action>][@<os>]` -> enabled +
 ///     reason + who. Absence of a row means "enabled" (not killed) — a row
 ///     is written only once an operator has explicitly flipped the switch.
 ///     A per-OS row (`@windows|linux|darwin`, #5294) only ever narrows: the
 ///     effective state is the AND of the plugin/action layer and the OS layer.
+///
+/// Schema v3 (ADR-3006) adds three more tables to the same schema:
+/// `enablement_rules`, `enablement_endpoints` and `enablement_meta` (one typed row). This
+/// class owns the MIGRATION only; the rows are read and written by `EnablementStore`
+/// (enablement_store.hpp), a sibling accessor over the same schema. The tables ride the
+/// existing dump; the continuity anchor file is the one extra artefact to keep.
 ///
 /// ADR-0010 secret handling — one `SecretCodec` instance per store (the
 /// playbook's "Instance model", `AuthDB` is the worked precedent this
@@ -56,7 +62,7 @@
 ///
 /// See `docs/adr/3005-plugin-config-store.md` for the full record: schema,
 /// posture, secret handling, KEK enrolment, and the open agent-side secret-
-/// delivery gap this package deliberately leaves unclosed.
+/// delivery gap, since closed by ADR-3011 (`open_secret_for_dispatch`).
 
 #include <cstdint>
 #include <expected>
@@ -65,6 +71,8 @@
 #include <string_view>
 #include <unordered_set>
 #include <vector>
+
+#include "secure_buffer.hpp" // open_secret_for_dispatch returns the plaintext in one
 
 namespace yuzu::server::pg {
 class PgPool;
@@ -161,7 +169,7 @@ public:
     [[nodiscard]] std::expected<void, Error> delete_config(std::string_view plugin,
                                                             std::string_view key);
 
-    // ── Secrets (sealed, write-only) ────────────────────────────────────
+    // ── Secrets (sealed; write-only but for open_secret_for_dispatch) ────────────────────────────────────
 
     /// Encrypts `plaintext_value` under a FRESH DEK (a DEK encrypts exactly
     /// one value exactly once — an update mints a new DEK, never reuse) and
@@ -172,14 +180,26 @@ public:
     /// secret is never briefly represented by a placeholder/empty
     /// `sealed_value` row, and an existing row's metadata is never touched
     /// until the encrypted blob it will carry is already in hand. Returns
-    /// METADATA ONLY; see the `SecretMeta` doc comment — no method on this
-    /// store ever returns a secret's plaintext.
+    /// METADATA ONLY; see the `SecretMeta` doc comment — `set_secret` never
+    /// returns the plaintext; the store's one reader of it is `open_secret_for_dispatch`, below.
     [[nodiscard]] std::expected<SecretMeta, Error> set_secret(std::string_view plugin,
                                                                std::string_view key,
                                                                std::string_view plaintext_value,
                                                                std::string_view updated_by);
     [[nodiscard]] std::expected<void, Error> delete_secret(std::string_view plugin,
                                                             std::string_view key);
+
+    /// The ONE reader of a secret's plaintext (ADR-3011): the dispatch chokepoint opens
+    /// `(plugin, key)` to attach it to the one command that names it. Its only production caller
+    /// is `ServerImpl::build_classified_command` (pinned by
+    /// `tests/test_secret_delivery_wiring_lexical.py`); the REST and MCP surface stays write-only.
+    /// The plaintext lives only in the returned `SecureBuffer`.
+    ///   * `NotFound`          no such secret (the only definitive absence);
+    ///   * `Unavailable`       store closed, lease timeout or a failed statement: NEVER NotFound;
+    ///   * `SecretUnavailable` the row exists but its blob is empty, malformed or does not
+    ///                         decrypt (the codec audits and counts a decrypt failure).
+    [[nodiscard]] std::expected<SecureBuffer, Error>
+    open_secret_for_dispatch(std::string_view plugin, std::string_view key) const;
 
     // ── Kill switch ──────────────────────────────────────────────────────
 
@@ -223,10 +243,20 @@ public:
     /// The fail-closed decision with the per-OS layer: nullopt = killed for
     /// every OS OR degraded (closed store, lease timeout, query failure, bad
     /// scope); a value = allowed, holding the agent OS values whose per-OS
-    /// switch is OFF (empty = no OS withheld). ONE statement, one MVCC
-    /// snapshot. `action_allowed` is `kill_switch_decision(...).has_value()`.
+    /// switch is OFF (empty = no OS withheld). The fail-closed wrapper of
+    /// `kill_switch_decision_checked`. `action_allowed` is
+    /// `kill_switch_decision(...).has_value()`.
     [[nodiscard]] std::optional<std::unordered_set<std::string>>
     kill_switch_decision(std::string_view plugin, std::string_view action) const;
+
+    /// The three-state read behind `kill_switch_decision`: a value of nullopt =
+    /// off for every OS, by a row that was read; a set = allowed, as above;
+    /// unexpected = the switch could not be read (`Unavailable`: closed store,
+    /// lease timeout, query failure; `InvalidInput`: unparseable scope). ONE
+    /// statement, one MVCC snapshot. A dispatch gate never calls this: it takes
+    /// the fail-closed forms above.
+    [[nodiscard]] std::expected<std::optional<std::unordered_set<std::string>>, Error>
+    kill_switch_decision_checked(std::string_view plugin, std::string_view action) const;
 
     /// Wave 7: idempotent boot-time seed for a plugin that ships
     /// default-off (e.g. `execution_artifacts`, the forensics class). Writes
@@ -244,6 +274,10 @@ public:
                                                      std::string_view os = "");
 
 private:
+    /// The one INSERT behind the seed (an empty `action` = the plugin level).
+    [[nodiscard]] bool seed_default_off_row(std::string_view plugin, std::string_view action,
+                                            std::string_view reason, std::string_view os);
+
     pg::PgPool& pool_;
     pg::SecretCodec& secret_codec_;
     bool open_{false};

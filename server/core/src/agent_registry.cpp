@@ -7,25 +7,39 @@
 #include <map>
 #include <string_view>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "custom_properties_store.hpp"
+#include "dedup_fleet_tags.hpp" // agent command-dedup store fleet telemetry (#3663)
 #include "dex_perf_rules.hpp"
+#include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet rollup + device accessors (#2240)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet telemetry table (#2298 gate 3, item 6d)
+#include "guardian_fix_fleet_tags.hpp" // Spark fix path count set (#10159)
+#include "spark_file_verify_fleet_tags.hpp" // File verification count set (#7658)
+#include "spark_registry_verify_fleet_tags.hpp" // Registry verification set with a MAX row (#7658)
 #include "guardian_arm_fleet_tags.hpp" // Guardian arm-ledger fleet telemetry table (rung 9c PR-3)
+#include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet telemetry table (#5605)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet telemetry table (rung 9c PR-3)
 #include "guardian_journal_fleet_tags.hpp" // Guardian journal fleet telemetry table (#2298 gate 3)
 #include "network_perf_rules.hpp"
+#include "on_behalf_guard.hpp" // onbehalf::sanitize_for_log
+#include "plugin_meta_rules.hpp" // WP06 F31: ingest bounds for agent-reported plugin text
+#include "plugin_init_failed_labels.hpp" // catalogue-bounded plugin label for yuzu_fleet_plugin_init_failed
 #include "offline_endpoint_store.hpp" // HA WS-5 presence merge (ADR-2002 §7a)
-#include "tar_corruption_audit.hpp" // #1567 tag keys + parse helpers
+#include "echo_corruption_audit.hpp" // #1567 tag keys + parse helpers
+#include "echo_storage_offline_tag.hpp" // the Echo storage-offline tag -> fleet gauge
 #include "spark_fleet_tags.hpp" // SparkEngine fleet telemetry keys + count parse (rung 1)
 #include "result_set_store.hpp"
 #include "device_token_store.hpp"
 #include "service_scope_policy.hpp" // authz::is_service_tag_key — #3295
 #include "tag_store.hpp"
 #include "web_utils.hpp"
+
+#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
+#include <yuzu/log_token.hpp>
 
 namespace yuzu::server::detail {
 
@@ -34,8 +48,17 @@ using yuzu::server::html_escape;
 
 // -- AgentRegistry ------------------------------------------------------------
 
-AgentRegistry::AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics)
-    : bus_(bus), metrics_(metrics) {}
+AgentRegistry::AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics,
+                             std::chrono::milliseconds write_sweep_interval)
+    : bus_(bus), metrics_(metrics), write_watchdog_(write_sweep_interval) {
+    // Described and seeded here so absent()-based alerting is meaningful
+    // (docs/observability-conventions.md).
+    metrics_.describe("yuzu_server_agent_stream_write_deadline_exceeded_total",
+                      "Direct agent Subscribe streams cancelled because a command write was still "
+                      "in flight at its write deadline",
+                      "counter");
+    (void)metrics_.counter("yuzu_server_agent_stream_write_deadline_exceeded_total");
+}
 
 void AgentRegistry::set_device_token_store(DeviceTokenStore* store) {
     // Take mu_ so a concurrent register_agent cannot observe a half-written
@@ -57,6 +80,19 @@ AgentRegistry::register_agent(const pb::AgentInfo& info) {
     session->os = info.platform().os();
     session->arch = info.platform().arch();
     session->agent_version = info.agent_version();
+    // Every spdlog call in THIS function prints the claimed id (via safe_agent_id) and any
+    // agent-supplied free text (tag key, hostname) or store error text neutralised (CWE-117; the
+    // hostname takes the closed-set id fold, the tag key and store error text the key-token fold);
+    // the gateway path reaches here without the direct path's token checks. Both callers read
+    // the enrollment status first (get_pending_status) and return on error; AuthDB refuses any
+    // id with a control byte or ',' there (agent_id_ok). The agent registry's other log lines
+    // that print a session-table id (removal, rollback, session-timeout, sweep and
+    // dispatch-routing lines), and the enrollment store's own agent-id log lines in auth_db.cpp
+    // (the admin-denied warnings and the consumed, added-to-pending, approved, denied and
+    // removed-from-queue lines) and the server's command-forward, asset-tag push and quarantine
+    // dispatch-denied lines in server.cpp, print it as stored: it carries no control byte, but
+    // space and '=' are not neutralised there, so those lines are not wrapped.
+    const std::string safe_agent_id = ::yuzu::log_id_token(info.agent_id());
     // Ingest filter (#3295): validated and non-service, mirroring TagStore's
     // own sync_agent_tags gate (tag_store.cpp) so a service claim or an
     // oversized/malformed key never reaches scope-DSL evaluation via the
@@ -65,7 +101,7 @@ AgentRegistry::register_agent(const pb::AgentInfo& info) {
         if (authz::is_service_tag_key(k)) {
             spdlog::info("AgentRegistry::register_agent({}): dropping self-reported "
                          "'service' tag from session scopable_tags (#3295)",
-                         info.agent_id());
+                         safe_agent_id);
             // Gate 6 hardening: the store-side purge (tag_store.cpp,
             // sync_agent_tags) has yuzu_server_tag_store_agent_service_purge_total;
             // this session-level drop is the ONLY signal for a gateway-proxied
@@ -78,21 +114,70 @@ AgentRegistry::register_agent(const pb::AgentInfo& info) {
         if (!TagStore::validate_key(k) || !TagStore::validate_value(v)) {
             spdlog::info("AgentRegistry::register_agent({}): dropping invalid scopable_tag "
                          "'{}' at ingest",
-                         info.agent_id(), k);
+                         safe_agent_id, ::yuzu::log_key_token(k));
             continue;
         }
         session->scopable_tags[k] = v;
     }
     for (const auto& p : info.plugins()) {
-        session->plugin_names.push_back(p.name());
+        // One entry per plugin name, bounded in count and length: a repeated entry would
+        // otherwise be one catalogue vote per copy, and an unbounded name list would grow
+        // the session (review M3). The first entry for a name is the one kept.
+        if (plugin_meta_rules::plugin_name_ok(p.name()) &&
+            session->plugin_names.size() < plugin_meta_rules::kMaxPluginsPerAgent &&
+            std::ranges::find(session->plugin_names, p.name()) == session->plugin_names.end())
+            session->plugin_names.push_back(p.name());
+        // WP06 F31: the PluginMeta copy (served to LLM clients as the plugin catalogue) is
+        // bounded at ingest; an out-of-bound field is DROPPED and counted, never truncated.
+        auto drop = [&](const char* field) {
+            metrics_.counter("yuzu_server_agent_registry_plugin_meta_dropped_total",
+                             {{"field", field}})
+                .increment();
+        };
+        if (!plugin_meta_rules::plugin_name_ok(p.name())) {
+            drop("name");
+            continue;
+        }
+        if (session->plugin_meta.size() >= plugin_meta_rules::kMaxPluginsPerAgent) {
+            drop("plugins");
+            continue;
+        }
+        if (std::ranges::any_of(session->plugin_meta, [&](const PluginMeta& m) { return m.name == p.name(); })) {
+            drop("duplicate");
+            continue;
+        }
         PluginMeta pm;
         pm.name = p.name();
-        pm.version = p.version();
-        pm.description = p.description();
+        if (plugin_meta_rules::version_ok(p.version()))
+            pm.version = p.version();
+        else
+            drop("version");
+        if (plugin_meta_rules::description_ok(p.description()))
+            pm.description = p.description();
+        else
+            drop("description");
+        if (static_cast<std::size_t>(p.capabilities_size()) > plugin_meta_rules::kMaxActions)
+            drop("actions");
         for (const auto& cap : p.capabilities()) {
-            pm.actions.push_back(cap);
+            if (pm.actions.size() >= plugin_meta_rules::kMaxActions)
+                break;
+            if (plugin_meta_rules::action_name_ok(cap))
+                pm.actions.push_back(cap);
+            else
+                drop("action");
         }
         session->plugin_meta.push_back(std::move(pm));
+    }
+    // An agent that reports the retired name `tar` and no `echo` is not an Echo agent: Echo
+    // commands are refused for it and its `yuzu.plugin.tar.*` heartbeat tags (the corruption
+    // signal) are not read. The fleet is meant to be one build, so say so rather than let it pass.
+    session->retired_tar_only =
+        std::ranges::find(session->plugin_names, "tar") != session->plugin_names.end() &&
+        std::ranges::find(session->plugin_names, "echo") == session->plugin_names.end();
+    if (session->retired_tar_only) {
+        spdlog::warn("AgentRegistry::register_agent({}): inventory reports the retired plugin name "
+                     "'tar' and no 'echo' - not an Echo agent; upgrade it to the current build",
+                     safe_agent_id);
     }
 
     // Phase 1 (under mu_): snapshot the CURRENT session for this agent_id (not just whether one
@@ -141,7 +226,7 @@ AgentRegistry::register_agent(const pb::AgentInfo& info) {
         if (!revoked) {
             spdlog::error("AgentRegistry::register_agent: device token revoke-by-device failed "
                           "for '{}', refusing registration: {}",
-                          info.agent_id(), revoked.error());
+                          safe_agent_id, ::yuzu::log_key_token(revoked.error()));
             metrics_
                 .counter("yuzu_agents_registration_refused_total",
                          {{"reason", "device_token_revoke_failed"}})
@@ -183,7 +268,7 @@ AgentRegistry::register_agent(const pb::AgentInfo& info) {
             spdlog::warn("AgentRegistry::register_agent: superseded by a concurrent "
                          "registration for '{}', not installing (this call's revoke already "
                          "committed)",
-                         info.agent_id());
+                         safe_agent_id);
             metrics_
                 .counter("yuzu_agents_registration_refused_total",
                          {{"reason", "superseded_by_concurrent_registration"}})
@@ -192,32 +277,110 @@ AgentRegistry::register_agent(const pb::AgentInfo& info) {
         }
         if (it != agents_.end() && !it->second->session_id.empty())
             session_to_agent_.erase(it->second->session_id);
+        // retired_tar_only_n_ follows agents_ at every insert, replace and erase (O(1) read). The
+        // assignment comes first: a first registration allocates and can throw, and the counter
+        // must not have moved for a session that was never installed.
+        const bool was_tar = it != agents_.end() && it->second->retired_tar_only;
         agents_[info.agent_id()] = session;
+        ++catalogue_gen_;
+        if (was_tar)
+            --retired_tar_only_n_;
+        if (session->retired_tar_only)
+            ++retired_tar_only_n_;
     }
     metrics_.counter("yuzu_agents_registered_total").increment();
     metrics_.gauge("yuzu_agents_connected").set(static_cast<double>(agent_count()));
     bus_.publish("agent-online", info.agent_id());
-    spdlog::info("Agent registered: id={}, hostname={}, plugins={}", info.agent_id(),
-                 info.hostname(), info.plugins_size());
+    // The hostname is agent-supplied and sits between two genuine `key=value` tokens, so it takes
+    // the closed-set id fold (space, '=', ',' and every non-ASCII byte become '_'): a hostname such
+    // as `x' plugins=0 id=victim '` cannot close the quote and add a same-line token.
+    if (info.plugins_size() > 0 && session->plugin_names.empty()) {
+        spdlog::warn("AgentRegistry::register_agent({}): reported {} plugin entries and none had a "
+                     "valid name; its plugin inventory is treated as unknown",
+                     safe_agent_id, info.plugins_size());
+    }
+    spdlog::info("Agent registered: id={}, hostname='{}', plugins={} (kept {})", safe_agent_id,
+                 ::yuzu::log_id_token(info.hostname()), info.plugins_size(),
+                 session->plugin_names.size());
     return session;
 }
 
-void AgentRegistry::set_stream(
-    const std::string& agent_id,
-    grpc::ServerReaderWriter<pb::CommandRequest, pb::CommandResponse>* stream,
-    grpc::ServerContext* context, const std::string& peer_cert_pem) {
+namespace {
+
+/// Clears the connection fields of a stream that is gone. Caller holds `s.stream_mu`.
+void clear_connection_fields(AgentSession& s) {
+    s.stream = nullptr;
+    s.server_context = nullptr;
+    s.peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
+    s.stream_identity_bound = false; // ADR-3011: a gone stream proved nothing
+    // PLAN item 5: a stream that's gone has nothing live to route a
+    // dispatch-tagged command through, gateway or not — clear the
+    // advertised-capability set alongside the other connection-lifetime
+    // fields so a later reconnect starts from a clean slate rather than
+    // inheriting a prior connection's advertisement.
+    s.gateway_wire_capabilities.clear();
+}
+
+} // namespace
+
+std::shared_ptr<AgentSession>
+AgentRegistry::set_stream(const std::string& agent_id, AgentCommandStream* stream,
+                          grpc::ServerContext* context, const std::string& peer_cert_pem,
+                          const std::string& session_id, bool identity_bound) {
     std::lock_guard lock(mu_);
-    auto it = agents_.find(agent_id);
-    if (it != agents_.end()) {
-        std::lock_guard slock(it->second->stream_mu);
-        it->second->stream = stream;
-        it->second->server_context = context;
-        it->second->peer_cert_pem = peer_cert_pem; // PR3 H-1: for the revocation sweep
-        it->second->last_activity_epoch_ms.store(
+    // The stream and the session id are published together, under this one mu_ hold. What can
+    // throw runs before the stream pointer is stored, so a throw never leaves the session pointing
+    // at the caller's stream.
+    if (!session_id.empty())
+        map_session_locked(session_id, agent_id);
+    std::shared_ptr<AgentSession> session;
+    if (auto it = agents_.find(agent_id); it != agents_.end()) {
+        session = it->second;
+        std::lock_guard slock(session->stream_mu);
+        session->peer_cert_pem = peer_cert_pem; // PR3 H-1: for the revocation sweep
+        session->stream = stream;
+        session->stream_identity_bound = identity_bound; // ADR-3011: with the stream, one hold
+        session->server_context = context;
+        session->last_activity_epoch_ms.store(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count(),
             std::memory_order_relaxed);
+    }
+    return session;
+}
+
+void AgentRegistry::detach_stream(const std::shared_ptr<AgentSession>& session,
+                                  const AgentCommandStream* stream) noexcept {
+    if (!session)
+        return;
+    // Unpublish the stream first, so no later send can take it. This call leaves its context and
+    // certificate published until no write is using the stream. A null `stream` matches nothing.
+    bool mine = false;
+    grpc::ServerContext* own_context = nullptr;
+    {
+        std::lock_guard slock(session->stream_mu);
+        if (stream != nullptr && session->stream == stream) {
+            mine = true;
+            own_context = session->server_context;
+            session->stream = nullptr;
+            session->stream_identity_bound = false; // ADR-3011: unpublished with the stream
+            session->gateway_wire_capabilities.clear();
+        }
+    }
+    // A sender holds write_mu from before it reads the fields above until its write has returned,
+    // so taking it here, whether or not they were still this stream's, waits out a write that is
+    // using the stream. A lock failure terminates (noexcept) rather than let the caller's frame
+    // end under such a write.
+    std::lock_guard wlock(session->write_mu);
+    if (!mine)
+        return;
+    std::lock_guard slock(session->stream_mu);
+    // By identity: a stream attached during the wait has published its own context and
+    // certificate, and those are left alone.
+    if (session->stream == nullptr && session->server_context == own_context) {
+        session->server_context = nullptr;
+        session->peer_cert_pem.clear();
     }
 }
 
@@ -233,6 +396,7 @@ void AgentRegistry::clear_stream(const std::string& agent_id) {
     {
         std::lock_guard slock(session->stream_mu);
         session->stream = nullptr;
+        session->stream_identity_bound = false; // ADR-3011
         session->server_context = nullptr;
         session->peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
     }
@@ -272,6 +436,11 @@ void AgentRegistry::reap_stale_sessions(std::chrono::seconds timeout) {
     }
 
     for (auto& [id, session] : stale) {
+        // A command write in flight is bounded by its own deadline (deliver): leave the session
+        // to it. try_lock, so this thread never waits on a stream write.
+        std::unique_lock wlock(session->write_mu, std::try_to_lock);
+        if (!wlock.owns_lock())
+            continue;
         // Acquire stream_mu and re-check context is still valid before cancelling.
         std::lock_guard slock(session->stream_mu);
         if (session->server_context) {
@@ -326,7 +495,7 @@ AgentRegistry::sweep_revoked(const std::function<bool(const std::string&)>& is_r
             // Clear the stashed leaf so a subsequent tick does not re-detect and
             // re-cancel the SAME stream (and re-increment the counter / re-log)
             // during the window between TryCancel and the Subscribe handler
-            // returning to call clear_stream_if_session. One cancel + one metric
+            // detaching its stream (detach_stream). One cancel + one metric
             // per revocation event. The handler-exit cleanup (or the stale-session
             // reaper, if the cancel is somehow not observed) still tears the
             // session down fully.
@@ -350,7 +519,10 @@ void AgentRegistry::remove_agent(const std::string& agent_id) {
             if (!it->second->session_id.empty()) {
                 session_to_agent_.erase(it->second->session_id);
             }
+            if (it->second->retired_tar_only)
+                --retired_tar_only_n_;
             agents_.erase(it);
+            ++catalogue_gen_;
         }
     }
     metrics_.gauge("yuzu_agents_connected").set(static_cast<double>(agent_count()));
@@ -371,7 +543,10 @@ bool AgentRegistry::remove_agent_if_session(const std::string& agent_id,
             return false;
         }
         session_to_agent_.erase(session_id);
+        if (it->second->retired_tar_only)
+            --retired_tar_only_n_;
         agents_.erase(it);
+        ++catalogue_gen_;
     }
     metrics_.gauge("yuzu_agents_connected").set(static_cast<double>(agent_count()));
     bus_.publish("agent-offline", agent_id);
@@ -393,7 +568,10 @@ void AgentRegistry::remove_agent_if_same(const std::string& agent_id,
         }
         if (!it->second->session_id.empty())
             session_to_agent_.erase(it->second->session_id);
+        if (it->second->retired_tar_only)
+            --retired_tar_only_n_;
         agents_.erase(it);
+        ++catalogue_gen_;
     }
     metrics_.gauge("yuzu_agents_connected").set(static_cast<double>(agent_count()));
     bus_.publish("agent-offline", agent_id);
@@ -410,18 +588,8 @@ void AgentRegistry::clear_stream_if_session(const std::string& agent_id,
             return;
         session = it->second;
     }
-    {
-        std::lock_guard slock(session->stream_mu);
-        session->stream = nullptr;
-        session->server_context = nullptr;
-        session->peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
-        // PLAN item 5: a stream that's gone has nothing live to route a
-        // dispatch-tagged command through, gateway or not — clear the
-        // advertised-capability set alongside the other connection-lifetime
-        // fields so a later reconnect starts from a clean slate rather than
-        // inheriting a prior connection's advertisement.
-        session->gateway_wire_capabilities.clear();
-    }
+    std::lock_guard slock(session->stream_mu);
+    clear_connection_fields(*session);
 }
 
 bool AgentRegistry::set_gateway_route(const std::string& agent_id, const std::string& session_id,
@@ -616,6 +784,20 @@ void AgentRegistry::expire_trusted_gateway_for_test(std::chrono::seconds offset)
         .set(static_cast<double>(trusted_gateway_peer_ips_.size()));
 }
 
+void AgentRegistry::age_plugin_cache_for_test(std::chrono::seconds by) {
+    std::lock_guard lock(missing_plugin_mu_);
+    for (auto& [_, e] : missing_plugin_cache_)
+        e.at -= by;
+}
+
+void AgentRegistry::expire_presence_cache_for_test() {
+    std::lock_guard lock(presence_cache_mu_);
+    presence_cache_at_ -= kPresenceCacheTtl;
+    std::lock_guard mlock(missing_plugin_mu_);
+    for (auto& [_, e] : missing_plugin_cache_)
+        e.at -= kPresenceCacheTtl;
+}
+
 namespace {
 
 /// PLAN item 3 (belt-and-braces): the TYPE invariant (private
@@ -683,10 +865,52 @@ bool gateway_capability_missing(const AgentSession& session, yuzu::MetricsRegist
         .increment();
     spdlog::warn("send_to: refusing to route a dispatch-tagged command to agent {} via gateway "
                  "node '{}' — gateway has not advertised '{}'",
-                 agent_id, session.gateway_node, kGatewayWireCapabilityDispatchTagV1);
+                 agent_id, onbehalf::sanitize_for_log(session.gateway_node, 64),
+                 kGatewayWireCapabilityDispatchTagV1);
     return true;
 }
 
+/// ADR-3011 D4: a secret-bearing command is never queued for a gateway, never sent through the HA
+/// directory route and never written to a stream that did not prove the agent. Counted
+/// (`yuzu_server_secret_delivery_refused_total{reason}`) and logged naming the agent and the
+/// command id only, like `gateway_capability_missing` above, and tallied on the command
+/// (`ClassifiedCommand::secret_refusals`) so the dispatch site writes one aggregate audit row
+/// (docs/observability-conventions.md: a denied operation emits an audit event). A command with no
+/// secrets is never refused here. `reason` is `gateway_route` or `unbound_stream`.
+bool refuse_secret_route(const ClassifiedCommand& cmd, yuzu::MetricsRegistry& metrics,
+                         const std::string& agent_id, std::string_view reason) {
+    if (!carries_secrets(cmd.wire()))
+        return false;
+    metrics.counter("yuzu_server_secret_delivery_refused_total", {{"reason", std::string(reason)}})
+        .increment();
+    cmd.note_secret_refusal(); // the dispatch site audits ONE aggregate row from this tally
+    spdlog::warn("send: refusing to deliver secret-bearing command {} to agent {} ({})",
+                 ::yuzu::log_id_token(cmd.wire().command_id()), ::yuzu::log_id_token(agent_id),
+                 reason);
+    return true;
+}
+
+} // namespace
+
+namespace {
+/// True when `s` has no way to take a command on this replica: an empty gateway_node and no
+/// Subscribe stream. Read under `stream_mu`, the documented guard of both fields, but only
+/// TRY-locked: a held lock means the connection fields are being read or published, and the
+/// session is then reported as HAVING a path rather than making the dispatch gate that asks
+/// wait. `set_gateway_route` is one such holder while it publishes a placement; judging that
+/// session deliverable only routes it through `send_to` (the pre-hp-1 behaviour). That is the
+/// safe direction for security (the capability check runs on the `send_to` path), not for
+/// delivery: a directory-only session probed in that instant can be reported not-sent where the
+/// directory path would have queued it, and the next dispatch succeeds.
+/// `deliver` (behind `send_to` and `send_to_all`) keeps its own inline `gateway_node`/`stream`
+/// tests (it takes `stream_mu` blocking and acts on the result): a change to what counts as a
+/// delivery path must update it too.
+bool no_delivery_path(AgentSession& s) {
+    std::unique_lock lk(s.stream_mu, std::try_to_lock);
+    if (!lk.owns_lock())
+        return false;
+    return s.gateway_node.empty() && s.stream == nullptr;
+}
 } // namespace
 
 bool AgentRegistry::send_to(const std::string& agent_id, const ClassifiedCommand& cmd) {
@@ -707,37 +931,86 @@ bool AgentRegistry::send_to(const std::string& agent_id, const ClassifiedCommand
     }
     if (!tag_is_valid(cmd.wire(), metrics_, agent_id))
         return false;
-    std::lock_guard slock(session->stream_mu);
-    // #1004: prefer the gateway-pending path when `gateway_node` is set.
-    // The canonical fanout path for gateway-routed agents is
-    // forward_gateway_pending() → ManagementService.SendCommand, not the
-    // Subscribe stream — `--gateway-mode` relaxes peer validation so a
-    // gateway may also hold a Subscribe stream as proxy, but that stream
-    // is not the wire the gateway uses to deliver commands to its
-    // connected agents. Checking gateway_node first prevents the silent
-    // black-hole where the command is Write()-en into the gateway's
-    // Subscribe stream and never reaches the agent.
-    if (!session->gateway_node.empty()) {
-        // PLAN item 5: DENY, counted and logged, never silently downgraded —
-        // checked under stream_mu, which already guards
-        // gateway_wire_capabilities (set/cleared under the same lock).
-        if (gateway_capability_missing(*session, metrics_, agent_id))
-            return false;
-        // HA WS-4 4.3: stamp the session's own cluster_id (published by
-        // set_gateway_route under this same stream_mu) so
-        // forward_gateway_pending dials the owning cluster instead of always
-        // the single legacy stub. Empty -> nullopt, matching how
-        // GatewayRouteStore::RoutableRoute already treats an empty/absent
-        // cluster as non-routable.
-        std::optional<std::string> cluster_id =
-            session->cluster_id.empty() ? std::nullopt : std::make_optional(session->cluster_id);
-        std::lock_guard glock(gw_pending_mu_);
-        gw_pending_.push_back({agent_id, cmd.wire(), std::move(cluster_id)});
-        return true;
+    std::lock_guard wlock(session->write_mu);
+    return deliver(*session, agent_id, cmd, stream_write_deadline(cmd.wire().ByteSizeLong()));
+}
+
+bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
+                            const ClassifiedCommand& cmd, std::chrono::seconds deadline) {
+    AgentCommandStream* stream = nullptr;
+    grpc::ServerContext* context = nullptr;
+    bool identity_bound = false;
+    {
+        std::lock_guard slock(s.stream_mu);
+        // #1004: prefer the gateway-pending path when `gateway_node` is set.
+        // The canonical fanout path for gateway-routed agents is
+        // forward_gateway_pending() → ManagementService.SendCommand, not the
+        // Subscribe stream — `--gateway-mode` relaxes peer validation so a
+        // gateway may also hold a Subscribe stream as proxy, but that stream
+        // is not the wire the gateway uses to deliver commands to its
+        // connected agents. Checking gateway_node first prevents the silent
+        // black-hole where the command is Write()-en into the gateway's
+        // Subscribe stream and never reaches the agent.
+        if (!s.gateway_node.empty()) {
+            // ADR-3011 D4: the gateway terminates TLS and proxies the stream, so the server
+            // cannot see the agent's certificate; and the vendored proto would drop the field.
+            if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+                return false;
+            // PLAN item 5: DENY, counted and logged, never silently downgraded —
+            // checked under stream_mu, which already guards
+            // gateway_wire_capabilities (set/cleared under the same lock).
+            if (gateway_capability_missing(s, metrics_, agent_id))
+                return false;
+            // HA WS-4 4.3: stamp the session's own cluster_id (published by
+            // set_gateway_route under this same stream_mu) so
+            // forward_gateway_pending dials the owning cluster instead of always
+            // the single legacy stub. Empty -> nullopt, matching how
+            // GatewayRouteStore::RoutableRoute already treats an empty/absent
+            // cluster as non-routable.
+            std::optional<std::string> cluster_id =
+                s.cluster_id.empty() ? std::nullopt : std::make_optional(s.cluster_id);
+            std::lock_guard glock(gw_pending_mu_);
+            gw_pending_.push_back({agent_id, cmd.wire(), std::move(cluster_id)});
+            return true;
+        }
+        stream = s.stream;
+        context = s.server_context;
+        // ADR-3011: read with the stream, in the same hold, so the flag judged is the flag of the
+        // connection written to.
+        identity_bound = s.stream_identity_bound;
     }
-    if (session->stream)
-        return session->stream->Write(cmd.wire(), grpc::WriteOptions());
-    return false;
+    if (!stream)
+        return false;
+    if (!identity_bound && refuse_secret_route(cmd, metrics_, agent_id, "unbound_stream"))
+        return false; // before any Write: nothing reaches a stream that did not prove the agent
+    // The write is bounded by cancelling the stream at the deadline, which ends a pending Write.
+    // `context` is borrowed from the stream's handler, which cannot return while this thread holds
+    // write_mu (detach_stream), and `guard` is destroyed before the caller releases it. A null
+    // context cancels nothing: Subscribe refuses a call without one, so only a test attaches none.
+    std::atomic<bool> cancelled{false}; // declared before `guard`: the callback writes it
+    auto guard = write_watchdog_.register_transfer(
+        [context, &cancelled] {
+            cancelled = true;
+            if (context)
+                context->TryCancel();
+        },
+        std::chrono::steady_clock::now() + deadline);
+    const bool ok = stream->Write(cmd.wire(), grpc::WriteOptions());
+    // The watchdog runs a callback and erases a registration under one mutex, so after this the
+    // cancel has either happened and set `cancelled`, or never will.
+    guard.reset();
+    // PRECEDENCE: the return value is `ok`, the write's own result, whatever the watchdog did.
+    // `cancelled` says the watchdog cancelled the stream at the deadline; it drives the counter
+    // and the warning. A write that returned true is never reported as not sent, and a counted
+    // cancel is never read as proof that the command was not delivered.
+    if (cancelled) {
+        metrics_.counter("yuzu_server_agent_stream_write_deadline_exceeded_total").increment();
+        spdlog::warn("Cancelled the Subscribe stream of agent {}: the write of command {} was "
+                     "still in flight at its {} s deadline (command written: {})",
+                     ::yuzu::log_id_token(agent_id), ::yuzu::log_id_token(cmd.wire().command_id()),
+                     deadline.count(), ok);
+    }
+    return ok;
 }
 
 int AgentRegistry::send_to_all(const ClassifiedCommand& cmd) {
@@ -751,30 +1024,18 @@ int AgentRegistry::send_to_all(const ClassifiedCommand& cmd) {
     }
     if (!tag_is_valid(cmd.wire(), metrics_, "<broadcast>"))
         return 0;
+    const auto deadline = stream_write_deadline(cmd.wire().ByteSizeLong());
     int count = 0;
     for (auto& s : snapshot) {
         // #5294: mirror send_to()'s send-time per-OS enforcement.
         if (cmd.kill_switched_os().contains(s->os))
             continue;
-        std::lock_guard slock(s->stream_mu);
-        // #1004: mirror send_to() — gateway-pending path wins over any
-        // Subscribe stream the gateway may also hold for the agent.
-        if (!s->gateway_node.empty()) {
-            // PLAN item 5: an individual recipient's missing advertisement
-            // excludes only that agent from the count — it is not an error
-            // for the rest of the broadcast, mirroring how a dead Subscribe
-            // stream already excludes a direct agent without aborting the loop.
-            if (gateway_capability_missing(*s, metrics_, s->agent_id))
-                continue;
-            // HA WS-4 4.3: see send_to()'s matching comment.
-            std::optional<std::string> cluster_id =
-                s->cluster_id.empty() ? std::nullopt : std::make_optional(s->cluster_id);
-            std::lock_guard glock(gw_pending_mu_);
-            gw_pending_.push_back({s->agent_id, cmd.wire(), std::move(cluster_id)});
+        // PLAN item 5: a recipient deliver() turns down (a gateway that never advertised the
+        // capability, no stream, a write that returned false) is excluded from the count alone;
+        // it is not an error for the rest of the broadcast.
+        std::lock_guard wlock(s->write_mu);
+        if (deliver(*s, s->agent_id, cmd, deadline))
             ++count;
-        } else if (s->stream && s->stream->Write(cmd.wire(), grpc::WriteOptions())) {
-            ++count;
-        }
     }
     return count;
 }
@@ -782,9 +1043,47 @@ int AgentRegistry::send_to_all(const ClassifiedCommand& cmd) {
 bool AgentRegistry::send_via_directory(const std::string& agent_id, const ClassifiedCommand& cmd,
                                        const std::string& cluster_id) {
     // Same defensive belt-and-braces check `send_to`/`send_to_all` apply —
-    // this path has no session to have already validated anything, so it is
-    // the ONLY check this method makes before queuing.
+    // a session-less id has no session to have already validated anything.
     if (!tag_is_valid(cmd.wire(), metrics_, agent_id))
+        return false;
+    std::shared_ptr<AgentSession> session;
+    {
+        std::lock_guard lock(mu_);
+        if (auto it = agents_.find(agent_id); it != agents_.end())
+            session = it->second;
+    }
+    if (!session) {
+        // ADR-3011 D4: no local session means the directory route to another replica or a gateway.
+        if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+            return false;
+        std::lock_guard glock(gw_pending_mu_);
+        gw_pending_.push_back({agent_id, cmd.wire(), cluster_id});
+        return true;
+    }
+    // #5685 hp-1: this path also serves an agent this replica holds a session for that could
+    // not deliver when `prepare()` decided (`needs_directory_consult`). `send_to`'s send-time
+    // per-OS kill-switch enforcement (#5294) would have run for it, so run it here against
+    // the session's OS (an immutable identity field).
+    if (cmd.kill_switched_os().contains(session->os))
+        return false;
+    // The decision is stale by now if its CONNECTED landed in between (the ordinary
+    // Register-to-CONNECTED gap): the session then has a gateway_node and advertised
+    // capabilities, so the capability check and cluster stamping live in `send_to`, which
+    // must be the one path for a session that can deliver. Skipping them here would send a
+    // dispatch-tagged command through a gateway that never advertised the tag. The check and the
+    // queue push happen under ONE `stream_mu` hold (the lock order `deliver` uses: `stream_mu`
+    // then `gw_pending_mu_`), so the placement cannot be published between them. A held lock
+    // means the connection fields are being read or published: hand it to `send_to`, which waits
+    // for the lock and judges what it then reads.
+    std::unique_lock slock(session->stream_mu, std::try_to_lock);
+    if (!slock.owns_lock() || !session->gateway_node.empty() || session->stream != nullptr) {
+        if (slock.owns_lock())
+            slock.unlock(); // send_to takes write_mu, then stream_mu
+        return send_to(agent_id, cmd);
+    }
+    // ADR-3011 D4: a local session with no stream and no gateway has no path that proves the
+    // agent; the queue below would hand the command to a gateway.
+    if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
         return false;
     std::lock_guard glock(gw_pending_mu_);
     gw_pending_.push_back({agent_id, cmd.wire(), cluster_id});
@@ -859,6 +1158,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // example
         {"example.ping", "Returns a 'pong' response"},
         {"example.echo", "Echoes back the supplied message parameter"},
+        {"example.secret_check", "Reports whether the secret named by the secret_ref parameter was delivered to this call, and its length; never the value (reference consumer of per-command secret delivery)"},
         // update_source_trust
         {"update_source_trust.sources",
          "Package and update-source trust posture, facts only: Linux apt sources (one-line and "
@@ -870,6 +1170,98 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "Management-plane posture, facts only: which plane controls the device (none/ad/ipa on "
          "Linux from sssd/ipa configuration as written), MDM enrolment on macOS; a refused read is "
          "reported as permission_denied, never as not-joined; read-only, one bounded argv on macOS"},
+        {"shares.list",
+         "Shares this host serves over SMB/NFS: name, path, ro/rw, anonymous access and a few "
+         "flags, never ACLs or NFS client host lists; not the mapping/session observations echo "
+         "mapdrive records; Linux reads the configuration as written (/etc/exports, "
+         "/etc/exports.d and /etc/samba/smb.conf), Windows reads the live Server-service shares "
+         "through NetShareEnum (name, path, kind and flags only), macOS reads the share points "
+         "recorded by sharing -l -f json plus /etc/exports as written (not live smbd/nfsd "
+         "state); read-only"},
+        {"virtualization.host",
+         "Virtualization facts: whether this device is a VM (guest), a Windows host running "
+         "Hyper-V/VBS/WSL2 (host_with_hypervisor, not a guest), or bare metal; which hypervisor; "
+         "and whether the agent itself runs in a container. CPUID, DMI/SMBIOS, sysctl, cgroup and "
+         "container-marker reads only; a host-decision source (SMBIOS, CPUID, OS hint) that cannot "
+         "be read reads unknown with a reason, never bare_metal; read-only, no subprocess"},
+        {"virtualization.wsl",
+         "WSL distributions for each local user profile (Windows only): account, distribution "
+         "name, WSL version, state, default and flavor; per-user data, so it needs an "
+         "administrator or an approval. Reads the loaded user hive, else mounts the profile's "
+         "NTUSER.DAT offline (changes that hive's sequence number and hash); wsl2 is not a VM "
+         "count; install paths, SIDs and user ids are never reported; read-only, no subprocess"},
+        {"remote_access_audit.list",
+         "SSH inbound-access audit as configured: sshd_config values (Include followed, Match not "
+         "evaluated), per-account authorized_keys key fingerprints with option names, and whether "
+         "sshd is enabled; never a key comment, option value or key-file path; Linux and macOS, "
+         "Windows is planned; read-only, default-off, Forensics:Read single-target"},
+        {"process_introspect.inspect",
+         "Per-process introspection of one pid, one facet per request (resource_limits, "
+         "sigmasks, caps, seccomp, oom, sched): numbers, masks and fixed tokens only, never "
+         "file or memory contents, environment values or command-line arguments; Linux, macOS "
+         "and Windows; on macOS sched reads only the nice value and a completed read "
+         "answers CONSTRAINED (sched:nice_only; sched:malformed for a nice value outside -20 to "
+         "20) while the other facets answer unsupported; on Windows sched reads only the "
+         "priority class and the primary processor group's CPU list and a completed read "
+         "answers CONSTRAINED (sched:class_and_affinity) while the other facets answer "
+         "unsupported; the nice_only, class_and_affinity and unsupported answers "
+         "are permanent, not a degraded read: do not retry or alert on them; read-only, "
+         "default-off, Forensics:Read single-target (a non-admin also needs approval); pid from "
+         "crossplatform.process.list; a degraded read is CONSTRAINED, never an empty OK; "
+         "no_such_process* and pid_reused terminal, torn_read (Linux, Windows) retryable; "
+         "permission_denied on macOS means a process of another account (a retry does not help "
+         "unless the agent runs as root) and on Windows that the kernel refused the open"},
+        {"file_search.search",
+         "On-demand, resumable search of the local disks of one device under an absolute root, by "
+         "leaf-name pattern: names, types, sizes, times and the extents of every matched file; "
+         "matched files are opened, and a bounded header read happens only when a version or product "
+         "filter is present; no file content is returned or hashed. One call is one slice: "
+         "repeat with the cursor row until a slice answers without one, and read the coverage row "
+         "(an empty result is never confusable with a partial or failed one); a busy answer has "
+         "neither and does not end the search. The root is an absolute path, or on Windows a volume label "
+         "such as /C:, or * alone for every local volume of the device, at most 64 (on Linux and macOS it plans as /, and a "
+         "container's overlay root is searched when every layer it names is a local directory; "
+         "a mount that is not searched has its own row, and snapshot (an APFS snapshot mounted away "
+         "from the root, a past state of a volume the search already covers: to search it, name its mount "
+         "point as the root) and volume_unreadable (a Windows volume that could not be queried: retry "
+         "once it answers; a volume still blocked from an earlier attempt is skipped until it returns) are "
+         "such rows; on Windows the listing "
+         "and query of the volumes share one 10 second budget, and an overrun ends the slice with "
+         "mount_table_unreadable: search a volume by naming it as the root). The product filter is a name pattern "
+         "(* at most four times, and ?, ASCII case ignored) matched against the product name the file "
+         "declares; a declared name over 256 bytes is a version_unreadable gap. "
+         "Linux, macOS and "
+         "Windows (fixed volumes only; the product filter is Windows only; folders are walked, except that a whole-volume search by an elevated agent of an "
+         "NTFS volume, on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC, reads "
+         "the volume's NTFS file records: matches then come in record order, not path order, names are listed "
+         "whatever the folders' access lists say only while SeBackupPrivilege is enabled on the agent's token, "
+         "what cannot be named is only counted, in gaps_dropped, and the pattern is matched against the one "
+         "name a file record carries, so a file is not found through another of its hard-link names and a "
+         "complete answer, empty or not, does not list a file whose only matching name is a hard link other "
+         "than its record's own name); "
+         "read-only, on by default, AdminOrApproval; stored results are "
+         "readable only with Forensics:Read; busy, device_busy (the device is under load: retry "
+         "after a pause with the same cursor, or with the new one when the answer carries one), "
+         "timed_out, rejected, no_progress retryable "
+         "on the same cursor; source_changed (Windows: the same mounts, but the search now uses the other of the "
+         "walk and the file records) is retryable too: repeat the previous cursor after a pause; bad_cursor, "
+         "max_slices, mount_table_changed, ntfs_read_failed, bad_version, bad_product, filter_kinds, product_unsupported terminal; each slice "
+         "is its own dispatch, and a non-admin on the supervised MCP tier needs ONE approval "
+         "for the whole search (the first slice spends it, later slices that carry the cursor "
+         "ride it for 24 hours, or until the approval's 7-day lifetime ends, whichever comes "
+         "first)"},
+        {"file_search.package_files",
+         "Where the files of one installed package are, from the dpkg and rpm databases of one "
+         "device: the package's instances, then the size, time and extents of each listed regular "
+         "file; files are opened and never read and no file content is read or hashed; links are "
+         "counted, never followed (the merged-usr alias, accepted by its link text, aside). One "
+         "package name per call; Linux only, macOS and Windows answer unsupported. A cut answer "
+         "names next_offset: repeat with offset and the answer's list digest (list_changed: restart "
+         "at offset 0). Read the coverage row; each answer's verdict is its own. Read-only, on by "
+         "default, "
+         "AdminOrApproval, one approval per call; stored results are readable only with "
+         "Forensics:Read; busy, device_busy, timed_out, rejected, internal_error, pkgdb:busy and any "
+         "<source>:timeout, <source>:locked or <source>:changed_during_read are retryable"},
         // status
         {"status.version", "Agent version, build number, and git commit hash"},
         {"status.info", "Platform OS, architecture, and hostname"},
@@ -890,6 +1282,15 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"hardware.memory", "Installed memory modules (DIMMs) with size and type"},
         {"hardware.disks", "Physical disk drives with size and media type"},
         {"hardware.drivers", "Installed device drivers with version, date, provider, class"},
+        {"hardware.chassis", "Chassis type, serial and asset tag (read on Windows and Linux; macOS has no public source and answers one unsupported status row)"},
+        {"hardware.baseboard", "Baseboard vendor, product and serial (read on Windows and Linux; macOS has no public source and answers one unsupported status row)"},
+        {"hardware.swap", "Swap devices and page files with total and used size (read on Windows, Linux and macOS; the macOS total is the swap allocated at the time of the read)"},
+        {"hardware.machine_id", "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not secret from a holder of the raw id (read on Windows and Linux; macOS has no OS machine identifier beyond the hardware UUID and answers one unsupported status row)"},
+        // disk_actions
+        {"disk_actions.smart", "Per-physical-drive health: model, transport, media type and, where the OS exposes it, wear indicators"},
+        {"disk_actions.volumes", "Mapping between physical drives and the logical volumes they back, with mount points (block-device mounts only on Linux)"},
+        {"disk_actions.partitions", "Partitions of each physical disk with size, type and mount points (read on Windows via WMI: Win32_DiskPartition view, no Microsoft Reserved partition, drive letters only, unmeasured on dynamic disks/BitLocker/Storage Spaces; read on macOS via diskutil: internal physical disks only; read on Linux from /proc/self/mountinfo and /sys/class/block, with the filesystem type as the partition type)"},
+        {"disk_actions.topology", "LVM, md, multipath and APFS container layers above the physical disks (read on macOS: APFS containers on internal physical disks; read on Linux from sysfs, constrained: LVM, md and multipath layouts are not captured on real hardware; planned on Windows: one unsupported status row)"},
         // os_info
         {"os_info.os_name", "Full OS product name"},
         {"os_info.os_version", "OS version string"},
@@ -984,10 +1385,18 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // firewall
         {"firewall.state", "Firewall state per profile/backend"},
         {"firewall.rules", "List firewall rules (summary)"},
+        {"firewall.quarantine", "Isolate device from network, allowing the management server and listed exceptions"},
+        {"firewall.release", "Remove the quarantine firewall rules and restore network access"},
+        {"firewall.quarantine_status", "Check whether quarantine rules are currently in force"},
+        {"firewall.quarantine_allow", "Add or remove exceptions on an active quarantine allow-list"},
         // certificates
         {"certificates.list", "List certificates in system stores"},
         {"certificates.details", "Get details for a certificate by thumbprint"},
         {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
+        {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
+        {"certificates.protocols", "Report the protocols a device is configured to speak and the certificate each service is configured to present"},
+        {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords in this order in a machine directory: the secret named by keystore_secret_ref when one is delivered, then none, empty and the Java default, and in a user directory (a home wherever it sits, a service account's included) only none, empty and the Java default; an /etc/passwd that is not read in full leaves no machine directory; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
+        {"certificates.walk", "Walk the local disks of a device for certificate files and keystores after the likely locations (discover's stores, then scan's places, then every local mount or fixed drive), under approval; network and pseudo filesystems are not walked; Windows profile directories and macOS ones under /Users/<name>, /private/var/root or /Volumes/<volume> are not read, a macOS home kept elsewhere is; tries keystore passwords none, empty and changeit only; a cursor resumes it"},
         // event_logs
         {"event_logs.errors", "Recent error events from a specified log"},
         {"event_logs.query", "Search events by keyword"},
@@ -1010,11 +1419,6 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"chargen.chargen_stop", "Stop all running chargen sessions"},
         // ioc
         {"ioc.check", "Check indicators of compromise against local endpoint state"},
-        // quarantine
-        {"quarantine.quarantine", "Isolate device from network, whitelisting management server"},
-        {"quarantine.unquarantine", "Remove quarantine firewall rules and restore network access"},
-        {"quarantine.status", "Check whether quarantine rules are currently active"},
-        {"quarantine.whitelist", "Add or remove IPs from an active quarantine whitelist"},
         // agent_actions
         {"agent_actions.set_log_level", "Change the spdlog log level at runtime"},
         {"agent_actions.info", "Return agent runtime info from config context"},
@@ -1033,6 +1437,15 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"msi_packages.product_codes",
          "Compact list of installed package identifiers (Windows MSI GUIDs / macOS pkgutil "
          "reverse-domain IDs)"},
+        {"msi_packages.list_inventory",
+         "Machine-context Windows Installer products (product code, name, version, publisher) for "
+         "the daily installed-software inventory; per-user MSI products are never listed; macOS "
+         "and Linux report unsupported"},
+        {"msi_packages.installer_records",
+         "Per-product Windows Installer records: the registry's InstallProperties values and the "
+         "cached package's own Property rows (product code, version, manufacturer, upgrade code); "
+         "paths under a user profile are withheld; Windows only, read-only, nothing is executed; "
+         "macOS and Linux report unsupported"},
         // windows_optional_features
         {"windows_optional_features.list", "List Windows optional OS features with enabled/disabled/pending state (DISM)"},
         {"windows_optional_features.info", "Describe one Windows optional feature: display name, state, restart requirement (DISM)"},
@@ -1051,30 +1464,80 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"privacy_permissions.permissions", "Report per-app sensitive-permission grants: camera, microphone, location, full-disk-access equivalents (read-only)"},
         // system_hardening
         {"system_hardening.posture", "Report exploit-mitigation and kernel-hardening posture per allowlisted key (value, absent or unreadable)"},
+        {"system_hardening.trace_sessions", "List Windows ETW trace sessions: allowlisted session names with logger mode and loss counters, plus counts of all other sessions (Windows only, read-only)"},
         // sccm
         // peripherals
         {"peripherals.usb", "List attached USB devices (vendor/product ids, class, names, serial, hub flag)"},
         {"peripherals.pci", "List PCI devices (vendor/device/class codes, driver)"},
         {"peripherals.thunderbolt", "List Thunderbolt/USB4 controllers and attached devices"},
+        // san_inventory
+        {"san_inventory.fc_hba", "Fibre Channel adapters with port and node WWN (planned on every OS; one unsupported status row)"},
+        {"san_inventory.iscsi", "iSCSI sessions with initiator name, target and portal (planned on every OS; one unsupported status row)"},
+        // imprint
+        {"imprint.configure", "Read or set Imprint's local switch and byte budget (the retained file identity index on this device)"},
         // pkg_inventory
         {"pkg_inventory.managers",
          "List package managers present on the host with manager-level config facts "
-         "(macOS Homebrew prefixes with tap/formula/cask counts; read-only, no subprocess; "
-         "macOS only today, Linux and Windows report unsupported)"},
+         "(macOS Homebrew prefixes; Linux dpkg/apt/rpm/dnf/pacman/apk/snap/flatpak presence "
+         "with apt/snap/flatpak counts; Windows Chocolatey lib presence and winget presence "
+         "from the Appx roster; read-only, no subprocess)"},
         {"pkg_inventory.packages",
-         "List macOS Homebrew formulae and casks by name, version and kind (macOS only "
-         "today; the Linux package roster is owned by installed_apps)"},
+         "List macOS Homebrew formulae and casks and Windows Chocolatey packages by name, "
+         "version and kind (Linux unsupported by design; installed_apps owns the roster)"},
+        {"pkg_inventory.store_packages",
+         "List installed snaps and flatpak apps/runtimes from the system store (Linux) and "
+         "the Windows Appx/MSIX all-user roster (read-only, no subprocess; macOS unsupported "
+         "by design)"},
         {"sccm.client_version", "Check if SCCM client is installed and report version"},
         {"sccm.site", "Get SCCM site assignment info"},
         // firmware_posture
         {"firmware_posture.firmware", "Report BIOS/firmware vendor, version, release date and update-pending posture"},
+        // components
+        {"components.java",
+         "List Java archives (.jar/.war/.ear) and the libraries nested one level inside them "
+         "under the machine-wide application roots, or under the one directory the optional root "
+         "parameter names, with name, version, version source, path, size and anchor application "
+         "(Linux, macOS and Windows; read-only, no subprocess)"},
+        {"components.native",
+         "List versioned shared libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll "
+         "on Windows) shipped inside applications under the machine-wide application roots or the "
+         "optional root parameter's directory, with name, version, version source, path, size and anchor application, at most "
+         "5,000 rows (Linux, macOS and Windows; read-only, no subprocess; package-owned trees "
+         "are not read; on by default; the kill switch with action=native switches it off)"},
+        {"components.python",
+         "List installed Python distributions (the METADATA, PKG-INFO or .egg-info file of each) "
+         "under the machine-wide Python roots or the optional root parameter's directory, with name, version, version source, path, size "
+         "and anchor application, at most 20,000 rows (Linux and macOS; Windows planned; "
+         "read-only, no subprocess, nothing is run; per-user installs are read only through the "
+         "root parameter; enabled by default)"},
+        {"components.node",
+         "List installed Node packages (the package.json of each package under a node_modules "
+         "directory) under the machine-wide Node roots or the optional root parameter's directory, with name, version, version source, "
+         "path, size and anchor application, at most 20,000 rows (Linux and macOS; Windows "
+         "planned; read-only, no subprocess, nothing is run; per-user installs are read only "
+         "through the root parameter; enabled by default)"},
+        {"components.sweep",
+         "One bounded walk for all component kinds (Java archives, Python distributions, Node "
+         "packages, native libraries), for the agent's daily software sync; the server refuses "
+         "an operator dispatch (read-only, no subprocess, machine roots only, no root parameter)"},
         // runtimes
         {"runtimes.dotnet",
          "List installed .NET (Core/5+) shared frameworks and SDKs by flavour, version and "
-         "install path (Linux only; standard roots only, directory walk, no subprocess)"},
+         "install path (Windows registry, macOS and Linux standard-root directory walks; "
+         "no subprocess)"},
         {"runtimes.jvm",
          "List installed JVMs by image type, version, home and vendor from each home's "
-         "release file (Linux only; standard roots only, no subprocess)"},
+         "release file (Windows registry, macOS JavaVirtualMachines and Linux standard "
+         "roots; no subprocess)"},
+        {"runtimes.python",
+         "List installed Python interpreters by flavour, version, install path and vendor "
+         "(Windows PEP 514 registry keys, macOS python.org framework, Linux python3.<minor> "
+         "files with major.minor only; standard roots only, no subprocess)"},
+        // middleware
+        {"middleware.ibm_mq",
+         "List installed IBM MQ installations by version and install path from installer metadata "
+         "(Linux: mqinst.ini + swidtag names; Windows: registry Installation subkeys; no "
+         "subprocess; macOS planned)"},
         // storage
         {"storage.set", "Store a key-value pair in persistent storage"},
         {"storage.get", "Retrieve a value by key from persistent storage"},
@@ -1087,6 +1550,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"interaction.input", "Show a text input dialog, return entered text"},
         {"interaction.survey", "Show a multi-question survey form, collect responses"},
         {"interaction.set_dnd", "Enable or disable Do Not Disturb mode"},
+        {"interaction.survey_result",
+         "Read the answers collected for a survey sent with an answer window, by stream id or by the survey's command id"},
+        {"interaction.survey_cancel",
+         "Withdraw a pending survey: close its forms and stop asking, keeping the answers already collected"},
         // asset_tags
         {"asset_tags.sync", "Push current structured tags from server; detect changes"},
         {"asset_tags.status", "Report locally cached tags and sync metadata"},
@@ -1110,42 +1577,148 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"diagnostics.certificates", "List TLS certificate paths and whether they exist"},
         {"diagnostics.connection_info",
          "Server address, TLS, session, channel state, latency, uptime"},
-        // tar (Timeline Activity Record)
-        {"tar.status", "Current TAR collection status, event counts, and DB size"},
-        {"tar.query", "Query recorded timeline events by type and time range"},
-        {"tar.snapshot", "Trigger an immediate full-state snapshot"},
-        {"tar.export", "Export timeline events as structured data"},
-        {"tar.configure", "Update TAR collection intervals and retention settings"},
-        {"tar.collect_fast", "Run fast collectors (processes + network connections)"},
-        {"tar.collect_slow", "Run slow collectors (services + users)"},
-        {"tar.collect_perf", "Record one device performance sample (CPU/memory/disk/network)"},
-        {"tar.collect_software",
+        // echo
+        {"echo.status", "Current Echo collection status, event counts, and DB size"},
+        {"echo.query", "Query recorded timeline events by type and time range"},
+        {"echo.snapshot", "Trigger an immediate full-state snapshot"},
+        {"echo.export", "Export timeline events as structured data"},
+        {"echo.configure", "Update Echo collection intervals and retention settings"},
+        {"echo.collect_fast", "Run fast collectors (processes + network connections)"},
+        {"echo.collect_slow", "Run slow collectors (services + users)"},
+        {"echo.collect_perf", "Record one device performance sample (CPU/memory/disk/network)"},
+        {"echo.collect_software",
          "Scan installed software and record install/uninstall/upgrade events"},
     };
     return m;
 }
 
+namespace {
+/// Caps on what ONE report and the served catalogue may carry (a flood otherwise grows it).
+constexpr std::size_t kMaxServedPlugins = 512;
+
+/// WP06 F31: one catalogue entry per plugin NAME, built from what the fleet reports but only from
+/// what the server's own capability catalogue recognises, so an endpoint can neither invent a
+/// plugin or an action nor steer the entry:
+///   - `known(plugin, action)` is the filter (the capability catalogue, `classify`). An action it
+///     rejects is dropped; a plugin with no recognised action is omitted. Unset = nothing served
+///     (fail closed).
+///   - entries are chosen by agent COUNT per identical filtered action set; ties go to the larger
+///     set (every member is catalogue-known, so extra reported names add nothing), then the
+///     lexicographically smallest set - neither is steerable beyond reporting a subset of genuine
+///     names;
+///   - the served version is the version most agents with the chosen set report; on a tie it is
+///     EMPTY rather than picked (one agent reporting `0` must not win a 1-vs-1 tie).
+/// Agent-reported description text is never read here.
+template <class Agents>
+std::vector<PluginMeta>
+select_catalog_entries(const Agents& agents, const AgentRegistry::CatalogueFilterFn& known) {
+    std::vector<PluginMeta> out;
+    if (!known)
+        return out;
+    struct Cand {
+        std::vector<std::string> actions;
+        std::size_t count{0};
+        std::map<std::string, std::size_t> versions;
+    };
+    std::map<std::string, std::map<std::string, Cand>> by_name; // name -> action-set key -> cand
+    // `known` is a linear scan of the capability catalogue and the registry's lock is held, so it
+    // runs once per DISTINCT (plugin, action) - not once per agent x plugin x action. Lookups are
+    // by string_view (no allocation per probe).
+    struct SvHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view v) const noexcept {
+            return std::hash<std::string_view>{}(v);
+        }
+    };
+    using ActionMemo = std::unordered_map<std::string, bool, SvHash, std::equal_to<>>;
+    std::unordered_map<std::string, ActionMemo, SvHash, std::equal_to<>> known_memo;
+    auto is_known = [&](const std::string& plugin, const std::string& action) {
+        auto pit = known_memo.find(std::string_view(plugin));
+        if (pit == known_memo.end())
+            pit = known_memo.emplace(plugin, ActionMemo{}).first;
+        auto ait = pit->second.find(std::string_view(action));
+        if (ait == pit->second.end())
+            ait = pit->second.emplace(action, known(plugin, action)).first;
+        return ait->second;
+    };
+    for (const auto& s : agents | std::views::values) {
+        for (const auto& pm : s->plugin_meta) {
+            std::vector<std::string> acts;
+            for (const auto& a : pm.actions)
+                if (is_known(pm.name, a))
+                    acts.push_back(a);
+            if (acts.empty())
+                continue;
+            std::ranges::sort(acts);
+            acts.erase(std::unique(acts.begin(), acts.end()), acts.end());
+            std::string key;
+            for (const auto& a : acts) {
+                key += a;
+                key += '\n';
+            }
+            auto& c = by_name[pm.name][key];
+            if (c.count == 0)
+                c.actions = acts;
+            ++c.count;
+            ++c.versions[pm.version];
+        }
+    }
+    for (const auto& [name, sets] : by_name) {
+        if (out.size() >= kMaxServedPlugins)
+            break;
+        const Cand* best = nullptr;
+        for (const auto& [key, c] : sets) { // map order = smallest key first
+            if (best == nullptr || c.count > best->count ||
+                (c.count == best->count && c.actions.size() > best->actions.size()))
+                best = &c;
+        }
+        if (best == nullptr)
+            continue;
+        PluginMeta pm;
+        pm.name = name;
+        pm.actions = best->actions;
+        std::size_t top = 0;
+        std::size_t tied = 0;
+        for (const auto& [v, n] : best->versions) {
+            if (n > top) {
+                top = n;
+                tied = 1;
+                pm.version = v;
+            } else if (n == top) {
+                ++tied;
+            }
+        }
+        if (tied != 1)
+            pm.version.clear();
+        out.push_back(std::move(pm));
+    }
+    return out; // std::map iteration is already sorted by plugin name
+}
+} // namespace
+
+void AgentRegistry::set_catalogue_filter(CatalogueFilterFn fn) {
+    std::lock_guard lock(mu_);
+    catalogue_filter_ = std::move(fn);
+    ++catalogue_gen_;
+}
+
+/// The served catalogue, recomputed only when a session was added/removed or the filter changed
+/// (a generation counter), so a heartbeat-heavy fleet does not pay the selection per read.
+/// Caller holds `mu_`.
+const std::vector<PluginMeta>& AgentRegistry::catalogue_locked() const {
+    if (catalogue_cache_gen_ != catalogue_gen_) {
+        catalogue_cache_ = select_catalog_entries(agents_, catalogue_filter_);
+        catalogue_cache_gen_ = catalogue_gen_;
+    }
+    return catalogue_cache_;
+}
+
 std::string AgentRegistry::help_json() const {
     std::lock_guard lock(mu_);
 
-    // Deduplicate plugins by name (take the richest action list)
-    std::unordered_map<std::string, const PluginMeta*> best;
-    for (const auto& s : agents_ | std::views::values) {
-        for (const auto& pm : s->plugin_meta) {
-            auto it = best.find(pm.name);
-            if (it == best.end() || pm.actions.size() > it->second->actions.size()) {
-                best[pm.name] = &pm;
-            }
-        }
-    }
-
-    // Sort by plugin name
     std::vector<const PluginMeta*> sorted;
-    sorted.reserve(best.size());
-    for (const auto* pm : best | std::views::values)
-        sorted.push_back(pm);
-    std::ranges::sort(sorted,
-                      [](const PluginMeta* a, const PluginMeta* b) { return a->name < b->name; });
+    for (const auto& e : catalogue_locked())
+        sorted.push_back(&e);
 
     const auto& descs = action_descriptions();
     nlohmann::json plugins_arr = nlohmann::json::array();
@@ -1155,7 +1728,8 @@ std::string AgentRegistry::help_json() const {
         nlohmann::json pj;
         pj["name"] = pm->name;
         pj["version"] = pm->version;
-        pj["description"] = pm->description;
+        // Agent-reported free text is NOT catalogue documentation (WP06 F31): never served.
+        pj["description"] = "";
 
         // Build actions as objects with name + description
         nlohmann::json actions_arr = nlohmann::json::array();
@@ -1183,20 +1757,9 @@ std::string AgentRegistry::help_json() const {
 std::string AgentRegistry::help_html(std::string_view filter) const {
     std::lock_guard lock(mu_);
 
-    std::unordered_map<std::string, const PluginMeta*> best;
-    for (const auto& s : agents_ | std::views::values)
-        for (const auto& pm : s->plugin_meta) {
-            auto it = best.find(pm.name);
-            if (it == best.end() || pm.actions.size() > it->second->actions.size())
-                best[pm.name] = &pm;
-        }
-
     std::vector<const PluginMeta*> sorted;
-    sorted.reserve(best.size());
-    for (const auto* pm : best | std::views::values)
-        sorted.push_back(pm);
-    std::ranges::sort(sorted,
-                      [](const PluginMeta* a, const PluginMeta* b) { return a->name < b->name; });
+    for (const auto& e : catalogue_locked())
+        sorted.push_back(&e);
 
     if (!filter.empty()) {
         std::erase_if(sorted, [&](const PluginMeta* pm) { return pm->name != filter; });
@@ -1239,7 +1802,7 @@ std::string AgentRegistry::help_html(std::string_view filter) const {
                 "</td>"
                 "<td title=\"\u2014\">\u2014</td>"
                 "<td title=\"" +
-                esc(pm->description) + "\">" + esc(pm->description) +
+                esc(std::string_view{}) + "\">" + esc(std::string_view{}) +
                 "</td></tr>"
                 "<tr class=\"result-detail\"><td colspan=\"3\"><div class=\"detail-content\">"
                 "<div class=\"detail-label\">Plugin</div><div class=\"detail-value\">" +
@@ -1247,7 +1810,7 @@ std::string AgentRegistry::help_html(std::string_view filter) const {
                 "</div>"
                 "<div class=\"detail-label\">Action</div><div class=\"detail-value\">\u2014</div>"
                 "<div class=\"detail-label\">Description</div><div class=\"detail-value\">" +
-                esc(pm->description) +
+                esc(std::string_view{}) +
                 "</div>"
                 "</div></td></tr>";
             ++row_count;
@@ -1295,7 +1858,7 @@ std::string AgentRegistry::help_html(std::string_view filter) const {
     // OOB side-effects: context label + row count (extracted by HTMX
     // regardless of position, won't break the tbody parse context)
     result += "<span id=\"result-context\" hx-swap-oob=\"innerHTML\" "
-              "style=\"font-size:0.75rem;color:#8b949e\">" +
+              "class=\"result-context\">" +
               esc(context) + "</span>";
     result +=
         "<span id=\"row-count\" hx-swap-oob=\"innerHTML\">" + std::to_string(row_count) + "</span>";
@@ -1312,13 +1875,9 @@ std::string AgentRegistry::autocomplete_html(std::string_view query) const {
     std::string q{query};
     std::ranges::transform(q, q.begin(), ::tolower);
 
-    std::unordered_map<std::string, const PluginMeta*> best;
-    for (const auto& s : agents_ | std::views::values)
-        for (const auto& pm : s->plugin_meta) {
-            auto it = best.find(pm.name);
-            if (it == best.end() || pm.actions.size() > it->second->actions.size())
-                best[pm.name] = &pm;
-        }
+    std::vector<const PluginMeta*> best;
+    for (const auto& e : catalogue_locked())
+        best.push_back(&e);
 
     const auto& descs = action_descriptions();
     auto esc = [](std::string_view s) {
@@ -1355,13 +1914,13 @@ std::string AgentRegistry::autocomplete_html(std::string_view query) const {
     // "help" pseudo-command
     all_cmds.push_back({"help", "List all plugins and actions"});
 
-    for (const auto& [name, pm] : best) {
-        all_cmds.push_back({pm->name, pm->description});
+    for (const auto* pm : best) {
+        all_cmds.push_back({pm->name, std::string{}});
         for (const auto& act : pm->actions) {
             auto key = pm->name + "." + act;
             auto it = descs.find(key);
             all_cmds.push_back(
-                {pm->name + " " + act, it != descs.end() ? it->second : pm->description});
+                {pm->name + " " + act, it != descs.end() ? it->second : std::string{}});
         }
     }
 
@@ -1395,13 +1954,9 @@ std::string AgentRegistry::palette_html(std::string_view query) const {
     std::string q{query};
     std::ranges::transform(q, q.begin(), ::tolower);
 
-    std::unordered_map<std::string, const PluginMeta*> best;
-    for (const auto& s : agents_ | std::views::values)
-        for (const auto& pm : s->plugin_meta) {
-            auto it = best.find(pm.name);
-            if (it == best.end() || pm.actions.size() > it->second->actions.size())
-                best[pm.name] = &pm;
-        }
+    std::vector<const PluginMeta*> best;
+    for (const auto& e : catalogue_locked())
+        best.push_back(&e);
 
     const auto& descs = action_descriptions();
     auto esc = [](std::string_view s) {
@@ -1437,11 +1992,11 @@ std::string AgentRegistry::palette_html(std::string_view query) const {
     std::vector<Entry> results;
     std::unordered_set<std::string> seen_plugins;
 
-    for (const auto& [pname, pm] : best) {
+    for (const auto* pm : best) {
         for (const auto& act : pm->actions) {
             auto key = pm->name + "." + act;
             auto it = descs.find(key);
-            std::string desc = it != descs.end() ? it->second : pm->description;
+            std::string desc = it != descs.end() ? it->second : std::string{};
             std::string full = pm->name + " " + act;
             std::string full_lower = full;
             std::ranges::transform(full_lower, full_lower.begin(), ::tolower);
@@ -1461,7 +2016,7 @@ std::string AgentRegistry::palette_html(std::string_view query) const {
             auto& first_act = pm->actions.front();
             auto key = pm->name + "." + first_act;
             auto it = descs.find(key);
-            std::string desc = it != descs.end() ? it->second : pm->description;
+            std::string desc = it != descs.end() ? it->second : std::string{};
             results.push_back({pm->name + " " + first_act, desc, pm->name, first_act});
         }
     }
@@ -1496,7 +2051,7 @@ std::string AgentRegistry::palette_html(std::string_view query) const {
     return html;
 }
 
-std::vector<std::string> AgentRegistry::all_ids() const {
+std::vector<std::string> AgentRegistry::all_ids(bool* degraded) const {
     // HA WS-5: live_presence() is cached (kPresenceCacheTtl) and runs OFF
     // mu_ — the same rule the evaluate_scope preloads follow, never holding
     // the registry lock across Postgres I/O. An empty presence_reader_
@@ -1516,7 +2071,13 @@ std::vector<std::string> AgentRegistry::all_ids() const {
     // (confined_broadcast's sink, an empty-scope Guardian push) are already
     // tracked separately for the same weakness (#5007) and are not widened
     // here.
-    std::vector<PresenceIdentity> presence = live_presence().value_or(std::vector<PresenceIdentity>{});
+    // #2673: `degraded` reports THIS read, the one the list is built from, so a caller can
+    // never pair a narrowed list with a later successful read.
+    auto read = live_presence();
+    if (degraded)
+        *degraded = !read.has_value();
+    std::vector<PresenceIdentity> presence =
+        std::move(read).value_or(std::vector<PresenceIdentity>{});
 
     std::lock_guard lock(mu_);
     std::vector<std::string> ids;
@@ -1533,20 +2094,114 @@ std::vector<std::string> AgentRegistry::all_ids() const {
     return ids;
 }
 
+std::vector<std::string> AgentRegistry::local_ids() const {
+    std::lock_guard lock(mu_);
+    std::vector<std::string> ids;
+    ids.reserve(agents_.size());
+    for (const auto& id : agents_ | std::views::keys)
+        ids.push_back(id);
+    return ids;
+}
+
+std::expected<std::size_t, PresenceReadError> AgentRegistry::known_agent_count() const {
+    auto presence = live_presence(); // cached, runs OFF mu_ (see all_ids)
+    if (!presence)
+        return std::unexpected(presence.error());
+    std::lock_guard lock(mu_);
+    std::size_t n = agents_.size();
+    for (const auto& p : *presence)
+        if (!agents_.contains(p.agent_id))
+            ++n;
+    return n;
+}
+
 std::size_t AgentRegistry::local_agent_count() const {
     std::lock_guard lock(mu_);
     return agents_.size();
 }
 
 bool AgentRegistry::has_remote_presence(const std::vector<std::string>& ids) const {
-    std::lock_guard lock(mu_);
-    for (const auto& id : ids)
-        if (!agents_.contains(id))
+    std::vector<std::shared_ptr<AgentSession>> local;
+    {
+        std::lock_guard lock(mu_);
+        local.reserve(ids.size());
+        for (const auto& id : ids) {
+            auto it = agents_.find(id);
+            if (it == agents_.end())
+                return true;
+            local.push_back(it->second);
+        }
+    }
+    // #5685 hp-1: a local session with no delivery path is not "reachable
+    // locally" — `send_to_all` skips it, so the caller must take the per-id
+    // walk, whose directory consult can still reach it.
+    for (const auto& s : local)
+        if (no_delivery_path(*s))
             return true;
     return false;
 }
 
+bool AgentRegistry::lacks_local_delivery_path(const std::string& agent_id) const {
+    std::shared_ptr<AgentSession> session;
+    {
+        std::lock_guard lock(mu_);
+        auto it = agents_.find(agent_id);
+        if (it == agents_.end())
+            return false;
+        session = it->second;
+    }
+    return no_delivery_path(*session);
+}
+
+bool AgentRegistry::needs_directory_consult(const std::string& agent_id) const {
+    std::shared_ptr<AgentSession> session;
+    {
+        std::lock_guard lock(mu_);
+        auto it = agents_.find(agent_id);
+        if (it == agents_.end())
+            return true; // no local session at all: the original fallback case
+        session = it->second;
+    }
+    return no_delivery_path(*session);
+}
+
+void AgentRegistry::configure_presence_plugin_reader(PluginMissingReadFn reader,
+                                                     std::chrono::seconds ttl) {
+    std::lock_guard lock(missing_plugin_mu_);
+    presence_missing_plugin_reader_ = std::move(reader);
+    missing_plugin_ttl_ = ttl;
+    missing_plugin_cache_.clear();
+}
+
+void AgentRegistry::configure_route_session_reader(RouteSessionReadFn reader) {
+    // Closed outcome set, described and seeded whether or not a reader is bound, so absent()-based
+    // alerting is meaningful on every deployment (docs/observability-conventions.md).
+    metrics_.describe("yuzu_server_plugin_absence_confirm_total",
+                      "Cross-replica plugin-absence candidates by directory confirmation "
+                      "outcome: withheld (the directory row still names the session that "
+                      "published the list), not_confirmed (no routable row, a newer session, or "
+                      "the agent became local during the read), degraded (the confirmation read "
+                      "failed, nothing withheld), shed (too many confirmations in flight, "
+                      "nothing withheld), unwired (no confirmation reader, nothing withheld)",
+                      "counter");
+    for (const char* o : {"withheld", "not_confirmed", "degraded", "shed", "unwired"})
+        (void)metrics_.counter("yuzu_server_plugin_absence_confirm_total", {{"outcome", o}});
+    std::lock_guard lock(missing_plugin_mu_);
+    route_session_reader_ = std::move(reader);
+}
+
 void AgentRegistry::configure_presence(OfflineEndpointStore* store, std::chrono::seconds ttl) {
+    // Borrowed, not owning: `store` is `ServerImpl::offline_endpoint_store_`, and `server.cpp`
+    // unwires it with configure_presence(nullptr) at stop, before the store is destroyed. The
+    // unwire is NOT a barrier for an in-flight read (the read runs with no registry lock held):
+    // what keeps the store alive for it is that every dispatch and heartbeat thread is joined
+    // before that unwire (server.cpp stop()), so none can be inside `ids_missing_plugin`.
+    configure_presence_plugin_reader(
+        store ? PluginMissingReadFn{[store](std::chrono::seconds t, std::string_view plugin) {
+                    return store->query_live_ids_without_plugin(t, plugin);
+                }}
+              : PluginMissingReadFn{},
+        ttl);
     configure_presence(store ? PresenceReadFn{[store](std::chrono::seconds t) {
                                    return store->query_live_ids(t);
                                }}
@@ -1563,10 +2218,17 @@ void AgentRegistry::configure_presence(PresenceReadFn reader, std::chrono::secon
     presence_cache_at_ = {};
 }
 
-std::expected<std::vector<PresenceIdentity>, PresenceReadError> AgentRegistry::live_presence() const {
+std::optional<std::size_t> AgentRegistry::presence_row_count() const {
     std::lock_guard lock(presence_cache_mu_);
     if (!presence_reader_)
-        return std::vector<PresenceIdentity>{};
+        return std::size_t{0}; // presence not wired: single-replica, nothing beyond the local set
+    refresh_presence_cache_locked();
+    if (!presence_cache_)
+        return std::nullopt; // degraded read: unknown
+    return presence_cache_->size(); // counted under the lock, never copied out
+}
+
+void AgentRegistry::refresh_presence_cache_locked() const {
     const auto now = std::chrono::steady_clock::now();
     // `presence_cache_at_{}` (default-constructed epoch) is always stale on
     // the first call, so this always fetches at least once before serving a
@@ -1578,6 +2240,13 @@ std::expected<std::vector<PresenceIdentity>, PresenceReadError> AgentRegistry::l
         presence_cache_ = presence_reader_(presence_ttl_);
         presence_cache_at_ = now;
     }
+}
+
+std::expected<std::vector<PresenceIdentity>, PresenceReadError> AgentRegistry::live_presence() const {
+    std::lock_guard lock(presence_cache_mu_);
+    if (!presence_reader_)
+        return std::vector<PresenceIdentity>{};
+    refresh_presence_cache_locked();
     return presence_cache_; // copy out under the cache lock, never mu_
 }
 
@@ -1597,8 +2266,17 @@ std::size_t AgentRegistry::agent_count() const {
     return agents_.size();
 }
 
+std::size_t AgentRegistry::retired_tar_only_count() const {
+    std::lock_guard lock(mu_);
+    return retired_tar_only_n_;
+}
+
 void AgentRegistry::map_session(const std::string& session_id, const std::string& agent_id) {
     std::lock_guard lock(mu_);
+    map_session_locked(session_id, agent_id);
+}
+
+void AgentRegistry::map_session_locked(const std::string& session_id, const std::string& agent_id) {
     session_to_agent_[session_id] = agent_id;
     auto it = agents_.find(agent_id);
     if (it != agents_.end()) {
@@ -1640,14 +2318,197 @@ std::unordered_set<std::string> AgentRegistry::ids_missing_plugin(std::string_vi
     // inventory grounds (see the declaration); decided before taking mu_.
     if (yuzu::protective::is_protective_action(plugin, action))
         return missing;
-    std::lock_guard lock(mu_);
-    for (const auto& [id, s] : agents_) {
-        if (s->plugin_names.empty())
-            continue; // no reported inventory -- unknown, not absent; fail open
-        if (std::ranges::find(s->plugin_names, plugin) == s->plugin_names.end())
-            missing.insert(id);
+    // The cross-replica read runs OFF mu_ (same discipline as ids_with_os / all_ids) and shares
+    // its cached result, so nothing here copies the id list.
+    const MissingPluginIds remote = missing_plugin_from_presence(plugin);
+    std::vector<const PluginAbsence*> remote_only;
+    if (remote)
+        remote_only.reserve(remote->size()); // a large allocation: never inside `mu_`
+    {
+        std::lock_guard lock(mu_);
+        for (const auto& [id, s] : agents_) {
+            if (s->plugin_names.empty())
+                continue; // no reported inventory -- unknown, not absent; fail open
+            if (std::ranges::find(s->plugin_names, plugin) == s->plugin_names.end())
+                missing.insert(id);
+        }
+        if (remote) {
+            for (const auto& a : *remote)
+                if (!agents_.contains(a.agent_id)) // local wins
+                    remote_only.push_back(&a);
+        }
     }
+    if (remote_only.empty())
+        return missing;
+    // A cached absence is only a CANDIDATE: it was true of the session that published the list.
+    // Withhold the agent only while its ROUTABLE directory row, read NOW (never cached), still
+    // names that same session. `agent_routes.session_id` is written by the registration that
+    // creates a new session, before the agent is handed it, so a restarted agent's old list stops
+    // matching at that instant, with no dependence on a best-effort clear or on the new session's
+    // first heartbeat. No row (a direct agent), a tombstone, an expired or unplaced row, a
+    // different session, an unset reader or a degraded read all fail open. Off every lock.
+    RouteSessionReadFn route_reader;
+    {
+        std::lock_guard lock(missing_plugin_mu_);
+        route_reader = route_session_reader_;
+    }
+    const auto count = [this](const char* outcome, std::size_t n) {
+        if (n > 0)
+            metrics_.counter("yuzu_server_plugin_absence_confirm_total", {{"outcome", outcome}})
+                .increment(static_cast<double>(n));
+    };
+    // Rate-limited: one line per minute however many dispatches degrade (a burst must not become
+    // log spam, and the counter is the per-event record).
+    const auto warn_limited = [this](const char* why, std::size_t candidates) {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+        auto last = confirm_warn_at_ms_.load(std::memory_order_relaxed);
+        if (now_ms - last >= 60'000 &&
+            confirm_warn_at_ms_.compare_exchange_strong(last, now_ms, std::memory_order_relaxed))
+            spdlog::warn("AgentRegistry: plugin-absence confirmation {} for {} candidate agent(s); "
+                         "no cross-replica plugin_not_found is reported for them "
+                         "(yuzu_server_plugin_absence_confirm_total)",
+                         why, candidates);
+    };
+    if (!route_reader) {
+        count("unwired", remote_only.size());
+        return missing;
+    }
+    // Admission: at most `kMaxConcurrentConfirms` reads in flight, so a dispatch burst cannot
+    // take the shared pool over. Past the cap the caller withholds nothing (fail open).
+    struct InFlight {
+        std::atomic<int>& n;
+        bool admitted;
+        ~InFlight() {
+            if (admitted)
+                n.fetch_sub(1, std::memory_order_relaxed);
+        }
+    } slot{confirms_in_flight_, false};
+    // Compare-and-swap, not add-then-undo: a shed caller never touches the count, so it cannot
+    // make another caller shed spuriously.
+    for (int cur = confirms_in_flight_.load(std::memory_order_relaxed);
+         cur < kMaxConcurrentConfirms;) {
+        if (confirms_in_flight_.compare_exchange_weak(cur, cur + 1, std::memory_order_relaxed)) {
+            slot.admitted = true;
+            break;
+        }
+    }
+    if (!slot.admitted) {
+        count("shed", remote_only.size());
+        warn_limited("shed (too many in flight)", remote_only.size());
+        return missing;
+    }
+    // The claims: when nothing was dropped as local the cached candidate vector is passed
+    // directly, otherwise a copy of the remote-only subset.
+    std::vector<PluginAbsence> subset;
+    std::span<const PluginAbsence> claims;
+    if (remote && remote_only.size() == remote->size()) {
+        claims = std::span<const PluginAbsence>(*remote);
+    } else {
+        subset.reserve(remote_only.size());
+        for (const auto* a : remote_only)
+            subset.push_back(*a);
+        claims = subset;
+    }
+    std::optional<std::unordered_set<std::string>> confirmed;
+    try {
+        confirmed = route_reader(claims);
+    } catch (...) {
+        // A throwing confirmation read is a degraded one: fail open.
+    }
+    if (!confirmed) {
+        count("degraded", remote_only.size());
+        warn_limited("degraded", remote_only.size());
+        return missing;
+    }
+    // Local wins, re-checked: an agent may have registered on THIS replica while the read was in
+    // flight (a direct register writes no route row, so an older routable row would still
+    // confirm). One short lock, no allocation under it.
+    std::vector<const std::string*> to_withhold;
+    to_withhold.reserve(confirmed->size());
+    for (const auto* a : remote_only)
+        if (confirmed->contains(a->agent_id))
+            to_withhold.push_back(&a->agent_id);
+    std::vector<const std::string*> still_remote;
+    still_remote.reserve(to_withhold.size());
+    {
+        std::lock_guard lock(mu_);
+        for (const auto* id : to_withhold)
+            if (!agents_.contains(*id))
+                still_remote.push_back(id);
+    }
+    for (const auto* id : still_remote)
+        missing.insert(*id);
+    count("withheld", still_remote.size());
+    count("not_confirmed", remote_only.size() - still_remote.size());
     return missing;
+}
+
+AgentRegistry::MissingPluginIds
+AgentRegistry::missing_plugin_from_presence(std::string_view plugin) const {
+    // Nothing to learn unless the durable presence holds more rows than this replica has
+    // sessions (a single replica's rows are its own sessions, which `ids_missing_plugin` judges
+    // itself and which win anyway): skip the whole read there. A degraded presence read is
+    // unknown, so fail open. Counted off both locks.
+    {
+        const auto rows = presence_row_count();
+        if (!rows || *rows <= local_agent_count())
+            return nullptr;
+    }
+    PluginMissingReadFn reader;
+    std::chrono::seconds ttl{};
+    const std::string key(plugin);
+    {
+        std::lock_guard lock(missing_plugin_mu_);
+        if (!presence_missing_plugin_reader_)
+            return nullptr;
+        const auto now = std::chrono::steady_clock::now();
+        const auto it = missing_plugin_cache_.find(key);
+        if (it != missing_plugin_cache_.end() && now - it->second.at < kPresenceCacheTtl)
+            return it->second.ids; // fresh (a cached failure is a null pointer: fail open)
+        // One refresher per plugin: a concurrent caller serves a RECENT stale entry (never one
+        // older than `kMaxStaleServe`: an hours-old list could name an agent that has since
+        // re-registered with the plugin), or fails open, instead of queueing behind or duplicating
+        // the database read.
+        if (!missing_plugin_inflight_.insert(key).second)
+            return (it != missing_plugin_cache_.end() && now - it->second.at < kMaxStaleServe)
+                       ? it->second.ids
+                       : nullptr;
+        reader = presence_missing_plugin_reader_;
+        ttl = missing_plugin_ttl_;
+    }
+    // The database read runs with NO registry lock held: it must never stall `live_presence()`
+    // or any dispatch that is not asking for this plugin.
+    MissingPluginIds ids;
+    try {
+        if (auto r = reader(ttl, plugin))
+            ids = std::make_shared<const std::vector<PluginAbsence>>(std::move(*r));
+    } catch (...) {
+        // A throwing reader is a failed read: fail open, never wedge the in-flight marker.
+    }
+    // Replaced entries are destroyed AFTER the lock is released: a fleet-sized list is tens of
+    // thousands of string frees that must not run under `missing_plugin_mu_`. Declared before the
+    // guard so they are destroyed after it.
+    MissingPluginIds replaced;
+    std::unordered_map<std::string, MissingPluginCacheEntry> evicted;
+    {
+        std::lock_guard lock(missing_plugin_mu_);
+        // Erase the marker FIRST: it must go even if the insert below throws (bad_alloc), or
+        // this plugin would be fail-open until restart.
+        missing_plugin_inflight_.erase(key);
+        try {
+            if (missing_plugin_cache_.size() >= kMissingPluginCacheMax &&
+                !missing_plugin_cache_.contains(key))
+                evicted.swap(missing_plugin_cache_); // bounded: names come from a closed catalogue
+            auto& e = missing_plugin_cache_[key];
+            replaced = std::move(e.ids);
+            e = {std::chrono::steady_clock::now(), ids};
+        } catch (...) {
+            // An allocation failure leaves the entry absent: the next call re-reads.
+        }
+    }
+    return ids;
 }
 
 std::expected<std::unordered_set<std::string>, PresenceReadError>
@@ -1673,31 +2534,167 @@ AgentRegistry::ids_with_os(const std::unordered_set<std::string>& os_values) con
 }
 
 // Collect every from_result_set:<id> reference in a scope expression so the
-// resolver can preload owner-checked membership once per set. The scope AST is
-// a variant of Condition | Combinator (scope_engine.hpp); walk it recursively.
+// resolver can preload owner-checked membership once per set. It goes through
+// the shared yuzu::scope::collect_attribute_suffixes, which decodes the
+// synthetic encodings first: `LEN(from_result_set:x)` and
+// `STARTSWITH(from_result_set:x, p)` carry the attributes `__len:from_result_set:x`
+// and `__startswith:from_result_set:x`, and eval_condition resolves the decoded
+// `from_result_set:x`. A collector that matched the raw attribute would miss
+// those forms, skip both the unresolvable abort and the owner check, and let the
+// empty value be inverted by NOT into membership.
 static void collect_result_set_ids(const yuzu::scope::Expression& expr,
                                    std::vector<std::string>& out) {
+    yuzu::scope::collect_attribute_suffixes(expr, "from_result_set:", out);
+}
+
+// The from_result_set:<id> references whose result depends on the set being COMPLETE: every
+// use other than a plain membership test (the bare atom, which the parser lowers to EXISTS)
+// outside any NOT. An incomplete set (an agent failed, never answered, or was left out of an
+// inventory read) may be missing members, so a plain positive reference can only under-match, but
+// under a NOT (or LEN, STARTSWITH ...) a missing member evaluates as "matches". Such references
+// must abort on an incomplete set.
+static void collect_completeness_dependent_result_set_ids(const yuzu::scope::Expression& expr,
+                                                          bool negated,
+                                                          std::vector<std::string>& out) {
+    constexpr std::string_view kPrefix = "from_result_set:";
     if (const auto* cond = std::get_if<yuzu::scope::Condition>(&expr)) {
-        if (cond->attribute.starts_with("from_result_set:"))
-            out.push_back(cond->attribute.substr(16));
-    } else if (const auto* comb =
-                   std::get_if<std::unique_ptr<yuzu::scope::Combinator>>(&expr)) {
-        if (*comb)
+        if (!cond->attribute.starts_with(kPrefix)) {
+            // A synthetic form (LEN/STARTSWITH) wraps the real attribute: never a plain test.
+            const auto real = yuzu::scope::classify_synthetic(cond->attribute).real;
+            if (real.starts_with(kPrefix))
+                out.push_back(std::string(real.substr(kPrefix.size())));
+            return;
+        }
+        const bool plain = !negated && cond->op == yuzu::scope::CompOp::Exists;
+        if (!plain)
+            out.push_back(cond->attribute.substr(kPrefix.size()));
+    } else if (const auto* comb = std::get_if<std::unique_ptr<yuzu::scope::Combinator>>(&expr)) {
+        if (*comb) {
+            const bool child_negated =
+                (*comb)->op == yuzu::scope::CombOp::Not ? !negated : negated;
             for (const auto& child : (*comb)->children)
-                collect_result_set_ids(child, out);
+                collect_completeness_dependent_result_set_ids(child, child_negated, out);
+        }
     }
 }
 
-// props.<key> and tag:<key> collection both use the shared
+// props.<key> and tag:<key> collection use the same shared
 // yuzu::scope::collect_attribute_suffixes (scope_engine.hpp) — added with
 // ADR-0050 for exactly this preload pattern. Folding props onto it (Gate 7,
 // governance DSL-3/arch-F1) also FIXED a pre-existing defect: the local
 // collector this replaced matched the raw attribute, so `LEN(props.x)` /
 // `STARTSWITH(props.x, …)` (synthetic `__len:`/`__startswith:` encodings)
 // never contributed `x` to the preload and those atoms resolved against
-// nothing. collect_result_set_ids above stays local — it is shape-different
-// (id extraction, not a prefix-suffix walk) and from_result_set: has no
-// synthetic interplay worth encoding.
+// nothing. from_result_set: has the same synthetic forms and goes through the
+// same collector above.
+
+namespace {
+
+using ScopeAttrMap = std::unordered_map<std::string, std::string>;
+using ScopeResultSetMembers = std::unordered_map<std::string, std::unordered_set<std::string>>;
+
+// The identity and pre-resolved store rows ONE agent contributes to scope
+// evaluation. The fleet loop (local sessions AND presence-only ids) and the
+// single-agent evaluator (AgentRegistry::evaluate_scope_for_agent) all build
+// one of these and call resolve_scope_attribute below, so attribute
+// resolution has exactly one implementation.
+//
+// Every member is non-owning and must outlive the resolver call.
+struct ScopeAttributeSource {
+    const std::string& agent_id;
+    const std::string& os;
+    const std::string& hostname;
+    const std::string& arch;
+    const std::string& agent_version;
+    // In-memory scopable_tags of a LOCAL session: the tag:<key> FALLBACK,
+    // consulted only when `store_tags` has no row for the key. Null for a
+    // presence-only (remote-replica) id, which has no AgentSession and so no
+    // fallback source.
+    const ScopeAttrMap* fallback_tags;
+    // This agent's TagStore rows (key -> value). Null = the store holds no
+    // rows for the agent, or no store is wired.
+    const ScopeAttrMap* store_tags;
+    // This agent's CustomPropertiesStore rows (key -> value). Null = none.
+    const ScopeAttrMap* store_props;
+    // Preloaded owner-checked from_result_set:<id> membership. Null = no set
+    // was preloaded (every from_result_set: atom then resolves "").
+    const ScopeResultSetMembers* rs_members;
+};
+
+// DRIFT CONTRACT: every branch below MUST have a matching entry in
+// scope_kind_catalog() (declared just after the AgentRegistry class in
+// agent_registry.hpp) -- that catalog backs GET /api/v1/discover/scope-kinds
+// and its CROSS-CHECK test. Add the branch AND the catalog entry together.
+// This is the ONE attribute resolver: the fleet loop, its presence-only id
+// loop, and evaluate_scope_for_agent all call it, so there is no second copy
+// to keep in step. Presence-only ids differ from local sessions only in the
+// source they pass (`fallback_tags == nullptr`; identity from the presence
+// row), never in the branches.
+std::string resolve_scope_attribute(const ScopeAttributeSource& src, std::string_view key) {
+    // from_result_set:<id> -- composable-scope membership (capability
+    // §30). EXISTS-semantics: "true" iff this device is an owner-checked
+    // member of the preloaded set.
+    if (key.starts_with("from_result_set:")) {
+        if (src.rs_members == nullptr)
+            return {};
+        auto it = src.rs_members->find(std::string(key.substr(16)));
+        return (it != src.rs_members->end() && it->second.contains(src.agent_id)) ? "true"
+                                                                                 : "";
+    }
+    if (key == "ostype")
+        return src.os;
+    if (key == "hostname")
+        return src.hostname;
+    if (key == "arch")
+        return src.arch;
+    if (key == "agent_version")
+        return src.agent_version;
+    // tag:X lookups -- STORE-FIRST (#3295): the preloaded TagStore row (never
+    // a per-attribute store query here; the callers' preload blocks carry the
+    // fail-closed contract) wins when it has a row for this agent, matching
+    // the DEX cohort precedent (server.cpp -- "a rogue agent must not
+    // self-assign" -- same rationale here for dispatch targeting). in-memory
+    // scopable_tags is a FALLBACK only, for agents the store has no row for
+    // at all (gateway-proxied agents never sync -- ProxyRegister has no
+    // TagStore call; tracked as #3372). scopable_tags is validated and
+    // 'service'-filtered at register_agent ingest, so no additional
+    // validation is needed here.
+    if (key.starts_with("tag:")) {
+        const std::string tag_key(key.substr(4));
+        if (src.store_tags != nullptr) {
+            if (auto tag_it = src.store_tags->find(tag_key); tag_it != src.store_tags->end())
+                return tag_it->second;
+        }
+        if (src.fallback_tags != nullptr) {
+            if (auto it = src.fallback_tags->find(tag_key); it != src.fallback_tags->end())
+                return it->second;
+        }
+        return {};
+    }
+    // props.X lookups (custom properties, Phase 7.6) -- served from the
+    // preloaded rows, never a per-attribute store query (see the callers'
+    // preload blocks for the fail-closed contract).
+    if (key.starts_with("props.")) {
+        if (src.store_props != nullptr) {
+            if (auto prop_it = src.store_props->find(std::string(key.substr(6)));
+                prop_it != src.store_props->end())
+                return prop_it->second;
+        }
+        return {};
+    }
+    return {};
+}
+
+// Looks up an id's row set in a fleet-wide `agent_id -> (key -> value)` bulk
+// preload; null when the agent has no rows.
+const ScopeAttrMap*
+find_agent_rows(const std::unordered_map<std::string, ScopeAttrMap>& by_agent,
+                const std::string& id) {
+    auto it = by_agent.find(id);
+    return it != by_agent.end() ? &it->second : nullptr;
+}
+
+} // namespace
 
 std::expected<std::vector<std::string>, ScopeEvalError>
 AgentRegistry::evaluate_scope_impl(const yuzu::scope::Expression& expr, const TagStore* tag_store,
@@ -1744,10 +2741,25 @@ AgentRegistry::evaluate_scope_impl(const yuzu::scope::Expression& expr, const Ta
         }
         if (rs_store && !principal.empty()) {
             const std::string owner(principal);
+            std::vector<std::string> needs_complete;
+            collect_completeness_dependent_result_set_ids(expr, false, needs_complete);
             for (const auto& rsid : refs) {
                 if (rs_members.contains(rsid))
                     continue;
                 auto mem = rs_store->member_set_owned(rsid, owner);
+                // An owned set that cannot be used as scope. The caller passed the owner check,
+                // so the id and cause go in the detail (fixed tokens, the id neutralised). A
+                // pending set may fill (transient); a failed set, or an incomplete one where a
+                // missing member would match, will not change by retrying (permanent). An
+                // expected state, so a warning, not an error.
+                const auto unusable = [&rsid, &owner](ScopeEvalError::Kind kind,
+                                                      std::string_view cause) {
+                    spdlog::warn("AgentRegistry::evaluate_scope: result-set {} (owner={}) cannot "
+                                 "be used as scope (cause={}) — aborting scope evaluation",
+                                 ::yuzu::log_id_token(rsid), ::yuzu::log_id_token(owner), cause);
+                    return std::unexpected(ScopeEvalError{
+                        kind, "cause=" + std::string(cause) + " result_set=" + audit_token(rsid)});
+                };
                 if (!mem) {
                     // #4981 PR-1 A1/A3: member_set_owned's rewritten single-
                     // statement query now type-distinguishes a genuine DB
@@ -1765,6 +2777,13 @@ AgentRegistry::evaluate_scope_impl(const yuzu::scope::Expression& expr, const Ta
                     // test: a set deleted between a caller's own pre-dispatch
                     // ownership gate and this preload used to surface here as
                     // a SUCCESSFUL empty membership, not an error).
+                    // A set that is not ready (pending or failed) has no usable membership;
+                    // it is owned (the owner check ran first), so naming it leaks nothing.
+                    if (mem.error() == ResultSetError::NotReady)
+                        return unusable(ScopeEvalError::Kind::ResultSetUnusable, "pending");
+                    if (mem.error() == ResultSetError::Failed)
+                        return unusable(ScopeEvalError::Kind::ResultSetUnusablePermanent,
+                                        "failed");
                     const bool owner_check_failed = mem.error() == ResultSetError::NotFound ||
                                                     mem.error() == ResultSetError::NotOwner;
                     spdlog::error("AgentRegistry::evaluate_scope: member_set_owned {} for "
@@ -1776,6 +2795,10 @@ AgentRegistry::evaluate_scope_impl(const yuzu::scope::Expression& expr, const Ta
                                                           : ScopeEvalError::Kind::StoreDegraded,
                                       rsid});
                 }
+                // Incomplete and referenced where a missing member would match (under NOT, LEN,
+                // STARTSWITH): only re-running the producer changes that.
+                if (!mem->complete && std::ranges::find(needs_complete, rsid) != needs_complete.end())
+                    return unusable(ScopeEvalError::Kind::ResultSetUnusablePermanent, "incomplete");
                 // #4981 PR-1 A4: touch EVERY owned result (empty or not) — an
                 // owned-but-empty set is now a real, distinguishable success
                 // case (A1), not indistinguishable from not-owned, so it
@@ -1895,76 +2918,22 @@ AgentRegistry::evaluate_scope_impl(const yuzu::scope::Expression& expr, const Ta
     std::vector<std::string> matched;
     std::lock_guard lock(mu_);
     for (const auto& [id, session] : agents_) {
-        // DRIFT CONTRACT: every branch below MUST have a matching entry in
-        // scope_kind_catalog() (declared just after this class in
-        // agent_registry.hpp) — that catalog backs GET /api/v1/discover/scope-kinds
-        // and its CROSS-CHECK test. Add the branch AND the catalog entry together.
-        // HA WS-5 (governance Gate 3 cpp-expert finding, 2026-09-22): the
-        // presence-only resolver a little further down (search "extend the
-        // iteration domain with presence") duplicates this lambda's
-        // ostype/hostname/arch/agent_version/tag:/props./from_result_set:
-        // branches against a PresenceIdentity instead of an AgentSession.
-        // The catalog cross-check test does NOT exercise that second copy —
-        // a new scope-kind branch added HERE without also updating THAT one
-        // silently under-matches presence-only (cross-replica) agents, with
-        // no test failure to catch it. Update both together. #4981 PR-1: this
-        // LOCAL loop runs for BOTH populations unchanged — only the
-        // presence-merge loop below is gated to ScopePopulation::Fleet, since
-        // `presence_rows` is always empty for LocalOnly.
-        auto resolver = [&](std::string_view attr) -> std::string {
-            auto key = std::string(attr);
-            // from_result_set:<id> — composable-scope membership (capability
-            // §30). EXISTS-semantics: "true" iff this device is an owner-checked
-            // member of the preloaded set.
-            if (key.starts_with("from_result_set:")) {
-                auto it = rs_members.find(key.substr(16));
-                return (it != rs_members.end() && it->second.contains(id)) ? "true" : "";
-            }
-            if (key == "ostype")
-                return session->os;
-            if (key == "hostname")
-                return session->hostname;
-            if (key == "arch")
-                return session->arch;
-            if (key == "agent_version")
-                return session->agent_version;
-            // tag:X lookups — STORE-FIRST (#3295): the bulk preload above (never
-            // a per-agent store query here; see the preload block's
-            // fail-closed contract) wins when it has a row for this agent,
-            // matching the DEX cohort precedent (server.cpp — "a rogue agent
-            // must not self-assign" — same rationale here for dispatch
-            // targeting). in-memory scopable_tags is a FALLBACK only, for
-            // agents the store has no row for at all (gateway-proxied agents
-            // never sync — ProxyRegister has no TagStore call; tracked as
-            // #3372). scopable_tags is validated
-            // and 'service'-filtered at register_agent ingest, so no
-            // additional validation is needed here.
-            if (key.starts_with("tag:")) {
-                auto tag_key = key.substr(4);
-                if (auto agent_it = tag_values.find(id); agent_it != tag_values.end()) {
-                    if (auto tag_it = agent_it->second.find(tag_key);
-                        tag_it != agent_it->second.end())
-                        return tag_it->second;
-                }
-                auto it = session->scopable_tags.find(tag_key);
-                if (it != session->scopable_tags.end())
-                    return it->second;
-                return {};
-            }
-            // props.X lookups (custom properties, Phase 7.6) — served from the
-            // bulk preload above, never a per-agent store query (see the
-            // preload block's comment for the fail-closed contract).
-            if (key.starts_with("props.")) {
-                auto prop_key = key.substr(6);
-                auto agent_it = props_values.find(id);
-                if (agent_it != props_values.end()) {
-                    auto prop_it = agent_it->second.find(prop_key);
-                    if (prop_it != agent_it->second.end())
-                        return prop_it->second;
-                }
-                return {};
-            }
-            return {};
+        // Attribute resolution is the shared resolve_scope_attribute above
+        // (see its DRIFT CONTRACT); this loop only supplies the source. #4981
+        // PR-1: this LOCAL loop runs for BOTH populations unchanged -- only
+        // the presence-merge loop below is gated to ScopePopulation::Fleet,
+        // since `presence_rows` is always empty for LocalOnly.
+        const ScopeAttributeSource src{id,
+                                       session->os,
+                                       session->hostname,
+                                       session->arch,
+                                       session->agent_version,
+                                       &session->scopable_tags,
+                                       find_agent_rows(tag_values, id),
+                                       find_agent_rows(props_values, id),
+                                       &rs_members};
+        auto resolver = [&src](std::string_view attr) -> std::string {
+            return resolve_scope_attribute(src, attr);
         };
         if (yuzu::scope::evaluate(expr, resolver)) {
             matched.push_back(id);
@@ -1974,51 +2943,28 @@ AgentRegistry::evaluate_scope_impl(const yuzu::scope::Expression& expr, const Ta
     // HA WS-5: extend the iteration domain with presence for ids NOT in the
     // local registry (an id in both wins via the loop above and is never
     // considered twice). tag:/props. already resolve correctly for these
-    // ids — tag_values/props_values are id-keyed bulk preloads from
-    // Postgres, not scoped to local agents_ — so only
+    // ids -- tag_values/props_values are id-keyed bulk preloads from
+    // Postgres, not scoped to local agents_ -- so only
     // ostype/hostname/arch/agent_version need a presence-sourced stand-in
     // (no AgentSession exists for a remote-only id). scopable_tags has no
     // presence-backed fallback (that field is agent-self-reported, kept only
     // in-memory on the replica the agent is actually connected to; the
     // store-first tag_values preload above is the one source presence-only
-    // ids can resolve tag: through).
+    // ids can resolve tag: through), hence `fallback_tags == nullptr`.
     for (const auto& p : presence_rows) {
         if (agents_.contains(p.agent_id))
             continue;
-        auto resolver = [&](std::string_view attr) -> std::string {
-            auto key = std::string(attr);
-            if (key.starts_with("from_result_set:")) {
-                auto it = rs_members.find(key.substr(16));
-                return (it != rs_members.end() && it->second.contains(p.agent_id)) ? "true" : "";
-            }
-            if (key == "ostype")
-                return p.os;
-            if (key == "hostname")
-                return p.hostname;
-            if (key == "arch")
-                return p.arch;
-            if (key == "agent_version")
-                return p.agent_version;
-            if (key.starts_with("tag:")) {
-                auto tag_key = key.substr(4);
-                if (auto agent_it = tag_values.find(p.agent_id); agent_it != tag_values.end()) {
-                    if (auto tag_it = agent_it->second.find(tag_key);
-                        tag_it != agent_it->second.end())
-                        return tag_it->second;
-                }
-                return {};
-            }
-            if (key.starts_with("props.")) {
-                auto prop_key = key.substr(6);
-                auto agent_it = props_values.find(p.agent_id);
-                if (agent_it != props_values.end()) {
-                    auto prop_it = agent_it->second.find(prop_key);
-                    if (prop_it != agent_it->second.end())
-                        return prop_it->second;
-                }
-                return {};
-            }
-            return {};
+        const ScopeAttributeSource src{p.agent_id,
+                                       p.os,
+                                       p.hostname,
+                                       p.arch,
+                                       p.agent_version,
+                                       /*fallback_tags=*/nullptr,
+                                       find_agent_rows(tag_values, p.agent_id),
+                                       find_agent_rows(props_values, p.agent_id),
+                                       &rs_members};
+        auto resolver = [&src](std::string_view attr) -> std::string {
+            return resolve_scope_attribute(src, attr);
         };
         if (yuzu::scope::evaluate(expr, resolver)) {
             matched.push_back(p.agent_id);
@@ -2053,9 +2999,103 @@ AgentRegistry::evaluate_scope_local(const yuzu::scope::Expression& expr, const T
                                /*touch_referenced_result_sets=*/true);
 }
 
+std::expected<bool, ScopeEvalError>
+AgentRegistry::evaluate_scope_for_agent(const std::string& agent_id,
+                                        const yuzu::scope::Expression& expr,
+                                        const TagStore* tag_store,
+                                        const CustomPropertiesStore* props_store) const {
+    // Structural aborts first, with NO I/O and BEFORE the session lookup, so
+    // they match evaluate_scope_local for any agent id (including one with no
+    // session): a from_result_set: atom can never resolve here (no
+    // ResultSetStore, no principal), and a props.<key> atom with no
+    // CustomPropertiesStore cannot resolve at all. Under NOT either would
+    // otherwise invert to "member".
+    {
+        std::vector<std::string> refs;
+        collect_result_set_ids(expr, refs);
+        if (!refs.empty()) {
+            spdlog::error("AgentRegistry::evaluate_scope_for_agent: scope references "
+                          "from_result_set: but no ResultSetStore is wired to resolve it -- "
+                          "aborting scope evaluation");
+            return std::unexpected(ScopeEvalError{ScopeEvalError::Kind::Unresolvable, {}});
+        }
+    }
+    std::vector<std::string> prop_keys;
+    yuzu::scope::collect_attribute_suffixes(expr, "props.", prop_keys);
+    if (!prop_keys.empty() && props_store == nullptr) {
+        spdlog::error("AgentRegistry::evaluate_scope_for_agent: scope references props.<key> but "
+                      "no CustomPropertiesStore is wired to resolve it -- aborting scope "
+                      "evaluation");
+        return std::unexpected(ScopeEvalError{ScopeEvalError::Kind::Unresolvable, {}});
+    }
+
+    // A malformed id is never a member and must never reach a store: libpq text binds take the
+    // id as a NUL-terminated string, so an id containing a NUL byte is rejected here, before
+    // any store read (defence in depth). The predicate is: empty, > 256 bytes, or an embedded
+    // NUL. The evaluator checks the id itself before any store read and does not rely on the
+    // stores' own guards; this also keeps it from taking the session lookup for such an id.
+    if (agent_id.empty() || agent_id.size() > auth::kMaxAgentIdLength ||
+        agent_id.find('\0') != std::string::npos)
+        return false;
+
+    // Brief mu_ hold for the lookup only. The identity fields of a published
+    // session are immutable (AgentSession IMMUTABILITY CONTRACT), so the
+    // shared_ptr is read lock-free below and mu_ is never held across a store
+    // read.
+    const std::shared_ptr<AgentSession> session = get_session(agent_id);
+    if (!session)
+        return false; // LocalOnly population: only sessions on this replica are members.
+
+    // Same preload conditions and fail-closed contract as evaluate_scope_impl,
+    // but two PK point reads for THIS agent instead of two fleet-wide scans. A
+    // degraded read aborts; it is never "no rows" (under NOT that would invert
+    // to "member").
+    std::unordered_map<std::string, std::string> props_rows;
+    if (!prop_keys.empty()) {
+        auto rows = props_store->get_property_map(agent_id);
+        if (!rows) {
+            spdlog::error("AgentRegistry::evaluate_scope_for_agent: get_property_map degraded -- "
+                          "aborting scope evaluation");
+            return std::unexpected(ScopeEvalError{ScopeEvalError::Kind::StoreDegraded, {}});
+        }
+        props_rows = std::move(*rows);
+    }
+    std::unordered_map<std::string, std::string> tag_rows;
+    {
+        std::vector<std::string> tag_keys;
+        yuzu::scope::collect_attribute_suffixes(expr, "tag:", tag_keys);
+        // A null tag_store with a tag: atom does NOT abort (scopable_tags is
+        // the in-memory fallback source); see evaluate_scope_impl.
+        if (!tag_keys.empty() && tag_store != nullptr) {
+            auto rows = tag_store->get_tag_map(agent_id);
+            if (!rows) {
+                spdlog::error("AgentRegistry::evaluate_scope_for_agent: get_tag_map degraded -- "
+                              "aborting scope evaluation");
+                return std::unexpected(ScopeEvalError{ScopeEvalError::Kind::StoreDegraded, {}});
+            }
+            tag_rows = std::move(*rows);
+        }
+    }
+
+    const ScopeAttributeSource src{agent_id,
+                                   session->os,
+                                   session->hostname,
+                                   session->arch,
+                                   session->agent_version,
+                                   &session->scopable_tags,
+                                   tag_rows.empty() ? nullptr : &tag_rows,
+                                   props_rows.empty() ? nullptr : &props_rows,
+                                   /*rs_members=*/nullptr};
+    auto resolver = [&src](std::string_view attr) -> std::string {
+        return resolve_scope_attribute(src, attr);
+    };
+    return yuzu::scope::evaluate(expr, resolver);
+}
+
 const std::vector<ScopeKindInfo>& scope_kind_catalog() {
     static const std::vector<ScopeKindInfo> catalog = {
-        {"from_result_set:<id>", "from_result_set:<id>", "from_result_set:rs_01H8X3ZQK7YB2",
+        {"from_result_set:<id>", "from_result_set:<id>",
+         "from_result_set:rs_019a3c5e7b20123456789abcdef",
          "Owner-checked membership of a previously-saved result set (composable "
          "scope, docs/scope-walking-design.md). A set the caller does not own, "
          "or that no longer exists, aborts the whole dispatch (#4981 PR-1) — it "
@@ -2095,15 +3135,16 @@ void AgentHealthStore::upsert(const std::string& agent_id,
         snap.last_seen = std::chrono::steady_clock::now();
 
         // #1567 candidate: surfaced on EVERY heartbeat whose tag pair parses (not
-        // deduped here); TarCorruptionAuditGate dedups; a candidate skipped
-        // because the gate's slot was busy retries on the next heartbeat, a
-        // failed write after the 60 s degraded window.
+        // deduped here); EchoCorruptionAuditGate dedups; a candidate skipped
+        // because that agent's lookup was already in flight (or the in-flight
+        // set is at its bound) retries on the next heartbeat, a failed write
+        // after the 60 s degraded window.
         if (corruption_sink_) {
-            const auto tot = snap.status_tags.find(kTarTagCorruptionTotal);
-            const auto ql = snap.status_tags.find(kTarTagQuarantineLast);
+            const auto tot = snap.status_tags.find(kEchoTagCorruptionTotal);
+            const auto ql = snap.status_tags.find(kEchoTagQuarantineLast);
             if (tot != snap.status_tags.end() && ql != snap.status_tags.end()) {
-                const auto parsed = parse_tar_corruption_total(tot->second);
-                if (parsed && valid_tar_quarantine_last(ql->second)) {
+                const auto parsed = parse_echo_corruption_total(tot->second);
+                if (parsed && valid_echo_quarantine_last(ql->second)) {
                     sink = corruption_sink_;
                     corruption_total = *parsed;
                     quarantine_last = ql->second;
@@ -2118,6 +3159,13 @@ void AgentHealthStore::upsert(const std::string& agent_id,
 void AgentHealthStore::set_corruption_sink(CorruptionSink sink) {
     std::lock_guard lock(mu_);
     corruption_sink_ = std::move(sink);
+}
+
+void AgentHealthStore::set_known_plugins(std::vector<std::string> names) {
+    std::lock_guard lock(mu_);
+    known_plugins_.clear();
+    known_plugins_.insert(std::make_move_iterator(names.begin()),
+                          std::make_move_iterator(names.end()));
 }
 
 void AgentHealthStore::remove(const std::string& agent_id) {
@@ -2175,6 +3223,104 @@ AgentHealthStore::net_snapshot(std::chrono::seconds staleness) const {
     return out;
 }
 
+namespace {
+/// The shared body of guardian_backend_for / guardian_backend_of: staleness filter, then the SAME
+/// closed-set parse recompute_metrics uses. nullopt for absent, empty, rejected or stale; never a
+/// default. Caller holds AgentHealthStore::mu_.
+std::optional<std::string_view>
+guardian_backend_from_snapshot(const AgentHealthSnapshot& snap,
+                               std::chrono::steady_clock::time_point now,
+                               std::chrono::seconds staleness) {
+    if ((now - snap.last_seen) > staleness)
+        return std::nullopt; // the sweep prunes only every 15 s, so the accessor filters itself
+    static const std::string kKeyGuardianBackend{kGuardianBackendTag};
+    const auto it = snap.status_tags.find(kKeyGuardianBackend);
+    if (it == snap.status_tags.end() || it->second.empty())
+        return std::nullopt; // NotReported
+    const auto idx = parse_guardian_backend_token(it->second);
+    if (!idx)
+        return std::nullopt; // rejected: counted by the gauge, null on the device
+    return guardian_backend_token_view(*idx);
+}
+} // namespace
+
+namespace {
+/// A busy-wait on steady_clock. Used only where sleep_for cannot honour a microsecond request
+/// (see kGuardianBackendPause). Compiled on every platform so the POSIX build still checks it.
+[[maybe_unused]] void spin_for(std::chrono::microseconds d) {
+    const auto until = std::chrono::steady_clock::now() + d;
+    while (std::chrono::steady_clock::now() < until) {
+    }
+}
+
+/// The pause between slices of guardian_backend_for. Called with mu_ RELEASED.
+void pause_between_slices() {
+#ifdef _WIN32
+    spin_for(kGuardianBackendPause); // MSVC sleep_for rounds up to a 1-15.6 ms tick
+#else
+    std::this_thread::sleep_for(kGuardianBackendPause);
+#endif
+}
+} // namespace
+
+template <typename Fn>
+void AgentHealthStore::for_each_snapshot_sliced(std::span<const std::string> agent_ids,
+                                                Fn&& fn) const {
+    const auto now = std::chrono::steady_clock::now();
+    for (std::size_t base = 0; base < agent_ids.size(); base += kGuardianBackendSlice) {
+        if (base != 0)
+            pause_between_slices(); // lock NOT held; see the constant
+        const auto end = std::min(agent_ids.size(), base + kGuardianBackendSlice);
+        std::lock_guard lock(mu_);
+        for (std::size_t i = base; i < end; ++i) {
+            const auto it = snapshots_.find(agent_ids[i]);
+            fn(it == snapshots_.end() ? nullptr : &it->second, now);
+        }
+    }
+}
+
+std::vector<std::optional<std::string_view>>
+AgentHealthStore::guardian_backend_for(std::span<const std::string> agent_ids,
+                                       std::chrono::seconds staleness) const {
+    std::vector<std::optional<std::string_view>> out;
+    out.reserve(agent_ids.size());
+    for_each_snapshot_sliced(agent_ids, [&](const AgentHealthSnapshot* snap, auto now) {
+        out.push_back(snap ? guardian_backend_from_snapshot(*snap, now, staleness) : std::nullopt);
+    });
+    return out;
+}
+
+std::vector<DexObserverState>
+AgentHealthStore::dex_observer_for(std::span<const std::string> agent_ids,
+                                   std::chrono::seconds staleness) const {
+    static const std::string kKey{kDexObserverArmedTag};
+    std::vector<DexObserverState> out;
+    out.reserve(agent_ids.size());
+    for_each_snapshot_sliced(agent_ids, [&](const AgentHealthSnapshot* snap, auto now) {
+        DexObserverState st = DexObserverState::NoneReported;
+        if (snap && (now - snap->last_seen) <= staleness) {
+            const auto it = snap->status_tags.find(kKey);
+            if (it != snap->status_tags.end())
+                st = it->second == "1"   ? DexObserverState::Armed
+                     : it->second == "0" ? DexObserverState::Disarmed
+                                         : DexObserverState::NoneReported;
+        }
+        out.push_back(st);
+    });
+    return out;
+}
+
+std::optional<std::string_view>
+AgentHealthStore::guardian_backend_of(const std::string& agent_id,
+                                      std::chrono::seconds staleness) const {
+    std::lock_guard lock(mu_);
+    const auto it = snapshots_.find(agent_id);
+    if (it == snapshots_.end())
+        return std::nullopt;
+    return guardian_backend_from_snapshot(it->second, std::chrono::steady_clock::now(),
+                                          staleness);
+}
+
 void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
                                          std::chrono::seconds staleness) {
     std::lock_guard lock(mu_);
@@ -2222,6 +3368,16 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     metrics.clear_gauge_family("yuzu_fleet_spark_quarantined");
     metrics.clear_gauge_family("yuzu_fleet_spark_slow_op");
     metrics.clear_gauge_family("yuzu_fleet_spark_unsupported"); // F7, #2298 rung 2
+    // #2240: categorical family, rebuilt each sweep (absent-not-zero). The two UNLABELLED backend
+    // meta gauges (_reporting, _tag_rejected) are NOT cleared: they are re-set unconditionally
+    // below, so a cleared-then-unpublished window can never read as "sweep did not run". The
+    // LABELLED meta gauges (the net *_reporting families and the #7658 spark_fault pair) ARE
+    // cleared and republished: they must be, so an os that stops reporting leaves no stale series
+    // (the registry has no per-label removal). That all happens inside one mu_ hold, but a scrape
+    // takes only the registry lock, so a scrape can land between a clear and the republish; the
+    // net families clear at the top (a window of the whole sweep) and the spark_fault family
+    // clears immediately before its publish (a window of a few registry lock acquisitions).
+    metrics.clear_gauge_family(kGuardianBackendGauge);
     // Guardian durable lifecycle-journal telemetry (#2298 gate 3). Same rule, and it
     // bites hardest here: the writer is sparse (a 0 counter ships no tag), so on a
     // healthy or inert fleet NOBODY reports and every family must be ABSENT. A
@@ -2261,6 +3417,20 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         metrics.clear_gauge_family(m.gauge);
     for (const auto& m : kGuardianIoCeilingMetrics)
         metrics.clear_gauge_family(m.gauge);
+    // #5605, #8019, #5718: the five baseline-persistence rows. Same absent-not-zero rule: row 0
+    // is dormant until prefer_spark, and rows 1 to 4 are sparse (0 omits the tag), so a sweep
+    // nobody reported must leave all five ABSENT, never a fabricated 0 that reads as
+    // "baselines are persisting".
+    for (const auto& m : kGuardianBaselineMetrics)
+        metrics.clear_gauge_family(m.gauge);
+    // #3663: the dedup-store capacity MAX is the one dedup gauge that is ABSENT-not-zero (a
+    // per-agent reading that nobody may report). The dedup agent COUNTS are server-owned counts
+    // published every sweep, 0 included, so they need no clear (same as the OTA gauge).
+    metrics.clear_gauge_family(kDedupRowsMaxGauge);
+    // #7658: the Spark runtime catch-counter fault trio is NOT cleared here: every gauge of the
+    // family carries the `os` label and is cleared and re-published as one block at the END of
+    // this pass (see "the Spark runtime catch-counter fault trio" below), so a scrape cannot land
+    // between a top-of-sweep clear and a bottom-of-sweep publish.
 
     // Aggregate
     std::unordered_map<std::string, int> os_counts;
@@ -2433,8 +3603,87 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             keys[i] = kGuardianIoCeilingMetrics[i].tag;
         return keys;
     }();
+    // #5605, #8019, #5718: the five baseline-persistence rows (see guardian_baseline_fleet_tags.hpp for
+    // the shapes). gbp_ (not gb_) because gb_reporting/gb_tag_rejected below already belong to the
+    // yuzu.guardian_backend family. `gbp_reporting` counts an agent only when row 0 parsed.
+    std::array<double, kNGuardianBaselineMetrics> gbp_sum{};
+    std::array<bool, kNGuardianBaselineMetrics> gbp_reported{};
+    int gbp_reporting = 0;
+    int gbp_tag_rejected = 0;
+    static const std::array<std::string, kNGuardianBaselineMetrics> gbp_keys = [] {
+        std::array<std::string, kNGuardianBaselineMetrics> keys;
+        for (std::size_t i = 0; i < kNGuardianBaselineMetrics; ++i)
+            keys[i] = kGuardianBaselineMetrics[i].tag;
+        return keys;
+    }();
+    // #2240: yuzu.guardian_backend. A categorical partition count: each recognised agent is in
+    // exactly one {os,backend} bucket. gb_reporting is the valid-tag denominator, gb_tag_rejected
+    // the non-empty-but-unparseable count (never bucketed, never `legacy`).
+    std::unordered_map<std::string, std::array<int, kNGuardianBackendTokens>> guardian_backend_os;
+    int gb_reporting = 0;
+    int gb_tag_rejected = 0;
+    // Same static-destruction-safety rationale as gj_keys above: built once, get_view takes a
+    // const std::string& so the C-string constant would otherwise heap-construct a key per agent.
+    static const std::string kKeyGuardianBackend{kGuardianBackendTag};
     int gh_reporting = 0;
     int gh_tag_rejected = 0;
+    // #7658: the Spark runtime catch-counter fault trio (kGuardianSparkFaultMetrics): a COUNT OF
+    // AGENTS per normalized `os`, not a sum. One bucket per os the sweep saw (bounded: the closed
+    // normalize_os set). `reporting` is the denominator: the presence tag parsed AND all three tags
+    // present. `rejected` is the agents with a refused value OR a partial set (so an agent can be
+    // in both, when its set is complete but a sibling value was refused). `counts[i]` is the
+    // reporting agents whose row-i value is above 0.
+    struct GuardianSparkFaultOsBucket {
+        int reporting = 0;
+        int rejected = 0;
+        std::array<int, kNGuardianSparkFaultMetrics> counts{};
+    };
+    std::unordered_map<std::string, GuardianSparkFaultOsBucket> gsf_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNGuardianSparkFaultMetrics> gsf_keys = [] {
+        std::array<std::string, kNGuardianSparkFaultMetrics> keys;
+        for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i)
+            keys[i] = kGuardianSparkFaultMetrics[i].tag;
+        return keys;
+    }();
+    // #7658: the File mechanism's directory-identity verification set (kSparkFileVerifyRows): the
+    // same COUNT OF AGENTS per normalized `os` shape as the fault trio above, read through the
+    // shared closed-set helper. One bucket per os the sweep saw, built from THIS sweep only.
+    std::unordered_map<std::string, SparkCountOsBucket<kNSparkFileVerifyRows>> sfv_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNSparkFileVerifyRows> sfv_keys = [] {
+        std::array<std::string, kNSparkFileVerifyRows> keys;
+        for (std::size_t i = 0; i < kNSparkFileVerifyRows; ++i)
+            keys[i] = kSparkFileVerifyRows[i].tag;
+        return keys;
+    }();
+    // #10159: the Spark fix path set (kGuardianSparkFixRows), a count of agents per os.
+    std::unordered_map<std::string, SparkCountOsBucket<kNGuardianSparkFixRows>> gfix_os;
+    static const std::array<std::string, kNGuardianSparkFixRows> gfix_keys = [] {
+        std::array<std::string, kNGuardianSparkFixRows> keys;
+        for (std::size_t i = 0; i < kNGuardianSparkFixRows; ++i)
+            keys[i] = kGuardianSparkFixRows[i].tag;
+        return keys;
+    }();
+    // #7658 PR 3: the Registry mechanism's path-verification set (kSparkRegistryVerifyRows plus its
+    // one MAX row): a count of agents per normalized `os` for the seven count rows and the fleet
+    // MAXIMUM of the lane gauge, one combined bucket per os built from THIS sweep only.
+    std::unordered_map<std::string, SparkCountMaxOsBucket<kNSparkRegistryVerifyRows,
+                                                          kNSparkRegistryVerifyMaxRows>>
+        srv_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNSparkRegistryVerifyRows> srv_keys = [] {
+        std::array<std::string, kNSparkRegistryVerifyRows> keys;
+        for (std::size_t i = 0; i < kNSparkRegistryVerifyRows; ++i)
+            keys[i] = kSparkRegistryVerifyRows[i].tag;
+        return keys;
+    }();
+    static const std::array<std::string, kNSparkRegistryVerifyMaxRows> srv_max_keys = [] {
+        std::array<std::string, kNSparkRegistryVerifyMaxRows> keys;
+        for (std::size_t i = 0; i < kNSparkRegistryVerifyMaxRows; ++i)
+            keys[i] = kSparkRegistryVerifyMaxRows[i].tag;
+        return keys;
+    }();
     // Same static-destruction-safety rationale as gj_keys above.
     static const std::array<std::string, kNGuardianHealthMetrics> gh_keys = [] {
         std::array<std::string, kNGuardianHealthMetrics> keys;
@@ -2470,9 +3719,41 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     };
 
     int ota_signature_refusing = 0;
-    int tar_db_corruption_agents = 0;               // #1567
+    int echo_db_corruption_agents = 0;               // #1567
+    // Agents whose Echo database is offline, by reason (kEchoStorageOfflineReasons order).
+    std::array<int, kEchoStorageOfflineReasons.size()> echo_storage_offline{};
     std::map<std::string, int64_t> plugin_init_failed; // #1567: plugin -> agents
+    // Tokens summed under plugin="unknown" (a well-formed name outside the catalogue), and the
+    // AGENTS that sent at least one token the label dropped, per reason (the rejected gauge).
+    int64_t plugin_init_unknown = 0;
+    int plugin_reject_unknown = 0;
+    int plugin_reject_malformed = 0;
+    int plugin_reject_over_cap = 0;
     int sync_skipping = 0; // #5332: agents whose installed_software daily sync is skipping
+
+    // #3663: agent command-dedup store telemetry. Counts of AGENTS (not sums of per-process
+    // counters), published every sweep including 0, so a flat 0 is a measurement;
+    // `dedup_reporting` is the denominator that says whether anyone is being measured and
+    // `dedup_tag_rejected` makes a dropped forged value visible (see dedup_fleet_tags.hpp).
+    std::array<int, kNDedupAgentCountMetrics> dedup_agent_counts{};
+    int dedup_reporting = 0;
+    int dedup_tag_rejected = 0;
+    unsigned long long dedup_rows_max = 0;
+    bool dedup_rows_reported = false;
+    // std::string twins of the table's C-string tag keys: unordered_map::find takes the key
+    // type, so passing the char* would heap-construct a temporary key per lookup, per agent,
+    // per sweep. Built once; same pattern, and the same static-destruction reasoning, as
+    // gj_keys below (the sole production reader, health_recompute_thread_, is joined in
+    // ServerImpl::stop() before exit).
+    static const std::array<std::string, kNDedupAgentCountMetrics> dedup_keys = [] {
+        std::array<std::string, kNDedupAgentCountMetrics> keys;
+        for (std::size_t i = 0; i < kNDedupAgentCountMetrics; ++i)
+            keys[i] = kDedupAgentCountMetrics[i].tag;
+        return keys;
+    }();
+    static const std::string dedup_rows_key{kDedupRowsTag};
+    // std::string twin of the C-string tag key (same reason as dedup_keys above).
+    static const std::string echo_storage_offline_key{kEchoTagStorageOffline};
 
     for (const auto& [id, snap] : snapshots_) {
         ++healthy_count;
@@ -2492,9 +3773,14 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         // #1567: agents whose plugin-published corruption total parses > 0, and the
         // per-plugin count of agents reporting a failed init. Both tags are
         // agent-controlled: bounded token count, in-place reads (no copies).
-        if (auto it = snap.status_tags.find(kTarTagCorruptionTotal);
-            it != snap.status_tags.end() && parse_tar_corruption_total(it->second))
-            ++tar_db_corruption_agents;
+        if (auto it = snap.status_tags.find(kEchoTagCorruptionTotal);
+            it != snap.status_tags.end() && parse_echo_corruption_total(it->second))
+            ++echo_db_corruption_agents;
+        // Echo loaded offline (a failed or space-starved v10 migration, retried in the background):
+        // in-place read, no copy; the value is agent-controlled so it maps to a closed label set.
+        if (auto it = snap.status_tags.find(echo_storage_offline_key); it != snap.status_tags.end())
+            if (const auto idx = parse_echo_storage_offline(it->second))
+                ++echo_storage_offline[*idx];
         if (auto it = snap.status_tags.find("yuzu.plugins_failed");
             it != snap.status_tags.end() && !it->second.empty()) {
             std::string_view rest{it->second};
@@ -2502,27 +3788,47 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             // #1567 round-2: dedupe within THIS agent's tag value before counting.
             // An honest agent never repeats a plugin name (plugins_failed_ is a
             // set, one entry per failed plugin), so this only matters for a
-            // malformed or compromised agent sending e.g. "tar,tar" — without the
+            // malformed or compromised agent sending e.g. "echo,echo" — without the
             // dedupe that one agent would inflate yuzu_fleet_plugin_init_failed by
             // its repeat count instead of by 1. `seen_this_agent` holds views into
             // `it->second`, which outlives this block.
             std::unordered_set<std::string_view> seen_this_agent;
+            bool agent_unknown = false;
+            bool agent_malformed = false;
             while (!rest.empty() && tokens < 32) {
                 ++tokens; // every split counts toward the cap, valid or not
                 const auto comma = rest.find(',');
                 const auto tok = rest.substr(0, comma);
                 rest = comma == std::string_view::npos ? std::string_view{}
                                                        : rest.substr(comma + 1);
-                if (tok.empty() || tok.size() > 64 ||
+                if (tok.empty())
+                    continue;
+                if (tok.size() > 64 ||
                     !std::all_of(tok.begin(), tok.end(), [](char ch) {
                         return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
                                (ch >= '0' && ch <= '9') || ch == '_';
-                    }))
+                    })) {
+                    agent_malformed = true;
                     continue;
+                }
                 if (!seen_this_agent.insert(tok).second)
                     continue; // already counted for this agent this sweep
+                // The label is server-chosen: a name the catalogue does not know is summed
+                // under "unknown" (not a catalogue name, so it can never collide with one),
+                // never given a series of its own (an unwired store knows no names).
+                if (!known_plugins_.contains(tok)) {
+                    ++plugin_init_unknown;
+                    agent_unknown = true;
+                    continue;
+                }
                 ++plugin_init_failed[std::string{tok}];
             }
+            // Tokens remain after the 32-split cap: not read, not scanned (an unbounded tag
+            // value is never walked past the cap), reported once per agent.
+            const bool agent_over_cap = !rest.empty();
+            plugin_reject_unknown += agent_unknown;
+            plugin_reject_malformed += agent_malformed;
+            plugin_reject_over_cap += agent_over_cap;
         }
 
         // Non-copying accessor. Every tag VALUE is fully agent-controlled and bounded only
@@ -2560,14 +3866,52 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         static const std::string kKeySparkDisabled{kSparkTagDisabled};
 
         // #5332: agents whose daily-sync source is skipping (skip_streak > 0). Same
-        // digits-only/>0 rule as the tar total above; its 18-char cap vs the emitter's 6 is
+        // digits-only/>0 rule as the echo total above; its 18-char cap vs the emitter's 6 is
         // harmless - the value is only counted, never summed or labelled.
         // One source today (the agent emitter, #5327, is generic over every registered sync
         // source, but only installed_software sets skip_reason); make this a table when a
         // second source emits skip_streak.
         static const std::string kKeySyncSkip{"yuzu.sync.installed_software.skip_streak"};
-        if (parse_tar_corruption_total(get_view(kKeySyncSkip)))
+        if (parse_echo_corruption_total(get_view(kKeySyncSkip)))
             ++sync_skipping;
+
+        // #3663: agent command-dedup store. Absent tag = this agent does not report it (an
+        // older agent): skipped, neither counted nor rejected. A PRESENT tag is classified once
+        // and the verdict is mutually exclusive: rejected (forged / malformed), or a valid
+        // reading that either counts the agent or does not. In-place reads, no copies.
+        {
+            bool dedup_agent_rejected = false;
+            for (std::size_t i = 0; i < kNDedupAgentCountMetrics; ++i) {
+                const auto it = snap.status_tags.find(dedup_keys[i]);
+                if (it == snap.status_tags.end())
+                    continue;
+                switch (classify_dedup_value(kDedupAgentCountMetrics[i].kind, it->second)) {
+                case DedupVerdict::kRejected:
+                    dedup_agent_rejected = true;
+                    break;
+                case DedupVerdict::kCounted:
+                    ++dedup_agent_counts[i];
+                    if (i == kDedupPresenceIndex)
+                        ++dedup_reporting;
+                    break;
+                case DedupVerdict::kNotCounted:
+                    if (i == kDedupPresenceIndex)
+                        ++dedup_reporting;
+                    break;
+                }
+            }
+            if (const auto it = snap.status_tags.find(dedup_rows_key);
+                it != snap.status_tags.end()) {
+                if (const auto rows = parse_dedup_value(it->second)) {
+                    dedup_rows_max = std::max(dedup_rows_max, *rows);
+                    dedup_rows_reported = true;
+                } else {
+                    dedup_agent_rejected = true;
+                }
+            }
+            if (dedup_agent_rejected)
+                ++dedup_tag_rejected;
+        }
 
         auto os_val = get("yuzu.os");
         if (!os_val.empty())
@@ -2596,11 +3940,11 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         if (!cmd_val.empty())
             add_finite_count(total_commands, cmd_val);
 
-        // DEX signal observer: a Windows agent (DEX enabled) reporting "0" failed to
-        // arm (or a channel went deaf at runtime). The tag is only emitted by such
-        // agents (see agent heartbeat), so absent / other values are correctly not
-        // counted as a fault.
-        if (get("yuzu.dex_observer_armed") == "0")
+        // DEX signal observer: an agent (DEX enabled; Windows, Linux or macOS) reporting "0"
+        // failed to arm (or a channel went deaf at runtime). The tag is only emitted by such
+        // agents (see agent heartbeat), so absent / other values are correctly not counted as a
+        // fault.
+        if (get(std::string(kDexObserverArmedTag)) == "0")
             ++dex_observer_disarmed;
 
         auto dex_val = get("yuzu.dex_observed");
@@ -2690,8 +4034,9 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         if (spark_state == SparkRunState::Running) {
             ++spark_reporting_os[net_os];
             // Capability: split the mechs CSV, bucket each recognised token so the
-            // fleet sees which mechanisms this OS supports (and, by absence of a
-            // {os,mechanism} series, which it does not).
+            // fleet sees how many agents of this OS list each mechanism. An absent
+            // {os,mechanism} series means no reporting agent lists it (unsupported,
+            // failed to register, or inert), not necessarily that the OS lacks it.
             for (const auto& tok : spark_mechs_from_csv(get_view(kKeySparkMechs)))
                 ++spark_mech_os[net_os][tok];
             // Engine-level cumulative counters (absent == 0).
@@ -2755,6 +4100,124 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
                 break; // garbage discriminator — page on neither
             }
         }
+
+        // #2240: Guardian detection backend (legacy/spark/spark_failed/unwired). A categorical
+        // partition by net_os. EMPTY (absent key or present-empty value) is NotReported: skipped,
+        // not rejected, and never read as `legacy` (guardian_backend_fleet_tags.hpp). A non-empty
+        // value outside the closed table is REJECTED: counted once, in no bucket. CLOCK: this
+        // read, like the staleness prune above, keys off last_seen because the tag rides every
+        // beat today; a status-beat split (H4a) must move it (see the header's CLOCK paragraph).
+        if (const std::string_view backend_raw = get_view(kKeyGuardianBackend);
+            !backend_raw.empty()) {
+            if (const auto idx = parse_guardian_backend_token(backend_raw)) {
+                ++guardian_backend_os[net_os][*idx];
+                ++gb_reporting;
+            } else {
+                ++gb_tag_rejected;
+            }
+        }
+
+        // #7658: the Spark runtime catch-counter fault trio, a count of agents per os. The bucket
+        // is touched for EVERY agent so `_reporting`/`_tag_rejected` publish (0 included) for each
+        // os the sweep saw. An agent is MEASURED only if its presence tag (row
+        // kGuardianSparkFaultPresenceIndex) parsed AND every sibling tag is present: the agent
+        // writes the presence tag LAST, so a set without it, or a presence tag without a sibling,
+        // is a half-written or forged set. That is counted once in `rejected`, is NOT in
+        // `reporting`, and is in no count (never a clean 0 for a counter nobody sent). A fully
+        // absent trio is skipped (a legacy-path or pre-export agent). A measured agent whose
+        // sibling VALUE is refused is rejected once and still in `reporting`; its valid rows count
+        // and the refused row does not, never clamped. A count therefore never exceeds
+        // `reporting`. In-place reads under the existing mu_ pass: no copy, no new lock, no
+        // allocation per agent after the first agent of an os.
+        {
+            auto& bucket = gsf_os[net_os];
+            bool value_rejected = false;
+            bool presence_valid = false;
+            std::size_t present = 0;
+            std::array<bool, kNGuardianSparkFaultMetrics> counted{};
+            for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i) {
+                const auto it = snap.status_tags.find(gsf_keys[i]);
+                if (it == snap.status_tags.end())
+                    continue;
+                ++present;
+                switch (classify_guardian_spark_fault_value(it->second)) {
+                case GuardianSparkFaultVerdict::kRejected:
+                    value_rejected = true;
+                    break;
+                case GuardianSparkFaultVerdict::kCounted:
+                    counted[i] = true;
+                    if (i == kGuardianSparkFaultPresenceIndex)
+                        presence_valid = true;
+                    break;
+                case GuardianSparkFaultVerdict::kNotCounted:
+                    if (i == kGuardianSparkFaultPresenceIndex)
+                        presence_valid = true;
+                    break;
+                }
+            }
+            const bool measured = presence_valid && present == kNGuardianSparkFaultMetrics;
+            if (value_rejected || (present > 0 && !measured))
+                ++bucket.rejected;
+            if (measured) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
+        // #7658: the File verification set, a count of agents per os. The bucket is touched for
+        // EVERY agent so `_reporting`/`_tag_rejected` publish (0 included) for each os the sweep
+        // saw. Measured only if the presence row (a 0/1 witness the agent writes LAST) is valid AND
+        // all six tags are present; a partial set or a refused value is counted once in `rejected`
+        // and a partial set is in no count. A measured agent with a refused sibling value is in
+        // `reporting` AND `rejected`; its valid rows count and a count never exceeds `reporting`.
+        // A fully absent set is skipped (every released agent today). Six in-place lookups under
+        // the existing mu_ pass: no copy, no new lock.
+        {
+            auto& bucket = sfv_os[net_os];
+            SparkCountSetTally tally;
+            std::array<bool, kNSparkFileVerifyRows> counted{};
+            tally_spark_count_rows(snap.status_tags, sfv_keys, kSparkFileVerifyPresenceIndex, tally,
+                                   counted);
+            if (tally.rejected(kNSparkFileVerifyRows))
+                ++bucket.rejected;
+            if (tally.measured(kNSparkFileVerifyRows)) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNSparkFileVerifyRows; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
+        // #10159: the fix path set, read the same way as the File verification set above.
+        {
+            auto& bucket = gfix_os[net_os];
+            SparkCountSetTally tally;
+            std::array<bool, kNGuardianSparkFixRows> counted{};
+            tally_spark_count_rows(snap.status_tags, gfix_keys, kGuardianSparkFixPresenceIndex,
+                                   tally, counted);
+            if (tally.rejected(kNGuardianSparkFixRows))
+                ++bucket.rejected;
+            if (tally.measured(kNGuardianSparkFixRows)) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNGuardianSparkFixRows; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
+        // #7658 PR 3: the Registry verification set, a count of agents per os plus a fleet MAX.
+        // The bucket is touched for EVERY agent so `_reporting`/`_tag_rejected` publish (0
+        // included) for each os the sweep saw. Measured only if the presence row (a 0/1 witness
+        // the agent writes LAST) is valid AND all eight tags are present; a partial set or a
+        // refused value (the lane value above 16 included) is counted once in `rejected`, and a
+        // partial set is in no count and no MAX. A measured agent with a refused sibling is in
+        // `reporting` AND `rejected`; its valid count rows count, its refused MAX value is unused.
+        // A fully absent set is skipped (every released agent today). Eight in-place lookups
+        // under the existing mu_ pass: no copy, no new lock.
+        accumulate_spark_count_max_set(snap.status_tags, srv_keys, kSparkRegistryVerifyPresenceIndex,
+                                       srv_max_keys, kSparkRegistryVerifyMaxRows, srv_os[net_os]);
 
         // Guardian durable lifecycle-journal telemetry (#2298 gate 3). Unconditional -
         // unlike spark there is no posture/denominator tag to gate on: the writer is
@@ -2820,10 +4283,17 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             const auto raw = get_view(gh_keys[i]);
             if (raw.empty())
                 continue;
-            if (auto v = parse_guardian_health_count(raw)) {
-                gh_sum[i] += *v;
+            // #7658: the two cumulative VOLUME rows have their own bound (2^53 - 1, a saturating
+            // sum) and, like the age rows below, DELIBERATELY do not feed health_reported_any: an
+            // agent reporting only routine volume is not "an agent with a health counter". Every
+            // other row keeps the 1e9 ceiling and the plain sum, unchanged.
+            const bool volume = is_guardian_health_volume_row(i);
+            if (auto v = volume ? parse_guardian_health_volume_count(raw)
+                                : parse_guardian_health_count(raw)) {
+                gh_sum[i] = volume ? add_guardian_health_volume(gh_sum[i], *v) : gh_sum[i] + *v;
                 gh_reported[i] = true;
-                health_reported_any = true;
+                if (!volume)
+                    health_reported_any = true;
             } else {
                 ++gh_tag_rejected;
             }
@@ -2885,6 +4355,23 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         }
         if (io_ceiling_reported_any)
             ++gioc_reporting;
+
+        // #5605, #8019, #5718: the five baseline-persistence rows. An empty view is "this agent did not
+        // report" (dormant, or a sparse tag at 0), never a rejection. Reporting keys on row 0
+        // ONLY.
+        for (std::size_t i = 0; i < kNGuardianBaselineMetrics; ++i) {
+            const auto raw = get_view(gbp_keys[i]);
+            if (raw.empty())
+                continue;
+            if (auto v = parse_guardian_baseline_count(raw)) {
+                gbp_sum[i] += *v;
+                gbp_reported[i] = true;
+                if (i == kGuardianBaselineUnpersistedIndex)
+                    ++gbp_reporting;
+            } else {
+                ++gbp_tag_rejected;
+            }
+        }
     }
 
     // OTA signature refusals (#416/#3807). Counts AGENTS currently reporting a
@@ -2896,33 +4383,51 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     // without this the refusal is invisible outside a per-endpoint log.
     metrics.gauge("yuzu_fleet_ota_signature_refusing_agents")
         .set(static_cast<double>(ota_signature_refusing));
-    // #1567: agents reporting a quarantined tar.db (cumulative per agent since
+    // #1567: agents reporting a quarantined echo.db (cumulative per agent since
     // install; a RISING value is the signal), and per-plugin init failures
-    // (absent-not-zero). Fleet-wide label cap: the first 64 plugin names in
-    // lexicographic order, the remainder summed under plugin="other".
-    metrics.gauge("yuzu_fleet_tar_db_corruption_agents")
-        .set(static_cast<double>(tar_db_corruption_agents));
+    // (absent-not-zero). The plugin label is bounded by the server's catalogue; every
+    // other well-formed name is summed under plugin="unknown" (see the block below).
+    metrics.gauge("yuzu_fleet_echo_db_corruption_agents")
+        .set(static_cast<double>(echo_db_corruption_agents));
+    // Fixed label set, published every sweep including 0 (no clear needed).
+    for (std::size_t i = 0; i < kEchoStorageOfflineReasons.size(); ++i)
+        metrics.gauge("yuzu_fleet_echo_storage_offline",
+                      {{"reason", std::string{kEchoStorageOfflineReasons[i]}}})
+            .set(static_cast<double>(echo_storage_offline[i]));
     // #5332: published every sweep, 0 included (a server-owned count over the reporting
-    // population, like yuzu_fleet_tar_db_corruption_agents above), so the fixed label set
+    // population, like yuzu_fleet_echo_db_corruption_agents above), so the fixed label set
     // needs no clear_gauge_family.
     metrics.gauge("yuzu_fleet_inventory_sync_skipping", {{"source", "installed_software"}})
         .set(static_cast<double>(sync_skipping));
+    // #3663: agent command-dedup store. The agent COUNTS and the two meta-gauges are
+    // server-owned counts over the reporting population, published every sweep, 0 included
+    // (no clear needed). Only the capacity MAX is absent-not-zero: cleared at the top, set
+    // only when at least one agent reported a value that passed the parse.
+    for (std::size_t i = 0; i < kNDedupAgentCountMetrics; ++i)
+        metrics.gauge(kDedupAgentCountMetrics[i].gauge)
+            .set(static_cast<double>(dedup_agent_counts[i]));
+    metrics.gauge(kDedupReportingGauge).set(static_cast<double>(dedup_reporting));
+    metrics.gauge(kDedupTagRejectedGauge).set(static_cast<double>(dedup_tag_rejected));
+    if (dedup_rows_reported)
+        metrics.gauge(kDedupRowsMaxGauge).set(static_cast<double>(dedup_rows_max));
     {
-        constexpr std::size_t kMaxPluginLabels = 64;
-        std::size_t n = 0;
-        int64_t other = 0;
-        for (const auto& [plugin, count] : plugin_init_failed) {
-            if (n < kMaxPluginLabels) {
-                metrics.gauge("yuzu_fleet_plugin_init_failed", {{"plugin", plugin}})
-                    .set(static_cast<double>(count));
-                ++n;
-            } else {
-                other += count;
-            }
-        }
-        if (other > 0)
-            metrics.gauge("yuzu_fleet_plugin_init_failed", {{"plugin", "other"}})
-                .set(static_cast<double>(other));
+        // Every label is a name the SERVER knows (the catalogue, about 73 names), so the label
+        // set is bounded without a cap an agent could fill to displace a real plugin. Names the
+        // catalogue does not know are summed under "unknown", never "other", so a real plugin
+        // named "other" is never overwritten.
+        for (const auto& [plugin, count] : plugin_init_failed)
+            metrics.gauge("yuzu_fleet_plugin_init_failed", {{"plugin", plugin}})
+                .set(static_cast<double>(count));
+        if (plugin_init_unknown > 0)
+            metrics.gauge("yuzu_fleet_plugin_init_failed", {{"plugin", kUnknownPluginLabel}})
+                .set(static_cast<double>(plugin_init_unknown));
+        // Fixed label set, published every sweep including 0 (no clear needed).
+        metrics.gauge(kPluginInitFailedRejectedGauge, {{"reason", kRejectUnknownPlugin}})
+            .set(static_cast<double>(plugin_reject_unknown));
+        metrics.gauge(kPluginInitFailedRejectedGauge, {{"reason", kRejectMalformed}})
+            .set(static_cast<double>(plugin_reject_malformed));
+        metrics.gauge(kPluginInitFailedRejectedGauge, {{"reason", kRejectOverCap}})
+            .set(static_cast<double>(plugin_reject_over_cap));
     }
     metrics.gauge("yuzu_fleet_agents_healthy").set(static_cast<double>(healthy_count));
     metrics.gauge("yuzu_fleet_agents_dex_observer_disarmed")
@@ -3078,6 +4583,14 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     metrics.gauge(kGuardianIoCeilingReportingGauge).set(static_cast<double>(gioc_reporting));
     metrics.gauge(kGuardianIoCeilingTagRejectedGauge)
         .set(static_cast<double>(gioc_tag_rejected));
+    // #5605, #8019, #5718: the five baseline-persistence rows. The five SUM gauges
+    // are absent-when-unreported; the two meta gauges publish every sweep including 0.
+    for (std::size_t i = 0; i < kNGuardianBaselineMetrics; ++i)
+        if (gbp_reported[i])
+            metrics.gauge(kGuardianBaselineMetrics[i].gauge).set(gbp_sum[i]);
+    metrics.gauge(kGuardianBaselineReportingGauge).set(static_cast<double>(gbp_reporting));
+    metrics.gauge(kGuardianBaselineTagRejectedGauge)
+        .set(static_cast<double>(gbp_tag_rejected));
 
     // Guardian M1 health-stream rollup (#2298 gate 3, item 6d). Same absent-not-zero
     // rule as the journal family: cleared at the top, so a signal nobody reported this
@@ -3092,6 +4605,74 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     metrics.gauge(kGuardianHealthReportingGauge).set(static_cast<double>(gh_reporting));
     metrics.gauge(kGuardianHealthTagRejectedGauge)
         .set(static_cast<double>(gh_tag_rejected));
+
+    // #2240: one series per (os, backend) that has at least one agent; a pair nobody is in stays
+    // ABSENT (the > 0 guard), never a pre-seeded 0. Label values come from the closed token
+    // table and the normalize_os allowlist, never from agent bytes. The meta gauges publish
+    // every sweep including 0.
+    for (const auto& [os, counts] : guardian_backend_os)
+        for (std::size_t i = 0; i < kNGuardianBackendTokens; ++i)
+            if (counts[i] > 0)
+                metrics
+                    .gauge(kGuardianBackendGauge,
+                           {{kGuardianBackendLabelOs, os},
+                            {kGuardianBackendLabelBackend, kGuardianBackendTokens[i]}})
+                    .set(static_cast<double>(counts[i]));
+    metrics.gauge(kGuardianBackendReportingGauge).set(static_cast<double>(gb_reporting));
+    metrics.gauge(kGuardianBackendTagRejectedGauge).set(static_cast<double>(gb_tag_rejected));
+
+    // #7658: the Spark runtime catch-counter fault trio. The whole family (all five gauges carry
+    // `os`) is cleared HERE, immediately before the republish, rather than at the top of the pass:
+    // an os no agent reported this sweep leaves no stale series, and the window in which a
+    // concurrent scrape sees the family absent shrinks from the whole sweep to the lock
+    // acquisitions below. `_reporting{os}` and `_tag_rejected{os}` publish for every os the sweep
+    // saw, INCLUDING 0; a count publishes (including 0) only for an os whose `_reporting` is above
+    // 0, so an os with no measured agent has NO count series (not measured), never a fabricated
+    // clean 0. Label values are the normalize_os allowlist, never agent bytes.
+    for (const auto& m : kGuardianSparkFaultMetrics)
+        metrics.clear_gauge_family(m.gauge);
+    metrics.clear_gauge_family(kGuardianSparkFaultReportingGauge);
+    metrics.clear_gauge_family(kGuardianSparkFaultTagRejectedGauge);
+    for (const auto& [os, bucket] : gsf_os) {
+        metrics.gauge(kGuardianSparkFaultReportingGauge, {{kGuardianSparkFaultLabelOs, os}})
+            .set(static_cast<double>(bucket.reporting));
+        metrics.gauge(kGuardianSparkFaultTagRejectedGauge, {{kGuardianSparkFaultLabelOs, os}})
+            .set(static_cast<double>(bucket.rejected));
+        if (bucket.reporting > 0)
+            for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i)
+                metrics
+                    .gauge(kGuardianSparkFaultMetrics[i].gauge, {{kGuardianSparkFaultLabelOs, os}})
+                    .set(static_cast<double>(bucket.counts[i]));
+    }
+
+    // #7658: the File verification set, published from the SAME table the HELP is registered from.
+    // The whole family (six counts and both meta gauges) is cleared and republished by one call,
+    // from this sweep's buckets only (NOT scrape-atomic: see the publisher's note, which sets
+    // `_reporting` last). An os with a fresh agent publishes both meta gauges (0 included), its
+    // counts exist only while its `_reporting` is above 0, and when the last fresh agent of an os
+    // ages out every series for that os disappears at the next sweep.
+    publish_spark_count_set(metrics, kSparkFileVerifyRows, kSparkFileVerifyReportingGauge,
+                            kSparkFileVerifyTagRejectedGauge, sfv_os);
+    // #10159: the Spark fix path set, the same publisher.
+    publish_spark_count_set(metrics, kGuardianSparkFixRows, kGuardianSparkFixReportingGauge,
+                            kGuardianSparkFixTagRejectedGauge, gfix_os);
+
+    // #7658 PR 3: the Registry verification set, published from the SAME tables the HELP is
+    // registered from, by ONE ordered call (`_reporting` cleared first and set last, the seven
+    // counts and the MAX family between). The MAX gauge exists only for an os whose `_reporting`
+    // is above 0 and that saw a valid value: never a fabricated 0. Not scrape-atomic (see the
+    // publisher's note).
+    publish_spark_count_max_set(metrics, kSparkRegistryVerifyRows, kSparkRegistryVerifyMaxRows,
+                                kSparkRegistryVerifyReportingGauge,
+                                kSparkRegistryVerifyTagRejectedGauge, srv_os);
+
+    // #7658: reached only when every step above completed (a throw leaves the previous value). A
+    // sweep that throws part-way leaves the families above half-published, which is why this
+    // timestamp, and not a gauge's own presence, is the signal that the rollup is current.
+    metrics.gauge(kHealthSweepLastSuccessGauge)
+        .set(static_cast<double>(std::chrono::duration_cast<std::chrono::seconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count()));
 }
 
 void AgentHealthStore::recompute_perf_os_gauges(

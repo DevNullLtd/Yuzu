@@ -78,13 +78,20 @@
 ///    `get_members()` caller is render-only / deny-or-benign (dashboard
 ///    fragments, the "drifted from deployed" diff) and keeps the plain
 ///    empty-on-degrade container (ADR-0038 "deferred widening" class).
-///  - Every other read (`list_baselines`/`get_assignment`/`baselines_containing_rule`/
-///    counts) stays plain container/size_t, empty-on-degrade — dashboard
-///    display only, never an enforce/target decision.
+///  - **`list_baselines_checked()` / `get_assignment_checked()` /
+///    `member_count_checked()`** are degrade-distinguishable twins of the plain
+///    reads for the public baseline list/detail reads (REST/MCP), where a
+///    degrade must surface as a 503 and never as "no baselines" / "no groups" /
+///    "0 members". The plain methods delegate to them and keep their
+///    empty-on-degrade contract for the dashboard.
+///  - Every other read (`baselines_containing_rule`/`baseline_count`) stays
+///    plain container/size_t, empty-on-degrade (dashboard display only),
+///    never an enforce/target decision.
 
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -169,6 +176,11 @@ public:
     std::optional<Baseline> get_baseline_by_name(const std::string& name,
                                                  bool* store_ok = nullptr) const;
     std::vector<Baseline> list_baselines() const;
+    /// Degrade-distinguishable twin of list_baselines(): `std::unexpected` on a store-not-open /
+    /// lease-timeout / query-error degrade, never an empty vector that reads as "no baselines".
+    /// Backs the public baseline list read (REST/MCP/dashboard), where a degrade must be a 503.
+    /// list_baselines() delegates here and keeps its empty-on-degrade contract.
+    std::expected<std::vector<Baseline>, std::string> list_baselines_checked() const;
     // Updates the mutable scalar fields (name, description, lifecycle,
     // deployed_snapshot, deployed_by/at, updated_by) of an existing Baseline.
     // Members + assignment are managed by their own methods. Unknown id is a
@@ -177,6 +189,27 @@ public:
     // Deletes the Baseline and (via ON DELETE CASCADE) its member + assignment
     // rows. Unknown id is a non-conflict error.
     std::expected<void, std::string> delete_baseline(const std::string& baseline_id);
+
+    /// Post-mutation hook (#5513). Called by update_baseline, delete_baseline and a deployed
+    /// create_baseline after the change COMMITTED and the pool lease was released: a deploy
+    /// writes the new `deployed_snapshot`, a delete tears the Baseline down, and either changes
+    /// the deployed member set the heartbeat reconcile pushes. The hook exists so a reconcile
+    /// that is already running can be told BEFORE the caller's own policy-generation bump (a
+    /// separate lease, up to its write timeout) and fan-out run. It fires on every committed
+    /// update, including edits that leave the deployed set unchanged (a rename, a draft edit):
+    /// the store does not read the old row, and an extra invalidation only costs a reload.
+    /// Contract: called on the MUTATING thread with no pool lease held; must be cheap and
+    /// non-blocking; an exception is caught and logged, never propagated (the mutation is
+    /// already durable); may be empty (the default). Set once during single-threaded wiring,
+    /// before the store is shared; it is not synchronised against concurrent mutation.
+    /// set_members and set_assignment do not fire it: neither touches the deployed snapshot.
+    /// create_baseline fires it ONLY when the baseline it commits is created deployed (it
+    /// accepts any lifecycle, but every production caller, the Guardian route
+    /// create_baseline_from_form, creates a draft, and a draft is not part of the deployed
+    /// set, so a draft create stays silent). The writer sweep in
+    /// tests/test_guardian_reconcile_wiring_lexical.py keeps every writer of the baselines
+    /// table honest.
+    void set_on_baseline_mutation(std::function<void()> hook);
 
     // ── Member Guards (M:N) ────────────────────────────────────────────────
     // Replace the ENTIRE member set in one transaction (the create/edit form
@@ -217,6 +250,11 @@ public:
                    const std::vector<BaselineGroupAssignment>& groups);
     // The Baseline's assignment, sorted (include before exclude, then group_id).
     std::vector<BaselineGroupAssignment> get_assignment(const std::string& baseline_id) const;
+    /// Degrade-distinguishable twin of get_assignment(): `std::unexpected` on a degrade, never an
+    /// empty assignment that reads as "no groups assigned". get_assignment() delegates here and
+    /// keeps its empty-on-degrade contract.
+    std::expected<std::vector<BaselineGroupAssignment>, std::string>
+    get_assignment_checked(const std::string& baseline_id) const;
     // Cross-store cleanup hook for management-group deletion (different schema).
     // Returns the number of assignment rows removed.
     std::size_t remove_group_everywhere(const std::string& group_id);
@@ -255,12 +293,21 @@ public:
 
     // ── Counting (metrics / UI) ─────────────────────────────────────────────
     std::size_t baseline_count() const;
+    /// Number of Baselines in the `deployed` lifecycle. Type-distinguishable: an error string on
+    /// a store that is not open, a pool timeout or a failed query, never 0 (a degraded read
+    /// would otherwise report "no Baseline is deployed").
+    std::expected<std::size_t, std::string> deployed_baseline_count_checked() const;
     std::size_t member_count(const std::string& baseline_id) const;
+    /// Degrade-distinguishable twin of member_count(): `std::unexpected` on a degrade, never 0.
+    /// member_count() delegates here and keeps its zero-on-degrade contract.
+    std::expected<std::size_t, std::string> member_count_checked(const std::string& baseline_id) const;
 
 private:
     pg::PgPool& pool_;
     bool open_{false};
+    std::function<void()> on_baseline_mutation_; // see set_on_baseline_mutation()
 
+    void notify_baseline_mutation() noexcept;
     std::string generate_id() const;
 };
 

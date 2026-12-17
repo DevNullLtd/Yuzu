@@ -1,5 +1,18 @@
 ---
-status: proposed
+status: accepted
+status-note: >-
+  Status reconciled 2026-11-14 against dev @ 2c49b4ea0: this ADR's own `effective` clause binds
+  it on merge as direction, and it is merged. Implementation is partial: the server-side
+  enablement store (`server/core/src/enablement_store.{hpp,cpp}`, `enablement_state_core.hpp`,
+  ADR-3005 schema v3) is built and opened at boot; enforcement on the endpoint is not delivered.
+  Recorded exception (PR #6360, authored and merged by @Doomgoose, approved by @FortitudeEtc
+  (2026-10-23); its body records the ruling as an owner ruling without naming the owner): every
+  Echo capture source, DNS and ARP included, was made on by default on every OS where it is
+  supported, and upgraded agents were moved to on (Echo schema v8), including the eight
+  formerly opt-in sources an operator had switched off before the upgrade (every stored `false`,
+  seeded by default or written by an operator). The other new defaults are not delivered: the four
+  plugins seeded off at server start (`server.cpp` `seed_kill_switch_default_off`) stay off.
+  Kept accepted with this exception recorded by @Tr3kkR (Nathan Dornbrook), 2026-11-14.
 date: 2026-10-06
 owner: "@Doomgoose (Alex Young)"
 deciders: >-
@@ -10,8 +23,8 @@ effective: >-
   Binding on merge as the direction for every change to how agent capabilities are shipped,
   enabled and disabled. Nothing in the product changes on merge: the existing kill switch,
   capture-source flags and default-off seeds stay as they are until the work that replaces them
-  lands, and that work is sequenced in a separate roadmap. The new defaults are not delivered
-  ahead of enforcement on the endpoint, the deployment-time choice and carry-over (D2).
+  lands, and that work is sequenced in a separate roadmap. A unit ships on by default when its
+  plugin ships; no other release condition gates a default (D2).
 scope: >-
   agent and server — what an installation contains, the default state of every plugin, action,
   capture source and other unit that runs by itself, and how a customer switches them off for an
@@ -21,14 +34,13 @@ builds-on: >-
   ADR-0021 (Spark), the Guardian rule distribution design, the scope language
 amends: >-
   ADR-3005 (the kill switch becomes one layer of this model). Supersedes the default-state parts
-  of ADR-0015 Amendment 1 and of ADR-0020 (which capture sources ship off). Amends ADR-0016
+  of ADR-3016 Amendment 1 and of ADR-3017 (which capture sources ship off). Amends ADR-0016
   (the start-up flag stops being the collection toggle) and ADR-0021 Decision 11 with the Spark
   rollback ruling (the start-up flag stops being the only rollback lever). Departs from the
-  2026-09-04 ruling in two ways: a default-on change no longer applies at upgrade (D9), and the
-  look-back control, to which that ruling moved the opt-in reasoning, runs by default for
-  the sources that ship off today (D3).
-related: ["3005-plugin-config-store", "0015-tar-arp-dns-capture-sources", "0020-tar-netqual-windows-retrospective", "0016-agent-daily-sync-framework", "0021-spark-reflex-architecture"]
-context-refs: ["#5294", "#5355", "#5371", "#5372", "#5373", "#5374", "#5375", "#4867", "#4915", "#4975", "#5057", "docs/yuzu-guardian-design-v1.1.md", "docs/asset-tagging-guide.md", "docs/tar-implementer.md"]
+  2026-09-04 ruling: the look-back control, to which that ruling moved the opt-in reasoning,
+  runs by default for the sources that ship off today (D3).
+related: ["3005-plugin-config-store", "3016-echo-arp-dns-capture-sources", "3017-echo-netqual-windows-retrospective", "0016-agent-daily-sync-framework", "0021-spark-reflex-architecture"]
+context-refs: ["#5294", "#5355", "#5371", "#5372", "#5373", "#5374", "#5375", "#4867", "#4915", "#4975", "#5057", "docs/yuzu-guardian-design-v1.1.md", "docs/asset-tagging-guide.md", "docs/echo-implementer.md"]
 ---
 
 # 3006 — Plugin management: what ships, and how it is switched off
@@ -36,7 +48,12 @@ context-refs: ["#5294", "#5355", "#5371", "#5372", "#5373", "#5374", "#5375", "#
 ## Summary
 
 This ADR sets a direction. It is not current behaviour: nothing described here is in the product
-until the retrofit it calls for lands (see `effective` above, and D2).
+until the retrofit it calls for lands (see `effective` above, and D2). (2026-11-14: the server-side
+enablement store has landed and endpoint enforcement has not. One default shipped early by a ruling
+recorded as an owner ruling: every Echo capture source is on by default (PR #6360, authored and
+merged by @Doomgoose, approved by @FortitudeEtc (2026-10-23); its body records the ruling as an
+owner ruling without naming the owner). The other defaults are unchanged. Kept accepted with this
+exception recorded by @Tr3kkR (Nathan Dornbrook), 2026-11-14. See `status-note`.)
 
 Yuzu will ship with everything in the box and everything switched on. Every plugin will be
 installed on every endpoint, and every capture source and every other unit that runs by itself
@@ -66,7 +83,7 @@ permission and audit trail:
 - **A server-side kill switch** (ADR-3005) keyed by plugin, action and, since #5355, operating
   system. It is checked when a command is dispatched. A missing entry means on. It has no way
   to target a group, a tag or any other subset of endpoints.
-- **Per-agent capture-source flags** for the activity recorder (TAR). Each agent keeps its own
+- **Per-agent capture-source flags** for the activity recorder (Echo). Each agent keeps its own
   flags, and the only way to change them is to send that agent an instruction.
 - **Three agent start-up flags** that switch off, all-or-nothing, the daily inventory sync, the
   DEX signals and the Spark engine. They are set when the agent is deployed.
@@ -84,7 +101,7 @@ Four facts about this arrangement drive the decision.
    endpoint should be collecting. An instruction sent today does not reach an endpoint that is
    offline, or one that enrols tomorrow. Nothing reconciles.
 3. **Defaults are inconsistent.** Three plugins that read forensic data are seeded off
-   on every server. Eight of the recorder's sixteen capture sources ship off (ADR-0015, ADR-0020)
+   on every server. Eight of the recorder's sixteen capture sources ship off (ADR-3016, ADR-3017)
    and eight ship on, three of them by a ruling on 2026-09-04 that pointed towards default-on.
    One Forensics-class plugin already ships on. A customer cannot learn the rule, because there
    is not one.
@@ -126,24 +143,23 @@ practice is accepted; existing behaviour is retrofitted to match.
 - **Shipped default** — the state a unit has when nobody has made a choice. It is on.
 - **Off-rule** — a customer's statement that named units are off for the endpoints a selector
   matches. There is no on-rule.
-- **Provenance** — where an off-rule came from: written by an operator, carried over from an
-  earlier release, or carried from an install.
+- **Provenance** — where an off-rule came from: written by an operator, or carried from an
+  install.
 - **Selector** — an expression in the scope language that picks endpoints.
 - **Attribute provider** — a registered source of one kind of fact about an endpoint that a
   selector can test, together with how fresh that fact is.
 - **Undetermined** — a selector cannot be evaluated for an endpoint because a fact it needs is
   not known yet.
 - **Starting state** — what an agent treats as off from its first second, given to it at
-  install or enrolment as a named preset or a list; for an agent upgraded from before this
-  model, its existing flags.
+  install or enrolment as a named preset or a list.
 - **Desired state** — the set of units the server has resolved as off for one endpoint, with a
   version.
 - **Effective state** — what the agent is actually enforcing, with the version it reports.
 - **Pending** — the server's desired state is newer than the agent's effective state.
 - **Not installed** — the unit's code is not on the endpoint. Different from off.
 - **Not applicable** — the unit does not exist for that operating system.
-- **Off by starting state** — off because the install carried it, or because an upgraded agent's
-  existing flags say so, before the server has adopted it as a rule (D8, D9).
+- **Off by starting state** — off because the install carried it, before the server has adopted it
+  as a rule (D8).
 - **Not covered** — a unit that the state an agent holds does not cover, which the agent keeps
   off until a state that covers it arrives (D10).
 - **Usage class** — the capture sources and daily-sync sources that record what users do on the
@@ -199,11 +215,9 @@ runs an action — permission, approval where an action requires it, the single-
 forensic reads, and audit — are untouched by this ADR. Enablement is not an access control and
 must never be argued as one.
 
-The new defaults are delivered only together with what makes them safe: enforcement on the
-endpoint (D6, D7), the choice at deployment (D8) and carry-over for existing installations
-(D9). No release ships a default of on ahead of any of them. Until enforcement, the choice at
-deployment and carry-over are all delivered, the defaults, invariants and rulings in force
-today govern every unit, including one added in the interim.
+A unit is on by default from the release that ships its plugin. No other release condition
+gates a default: not enforcement on the endpoint (D6, D7) and not the choice at deployment (D8).
+Those layers apply to a unit that is on once they are present.
 
 *Rejected:* keeping some categories off inside an otherwise-on product. It is a defensible
 position, but it leaves the customer to discover which things are in which category, and it is
@@ -232,7 +246,7 @@ actions) and requirements (one unit needs another).
 - A rule is refused at authoring if it would switch off a unit that supplies a fact read by a
   rule that switches that unit off. The catalogue records which unit supplies each provider's
   facts, so this is checked when the rule is written, through containment, requirements and
-  other rules alike. Rules adopted from an install or carried over are not refused; they are
+  other rules alike. Rules adopted from an install are not refused; they are
   shown with the latching they cause. A supplier that is off, absent or lost leaves its facts
   stale (D5), shown with their age.
 - Protective actions are not units. The product's containment gate already names the actions
@@ -248,8 +262,7 @@ actions) and requirements (one unit needs another).
   unit is off, and where the plugin that owns the store is not installed the agent itself
   carries them out (D7).
 
-The existing start-up flags (inventory, DEX, Spark) become one-time starting-state inputs, and so
-do the capture flags each agent already holds (D9). They seed the endpoint's starting state, the
+The existing start-up flags (inventory, DEX, Spark) become one-time starting-state inputs. They seed the endpoint's starting state, the
 server adopts them as off-rules with their own provenance (D8), and from then on they are not an
 independent veto: removing the off-rule switches the unit on, and a flag still present at restart
 supplies only the starting state of an agent that has never received state (D14).
@@ -420,22 +433,7 @@ shortly after", never "did not run"); holding all collection back until first co
 by default for an endpoint that cannot reach the server); and a permanent local override on the
 endpoint (two authorities, and no central answer).
 
-### D9 — An upgrade changes nothing that already exists
-
-Upgrading an existing installation — to the release that introduces this model and to every
-later one — does not change what any existing unit does on any existing endpoint. Whatever is
-off at the moment of upgrade — because it shipped off, or because an operator turned it off —
-stays off, as off-rules the customer owns and can see, marked as carried over. Whatever was on
-stays on. New installations get the shipped default. A unit that a release adds, or whose
-collection a release widens, is not a change to an existing unit; it is governed by D10.
-
-Carry-over is of each endpoint's actual state, not of the shipped defaults. The server does not
-hold the state of capture sources that operators have set on individual agents, so it is taken
-from the agent itself: on its first run as an agent that enforces state, the agent's existing
-flags are its starting state, and the server adopts them through the path D8 describes. If the
-agent cannot read its existing flags, that is lost state (D14), never an empty set of flags.
-Until an endpoint has been carried over it is left exactly as it was, and the server shows how
-many of the endpoints it has seen recently have not yet been carried over.
+### D9 — An endpoint never collects more than the more restrictive of the two views
 
 An endpoint is identified by its agent identifier: the one pinned at install if there is one,
 otherwise the one generated at first run. The agent record is the agent's local database of
@@ -462,9 +460,6 @@ the server's enrolment record says the identifier has held; neither is trusted a
   state. An enrolment record that the server cannot read means the server cannot classify an
   endpoint: it switches nothing on for it, and the endpoint keeps the state it holds, until the
   record can be read.
-- The flags an upgraded agent holds are its starting state. If they cannot be read the endpoint
-  has lost state, and if the only record of what the customer switched off was on that agent,
-  the endpoint stays quiet until an operator sets its state, and the server lists it.
 
 How a regression is told from a few returning endpoints, what the enrolment record must hold,
 how two endpoints that present one identifier are told apart, and how an identifier is retired
@@ -475,21 +470,9 @@ as D11 requires. This ADR adds no authentication: an identifier is a claim until
 says otherwise, and what a forged one can do is limited to adding off-rules for that
 identifier. Rules adopted from an install are bound to the identifier that presented them.
 
-Enablement state written by a newer version is tolerated by an older one. What stops an older
-server replica undoing a newer one's switch-off is the agent, not the replica: the agent never
-adopts a state older than the one it holds. States are ordered so that a restore or rebuild of the
-server's store can never be mistaken for newer, and so that a state issued after an operator has
-resolved a regression (D14) is newer than every state issued before it. Going back to the previous
-mechanism stays possible until carry-over has completed. Going back writes each endpoint's adopted
-switch-offs back as its own flags and makes those flags authoritative again for agents that hold
-adopted state, so nothing switched off is lost.
-
-This departs from the 2026-09-04 ruling, under which a move to default-on applied at upgrade.
-The reason is the same one behind D8: collection must not begin on a customer's endpoints
-because of something we did.
-
-*Rejected:* switching the shipped-off units on at upgrade; and holding the upgrade until an
-administrator answers a prompt.
+The agent never adopts a state older than the one it holds. States are ordered so that a restore
+or rebuild of the server's store can never be mistaken for newer, and so that a state issued
+after an operator has resolved a regression (D14) is newer than every state issued before it.
 
 ### D10 — New capabilities follow the customer's setting
 
@@ -502,8 +485,7 @@ Every release states what it adds.
 This is the one way an upgrade can start something, and only for a customer who has left the
 setting on and been told what the release adds. The first release in which the setting exists
 is the exception: until then no customer has been able to set it, so what that release adds to
-an existing installation arrives awaiting decision, and before it no release adds a unit that
-runs by default (D2).
+an existing installation arrives awaiting decision.
 
 - Switching the setting from off to on never switches on a unit that is awaiting decision; each
   stays held until it is accepted.
@@ -513,9 +495,7 @@ runs by default (D2).
   that state covers it, and holds any other until a state that covers it arrives, so a unit
   newer than the server that resolved the state is never on by omission. Before it holds any
   state, a newly installed agent runs the shipped defaults of its catalogue, or its starting
-  state. An agent upgraded from before this model runs only the units that were in its
-  catalogue before the upgrade, with its existing flags as its starting state, and holds any
-  unit the release adds until state covers it.
+  state.
 
 *Rejected:* additions always on (every upgrade could widen collection with no customer
 action); and plugins on but new capture sources off (two defaults to explain again).
@@ -534,8 +514,7 @@ and to, when, the reason the operator gave, and a reference to what the preview 
 is kept as long as the audit trail. The number of endpoints the change resolved to follows as a
 linked system record from the process that resolves it (D15), with an outcome of pending,
 complete, failed or superseded, so that resolution never has to happen inside the operator's
-request. Changes that no operator made — carry-over, a return to the previous mechanism,
-adoption of an install's starting state, additions, a change that follows an attribute (D12),
+request. Changes that no operator made — adoption of an install's starting state, additions, a change that follows an attribute (D12),
 lost state, a regression declared or resolved — are recorded with the system as the actor and
 a link to the event that caused them. If one of those cannot be audited, it resolves toward
 less collection and never silently toward more. The history of rules, of attribute-driven
@@ -606,8 +585,7 @@ action came to read as "permission denied".
   refused. The refusal is a retryable cause: it uses up no schedule, approval or retry
   budget, and data refused for that reason is retried later, neither dropped nor answered with
   a request for a full resend. An agent that holds no state and reaches the server in this
-  condition is told so and runs no switchable unit until it has state; an agent upgraded from
-  before this model keeps running its pre-upgrade units on its existing flags (D9).
+  condition is told so and runs no switchable unit until it has state.
 - If an attribute provider cannot be read, dispatch is not refused and nothing is pushed for
   it beyond the fault. The facts it has already supplied keep their last value, and the facts
   it has not yet supplied leave the selector undetermined, so the unit stays off (D5). The
@@ -619,12 +597,8 @@ action came to read as "permission denied".
   the agent's state files. The last state it adopted is kept so that losing any single copy on
   the endpoint does not lose it. If it cannot read it, whether it is damaged or missing, it does
   not fall back to everything on: it runs no switchable unit until it has the full state from
-  the server again, reports that its state was lost, and asks for it. An agent upgraded from
-  before this model that cannot read its existing flags before first contact is in the same
-  position, and stays quiet until it has state from the server or, where the only record was on
-  the agent, until an operator sets it (D9). Only an agent that has never received state uses
-  its starting state, which for an agent upgraded from before this model is its existing flags
-  (D9).
+  the server again, reports that its state was lost, and asks for it. Only an agent that has
+  never received state uses its starting state.
 - A server whose enablement state is behind what its agents report — restored from an older
   backup, or rebuilt — switches nothing on, says that the store has regressed, and waits for an
   operator's decision. While it waits it applies the invariant of D9 to every endpoint: a unit
@@ -639,6 +613,8 @@ action came to read as "permission denied".
   ordering of states, and accepting the regressed state, which is previewed as any switch-on and
   starts a new ordering of states (D9). The enablement state, and the record of what each endpoint
   last reported, are part of what the server backs up.
+  *(2026-10-18: for a missing continuity anchor file the shipped rule is narrower than "starts as
+  regressed unless continuity is shown"; see the dated note in ADR-3005's enablement update.)*
 
 An endpoint that stays offline for a long time therefore keeps doing what was last on, and a
 switch-off made in the meantime does not reach it until it reconnects. This is accepted and
@@ -701,9 +677,8 @@ Not in scope, and not changed by this ADR:
 ### What changes for customers
 
 - A new installation will do more out of the box than it does today. The release that delivers
-  this must say so plainly, and must deliver it together with what D2 requires, not before it.
-- An existing installation will do exactly what it did before, and will gain a visible list of
-  what it has switched off and why.
+  this must say so plainly.
+- An installation gains a visible list of what it has switched off and why.
 - "Off" will be true on the endpoint, on every agent that enforces state.
 - One console view and one API will answer what an endpoint is doing.
 
@@ -712,11 +687,12 @@ Not in scope, and not changed by this ADR:
 The following existing behaviour is replaced or brought into line. The list is the starting
 point for the roadmap, which decides order and grouping.
 
-- The three plugins seeded off at server start, the tests and documents that pin that state,
+- The plugins seeded off at server start (three when this ADR was written; four since
+  `remote_access_audit`, 2026-10-17; five since `process_introspect`, 2026-11-16; six since `file_search`, 2026-11-21; five since `file_search` ships on by default, 2026-11-23), the tests and documents that pin that state,
   and the invariants that cite "default-off" as a safeguard.
 - Every document, definition and statement that describes a source as opt-in, off by default or
-  a deploy-time opt-out: the TAR implementer guide and dashboard (including the
-  retention-paused frame, which this ADR retires), the user-manual pages, the TAR definition,
+  a deploy-time opt-out: the Echo implementer guide and dashboard (including the
+  retention-paused frame, which this ADR retires), the user-manual pages, the Echo definition,
   plugin READMEs and their generated documentation, the OS capability matrix, the daily-sync and
   Spark design notes and rulings, and the SOC 2 data inventory.
 - The eight capture sources that ship off, the seven-day look-back default, and the way the
@@ -755,7 +731,6 @@ point for the roadmap, which decides order and grouping.
 | Risk | Answer |
 |---|---|
 | Collection starts at install, before the customer has decided what they want running | D8: the choice is available at server deployment and at agent install |
-| An upgrade begins collection on existing endpoints | D9: an upgrade changes nothing that already exists; D10: new units follow the customer's setting and are stated |
 | A later release quietly adds collection | D10: the customer's setting decides, and each release states what it adds |
 | A source that is on reads history from before it was switched on | D3: look-back is its own unit and can be off from the start |
 | A switch-off that is not real | D6 and D7: enforced on the endpoint as soon as the agent adopts the state |
@@ -775,10 +750,9 @@ plugins (#5057) is closed first.
 ### Default posture for the sources that record what users do
 
 Under this ADR the sources that ship off today, which include the usage class, ship on. That is a
-deliberate departure from the opt-in posture of ADR-0015, ADR-0020 and the 2026-09-04 ruling. A
+deliberate departure from the opt-in posture of ADR-3016, ADR-3017 and the 2026-09-04 ruling. A
 customer can keep them off from the first second by deploying with the preset (D8), and at any
-time afterwards. Look-back is its own switch (D3), an upgrade changes nothing that already exists
-(D9), and every release states what it adds (D10). An install that carries no starting state
+time afterwards. Look-back is its own switch (D3), and every release states what it adds (D10). An install that carries no starting state
 collects until its first contact, and D13 shows every unit's default once the endpoint is known.
 Collecting this data by default is a data-protection decision for each customer as well as for the
 product, so the default is stated openly and the choice is available at deployment, through the
@@ -812,13 +786,11 @@ preset and the starting state.
 - An endpoint that has lost its whole agent record, for example through a reimage that kept its
   pinned identifier, runs the shipped defaults or its starting state until its first contact,
   when the server recognises the identifier and tells it that its state was lost (D9). An
-  endpoint reimaged before it was carried over loses the flags only it held. An endpoint that
-  comes back with a new identifier, or whose flags were wiped before carry-over, cannot be told
-  from a new installation and runs the shipped defaults.
+  endpoint that comes back with a new identifier cannot be told from a new installation and runs
+  the shipped defaults.
 - Delegated administration by management group is not yet possible (see the open questions).
-- Until the retrofit completes, old and new mechanisms coexist. The roadmap must keep the
-  period in which both exist short and must not ship the new defaults ahead of the controls D2
-  names.
+- Until the retrofit completes, the kill switch and the endpoint's start-up flags are the
+  only controls. The roadmap keeps that period short.
 
 ## Verification
 
@@ -838,8 +810,7 @@ The decision is being followed when all of the following are true.
 4. Off-rules set on the server before any agent enrols are in force on each agent from its
    first contact; an agent installed with the matching starting state is covered from its
    first second.
-5. Upgrading an existing installation changes what no existing unit does on any endpoint; a
-   unit added by the release, or whose collection the release widens, arrives in the state the
+5. A unit added by a release, or whose collection the release widens, arrives in the state the
    additions setting says (awaiting decision, in the release that introduces the model).
 6. For any unit on any endpoint, the product gives a state, a reason from the closed list and
    every matching rule. A fault in the control plane is never reported as a decision.
@@ -873,8 +844,8 @@ The decision is being followed when all of the following are true.
     confirmation; the enablement permission confers none of them.
 19. A selector that the known facts settle is never undetermined, in any operand order, and one
     they do not settle matches and leaves the unit off.
-20. The new defaults are not delivered ahead of enforcement on the endpoint, the deployment-time
-    choice and carry-over.
+20. A unit that ships on by default is on from the release that ships its plugin; no other
+    release condition gates it.
 21. The history of rules, attribute-driven changes and adopted state versions is kept at least
     as long as the audit trail.
 22. An endpoint whose state is behind the server's shows as pending with its age, and an agent
@@ -885,12 +856,12 @@ The decision is being followed when all of the following are true.
 24. A rule that would switch off a unit that supplies a fact read by a rule switching it off,
     directly, through containment or requirements, or through a chain of rules (including two
     rules that each switch off the supplier of the other's fact), is refused when it is written;
-    rules adopted from an install or carried over are not refused but are shown with the
+    rules adopted from an install are not refused but are shown with the
     latching they cause.
 25. Resolving a change that affects many endpoints runs as a paced job outside the operator's
     request, and the operator's audit record does not wait for it.
-26. An agent upgraded from before this model runs no unit that was not in its catalogue before
-    the upgrade until state covers it.
+26. An agent that holds state runs no unit that state does not cover until a state that covers it
+    arrives.
 27. A preset that keeps off every source that ships off today, and every other usage-class
     source, is available at server deployment and at agent install.
 28. Before an engine is switched off, the operator is shown where it would stop, and the change

@@ -2,7 +2,11 @@
 
 #include "authz_model.hpp"
 
+#include <yuzu/server/auth.hpp> // auth::Session (service_scope_authority_ok)
+
 #include <cstdint>
+#include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +45,10 @@
 /// current caller count before trusting this as exhaustive — more routes
 /// migrate incrementally per the Phase-2 backlog
 /// (`docs/security-reviews/service-scope-phase2-migrations-2026-08.md`).
+namespace yuzu {
+class MetricsRegistry;
+}
+
 namespace yuzu::server {
 class AuthRoutes;
 class RbacStore;
@@ -99,18 +107,53 @@ enum class GateFailure : std::uint8_t {
     Unauthenticated, ///< 401 — `require_auth` failed and already wrote the
                      ///< response.
     Forbidden,       ///< 403 — a real deny: the management-group axis
-                     ///< returned a genuine `ListReadDecision::DenyAll` (may
-                     ///< still mask an in-query store error —
-                     ///< `authorize_list_read`'s own documented weakening,
-                     ///< see rbac_store.hpp; unchanged here).
+                     ///< returned a genuine `ListReadDecision::DenyAll` (no
+                     ///< grant; a FAILED read is `Degraded`, see below and
+                     ///< `ListReadAuthorization::read_failed` in rbac_store.hpp).
     Degraded,        ///< 503 — infrastructure unavailable, retryable: a
-                     ///< null/not-open RBAC store, or the service-scope
+                     ///< null/not-open RBAC store, a read that failed inside
+                     ///< the list-read check (`read_failed`: the global-grant,
+                     ///< permission-group or subtree read, or an engine
+                     ///< principal's grant read), or the service-scope
                      ///< axis's tag-store lookup failing (null `tag_store_`,
                      ///< or a degraded/failed query), or, for a service-scoped
                      ///< token, the ITServiceOwner ceiling read failing
                      ///< (`service_ceiling_check` returned Degraded; a
                      ///< DEFINITIVE ceiling deny is Forbidden).
+    InvariantViolated, ///< 500, not retryable: an admit that would have handed a
+                       ///< service-scoped session unrestricted authority.
 };
+
+/// THE one predicate for "may this admit stand": a service-scoped session must never hold
+/// UNRESTRICTED authority, so its scope must be engaged (an engaged-empty scope is deny-all and
+/// passes). `Scope` is any optional-shaped scope where empty means unrestricted: `VisibleSet`
+/// (`require_fleet_read`) or `ListReadGate::scope` (`require_list_read`). Shared by both gates;
+/// a second copy of this rule is a defect.
+template <class Scope>
+[[nodiscard]] inline bool service_scope_authority_ok(const auth::Session& session,
+                                                     const Scope& scope) {
+    return session.token_scope_service.empty() || scope.has_value();
+}
+
+/// Stream recheck only (#7815, `AuthRoutes::stream_authority`): may a STALE legacy-open view have
+/// produced this gate answer? True for a narrowed admit and for `Forbidden`, the two answers a
+/// fresh disabled view would not give. An unfiltered admit, `Unauthenticated`, `Degraded` and
+/// `InvariantViolated` stand as they are (the last still closes the stream at once).
+[[nodiscard]] inline bool
+stale_view_unreliable(const std::expected<VisibleSet, GateFailure>& answer) {
+    if (answer.has_value())
+        return answer->has_value();
+    return answer.error() == GateFailure::Forbidden;
+}
+
+/// The `gate` and `site` labels of `yuzu_server_authz_service_scope_unrestricted_refused_total`
+/// (closed sets; `refuse_service_scoped_unrestricted` maps them to label text).
+enum class UnrestrictedRefusalGate : std::uint8_t { kFleetRead, kListRead };
+enum class UnrestrictedRefusalSite : std::uint8_t { kEngineEntry, kPostcondition };
+
+/// Describe the counter and zero-seed its four closed series, so the family exists on a healthy
+/// server and `increase()` sees the first refusal. Called once at server start.
+void seed_service_scope_unrestricted_refusal_metrics(yuzu::MetricsRegistry& metrics);
 
 /// Move-only witness over an already-composed `VisibleSet` — the product of
 /// `AuthRoutes::require_fleet_read`. `in_scope`/`filter` are the only
@@ -148,7 +191,9 @@ public:
     /// The raw `VisibleSet`, for a caller that must hand the scope to a
     /// store query (e.g. a SQL id-list) rather than filter an
     /// already-resolved list.
-    [[nodiscard]] const VisibleSet& visible_for_query() const { return visible_; }
+    [[nodiscard]] const VisibleSet& visible_for_query() const& { return visible_; }
+    /// The same set, moved out of a witness that is about to die (a per-tick stream recheck).
+    [[nodiscard]] VisibleSet visible_for_query() && { return std::move(visible_); }
 
 private:
     friend class yuzu::server::AuthRoutes;
@@ -181,6 +226,9 @@ struct FleetReadGate {
     /// that forgets to overwrite this on the admitted path filters
     /// everything out rather than leaking the whole fleet.
     VisibleSet scope{deny_all()};
+    /// The session this gate authenticated and admitted. The stream routes use it for the whole
+    /// attach (`stream_attach.hpp`) and refuse an admit that reports none.
+    std::optional<auth::Session> session{};
 };
 
 } // namespace yuzu::server::authz

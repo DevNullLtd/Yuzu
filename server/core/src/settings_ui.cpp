@@ -17,15 +17,12 @@ const char* const kSettingsPageTemplate =
   <script src="/static/htmx.js"></script>
   <script src="/static/sse.js"></script>
   <style>
-    body { min-height: calc(100vh - var(--shell-top-h, 0px)); }
+    body { min-height: calc(100vh - var(--shell-top-h)); }
 
     /* ── Page frame ────────────────────────────────────────── */
     .content {
       max-width: 1200px; padding: 22px 28px 36px;
       display: flex; flex-direction: column; gap: 22px;
-    }
-    .page-head h1 {
-      font-size: 24px; font-weight: 600; letter-spacing: -.015em; line-height: 1.2;
     }
     code { font-family: var(--mds-font-family-mono); font-size: 12.5px; }
     .muted { color: var(--mut); }
@@ -52,6 +49,7 @@ const char* const kSettingsPageTemplate =
     .section-note {
       margin: 12px 0 0; font-size: 12.5px; color: var(--mut);
     }
+    .section-note.warn { color: var(--warn); }
 
     /* ── Form elements ─────────────────────────────────────── */
     .form-row {
@@ -75,6 +73,7 @@ const char* const kSettingsPageTemplate =
       font-family: var(--mds-font-family-mono); font-size: 12.5px;
     }
     .form-row input[type="text"], .form-row input[type="password"], .form-row select { flex: 1; }
+    .form-row input.num-narrow { width: 7rem; flex: 0 0 auto; }
     .form-row input[type="text"], .form-row input[type="password"] {
       font-family: var(--mds-font-family-mono); font-size: 12.5px;
     }
@@ -168,7 +167,7 @@ const char* const kSettingsPageTemplate =
     .feedback:empty { display: none; }
     .feedback-ok    { color: var(--ok); }
     .feedback-error { color: var(--bad); }
-    .callout, .feedback-warning {
+    .feedback-warning {
       padding: 12px 14px; border: 1px solid var(--line2);
       border-radius: var(--rad-panel); background: var(--surface2); color: var(--ink2);
       font-size: 13.5px;
@@ -241,7 +240,7 @@ const char* const kSettingsPageTemplate =
 
   <div class="content">
 
-    <div class="page-head"><h1>Settings</h1></div>
+    <div class="page-header"><h1>Settings</h1></div>
 
     <!-- ── Server Configuration ───────────────────────────── -->
     <div class="section">
@@ -274,12 +273,12 @@ const char* const kSettingsPageTemplate =
       </div>
     </div>
 
-    <!-- ── HTTPS Dashboard ────────────────────────────────── -->
+    <!-- ── HTTPS Console ────────────────────────────────── -->
     <div class="section">
-      <div class="section-header">HTTPS Dashboard</div>
+      <div class="section-header">HTTPS Console</div>
       <div class="section-body">
         <p class="section-intro">
-          TLS termination for the web dashboard and REST API.
+          TLS termination for the web Console and REST API.
         </p>
         <div id="https-section"
              hx-get="/fragments/settings/https"
@@ -296,7 +295,7 @@ const char* const kSettingsPageTemplate =
       <div class="section-body">
         <p class="section-intro">
           The built-in CA that issues the default server certificates and per-agent
-          mTLS client certificates. Download the root to trust the dashboard, review
+          mTLS client certificates. Download the root to trust the Console, review
           issued certificates, and revoke a compromised agent.
         </p>
         <div id="ca-section"
@@ -364,6 +363,7 @@ const char* const kSettingsPageTemplate =
           Generate tokens for programmatic REST API access.
           Pass via <code>Authorization: Bearer &lt;token&gt;</code> or
           <code>X-Yuzu-Token</code> header.
+          A token created with the "none" choice (REST API only) is refused on /mcp/v1/; choose a tier only if the token is for MCP.
           The raw token is shown <strong>once</strong> — copy it before closing.
         </p>
         <div id="api-token-section"
@@ -393,6 +393,9 @@ const char* const kSettingsPageTemplate =
              it appeared. Populated by the body-level `submit` listener
              below (CSP-safe, no `hx-on`). -->
         <div id="engine-principal-reveal"></div>
+        <!-- Also OUTSIDE the refreshing section, for the same reason: the audit-failed note
+             written by the afterRequest listener below must survive the next refresh. -->
+        <div id="engine-principals-notices"></div>
         <div id="engine-principals-section"
              hx-get="/fragments/settings/engine-principals"
              hx-trigger="load, refreshEnginePrincipals from:body"
@@ -444,7 +447,8 @@ const char* const kSettingsPageTemplate =
     <!-- ── Pending Agents ─────────────────────────────────── -->
     <div class="section"
          hx-ext="sse"
-         sse-connect="/events">
+         sse-connect="/events"
+         sse-close="stream-closed">
       <div class="section-header">Pending Agent Approvals</div>
       <div class="section-body">
         <p class="section-intro">
@@ -453,7 +457,7 @@ const char* const kSettingsPageTemplate =
         </p>
         <div id="pending-section"
              hx-get="/fragments/settings/pending"
-             hx-trigger="load, sse:pending-agent, refreshPending from:body"
+             hx-trigger="load, sse:pending-agent, sse:events-dropped delay:1s, refreshPending from:body"
              hx-swap="innerHTML">
           <span class="muted">Loading...</span>
         </div>
@@ -545,24 +549,6 @@ const char* const kSettingsPageTemplate =
       </div>
     </div>
 
-    <!-- ── DEX Alerts (F1) ────────────────────────────────── -->
-    <div class="section">
-      <div class="section-header">DEX Alerts</div>
-      <div class="section-body">
-        <p class="section-intro">
-          Route DEX reliability signals to operator notifications and the
-          <code>dex.signal</code> webhook event, and tune the fleet blast-radius
-          incident thresholds. Changes apply immediately.
-        </p>
-        <div id="dex-alerts-section"
-             hx-get="/fragments/settings/dex-alerts"
-             hx-trigger="load"
-             hx-swap="innerHTML">
-          <span class="muted">Loading...</span>
-        </div>
-      </div>
-    </div>
-
     <!-- ── MCP (AI Integration) ────────────────────────── -->
     <div class="section">
       <div class="section-header">MCP (AI Integration)</div>
@@ -611,23 +597,6 @@ const char* const kSettingsPageTemplate =
       </div>
     </div>
 
-    <!-- ── Tag Compliance ──────────────────────────────────── -->
-    <div class="section">
-      <div class="section-header">Tag Compliance</div>
-      <div class="section-body">
-        <p class="section-intro">
-          Devices should have all 4 structured tag categories assigned.
-          Devices missing tags are flagged but continue to function normally.
-        </p>
-        <div id="tag-compliance-section"
-             hx-get="/fragments/settings/tag-compliance"
-             hx-trigger="load"
-             hx-swap="innerHTML">
-          <span class="muted">Loading...</span>
-        </div>
-      </div>
-    </div>
-
     <!-- ── Directory Integration / OIDC SSO ──────────────── -->
     <div class="section">
       <div class="section-header">Directory Integration / OIDC SSO</div>
@@ -670,27 +639,86 @@ const char* const kSettingsPageTemplate =
       showToast(d.message || 'Done', d.level || 'success');
     });
 
-    /* ── Two-click confirm for bulk destructive operations ── */
-    function twoClickConfirm(btn, action) {
-      if (btn.dataset.confirming === 'true') {
-        action();
-        btn.dataset.confirming = 'false';
-        btn.textContent = btn.dataset.originalText;
-        btn.classList.remove('btn-confirming');
-        return;
+    /* ── Enrollment token form: the "unlimited" hint shows only while both limit
+       fields hold a literal 0 — a field left BLANK takes the bounded default
+       (72 h / 100 uses), not unlimited. The Groups page does the same in
+       yuzu-groups.js (this page does not load it). ── */
+    document.addEventListener('input', function(e) {
+      var f = e.target.closest('[data-token-form]');
+      if (!f) return;
+      var zero = function(n) {
+        var i = f.querySelector('[name="' + n + '"]');
+        var v = i ? i.value.trim() : '';
+        return /^-?0+$/.test(v);
+      };
+      var w = f.querySelector('[data-token-unlimited]');
+      if (w) w.hidden = !(zero('max_uses') && zero('ttl_hours'));
+    });
+
+    /* A stale enrolment action answers 409 with the refreshed list as its body (and a
+       toast). htmx drops every 4xx body by default; show this one. The Groups page does
+       the same in yuzu-groups.js. */
+    document.body.addEventListener('htmx:beforeSwap', function(e) {
+      var d = e.detail;
+      if (d.xhr.status === 409 && d.target &&
+          d.target.matches('#token-section, #pending-section, #auto-approve-section') &&
+          (d.xhr.getResponseHeader('Content-Type') || '').indexOf('text/html') !== -1) {
+        d.shouldSwap = true;
+        d.isError = false;
       }
-      btn.dataset.originalText = btn.textContent;
-      btn.dataset.confirming = 'true';
-      btn.textContent = 'Confirm: ' + btn.dataset.originalText + '?';
-      btn.classList.add('btn-confirming');
-      setTimeout(function() {
-        if (btn.dataset.confirming === 'true') {
-          btn.dataset.confirming = 'false';
-          btn.textContent = btn.dataset.originalText;
-          btn.classList.remove('btn-confirming');
-        }
-      }, 3000);
-    }
+    });
+
+    /* The Engine Principals panel is gated on EnginePrincipal:Read, which this page's own
+       administrator gate does not imply (an account administrator under RBAC enforcement needs
+       the grant). htmx drops 4xx/5xx bodies, so a refused panel would sit on "Loading..."
+       forever: say why instead. Plain body listener (textContent only), no hx-on: the CSP
+       blocks the new Function() that htmx compiles it with. */
+    document.body.addEventListener('htmx:responseError', function(e) {
+      var d = e.detail || {}, el = d.elt, x = d.xhr;
+      if (!el || !x || el.id !== 'engine-principals-section') return;
+      if (x.status === 403)
+        el.textContent = 'You do not have permission to view this panel. It needs the EnginePrincipal:Read permission.';
+      else if (x.status === 401)
+        el.textContent = 'Your session has expired. Sign in again to view this panel.';
+      else {
+        /* Not a reload: a freshly minted or rotated credential secret is shown outside this
+           section and a reload discards it. The Retry control and its wording mirror
+           settings_routes.cpp's kEngineRetryControl (a hand copy, pinned in
+           test_settings_page_ui.cpp), built as elements (textContent only) so the note stays
+           free of markup parsing. */
+        el.textContent = 'This panel could not be loaded (HTTP ' + x.status + '). ';
+        var retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'btn btn-secondary';
+        retry.textContent = 'Retry';
+        retry.addEventListener('click', function() {
+          htmx.trigger(document.body, 'refreshEnginePrincipals');
+        });
+        var hint = document.createElement('span');
+        hint.className = 'hint';
+        hint.textContent = ' Retry here instead of reloading the page, which would discard a credential secret shown above.';
+        el.appendChild(retry);
+        el.appendChild(hint);
+      }
+    });
+
+    /* #6749: the roster read answers 200 with Sec-Audit-Failed when its audit row could not be
+       saved. Say so, persistently, in the notices div (outside the section that refreshes), once.
+       The sentence is yuzu-tokens.js AUDIT_FAILED (pinned equal in test_settings_page_ui.cpp);
+       the sentence is only true after a successful read, hence the status test. Text only, no markup. */
+    document.body.addEventListener('htmx:afterRequest', function(e) {
+      var d = e.detail || {}, x = d.xhr;
+      if (!x || x.status !== 200 || !d.pathInfo) return;
+      if (d.pathInfo.requestPath !== '/fragments/settings/engine-principals') return;
+      if (x.getResponseHeader('Sec-Audit-Failed') !== 'true') return;
+      var notices = document.getElementById('engine-principals-notices');
+      if (!notices || notices.firstChild) return;
+      var box = document.createElement('div');
+      box.className = 'failbox';
+      box.setAttribute('role', 'alert');
+      box.textContent = 'An audit record for this read could not be saved. The data shown is still current.';
+      notices.appendChild(box);
+    });
 
 )HTM"
     // Split here purely to keep each raw-string literal under MSVC's 16 KB
@@ -914,8 +942,14 @@ const char* const kSettingsPageTemplate =
             body: form.toString()
           }).then(function(sr) {
             if (!sr.ok) {
-              showToast('MFA step-up failed — verify your code and try again.', 'error');
-              done(false, { cancelled: true });
+              var fallback = 'MFA step-up failed: verify your code and try again.';
+              var finish = function(msg) { showToast(msg, 'error'); done(false, { cancelled: true }); };
+              if (sr.status !== 503) { finish(fallback); return; }
+              /* 503: the server names the cause (the code was not checked, or it was spent and
+                 could not be recorded), so show its own message rather than guess. */
+              sr.json().then(function(b) {
+                finish((b && b.error && typeof b.error.message === 'string' && b.error.message) || fallback);
+              }, function() { finish(fallback); });
               return;
             }
             yuzuPwPost(url, payload, done, true);

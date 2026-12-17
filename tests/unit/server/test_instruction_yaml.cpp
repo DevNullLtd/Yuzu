@@ -297,6 +297,32 @@ TEST_CASE("instruction_yaml: explicit metadata.id charset/length gate matches Sa
         CHECK(validate_definition_yaml(with_id("mcpx.thing")).empty());
         CHECK(validate_definition_yaml(with_id("a.mcp.thing")).empty());
     }
+    SECTION("the reserved guardian. namespace is rejected here too, with its own token (#6062)") {
+        for (const char* id : {"guardian.deploy.rules", "guardian."}) {
+            auto errors = validate_definition_yaml(with_id(id));
+            INFO(id);
+            REQUIRE(errors.size() == 1);
+            CHECK(errors[0] == std::string(yuzu::server::kReservedGuardianDefinitionIdError));
+        }
+    }
+    SECTION("only the exact guardian. prefix is reserved") {
+        CHECK(validate_definition_yaml(with_id("guardianx.thing")).empty());
+        CHECK(validate_definition_yaml(with_id("Guardian.x")).empty());
+        CHECK(validate_definition_yaml(with_id("my.guardian.x")).empty());
+    }
+    SECTION("the reserved file_search_job. namespace is rejected here too, with its own token") {
+        for (const char* id : {"file_search_job.create", "file_search_job."}) {
+            auto errors = validate_definition_yaml(with_id(id));
+            INFO(id);
+            REQUIRE(errors.size() == 1);
+            CHECK(errors[0] == std::string(yuzu::server::kReservedFileSearchJobDefinitionIdError));
+        }
+    }
+    SECTION("only the exact file_search_job. prefix is reserved") {
+        CHECK(validate_definition_yaml(with_id("file_search_jobx.thing")).empty());
+        CHECK(validate_definition_yaml(with_id("File_search_job.x")).empty());
+        CHECK(validate_definition_yaml(with_id("my.file_search_job.x")).empty());
+    }
 }
 
 TEST_CASE("instruction_yaml: byte-level malformations are rejected outright",
@@ -406,6 +432,85 @@ TEST_CASE("instruction_yaml: line-ending and EOF edges", "[instruction_yaml]") {
         CHECK(f.id == "crlf.id");
         CHECK(f.plugin == "p");
     }
+    // #2123: the case above has no blank line, which is why it passed while a
+    // CRLF blank line inside spec: truncated the block and Save reported
+    // "Missing spec.execution.plugin" for a document that has one.
+    SECTION("CRLF with a blank line inside spec, canonical execution block (#2123)") {
+        const std::string crlf = "apiVersion: yuzu.io/v1alpha1\r\n"
+                                 "kind: InstructionDefinition\r\n"
+                                 "metadata:\r\n"
+                                 "  id: crlf.blank.id\r\n"
+                                 "spec:\r\n"
+                                 "  type: action\r\n"
+                                 "\r\n"
+                                 "  execution:\r\n"
+                                 "    plugin: agent_actions\r\n"
+                                 "\r\n"
+                                 "    action: Set_Log_Level\r\n";
+        auto f = parse_definition_yaml(crlf);
+        CHECK(f.id == "crlf.blank.id");
+        CHECK(f.type == "action");
+        CHECK(f.plugin == "agent_actions");
+        CHECK(f.action == "set_log_level");
+        CHECK(validate_definition_yaml(crlf).empty());
+    }
+    SECTION("lone-CR endings with a blank line inside spec (#2123)") {
+        const std::string cr = "apiVersion: yuzu.io/v1alpha1\r"
+                               "kind: InstructionDefinition\r"
+                               "metadata:\r"
+                               "  id: cr.blank.id\r"
+                               "spec:\r"
+                               "  type: action\r"
+                               "\r"
+                               "  execution:\r"
+                               "    plugin: agent_actions\r"
+                               "    action: Set_Log_Level\r";
+        auto f = parse_definition_yaml(cr);
+        CHECK(f.id == "cr.blank.id");
+        CHECK(f.plugin == "agent_actions");
+        CHECK(f.action == "set_log_level");
+    }
+    SECTION("two documents are refused whatever the line breaks (#2123 G2-SEC-F2)") {
+        // The multi-document guard must split lines the same way yaml_scan does:
+        // with lone-CR breaks the `---` separator used to go unseen, so doc 1
+        // saved and doc 2 was silently dropped.
+        const std::string lf = "apiVersion: yuzu.io/v1alpha1\n"
+                               "kind: InstructionDefinition\n"
+                               "metadata:\n"
+                               "  id: a.b\n"
+                               "spec:\n"
+                               "  plugin: p\n"
+                               "  action: a\n"
+                               "---\n"
+                               "apiVersion: yuzu.io/v1alpha1\n"
+                               "kind: InstructionDefinition\n"
+                               "metadata:\n"
+                               "  id: c.d\n"
+                               "spec:\n"
+                               "  plugin: q\n"
+                               "  action: b\n";
+        for (const std::string eol : {"\r\n", "\r"}) {
+            std::string doc;
+            for (char c : lf)
+                doc += (c == '\n') ? eol : std::string(1, c);
+            INFO("eol = " << (eol == "\r" ? "CR" : "CRLF"));
+            auto errors = validate_definition_yaml(doc);
+            REQUIRE_FALSE(errors.empty());
+            CHECK(errors.front().find("multiple documents") != std::string::npos);
+        }
+    }
+    SECTION("comment line at column 0 inside spec, LF (#2123)") {
+        auto f = parse_definition_yaml("metadata:\n"
+                                       "  id: cmt.id\n"
+                                       "spec:\n"
+                                       "  type: action\n"
+                                       "# execution follows\n"
+                                       "  execution:\n"
+                                       "    plugin: agent_actions\n"
+                                       "    action: Set_Log_Level\n");
+        CHECK(f.plugin == "agent_actions");
+        CHECK(f.action == "set_log_level");
+    }
 }
 
 TEST_CASE("instruction_yaml: block-scalar indicators and comment-only openers are absent",
@@ -428,4 +533,26 @@ TEST_CASE("instruction_yaml: block-scalar indicators and comment-only openers ar
     CHECK(f.description.empty());
     CHECK(f.approval == "role-gated"); // comment-only opener fell through to mode
     CHECK(f.plugin == "p");
+}
+
+TEST_CASE("parse_definition_yaml: has_description tells an omitted description from an empty one",
+          "[instruction_yaml]") {
+    const std::string base =
+        "apiVersion: yuzu.io/v1alpha1\nkind: InstructionDefinition\nmetadata:\n  id: a.b\n"
+        "  displayName: A\nspec:\n  plugin: p\n  action: q\n";
+    const auto omitted = parse_definition_yaml(base);
+    CHECK_FALSE(omitted.has_description);
+    CHECK(omitted.description.empty());
+
+    const auto empty = parse_definition_yaml(
+        "apiVersion: yuzu.io/v1alpha1\nkind: InstructionDefinition\nmetadata:\n  id: a.b\n"
+        "  displayName: A\n  description: \"\"\nspec:\n  plugin: p\n  action: q\n");
+    CHECK(empty.has_description);
+    CHECK(empty.description.empty());
+
+    const auto set = parse_definition_yaml(
+        "apiVersion: yuzu.io/v1alpha1\nkind: InstructionDefinition\nmetadata:\n  id: a.b\n"
+        "  displayName: A\n  description: hello\nspec:\n  plugin: p\n  action: q\n");
+    CHECK(set.has_description);
+    CHECK(set.description == "hello");
 }

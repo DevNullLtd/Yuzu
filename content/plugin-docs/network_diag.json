@@ -58,7 +58,7 @@
     "**The `proto` field never says `tcp6`.** Every leg hardcodes the literal `\"tcp\"` in `write_output` (`network_diag_plugin.cpp:72,102,152,155,231,247`), even for a row sourced from `/proc/net/tcp6` (Linux) or a `tcp6`-tagged `SocketInfo` (macOS) — only the address format hints at IPv6.",
     "**Linux IPv6 addresses are raw hex, not text.** `hex_to_ip` only decodes IPv4; its IPv6 branch returns the undecoded hex string (`network_diag_plugin.cpp:108-117`, comment: \"IPv6 — simplified: return hex representation\").",
     "**Windows never queries IPv6.** `list_listening_win`/`list_connections_win` call `GetExtendedTcpTable` with `AF_INET` only (`network_diag_plugin.cpp:55,60,78,83`); an IPv6-only listener or connection on Windows is invisible to either action, unlike Linux (`/proc/net/tcp6`) or macOS (`tcp6` via libproc).",
-    "**A read failure and \"nothing found\" are indistinguishable.** Every leg returns silently on failure — Windows on `size == 0` or a non-`NO_ERROR` return (`:56,61-62,79,84-85`), Linux on `!f.is_open()` (`:121-123`), macOS via `walk_sockets`' empty-vector-on-failure convention (`agents/shared/macos_socket_walk.hpp:104-121`) — and the plugin never calls a result-status setter, so the agent always records `UNDECLARED`/`UNKNOWN`. The Linux sample above (zero rows both actions) cannot be read as proof the container had nothing listening."
+    "**A read failure and \"nothing found\" are indistinguishable.** Every leg returns silently on failure — Windows on `size == 0` or a non-`NO_ERROR` return (`:56,61-62,79,84-85`), Linux on `!f.is_open()` (`:121-123`), macOS via `walk_sockets`' empty-vector-on-failure convention (`agents/shared/macos_socket_walk.hpp:170-195`) — and the plugin never calls a result-status setter, so the agent always records `UNDECLARED`/`UNKNOWN`. The Linux sample above (zero rows both actions) cannot be read as proof the container had nothing listening."
   ],
   "definitions": [
     {
@@ -263,7 +263,7 @@
     },
     {
       "grant": "None — the libproc fd walk needs no entitlement",
-      "if_refused": "`walk_sockets` returns an empty vector on any per-PID enumeration failure, no error surfaced (`agents/shared/macos_socket_walk.hpp:104-121`)",
+      "if_refused": "`walk_sockets` returns an empty vector on any per-PID enumeration failure, no error surfaced (`agents/shared/macos_socket_walk.hpp:170-195`)",
       "measured": "2026-09-07, bare metal, at euid 501 (unprivileged — below the daemon's real root identity)",
       "os": "macOS",
       "runs_as": "agent daemon — runs as root today, no unprivileged `_yuzu` account yet (`docs/agent-privilege-model.md`, #1455)"
@@ -460,8 +460,8 @@
   },
   "version": "0.1.0",
   "where_the_data_goes": [
-    "**Instruction result, plus the device-page \"Get live info\" panel.** `device_routes.cpp` dispatches `network_diag.listening`/`network_diag.connections` for the dashboard's Listening ports and Active connections cards, and dispatches `connections` a second time (joined by PID) to annotate the Process tree card (`device_routes.cpp:74-93`, `live_kinds.hpp:33-35`, `device_routes.hpp:147-148`). These live-info dispatches are deliberately untracked (`execution_id=\"\"`, no executions-drawer row — `server.cpp:19699-19710`).",
-    "**Not consumed by** daily-sync inventory, the TAR warehouse, or DEX. Nothing runs on a schedule.",
+    "**Instruction result, plus the device-page \"Get live info\" panel.** `device_routes.cpp` dispatches `network_diag.listening`/`network_diag.connections` for the dashboard's Listening ports and Active connections cards, and dispatches `connections` a second time (joined by PID) to annotate the Process tree card (the `listening`, `connections` and `process_tree` rows of the one kind table in `server/core/src/live_model.cpp`, resolved by `resolve_dashboard_kind`; the secondary `connections` dispatch is made by the live run route in `server/core/src/device_routes.cpp`). These live-info dispatches are deliberately untracked (`execution_id=\"\"`, no executions-drawer row: the live run route passes an empty execution id).",
+    "**Not consumed by** daily-sync inventory, the Echo warehouse, or DEX. Nothing runs on a schedule.",
     "**Sensitivity.** Rows carry local/remote IPs, ports, and a bare `pid` (or, on Linux, a socket inode) — enough to identify the device's network activity, but no process name/path, username, or software identifier is ever resolved here (that's `netstat`'s `attribution` action, not this plugin's job).",
     "**Siblings.** `netstat`'s `netstat_list` action covers the same TCP table plus UDP, every connection state (not just LISTEN/ESTABLISHED), and always emits a real `state` field; its `attribution` action adds the owning process's name and executable path. `network_diag` is the narrower, faster read the dashboard's live-info cards actually dispatch; `netstat` is the fuller diagnostic table. Both share the macOS libproc walk (`agents/shared/macos_socket_walk.hpp`) to avoid a third hand-rolled copy.",
     "**MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition(\"device.network_diag.listening\")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`."

@@ -24,9 +24,12 @@
  * the intersection was deleted (CDX-R8-02).
  */
 
+#include "agent_decommission.hpp"
+#include "authz_gates.hpp"
 #include "authz_model.hpp"
 #include "management_group_store.hpp"
 #include "rbac_store.hpp"
+#include "service_scope_policy.hpp"
 #include "tag_store.hpp"
 
 #include "../test_helpers.hpp"
@@ -385,6 +388,98 @@ TEST_CASE("authz_model #1788: a service-scoped token is narrowed even when the m
     }
 }
 
+// #6204 root cause, store-free arm: an engine principal's only authority is an explicit RBAC
+// grant, so the legacy-open and JIT-elevation unfiltered paths must never apply to it. The
+// decision lives in the pure composer; deleting the engine arm there fails THIS case.
+TEST_CASE("authz_model #6204: an engine principal is never handed the legacy-open or elevated "
+          "unfiltered set",
+          "[authz_model][6204][engine]") {
+    yuzu::server::authz::ExecVisibleFacts f;
+    f.principal_is_engine = true;
+    f.legacy_open = true; // RBAC off: the default posture
+
+    SECTION("RBAC off: deny-all, present-empty (never nullopt)") {
+        auto visible = yuzu::server::authz::compose_exec_visible(f);
+        REQUIRE(visible.has_value());
+        CHECK(visible->empty());
+    }
+    SECTION("RBAC off beats a stray global grant fact and an elevation fact") {
+        f.global_grant = true;
+        f.elevated = true;
+        auto visible = yuzu::server::authz::compose_exec_visible(f);
+        REQUIRE(visible.has_value());
+        CHECK(visible->empty());
+    }
+    SECTION("RBAC on: an explicit global grant is unfiltered") {
+        f.legacy_open = false;
+        f.global_grant = true;
+        CHECK_FALSE(yuzu::server::authz::compose_exec_visible(f).has_value());
+    }
+    SECTION("RBAC on, no grant: the scoped set, and a store error is deny-all") {
+        f.legacy_open = false;
+        f.scoped_visible = std::unordered_set<std::string>{"a_one"};
+        auto scoped = yuzu::server::authz::compose_exec_visible(f);
+        REQUIRE(scoped.has_value());
+        CHECK(scoped->contains("a_one"));
+        f.scoped_visible.reset();
+        auto broken = yuzu::server::authz::compose_exec_visible(f);
+        REQUIRE(broken.has_value());
+        CHECK(broken->empty());
+    }
+    SECTION("JIT elevation does not apply to an engine: RBAC on, no grant, elevated => its scoped set") {
+        f.legacy_open = false;
+        f.elevated = true;
+        f.scoped_visible = std::unordered_set<std::string>{"a_one"};
+        auto visible = yuzu::server::authz::compose_exec_visible(f);
+        REQUIRE(visible.has_value()); // NOT nullopt
+        CHECK(visible->size() == 1);
+        CHECK(visible->contains("a_one"));
+    }
+    SECTION("the SAME legacy-open facts for a human stay unfiltered") {
+        f.principal_is_engine = false;
+        CHECK_FALSE(yuzu::server::authz::compose_exec_visible(f).has_value());
+    }
+}
+
+TEST_CASE("authz_model #6204: is_engine_principal_name matches only the reserved namespace",
+          "[authz_model][6204][engine]") {
+    using yuzu::server::authz::is_engine_principal_name;
+    CHECK(is_engine_principal_name("engine:vuln"));
+    CHECK(is_engine_principal_name("engine:"));
+    CHECK_FALSE(is_engine_principal_name("engineer"));
+    CHECK_FALSE(is_engine_principal_name("alice"));
+    CHECK_FALSE(is_engine_principal_name(""));
+    CHECK_FALSE(is_engine_principal_name("Engine:vuln"));
+}
+
+// #6204 root cause, live arm: the username-keyed list-admit resolver admits everyone when RBAC is
+// off; an engine principal must stay DenyAll, a human must not.
+TEST_CASE("authz_model #6204: authorize_list_read does not legacy-open an engine principal",
+          "[pg][authz_model][6204][engine]") {
+    Rig r;
+    SECTION("RBAC off: engine DenyAll, human AdmitAll") {
+        r.rbac.set_rbac_enabled(false);
+        REQUIRE_FALSE(r.rbac.is_rbac_enabled());
+        auto engine = r.rbac.authorize_list_read("engine:vuln", "Response", "Read", &r.mgmt);
+        CHECK(engine.decision == yuzu::server::ListReadDecision::DenyAll);
+        CHECK(engine.visible_agents.empty());
+        auto human = r.rbac.authorize_list_read("alice", "Response", "Read", &r.mgmt);
+        CHECK(human.decision == yuzu::server::ListReadDecision::AdmitAll);
+    }
+    SECTION("RBAC on: an engine with an explicit grant is AdmitAll, without one DenyAll") {
+        REQUIRE(r.rbac.is_rbac_enabled());
+        auto none = r.rbac.authorize_list_read("engine:vuln", "Response", "Read", &r.mgmt);
+        CHECK(none.decision == yuzu::server::ListReadDecision::DenyAll);
+        REQUIRE(r.rbac.create_role({"EngineResponseReader6204", "", false, 0}).has_value());
+        REQUIRE(r.rbac.set_permission({"EngineResponseReader6204", "Response", "Read", "allow"})
+                    .has_value());
+        REQUIRE(r.rbac.assign_role({"engine", "engine:vuln", "EngineResponseReader6204"})
+                    .has_value());
+        auto granted = r.rbac.authorize_list_read("engine:vuln", "Response", "Read", &r.mgmt);
+        CHECK(granted.decision == yuzu::server::ListReadDecision::AdmitAll);
+    }
+}
+
 TEST_CASE("authz_model #1788: a service-scoped token narrows to its service, over a global grant "
           "(CDX-001, live arm)",
           "[pg][authz_model][1788][service]") {
@@ -647,4 +742,166 @@ TEST_CASE("authz_model meet: commutative and associative", "[authz_model][meet]"
     CHECK(*left_assoc == *right_assoc); // associative
     CHECK(left_assoc->size() == 1);
     CHECK(left_assoc->contains("a_3"));
+}
+
+// ── #6352: decommission narrows what a group-confined caller sees ─────────────────────────────
+//
+// The removal is driven through AgentDecommission (the feature's entry point), not a bare store call.
+// Exact sets, never "non-empty". Two visibility semantics are asserted separately because they
+// differ: the RBAC path (`visible_agents_for_permission`, which expands descendant groups) and the
+// legacy `get_visible_agents` (a direct join of members to role-assigned groups only).
+namespace {
+void decommission_memberships(yuzu::server::ManagementGroupStore& mgmt, const std::string& id) {
+    yuzu::server::AgentDecommission cascade{
+        yuzu::server::AgentDecommissionStores{.management_group_memberships = &mgmt}};
+    const auto r = cascade.decommission(id);
+    REQUIRE(r.ok());
+    REQUIRE(r.deleted == 1);
+}
+
+std::vector<std::string> sorted_vec(std::vector<std::string> v) {
+    std::sort(v.begin(), v.end());
+    return v;
+}
+} // namespace
+
+TEST_CASE("authz_model decommission memberships: decommission removes the agent from a group-confined caller's "
+          "RBAC-visible set (hierarchical)",
+          "[pg][authz][decommission]") {
+    Rig r;
+    // alice holds ExecReader on the PARENT group P; the RBAC path expands to C1 and C2.
+    r.group_assign(r.gP, "alice", "ExecReader");
+
+    auto before = r.rbac.visible_agents_for_permission("alice", "Execution", "Execute", &r.mgmt);
+    REQUIRE(before.has_value());
+    CHECK(sorted_vec(*before) == sorted_vec({"a_p", "a_c1", "a_c2"}));
+    CHECK(r.rbac.check_scoped_permission("alice", "Execution", "Execute", "a_c1", &r.mgmt));
+    auto composed_before = compose_exec_visible(r.rbac, "alice", &r.mgmt);
+    REQUIRE(composed_before.has_value());
+    CHECK(composed_before->size() == 3);
+
+    decommission_memberships(r.mgmt, "a_c1");
+
+    auto after = r.rbac.visible_agents_for_permission("alice", "Execution", "Execute", &r.mgmt);
+    REQUIRE(after.has_value());
+    CHECK(sorted_vec(*after) == sorted_vec({"a_p", "a_c2"}));
+    CHECK_FALSE(r.rbac.check_scoped_permission("alice", "Execution", "Execute", "a_c1", &r.mgmt));
+    CHECK(r.rbac.check_scoped_permission("alice", "Execution", "Execute", "a_c2", &r.mgmt));
+    auto composed_after = compose_exec_visible(r.rbac, "alice", &r.mgmt);
+    REQUIRE(composed_after.has_value());
+    CHECK(composed_after->size() == 2);
+    CHECK_FALSE(composed_after->contains("a_c1"));
+    // The other groups' members are untouched.
+    CHECK(r.mgmt.get_agent_groups("a_s").value() == std::vector<std::string>{r.gS});
+}
+
+TEST_CASE("authz_model decommission memberships: decommission removes the agent from the legacy direct-membership "
+          "visible set",
+          "[pg][authz][decommission]") {
+    Rig r;
+    // dora holds ExecReader on C1 itself, so the legacy join (members x role-assigned groups) sees
+    // exactly a_c1.
+    r.group_assign(r.gC1, "dora", "ExecReader");
+    auto before = r.mgmt.get_visible_agents("dora");
+    REQUIRE(before.has_value());
+    CHECK(sorted_vec(*before) == sorted_vec({"a_c1"}));
+
+    // And a parent-group grant does NOT reach a child's direct members on this path: alice on P
+    // sees only a_p (the hierarchical expansion is the RBAC path above, not this one).
+    r.group_assign(r.gP, "alice", "ExecReader");
+    CHECK(sorted_vec(r.mgmt.get_visible_agents("alice").value()) == sorted_vec({"a_p"}));
+
+    decommission_memberships(r.mgmt, "a_c1");
+
+    auto after = r.mgmt.get_visible_agents("dora");
+    REQUIRE(after.has_value()); // a value, not a degrade
+    CHECK(after->empty());
+    CHECK(sorted_vec(r.mgmt.get_visible_agents("alice").value()) == sorted_vec({"a_p"}));
+}
+
+// D2 consequence, pinned so it is a known property and not a surprise. With RBAC enforcement OFF the
+// legacy `get_visible_agents` answers `all_member_agents()` (every agent that has at least one
+// membership row), so an agent with NO membership rows, such as a decommissioned but still-connected
+// agent, drops out of the visible set of the callers that read `get_visible_agents` DIRECTLY
+// (`confine_destructive_targets` on the generic dispatch routes, the dashboard execute console,
+// instruction execute, Echo scan/re-enable/purge) until its next Register re-adds the ROOT group.
+// It does NOT drop out of `visible_agents_json` or `infrastructure_visible_set`, which return the
+// unfiltered registry with RBAC off, so the main device lists are unaffected.
+TEST_CASE("authz_model decommission memberships: with RBAC off, a decommissioned agent drops out of the legacy "
+          "visible set until it registers again",
+          "[pg][authz][decommission]") {
+    Rig r;
+    r.mgmt.set_rbac_enabled_probe([] { return false; });
+
+    auto before = r.mgmt.get_visible_agents("any-operator");
+    REQUIRE(before.has_value());
+    CHECK(sorted_vec(*before) == sorted_vec({"a_p", "a_c1", "a_c2", "a_s"}));
+
+    decommission_memberships(r.mgmt, "a_c1");
+    auto after = r.mgmt.get_visible_agents("any-operator");
+    REQUIRE(after.has_value());
+    CHECK(sorted_vec(*after) == sorted_vec({"a_p", "a_c2", "a_s"}));
+
+    // Register's one membership write brings it back (here a group stands in for the root group).
+    REQUIRE(r.mgmt.add_member(r.gP, "a_c1").has_value());
+    auto back = r.mgmt.get_visible_agents("any-operator");
+    REQUIRE(back.has_value());
+    CHECK(sorted_vec(*back) == sorted_vec({"a_p", "a_c1", "a_c2", "a_s"}));
+}
+
+// D4 pin. A caller whose ONLY Decommission:Delete is group-scoped passes the scoped check while the
+// agent is a member and is denied once the memberships are gone, so after a PARTIAL decommission that
+// caller cannot re-issue the DELETE (an Administrator with a global grant still can). Synthetic,
+// out-of-band authority: no shipped route can create such a holder (group scope assigns only
+// Operator/Viewer, neither seeded with Decommission:Delete, and set_permission has no route caller),
+// so this is a tripwire for the day one can.
+TEST_CASE("authz_model decommission memberships: a group-scoped Decommission:Delete holder is denied once the "
+          "memberships are gone (D4 pin)",
+          "[pg][authz][decommission]") {
+    Rig r;
+    REQUIRE(r.rbac.create_role({"DecomScoped", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"DecomScoped", "Decommission", "Delete", "allow"}).has_value());
+    r.group_assign(r.gC1, "erin", "DecomScoped");
+
+    CHECK(r.rbac.check_scoped_permission("erin", "Decommission", "Delete", "a_c1", &r.mgmt));
+    CHECK_FALSE(r.rbac.check_scoped_permission("erin", "Decommission", "Delete", "a_c2", &r.mgmt));
+
+    decommission_memberships(r.mgmt, "a_c1");
+
+    CHECK_FALSE(r.rbac.check_scoped_permission("erin", "Decommission", "Delete", "a_c1", &r.mgmt));
+}
+
+// Governance S1 pin (ADR-3018 Decision 9, owner ruling 2026-11-17). `Decommission:Delete` is the
+// authority to remove the device's membership rows in EVERY group, including groups the caller
+// could not otherwise write. This pins the INGREDIENTS of that asymmetry: the grant is split from
+// `ManagementGroup:Write` (check_permission), the seeded ITServiceOwner ceiling admits the
+// decommission pair for a service-scoped token (the device's service tag must also match, a
+// separate check), the seeded-empty `kServiceScopeGlobalSafe` keeps that same token out of the
+// global ManagementGroup:Write gate, and the cascade (which takes no caller) removes the
+// memberships. The ROUTE composition (a service-scoped token through the real
+// `AuthRoutes::require_scoped_permission` and `DELETE /api/v1/sle/agents/{id}`) is pinned in
+// test_sle_routes.cpp.
+TEST_CASE("authz_model: Decommission:Delete removes memberships without ManagementGroup:Write "
+          "(S1 pin)",
+          "[pg][authz][decommission]") {
+    Rig r;
+    REQUIRE(r.rbac.create_role({"DecomOnly", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"DecomOnly", "Decommission", "Delete", "allow"}).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "fay", "DecomOnly"}).has_value());
+
+    CHECK(r.rbac.check_permission("fay", "Decommission", "Delete"));
+    CHECK_FALSE(r.rbac.check_permission("fay", "ManagementGroup", "Write"));
+    CHECK_FALSE(r.rbac.check_permission("fay", "ManagementGroup", "Delete"));
+
+    // The seeded ITServiceOwner ceiling admits the decommission pair for a service-scoped token, and
+    // the seeded-empty global allow-list refuses that token the global member-removal gate.
+    CHECK(yuzu::server::authz::service_ceiling_check(r.rbac, "Decommission", "Delete").verdict ==
+          yuzu::server::authz::CeilingVerdict::Admit);
+    CHECK_FALSE(yuzu::server::authz::service_scope_global_safe("ManagementGroup", "Write"));
+
+    // The cascade (the effect of that grant) removes the memberships, whatever the caller's own
+    // group authority: the device ends up in no group.
+    REQUIRE(r.mgmt.get_agent_groups("a_c1").value() == std::vector<std::string>{r.gC1});
+    decommission_memberships(r.mgmt, "a_c1");
+    CHECK(r.mgmt.get_agent_groups("a_c1").value().empty());
 }

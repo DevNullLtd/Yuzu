@@ -31,6 +31,9 @@
 
 #include "netprobe_stats.hpp"
 
+#include <outbound_destination.hpp> // #8277: resolve-once, judge-all destination guard
+
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -92,22 +95,30 @@ struct Resolved {
     int family{0};
 };
 
-// getaddrinfo wrapper: first result for `family` (AF_UNSPEC = first of any).
-// nullopt on failure. The numeric-friendly hints make IP literals resolve
-// without a DNS round-trip.
-std::optional<Resolved> resolve_first(const std::string& target, int family) {
-    addrinfo hints{};
-    hints.ai_family = family;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res = nullptr;
-    if (getaddrinfo(target.c_str(), nullptr, &hints, &res) != 0 || !res)
-        return std::nullopt;
+// The endpoint-wide loopback opt-in (`agent.allow_loopback_destinations`), read ONCE in init().
+std::atomic<bool> g_allow_loopback{false};
+
+// Resolve ONCE, judge EVERY answer (outbound_destination.hpp), return the vetted answers. A refused
+// or unresolvable destination yields no address; `status` says which (closed tokens only).
+yuzu::shared::outbound::VettedTargets vet_target(const std::string& target) {
+    return yuzu::shared::outbound::vet_destination(
+        target, yuzu::shared::outbound::DestinationPolicy::never_probeable_tier(
+                    g_allow_loopback.load(std::memory_order_relaxed)));
+}
+
+Resolved to_resolved(const yuzu::shared::outbound::VettedSock& v) {
     Resolved r;
-    std::memcpy(&r.addr, res->ai_addr, res->ai_addrlen);
-    r.addr_len = static_cast<int>(res->ai_addrlen);
-    r.family = res->ai_family;
-    freeaddrinfo(res);
+    r.addr = v.addr;
+    r.addr_len = v.addr_len;
+    r.family = v.family;
     return r;
+}
+
+// Row status for a target that did not vet: a refusal is distinct from a failed lookup, and neither
+// carries the address.
+const char* vet_status_text(yuzu::shared::outbound::DestStatus st) {
+    return st == yuzu::shared::outbound::DestStatus::refused ? "refused-destination"
+                                                             : "resolve-failed";
 }
 
 void set_port(Resolved& r, int port) {
@@ -328,6 +339,16 @@ int do_icmp(yuzu::CommandContext& ctx, yuzu::Params params) {
             row.write_empty(sanitize_for_output(target), "icmp", "invalid-target");
             continue;
         }
+        const auto vetted = vet_target(target); // ALL answers judged, once
+        if (vetted.status != yuzu::shared::outbound::DestStatus::ok) {
+            row.write_empty(target, "icmp", vet_status_text(vetted.status));
+            continue;
+        }
+        const auto* v4 = vetted.first_of(AF_INET); // IPv4 only this slice
+        if (!v4) {
+            row.write_empty(target, "icmp", "resolve-failed");
+            continue;
+        }
         if (!session.ok()) {
 #ifndef _WIN32
             row.write_empty(target, "icmp",
@@ -337,11 +358,7 @@ int do_icmp(yuzu::CommandContext& ctx, yuzu::Params params) {
 #endif
             continue;
         }
-        auto dst = resolve_first(target, AF_INET); // IPv4 only this slice
-        if (!dst) {
-            row.write_empty(target, "icmp", "resolve-failed");
-            continue;
-        }
+        auto dst = std::optional<Resolved>{to_resolved(*v4)};
         std::vector<double> ok_ms;
         for (int i = 0; i < count; ++i) {
             if (i > 0)
@@ -378,11 +395,12 @@ int do_tcp(yuzu::CommandContext& ctx, yuzu::Params params) {
             row.write_empty(sanitize_for_output(target), proto, "invalid-target");
             continue;
         }
-        auto dst = resolve_first(target, AF_UNSPEC);
-        if (!dst) {
-            row.write_empty(target, proto, "resolve-failed");
+        const auto vetted = vet_target(target); // ALL answers judged, once
+        if (vetted.status != yuzu::shared::outbound::DestStatus::ok) {
+            row.write_empty(target, proto, vet_status_text(vetted.status));
             continue;
         }
+        auto dst = std::optional<Resolved>{to_resolved(vetted.addrs.front())}; // IPv4 first
         set_port(*dst, port);
         std::vector<double> ok_ms;
         for (int i = 0; i < count; ++i) {
@@ -482,7 +500,10 @@ public:
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
     }
 
-    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override {
+    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
+        g_allow_loopback.store(
+            yuzu::shared::outbound::loopback_opt_in(ctx.get_config("agent.allow_loopback_destinations")),
+            std::memory_order_relaxed);
 #ifdef _WIN32
         // Self-sufficient Winsock init (refcounted) — the agent process has
         // Winsock up via gRPC, but a plugin must not rely on that implicitly.

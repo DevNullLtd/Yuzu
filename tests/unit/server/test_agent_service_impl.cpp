@@ -7,10 +7,9 @@
  *
  * Pins three contracts called out in #117 (response-streaming coverage):
  *
- *   1. record_execution_id() registers the command_id → execution_id
+ *   1. record_command_dispatch() registers the command_id → (plugin, execution_id)
  *      mapping consumed at response receipt; passing an empty
- *      execution_id removes the entry (the documented "clear" semantics
- *      from agent_service_impl.cpp:586).
+ *      execution_id keeps the recorded one (it never clears it).
  *
  *   2. process_gateway_response() stamps execution_id onto every
  *      StoredResponse (RUNNING and terminal branches both), so the
@@ -28,15 +27,20 @@
  *      actually emits two stamped rows from a single mapping.
  */
 
+#include "delivery_pool_metrics.hpp"
 #include "agent_service_impl.hpp"
+#include "agent_reregistration_apply.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "agent_decommission.hpp"
 #include "agent_registry.hpp"
 #include "app_usage_store.hpp"
 #include "audit_store.hpp"
+#include "certificate_inventory_store.hpp"
 #include "enrollment_token_rejection.hpp"
 #include "event_bus.hpp"
+#include "execution_scope_rules.hpp" // #9163: the record owner stamp and ExecutionOwnerKey::owns
 #include "execution_tracker.hpp"
 #include "gateway_mgmt_stub_pool.hpp" // #4672: build_gateway_forward_terminal_failure
 #include "gateway_service_impl.hpp"
@@ -44,24 +48,37 @@
 #include "notification_store.hpp"
 #include "offload_target_store.hpp"
 #include "peer_ip.hpp"
+#include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "response_store.hpp"
 #include "test_auth_db_pg_helper.hpp" // WS-6 6.2: enrollment state is PG-backed
+#include "test_forensics_tier_fixture.hpp" // #4990: the catalogue-derived Forensics plugin set
+#include "test_mgmt_group_pg_helper.hpp" // #6352: real PG ManagementGroupStore for Register
 #include "test_offload_target_store_pg_helper.hpp"
+#include "test_provenance_fake.hpp" // #4990: harness record source when no tracker is wired
+#include "test_tracker_scope.hpp"
 #include "test_webhook_store_pg_helper.hpp"
 #include "typed_inventory_sources.hpp"
+#include "analytics_event_store.hpp"
+#include "update_registry.hpp"
 #include "webhook_store.hpp"
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/auto_approve.hpp>
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <random>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -69,15 +86,24 @@
 #include <vector>
 
 using yuzu::server::AuditStore;
+using yuzu::server::kRegisterInvalidAgentIdReasons;
 using yuzu::server::NotificationStore;
 using yuzu::server::OffloadAuthType;
 using yuzu::server::OffloadTargetStore;
 using yuzu::server::ResponseStore;
 using yuzu::server::StoredResponse;
+
+// #4990: reads in this file are test oracles, not an operator surface, so they take no tier
+// restriction (the tier itself is pinned in test_response_store.cpp / test_response_tier_filter.cpp).
+namespace {
+const auto kAllRows = yuzu::server::ResponseTierFilter::unrestricted_internal_consumer();
+} // namespace
 using yuzu::server::WebhookStore;
 using yuzu::server::detail::AgentRegistry;
 using yuzu::server::detail::AgentServiceImpl;
 using yuzu::server::detail::EventBus;
+using yuzu::test::TrackerScope;
+using yuzu::server::auth::PendingTransitionOutcome;
 using yuzu::server::pg::PgPool;
 namespace pg = yuzu::server::pg;
 
@@ -166,6 +192,12 @@ struct GatewayResponseHarness {
         REQUIRE(audit->is_open());
         svc.set_response_store(&responses);
         svc.set_audit_store(audit.get());
+        // #4990: unwired fails closed (error_detail is sanitized for every plugin), so the
+        // ordinary-plugin cases below need the set wired like production.
+        svc.set_forensics_plugin_set(&yuzu::server::test::forensics_plugin_set());
+        // #4990: a frame's plugin comes from a dispatch record; without a tracker this harness
+        // answers with the id's prefix (a TrackerScope clears it and reads real records).
+        yuzu::test::use_prefix_provenance(svc);
     }
 
     static apb::CommandResponse make_response(const std::string& command_id,
@@ -187,76 +219,28 @@ struct GatewayResponseHarness {
 // Bare GatewayResponseHarness leaves execution_tracker_ at nullptr, so the
 // entire notify_exec_tracker body (5-status enum mapping, empty-execution_id
 // early-return, null-tracker early-return) was dead in test. TrackerScope
-// constructs a real in-memory ExecutionTracker and wires it via
+// (test_tracker_scope.hpp) constructs a real ExecutionTracker and wires it via
 // set_execution_tracker; destruction order is managed so the borrowed pointer
 // in svc is nulled before the tracker destructs (mirrors the production
-// shutdown contract documented at agent_service_impl.hpp:113).
+// shutdown contract documented on AgentServiceImpl::set_execution_tracker).
 
-namespace {
+// ── record_command_dispatch ────────────────────────────────────────────────
 
-/// MEMBER ORDER LOAD-BEARING: `tracker` is owned outright (against the
-/// caller-supplied pool), `svc` borrows `tracker.get()` (via
-/// `set_execution_tracker`). The dtor MUST run set_execution_tracker(nullptr)
-/// → tracker.reset(), in that exact order, so the borrowed-pointer chain is
-/// unwound from the outside in. Reordering the member declarations or
-/// replacing the user-defined dtor with `= default` would silently break the
-/// contract — there is no compile-time guard. Mirrors the production
-/// ServerImpl "drain gRPC → null setter → reset" shutdown sequence at
-/// agent_service_impl.hpp:113.
-struct TrackerScope {
-    std::unique_ptr<yuzu::server::ExecutionTracker> tracker;
-    AgentServiceImpl* svc{nullptr};
-
-    TrackerScope(AgentServiceImpl& s, yuzu::server::pg::PgPool& pool) : svc(&s) {
-        tracker = std::make_unique<yuzu::server::ExecutionTracker>(pool);
-        REQUIRE(tracker->is_open());
-        svc->set_execution_tracker(tracker.get());
-    }
-    ~TrackerScope() {
-        if (svc)
-            svc->set_execution_tracker(nullptr);
-        tracker.reset();
-    }
-
-    TrackerScope(const TrackerScope&) = delete;
-    TrackerScope& operator=(const TrackerScope&) = delete;
-
-    /// Create an execution row on the bound tracker, return its id. Matches
-    /// the `GatewayResponseHarness::make_response` static-factory pattern —
-    /// keeps test bodies focused on the assertion, not boilerplate. Call
-    /// sites read `auto exec_id = ts.make_exec();`.
-    std::string make_exec(int agents_targeted = 1) {
-        yuzu::server::Execution exec;
-        exec.definition_id = "def-test";
-        exec.scope_expression = "agent_id = 'agent-1'";
-        exec.dispatched_by = "tester";
-        exec.status = "running";
-        exec.agents_targeted = agents_targeted;
-        auto id = tracker->create_execution(exec);
-        REQUIRE(id.has_value());
-        return *id;
-    }
-};
-
-} // namespace
-
-// ── record_execution_id ────────────────────────────────────────────────────
-
-TEST_CASE("record_execution_id: terminal response stamps mapped execution_id",
+TEST_CASE("record_command_dispatch: terminal response stamps mapped execution_id",
           "[pg][agent_service][executions][pr2]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
-    // HA WS-1(1b): record_execution_id now routes through ExecutionTracker
+    // HA WS-1(1b): record_command_dispatch routes through ExecutionTracker
     // (PG-backed), so this test needs one wired — mirrors the #872 tests.
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-A", "exec-42");
+    h.svc.record_command_dispatch("cmd-A", "echo", "", "exec-42");
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::SUCCESS,
                                                       /*output=*/"", /*exit_code=*/0);
     h.svc.process_gateway_response("agent-1", resp);
 
-    auto rows_opt = h.responses.query_by_execution("exec-42");
+    auto rows_opt = h.responses.query_by_execution("exec-42", kAllRows);
     REQUIRE(rows_opt.has_value());
     const auto& rows = *rows_opt;
     REQUIRE(rows.size() == 1);
@@ -266,26 +250,90 @@ TEST_CASE("record_execution_id: terminal response stamps mapped execution_id",
     CHECK(rows[0].status == static_cast<int>(apb::CommandResponse::SUCCESS));
 }
 
-TEST_CASE("record_execution_id: empty execution_id removes the mapping",
+TEST_CASE("record_command_dispatch: an empty execution_id never erases a recorded one",
           "[pg][agent_service][executions][pr2]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-A", "exec-42");
-    h.svc.record_execution_id("cmd-A", ""); // documented clear semantics
+    h.svc.record_command_dispatch("cmd-A", "echo", "", "exec-42");
+    // A re-drive of the same occurrence that does not carry the execution id (#4990): the record
+    // keeps the correlation, and the plugin stays the first writer's.
+    h.svc.record_command_dispatch("cmd-A", "echo", "", "");
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::SUCCESS);
     h.svc.process_gateway_response("agent-1", resp);
 
-    auto by_exec = h.responses.query_by_execution("exec-42");
+    auto by_exec = h.responses.query_by_execution("exec-42", kAllRows);
     REQUIRE(by_exec.has_value());
-    CHECK(by_exec->empty()); // mapping cleared → row not tagged
-    auto by_cmd_opt = h.responses.get_by_instruction("cmd-A");
-    REQUIRE(by_cmd_opt.has_value());
-    const auto& by_cmd = *by_cmd_opt;
-    REQUIRE(by_cmd.size() == 1);
-    CHECK(by_cmd[0].execution_id.empty());
+    REQUIRE(by_exec->size() == 1);
+    CHECK((*by_exec)[0].execution_id == "exec-42");
+    CHECK((*by_exec)[0].plugin == "echo");
+}
+
+// #9163: the wrapper threads the dispatch owner to the record, the owner stamped the way
+// `ServerImpl::derive_dispatch_caller` stamps it (`stamp_record_owner`, #9703)
+// binds a poll only for the session that dispatched, and a different owner on the same id changes
+// nothing.
+TEST_CASE("record_command_dispatch: the owner is recorded, binds only its own session, and a "
+          "conflicting owner leaves the record unchanged (#9163)",
+          "[pg][agent_service][executions][owner_key]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+
+    yuzu::server::auth::Session mina;
+    mina.username = "mina";
+    yuzu::server::auth::Session carol;
+    carol.username = "carol";
+    yuzu::server::auth::Session svc_token; // a service-scoped token minted by mina
+    svc_token.username = "mina";
+    svc_token.token_scope_service = "A";
+    const auto stamp = [](const yuzu::server::auth::Session& s) {
+        yuzu::server::DispatchCaller c;
+        yuzu::server::stamp_record_owner(c, s);
+        return c.record_owner;
+    };
+
+    SECTION("an operator dispatch records the owner and only that operator owns the record") {
+        h.svc.record_command_dispatch("echo-own-1", "echo", "sql", "exec-1", nullptr, stamp(mina));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-1");
+        REQUIRE(rec.has_value());
+        CHECK(rec->plugin == "echo");
+        CHECK(rec->action == "sql");
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(carol).owns(*rec));
+        // The minting account's service-scoped token owns nothing, even for its minter's record.
+        CHECK_FALSE(yuzu::server::execution_owner_key(svc_token).owns(*rec));
+    }
+    SECTION("a service-scoped session stamps an empty owner: the record is owned by nobody") {
+        CHECK(stamp(svc_token).empty());
+        h.svc.record_command_dispatch("echo-own-2", "echo", "sql", "exec-1", nullptr,
+                                      stamp(svc_token));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-2");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+        CHECK_FALSE(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(svc_token).owns(*rec));
+    }
+    SECTION("a dispatch with no owner argument records an empty owner") {
+        h.svc.record_command_dispatch("echo-own-3", "echo", "sql", "exec-1");
+        const auto rec = ts.tracker->lookup_command_record("echo-own-3");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+        CHECK_FALSE(yuzu::server::execution_owner_key(mina).owns(*rec));
+    }
+    SECTION("a second dispatch of the same id by another operator changes nothing") {
+        h.svc.record_command_dispatch("echo-own-4", "echo", "sql", "exec-1", nullptr, stamp(mina));
+        h.svc.record_command_dispatch("echo-own-4", "echo", "sql", "exec-2", nullptr, stamp(carol));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-4");
+        REQUIRE(rec.has_value());
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(carol).owns(*rec));
+    }
 }
 
 // ── process_gateway_response: per-status branches ──────────────────────────
@@ -300,14 +348,14 @@ TEST_CASE("process_gateway_response: RUNNING streaming row carries execution_id"
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-stream", "exec-stream");
+    h.svc.record_command_dispatch("cmd-stream", "echo", "", "exec-stream");
 
     auto running =
         GatewayResponseHarness::make_response("cmd-stream", apb::CommandResponse::RUNNING,
                                               /*output=*/"row-1");
     h.svc.process_gateway_response("agent-1", running);
 
-    auto rows_opt = h.responses.query_by_execution("exec-stream");
+    auto rows_opt = h.responses.query_by_execution("exec-stream", kAllRows);
     REQUIRE(rows_opt.has_value());
     const auto& rows = *rows_opt;
     REQUIRE(rows.size() == 1);
@@ -321,7 +369,7 @@ TEST_CASE("process_gateway_response: FAILURE preserves error_detail and executio
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-fail", "exec-fail");
+    h.svc.record_command_dispatch("cmd-fail", "echo", "", "exec-fail");
 
     auto resp = GatewayResponseHarness::make_response("cmd-fail", apb::CommandResponse::FAILURE,
                                                       /*output=*/"",
@@ -329,7 +377,7 @@ TEST_CASE("process_gateway_response: FAILURE preserves error_detail and executio
     resp.mutable_error()->set_message("plugin returned non-zero");
     h.svc.process_gateway_response("agent-1", resp);
 
-    auto rows_opt = h.responses.query_by_execution("exec-fail");
+    auto rows_opt = h.responses.query_by_execution("exec-fail", kAllRows);
     REQUIRE(rows_opt.has_value());
     const auto& rows = *rows_opt;
     REQUIRE(rows.size() == 1);
@@ -358,7 +406,7 @@ TEST_CASE("process_gateway_response: a #4672 synthetic gateway-forward terminal 
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-gwfwd", "exec-gwfwd");
+    h.svc.record_command_dispatch("cmd-gwfwd", "echo", "", "exec-gwfwd");
 
     auto synth = yuzu::server::build_gateway_forward_terminal_failure(
         "cmd-gwfwd", "gateway_unauthenticated",
@@ -366,7 +414,7 @@ TEST_CASE("process_gateway_response: a #4672 synthetic gateway-forward terminal 
         "not delivered");
     h.svc.process_gateway_response("agent-1", synth);
 
-    auto rows_opt = h.responses.query_by_execution("exec-gwfwd");
+    auto rows_opt = h.responses.query_by_execution("exec-gwfwd", kAllRows);
     REQUIRE(rows_opt.has_value());
     const auto& rows = *rows_opt;
     REQUIRE(rows.size() == 1);
@@ -398,7 +446,7 @@ TEST_CASE("process_gateway_response: a command left RUNNING then hit by a #4672 
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-stuck", "exec-stuck");
+    h.svc.record_command_dispatch("cmd-stuck", "echo", "", "exec-stuck");
 
     auto running = GatewayResponseHarness::make_response(
         "cmd-stuck", apb::CommandResponse::RUNNING, /*output=*/"still going");
@@ -409,7 +457,7 @@ TEST_CASE("process_gateway_response: a command left RUNNING then hit by a #4672 
         "Gateway unreachable after 3 attempts — command not delivered");
     h.svc.process_gateway_response("agent-1", synth);
 
-    auto rows_opt = h.responses.query_by_execution("exec-stuck");
+    auto rows_opt = h.responses.query_by_execution("exec-stuck", kAllRows);
     REQUIRE(rows_opt.has_value());
     const auto& rows = *rows_opt;
     REQUIRE(rows.size() == 1); // updated in place, not a second orphaned row
@@ -418,7 +466,7 @@ TEST_CASE("process_gateway_response: a command left RUNNING then hit by a #4672 
          "[gateway_unavailable] Gateway unreachable after 3 attempts — command not delivered");
 }
 
-TEST_CASE("process_gateway_response: each of the five #4672 reason codes produces a distinct, "
+TEST_CASE("process_gateway_response: each of the six forward reason codes produces a distinct, "
           "resolved FAILURE row",
           "[pg][agent_service][executions][4672]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -433,13 +481,16 @@ TEST_CASE("process_gateway_response: each of the five #4672 reason codes produce
     // Gate 4 consistency-auditor SHOULD (2026-09-21): this list previously
     // omitted "gateway_forward_failed" (the generic non-UNAVAILABLE
     // grpc-status branch, the 5th of forward_gateway_pending's 5 terminal-
-    // failure call sites) — a typo/rename there would have gone uncaught.
+    // failure call sites) — a typo/rename there would have gone uncaught. The sixth code,
+    // "gateway_forward_spawn_failed" (#2146), is passed by the spawn/setup guard around the whole
+    // per-command body; six reason codes, seven call sites ("gateway_unavailable" is passed at two).
     const Case cases[] = {
         {"cmd-unauth", "gateway_unauthenticated"},
         {"cmd-unavail", "gateway_unavailable"},
         {"cmd-unknown-cluster", "gateway_unknown_cluster"},
         {"cmd-mismatch", "gateway_agent_mismatch"},
         {"cmd-forward-failed", "gateway_forward_failed"},
+        {"cmd-forward-spawn-failed", "gateway_forward_spawn_failed"},
     };
     for (const auto& c : cases) {
         INFO("reason=" << c.reason);
@@ -447,7 +498,7 @@ TEST_CASE("process_gateway_response: each of the five #4672 reason codes produce
             yuzu::server::build_gateway_forward_terminal_failure(c.command_id, c.reason, c.reason);
         h.svc.process_gateway_response("agent-1", synth);
 
-        auto by_cmd_opt = h.responses.get_by_instruction(c.command_id);
+        auto by_cmd_opt = h.responses.get_by_instruction(c.command_id, kAllRows);
         REQUIRE(by_cmd_opt.has_value());
         const auto& by_cmd = *by_cmd_opt;
         REQUIRE(by_cmd.size() == 1);
@@ -459,7 +510,7 @@ TEST_CASE("process_gateway_response: each of the five #4672 reason codes produce
 TEST_CASE("process_gateway_response: unmapped command_id stamps empty execution_id",
           "[pg][agent_service][executions][pr2]") {
     // Out-of-band dispatch (CLI / direct gRPC) bypasses the dispatch path
-    // that calls record_execution_id. The receipt path must degrade to an
+    // that calls record_command_dispatch. The receipt path must degrade to an
     // empty execution_id rather than crashing or inventing a value.
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -471,7 +522,7 @@ TEST_CASE("process_gateway_response: unmapped command_id stamps empty execution_
     auto resp = GatewayResponseHarness::make_response("cmd-orphan", apb::CommandResponse::SUCCESS);
     h.svc.process_gateway_response("agent-1", resp);
 
-    auto by_cmd_opt = h.responses.get_by_instruction("cmd-orphan");
+    auto by_cmd_opt = h.responses.get_by_instruction("cmd-orphan", kAllRows);
     REQUIRE(by_cmd_opt.has_value());
     const auto& by_cmd = *by_cmd_opt;
     REQUIRE(by_cmd.size() == 1);
@@ -506,7 +557,7 @@ TEST_CASE("process_gateway_response: terminal branch does NOT erase mapping "
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-fan", "exec-fan");
+    h.svc.record_command_dispatch("cmd-fan", "echo", "", "exec-fan");
 
     struct AgentTerminal {
         const char* agent;
@@ -523,7 +574,7 @@ TEST_CASE("process_gateway_response: terminal branch does NOT erase mapping "
         h.svc.process_gateway_response(t.agent, r);
     }
 
-    auto rows_opt = h.responses.query_by_execution("exec-fan");
+    auto rows_opt = h.responses.query_by_execution("exec-fan", kAllRows);
     REQUIRE(rows_opt.has_value());
     const auto& rows = *rows_opt;
     REQUIRE(rows.size() == 4);
@@ -547,16 +598,16 @@ TEST_CASE("process_gateway_response: __timing__ sentinel takes the early-return 
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-time", "exec-time");
+    h.svc.record_command_dispatch("cmd-time", "echo", "", "exec-time");
 
     auto timing = GatewayResponseHarness::make_response("cmd-time", apb::CommandResponse::RUNNING,
                                                         /*output=*/"__timing__|elapsed=42");
     h.svc.process_gateway_response("agent-1", timing);
 
-    auto time_by_exec = h.responses.query_by_execution("exec-time");
+    auto time_by_exec = h.responses.query_by_execution("exec-time", kAllRows);
     REQUIRE(time_by_exec.has_value());
     CHECK(time_by_exec->empty());
-    auto time_by_cmd = h.responses.get_by_instruction("cmd-time");
+    auto time_by_cmd = h.responses.get_by_instruction("cmd-time", kAllRows);
     REQUIRE(time_by_cmd.has_value());
     CHECK(time_by_cmd->empty());
 }
@@ -574,7 +625,7 @@ TEST_CASE("process_gateway_response: terminal SUCCESS folds into existing RUNNIN
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-mix", "exec-mix");
+    h.svc.record_command_dispatch("cmd-mix", "echo", "", "exec-mix");
 
     auto r1 = GatewayResponseHarness::make_response("cmd-mix", apb::CommandResponse::RUNNING,
                                                     /*output=*/"line-1");
@@ -585,7 +636,7 @@ TEST_CASE("process_gateway_response: terminal SUCCESS folds into existing RUNNIN
     auto r3 = GatewayResponseHarness::make_response("cmd-mix", apb::CommandResponse::SUCCESS);
     h.svc.process_gateway_response("agent-1", r3);
 
-    auto rows_opt = h.responses.query_by_execution("exec-mix");
+    auto rows_opt = h.responses.query_by_execution("exec-mix", kAllRows);
     REQUIRE(rows_opt.has_value());
     const auto& rows = *rows_opt;
     REQUIRE(rows.size() == 2);
@@ -605,12 +656,12 @@ TEST_CASE("process_gateway_response: terminal frame WITH output still inserts",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-direct", "exec-direct");
+    h.svc.record_command_dispatch("cmd-direct", "echo", "", "exec-direct");
     auto only = GatewayResponseHarness::make_response("cmd-direct", apb::CommandResponse::SUCCESS,
                                                       /*output=*/"final-data");
     h.svc.process_gateway_response("agent-1", only);
 
-    auto rows_opt = h.responses.query_by_execution("exec-direct");
+    auto rows_opt = h.responses.query_by_execution("exec-direct", kAllRows);
     REQUIRE(rows_opt.has_value());
     const auto& rows = *rows_opt;
     REQUIRE(rows.size() == 1);
@@ -634,22 +685,22 @@ TEST_CASE("process_gateway_response: re-mapping a command_id updates the stamp",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_execution_id("cmd-re", "exec-old");
+    h.svc.record_command_dispatch("cmd-re", "echo", "", "exec-old");
     auto first = GatewayResponseHarness::make_response("cmd-re", apb::CommandResponse::RUNNING,
                                                        /*output=*/"old");
     h.svc.process_gateway_response("agent-1", first);
 
-    h.svc.record_execution_id("cmd-re", "exec-new");
+    h.svc.record_command_dispatch("cmd-re", "echo", "", "exec-new");
     auto second = GatewayResponseHarness::make_response("cmd-re", apb::CommandResponse::SUCCESS);
     h.svc.process_gateway_response("agent-1", second);
 
-    auto old_rows_opt = h.responses.query_by_execution("exec-old");
+    auto old_rows_opt = h.responses.query_by_execution("exec-old", kAllRows);
     REQUIRE(old_rows_opt.has_value());
     const auto& old_rows = *old_rows_opt;
     REQUIRE(old_rows.size() == 1);
     CHECK(old_rows[0].status == static_cast<int>(apb::CommandResponse::RUNNING));
 
-    auto new_rows_opt = h.responses.query_by_execution("exec-new");
+    auto new_rows_opt = h.responses.query_by_execution("exec-new", kAllRows);
     REQUIRE(new_rows_opt.has_value());
     const auto& new_rows = *new_rows_opt;
     REQUIRE(new_rows.size() == 1);
@@ -800,6 +851,47 @@ TEST_CASE("evaluate_peer_binding: exact match short-circuits to ok (#1128)",
     const std::vector<std::string> wide{"0.0.0.0/0"};
     CHECK(AgentServiceImpl::evaluate_peer_binding(true, "10.0.0.1", "8.8.8.8", false, wide) ==
           O::exact_ok);
+}
+
+// ── ADR-3011 — does the Subscribe peer prove the agent? (stream_identity_bound) ──
+
+TEST_CASE("[stream_identity_bound] no identities is unbound: a plaintext listener and a TLS peer "
+          "with no client certificate both reach here with nothing (ADR-3011)",
+          "[agent_service][stream_identity_bound]") {
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "agent-1", false, false));
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "agent-1", true, true));
+}
+
+TEST_CASE("[stream_identity_bound] identities that do not contain the agent id are unbound "
+          "(a mismatched certificate)",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> other{"agent-2", "yuzu://install/agent/agent-2"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(other, "agent-1", false, false));
+    // The match is exact: a prefix or a different case is a different identity.
+    const std::vector<std::string> near{"agent-10", "AGENT-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(near, "agent-1", false, false));
+}
+
+TEST_CASE("[stream_identity_bound] a matching identity the wired recognizer rejects is unbound "
+          "(a foreign CA with a spoofed name)",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"agent-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(ids, "agent-1", /*recognizer_wired=*/true,
+                                                        /*recognised=*/false));
+}
+
+TEST_CASE("[stream_identity_bound] a matching identity with no recognizer wired, or one the "
+          "recognizer accepts, is bound",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"host.example", "agent-1"};
+    CHECK(AgentServiceImpl::stream_identity_bound(ids, "agent-1", false, false));
+    CHECK(AgentServiceImpl::stream_identity_bound(ids, "agent-1", true, true));
+}
+
+TEST_CASE("[stream_identity_bound] an empty agent id is unbound", "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"", "agent-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(ids, "", false, false));
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "", true, true));
 }
 
 TEST_CASE("evaluate_peer_binding: default (no accommodation) rejects a mismatch (#1128)",
@@ -1171,6 +1263,537 @@ TEST_CASE("Register: rejects empty agent_id with INVALID_ARGUMENT (W1.4 R2 / UP-
     CHECK(h.metrics.counter("yuzu_register_invalid_agent_id_total", labels).value() == 1.0);
 }
 
+TEST_CASE("Register: rejects an agent_id with an embedded NUL with INVALID_ARGUMENT",
+          "[pg][agent_service][register][failclosed]") {
+    // libpq text binds are NUL-terminated C strings, so an id containing a NUL byte is refused
+    // at the door with its own metric reason, and the length reason must NOT tick (a NUL id is
+    // within the length bound).
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+
+    apb::RegisterRequest req;
+    req.mutable_info()->set_agent_id(std::string("agent-a\0x", 9));
+    req.mutable_info()->set_hostname("host");
+    req.mutable_info()->mutable_platform()->set_os("linux");
+    req.mutable_info()->mutable_platform()->set_arch("x86_64");
+
+    apb::RegisterResponse resp;
+    auto status = h.svc.Register(/*context=*/nullptr, &req, &resp);
+
+    CHECK(status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK(h.metrics.counter("yuzu_register_invalid_agent_id_total", yuzu::Labels{{"reason", "nul"}})
+              .value() == 1.0);
+    CHECK(h.metrics
+              .counter("yuzu_register_invalid_agent_id_total", yuzu::Labels{{"reason", "length"}})
+              .value() == 0.0);
+}
+
+TEST_CASE("ProxyRegister: rejects an agent_id with an embedded NUL with INVALID_ARGUMENT",
+          "[pg][agent_service][register][gateway][failclosed]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+
+    apb::RegisterRequest req;
+    req.mutable_info()->set_agent_id(std::string("agent-a\0x", 9));
+    req.mutable_info()->set_hostname("host");
+    req.mutable_info()->mutable_platform()->set_os("linux");
+    req.mutable_info()->mutable_platform()->set_arch("x86_64");
+
+    apb::RegisterResponse resp;
+    auto status = gateway_svc.ProxyRegister(/*context=*/nullptr, &req, &resp);
+
+    CHECK(status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    yuzu::Labels labels{{"reason", "nul"}, {"source", "gateway_proxy"}};
+    CHECK(h.metrics.counter("yuzu_register_invalid_agent_id_total", labels).value() == 1.0);
+    CHECK(h.registry.trusted_gateway_peer_count() == 0);
+}
+
+TEST_CASE("Register: logs a claimed agent_id with control bytes neutralised",
+          "[pg][agent_service][register][failclosed]") {
+    // The enrollment store rejects control bytes in an agent_id only after the claimed id has
+    // reached Register, so the lines Register writes first must print it neutralised, never raw.
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+
+    apb::RegisterRequest req;
+    req.mutable_info()->set_agent_id("agent x=1\nfake");
+    req.mutable_info()->set_hostname("host");
+    req.mutable_info()->mutable_platform()->set_os("linux");
+    req.mutable_info()->mutable_platform()->set_arch("x86_64");
+
+    apb::RegisterResponse resp;
+    yuzu::test::LogCapture cap;
+    auto status = h.svc.Register(/*context=*/nullptr, &req, &resp);
+    cap.stop();
+
+    CHECK_FALSE(status.ok());
+    CHECK(cap.text().find("agent_id refused by the enrollment store (control byte or ',') for "
+                          "agent agent_x_1_fake") != std::string::npos);
+    CHECK(cap.text().find("agent x=1") == std::string::npos);
+}
+
+TEST_CASE("ProxyRegister: logs a claimed agent_id with control bytes neutralised",
+          "[pg][agent_service][register][gateway][failclosed]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+
+    apb::RegisterRequest req;
+    req.mutable_info()->set_agent_id("agent x=1\nfake");
+    req.mutable_info()->set_hostname("host");
+    req.mutable_info()->mutable_platform()->set_os("linux");
+    req.mutable_info()->mutable_platform()->set_arch("x86_64");
+
+    apb::RegisterResponse resp;
+    yuzu::test::LogCapture cap;
+    auto status = gateway_svc.ProxyRegister(/*context=*/nullptr, &req, &resp);
+    cap.stop();
+
+    CHECK_FALSE(status.ok());
+    CHECK(cap.text().find("agent_id refused by the enrollment store (control byte or ',') for "
+                          "agent agent_x_1_fake") != std::string::npos);
+    CHECK(cap.text().find("agent x=1") == std::string::npos);
+}
+
+namespace {
+
+apb::RegisterRequest make_register_request(const std::string& agent_id) {
+    apb::RegisterRequest req;
+    req.mutable_info()->set_agent_id(agent_id);
+    req.mutable_info()->set_hostname("host");
+    req.mutable_info()->mutable_platform()->set_os("linux");
+    req.mutable_info()->mutable_platform()->set_arch("x86_64");
+    return req;
+}
+
+double invalid_id_count(yuzu::MetricsRegistry& m, const char* reason, bool gateway) {
+    yuzu::Labels labels{{"reason", reason}};
+    if (gateway)
+        labels.emplace_back("source", "gateway_proxy");
+    return m.counter("yuzu_register_invalid_agent_id_total", labels).value();
+}
+
+} // namespace
+
+// The length, NUL and charset refusals name the claimed id, neutralised, so an operator can tell
+// which agent was refused; the raw form (space, '=', NUL) must never reach the line.
+TEST_CASE("Register: the length, NUL and charset refusals log the claimed id neutralised",
+          "[pg][agent_service][register][failclosed]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+
+    struct Shape {
+        std::string id;
+        std::string line;   // the refusal text that must appear
+        std::string folded; // the neutralised id that must follow it
+        std::string raw;    // a raw fragment that must not appear
+    };
+    const std::vector<Shape> shapes{
+        {"x y=" + std::string(300, 'A'), "agent_id length 304 (max 256, empty disallowed) for agent ",
+         "x_y_AAAA", "x y="},
+        {std::string("agent a\0x=1", 11), "agent_id contains an embedded NUL for agent ",
+         "agent_a_x_1", "x=1"},
+        {"agent a=1", "characters outside [A-Za-z0-9._:-] (or is only dots) for agent ",
+         "agent_a_1", "a=1"},
+    };
+    for (const auto& sh : shapes) {
+        INFO("line=" << sh.line);
+        auto req = make_register_request(sh.id);
+        apb::RegisterResponse resp;
+        yuzu::test::LogCapture cap;
+        auto status = h.svc.Register(/*context=*/nullptr, &req, &resp);
+        cap.stop();
+        CHECK(status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+        CHECK(cap.text().find("Register rejected: ") != std::string::npos);
+        CHECK(cap.text().find(sh.line + sh.folded) != std::string::npos);
+        CHECK(cap.text().find(sh.raw) == std::string::npos);
+        CHECK(yuzu::test::stray_control_bytes(cap.text()) == 0);
+    }
+}
+
+TEST_CASE("ProxyRegister: the length, NUL and charset refusals log the claimed id neutralised",
+          "[pg][agent_service][register][gateway][failclosed]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+
+    struct Shape {
+        std::string id;
+        std::string line;
+        std::string folded;
+        std::string raw;
+    };
+    const std::vector<Shape> shapes{
+        {"x y=" + std::string(300, 'A'),
+         "agent_id length 304 (max 256, empty disallowed) for agent ", "x_y_AAAA", "x y="},
+        {std::string("agent a\0x=1", 11), "agent_id contains an embedded NUL for agent ",
+         "agent_a_x_1", "x=1"},
+        {"agent a=1", "characters outside [A-Za-z0-9._:-] (or is only dots) for agent ",
+         "agent_a_1", "a=1"},
+    };
+    for (const auto& sh : shapes) {
+        INFO("line=" << sh.line);
+        auto req = make_register_request(sh.id);
+        apb::RegisterResponse resp;
+        yuzu::test::LogCapture cap;
+        auto status = gateway_svc.ProxyRegister(/*context=*/nullptr, &req, &resp);
+        cap.stop();
+        CHECK(status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+        CHECK(cap.text().find("ProxyRegister rejected: ") != std::string::npos);
+        CHECK(cap.text().find(sh.line + sh.folded) != std::string::npos);
+        CHECK(cap.text().find(sh.raw) == std::string::npos);
+        CHECK(yuzu::test::stray_control_bytes(cap.text()) == 0);
+    }
+}
+
+TEST_CASE("kRegisterInvalidAgentIdReasons is the closed reason set the seed function creates, "
+          "idempotently",
+          "[agent_service][register][metrics]") {
+    // This proves only that the seed function creates exactly the documented reason set (direct
+    // and gateway_proxy series, all at 0, with HELP/TYPE) and that seeding twice is harmless. It
+    // does not look at the increment sites: the "Register increment sites only use the closed
+    // reason set" case below reads their source text for that.
+    const std::vector<std::string> expected{"length", "nul", "control", "charset"};
+    const std::vector<std::string> actual(kRegisterInvalidAgentIdReasons.begin(),
+                                          kRegisterInvalidAgentIdReasons.end());
+    CHECK(actual == expected);
+
+    // The REAL seed function ServerImpl calls at construction: a pre-seeded series reads 0 and is
+    // the same series a later rejection increments, and the family carries its HELP/TYPE lines.
+    yuzu::MetricsRegistry m;
+    yuzu::server::seed_register_invalid_agent_id_series(m);
+    const auto text = m.serialize();
+    CHECK(text.find("# HELP yuzu_register_invalid_agent_id_total ") != std::string::npos);
+    CHECK(text.find("# TYPE yuzu_register_invalid_agent_id_total counter") != std::string::npos);
+    for (const auto& reason : expected) {
+        CHECK(text.find("yuzu_register_invalid_agent_id_total{reason=\"" + reason + "\"} 0") !=
+              std::string::npos);
+        CHECK(text.find("yuzu_register_invalid_agent_id_total{reason=\"" + reason +
+                        "\",source=\"gateway_proxy\"} 0") != std::string::npos);
+    }
+
+    // Idempotent: a second seed neither throws nor changes the exposition.
+    yuzu::server::seed_register_invalid_agent_id_series(m);
+    CHECK(m.serialize() == text);
+}
+
+namespace {
+std::string read_server_source(const char* name) {
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / name, std::ios::binary);
+    REQUIRE(in.is_open());
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// Every `"reason", "<x>"` literal passed to yuzu_register_invalid_agent_id_total in `src`.
+// Tolerant of whitespace and line breaks between the tokens.
+std::vector<std::string> register_invalid_id_reasons(const std::string& src) {
+    static const std::regex re(
+        R"re(yuzu_register_invalid_agent_id_total"\s*,\s*\{\{\s*"reason"\s*,\s*"([^"]*)")re");
+    std::vector<std::string> out;
+    for (std::sregex_iterator it(src.begin(), src.end(), re), end; it != end; ++it)
+        out.push_back((*it)[1].str());
+    return out;
+}
+} // namespace
+
+TEST_CASE("Register increment sites only use the closed reason set, and ServerImpl still seeds it",
+          "[agent_service][register][metrics]") {
+#ifndef YUZU_SERVER_SRC_DIR
+#error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
+#endif
+    // Wiring pin: the seed function above is only useful while server.cpp still calls it.
+    // The pin is the exact call spelling, counted after every `/* ... */` block and every `//`
+    // line remainder is removed in one left-to-right pass (whichever comment opener comes first
+    // wins, so a `/*` inside a line comment opens nothing), so a commented-out call, a trailing
+    // comment and a prose mention in a block or line comment do not satisfy it. The call text
+    // contains no quote or slash, so a plain strip is enough. The limits: the strip is not
+    // string-literal aware (a `//` or `/*` inside a string literal removes text that is code),
+    // and it does not see preprocessor exclusion (`#if 0`), so a call inside a disabled region
+    // still counts. The first limit already applies to server.cpp: the literal "/scim/v2/*" near
+    // the SCIM request counter opens a phantom block comment that removes a stretch of real code
+    // after it, so a duplicate call placed there would not be counted (the pin around the real
+    // call, which is far from that stretch, is unaffected).
+    {
+        const std::string raw_src = read_server_source("server.cpp");
+        std::string server_src;
+        server_src.reserve(raw_src.size());
+        for (std::size_t i = 0; i < raw_src.size();) {
+            if (raw_src.compare(i, 2, "/*") == 0) {
+                const auto close = raw_src.find("*/", i + 2);
+                if (close == std::string::npos)
+                    break;
+                i = close + 2;
+                server_src += ' ';
+            } else if (raw_src.compare(i, 2, "//") == 0) {
+                const auto eol = raw_src.find('\n', i);
+                if (eol == std::string::npos)
+                    break;
+                i = eol;
+            } else {
+                server_src += raw_src[i++];
+            }
+        }
+        const std::string call = "seed_register_invalid_agent_id_series(metrics_)";
+        std::size_t live_calls = 0;
+        for (auto pos = server_src.find(call); pos != std::string::npos;
+             pos = server_src.find(call, pos + 1))
+            ++live_calls;
+        CHECK(live_calls == 1);
+    }
+
+    // A reason literal added at an increment site without being added to
+    // kRegisterInvalidAgentIdReasons would be absent from a healthy scrape.
+    for (const char* file : {"agent_service_impl.cpp", "gateway_service_impl.cpp"}) {
+        INFO("file=" << file);
+        const auto reasons = register_invalid_id_reasons(read_server_source(file));
+        // Floor: the regex must still see the four increment sites, or this passes vacuously.
+        CHECK(reasons.size() >= kRegisterInvalidAgentIdReasons.size());
+        for (const auto& r : reasons) {
+            INFO("reason=" << r);
+            CHECK(std::find(kRegisterInvalidAgentIdReasons.begin(),
+                            kRegisterInvalidAgentIdReasons.end(),
+                            r) != kRegisterInvalidAgentIdReasons.end());
+        }
+    }
+}
+
+namespace {
+// Occurrences of `needle` in `src`.
+std::size_t count_occurrences(const std::string& src, const std::string& needle) {
+    std::size_t n = 0;
+    for (auto pos = src.find(needle); pos != std::string::npos; pos = src.find(needle, pos + 1))
+        ++n;
+    return n;
+}
+
+// Occurrences of the argument comment `/*enforce_new_id_charset=*/true` (whitespace tolerant).
+std::size_t count_charset_flag_true(const std::string& src) {
+    static const std::regex re(R"re(/\*\s*enforce_new_id_charset\s*=\s*\*/\s*true\b)re");
+    return static_cast<std::size_t>(std::distance(
+        std::sregex_iterator(src.begin(), src.end(), re), std::sregex_iterator()));
+}
+} // namespace
+
+TEST_CASE("Register and ProxyRegister pass enforce_new_id_charset=true at every row-creating write",
+          "[agent_service][register][agent_id_charset]") {
+    // The flag defaults to false in the store API, so a production door that forgets it would
+    // silently re-create a bad-charset row. Each handler has exactly three row-creating enrollment
+    // writes (token claim, auto-approve, pending queue) and every one passes true.
+    for (const char* file : {"agent_service_impl.cpp", "gateway_service_impl.cpp"}) {
+        INFO("file=" << file);
+        const auto src = read_server_source(file);
+        CHECK(count_occurrences(src, "auth_mgr_.consume_and_enroll(") == 1);
+        CHECK(count_occurrences(src, "auth_mgr_.ensure_enrolled(") == 1);
+        CHECK(count_occurrences(src, "auth_mgr_.add_pending_agent(") == 1);
+        // The store's own spelling of the pending-queue write: a handler never calls it directly.
+        CHECK(count_occurrences(src, "add_pending(") == 0);
+        CHECK(count_charset_flag_true(src) == 3);
+    }
+
+    // No other source under server/core/src reaches those writes. The two handlers above are the
+    // only callers; auth.cpp and auth_db.cpp hold the wrapper and store definitions (the headers
+    // that declare them live under server/core/include, outside this tree). The walk is recursive
+    // over .cpp, .hpp and .h, so a new registration door in a new file or a subdirectory such as
+    // pg/ fails here instead of needing someone to extend a list. The count is of raw text, with
+    // no comment or literal handling: a hand-written lexer can desynchronise (an odd quote in a raw
+    // string or a preprocessor line) and then HIDE a real call, which is the wrong direction for a
+    // guard. A name mentioned in a comment therefore also fails; exclude that file by name above
+    // with a one-line reason.
+    std::size_t scanned = 0;
+    std::size_t scanned_in_subdir = 0;
+    std::size_t scanned_headers = 0;
+    const std::filesystem::path root{YUZU_SERVER_SRC_DIR};
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+        if (!entry.is_regular_file())
+            continue;
+        const auto ext = entry.path().extension().string();
+        if (ext != ".cpp" && ext != ".hpp" && ext != ".h")
+            continue;
+        const auto rel = entry.path().lexically_relative(root).generic_string();
+        if (rel == "agent_service_impl.cpp" || rel == "gateway_service_impl.cpp" ||
+            rel == "auth.cpp" || rel == "auth_db.cpp")
+            continue;
+        INFO("file=" << rel);
+        const auto src = read_server_source(rel.c_str());
+        CHECK(count_occurrences(src, "consume_and_enroll(") == 0);
+        CHECK(count_occurrences(src, "ensure_enrolled(") == 0);
+        CHECK(count_occurrences(src, "add_pending_agent(") == 0);
+        // The AuthDB method spelling of the same write (the only definition and the only call are
+        // in the two excluded files; no other file under server/core/src mentions it).
+        CHECK(count_occurrences(src, "add_pending(") == 0);
+        ++scanned;
+        if (rel.find('/') != std::string::npos)
+            ++scanned_in_subdir;
+        if (ext != ".cpp")
+            ++scanned_headers;
+    }
+    // Guard against a wrong directory or an empty glob passing vacuously. The tree held about 809
+    // scanned files when this was written (the floor sits well below that), and the walk must
+    // have reached both a subdirectory and a header.
+    CHECK(scanned > 450);
+    CHECK(scanned_in_subdir > 0);
+    CHECK(scanned_headers > 0);
+}
+
+TEST_CASE("Register: an agent_id with a control byte the door lets through is counted as "
+          "reason=control and logged at warn, not as a store outage",
+          "[pg][agent_service][register][failclosed][control_id]") {
+    // A control byte other than NUL passes the door (length ok, no NUL) and is refused by the
+    // enrollment store's id check (StoreError::InvalidInput). That is caller input, so it must
+    // not read as a store failure: warn level, its own metric reason, same INVALID_ARGUMENT.
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+
+    auto req = make_register_request("a\tb");
+    apb::RegisterResponse resp;
+    yuzu::test::LogCapture cap;
+    auto status = h.svc.Register(/*context=*/nullptr, &req, &resp);
+    cap.stop();
+
+    CHECK(status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK(status.error_message() == "invalid enrollment request");
+    CHECK(invalid_id_count(h.metrics, "control", false) == 1.0);
+    CHECK(invalid_id_count(h.metrics, "length", false) == 0.0);
+    CHECK(invalid_id_count(h.metrics, "nul", false) == 0.0);
+    CHECK(invalid_id_count(h.metrics, "charset", false) == 0.0);
+    const std::string text = cap.text();
+    CHECK(text.find("[warning] Register rejected: agent_id refused by the enrollment store") !=
+          std::string::npos);
+    CHECK(text.find("status read failed") == std::string::npos);
+    CHECK(text.find("[error]") == std::string::npos);
+    CHECK(text.find('\t') == std::string::npos);
+}
+
+TEST_CASE("ProxyRegister: an agent_id with a control byte the door lets through is counted as "
+          "reason=control and logged at warn, not as a store outage",
+          "[pg][agent_service][register][gateway][failclosed][control_id]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+
+    auto req = make_register_request("a\tb");
+    apb::RegisterResponse resp;
+    yuzu::test::LogCapture cap;
+    auto status = gateway_svc.ProxyRegister(/*context=*/nullptr, &req, &resp);
+    cap.stop();
+
+    CHECK(status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK(status.error_message() == "invalid enrollment request");
+    CHECK(invalid_id_count(h.metrics, "control", true) == 1.0);
+    CHECK(invalid_id_count(h.metrics, "length", true) == 0.0);
+    CHECK(invalid_id_count(h.metrics, "nul", true) == 0.0);
+    CHECK(invalid_id_count(h.metrics, "charset", true) == 0.0);
+    // The direct-Register series (no source label) did not move.
+    CHECK(invalid_id_count(h.metrics, "control", false) == 0.0);
+    const std::string text = cap.text();
+    CHECK(text.find("[warning] [gateway] ProxyRegister rejected: agent_id refused by the "
+                    "enrollment store") != std::string::npos);
+    CHECK(text.find("status read failed") == std::string::npos);
+    CHECK(text.find("[error]") == std::string::npos);
+    CHECK(text.find('\t') == std::string::npos);
+    CHECK(h.registry.trusted_gateway_peer_count() == 0);
+}
+
+TEST_CASE("Register and ProxyRegister: a genuine enrollment store failure still logs the "
+          "error-level status read failure and moves no invalid-id series",
+          "[pg][agent_service][register][gateway][failclosed][control_id]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+    // No store attached: get_pending_status fails with StoreError::Unavailable (not InvalidInput).
+    h.auth_mgr.set_auth_db(nullptr);
+
+    auto req = make_register_request("good-agent-1");
+    apb::RegisterResponse resp;
+    yuzu::test::LogCapture cap;
+    auto direct = h.svc.Register(/*context=*/nullptr, &req, &resp);
+    auto proxied = gateway_svc.ProxyRegister(/*context=*/nullptr, &req, &resp);
+    cap.stop();
+
+    CHECK(direct.error_code() == grpc::StatusCode::UNAVAILABLE);
+    CHECK(proxied.error_code() == grpc::StatusCode::UNAVAILABLE);
+    const std::string text = cap.text();
+    CHECK(text.find("[error] Register: enrollment status read failed for agent good-agent-1") !=
+          std::string::npos);
+    CHECK(text.find("[error] [gateway] Register: enrollment status read failed for agent "
+                    "good-agent-1") != std::string::npos);
+    CHECK(text.find("refused by the enrollment store") == std::string::npos);
+    for (const char* reason : {"control", "length", "nul", "charset"}) {
+        INFO("reason=" << reason);
+        CHECK(invalid_id_count(h.metrics, reason, false) == 0.0);
+        CHECK(invalid_id_count(h.metrics, reason, true) == 0.0);
+    }
+}
+
+TEST_CASE("CheckForUpdate: logs a claimed agent_id and version with control bytes neutralised",
+          "[pg][agent_service][ota][failclosed]") {
+    // With the positive-identity gate off (the default) the agent_id on an OTA request is whatever
+    // the caller sent, so the success-path line must print it neutralised, never raw.
+    // DownloadUpdate's matching line is a server-streaming handler that cannot be driven without a
+    // live gRPC server (see test_ota_download_bound.cpp), so it is held by the log-injection
+    // tripwire instead.
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    yuzu::test::TempDir update_dir{"yuzu_test_agent_service_ota-"};
+    std::filesystem::create_directories(update_dir.path);
+    yuzu::server::UpdateRegistry reg{pool, update_dir.path};
+    REQUIRE(reg.is_open());
+
+    yuzu::server::UpdatePackage pkg;
+    pkg.platform = "linux";
+    pkg.arch = "x86_64";
+    pkg.version = "9.9.9";
+    pkg.sha256 = "aabbccdd";
+    pkg.filename = "yuzu-agent-9.9.9-x86_64-linux";
+    pkg.mandatory = false;
+    pkg.rollout_pct = 100;
+    pkg.uploaded_at = "2025-01-01T00:00:00Z";
+    pkg.file_size = 1024;
+    REQUIRE(reg.upsert_package(pkg));
+    h.svc.set_update_registry(&reg);
+
+    apb::CheckForUpdateRequest req;
+    req.set_agent_id("agent x=1\nfake");
+    req.set_current_version("0.0.1 ver=2\nfake");
+    req.mutable_platform()->set_os("linux");
+    req.mutable_platform()->set_arch("x86_64");
+
+    apb::CheckForUpdateResponse resp;
+    grpc::ServerContext ctx;
+    yuzu::test::LogCapture cap;
+    auto status = h.svc.CheckForUpdate(&ctx, &req, &resp);
+    cap.stop();
+    // `reg` is destroyed before `h.svc`, which holds a raw pointer to it.
+    h.svc.set_update_registry(nullptr);
+
+    REQUIRE(status.ok());
+    CHECK(resp.update_available());
+    CHECK(cap.text().find("CheckForUpdate: agent agent_x_1_fake v0.0.1_ver_2_fake -> v9.9.9") !=
+          std::string::npos);
+    CHECK(cap.text().find("agent x=1") == std::string::npos);
+}
+
 TEST_CASE("ProxyRegister: rejects oversize agent_id with INVALID_ARGUMENT (W1.4 R2 / UP-H1)",
           "[pg][agent_service][register][gateway][w1_4_r2][up_h1]") {
     // Mirror of the direct-Register path. ProxyRegister carries the same
@@ -1201,6 +1824,359 @@ TEST_CASE("ProxyRegister: rejects oversize agent_id with INVALID_ARGUMENT (W1.4 
     // Trusted-peer set untouched — the early-reject path never reaches
     // the post-success note_trusted_gateway_peer call.
     CHECK(h.registry.trusted_gateway_peer_count() == 0);
+}
+
+// ── agent_id charset gate: NEW ids only; ids already in the store are exempt ──
+
+namespace {
+apb::RegisterRequest make_plain_register(const std::string& agent_id) {
+    apb::RegisterRequest req;
+    req.mutable_info()->set_agent_id(agent_id);
+    req.mutable_info()->set_hostname("host");
+    req.mutable_info()->mutable_platform()->set_os("linux");
+    req.mutable_info()->mutable_platform()->set_arch("x86_64");
+    return req;
+}
+const std::vector<std::string> kBadNewAgentIds = {
+    "./bulk-approve?", "../auto-approve/mode?", "a/b", "..", ".", "x?y", "a b", "a#b", "%2e%2e",
+    "caf\xC3\xA9",     "a\"b",                 "a;b",
+};
+} // namespace
+
+TEST_CASE("Register: a NEW agent_id outside [A-Za-z0-9._:-] (or dot-only) is refused and never queued",
+          "[pg][agent_service][register][agent_id_charset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+
+    double expected = 0;
+    for (const auto& id : kBadNewAgentIds) {
+        INFO("id=" << id);
+        auto req = make_plain_register(id);
+        apb::RegisterResponse resp;
+        auto status = h.svc.Register(/*context=*/nullptr, &req, &resp);
+        CHECK(status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+        CHECK_FALSE(resp.accepted());
+        ++expected;
+        yuzu::Labels labels{{"reason", "charset"}};
+        CHECK(h.metrics.counter("yuzu_register_invalid_agent_id_total", labels).value() == expected);
+        // Nothing was written: the id is not in the pending queue.
+        auto st = h.auth_mgr.get_pending_status(id);
+        REQUIRE(st.has_value());
+        CHECK_FALSE(st->has_value());
+    }
+}
+
+TEST_CASE("Register: a comma or control byte in an id is still refused by the store read",
+          "[pg][agent_service][register][agent_id_charset]") {
+    // Not the charset gate: the enrollment store rejects these outright (audit-unsafe bytes),
+    // so the handler never reaches the gate. Pinned so a refactor cannot let them through.
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    for (const std::string id : {std::string("a,b"), std::string("a\nb"), std::string("a\0b", 3)}) {
+        auto req = make_plain_register(id);
+        apb::RegisterResponse resp;
+        auto status = h.svc.Register(/*context=*/nullptr, &req, &resp);
+        CHECK_FALSE(status.ok());
+        CHECK_FALSE(resp.accepted());
+    }
+}
+
+TEST_CASE("Register: the agent's own UUID and hostname-style ids are accepted as new ids",
+          "[pg][agent_service][register][agent_id_charset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+
+    for (const std::string id : {"550e8400-e29b-41d4-a716-446655440000", "host-01.example.com",
+                                 "san-test-agent", "node_7:50051"}) {
+        INFO("id=" << id);
+        auto req = make_plain_register(id);
+        req.set_enrollment_token(mint_enrollment_token(h.auth_mgr, "t", 0, std::chrono::hours(1)));
+        apb::RegisterResponse resp;
+        auto status = h.svc.Register(/*context=*/nullptr, &req, &resp);
+        CHECK(status.ok());
+        CHECK(resp.accepted());
+    }
+    yuzu::Labels labels{{"reason", "charset"}};
+    CHECK(h.metrics.counter("yuzu_register_invalid_agent_id_total", labels).value() == 0.0);
+}
+
+TEST_CASE("Register: an id already in the store with unusual characters is never locked out",
+          "[pg][agent_service][register][agent_id_charset][legacy]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+
+    // Rows created before the charset gate existed: pending, approved and denied.
+    const std::string pending_id = "legacy/pending id";
+    const std::string approved_id = "legacy\\approved?";
+    const std::string denied_id = "..";
+    for (const auto* id : {&pending_id, &approved_id, &denied_id})
+        REQUIRE(h.auth_mgr.add_pending_agent(*id, "h", "linux", "x86_64", "1").value());
+    REQUIRE(h.auth_mgr.approve_pending_agent(approved_id, "admin").value() == PendingTransitionOutcome::changed);
+    REQUIRE(h.auth_mgr.deny_pending_agent(denied_id, "admin").value() == PendingTransitionOutcome::changed);
+
+    auto run = [&](const std::string& id, apb::RegisterResponse& resp) {
+        auto req = make_plain_register(id);
+        return h.svc.Register(/*context=*/nullptr, &req, &resp);
+    };
+    {
+        apb::RegisterResponse resp;
+        CHECK(run(pending_id, resp).ok()); // answered "still awaiting", not INVALID_ARGUMENT
+        CHECK_FALSE(resp.accepted());
+        CHECK(resp.enrollment_status() == "pending");
+    }
+    {
+        apb::RegisterResponse resp;
+        CHECK(run(approved_id, resp).ok());
+        CHECK(resp.accepted()); // already-enrolled agent with an unusual id still registers
+    }
+    {
+        apb::RegisterResponse resp;
+        CHECK(run(denied_id, resp).ok());
+        CHECK_FALSE(resp.accepted());
+        CHECK(resp.enrollment_status() == "denied");
+    }
+    yuzu::Labels labels{{"reason", "charset"}};
+    CHECK(h.metrics.counter("yuzu_register_invalid_agent_id_total", labels).value() == 0.0);
+}
+
+TEST_CASE("ProxyRegister: the same charset gate, new ids only, with the gateway_proxy label",
+          "[pg][agent_service][register][gateway][agent_id_charset]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+
+    double expected = 0;
+    for (const auto& id : kBadNewAgentIds) {
+        INFO("id=" << id);
+        auto req = make_plain_register(id);
+        apb::RegisterResponse resp;
+        auto status = gateway_svc.ProxyRegister(/*context=*/nullptr, &req, &resp);
+        CHECK(status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+        ++expected;
+        yuzu::Labels labels{{"reason", "charset"}, {"source", "gateway_proxy"}};
+        CHECK(h.metrics.counter("yuzu_register_invalid_agent_id_total", labels).value() == expected);
+        auto st = h.auth_mgr.get_pending_status(id);
+        REQUIRE(st.has_value());
+        CHECK_FALSE(st->has_value());
+    }
+
+    // An id the store already holds keeps working through the gateway.
+    const std::string legacy_id = "legacy/enrolled";
+    REQUIRE(h.auth_mgr.add_pending_agent(legacy_id, "h", "linux", "x86_64", "1").value());
+    REQUIRE(h.auth_mgr.approve_pending_agent(legacy_id, "admin").value() == PendingTransitionOutcome::changed);
+    auto req = make_plain_register(legacy_id);
+    apb::RegisterResponse resp;
+    CHECK(gateway_svc.ProxyRegister(/*context=*/nullptr, &req, &resp).ok());
+    CHECK(resp.accepted());
+}
+
+// ── charset gate vs a legacy row that vanishes between the handler's read and its write ──
+//
+// The handler reads the status once and gates only an ABSENT id. A legacy bad-charset row
+// that exists at that read and is gone at the write would otherwise be re-created by the
+// row-creating write. The race is made deterministic with a row lock: a side connection locks
+// the legacy row (a plain status read is MVCC and still sees it), the handler's write queues on
+// that lock, and only then does the side connection delete the row and commit, so the write
+// finds no row and takes its INSERT arm.
+namespace {
+
+struct VanishingRowOutcome {
+    grpc::Status status;
+    bool write_was_queued{false};
+};
+
+template <class Call>
+VanishingRowOutcome run_with_row_vanishing_before_write(const std::string& dsn,
+                                                        const std::string& agent_id, Call&& call) {
+    yuzu::server::pg::PgConn side{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(side.get()) == CONNECTION_OK);
+    const char* params[1] = {agent_id.c_str()};
+    auto exec = [&](const char* sql, int n = 0) {
+        yuzu::server::pg::PgResult r{
+            PQexecParams(side.get(), sql, n, nullptr, n ? params : nullptr, nullptr, nullptr, 0)};
+        return r.status();
+    };
+    REQUIRE(exec("BEGIN") == PGRES_COMMAND_OK);
+    REQUIRE(exec("SELECT 1 FROM auth.pending_agents WHERE agent_id = $1 FOR UPDATE", 1) ==
+            PGRES_TUPLES_OK);
+
+    VanishingRowOutcome out;
+    std::thread worker([&] { out.status = call(); });
+    // If anything below throws before the explicit join (only an allocation failure can), the
+    // worker is still parked on the row lock this side connection holds, so release the lock
+    // first and then join; a bare joinable std::thread destructor would std::terminate.
+    struct JoinOnExit {
+        std::thread& t;
+        PGconn* c;
+        ~JoinOnExit() {
+            if (t.joinable()) {
+                yuzu::server::pg::PgResult rollback{PQexec(c, "ROLLBACK")};
+                t.join();
+            }
+        }
+    } join_on_exit{worker, side.get()};
+    out.write_was_queued =
+        yuzu::test::wait_for_pg_lock_waiter(dsn, "%INSERT INTO auth.pending_agents%");
+    // Release the lock whether or not the waiter was seen, so the worker always unblocks. The
+    // worker is joinable from here until join(), and a throwing REQUIRE in that span would
+    // std::terminate the binary, so the statuses are only captured here and asserted after
+    // the join. A failed DELETE aborts the transaction, so COMMIT then rolls it back, which
+    // releases the row lock all the same.
+    const auto delete_status = exec("DELETE FROM auth.pending_agents WHERE agent_id = $1", 1);
+    const auto commit_status = exec("COMMIT");
+    worker.join();
+    REQUIRE(delete_status == PGRES_COMMAND_OK);
+    REQUIRE(commit_status == PGRES_COMMAND_OK);
+    return out;
+}
+
+std::string count_scalar(const std::string& dsn, const char* sql, const std::string& id = {}) {
+    yuzu::server::pg::PgConn c{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+    const char* params[1] = {id.c_str()};
+    yuzu::server::pg::PgResult r{PQexecParams(c.get(), sql, id.empty() ? 0 : 1, nullptr,
+                                              id.empty() ? nullptr : params, nullptr, nullptr, 0)};
+    REQUIRE(r.status() == PGRES_TUPLES_OK);
+    return PQgetvalue(r.get(), 0, 0);
+}
+
+} // namespace
+
+TEST_CASE("Register and ProxyRegister: a legacy bad-charset row removed after the read is not "
+          "re-created, whichever write path runs",
+          "[pg][agent_service][register][gateway][agent_id_charset][race][5513]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+    // So the enrollment-store degrade counter is observable below.
+    h.auth_mgr.set_metrics_registry(&h.metrics);
+    const std::string dsn = h.auth_db.dsn();
+    const std::string kCharsetMessage =
+        "agent_id may only contain letters, digits, '.', '_', ':' and '-'";
+
+    // The `add_pending` (pending-queue) handler mapping of `CharsetRefused` is deliberately
+    // not driven here: the window it would need is the handler's second status read, and no
+    // row lock can park a handler between two reads. The store-level `add_pending` case in
+    // test_auth_db_pg.cpp pins the refusal itself.
+    enum class Path { token, auto_approve };
+    for (const bool via_gateway : {false, true}) {
+        for (const Path path : {Path::token, Path::auto_approve}) {
+            const std::string id = std::string("legacy ") + (via_gateway ? "gw " : "direct ") +
+                                   (path == Path::token ? "token" : "auto");
+            INFO("id=" << id << " gateway=" << via_gateway
+                       << " path=" << (path == Path::token ? "token" : "auto_approve"));
+            REQUIRE(h.auth_mgr.add_pending_agent(id, "h", "linux", "x86_64", "1").value());
+
+            auto req = make_plain_register(id);
+            if (path == Path::token) {
+                req.set_enrollment_token(
+                    mint_enrollment_token(h.auth_mgr, "t", 0, std::chrono::hours(1)));
+            } else {
+                // The request hostname is "host"; an exact hostname rule approves it.
+                REQUIRE(h.auto_approve.add_rule(
+                    {yuzu::server::auth::AutoApproveRuleType::hostname_glob, "host", "race", true}));
+            }
+
+            apb::RegisterResponse resp;
+            const auto out = run_with_row_vanishing_before_write(dsn, id, [&] {
+                return via_gateway ? gateway_svc.ProxyRegister(nullptr, &req, &resp)
+                                   : h.svc.Register(nullptr, &req, &resp);
+            });
+
+            CHECK(out.write_was_queued);
+            // The same refusal the door gives a new bad-charset id.
+            CHECK(out.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+            CHECK(out.status.error_message() == kCharsetMessage);
+            CHECK_FALSE(resp.accepted());
+            // Nothing created, no token use consumed.
+            auto st = h.auth_mgr.get_pending_status(id);
+            REQUIRE(st.has_value());
+            CHECK_FALSE(st->has_value());
+            if (path == Path::token) {
+                // Every token minted so far is unused: the refused claim rolled back.
+                CHECK(count_scalar(dsn, "SELECT coalesce(sum(use_count), 0) FROM "
+                                        "auth.enrollment_tokens") == "0");
+            }
+            // Cleared so the next iteration's auto-approve rule is the only one.
+            if (path == Path::auto_approve)
+                REQUIRE(h.auto_approve.remove_rule(0).status ==
+                        yuzu::server::auth::RuleEdit::Status::ok);
+        }
+    }
+
+    // Counted as reason=charset on each surface, once per refusal (two paths each).
+    CHECK(h.metrics.counter("yuzu_register_invalid_agent_id_total", {{"reason", "charset"}}).value() ==
+          2.0);
+    CHECK(h.metrics
+              .counter("yuzu_register_invalid_agent_id_total",
+                       {{"reason", "charset"}, {"source", "gateway_proxy"}})
+              .value() == 2.0);
+    CHECK(count_scalar(dsn, "SELECT count(*) FROM auth.pending_agents") == "0");
+
+    // A charset refusal is caller input, not a store outage: the enrollment-store degrade
+    // counter must not move. Only the ensure_enrolled series can catch a regression of the
+    // exclusion (its refusal is a StoreError); the token path reports the refusal as a value
+    // (Kind::charset_refused), so its zero is a plain regression guard.
+    for (const char* op : {"consume", "ensure_enrolled"}) {
+        for (const char* reason : {"no_store", "pool_acquire_timeout", "query_error"}) {
+            INFO("op=" << op << " reason=" << reason);
+            CHECK(h.metrics
+                      .counter("yuzu_auth_enrollment_store_degrade_total",
+                               {{"op", op}, {"reason", reason}})
+                      .value() == 0.0);
+        }
+    }
+}
+
+TEST_CASE("enrollment_store_status: caller-input refusals are INVALID_ARGUMENT, outages UNAVAILABLE",
+          "[agent_service][agent_id_charset][enrollment]") {
+    using yuzu::server::StoreError;
+    using yuzu::server::enrollment_store_status;
+    CHECK(enrollment_store_status(StoreError::InvalidInput).error_code() ==
+          grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK(enrollment_store_status(StoreError::CharsetRefused).error_code() ==
+          grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK(enrollment_store_status(StoreError::Unavailable).error_code() ==
+          grpc::StatusCode::UNAVAILABLE);
+    CHECK(enrollment_store_status(StoreError::QueryFailed).error_code() ==
+          grpc::StatusCode::UNAVAILABLE);
+}
+
+TEST_CASE("is_valid_new_agent_id: the charset table", "[agent_service][agent_id_charset]") {
+    using yuzu::server::auth::is_valid_new_agent_id;
+    using yuzu::server::auth::kMaxAgentIdLength;
+    CHECK(is_valid_new_agent_id("550e8400-e29b-41d4-a716-446655440000"));
+    CHECK(is_valid_new_agent_id("host.example.com"));
+    CHECK(is_valid_new_agent_id("a_b:c-d.e"));
+    CHECK(is_valid_new_agent_id("a.."));
+    CHECK(is_valid_new_agent_id("..a"));
+    CHECK(is_valid_new_agent_id(std::string(kMaxAgentIdLength, 'a')));
+    CHECK_FALSE(is_valid_new_agent_id(std::string(kMaxAgentIdLength + 1, 'a')));
+    CHECK_FALSE(is_valid_new_agent_id(""));
+    CHECK_FALSE(is_valid_new_agent_id("."));
+    CHECK_FALSE(is_valid_new_agent_id(".."));
+    CHECK_FALSE(is_valid_new_agent_id("..."));
+    CHECK_FALSE(is_valid_new_agent_id("a/b"));
+    CHECK_FALSE(is_valid_new_agent_id("a b"));
+    CHECK_FALSE(is_valid_new_agent_id("a?b"));
+    CHECK_FALSE(is_valid_new_agent_id("a#b"));
+    CHECK_FALSE(is_valid_new_agent_id("a%b"));
+    CHECK_FALSE(is_valid_new_agent_id("a,b"));
+    CHECK_FALSE(is_valid_new_agent_id("a;b"));
+    CHECK_FALSE(is_valid_new_agent_id("a\\b"));
+    CHECK_FALSE(is_valid_new_agent_id("caf\xC3\xA9"));
+    CHECK_FALSE(is_valid_new_agent_id(std::string("a\0b", 3)));
+    CHECK_FALSE(is_valid_new_agent_id("a\nb"));
 }
 
 // ── PR5d — ProxyRegister issues a per-agent cert through the gateway ────────
@@ -1269,6 +2245,21 @@ TEST_CASE("ProxyRegister: a wired signer issues a per-agent cert for a gateway-e
 }
 
 namespace {
+// True when the generic store holds a raw row for (agent_id, plugin). Read in SQL,
+// NOT through InventoryStore::get: get() excludes typed sources (ADR-0070 D12), so
+// a get()-based check would stay green with the gateway skip deleted.
+bool generic_row_exists(yuzu::server::pg::PgPool& pool, const std::string& agent_id,
+                        const std::string& plugin) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(),
+        "SELECT 1 FROM inventory_store.inventory_data WHERE agent_id = $1 AND plugin = $2",
+        std::vector<std::string>{agent_id, plugin});
+    REQUIRE(res.status() == PGRES_TUPLES_OK);
+    return PQntuples(res.get()) > 0;
+}
+
 // Pre-migrated template (see PgTestTemplate in test_helpers.hpp): the generic
 // InventoryStore is the only PG store these two [pg] tests construct.
 yuzu::test::PgTestTemplate inventory_h1_tpl{"agent_svc_inventory", [](const std::string& dsn) {
@@ -1284,9 +2275,9 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
           "[pg][agent_service][gateway][inventory][device_ci]") {
     // Regression for the round-2 H1: the gateway generic-blob loop must skip every
     // TYPED source (is_typed_inventory_source) — else device_ci's serial/UUID/MAC
-    // lands in the generic InventoryStore, which is read on Infrastructure:Read,
-    // bypassing the new Inventory:Read securable (and breaking direct/gateway parity,
-    // since the direct path has no generic loop).
+    // lands in the generic InventoryStore, whose reads are gated as generic blobs
+    // (Inventory:Read) rather than through the typed source's own reader (and breaking
+    // direct/gateway parity, since the direct path has no generic loop).
     using yuzu::server::detail::GatewayUpstreamServiceImpl;
     using yuzu::server::InventoryStore;
     YUZU_REQUIRE_PG_DB_TPL(db, inventory_h1_tpl);
@@ -1300,7 +2291,7 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
 
@@ -1316,26 +2307,29 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
     apb::InventoryReport rpt;
     rpt.set_session_id(session_id);
     (*rpt.mutable_plugin_data())["device_ci"] = "raw-canonical-blob"; // typed → must be skipped
+    (*rpt.mutable_plugin_data())["certificate_inventory"] = "raw-cert-blob"; // typed, no seam yet
     (*rpt.mutable_plugin_data())["custom_source"] = "{\"k\":1}";      // generic → must be stored
     apb::InventoryAck ack;
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
 
-    auto device_ci_row = inv.get("agent-gw-inv", "device_ci");
-    REQUIRE(device_ci_row.has_value());      // not degraded
-    CHECK_FALSE(device_ci_row->has_value()); // H1: not in the generic store
-    auto custom_row = inv.get("agent-gw-inv", "custom_source");
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-inv", "device_ci")); // H1: not stored
+    // ADR-0070 D12 (slice-2 PR 2a-1): certificate_inventory is reserved as typed
+    // before its seam exists, so the gateway drops it rather than storing it here.
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-inv", "certificate_inventory"));
+    auto custom_row = inv.get("agent-gw-inv", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
+
 }
 
 TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the generic "
           "InventoryStore (typed-registry same-change rule + SoftwareLicensing boundary)",
           "[pg][agent_service][gateway][inventory][software_licensing]") {
     // Clone of the device_ci H1 parity case for the software_licensing typed key
-    // (ADR-0024 Decision 5 / roadmap C-9 pattern): the gateway generic-blob loop
+    // (ADR-3018 Decision 5 / roadmap C-9 pattern): the gateway generic-blob loop
     // must skip every TYPED source (is_typed_inventory_source) — else detected-
-    // licence rows (incl. `user_ref`, the ADR-0024 D11 pseudonym) land in the
-    // generic InventoryStore, which is read on Infrastructure:Read, bypassing
+    // licence rows (incl. `user_ref`, the ADR-3018 D11 pseudonym) land in the
+    // generic InventoryStore, which is read on Inventory:Read, bypassing
     // the SoftwareLicensing securable (and breaking direct/gateway parity,
     // since the direct path has no generic loop).
     using yuzu::server::detail::GatewayUpstreamServiceImpl;
@@ -1349,7 +2343,7 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
     // No SoftwareLicensingStore wired — the skip must hold regardless of the
@@ -1371,10 +2365,8 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
     apb::InventoryAck ack;
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
 
-    auto lic_row = inv.get("agent-gw-lic", "software_licensing");
-    REQUIRE(lic_row.has_value());      // not degraded
-    CHECK_FALSE(lic_row->has_value()); // not double-stored
-    auto custom_row = inv.get("agent-gw-lic", "custom_source");
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-lic", "software_licensing")); // not stored
+    auto custom_row = inv.get("agent-gw-lic", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
 }
@@ -1496,7 +2488,7 @@ TEST_CASE("ProxyInventory: app_usage is NOT double-stored into the generic Inven
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
     AppUsageStore usage{pool};
@@ -1521,12 +2513,169 @@ TEST_CASE("ProxyInventory: app_usage is NOT double-stored into the generic Inven
     REQUIRE(rows.has_value());
     CHECK(rows->size() == 1);
     // ...but the generic store never sees it.
-    auto usage_row = inv.get("agent-gw-usage-mixed", "app_usage");
-    REQUIRE(usage_row.has_value());      // not degraded
-    CHECK_FALSE(usage_row->has_value()); // not double-stored
-    auto custom_row = inv.get("agent-gw-usage-mixed", "custom_source");
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-usage-mixed", "app_usage")); // not stored
+    auto custom_row = inv.get("agent-gw-usage-mixed", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
+}
+
+TEST_CASE("ProxyInventory: a generic entry whose plugin name is over the cursor bound is dropped, "
+          "the report's other entries are stored",
+          "[pg][agent_service][gateway][inventory]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    using yuzu::server::InventoryStore;
+    YUZU_REQUIRE_PG_DB_TPL(db, app_usage_composition_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+    InventoryStore inv{pool};
+    REQUIRE(inv.is_open());
+    gateway_svc.set_inventory_store(&inv);
+
+    auto reg = make_gw_register(h.auth_mgr, "agent-gw-longkey", /*csr_pem=*/"");
+    apb::RegisterResponse rresp;
+    REQUIRE(gateway_svc.ProxyRegister(/*context=*/nullptr, &reg, &rresp).ok());
+    REQUIRE(rresp.accepted());
+
+    const std::string long_plugin(yuzu::server::kMaxPluginBytes + 1, 'z');
+    apb::InventoryReport rpt;
+    rpt.set_session_id(rresp.session_id());
+    rpt.mutable_collected_at()->set_millis_epoch(-5'000'000); // nonsense clock
+    (*rpt.mutable_plugin_data())[long_plugin] = "{\"k\":1}";
+    (*rpt.mutable_plugin_data())["custom_source"] = "{\"k\":2}";
+    apb::InventoryAck ack;
+    REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
+    CHECK(ack.received());
+
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-longkey", long_plugin));
+    auto row = inv.get("agent-gw-longkey", "custom_source", std::nullopt);
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->collected_at > 0); // the receipt time, not the negative value on the wire
+}
+
+namespace {
+// Pre-migrated template for the certificate_inventory composition tests (slice-2 PR 2a-2a): the
+// generic InventoryStore (the gateway must NOT double-store into it) and the typed store.
+yuzu::test::PgTestTemplate cert_inventory_composition_tpl{
+    "agent_svc_cert_inventory", [](const std::string& dsn) {
+        yuzu::server::pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+        yuzu::server::InventoryStore inv_store{pool};
+        yuzu::server::CertificateInventoryStore cert_store{pool};
+        if (!inv_store.is_open() || !cert_store.is_open())
+            throw std::runtime_error(
+                "agent_svc_cert_inventory template: a store failed to migrate");
+    }};
+
+// A minimal valid `certificate_inventory` blob: one ok store and one certificate in it.
+std::string make_cert_inventory_blob() {
+    const std::string sha(64, 'a');
+    return "ver|1\n"
+           "store|LocalMachine\\\\Root|machine|ok||1\n"
+           "cert|" + sha + "|" + std::string(40, 'b') + "|" + std::string(64, 'c') +
+           "|3|0A1B|CN=x|CN=y|" + std::string(64, 'd') + "|" + std::string(64, 'e') +
+           "|2020-01-01T00:00:00Z|2030-01-01T00:00:00Z\n"
+           "loc|" + sha + "|LocalMachine\\\\Root|\n";
+}
+
+bool cert_inventory_nacked(const apb::InventoryAck& ack) {
+    return std::find(ack.need_full().begin(), ack.need_full().end(), "certificate_inventory") !=
+           ack.need_full().end();
+}
+} // namespace
+
+TEST_CASE("ReportInventory (direct): certificate_inventory is stored, then erased by "
+          "delete_agent",
+          "[pg][agent_service][certinv]") {
+    using yuzu::server::CertificateInventoryStore;
+    YUZU_REQUIRE_PG_DB_TPL(db, cert_inventory_composition_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    GatewayResponseHarness h(pool);
+    CertificateInventoryStore certs{pool};
+    REQUIRE(certs.is_open());
+    h.svc.set_certificate_inventory_store(&certs);
+
+    auto raw = mint_enrollment_token(h.auth_mgr, "t1", /*max_uses=*/1, std::chrono::hours(1));
+    apb::RegisterRequest req;
+    req.mutable_info()->set_agent_id("agent-direct-cert");
+    req.mutable_info()->set_hostname("host");
+    req.mutable_info()->mutable_platform()->set_os("linux");
+    req.mutable_info()->mutable_platform()->set_arch("x86_64");
+    req.set_enrollment_token(raw);
+    apb::RegisterResponse resp;
+    REQUIRE(h.svc.Register(/*context=*/nullptr, &req, &resp).ok());
+    REQUIRE(resp.accepted());
+
+    apb::InventoryReport rpt;
+    rpt.set_session_id(resp.session_id());
+    (*rpt.mutable_content_hashes())["certificate_inventory"] = "claimed-hash";
+    (*rpt.mutable_plugin_data())["certificate_inventory"] = make_cert_inventory_blob();
+    apb::InventoryAck ack;
+    REQUIRE(h.svc.ReportInventory(/*context=*/nullptr, &rpt, &ack).ok());
+    CHECK_FALSE(cert_inventory_nacked(ack));
+    REQUIRE(certs.row_counts("agent-direct-cert").has_value());
+    CHECK(certs.row_counts("agent-direct-cert")->cert_fact == 1);
+    CHECK(certs.row_counts("agent-direct-cert")->cert_location == 1);
+
+    // Erase the device: every certificate row goes.
+    REQUIRE(certs.delete_agent("agent-direct-cert"));
+    const auto rc = certs.row_counts("agent-direct-cert");
+    REQUIRE(rc.has_value());
+    CHECK(rc->agent_state + rc->store_state + rc->cert_location + rc->cert_fact + rc->cert_san +
+              rc->cert_eku + rc->cert_cdp ==
+          0);
+}
+
+TEST_CASE("ProxyInventory (gateway): certificate_inventory reaches the typed store, never the "
+          "generic one, and delete_agent erases it",
+          "[pg][agent_service][gateway][inventory][certinv]") {
+    using yuzu::server::CertificateInventoryStore;
+    using yuzu::server::InventoryStore;
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    YUZU_REQUIRE_PG_DB_TPL(db, cert_inventory_composition_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+    InventoryStore inv{pool};
+    REQUIRE(inv.is_open());
+    gateway_svc.set_inventory_store(&inv);
+    CertificateInventoryStore certs{pool};
+    REQUIRE(certs.is_open());
+    gateway_svc.set_certificate_inventory_store(&certs);
+
+    auto reg = make_gw_register(h.auth_mgr, "agent-gw-cert", /*csr_pem=*/"");
+    apb::RegisterResponse rresp;
+    REQUIRE(gateway_svc.ProxyRegister(/*context=*/nullptr, &reg, &rresp).ok());
+    REQUIRE(rresp.accepted());
+
+    apb::InventoryReport rpt;
+    rpt.set_session_id(rresp.session_id());
+    (*rpt.mutable_content_hashes())["certificate_inventory"] = "claimed-hash";
+    (*rpt.mutable_plugin_data())["certificate_inventory"] = make_cert_inventory_blob(); // typed
+    (*rpt.mutable_plugin_data())["custom_source"] = "{\"k\":1}";                      // generic
+    apb::InventoryAck ack;
+    REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
+    CHECK_FALSE(cert_inventory_nacked(ack));
+
+    REQUIRE(certs.row_counts("agent-gw-cert").has_value());
+    CHECK(certs.row_counts("agent-gw-cert")->cert_fact == 1);
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-cert", "certificate_inventory"));
+    auto custom_row = inv.get("agent-gw-cert", "custom_source", std::nullopt);
+    REQUIRE(custom_row.has_value());
+    CHECK(custom_row->has_value()); // generic sources still work
+
+    REQUIRE(certs.delete_agent("agent-gw-cert"));
+    const auto rc = certs.row_counts("agent-gw-cert");
+    REQUIRE(rc.has_value());
+    CHECK(rc->agent_state + rc->store_state + rc->cert_location + rc->cert_fact + rc->cert_san +
+              rc->cert_eku + rc->cert_cdp ==
+          0);
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-cert", "certificate_inventory"));
 }
 
 TEST_CASE("ProxyInventory: over-cap source maps are rejected before generic writes",
@@ -1558,7 +2707,7 @@ TEST_CASE("ProxyInventory: over-cap source maps are rejected before generic writ
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
     CHECK(ack.received());
 
-    auto rows = inv.get_agent_inventory("agent-gw-source-cap");
+    auto rows = inv.get_agent_inventory("agent-gw-source-cap", std::nullopt);
     REQUIRE(rows.has_value());
     CHECK(rows->empty());
     CHECK(h.metrics
@@ -1607,11 +2756,11 @@ TEST_CASE("ProxyInventory: a per-source blob nesting past kMcpMaxJsonDepth is re
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
     CHECK(ack.received()); // overall report still acked
 
-    auto poisoned_row = inv.get("agent-gw-depth", "poisoned_source");
+    auto poisoned_row = inv.get("agent-gw-depth", "poisoned_source", std::nullopt);
     REQUIRE(poisoned_row.has_value()); // not degraded
     CHECK_FALSE(poisoned_row->has_value()); // rejected, never stored
 
-    auto healthy_row = inv.get("agent-gw-depth", "healthy_source");
+    auto healthy_row = inv.get("agent-gw-depth", "healthy_source", std::nullopt);
     REQUIRE(healthy_row.has_value());
     REQUIRE(healthy_row->has_value());
     CHECK((*healthy_row)->data_json == R"({"k":1})"); // healthy sibling stored correctly
@@ -1899,7 +3048,7 @@ TEST_CASE("notify_exec_tracker: RUNNING maps to status='running' with "
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_execution_id("cmd-A", exec_id);
+    h.svc.record_command_dispatch("cmd-A", "echo", "", exec_id);
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::RUNNING,
                                                       /*output=*/"row-1");
@@ -1928,7 +3077,7 @@ TEST_CASE("process_gateway_response: the __keepalive__ sentinel renews the concu
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_execution_id("cmd-keepalive", exec_id);
+    h.svc.record_command_dispatch("cmd-keepalive", "echo", "", exec_id);
 
     auto ping = GatewayResponseHarness::make_response("cmd-keepalive", apb::CommandResponse::RUNNING,
                                                        /*output=*/"__keepalive__");
@@ -1944,7 +3093,7 @@ TEST_CASE("process_gateway_response: the __keepalive__ sentinel renews the concu
     CHECK(ka_statuses[0].completed_at == 0);
 
     // Did NOT reach ResponseStore::store — no row landed for the drawer/SSE.
-    auto rows_opt = h.responses.query_by_execution(exec_id);
+    auto rows_opt = h.responses.query_by_execution(exec_id, kAllRows);
     REQUIRE(rows_opt.has_value());
     CHECK(rows_opt->empty());
 }
@@ -1957,11 +3106,11 @@ TEST_CASE("notify_exec_tracker: the by-command concurrency-claim fallback fires 
     // renew_concurrency_claim_by_command restore claim release/renewal...",
     // test_execution_tracker.cpp) proves the fallback methods work in
     // isolation. It does NOT prove notify_exec_tracker's own decision logic
-    // (the RUNNING-vs-terminal switch, the resolve_execution_id-miss branch
+    // (the RUNNING-vs-terminal switch, the unrecorded-execution-id branch
     // condition) actually reaches them correctly when driven through the
     // real AgentServiceImpl entry point a live agent connection uses. This
-    // test closes that gap: deliberately never calls record_execution_id
-    // (so resolve_execution_id genuinely misses, matching an unresolved
+    // test closes that gap: deliberately never calls record_command_dispatch
+    // (so the provenance lookup genuinely misses, matching an unresolved
     // workflow-step dispatch or a correlation-table degrade), claims a slot
     // directly on the tracker, then drives real CommandResponses through
     // process_gateway_response and asserts the claim renews then releases.
@@ -2008,7 +3157,7 @@ TEST_CASE("notify_exec_tracker: the by-command concurrency-claim fallback fires 
     // Confirms nothing leaked into the normal execution_id-resolved path
     // (no agent_exec_status row, since no execution was ever created/
     // correlated for this command_id).
-    CHECK(h.responses.query_by_execution("exec-unresolved")->empty());
+    CHECK(h.responses.query_by_execution("exec-unresolved", kAllRows)->empty());
 }
 
 TEST_CASE("notify_exec_tracker: a __guard__- command_id short-circuits the by-command fallback "
@@ -2053,7 +3202,7 @@ TEST_CASE("notify_exec_tracker: SUCCESS maps to status='success' and stamps "
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_execution_id("cmd-A", exec_id);
+    h.svc.record_command_dispatch("cmd-A", "echo", "", exec_id);
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::SUCCESS,
                                                       /*output=*/"", /*exit_code=*/0);
@@ -2074,7 +3223,7 @@ TEST_CASE("notify_exec_tracker: FAILURE preserves error_detail and exit_code",
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_execution_id("cmd-A", exec_id);
+    h.svc.record_command_dispatch("cmd-A", "echo", "", exec_id);
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::FAILURE,
                                                       /*output=*/"", /*exit_code=*/3);
@@ -2096,7 +3245,7 @@ TEST_CASE("notify_exec_tracker: TIMEOUT maps to status='timeout'",
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_execution_id("cmd-A", exec_id);
+    h.svc.record_command_dispatch("cmd-A", "echo", "", exec_id);
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::TIMEOUT);
     h.svc.process_gateway_response("agent-1", resp);
@@ -2129,7 +3278,7 @@ TEST_CASE("notify_exec_tracker: REJECTED maps to status='rejected'",
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_execution_id("cmd-A", exec_id);
+    h.svc.record_command_dispatch("cmd-A", "echo", "", exec_id);
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::REJECTED);
     h.svc.process_gateway_response("agent-1", resp);
@@ -2153,7 +3302,7 @@ TEST_CASE("notify_exec_tracker: REJECTED maps to status='rejected'",
 
 TEST_CASE("notify_exec_tracker: unmapped command_id is a no-op",
           "[pg][agent_service][executions][issue872]") {
-    // Out-of-band dispatch (CLI / direct gRPC) never calls record_execution_id.
+    // Out-of-band dispatch (CLI / direct gRPC) never calls record_command_dispatch.
     // notify_exec_tracker must early-return on empty execution_id rather than
     // upserting under a fabricated id — those rows would be invisible to every
     // tracker query (all filter by execution_id) but would still bloat the
@@ -2164,7 +3313,7 @@ TEST_CASE("notify_exec_tracker: unmapped command_id is a no-op",
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    // Deliberately do NOT call record_execution_id — cmd-orphan is unmapped.
+    // Deliberately do NOT call record_command_dispatch — cmd-orphan is unmapped.
 
     auto resp = GatewayResponseHarness::make_response("cmd-orphan", apb::CommandResponse::SUCCESS);
     h.svc.process_gateway_response("agent-1", resp);
@@ -2184,7 +3333,7 @@ TEST_CASE("notify_exec_tracker: non-tracked correlation-id prefixes produce "
     // agent-transition SSE event. test_execution_tracker.cpp proves the
     // STORE round-trips these values opaquely; THIS test proves the
     // actual DECISION SITE (notify_exec_tracker, reached only through
-    // resolve_execution_id -> ExecutionTracker::lookup_execution_id, the
+    // resolve_response_provenance -> ExecutionTracker::lookup_command_record, the
     // PG-backed path this PR migrated) still honours the skip — the
     // property a prior version of this PR's own test claimed to prove
     // but didn't (it looked up an unwritten key, never exercising this
@@ -2198,7 +3347,7 @@ TEST_CASE("notify_exec_tracker: non-tracked correlation-id prefixes produce "
          {"polchk-abc123", "bundle-def456", "preflight-run1-check2", "deployment-xyz-stage"}) {
         CAPTURE(execution_id);
         const std::string command_id = "plugin-cmd-" + execution_id;
-        h.svc.record_execution_id(command_id, execution_id);
+        h.svc.record_command_dispatch(command_id, "echo", "", execution_id);
 
         auto resp = GatewayResponseHarness::make_response(command_id, apb::CommandResponse::SUCCESS);
         h.svc.process_gateway_response("agent-1", resp);
@@ -2207,7 +3356,7 @@ TEST_CASE("notify_exec_tracker: non-tracked correlation-id prefixes produce "
     }
 }
 
-TEST_CASE("resolve_execution_id bumps yuzu_exec_correlation_read_degrade_total "
+TEST_CASE("resolve_response_provenance bumps yuzu_exec_correlation_read_degrade_total "
           "by reason (adversarial review, PR #3780)",
           "[pg][agent_service][executions]") {
     // The read-degrade counter is the only signal for a sustained lookup
@@ -2222,7 +3371,7 @@ TEST_CASE("resolve_execution_id bumps yuzu_exec_correlation_read_degrade_total "
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
 
-    h.svc.record_execution_id("cmd-A", "exec-42"); // a mapping DOES exist...
+    h.svc.record_command_dispatch("cmd-A", "echo", "", "exec-42"); // a mapping DOES exist...
 
     {
         auto lease = pool.acquire();
@@ -2237,13 +3386,19 @@ TEST_CASE("resolve_execution_id bumps yuzu_exec_correlation_read_degrade_total "
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::SUCCESS);
     h.svc.process_gateway_response("agent-1", resp);
 
-    // A terminal response resolves execution_id from TWO independent call
-    // sites (response-store stamping at agent_service_impl.cpp:1577, then
-    // again inside notify_exec_tracker at :1606) — both hit the dropped
-    // table, so the counter increments twice per response, not once.
+    // A frame's provenance is resolved ONCE (#4990), with one bounded retry on a degraded read:
+    // both attempts hit the dropped table, so the counter increments twice per response, and the
+    // frame is counted as lookup_degraded and stored as unverified, never as ordinary.
     CHECK(h.metrics
               .counter("yuzu_exec_correlation_read_degrade_total", {{"reason", "query_failed"}})
               .value() == 2.0);
+    CHECK(h.metrics
+              .counter("yuzu_server_response_provenance_total", {{"outcome", "lookup_degraded"}})
+              .value() == 1.0);
+    auto rows = h.responses.get_by_instruction("cmd-A", kAllRows);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].plugin == std::string(yuzu::server::kUnverifiedProvenanceLabel));
 }
 
 TEST_CASE("notify_exec_tracker: null tracker pointer is a no-op (shutdown contract)",
@@ -2263,7 +3418,7 @@ TEST_CASE("notify_exec_tracker: null tracker pointer is a no-op (shutdown contra
         // ~TrackerScope calls set_execution_tracker(nullptr) before destroying
         // the tracker, leaving svc.execution_tracker_ at nullptr.
     }
-    h.svc.record_execution_id("cmd-A", "exec-42");
+    h.svc.record_command_dispatch("cmd-A", "echo", "", "exec-42");
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::SUCCESS);
     // Must not crash, must not dereference the destroyed tracker.
@@ -2287,7 +3442,7 @@ TEST_CASE("Register: admin-denied agent does not consume the enrollment token (#
     // Mark the attacker's agent_id admin-denied.
     REQUIRE(h.auth_mgr.add_pending_agent("denied-agent", "evil-host", "linux", "x86_64", "0.0.0-test")
                 .has_value());
-    REQUIRE(h.auth_mgr.deny_pending_agent("denied-agent", "admin").value());
+    REQUIRE(h.auth_mgr.deny_pending_agent("denied-agent", "admin").value() == PendingTransitionOutcome::changed);
     REQUIRE(h.auth_mgr.get_pending_status("denied-agent").value() ==
             yuzu::server::auth::PendingStatus::denied);
 
@@ -2304,6 +3459,9 @@ TEST_CASE("Register: admin-denied agent does not consume the enrollment token (#
     REQUIRE(status.ok());
     CHECK_FALSE(resp.accepted());
     CHECK(resp.enrollment_status() == "denied");
+    // Not the token refusal text: an agent that read this token from a file removes the
+    // file only on that exact text, and the token here was valid.
+    CHECK(resp.reject_reason() == "enrollment denied by administrator");
     // gov #1134: the denied rejection emits the bounded SIEM-routed counter.
     CHECK(h.metrics
               .counter("yuzu_register_denied_total",
@@ -2376,7 +3534,7 @@ TEST_CASE("ProxyRegister: admin-denied agent does not consume the enrollment tok
         mint_enrollment_token(h.auth_mgr, "gw-dos-test", /*max_uses=*/1, std::chrono::hours(1));
     REQUIRE(h.auth_mgr.add_pending_agent("gw-denied", "evil-host", "linux", "x86_64", "0.0.0-test")
                 .has_value());
-    REQUIRE(h.auth_mgr.deny_pending_agent("gw-denied", "admin").value());
+    REQUIRE(h.auth_mgr.deny_pending_agent("gw-denied", "admin").value() == PendingTransitionOutcome::changed);
 
     apb::RegisterRequest req;
     req.mutable_info()->set_agent_id("gw-denied");
@@ -2391,6 +3549,7 @@ TEST_CASE("ProxyRegister: admin-denied agent does not consume the enrollment tok
     REQUIRE(status.ok());
     CHECK_FALSE(resp.accepted());
     CHECK(resp.enrollment_status() == "denied");
+    CHECK(resp.reject_reason() == "enrollment denied by administrator");
     CHECK(h.metrics
               .counter("yuzu_register_denied_total",
                        {{"source", "gateway_proxy"}, {"event", "security"}})
@@ -2590,6 +3749,62 @@ TEST_CASE("Register: signer returning nullopt leaves the agent accepted but cert
     REQUIRE(signer_calls == 1);
     REQUIRE(resp.issued_certificate().empty());
     REQUIRE(resp.issued_ca_chain().empty());
+}
+
+TEST_CASE("Register: a malformed ip_subnet auto-approve rule does not throw out of Register and "
+          "approves nothing (#4644)",
+          "[pg][agent_service][auto_approve][numeric_params]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    // `std::stoi` on the prefix threw std::invalid_argument out of evaluate(), and Register has
+    // no try/catch, so every new-agent registration that reached the auto-approve tier failed
+    // (a persisted rule survived restart). A malformed rule now never matches: the agent lands in
+    // the pending queue exactly as if no rule matched.
+    h.auto_approve.add_rule({yuzu::server::auth::AutoApproveRuleType::ip_subnet, "10.0.0.0/abc",
+                             "bad prefix", /*enabled=*/true});
+    h.auto_approve.add_rule({yuzu::server::auth::AutoApproveRuleType::ip_subnet, "10.0.0.0/33",
+                             "wide prefix", /*enabled=*/true});
+
+    grpc::ServerContext ctx;
+    auto req = make_register("agent-badrule", "A-CSR");
+    apb::RegisterResponse resp;
+    grpc::Status st;
+    REQUIRE_NOTHROW(st = h.svc.Register(&ctx, &req, &resp));
+    REQUIRE(st.ok());
+    REQUIRE_FALSE(resp.accepted());
+    REQUIRE(resp.enrollment_status() == "pending");
+}
+
+// ProxyRegister calls AutoApproveEngine::evaluate separately from Register (the gateway path has
+// no peer IP, so ip_subnet is evaluated against an empty address), so it needs its own wiring
+// coverage: a malformed stored ip_subnet rule must not throw out of it either.
+TEST_CASE("ProxyRegister: a malformed ip_subnet auto-approve rule does not throw out of "
+          "ProxyRegister and approves nothing (#4644)",
+          "[pg][agent_service][auto_approve][numeric_params][gateway]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+    for (const char* bad : {"10.0.0.0/abc", "10.0.0.0/33", "10.0.0.0/-0", "10.0.0.0/1e3"})
+        h.auto_approve.add_rule({yuzu::server::auth::AutoApproveRuleType::ip_subnet, bad,
+                                 "bad rule", /*enabled=*/true});
+
+    apb::RegisterRequest req;
+    req.mutable_info()->set_agent_id("agent-badrule-gw");
+    req.mutable_info()->set_hostname("host-badrule-gw");
+    req.mutable_info()->mutable_platform()->set_os("linux");
+    req.mutable_info()->mutable_platform()->set_arch("x86_64");
+    req.mutable_info()->set_agent_version("0.0.0-test");
+
+    apb::RegisterResponse resp;
+    grpc::Status status;
+    REQUIRE_NOTHROW(status = gateway_svc.ProxyRegister(/*context=*/nullptr, &req, &resp));
+    REQUIRE(status.ok());
+    CHECK_FALSE(resp.accepted());
+    CHECK(resp.enrollment_status() == "pending");
 }
 
 TEST_CASE("Register: a pending (unapproved) enrollment never reaches the CSR signer (B-2)",
@@ -3087,35 +4302,172 @@ TEST_CASE("Register: notification fires once on first enrollment; webhook/offloa
     CHECK(off_after_reauth.size() == 2);
 }
 
-// ── Metric: all 6 webhook/offload delivery counters pre-seeded to 0 ────────
+// ── #6352: a returning approved agent id keeps its management-group memberships ─────────
 //
-// Mirrors server.cpp's ServerImpl constructor pre-seed block (the six
-// metrics_.counter(name) calls right after the six describe() calls,
-// server.cpp:~1614-1633) — same pattern as
-// test_principal_quota_chokepoint.cpp's preseed_quota_metric() helper.
-// Regression guard for the adversarial-review round-2 fix (bf5582461):
-// describe() alone only writes HELP/TYPE metadata, it does not materialize
-// a series, so before that fix a fresh server exposed none of these six
-// series until the first delivery incremented one - breaking absent()-based
-// alerting. This test does not construct a real ServerImpl (too heavyweight
-// for a unit test); it exercises the exact same describe()+counter() calls
-// against a bare MetricsRegistry.
-TEST_CASE("Webhook/offload delivery counters: all 6 pre-seeded to 0 at boot",
+// The Register-side half of the returning-id question. Registering is not membership-neutral for
+// the ROOT group only: Register's one membership write is add_member(root) (agent_service_impl.cpp,
+// after register_agent). A returning id with an approved enrolment row takes the fast path (no token,
+// no approval), so every non-root membership it already had is still in place afterwards. Driven
+// through the real service with a real Postgres ManagementGroupStore; only the transport context is
+// null. The first half (two Registers leave the non-root groups in place) is a characterisation
+// that passes before the decommission fix; the decommission tail pins the behaviour after it.
+TEST_CASE("Register: a returning approved id keeps its non-root groups until decommission",
+          "[pg][agent_service][management_group][decommission]") {
+    yuzu::test::ManagementGroupStorePg mg_bundle;
+    yuzu::server::ManagementGroupStore& mg = *mg_bundle;
+
+    BareServiceHarness h;
+    h.attach_auth_db();
+    h.auto_approve.add_rule({yuzu::server::auth::AutoApproveRuleType::hostname_glob, "*",
+                             "match-all (test)", /*enabled=*/true});
+    h.svc.set_mgmt_group_store(&mg);
+
+    // The root group is created by ServerImpl at boot (server.cpp: "Ensure root 'All Devices' group
+    // exists"), not by the store migration, so a bare store has none and add_member(root) would
+    // violate the group foreign key. Bootstrap it the way the server does.
+    {
+        yuzu::server::ManagementGroup root;
+        root.id = yuzu::server::ManagementGroupStore::kRootGroupId;
+        root.name = "All Devices";
+        root.membership_type = "dynamic";
+        root.scope_expression = "*";
+        root.created_by = "system";
+        REQUIRE(mg.create_group(root).has_value());
+    }
+    auto make = [&](const char* name) {
+        yuzu::server::ManagementGroup g;
+        g.name = name;
+        g.membership_type = "static";
+        auto id = mg.create_group(g);
+        REQUIRE(id.has_value());
+        return *id;
+    };
+    const auto g1 = make("Returning one");
+    const auto g2 = make("Returning two");
+
+    auto req = make_register("returning-agent");
+
+    // First Register: a new agent. It enrols, and Register adds it to the root group.
+    apb::RegisterResponse first;
+    REQUIRE(h.svc.Register(/*context=*/nullptr, &req, &first).ok());
+    REQUIRE(first.accepted());
+
+    // Remove the match-all auto-approve rule now that the agent is enrolled. The approved-row fast
+    // path already runs before auto-approve, so this does not change today's outcome; it makes the
+    // second and third Register below fail loudly, rather than be quietly re-approved, on the day a
+    // change stops taking the fast path (for example un-enrolling on decommission).
+    REQUIRE(!h.auto_approve.list_rules().empty());
+    (void)h.auto_approve.remove_rule(0);
+    REQUIRE(h.auto_approve.list_rules().empty());
+
+    REQUIRE(mg.add_member(g1, "returning-agent").has_value());
+    REQUIRE(mg.add_member(g2, "returning-agent").has_value());
+
+    auto sorted_groups = [&] {
+        auto g = mg.get_agent_groups("returning-agent");
+        REQUIRE(g.has_value());
+        std::vector<std::string> v = *g;
+        std::sort(v.begin(), v.end());
+        return v;
+    };
+    std::vector<std::string> want{yuzu::server::ManagementGroupStore::kRootGroupId, g1, g2};
+    std::sort(want.begin(), want.end());
+    REQUIRE(sorted_groups() == want);
+
+    // The enrolment row is approved, so the next Register takes the fast path.
+    auto status = h.auth_mgr.get_pending_status("returning-agent");
+    REQUIRE(status.has_value());
+    REQUIRE(status->has_value());
+    CHECK(**status == yuzu::server::auth::PendingStatus::approved);
+
+    // Second Register with the same id: accepted with no token, and no membership is lost.
+    apb::RegisterResponse again;
+    REQUIRE(h.svc.Register(/*context=*/nullptr, &req, &again).ok());
+    CHECK(again.accepted());
+    CHECK(sorted_groups() == want);
+
+    // After the fix: decommission removes every membership, but it does NOT un-enrol the agent. The
+    // enrolment row is still approved, so the same id is accepted again on the fast path, and its
+    // Register re-adds the ROOT group only. The un-enrol change is a planned follow-up.
+    yuzu::server::AgentDecommission cascade{
+        yuzu::server::AgentDecommissionStores{.management_group_memberships = &mg}};
+    const auto decom = cascade.decommission("returning-agent");
+    CHECK(decom.ok());
+    CHECK(decom.deleted == 1);
+    auto after = mg.get_agent_groups("returning-agent");
+    REQUIRE(after.has_value());
+    CHECK(after->empty());
+    auto still = h.auth_mgr.get_pending_status("returning-agent");
+    REQUIRE(still.has_value());
+    REQUIRE(still->has_value());
+    CHECK(**still == yuzu::server::auth::PendingStatus::approved); // not un-enrolled
+
+    apb::RegisterResponse third;
+    REQUIRE(h.svc.Register(/*context=*/nullptr, &req, &third).ok());
+    CHECK(third.accepted());
+    CHECK(sorted_groups() ==
+          std::vector<std::string>{yuzu::server::ManagementGroupStore::kRootGroupId});
+}
+
+// ── Metric: the delivery drop counters and pool gauges, registered and pre-seeded ──
+//
+// Exercises `register_delivery_pool_metrics` and `publish_delivery_pool` (delivery_pool_metrics.hpp),
+// the one definition server.cpp's boot path and its 15 s tick call. describe() alone only writes
+// HELP/TYPE metadata and does not materialise a series, so without the pre-seed a fresh server
+// exposes none of these series until the first drop, which breaks absent()-based alerting
+// (adversarial-review round 2 of #3261). This does not construct a ServerImpl (too heavyweight for
+// a unit test), so that server.cpp calls those two functions with the right store labels is pinned
+// separately by the lexical wiring test, test_delivery_pool_metrics_wiring_lexical.cpp. The other
+// four webhook/offload counters (success, failed, secret_unavailable, ...) are pre-seeded by a
+// loop in server.cpp that no unit test reaches.
+TEST_CASE("Delivery pool metrics: both drop reasons and both store gauges are present at 0 after "
+          "registration, and there is no bare drop series",
           "[agent_service][issue3261][metrics]") {
     yuzu::MetricsRegistry reg;
-    const char* names[] = {"yuzu_server_webhook_delivery_success_total",
-                           "yuzu_server_webhook_delivery_failed_total",
-                           "yuzu_server_webhook_delivery_dropped_total",
-                           "yuzu_server_offload_delivery_success_total",
-                           "yuzu_server_offload_delivery_failed_total",
-                           "yuzu_server_offload_delivery_dropped_total"};
-    for (const char* name : names) {
-        reg.describe(name, "test", "counter");
-        reg.counter(name);
+    yuzu::server::register_delivery_pool_metrics(reg);
+    const std::string text = reg.serialize();
+    for (const char* name : {"yuzu_server_webhook_delivery_dropped_total",
+                             "yuzu_server_offload_delivery_dropped_total"}) {
+        for (const char* reason : {"queue_full", "quiescing"}) {
+            CHECK(reg.counter(name, {{"reason", reason}}).value() == 0.0);
+            CHECK(text.find(std::string(name) + "{reason=\"" + reason + "\"} 0") !=
+                  std::string::npos);
+        }
+        // The earlier unlabelled series must not be exposed alongside the labelled ones. A
+        // sample line starts at a line boundary; "# HELP <name> ..." and "# TYPE <name> ..."
+        // lines do not, so anchor on the newline.
+        CHECK(("\n" + text).find("\n" + std::string(name) + " ") == std::string::npos);
     }
-    for (const char* name : names) {
-        CHECK(reg.counter(name).value() == 0.0);
-    }
+    for (const char* name : {"yuzu_server_delivery_pool_pending",
+                             "yuzu_server_delivery_pool_capacity"})
+        for (const char* store : {"webhook", "offload"})
+            CHECK(text.find(std::string(name) + "{store=\"" + store + "\"} 0") !=
+                  std::string::npos);
+}
+
+TEST_CASE("Delivery pool metrics: publish sets pending and capacity, and a store that is not open "
+          "reads 0",
+          "[agent_service][issue3261][metrics]") {
+    yuzu::MetricsRegistry reg;
+    yuzu::server::register_delivery_pool_metrics(reg);
+    const auto pending = [&](const char* store) {
+        return reg.gauge("yuzu_server_delivery_pool_pending", {{"store", store}}).value();
+    };
+    const auto capacity = [&](const char* store) {
+        return reg.gauge("yuzu_server_delivery_pool_capacity", {{"store", store}}).value();
+    };
+
+    yuzu::server::publish_delivery_pool(reg, "webhook", /*open=*/true, 210, 260);
+    yuzu::server::publish_delivery_pool(reg, "offload", /*open=*/true, 3, 260);
+    CHECK(pending("webhook") == 210.0);
+    CHECK(capacity("webhook") == 260.0);
+    CHECK(pending("offload") == 3.0);
+
+    // The store closes: both gauges go back to 0 rather than keeping the last reading.
+    yuzu::server::publish_delivery_pool(reg, "webhook", /*open=*/false, 210, 260);
+    CHECK(pending("webhook") == 0.0);
+    CHECK(capacity("webhook") == 0.0);
+    CHECK(pending("offload") == 3.0); // the other store is untouched
 }
 
 TEST_CASE("typed_inventory_sources: app_usage is a typed source (PR7b.3 guard)",
@@ -3129,6 +4481,27 @@ TEST_CASE("typed_inventory_sources: app_usage is a typed source (PR7b.3 guard)",
     CHECK(yuzu::server::is_typed_inventory_source("app_perf"));
     CHECK(yuzu::server::is_typed_inventory_source("device_ci"));
     CHECK(yuzu::server::is_typed_inventory_source("software_licensing"));
+}
+
+TEST_CASE("typed_inventory_sources: one list drives the predicate, and certificate_inventory "
+          "is reserved before its seam exists (ADR-0070 D12)",
+          "[server][inventory][typed]") {
+    using yuzu::server::is_typed_inventory_source;
+    using yuzu::server::kTypedInventorySources;
+    // The predicate (gateway skip), the boot purge and the read filter all iterate
+    // kTypedInventorySources. Pin the exact set, so removing or renaming a source
+    // fails here rather than silently reopening that source's generic read.
+    static_assert(kTypedInventorySources.size() == 6);
+    for (const auto name : {"installed_software", "app_perf", "device_ci", "software_licensing",
+                            "app_usage", "certificate_inventory"})
+        CHECK(is_typed_inventory_source(name));
+    CHECK(is_typed_inventory_source("certificate_inventory"));
+    static_assert(is_typed_inventory_source("certificate_inventory"));
+    // A generic source and near-misses are not typed.
+    CHECK_FALSE(is_typed_inventory_source("custom_source"));
+    CHECK_FALSE(is_typed_inventory_source("certificates"));
+    CHECK_FALSE(is_typed_inventory_source(""));
+    CHECK_FALSE(is_typed_inventory_source("App_Usage"));
 }
 
 // ── WS-6 6.2 — token SHAPE pre-check + descriptive-field sanitising ─────────
@@ -3328,4 +4701,1014 @@ TEST_CASE("Register: over-long / NUL-bearing descriptive fields are SANITISED, n
     apb::RegisterResponse resp3;
     auto status3 = h.svc.Register(/*context=*/nullptr, &req3, &resp3);
     CHECK(status3.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+}
+
+// ── WP01 — proof of identity when an already-enrolled agent id re-registers ─────────────────────
+//
+// Both ingest paths (direct Register, gateway ProxyRegister) used to jump `approved -> enrolled` on
+// the caller-supplied info.agent_id alone. They now run ONE decision (agent_reregistration_gate.hpp,
+// applied by agent_reregistration_apply.hpp). These tests drive both handlers against a real
+// Postgres-backed enrollment store with a fake leaf-state source (the ca_store read itself is
+// pinned in test_ca_store.cpp). A unit test cannot build a gRPC auth context with a peer
+// certificate, so the direct path's "the presented leaf proves this id" is the
+// override_cert_proof_for_test seam; the gateway path's evidence is the real witnessed-PEM field.
+
+namespace {
+
+namespace wp01 {
+using yuzu::server::AgentIdentityHooks;
+using yuzu::server::AgentLeafState;
+using yuzu::server::ReregistrationProofMode;
+using yuzu::server::detail::GatewayUpstreamServiceImpl;
+
+struct HookProbe {
+    AgentLeafState state{.has_live = true, .has_revoked_unexpired = false};
+    bool lookup_fails = false;
+    bool witnessed_proves = false; // what attested_leaf_proves answers
+    bool witness_throws = false;
+    bool supersede_fails = false;
+    int lookups = 0;
+    int witness_calls = 0;
+    std::vector<std::string> witnessed_pems;
+    std::vector<std::pair<std::string, std::string>> superseded; // (agent_id, new cert PEM)
+};
+
+std::shared_ptr<AgentIdentityHooks> make_hooks(HookProbe& p) {
+    auto hooks = std::make_shared<AgentIdentityHooks>();
+    hooks->leaf_state = [&p](const std::string&) -> std::expected<AgentLeafState, std::string> {
+        ++p.lookups;
+        if (p.lookup_fails)
+            return std::unexpected(std::string("ca store down"));
+        return p.state;
+    };
+    hooks->attested_leaf_proves = [&p](const std::string& pem, const std::string&) {
+        ++p.witness_calls;
+        p.witnessed_pems.push_back(pem);
+        if (p.witness_throws)
+            throw std::runtime_error("boom");
+        return p.witnessed_proves;
+    };
+    hooks->supersede_older_leaves = [&p](const std::string& id, const std::string& pem) {
+        p.superseded.emplace_back(id, pem);
+        return !p.supersede_fails;
+    };
+    return hooks;
+}
+
+void enroll(GatewayResponseHarness& h, const std::string& id) {
+    REQUIRE(h.auth_mgr.add_pending_agent(id, "h", "linux", "x86_64", "1").value());
+    REQUIRE(h.auth_mgr.approve_pending_agent(id, "admin").value() == PendingTransitionOutcome::changed);
+}
+
+apb::RegisterRequest request(const std::string& id, const std::string& token = {},
+                             const std::string& csr = {}) {
+    auto req = make_plain_register(id);
+    if (!token.empty())
+        req.set_enrollment_token(token);
+    if (!csr.empty())
+        req.set_csr_pem(csr);
+    return req;
+}
+
+// The signer the tests count calls to; a refusal must never reach it.
+yuzu::server::detail::AgentServiceImpl::AgentCertSigner counting_signer(int& calls) {
+    return [&calls](const std::string&, const std::string& id,
+                    yuzu::server::CertIssuanceSource) -> std::optional<std::pair<std::string, std::string>> {
+        ++calls;
+        return std::make_pair("LEAF-" + id, "CHAIN");
+    };
+}
+
+double reregistration_count(yuzu::MetricsRegistry& m, const std::string& path,
+                            const std::string& outcome, const std::string& mode) {
+    return m.counter("yuzu_register_reregistration_total",
+                     {{"path", path}, {"outcome", outcome}, {"mode", mode}})
+        .value();
+}
+
+bool has_audit(GatewayResponseHarness& h, const std::string& action, const std::string& target_id) {
+    auto rows = h.audit->query({});
+    REQUIRE(rows.has_value());
+    for (const auto& ev : *rows)
+        if (ev.action == action && ev.target_id == target_id)
+            return true;
+    return false;
+}
+} // namespace wp01
+
+} // namespace
+
+TEST_CASE("WP01 Register: a certificate-less re-registration of an id with a live leaf is refused "
+          "BEFORE any session state is touched (F1, F5)",
+          "[pg][agent_service][register][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::HookProbe probe;
+    int signed_count = 0;
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(wp01::make_hooks(probe));
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    h.svc.set_agent_cert_signer(wp01::counting_signer(signed_count));
+    wp01::enroll(h, "victim-1");
+
+    auto req = wp01::request("victim-1", {}, "ATTACKER-CSR");
+    apb::RegisterResponse resp;
+    const auto status = h.svc.Register(/*context=*/nullptr, &req, &resp);
+
+    // A gRPC status, NOT accepted=false: accepted=false is a PERMANENT rejection to the agent
+    // (agent.cpp returns from run()), a status keeps its retry loop alive.
+    CHECK(status.error_code() == grpc::StatusCode::UNAUTHENTICATED);
+    CHECK_FALSE(resp.accepted());
+    CHECK(resp.reject_reason().empty());
+    CHECK(resp.session_id().empty());
+    CHECK(h.registry.agent_count() == 0); // the live session was never replaced
+    CHECK(signed_count == 0);             // nothing was signed for the impostor
+    CHECK(wp01::reregistration_count(h.metrics, "direct", "no_proof", "enforce") == 1.0);
+
+    // The same request with the gate OFF is the pre-WP01 behaviour, the defect itself.
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Off);
+    apb::RegisterResponse old_resp;
+    REQUIRE(h.svc.Register(nullptr, &req, &old_resp).ok());
+    CHECK(old_resp.accepted());
+    CHECK(old_resp.issued_certificate() == "LEAF-victim-1");
+}
+
+TEST_CASE("WP01 ProxyRegister: no witnessed proof, a cert for another id, and a listener that "
+          "cannot witness are all refused (F3, F22)",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    wp01::HookProbe probe;
+    int signed_count = 0;
+    gw.set_agent_identity_hooks(wp01::make_hooks(probe));
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    gw.set_agent_cert_signer([&](const std::string&, const std::string& id,
+                                 yuzu::server::CertIssuanceSource)
+                                 -> std::optional<std::pair<std::string, std::string>> {
+        ++signed_count;
+        return std::make_pair("LEAF-" + id, "CHAIN");
+    });
+    wp01::enroll(h, "victim-2");
+
+    SECTION("witnessing listener, agent presented NO certificate") {
+        auto req = wp01::request("victim-2", {}, "CSR");
+        req.set_gateway_attests_peer_cert(true); // the gateway saw none: the PEM is empty
+        apb::RegisterResponse resp;
+        const auto st = gw.ProxyRegister(nullptr, &req, &resp);
+        CHECK(st.error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        CHECK_FALSE(resp.accepted());
+        CHECK(resp.reject_reason().empty());
+        CHECK(wp01::reregistration_count(h.metrics, "gateway_proxy", "no_proof", "enforce") == 1.0);
+    }
+    SECTION("the witnessed certificate does not prove THIS id (another agent's leaf, a foreign CA)") {
+        probe.witnessed_proves = false;
+        auto req = wp01::request("victim-2", {}, "CSR");
+        req.set_gateway_attests_peer_cert(true);
+        req.set_gateway_attested_peer_cert_pem("OTHER-AGENT-LEAF");
+        apb::RegisterResponse resp;
+        const auto st = gw.ProxyRegister(nullptr, &req, &resp);
+        CHECK(st.error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        REQUIRE(probe.witnessed_pems.size() == 1);
+        CHECK(probe.witnessed_pems[0] == "OTHER-AGENT-LEAF"); // the witnessed PEM was what got checked
+    }
+    SECTION("a listener that cannot witness: no proof can exist, so it is refused in enforce") {
+        auto req = wp01::request("victim-2", {}, "CSR"); // gateway_attests_peer_cert unset
+        apb::RegisterResponse resp;
+        const auto st = gw.ProxyRegister(nullptr, &req, &resp);
+        CHECK(st.error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        CHECK(probe.witness_calls == 0);
+        CHECK(wp01::reregistration_count(h.metrics, "gateway_proxy", "unattested_gateway",
+                                         "enforce") == 1.0);
+    }
+    CHECK(h.registry.agent_count() == 0);
+    CHECK(signed_count == 0);
+}
+
+TEST_CASE("WP01: re-registration presenting the current leaf succeeds on both paths, and a "
+          "forced re-register streak is not locked out (#1894)",
+          "[pg][agent_service][register][gateway][wp01][reregistration][issue1894]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    wp01::HookProbe probe;
+    int signed_count = 0;
+    auto hooks = wp01::make_hooks(probe);
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(hooks);
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    h.svc.set_agent_cert_signer(wp01::counting_signer(signed_count));
+    h.svc.override_cert_proof_for_test([](const std::string& id) { return id == "agent-ok"; });
+    gw.set_agent_identity_hooks(hooks);
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    wp01::enroll(h, "agent-ok");
+
+    // #1894: the agent re-registers on every NOT_FOUND/UNAUTHENTICATED heartbeat, presenting the
+    // same leaf each time. Every one must be admitted; none may be answered accepted=false.
+    for (int i = 0; i < 3; ++i) {
+        auto req = wp01::request("agent-ok");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+    }
+    // Renewal (current leaf + CSR) still reaches the signer.
+    {
+        auto req = wp01::request("agent-ok", {}, "RENEWAL-CSR");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(resp.issued_certificate() == "LEAF-agent-ok");
+        CHECK(signed_count == 1);
+        CHECK(wp01::reregistration_count(h.metrics, "direct", "proven_by_leaf", "enforce") == 4.0);
+    }
+    // Gateway: the witnessed leaf proves the id.
+    probe.witnessed_proves = true;
+    auto req = wp01::request("agent-ok");
+    req.set_gateway_attests_peer_cert(true);
+    req.set_gateway_attested_peer_cert_pem("CURRENT-LEAF");
+    apb::RegisterResponse resp;
+    REQUIRE(gw.ProxyRegister(nullptr, &req, &resp).ok());
+    CHECK(resp.accepted());
+    CHECK(wp01::reregistration_count(h.metrics, "gateway_proxy", "proven_by_leaf", "enforce") == 1.0);
+}
+
+TEST_CASE("WP01: a fresh single-use enrollment token re-enrols an id with a live leaf, is audited, "
+          "and supersedes the older leaf only after the new one is issued (D4)",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    wp01::HookProbe probe;
+    int signed_count = 0;
+    auto hooks = wp01::make_hooks(probe);
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(hooks);
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    h.svc.set_agent_cert_signer(wp01::counting_signer(signed_count));
+    gw.set_agent_identity_hooks(hooks);
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    gw.set_agent_cert_signer([&](const std::string&, const std::string& id,
+                                 yuzu::server::CertIssuanceSource)
+                                 -> std::optional<std::pair<std::string, std::string>> {
+        ++signed_count;
+        return std::make_pair("GW-LEAF-" + id, "CHAIN");
+    });
+    gw.set_audit_store(h.audit.get());
+    wp01::enroll(h, "lost-key-1");
+    wp01::enroll(h, "lost-key-2");
+    wp01::enroll(h, "lost-key-3");
+    wp01::enroll(h, "lost-key-4");
+
+    SECTION("direct, single-use token") {
+        const auto token = mint_enrollment_token(h.auth_mgr, "recover", 1, std::chrono::hours(1));
+        auto req = wp01::request("lost-key-1", token, "NEW-CSR");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(resp.issued_certificate() == "LEAF-lost-key-1");
+        REQUIRE(probe.superseded.size() == 1);
+        CHECK(probe.superseded[0].first == "lost-key-1");
+        CHECK(probe.superseded[0].second == "LEAF-lost-key-1"); // the NEW leaf is what is kept
+        CHECK(wp01::has_audit(h, "agent.reenrolled_with_token", "lost-key-1"));
+        CHECK(wp01::reregistration_count(h.metrics, "direct", "via_token", "enforce") == 1.0);
+        // The token is spent: replaying it for the same live-leaf id is refused, not accepted.
+        apb::RegisterResponse again;
+        const auto st = h.svc.Register(nullptr, &req, &again);
+        CHECK(st.error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        CHECK_FALSE(again.accepted());
+    }
+    SECTION("direct, multi-use fleet token is NOT proof (D5)") {
+        const auto token = mint_enrollment_token(h.auth_mgr, "fleet", 0, std::chrono::hours(1));
+        auto req = wp01::request("lost-key-2", token, "NEW-CSR");
+        apb::RegisterResponse resp;
+        const auto st = h.svc.Register(nullptr, &req, &resp);
+        CHECK(st.error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        CHECK_FALSE(resp.accepted());
+        CHECK(signed_count == 0);
+        CHECK(probe.superseded.empty());
+        CHECK(h.registry.agent_count() == 0);
+        CHECK(h.metrics.counter("yuzu_register_reenrol_token_refused_total",
+                                {{"reason", "multi_use_token"}}).value() == 1.0);
+        // The use is NOT burned: require_single_use is decided inside the store's guarded UPDATE.
+        auto toks = h.auth_mgr.list_enrollment_tokens();
+        REQUIRE(toks.has_value());
+        for (const auto& t : *toks)
+            CHECK(t.use_count == 0);
+    }
+    SECTION("direct, an unknown token is a status, never a permanent accepted=false") {
+        auto req = wp01::request("lost-key-3", std::string(64, 'a'), "NEW-CSR");
+        apb::RegisterResponse resp;
+        const auto st = h.svc.Register(nullptr, &req, &resp);
+        CHECK(st.error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        CHECK(resp.reject_reason().empty());
+        CHECK(resp.enrollment_status().empty());
+        CHECK(signed_count == 0);
+    }
+    SECTION("gateway, single-use token, supersedes after issuing") {
+        const auto token = mint_enrollment_token(h.auth_mgr, "recover", 1, std::chrono::hours(1));
+        auto req = wp01::request("lost-key-4", token, "NEW-CSR");
+        req.set_gateway_attests_peer_cert(true); // saw no certificate
+        apb::RegisterResponse resp;
+        REQUIRE(gw.ProxyRegister(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(resp.issued_certificate() == "GW-LEAF-lost-key-4");
+        REQUIRE(probe.superseded.size() == 1);
+        CHECK(probe.superseded[0].second == "GW-LEAF-lost-key-4");
+        CHECK(wp01::has_audit(h, "agent.reenrolled_with_token", "lost-key-4"));
+    }
+}
+
+TEST_CASE("WP01: a revoked identity with no live leaf is refused, token or no token (D5)",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    wp01::HookProbe probe;
+    probe.state = {.has_live = false, .has_revoked_unexpired = true};
+    int signed_count = 0;
+    auto hooks = wp01::make_hooks(probe);
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(hooks);
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    h.svc.set_agent_cert_signer(wp01::counting_signer(signed_count));
+    gw.set_agent_identity_hooks(hooks);
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    wp01::enroll(h, "revoked-1");
+
+    const auto token = mint_enrollment_token(h.auth_mgr, "recover", 1, std::chrono::hours(1));
+    for (const std::string& tok : {std::string{}, token}) {
+        auto req = wp01::request("revoked-1", tok, "CSR");
+        apb::RegisterResponse resp;
+        CHECK(h.svc.Register(nullptr, &req, &resp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        auto greq = req;
+        greq.set_gateway_attests_peer_cert(true);
+        apb::RegisterResponse gresp;
+        CHECK(gw.ProxyRegister(nullptr, &greq, &gresp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+    }
+    CHECK(signed_count == 0);
+    CHECK(h.registry.agent_count() == 0);
+    // The refusal came before the token block, so the token is still unspent.
+    auto fresh = h.auth_mgr.list_enrollment_tokens();
+    REQUIRE(fresh.has_value());
+    for (const auto& t : *fresh)
+        CHECK(t.use_count == 0);
+}
+
+TEST_CASE("WP01: the gate stays out of the way of first enrolment, expired leaves and installs "
+          "with no CA of their own",
+          "[pg][agent_service][register][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::HookProbe probe;
+    int signed_count = 0;
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(wp01::make_hooks(probe));
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    h.svc.set_agent_cert_signer(wp01::counting_signer(signed_count));
+
+    SECTION("first enrolment with a token still succeeds and issues a leaf") {
+        probe.state = {.has_live = false, .has_revoked_unexpired = false};
+        const auto token = mint_enrollment_token(h.auth_mgr, "first", 0, std::chrono::hours(1));
+        auto req = wp01::request("brand-new", token, "CSR");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(resp.issued_certificate() == "LEAF-brand-new");
+        CHECK(probe.lookups == 1); // UP-2: an absent row consults the gate too (no live leaf: proceeds)
+    }
+    SECTION("approved, no live leaf on record (expired / operator-CA / mid-enrolment): unchanged") {
+        wp01::enroll(h, "expired-1");
+        probe.state = {.has_live = false, .has_revoked_unexpired = false};
+        auto req = wp01::request("expired-1", {}, "CSR");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(wp01::reregistration_count(h.metrics, "direct", "no_leaf_on_record", "enforce") == 1.0);
+    }
+    SECTION("no hooks wired (no CA of our own): inert") {
+        h.svc.set_agent_identity_hooks(nullptr);
+        wp01::enroll(h, "operator-ca-1");
+        auto req = wp01::request("operator-ca-1");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+    }
+    SECTION("a listener that does not require client identity (plain TLS / --no-tls): inert") {
+        h.svc.set_require_client_identity(false);
+        wp01::enroll(h, "plain-1");
+        auto req = wp01::request("plain-1");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(probe.lookups == 0);
+    }
+}
+
+TEST_CASE("WP01: an unreadable ca_store is UNAVAILABLE in enforce, never 'no leaf' (fail closed)",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    wp01::HookProbe probe;
+    probe.lookup_fails = true;
+    auto hooks = wp01::make_hooks(probe);
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(hooks);
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    gw.set_agent_identity_hooks(hooks);
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    wp01::enroll(h, "down-1");
+
+    auto req = wp01::request("down-1");
+    apb::RegisterResponse resp;
+    CHECK(h.svc.Register(nullptr, &req, &resp).error_code() == grpc::StatusCode::UNAVAILABLE);
+    CHECK_FALSE(resp.accepted());
+    auto greq = req;
+    greq.set_gateway_attests_peer_cert(true);
+    apb::RegisterResponse gresp;
+    CHECK(gw.ProxyRegister(nullptr, &greq, &gresp).error_code() == grpc::StatusCode::UNAVAILABLE);
+    CHECK(h.registry.agent_count() == 0);
+}
+
+TEST_CASE("WP01: the direct Register ignores the gateway-witnessed fields entirely (forgery)",
+          "[pg][agent_service][register][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::HookProbe probe;
+    probe.witnessed_proves = true; // would prove ANYTHING, if it were ever consulted
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(wp01::make_hooks(probe));
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    wp01::enroll(h, "victim-9");
+
+    auto req = wp01::request("victim-9");
+    req.set_gateway_attests_peer_cert(true);                       // a direct agent CLAIMING an attestation
+    req.set_gateway_attested_peer_cert_pem("VICTIM-LEAF-PEM");      // ...for the victim's certificate
+    apb::RegisterResponse resp;
+    CHECK(h.svc.Register(nullptr, &req, &resp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+    CHECK(probe.witness_calls == 0);
+    CHECK(h.registry.agent_count() == 0);
+}
+
+TEST_CASE("WP01: audit mode decides and counts exactly as enforce would, but admits as before; "
+          "off mode does not even look (D3)",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    wp01::HookProbe probe;
+    auto hooks = wp01::make_hooks(probe);
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(hooks);
+    gw.set_agent_identity_hooks(hooks);
+    wp01::enroll(h, "audit-1");
+
+    // The compiled-in default is `audit`: never silently enforce.
+    {
+        auto req = wp01::request("audit-1");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(wp01::reregistration_count(h.metrics, "direct", "no_proof", "audit") == 1.0);
+        auto greq = req;
+        greq.set_gateway_attests_peer_cert(true);
+        apb::RegisterResponse gresp;
+        REQUIRE(gw.ProxyRegister(nullptr, &greq, &gresp).ok());
+        CHECK(gresp.accepted());
+        CHECK(wp01::reregistration_count(h.metrics, "gateway_proxy", "no_proof", "audit") == 1.0);
+    }
+    // A store outage in audit mode is counted and admitted (audit never refuses).
+    probe.lookup_fails = true;
+    {
+        auto req = wp01::request("audit-1");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(wp01::reregistration_count(h.metrics, "direct", "lookup_failed", "audit") == 1.0);
+    }
+    // Off: pre-WP01, no lookup at all.
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Off);
+    const int before = probe.lookups;
+    {
+        auto req = wp01::request("audit-1");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(probe.lookups == before);
+    }
+}
+
+TEST_CASE("WP01 UP-2: an id that still holds a live leaf is gated even when its pending row is gone",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    wp01::HookProbe probe; // live leaf on record, NO pending_agents row exists for the id
+    int signed_count = 0;
+    auto hooks = wp01::make_hooks(probe);
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(hooks);
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    h.svc.set_agent_cert_signer(wp01::counting_signer(signed_count));
+    gw.set_agent_identity_hooks(hooks);
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+
+    SECTION("no token, no cert: refused on both paths, nothing signed, no row created") {
+        auto req = wp01::request("orphan-1", {}, "CSR");
+        apb::RegisterResponse resp;
+        CHECK(h.svc.Register(nullptr, &req, &resp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        auto greq = req;
+        greq.set_gateway_attests_peer_cert(true);
+        apb::RegisterResponse gresp;
+        CHECK(gw.ProxyRegister(nullptr, &greq, &gresp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        CHECK(signed_count == 0);
+        CHECK(h.registry.agent_count() == 0);
+        auto st = h.auth_mgr.get_pending_status("orphan-1");
+        REQUIRE(st.has_value());
+        CHECK_FALSE(st->has_value()); // the refusal did not queue or approve the id
+    }
+    SECTION("a multi-use token is refused and not burned") {
+        const auto token = mint_enrollment_token(h.auth_mgr, "fleet", 0, std::chrono::hours(1));
+        auto req = wp01::request("orphan-2", token, "CSR");
+        apb::RegisterResponse resp;
+        CHECK(h.svc.Register(nullptr, &req, &resp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        auto toks = h.auth_mgr.list_enrollment_tokens();
+        REQUIRE(toks.has_value());
+        for (const auto& t : *toks)
+            CHECK(t.use_count == 0);
+        CHECK(signed_count == 0);
+    }
+    SECTION("a single-use token re-enrols it (audited, older leaf superseded)") {
+        const auto token = mint_enrollment_token(h.auth_mgr, "recover", 1, std::chrono::hours(1));
+        auto req = wp01::request("orphan-3", token, "CSR");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(probe.superseded.size() == 1);
+        CHECK(wp01::has_audit(h, "agent.reenrolled_with_token", "orphan-3"));
+    }
+    SECTION("a PENDING row (leftover, or created in audit mode) is gated too: a fleet token or "
+            "auto-approve must not issue a second live leaf") {
+        REQUIRE(h.auth_mgr.add_pending_agent("orphan-5", "h", "linux", "x86_64", "1").value());
+        const auto token = mint_enrollment_token(h.auth_mgr, "fleet", 0, std::chrono::hours(1));
+        auto req = wp01::request("orphan-5", token, "CSR");
+        apb::RegisterResponse resp;
+        CHECK(h.svc.Register(nullptr, &req, &resp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        auto greq = req;
+        greq.set_gateway_attests_peer_cert(true);
+        apb::RegisterResponse gresp;
+        CHECK(gw.ProxyRegister(nullptr, &greq, &gresp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        CHECK(signed_count == 0);
+        auto toks = h.auth_mgr.list_enrollment_tokens();
+        REQUIRE(toks.has_value());
+        for (const auto& t : *toks)
+            CHECK(t.use_count == 0);
+        auto st = h.auth_mgr.get_pending_status("orphan-5");
+        REQUIRE(st.has_value());
+        REQUIRE(st->has_value());
+        CHECK(**st == yuzu::server::auth::PendingStatus::pending); // never approved
+    }
+    SECTION("a pending row with NO live leaf is ordinary first enrolment and is not wedged") {
+        probe.state = {.has_live = false, .has_revoked_unexpired = false};
+        REQUIRE(h.auth_mgr.add_pending_agent("fresh-1", "h", "linux", "x86_64", "1").value());
+        const auto token = mint_enrollment_token(h.auth_mgr, "first", 0, std::chrono::hours(1));
+        auto req = wp01::request("fresh-1", token, "CSR");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(signed_count == 1);
+    }
+    SECTION("audit mode: admitted as before, and the takeover is reconstructable from an audit row") {
+        h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Audit);
+        auto req = wp01::request("orphan-4");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(wp01::has_audit(h, "agent.reregistration_unproven", "orphan-4"));
+    }
+}
+
+TEST_CASE("WP01: a refusal leaves an audit row, and a throwing witness callback is no proof",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    gw.set_audit_store(h.audit.get());
+    wp01::HookProbe probe;
+    probe.witness_throws = true;
+    auto hooks = wp01::make_hooks(probe);
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(hooks);
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    gw.set_agent_identity_hooks(hooks);
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    wp01::enroll(h, "audited-1");
+
+    auto req = wp01::request("audited-1");
+    apb::RegisterResponse resp;
+    CHECK(h.svc.Register(nullptr, &req, &resp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+    CHECK(wp01::has_audit(h, "agent.reregistration_refused", "audited-1"));
+
+    // The gateway's witness callback throws: treated as NO proof (refused), not a crash.
+    auto greq = req;
+    greq.set_gateway_attests_peer_cert(true);
+    greq.set_gateway_attested_peer_cert_pem("PEM");
+    apb::RegisterResponse gresp;
+    CHECK(gw.ProxyRegister(nullptr, &greq, &gresp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+    CHECK(probe.witness_calls == 1);
+
+    // Off on the GATEWAY path: no lookup and the witness callback is not even consulted.
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Off);
+    probe.witness_throws = false;
+    const int lookups = probe.lookups, witness = probe.witness_calls;
+    apb::RegisterResponse off_resp;
+    REQUIRE(gw.ProxyRegister(nullptr, &greq, &off_resp).ok());
+    CHECK(off_resp.accepted());
+    CHECK(probe.lookups == lookups);
+    CHECK(probe.witness_calls == witness);
+}
+
+TEST_CASE("WP01 CH-2b: agent id variants are distinct identities and never inherit an approved row",
+          "[pg][agent_service][register][wp01][reregistration]") {
+    // The enrollment lookup and the ca_store read are byte-exact: a variant of an enrolled id
+    // (case, whitespace, unicode normalisation form) is a DIFFERENT id with no row, so it can never
+    // be admitted as the victim. Pinned here against the real PG-backed pending_agents lookup.
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::enroll(h, "Victim-Agent");
+    const std::vector<std::string> variants = {
+        "victim-agent", "VICTIM-AGENT", "Victim-Agent ", " Victim-Agent", "Victim-Agent\t",
+        "Victim\xE2\x80\x90" "Agent", // U+2010 hyphen lookalike
+        "Victim-Agent\xE2\x80\x8B", // trailing zero-width space
+        "Vict\xC3\xAFm-Agent"};       // i with diaeresis
+    for (const auto& id : variants) {
+        INFO("variant bytes: " << id);
+        auto st = h.auth_mgr.get_pending_status(id);
+        if (st.has_value())
+            CHECK_FALSE(st->has_value()); // no row: not approved
+        auto req = wp01::request(id);
+        apb::RegisterResponse resp;
+        (void)h.svc.Register(nullptr, &req, &resp);
+        CHECK_FALSE(resp.accepted()); // never admitted as the enrolled id
+    }
+}
+
+TEST_CASE("WP01 CH-7a: a live leaf beside an operator-revoked one refuses BEFORE the token is spent",
+          "[pg][agent_service][register][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::HookProbe probe;
+    probe.state = {.has_live = true, .has_revoked_unexpired = true};
+    int signed_count = 0;
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(wp01::make_hooks(probe));
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    h.svc.set_agent_cert_signer(wp01::counting_signer(signed_count));
+    wp01::enroll(h, "wedge-1");
+    const auto token = mint_enrollment_token(h.auth_mgr, "recover", 1, std::chrono::hours(1));
+    auto req = wp01::request("wedge-1", token, "CSR");
+    apb::RegisterResponse resp;
+    CHECK(h.svc.Register(nullptr, &req, &resp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+    auto toks = h.auth_mgr.list_enrollment_tokens();
+    REQUIRE(toks.has_value());
+    for (const auto& t : *toks)
+        CHECK(t.use_count == 0); // the single-use token is still spendable once an operator clears it
+    CHECK(signed_count == 0);
+}
+
+TEST_CASE("WP01: the gateway path writes its own audit row (result, path, source address) and the "
+          "shared sink tolerates a closed audit store",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    gw.set_audit_store(h.audit.get());
+    wp01::HookProbe probe;
+    auto hooks = wp01::make_hooks(probe);
+    gw.set_agent_identity_hooks(hooks);
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    wp01::enroll(h, "gw-audit-1");
+
+    auto req = wp01::request("gw-audit-1");
+    req.set_gateway_attests_peer_cert(true);
+    req.set_gateway_observed_peer("203.0.113.9");
+    apb::RegisterResponse resp;
+    CHECK(gw.ProxyRegister(nullptr, &req, &resp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+
+    auto rows = h.audit->query({});
+    REQUIRE(rows.has_value());
+    bool found = false;
+    for (const auto& ev : *rows) {
+        if (ev.action != "agent.reregistration_refused" || ev.target_id != "gw-audit-1")
+            continue;
+        found = true;
+        CHECK(ev.result == "denied");
+        CHECK(ev.principal == "agent:gw-audit-1");
+        CHECK(ev.source_ip == "203.0.113.9"); // the agent's origin, not the gateway's address
+        CHECK(ev.detail.find("path=gateway_proxy") != std::string::npos);
+        CHECK(ev.detail.find("outcome=no_proof") != std::string::npos);
+        CHECK(ev.detail.find("mode=enforce") != std::string::npos);
+    }
+    CHECK(found); // dropping the gateway audit sink goes RED here
+
+    // A sink over a null store is a no-op, not a crash.
+    const auto sink = yuzu::server::make_reregistration_audit_sink(
+        nullptr, "direct", "x", "1.2.3.4", nullptr, nullptr, &h.metrics);
+    sink("agent.reregistration_refused", "denied", "no_proof", "enforce", {});
+}
+
+TEST_CASE("WP01: a single-use token consumed without a leaf issued is COUNTED, per cause, on both paths",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    wp01::HookProbe probe;
+    auto hooks = wp01::make_hooks(probe);
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(hooks);
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    gw.set_agent_identity_hooks(hooks);
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    const auto no_leaf = [&](const char* reason) {
+        return h.metrics.counter("yuzu_register_reenrol_token_no_leaf_total", {{"reason", reason}})
+            .value();
+    };
+    int idn = 0;
+    // Direct path needs a presented-certificate-less caller (token route); the gateway path a
+    // witnessing listener that saw no certificate.
+    const auto run = [&](bool via_gateway, const std::string& csr) {
+        const std::string id = "noleaf-" + std::to_string(++idn);
+        wp01::enroll(h, id);
+        const auto token = mint_enrollment_token(h.auth_mgr, "recover", 1, std::chrono::hours(1));
+        auto req = wp01::request(id, token, csr);
+        apb::RegisterResponse resp;
+        if (via_gateway) {
+            req.set_gateway_attests_peer_cert(true);
+            REQUIRE(gw.ProxyRegister(nullptr, &req, &resp).ok());
+        } else {
+            REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        }
+        CHECK(resp.accepted());
+        return resp;
+    };
+    // An ordinary re-registration (no live leaf, no token, no CSR) consumed no token: it counts nothing.
+    {
+        probe.state = {.has_live = false, .has_revoked_unexpired = false};
+        const auto sum = [&] {
+            return no_leaf("no_csr") + no_leaf("no_signer") + no_leaf("signer_failed") +
+                   no_leaf("signer_threw");
+        };
+        const double before = sum();
+        wp01::enroll(h, "plain-1");
+        auto preq = wp01::request("plain-1");
+        apb::RegisterResponse presp;
+        REQUIRE(h.svc.Register(nullptr, &preq, &presp).ok());
+        wp01::enroll(h, "plain-2");
+        auto greq = wp01::request("plain-2");
+        greq.set_gateway_attests_peer_cert(true);
+        apb::RegisterResponse gresp;
+        REQUIRE(gw.ProxyRegister(nullptr, &greq, &gresp).ok());
+        CHECK(sum() == before);
+        probe.state = {.has_live = true, .has_revoked_unexpired = false};
+    }
+    for (const bool via_gateway : {false, true}) {
+        INFO(std::string(via_gateway ? "gateway" : "direct"));
+        const double base_no_csr = no_leaf("no_csr"), base_no_signer = no_leaf("no_signer"),
+                     base_failed = no_leaf("signer_failed"), base_threw = no_leaf("signer_threw");
+        const auto set_signer = [&](yuzu::server::detail::AgentServiceImpl::AgentCertSigner f) {
+            h.svc.set_agent_cert_signer(f);
+            gw.set_agent_cert_signer(f);
+        };
+        // no CSR (the agent still holds a certificate file it believes valid)
+        set_signer([](const std::string&, const std::string& id, yuzu::server::CertIssuanceSource)
+                       -> std::optional<std::pair<std::string, std::string>> {
+            return std::make_pair("LEAF-" + id, "CHAIN");
+        });
+        auto r = run(via_gateway, "");
+        CHECK(r.issued_certificate().empty());
+        CHECK(no_leaf("no_csr") == base_no_csr + 1.0);
+        // no signer wired
+        set_signer(nullptr);
+        r = run(via_gateway, "CSR");
+        CHECK(no_leaf("no_signer") == base_no_signer + 1.0);
+        // the signer answers nothing
+        set_signer([](const std::string&, const std::string&, yuzu::server::CertIssuanceSource)
+                       -> std::optional<std::pair<std::string, std::string>> { return std::nullopt; });
+        r = run(via_gateway, "CSR");
+        CHECK(no_leaf("signer_failed") == base_failed + 1.0);
+        // the signer throws
+        set_signer([](const std::string&, const std::string&, yuzu::server::CertIssuanceSource)
+                       -> std::optional<std::pair<std::string, std::string>> {
+            throw std::runtime_error("boom");
+        });
+        r = run(via_gateway, "CSR");
+        CHECK(no_leaf("signer_threw") == base_threw + 1.0);
+        // a leaf that IS issued counts nothing
+        set_signer([](const std::string&, const std::string& id, yuzu::server::CertIssuanceSource)
+                       -> std::optional<std::pair<std::string, std::string>> {
+            return std::make_pair("LEAF-" + id, "CHAIN");
+        });
+        const double before = no_leaf("no_csr") + no_leaf("no_signer") + no_leaf("signer_failed") +
+                              no_leaf("signer_threw");
+        r = run(via_gateway, "CSR");
+        CHECK_FALSE(r.issued_certificate().empty());
+        CHECK(no_leaf("no_csr") + no_leaf("no_signer") + no_leaf("signer_failed") +
+                  no_leaf("signer_threw") == before);
+    }
+}
+
+TEST_CASE("WP01: a wired but CLOSED audit store drops the enrolment evidence LOUDLY on both paths (analytics "
+          "agent.enrollment_audit_dropped), never silently",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    wp01::HookProbe probe;
+    int signed_count = 0;
+    auto hooks = wp01::make_hooks(probe);
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(hooks);
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    h.svc.set_agent_cert_signer(wp01::counting_signer(signed_count));
+    gw.set_agent_identity_hooks(hooks);
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    gw.set_agent_cert_signer(wp01::counting_signer(signed_count));
+    // A store that never opened: a pool whose database is unreachable.
+    PgPool dead_pool{{.conninfo = "host=127.0.0.1 port=1 dbname=none connect_timeout=1", .size = 1}};
+    yuzu::server::AuditStore closed{dead_pool};
+    REQUIRE_FALSE(closed.is_open());
+    auto analytics = std::make_shared<yuzu::server::AnalyticsEventStore>(*h.audit_pool);
+    REQUIRE(analytics->is_open());
+    h.svc.set_audit_store(&closed);
+    gw.set_audit_store(&closed);
+    h.svc.set_analytics_store(analytics);
+    gw.set_analytics_store(analytics);
+    const auto dropped_for = [&](const std::string& id) {
+        const auto ev = analytics->query_recent(50);
+        REQUIRE(ev.has_value());
+        for (const auto& e : *ev)
+            if (e.event_type == "agent.enrollment_audit_dropped" && e.agent_id == id)
+                return true;
+        return false;
+    };
+    SECTION("direct") {
+        wp01::enroll(h, "closed-1");
+        const auto token = mint_enrollment_token(h.auth_mgr, "recover", 1, std::chrono::hours(1));
+        auto req = wp01::request("closed-1", token, "CSR");
+        apb::RegisterResponse resp;
+        REQUIRE(h.svc.Register(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(dropped_for("closed-1"));
+    }
+    SECTION("gateway") {
+        wp01::enroll(h, "closed-2");
+        const auto token = mint_enrollment_token(h.auth_mgr, "recover", 1, std::chrono::hours(1));
+        auto req = wp01::request("closed-2", token, "CSR");
+        req.set_gateway_attests_peer_cert(true);
+        apb::RegisterResponse resp;
+        REQUIRE(gw.ProxyRegister(nullptr, &req, &resp).ok());
+        CHECK(resp.accepted());
+        CHECK(dropped_for("closed-2"));
+    }
+}
+
+TEST_CASE("WP01: the summary chunks reach the audit log through the flush only, in order, and a "
+          "deadline or a failing store keeps them queued",
+          "[pg][agent_service][wp01][reregistration][audit]") {
+    using yuzu::server::detail::UnprovenAuditBudget;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    auto& budget = yuzu::server::detail::reregistration_unproven_budget();
+    while (budget.take_pending()) {
+    }
+    auto& skew = yuzu::server::detail::reregistration_audit_clock_skew_ms();
+    skew += 7'000'000;
+    const auto now = [] { return yuzu::server::detail::reregistration_audit_now_ms(); };
+    // Window A admits 300 ids (they become "recent"); window B: ONE source names them all again, 50
+    // get a row and 250 are dropped: two chunks (200 + 50 ids).
+    for (int i = 0; i < 300; ++i)
+        (void)budget.admit("fl-" + std::to_string(i), "seed-" + std::to_string(i / 40), now());
+    skew += UnprovenAuditBudget::kWindowMs + 1;
+    for (int i = 0; i < 300; ++i)
+        (void)budget.admit("fl-" + std::to_string(i), "one-gateway", now());
+    skew += UnprovenAuditBudget::kWindowMs + 1;
+    while (budget.take_pending()) { // a stale window an earlier test left open closed at the first admit
+    }
+    // Window B closes at the next admit: that queues the chunks but writes NOTHING (never on a
+    // request thread); only the flush writes.
+    (void)budget.admit("tick", "x", now());
+    CHECK(budget.pending_size() == 2);
+    auto count_rows = [&] {
+        auto rows = h.audit->query({});
+        REQUIRE(rows.has_value());
+        int n = 0;
+        for (const auto& ev : *rows)
+            if (ev.action == "agent.reregistration_unproven" &&
+                ev.detail.find("outcome=aggregate") != std::string::npos)
+                ++n;
+        return n;
+    };
+    CHECK(count_rows() == 0);
+    // A zero deadline writes nothing and keeps both chunks queued (never lost).
+    yuzu::server::flush_reregistration_audit_summary(h.audit.get(), &h.metrics, false, /*deadline_ms=*/0);
+    CHECK(count_rows() == 0);
+    CHECK(budget.pending_size() == 2);
+    // A closed store fails the first chunk (retried), nothing is written.
+    PgPool dead_pool{{.conninfo = "host=127.0.0.1 port=1 dbname=none connect_timeout=1", .size = 1}};
+    yuzu::server::AuditStore closed{dead_pool};
+    yuzu::server::flush_reregistration_audit_summary(&closed, &h.metrics, false);
+    CHECK(count_rows() == 0);
+    CHECK(budget.pending_size() == 2);
+    // The real flush writes both chunks, system principal, in drop order.
+    yuzu::server::flush_reregistration_audit_summary(h.audit.get(), &h.metrics, false);
+    CHECK(count_rows() == 2);
+    CHECK(budget.pending_size() == 0);
+    auto rows = h.audit->query({});
+    REQUIRE(rows.has_value());
+    int parts = 0;
+    for (const auto& ev : *rows)
+        if (ev.action == "agent.reregistration_unproven" &&
+            ev.detail.find("outcome=aggregate") != std::string::npos) {
+            CHECK(ev.principal == "system:reregistration-audit");
+            CHECK(ev.target_id == "*");
+            CHECK(ev.source_ip.empty());
+            CHECK(ev.detail.find("sources=one-gateway:250") != std::string::npos);
+            CHECK(ev.detail.find("part=") != std::string::npos);
+            ++parts;
+        }
+    CHECK(parts == 2);
+}
+
+TEST_CASE("WP01: the flush wrapper counts an OPEN store whose write fails (write_failed), and a forced flush "
+          "drops what is left with reason shutdown and counts the ids",
+          "[pg][agent_service][wp01][reregistration][audit]") {
+    using yuzu::server::detail::UnprovenAuditBudget;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    yuzu::server::AuditStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    auto& budget = yuzu::server::detail::reregistration_unproven_budget();
+    auto& skew = yuzu::server::detail::reregistration_audit_clock_skew_ms();
+    const auto now = [] { return yuzu::server::detail::reregistration_audit_now_ms(); };
+    const auto queue_window = [&] { // 250 dropped ids from one source = two chunks (200 + 50)
+        skew += UnprovenAuditBudget::kWindowMs + 1;
+        for (int i = 0; i < 300; ++i)
+            (void)budget.admit("wf-" + std::to_string(i), "seed-" + std::to_string(i / 40), now());
+        skew += UnprovenAuditBudget::kWindowMs + 1;
+        for (int i = 0; i < 300; ++i)
+            (void)budget.admit("wf-" + std::to_string(i), "one-gateway", now());
+        skew += UnprovenAuditBudget::kWindowMs + 1;
+        (void)budget.poll_closed(now(), false);
+    };
+    const auto counter = [&](const char* name, const char* reason) {
+        return reason ? metrics.counter(name, {{"reason", reason}}).value()
+                      : metrics.counter(name).value();
+    };
+    skew += 8'000'000;
+    while (budget.take_pending()) {
+    }
+    (void)budget.take_ids_truncated();
+    queue_window();
+    while (budget.pending_size() > 2) // drop any stale leftovers beyond the two fresh chunks
+        (void)budget.take_pending();
+
+    // The pool's only connection is held, so store.log() fails after its write timeout: an OPEN store
+    // whose write fails.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        const bool failed = yuzu::server::flush_reregistration_audit_summary(&store, &metrics, false);
+        CHECK(failed);
+        CHECK(counter("yuzu_register_reregistration_audit_write_failures_total", "write_failed") >= 1.0);
+        CHECK(budget.pending_size() == 2); // the chunk was handed back, not lost
+    }
+    // Forced flush with no time to write: both chunks are dropped (reason shutdown), their ids counted.
+    const double ids_before = counter("yuzu_register_reregistration_audit_ids_truncated_total", nullptr);
+    (void)yuzu::server::flush_reregistration_audit_summary(&store, &metrics, /*force=*/true, /*deadline_ms=*/0);
+    CHECK(budget.pending_size() == 0);
+    CHECK(counter("yuzu_register_reregistration_audit_summary_dropped_total", "shutdown") == 2.0);
+    CHECK(counter("yuzu_register_reregistration_audit_ids_truncated_total", nullptr) - ids_before == 250.0);
+    // A forced flush WITH time writes them all and drops nothing.
+    queue_window();
+    const double shutdown_before = counter("yuzu_register_reregistration_audit_summary_dropped_total", "shutdown");
+    CHECK_FALSE(yuzu::server::flush_reregistration_audit_summary(&store, &metrics, /*force=*/true));
+    CHECK(budget.pending_size() == 0);
+    CHECK(counter("yuzu_register_reregistration_audit_summary_dropped_total", "shutdown") == shutdown_before);
 }

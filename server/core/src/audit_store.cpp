@@ -532,13 +532,25 @@ std::optional<std::vector<AuditEvent>> AuditStore::query(const AuditQuery& q,
         "WHERE 1=1";
     std::vector<std::string> binds;
     int idx = 1;
+    constexpr std::string_view kEchoPrefix = "echo."; // upgrade-window shim, see the action filters
     if (!q.principal.empty()) {
         sql += " AND principal = $" + std::to_string(idx++);
         binds.push_back(q.principal);
     }
     if (!q.action.empty()) {
-        sql += " AND action = $" + std::to_string(idx++);
-        binds.push_back(q.action);
+        // Upgrade-window shim (Echo rename; removed once pre-rename rows have aged out of
+        // audit retention): audit rows written before the rename keep their `tar.` action spelling
+        // and are never rewritten. An `echo.`-prefixed exact action therefore also matches its
+        // `tar.` twin.
+        if (std::string_view{q.action}.starts_with(kEchoPrefix)) {
+            sql += " AND action IN ($" + std::to_string(idx) + ", $" + std::to_string(idx + 1) + ")";
+            idx += 2;
+            binds.push_back(q.action);
+            binds.push_back("tar." + q.action.substr(kEchoPrefix.size()));
+        } else {
+            sql += " AND action = $" + std::to_string(idx++);
+            binds.push_back(q.action);
+        }
     }
     if (!q.target_type.empty()) {
         sql += " AND target_type = $" + std::to_string(idx++);
@@ -548,13 +560,13 @@ std::optional<std::vector<AuditEvent>> AuditStore::query(const AuditQuery& q,
         sql += " AND target_id = $" + std::to_string(idx++);
         binds.push_back(q.target_id);
     }
-    if (q.since > 0) {
+    if (q.since) {
         sql += " AND timestamp >= $" + std::to_string(idx++) + "::bigint";
-        binds.push_back(std::to_string(q.since));
+        binds.push_back(std::to_string(*q.since));
     }
-    if (q.until > 0) {
+    if (q.until) {
         sql += " AND timestamp <= $" + std::to_string(idx++) + "::bigint";
-        binds.push_back(std::to_string(q.until));
+        binds.push_back(std::to_string(*q.until));
     }
     // Prefix OR-group (auth./mfa./session. for the auth-log sample, #4).
     // Prefixes are code-controlled constants; each binds as `<prefix>%`. Any
@@ -572,6 +584,13 @@ std::optional<std::vector<AuditEvent>> AuditStore::query(const AuditQuery& q,
             binds.push_back(p + "%");
             ++idx;
             first = false;
+            // Same upgrade-window shim as the exact-action filter above: an `echo.` prefix also
+            // matches the pre-rename `tar.` spelling.
+            if (p.starts_with(kEchoPrefix)) {
+                sql += " OR action LIKE $" + std::to_string(idx);
+                binds.push_back("tar." + p.substr(kEchoPrefix.size()) + "%");
+                ++idx;
+            }
         }
         sql += first ? "1=0)" : ")";
     }
@@ -603,7 +622,7 @@ std::optional<std::vector<AuditEvent>> AuditStore::query(const AuditQuery& q,
     // `q.offset > 0`, so a negative offset is already inert at this seam.
     const int64_t fetch_limit = q.random_sample ? static_cast<int64_t>(kAuditSampleScanCap)
                                                 : static_cast<int64_t>(std::max(q.limit, 0));
-    sql += " ORDER BY timestamp DESC LIMIT $" + std::to_string(idx++) + "::bigint";
+    sql += " ORDER BY timestamp DESC, id DESC LIMIT $" + std::to_string(idx++) + "::bigint";
     binds.push_back(std::to_string(fetch_limit));
     if (q.offset > 0 && !q.random_sample) {
         sql += " OFFSET $" + std::to_string(idx++) + "::bigint";

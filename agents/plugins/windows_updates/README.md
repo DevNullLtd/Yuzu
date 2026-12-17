@@ -46,6 +46,8 @@ flowchart LR
   ROWS -.-> PF["/auto Pre-flight<br/>reboot readiness check"]
 ```
 
+**`patch_connectivity` with a `targets` parameter is a network probe and is bounded accordingly.** At most 16 caller-supplied targets are accepted per dispatch (more is an `error` row), a target whose resolved address is loopback, unspecified, link-local (cloud metadata, including `169.254.169.254`, `168.63.129.16`, the Alibaba Cloud metadata address, `fd00:ec2::254`), multicast or reserved is answered `refused|address_not_probeable` with no resolved address shown and no connect attempt (RFC 1918 stays allowed because a WSUS server is routinely private), and the TCP probe connects to the address that was just classified rather than resolving the name a second time. The built-in default targets are not judged. The name lookup itself (`getaddrinfo`) has no timeout of its own, so it runs on a bounded helper (the target's timeout) and a name that does not answer is a failed lookup. One 60 s budget covers the whole dispatch: the lookup and the connect are each clamped to what is left of it (the connect timeout is recomputed after the lookup), a target reached after it is reported `skipped|dispatch_deadline_exceeded`, and a dispatch therefore ends by about 60 s. It still holds a command worker for that long, and as many such dispatches as the agent has ordinary command workers delay other ordinary commands for that long (the reserved protective worker stays free); the helper itself can stay blocked in the kernel after a timeout (the unload drain barrier is tracked as #8204). Server-side, a dispatch with a non-empty `targets` parameter is authorised as `Infrastructure:Read`; the built-in default targets stay `SoftwareDeployment:Read`; there is no approval gate. The escalation is enforced where the command is sent; the pre-dispatch dry run (which sees no parameters) judges the row's own `SoftwareDeployment` securable, so a caller holding only that grant can pass the dry run and be refused at send. The refused/`dns_ok` rows are a weak oracle for which internal names resolve to a refused address.
+
 ## OS capability
 
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
@@ -66,7 +68,7 @@ flowchart LR
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
 | Windows | agent service account (LocalSystem today, #1442) | None documented in this plugin's code: the WMI query and WUA COM search are daemon-mediated broker calls, and the three registry reads are presence-only `RegOpenKeyExA(..., KEY_READ)` calls against HKLM. | 2026-09-07, bare-metal, `SYSTEM` | `installed`/`missing`: `WMI query failed: ...` / `Failed to ... (0x...)` rows plus `UNAVAILABLE`/`CONSTRAINED`; `pending_reboot`: the affected check's row reads `false` (key not found reads the same as key inaccessible — no distinct refusal shape) |
-| macOS | agent daemon, unprivileged | None measured: `system_profiler`, `softwareupdate -l`, and the DNS/TCP probes all returned real data unprivileged. | 2026-09-07, euid 501 (`alex`) | tool spawn/timeout is forwarded via `forward_runner_failure`; a fully-filtered `softwareupdate -l` output returns zero `missing` rows with no explicit refusal marker (see Caveats) |
+| macOS | agent daemon, unprivileged | None measured: `system_profiler`, `softwareupdate -l`, and the DNS/TCP probes all returned real data unprivileged. | 2026-09-07, euid 501 (`jsmith`) | tool spawn/timeout is forwarded via `forward_runner_failure`; a fully-filtered `softwareupdate -l` output returns zero `missing` rows with no explicit refusal marker (see Caveats) |
 | Linux | agent daemon (`_yuzu`/`yuzu` per `docs/agent-privilege-model.md`'s general convention — no dedicated row exists for this plugin) | None measured: `rpm`/`apt`/`yum` and the filesystem/kernel checks all ran successfully. Sample was captured as `euid 0` in a container, so this is not evidence the agent's usual non-root identity is sufficient — only that the code makes no explicit privilege check. | 2026-09-06, container, `euid 0` | a spawn/timeout failure is forwarded via `forward_runner_failure`; a clean "nothing to report" exit (e.g. `apt` finding no upgrades) is not distinguishable from a refusal in the row data alone |
 
 No row exists in `docs/agent-privilege-model.md` for `windows_updates`.
@@ -85,7 +87,7 @@ vendor update service.
 <!-- BEGIN GENERATED: plugin-doc-gen inputs -->
 | Definition | Parameter | Type | Required | Default | Constraints | Description |
 |---|---|---|---|---|---|---|
-| `device.windows_updates.patch_connectivity` | `targets` | string | no | - | - | Comma-separated list of URLs to test connectivity against. If empty, uses platform-default patch servers (e.g. Windows Update endpoints, apt/yum/dnf repos, macOS Software Update). Example: "https://update.microsoft.com,https://download.windowsupdate.com" |
+| `device.windows_updates.patch_connectivity` | `targets` | string | no | - | - | Comma-separated list of URLs to test connectivity against. If empty, uses platform-default patch servers (e.g. Windows Update endpoints, apt/yum/dnf repos, macOS Software Update). At most 16 targets (more is refused). A target that resolves to a loopback, unspecified, link-local (cloud metadata), multicast or reserved address is answered `refused\|address_not_probeable` with no connect attempt; RFC 1918 targets (a WSUS server) are allowed. Example: "https://update.microsoft.com,https://download.windowsupdate.com" |
 | `device.windows_updates.patch_connectivity` | `timeout_seconds` | int32 | no | 10 | minimum 1 · maximum 60 | TCP connection timeout per target. Default: 10, min: 1, max: 60. Out-of-range values are rejected with a 400 by POST /api/instructions/{id}/execute. |
 | `workflow.patch_connectivity_audit` | `targets` | string | no | - | - | Comma-separated list of patch server URLs to test. Leave empty to use platform defaults. |
 | `workflow.patch_connectivity_audit` | `timeout_seconds` | int32 | no | 10 | minimum 1 · maximum 60 | TCP connection timeout per target, 1-60 seconds. Out-of-range values are rejected with a 400 by POST /api/instructions/{id}/execute. |
@@ -182,7 +184,7 @@ placeholder.
   plugin-specific table.
 - **`pending_reboot` also feeds `/auto` Pre-flight.** `preflight_parse.hpp` parses its trailing
   `reboot_required|<bool>|<reasons>` row as an unconditional summary for the "reboot" readiness check.
-- **Not consumed by** the daily-sync inventory framework (ADR-0016), TAR, DEX, or metrics.
+- **Not consumed by** the daily-sync inventory framework (ADR-0016), Echo, DEX, or metrics.
 - **Sensitivity.** `installed`/`missing` rows can name specific installed software indirectly — a
   Windows KB title/description often embeds a product name (e.g. "...for Microsoft Defender
   Antivirus...") — an installed-software signal by another route; `pending_reboot` and

@@ -30,12 +30,17 @@
 #include "guaranteed_state.pb.h"
 
 // rung 7: the spark detection path GuardianEngine wires alongside legacy IGuard.
+#include "guardian_fix_actions.hpp"
+#include "guardian_fix_coordinator.hpp"
+#include "guardian_fix_port.hpp"
 #include "guardian_arm_ack.hpp" // rung 9c PR-2 Unit 5/6: GuardianArmAckLedger, guardian_push_content_id
 #include "guardian_arm_heartbeat.hpp" // GuardianArmStats (rung 9c PR-3)
 #include "guardian_baseline_persister.hpp" // #4045
+#include "guardian_boot_epoch.hpp" // parse_guardian_decimal
 #include "guardian_backend.hpp" // GuardianBackend, guardian_backend_from_state/label (F7)
 #include "guardian_convergence_scheduler.hpp"
 #include "guardian_drift_event.hpp" // apply_drift_to_event (shared with the spark path)
+#include "guardian_emit_seq.hpp"    // GuardianEmitSeqSource (UP-14)
 #include "guardian_health_heartbeat.hpp" // GuardianHealthStats, guardian_spark_claim_health_stats (#5404)
 #include "guardian_detached_worker_role.hpp" // rung 9c R5.1: executor workers
 #include "guardian_joined_thread_role.hpp"
@@ -243,7 +248,10 @@ struct BaselineRecord {
 
 /// What guardian_persist_baseline did (#4045). Refused is NOT a failure: the #4021 overwrite
 /// guard kept an existing same-target record (first capture wins), so a caller that retries
-/// failures must not retry it. Failed covers a null store and a kv->set failure.
+/// failures must not retry it. Failed covers a null store, a kv->set failure and (#9077) a failed
+/// re-check read of the existing record: the write is refused and the capture is NOT consumed, so
+/// the Spark persister keeps it staged and retries (a new value here would be treated as done and
+/// erased by the persister).
 enum class BaselinePersistOutcome { Written, Refused, Failed };
 
 /// Gate 2 governance (security-guardian): NOT `_locked` despite the name every
@@ -252,7 +260,7 @@ enum class BaselinePersistOutcome { Written, Refused, Failed };
 /// worker thread that must NEVER take `GuardianEngine::mtx_` (guardian_persist_baseline's
 /// call site). Named without the suffix so a future maintainer doesn't add
 /// engine-state access here on the false assumption mtx_ is already held.
-BaselineReadOutcome read_baseline_record(KvStore& kv, const std::string& rule_id,
+BaselineReadOutcome read_baseline_record(IJournalStore& kv, const std::string& rule_id,
                                          BaselineRecord& out) {
     auto raw = kv.get_entry(kKvNamespace, make_baseline_key(rule_id));
     if (!raw)
@@ -305,10 +313,18 @@ BaselineReadOutcome read_baseline_record(KvStore& kv, const std::string& rule_id
 /// KV-backed read in this file already degrades-and-logs on (put_rule_locked's own
 /// json_to_rule parse-failure sites), not a new weaker posture introduced for
 /// baselines specifically.
-std::optional<std::string> guardian_seed_baseline(KvStore& kv, const std::string& rule_id,
-                                                   const std::string& fingerprint) {
+/// `outcome` (#5605), when non-null, receives the raw read outcome so a caller can tell a
+/// genuinely Absent record from a read error, a malformed record or a fingerprint mismatch
+/// (which stays Ok); the return value and logging are unchanged. Only the shared seed block in
+/// reconcile_rule_locked passes it.
+std::optional<std::string> guardian_seed_baseline(IJournalStore& kv, const std::string& rule_id,
+                                                   const std::string& fingerprint,
+                                                   BaselineReadOutcome* outcome = nullptr) {
     BaselineRecord rec;
-    switch (read_baseline_record(kv, rule_id, rec)) {
+    const BaselineReadOutcome read = read_baseline_record(kv, rule_id, rec);
+    if (outcome)
+        *outcome = read; // #5605: the RAW read outcome (a fingerprint mismatch below stays Ok)
+    switch (read) {
     case BaselineReadOutcome::Absent:
         return std::nullopt; // genuinely no baseline yet - first-ever arm for this rule_id
     case BaselineReadOutcome::ReadError:
@@ -329,7 +345,7 @@ std::optional<std::string> guardian_seed_baseline(KvStore& kv, const std::string
     return rec.hash;
 }
 
-/// Persist a newly-captured baseline. Takes `KvStore*` by raw pointer (not
+/// Persist a newly-captured baseline. Takes `IJournalStore*` by raw pointer (not
 /// `GuardianEngine&`/`this`) so it is safe to call from a guard worker thread via a
 /// callback: the worker must never reach back into GuardianEngine state or take
 /// its lock (see emit_guard_event's own doc), and `kv_` outlives every guard
@@ -356,10 +372,17 @@ std::optional<std::string> guardian_seed_baseline(KvStore& kv, const std::string
 /// drift. A genuinely ABSENT record, a malformed one (self-heals — it was
 /// already unrecoverable), or one for a DIFFERENT fingerprint (a genuine
 /// retarget) all still write normally. A read failure on THIS (persist-side) re-
-/// read degrades to "write anyway" — the pre-existing, narrower posture — logged
-/// distinctly, so a KV outage cannot indefinitely wedge a rule out of ever
-/// getting a persisted baseline at all.
-BaselinePersistOutcome guardian_persist_baseline(KvStore* kv, const std::string& rule_id,
+/// read REFUSES the write and returns Failed (#9077, owner ruling 2026-12-15, reversing the
+/// earlier "write anyway" decision of #8019): the seed read and this re-check both failing is
+/// exactly the case the guard exists for, and the write that would follow is the
+/// one that can permanently replace a good record with drifted content. On Spark
+/// nothing is lost by refusing: the persister keeps a Failed capture staged and
+/// retries it once the store reads again (an intact record then Refuses it, an
+/// absent one is written). On the legacy path the capture itself is dropped (the
+/// FileGuard fires on_baseline once and discards the outcome): the next arm seeds
+/// from the intact record if one is readable, else captures the file afresh. The live rule keeps judging against its fresh
+/// capture until that re-arm (the refused window).
+BaselinePersistOutcome guardian_persist_baseline(IJournalStore* kv, const std::string& rule_id,
                                                  const std::string& fingerprint,
                                                  const std::string& hash) {
     if (!kv)
@@ -383,10 +406,10 @@ BaselinePersistOutcome guardian_persist_baseline(KvStore* kv, const std::string&
         break; // nothing usable on record - safe to write
     case BaselineReadOutcome::ReadError:
         spdlog::warn("Guardian: could not re-check rule '{}''s persisted baseline before "
-                    "writing (KV read error) - writing the fresh capture anyway rather than "
-                    "risk wedging the rule out of ever getting a persisted baseline",
+                    "writing (KV read error) - NOT writing the fresh capture, keeping whatever "
+                    "record is on disk (#9077)",
                     log_id_token(rule_id));
-        break;
+        return BaselinePersistOutcome::Failed;
     }
     nlohmann::json j;
     j["schema"] = kBaselineSchemaVersion;
@@ -645,34 +668,37 @@ std::string GuardianBaselinePersister::stop_skip_log_line(StopSkip why) {
     if (why == StopSkip::Stalled)
         return "Guardian: skipped the final Spark baseline flush at stop because the shutdown "
                "deadline was nearly spent before it could start and a persist pass during this "
-               "stop had failed slowly; staged captures are lost to this process (#4045)";
+               "stop had failed slowly; captures not already saved are lost to this process "
+               "(#4045)";
     return "Guardian: skipped the final Spark baseline flush at stop because the shutdown "
            "deadline was nearly spent before it could start and an earlier stop stage had run "
-           "slow; staged captures are lost to this process (#4045)";
+           "slow; captures not already saved are lost to this process (#4045)";
 }
 
 std::string GuardianBaselinePersister::stop_flush_threw_log_line() {
     return "Guardian: the final Spark baseline flush at stop was cut short by an allocation or "
-           "lock failure; captures it had not written are lost to this process (#4045)";
+           "lock failure; captures it had not written are still unpersisted and are lost if no "
+           "later stop pass saves them (#4045)";
 }
 
 std::string GuardianBaselinePersister::stop_sweep_threw_log_line() {
     return "Guardian: staging the committed Spark baseline captures for the final flush at stop "
-           "failed (an allocation or lock failure); captures that were never staged are lost to "
-           "this process (#4045)";
+           "failed (an allocation or lock failure); captures that were never staged are still "
+           "unpersisted and are lost if no later stop pass stages and saves them (#4045)";
 }
 
 std::string GuardianBaselinePersister::stop_unstaged_log_line(std::size_t unstaged) {
     return std::format("Guardian: {} committed Spark baseline capture(s) could not be staged for "
-                       "the final flush at stop; they are lost to this process (#4045)",
+                       "the final flush at stop; they are still unpersisted and are lost if no "
+                       "later stop pass stages and saves them (#4045)",
                        unstaged);
 }
 
 std::string GuardianBaselinePersister::stop_incomplete_log_line(std::size_t failed,
                                                                 bool budget_exhausted) {
     return std::format("Guardian: the final Spark baseline flush at stop was incomplete "
-                       "(failed={}, budget_exhausted={}); staged captures are lost to this "
-                       "process (#4045)",
+                       "(failed={}, budget_exhausted={}); staged captures are still "
+                       "unpersisted and are lost if no later stop pass saves them (#4045)",
                        failed, budget_exhausted ? "true" : "false");
 }
 
@@ -748,15 +774,17 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
     if (yield_to_apply()) // an apply_rules began while this pass waited for the lock
         return deferred();
     if (trigger == Trigger::Stop && stop_state_.load(std::memory_order_acquire) == 2) {
-        // One reason to leave the store alone, about THIS stop's share of the shared shutdown
-        // deadline (kBaselineShutdownGrace): the pass could not start within
-        // kBaselineStopLatestStart of the begin_stop() mark AND there is evidence from THIS stop
-        // that the store is slow. Its first write always runs and may cost a whole stop busy
-        // budget, which would then end past the grace. Two kinds of evidence count: an earlier
-        // stop stage that ran at least kBaselineStopTroubleThreshold, 750 ms
-        // (note_stop_store_trouble), or a persist pass of this persister whose failed write
-        // took at least that long and ended at or after the mark (`stalled_`; a stall that ended
-        // before the mark spent none of this stop's deadline). Neither elapsed time alone nor a
+        // One reason to leave the store alone, about the time since the begin_stop() mark (taken
+        // by the first stop() call; every later call's pass is judged from it): this pass would
+        // start kBaselineStopLatestStart or more after the mark AND there is evidence that the
+        // store is slow. Its first write always runs and may cost a whole stop busy budget,
+        // which would then end past kBaselineShutdownGrace counted from the mark. Two kinds of
+        // evidence count: a stop stage of any stop() call so far that ran at least
+        // kBaselineStopTroubleThreshold, 750 ms (note_stop_store_trouble, sticky), or the last
+        // persist pass that recorded a result had a failed write that took at least that long
+        // and ended at or after the mark (`stalled_`: a later pass that attempts a write
+        // overwrites it and one that finds nothing staged clears it; a stall that ended before
+        // the mark spent none of the time counted from it). Neither elapsed time alone nor a
         // FAST failure is evidence of a slow store (an apply_rules can hold the engine mutex that
         // long on a healthy one, and a store that fails fast fails this pass fast too), so a late
         // start with no slow evidence runs. A slow failure with an EARLY start does not skip: a
@@ -775,11 +803,15 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
         }
         if (why) {
             (*why == StopSkip::Stalled ? out.skipped_after_stall : out.skipped_late_start) = true;
-            if (rt.has_staged_baselines()) {
+            // At most one line per reason per persister (#5641): every stop() call runs a Stop
+            // pass and a later late one is skipped again. The counter is the latch;
+            // persist_mu_ is held.
+            auto& logged =
+                *why == StopSkip::Stalled ? stop_skip_stalled_logs_ : stop_skip_late_logs_;
+            if (logged.load(std::memory_order_relaxed) == 0 && rt.has_staged_baselines()) {
                 try {
                     spdlog::error("{}", stop_skip_log_line(*why));
-                    (*why == StopSkip::Stalled ? stop_skip_stalled_logs_ : stop_skip_late_logs_)
-                        .fetch_add(1, std::memory_order_relaxed);
+                    logged.fetch_add(1, std::memory_order_relaxed);
                 } catch (...) {
                 }
             }
@@ -939,17 +971,40 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
             std::swap(snap[persisted], snap[i]);
         ++persisted;
     }
-    // A throw here (lock) leaves the persisted entries staged: the next pass re-writes them,
-    // the overwrite guard Refuses, and they are erased then. Nothing is lost.
+    // A throw here (lock) leaves the persisted entries staged, and a later pass that is not
+    // skipped meets them again. The overwrite guard Refuses one only if it can read a valid
+    // record with the same fingerprint (it is erased then); with the record absent or malformed
+    // the capture is written again; after a read error nothing is written and it stays staged
+    // (Failed, #9077): a persistent per-key read fault keeps it staged, retried under the
+    // worker back-off and counted in persist_failures_.
     rt.erase_staged_baselines_if_unchanged(std::span<const GuardianSparkRuntime::CapturedBaseline>{
         snap.data(), persisted});
     return out;
 }
 
-GuardianEngine::GuardianEngine(KvStore* kv, std::string agent_id, bool prefer_spark)
+GuardianEngine::GuardianEngine(KvStore* kv, std::string agent_id, bool prefer_spark,
+                               std::uint64_t boot_epoch)
     : kv_{kv}, agent_id_{std::move(agent_id)},
-      legacy_sink_executor_{std::make_unique<GuardianLegacySinkExecutor>()},
-      prefer_spark_{prefer_spark}, ack_ledger_{std::make_unique<GuardianArmAckLedger>()} {}
+      emit_seq_source_{std::make_shared<GuardianEmitSeqSource>(boot_epoch)},
+      legacy_sink_executor_{make_legacy_sink_executor()}, prefer_spark_{prefer_spark},
+      ack_ledger_{std::make_unique<GuardianArmAckLedger>()} {}
+
+std::unique_ptr<GuardianLegacySinkExecutor>
+GuardianEngine::make_legacy_sink_executor(std::optional<std::size_t> max_events) const {
+    GuardianLegacySinkExecutor::Config cfg;
+    if (max_events)
+        cfg.max_events = *max_events;
+    cfg.emit_seq_source = emit_seq_source_;
+    return std::make_unique<GuardianLegacySinkExecutor>(std::move(cfg));
+}
+
+std::uint64_t GuardianEngine::boot_epoch() const noexcept {
+    return emit_seq_source_->boot_epoch;
+}
+
+std::shared_ptr<GuardianEmitSeqSource> GuardianEngine::emit_seq_source_for_test() const {
+    return emit_seq_source_;
+}
 
 GuardianEngine::~GuardianEngine() {
     // Explicit (not = default): join the guard worker threads here via stop().
@@ -1002,12 +1057,25 @@ std::expected<void, std::string> GuardianEngine::start_local() {
 
     refresh_count_locked();
 
+    // A stored generation is accepted only as a whole unsigned decimal in uint64 range. Trailing
+    // text ("5abc"), an empty value, a sign or an out-of-range value is REJECTED and handled
+    // exactly as an absent key: policy_generation_ stays 0 (the KV read stops at an embedded NUL,
+    // so the engine sees only the part before it; parse_guardian_decimal itself rejects a NUL).
+    // The generation is re-established by the server's next full_sync (the heartbeat reconcile
+    // sends one to an agent reporting behind) or by a delta push at a higher generation, and the
+    // persist after a full_sync overwrites the bad key. Rejecting (rather than failing the load) keeps cached
+    // rules armed; the cost is the same one an absent key already has - until that push arrives
+    // the stale-full_sync refusal compares against 0, so it cannot protect against an older push
+    // in that window. A prefix of a damaged value cannot be shown to be the value the server
+    // raised, so reading "5abc" as 5 is no safer than reading nothing. Leading zeros are
+    // accepted ("007" is 7), as parse_guardian_decimal does for the boot epoch.
     if (auto raw = kv_->get(kKvNamespace, kKeyGen); raw.has_value()) {
-        std::uint64_t parsed = 0;
-        const auto& s = *raw;
-        [[maybe_unused]] auto [_, ec] = std::from_chars(s.data(), s.data() + s.size(), parsed);
-        if (ec == std::errc{})
-            policy_generation_ = parsed;
+        if (const auto parsed = parse_guardian_decimal(*raw))
+            policy_generation_ = *parsed;
+        else
+            spdlog::warn("Guardian: stored {} is not a whole unsigned decimal (length {}); "
+                         "treating the generation as absent",
+                         kKeyGen, raw->size());
     }
 
     // rung 9c PR-2 Unit 6 (§R5.3's own boot note: "start_local() also receives
@@ -1023,20 +1091,25 @@ std::expected<void, std::string> GuardianEngine::start_local() {
     // hash for it would buy nothing.
     //
     // #5513: this application is also the carrier of the boot re-arm's unresolved state.
-    // boot_app_open_ marks it as still current: it is set right after begin_application()
-    // succeeds below and cleared only when apply_rules' own begin_application() succeeds
+    // boot_app_open_ marks it as still current: it is set right after begin_*_application()
+    // succeeds below and cleared only when apply_rules' own begin_*_application() succeeds
     // (which supersedes it; a rejected or Suppressed push leaves it current) or in stop().
     // While it is open, the maintenance tick sets boot_unresolved_ when one of ITS receipts
     // drains as a failure (the late variant: a Spark arm accepted at boot that later
     // resolves to a non-Committed outcome), and never for any other application. The
     // synchronous variants (a returned Failed or a throw in the walk below) go through
-    // note_boot_rearm_failure_locked(), which also latches this application, so the tick's
-    // can_advance() clear cannot erase them before the server has been told (a latched
-    // application's effect is can_advance() == false: decide_retry() also reads the latch, but
-    // the boot application's empty content_id sentinel returns Reapply before that check).
-    // Contract: if this begin_application() throws there is no boot application, so the late
-    // variant is invisible (late receipts are dropped by add_pending) and the latch is a
-    // no-op; the synchronous variants are still covered.
+    // note_boot_rearm_failure_locked(), which records the failure against its rule (tagged
+    // boot-origin, #5547) in this application, so the tick's can_advance() clear cannot erase
+    // them before the server has been told (the recorded failure's effect is can_advance() ==
+    // false: decide_retry() also reads it, but the boot application's empty content_id
+    // sentinel returns Reapply before that check). If the record itself cannot be made
+    // (allocation failure) it falls back to the application-wide latch.
+    // Contract: if this begin_*_application() throws there is no boot application, so the late
+    // variant is invisible (late receipts are dropped by add_pending) and recording a
+    // synchronous failure is a no-op (its rule identity is lost); the synchronous flag
+    // boot_unresolved_ is still set by the synchronous variants. With no identity to carry, the
+    // first later clean push, even an unrelated delta, clears that flag while the rule stays
+    // unarmed: a known, unfixed residual (spark flip gate AC-13).
     //
     // Production order, and what the test fixture now covers: agent.cpp calls
     // wire_spark_engine() BEFORE start_local(), so a real boot CAN re-arm via Spark here and
@@ -1046,13 +1119,18 @@ std::expected<void, std::string> GuardianEngine::start_local() {
     // (SparkReconcileFixture's constructor) selects the production order, and the #5513
     // cases that need a Spark boot arm use it.
     // Governance finding UP-1 (Gate 4, folded): same unguarded-allocation class as
-    // apply_rules()'s own begin_application() call, fixed alongside it. Non-fatal
+    // apply_rules()'s own begin_*_application() call, fixed alongside it. Non-fatal
     // here - a failure to open the boot bookkeeping application must not block
     // startup; the boot re-arm loop below re-arms every cached rule directly via
     // reconcile_rule_locked() regardless of whether this ledger call succeeded.
+    //
+    // #5547: this opens the boot application through begin_full_application(), which sets
+    // Application::full_sync to true (the previous overload left it false). Harmless here: the
+    // empty content id is not a SHA-256 digest, so decide_retry() returns Reapply on the
+    // content-id test before it ever compares full_sync, and no ledger state is carried from
+    // before the boot (there is no earlier application).
     try {
-        ack_ledger_->begin_application(policy_generation_, "", /*full_sync=*/false,
-                                       /*applied=*/0);
+        ack_ledger_->begin_full_application(policy_generation_, "", /*applied=*/0);
         boot_app_open_ = true;
     } catch (const std::exception& e) {
         spdlog::warn("Guardian: failed to begin boot ack application: {}", e.what());
@@ -1119,6 +1197,22 @@ std::expected<void, std::string> GuardianEngine::start_local() {
         }
     };
 
+    // #5605: mark the boot re-arm walk so reconcile_rule_locked's shared seed block counts a
+    // rule whose boot seed lookup found no persisted baseline (boot_rebaselined_), a malformed
+    // one (boot_malformed_, #8019) or could not read it (boot_unreadable_, #5718). The flag is
+    // mtx_-guarded (start_local and apply_rules both hold it), so apply_rules can never see it
+    // set. The scope guard is function-scoped, so it clears the flag when start_local returns
+    // (including on the catch arms below and an un-firewalled throw; the journal_flush pattern
+    // above; declared after it, so it fires first, with mtx_ still held). The flag therefore
+    // stays set through the summary logging after the loop, which never reaches
+    // reconcile_rule_locked. The handler is assigned BEFORE the flag is set: a throwing
+    // std::function assignment would otherwise leave the flag set with no guard to clear it.
+    // A store-wide fault is not counted: kv_->list() below returns an empty list on an error, so
+    // the walk then sees no rules and runs no seed lookup.
+    GuardianRollback boot_walk_clear;
+    boot_walk_clear.fn = [this] { boot_rearm_walk_ = false; };
+    boot_rearm_walk_ = true;
+
     std::size_t rearmed = 0;
     std::size_t boot_rearm_failed = 0; // #5513: synchronous failures only (Failed or a throw)
     for (const auto& key : kv_->list(kKvNamespace, kRulePrefix)) {
@@ -1152,12 +1246,13 @@ std::expected<void, std::string> GuardianEngine::start_local() {
             // returned-false stays Inert, #2797) or a throw below marks the boot re-arm
             // unresolved; Accepted alone does not (the late variant is handled in the
             // maintenance tick).
-            switch (reconcile_rule_locked(rule)) { // either backend
+            // #5718: the walk replays cached rules, so it never asks for a forced verdict
+            switch (reconcile_rule_locked(rule, /*emit_verdicts=*/false)) { // either backend
             case ReconcileOutcome::Armed:
                 ++rearmed;
                 break;
             case ReconcileOutcome::Failed:
-                note_boot_rearm_failure_locked();
+                note_boot_rearm_failure_locked(rule.rule_id());
                 ++boot_rearm_failed;
                 break;
             case ReconcileOutcome::Accepted:
@@ -1165,7 +1260,7 @@ std::expected<void, std::string> GuardianEngine::start_local() {
                 break;
             }
         } catch (const std::exception& e) {
-            note_boot_rearm_failure_locked(); // #5513 (noexcept, allocates nothing)
+            note_boot_rearm_failure_locked(rule.rule_id()); // #5513/#5547 (noexcept)
             ++boot_rearm_failed;
             // Build once, log, and record for last_rearm_degrade_message_for_test - a single
             // source of truth rather than a second copy of this text. spdlog::error("{}", msg),
@@ -1201,7 +1296,7 @@ std::expected<void, std::string> GuardianEngine::start_local() {
             // The failure is recorded first (noexcept). The message names the rule like the
             // sibling arm does; log_id_token() allocates, so it is built in its own nested
             // try/catch and falls back to a fixed literal if that throws.
-            note_boot_rearm_failure_locked();
+            note_boot_rearm_failure_locked(rule.rule_id());
             ++boot_rearm_failed;
             try {
                 const std::string degrade_msg =
@@ -1249,10 +1344,11 @@ void GuardianEngine::stop() {
     // deadline (agent.cpp kShutdownDeadlineGrace) started ticking when AgentImpl::stop() armed
     // it, and an apply_rules in flight can hold mtx_ for a long time (one synchronous KV write
     // per rule). A slow persist failure that ends while stop() is still queued for the lock has
-    // spent this stop's deadline just as much as one after it. begin_stop() is lock-free and
+    // spent this shutdown's deadline just as much as one after it. begin_stop() is lock-free and
     // reads the persister through the same atomic pointer the heartbeat getters use, so it
-    // cannot itself wait behind anything. First call wins, so the destructor's second stop()
-    // does not move the mark.
+    // cannot itself wait behind anything. First call wins, so a later stop() does not move the
+    // mark: every later call's Stop pass is judged from this first mark, whichever caller took
+    // it.
     if (auto* persister = baseline_persister_published_.load(std::memory_order_acquire))
         persister->begin_stop();
     // #5604: lower the store's busy budget to the terminal stop budget BEFORE waiting for mtx_,
@@ -1297,6 +1393,13 @@ void GuardianEngine::stop() {
     // staged while it was winding down, and re-running is safe because persist() erases the
     // durably-written prefix, so a record is never written under two keys.
     stop_journal_flush_locked("journal_flush_1", /*final_flush=*/false);
+    // No more writes from here. The observer is cleared first, so no pass leaves a
+    // drift for a coordinator that has stopped listening.
+    if (fix_coordinator_) {
+        spark_runtime_->set_fix_dispatcher({});
+        spark_runtime_->set_fix_observer({});
+        fix_coordinator_->request_stop();
+    }
     if (spark_runtime_)
         spark_runtime_->begin_stop();
     // rung 9c PR-2 Unit 6 (§R5.5): retire acknowledgment candidates and prevent
@@ -1306,6 +1409,10 @@ void GuardianEngine::stop() {
     // receipts whose claims begin_stop() just started tearing down.
     ack_ledger_->retire();
     boot_app_open_ = false; // #5513: no application is current after retire()
+    // After begin_stop(), which wakes a recheck waiting on a read. A write already
+    // running is not waited for; active_io_workers() counts it.
+    if (fix_coordinator_)
+        fix_coordinator_->stop();
     if (spark_scheduler_)
         spark_scheduler_->stop();
     if (spark_drain_worker_) {
@@ -1390,20 +1497,24 @@ void GuardianEngine::stop() {
     // runtime refuses new commits after begin_stop(), so no new capture can stage; the snapshot
     // is deliberately not gated on stopping_ for exactly this call. First the committed-but-
     // unstaged captures are staged (a stop withdraws no rule, so nothing else would; one that
-    // cannot be staged again is logged, its count would die with the process), then ONE
+    // cannot be staged again is logged, its count would die with the process), then a
     // Stop-trigger pass: no tuple cap, ONE failure and 1 s of wall between tuples (so at most
-    // that plus one in-flight write). A capture still unpersisted afterwards is lost to this
-    // process (next boot recaptures): the engine logs it and the persister counts a failed
-    // pass. The pass is SKIPPED, with its own logged line, only when BOTH hold:
+    // that plus one in-flight write). Each later stop() call runs another pass under the same
+    // rule, which MAY reach a capture still unpersisted (one failure or 1 s of wall ends a
+    // pass, so a later call need not try every capture). A capture that no pass saves is lost to
+    // this process (next boot recaptures): the engine logs the shortfall and the persister
+    // counts each failed pass. A pass is SKIPPED, with its own line (logged once per reason),
+    // only when BOTH hold:
     //  (1) it would start at or after kBaselineStopLatestStart (18 s) past the begin_stop() mark
-    //      taken at the top of this function, and
-    //  (2) this same stop() has shown the store to be slow: an earlier stage ran at least 750 ms
-    //      (the two journal flushes and the loss-ledger write feed note_stop_store_trouble();
-    //      the worker join does not, it is a thread join and not a store stage), or a persist
-    //      pass's failed write took at least that long and ended at or after the mark. The
-    //      pass's first write always runs, and on a BUSY store one write costs a whole 1 s stop
-    //      busy budget. A fast failure of a stage is not evidence (a BUSY store cannot fail
-    //      fast).
+    //      taken at the top of the first stop() call, and
+    //  (2) there is evidence that the store is slow, of either kind. A stage of any stop() call
+    //      so far ran at least 750 ms (sticky: the two journal flushes and the loss-ledger write
+    //      feed note_stop_store_trouble(); the worker join does not, it is a thread join and not
+    //      a store stage). Or the last persist pass that recorded a result (it attempted a
+    //      write, or found nothing staged) had a failed write that took at least that long and
+    //      ended at or after the mark (a later pass overwrites this one). The pass's first write
+    //      always runs, and on a BUSY store one write costs a whole 1 s stop busy budget. A fast
+    //      failure of a stage is not evidence (a BUSY store cannot fail fast).
     // A late start with no slow evidence (an apply_rules that held mtx_ for 18 s on a healthy
     // store) runs: a healthy pass takes well under a millisecond per capture, but it may use
     // its whole 1 s wall plus one write, so a start in the last second of the grace can run
@@ -1418,11 +1529,14 @@ void GuardianEngine::stop() {
     // only under a store that is already failing, where each flusher has its own breaker and the
     // sum is the same whichever order they run in.
     //
-    // THE SHARED DEADLINE. Every stage of this function shares ONE 20 s deadline,
-    // kShutdownDeadlineGrace (agent.cpp), which AgentImpl::stop() arms BEFORE it calls this
-    // function. It also covers what AgentImpl::stop() runs after this function (the DEX
-    // observer, the Spark engine and the updater stops); run()'s exit teardown (plugin
-    // shutdown, thread_pool_.reset()) is under a second, independent 20 s guard of its own.
+    // THE SHARED DEADLINE. On the external stop path (AgentImpl::stop()) every stage of this
+    // function shares ONE 20 s deadline, kShutdownDeadlineGrace (agent.cpp), which
+    // AgentImpl::stop() arms BEFORE it calls this function. It also covers what
+    // AgentImpl::stop() runs after this function (the DEX observer, the Spark engine and the
+    // updater stops). run()'s ScopeExit (its own call of this function, plugin shutdown on that
+    // path, thread_pool_.reset()) is under a second, independent 20 s guard of its own. The
+    // reconnect loop's normal final plugin shutdown runs before that guard is armed (agent.cpp,
+    // #3756 item 5).
     // When the guard expires hard_exit(4) ends the process: later teardown steps are cut, a
     // Windows service is restarted by the SCM, and neither hard_exit nor ShutdownDeadlineGuard
     // writes any log line, so exit code 4 is the only evidence.
@@ -1466,15 +1580,15 @@ void GuardianEngine::stop() {
     // All of this is a pre-existing property of the store's one mutex, not fixed here.
     // Trade-off (journal-record loss is an F14 precondition, not yet accepted): an
     // external process holding the store locked for 1 to 5 s at this instant now fails the
-    // writes here that 5 s would have survived (a capture lost to this process and recaptured
-    // at the next boot, a stale but never corrupt loss ledger; both logged, as is a
-    // lifecycle-journal record left pending; a drift between the lost capture and the next
-    // boot is accepted as the baseline). The budget bounds lock waits only: an fsync stall is
-    // not a lock event, so a stalled disk can still reach the watchdog, and the DEX observer
-    // drain and plugin shutdown() under the second guard are not covered. A stop queued behind
-    // an apply_rules is cut only for the writes the budget governs: a Forced drain (up to two
-    // failures of 1 s: its 2 s wall ends it) or a hung watch() keeps the engine mutex past it
-    // (pre-existing).
+    // writes here that 5 s would have survived (a capture that no stop() call saves is lost to
+    // this process and recaptured at the next boot, a stale but never corrupt loss ledger; both
+    // logged, as is a lifecycle-journal record left pending; a drift between the lost capture
+    // and the next boot is accepted as the baseline). The budget bounds lock waits only: an
+    // fsync stall is not a lock event, so a stalled disk can still reach the watchdog, and the
+    // DEX observer drain and plugin shutdown() under the second guard are not covered. A stop
+    // queued behind an apply_rules is cut only for the writes the budget governs: a Forced
+    // drain (up to two failures of 1 s: its 2 s wall ends it) or a hung watch() keeps the
+    // engine mutex past it (pre-existing).
     //
     // Measured with real SQLITE_BUSY (a second connection holding BEGIN IMMEDIATE through the
     // whole stop), production values (5 s lowered to 1 s), Linux debug build, stop() entry to
@@ -1529,11 +1643,24 @@ void GuardianEngine::stop() {
     // and 4.5 s constants and not re-run since. A Worker pass is deliberately NOT deferred once
     // the mark is taken. A store that heals mid-stop does not rely on a worker retry (the worker
     // is joined early in this function and its 5 s retry backoff outlasts the stop): the Stop
-    // pass is what persists the capture. The Stop pass runs once per engine: run()'s exit
-    // teardown and the destructor each call stop() again, and that call returns at
-    // baseline_stop_flush_done_ without judging lateness, so a store that heals between the two
-    // calls does not get a capture back that the first call skipped or failed (pre-existing from
-    // #4045; pinned by "#5604 stop(): a second stop() after the store healed ...").
+    // pass is what persists the capture.
+    //
+    // LATER stop() CALLS (#5641). run()'s exit teardown and the destructor call stop() again,
+    // and every call runs the sweep and the Stop pass. The sweep tries every committed but
+    // unstaged capture again; the pass is another attempt at what is staged, and may reach what
+    // an earlier pass failed to write or left over its wall. A pass skipped as late is skipped
+    // again by every later call (the mark is fixed and a skipped pass leaves the slow-store
+    // evidence as it is). Lateness is judged only when a pass starts: a later pass that would
+    // start 18 s or more after the first call's mark, on a shutdown that has shown a slow
+    // store, is skipped whole; one that starts earlier runs to its own budget (the same
+    // between-tuple budget and SQLite busy budget as the first). The sweep, lock waits,
+    // logging, slow successful writes and a stalled disk are not bounded. The destructor's call
+    // arms no shutdown deadline of its own; under a Windows service, run_service()'s 20 s wait
+    // for service_main (kServiceMainDrainGrace, counted from the SCM dispatcher's return) can
+    // still hard-exit the process. Measured on Linux, debug build, 3 staged captures on a store
+    // held locked through three stop() calls, 3 runs: 2.0 / 2.0 / 2.0 s per call, against 2.0 /
+    // 1.0 / 1.0 s when only the first call ran the pass. Pinned by "#5641 stop(): a later
+    // stop() retries the Stop pass ...".
     persist_staged_baselines_locked(/*at_stop=*/true);
     stopped_ = true;
     started_ = false;
@@ -1675,22 +1802,23 @@ void GuardianEngine::persist_staged_baselines_locked(bool at_stop) noexcept {
     // prefer_spark_=false, not merely unobservable.
     if (!prefer_spark_ || !spark_runtime_ || !baseline_persister_)
         return;
-    // The destructor's stop() after an explicit one must not flush (and log a skip) a second
-    // time: whatever the first flush left staged is already counted and logged as lost.
+    // Every stop() call runs the sweep and the pass below (#5641): the work repeats, the four
+    // loss lines logged here do not (each counter is its line's once-only latch, read and
+    // written under mtx_), the same shape as the journal flush's line. The persister latches
+    // its two skip lines itself.
     if (at_stop) {
-        if (baseline_stop_flush_done_)
-            return;
-        baseline_stop_flush_done_ = true;
         // A capture committed in a live generation but never staged (an allocation failure) is
         // staged now: stop() withdraws no rule, so the withdrawal staging would never run for it
         // and it would die with the process. The drain worker is joined and the runtime refuses
-        // commits, so nothing races this; a failure here costs only that capture (counted by
-        // the runtime's drop counter) and must not skip the flush of the others.
+        // commits, so nothing races this; a failure here leaves only that capture unstaged
+        // (counted by the runtime's drop counter, tried again by a later stop() call) and must
+        // not skip the flush of the others.
         try {
             const std::size_t unstaged = spark_runtime_->stage_unstaged_baselines();
-            if (unstaged != 0) {
+            if (unstaged != 0 &&
+                baseline_stop_unstaged_logs_.load(std::memory_order_relaxed) == 0) {
                 // The runtime counted each failed attempt, but that count dies with the
-                // process: this line is the only evidence the capture was lost.
+                // process: if no later call stages the capture, this line is the evidence.
                 try {
                     spdlog::error("{}",
                                   GuardianBaselinePersister::stop_unstaged_log_line(unstaged));
@@ -1700,11 +1828,14 @@ void GuardianEngine::persist_staged_baselines_locked(bool at_stop) noexcept {
             }
         } catch (...) {
             baseline_persister_->note_firewalled_exception();
-            // The counter dies with the process: this line is the only evidence of the loss.
-            try {
-                spdlog::error("{}", GuardianBaselinePersister::stop_sweep_threw_log_line());
-                baseline_stop_sweep_threw_logs_.fetch_add(1, std::memory_order_relaxed);
-            } catch (...) {
+            // The counter dies with the process: if no later call stages the captures, this
+            // line is the evidence.
+            if (baseline_stop_sweep_threw_logs_.load(std::memory_order_relaxed) == 0) {
+                try {
+                    spdlog::error("{}", GuardianBaselinePersister::stop_sweep_threw_log_line());
+                    baseline_stop_sweep_threw_logs_.fetch_add(1, std::memory_order_relaxed);
+                } catch (...) {
+                }
             }
         }
     }
@@ -1716,7 +1847,8 @@ void GuardianEngine::persist_staged_baselines_locked(bool at_stop) noexcept {
         const auto out = baseline_persister_->persist_staged(
             *spark_runtime_, at_stop ? GuardianBaselinePersister::Trigger::Stop
                                      : GuardianBaselinePersister::Trigger::Forced);
-        if (at_stop && (out.failed != 0 || out.budget_exhausted)) {
+        if (at_stop && (out.failed != 0 || out.budget_exhausted) &&
+            baseline_stop_incomplete_logs_.load(std::memory_order_relaxed) == 0) {
             try {
                 spdlog::error("{}", GuardianBaselinePersister::stop_incomplete_log_line(
                                         out.failed, out.budget_exhausted));
@@ -1726,9 +1858,10 @@ void GuardianEngine::persist_staged_baselines_locked(bool at_stop) noexcept {
         }
     } catch (...) {
         baseline_persister_->note_firewalled_exception();
-        // Only the stop-time throw is a loss (a Forced pass leaves staging untouched and the
-        // next pass retries), and the counter dies with the process: log it.
-        if (at_stop) {
+        // A Forced pass that throws is retried by a later pass of the running agent. After a
+        // stop-time throw only a later stop() call can save the captures, and the counter dies
+        // with the process: log it.
+        if (at_stop && baseline_stop_flush_threw_logs_.load(std::memory_order_relaxed) == 0) {
             try {
                 spdlog::error("{}", GuardianBaselinePersister::stop_flush_threw_log_line());
                 baseline_stop_flush_threw_logs_.fetch_add(1, std::memory_order_relaxed);
@@ -1786,20 +1919,42 @@ void GuardianEngine::journal_maintenance_tick() {
         // synchronous refusal already bumps. That counter is read only by tests today (no
         // heartbeat tag or metric, #4062), so this does not make the failure fleet-visible.
         std::size_t ack_arm_failures_this_tick = 0;
-        ack_ledger_->drain_locked(*spark_runtime_, kAckDrainMaxPerTick,
-                                  &ack_arm_failures_this_tick);
+        // #5547: the drain publishes its results by reference at each receipt's commit
+        // (drain_locked's contract), so a throw part-way leaves the failures it already
+        // committed in these two locals. They are consumed BELOW whether or not the drain
+        // threw: a receipt the drain committed as a failure and then left in `pending` is not
+        // counted again by the next drain (the insert is idempotent), so dropping the outputs
+        // with the exception would lose that failure, and for a boot-origin receipt the
+        // boot flag with it, permanently.
+        bool boot_origin_failed = false;
+        bool drain_threw = false;
+        try {
+            ack_ledger_->drain_locked(*spark_runtime_, kAckDrainMaxPerTick,
+                                      &ack_arm_failures_this_tick, &boot_origin_failed);
+        } catch (...) {
+            drain_threw = true;
+            ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
+        }
         if (ack_arm_failures_this_tick > 0) {
             arm_failures_.fetch_add(ack_arm_failures_this_tick, std::memory_order_relaxed);
             // #5513 (the late variant, dormant until prefer_spark_ flips): a receipt of the
-            // still-open BOOT application drained as a failure, so the boot re-arm did not
-            // complete. Guarded by boot_app_open_: a failure on any later application is an
-            // ordinary held push and must never report 0. NOT latched here (unlike the
-            // synchronous variants): a drained wedge stays retained and recoverable, and a
-            // late success adopted by the drain's recovery scan clears resolved_failed and
-            // lets the clear below fire with no push at all.
-            if (boot_app_open_)
+            // BOOT application drained as a failure, so the boot re-arm did not complete. Two
+            // ways to know: the boot application is still the open one (boot_app_open_), or
+            // the failing entry is boot-origin (#5547: the ledger tags an entry added while
+            // boot_app_open_ was set and carries the tag across a replacing delta that omits
+            // the rule, so the failure surfaces here even after boot_app_open_ was cleared).
+            // boot_app_open_ itself is NOT widened to "the application that carries a boot
+            // entry": a rule the replacing push NAMES and that then fails with a fresh claim is
+            // an ordinary held push and does not report 0, whereas a named rule that re-observes
+            // its unchanged boot claim keeps its boot tag (add_pending()) and does. NOT latched
+            // here (unlike the synchronous variants): a drained wedge stays retained and
+            // recoverable, and a late success adopted by the drain's recovery scan clears
+            // resolved_failed and lets the clear below fire with no push at all.
+            if (boot_app_open_ || boot_origin_failed)
                 boot_unresolved_ = true;
         }
+        if (drain_threw)
+            return; // the pre-#5547 posture: a throwing drain ends this tick's ack work
         if (ack_ledger_->can_advance()) {
             // #5513: any application that can advance is a clean one, the boot application
             // included (a latched or failed one cannot reach here), so the boot re-arm is
@@ -1969,6 +2124,31 @@ std::size_t GuardianEngine::ack_failed_receipt_count_for_test() const {
     return ack_ledger_->failed_receipt_count_for_test();
 }
 
+bool GuardianEngine::ack_boot_origin_for_test(const std::string& rule_id) const {
+    std::lock_guard lock(mtx_);
+    return ack_ledger_->boot_origin_for_test(rule_id);
+}
+
+void GuardianEngine::set_ack_drain_after_accounting_hook_for_test(
+    std::function<void(std::string_view)> hook) {
+    std::lock_guard lock(mtx_);
+    if (!hook) {
+        ack_ledger_->set_drain_fault_hook_for_test(nullptr);
+        return;
+    }
+    ack_ledger_->set_drain_fault_hook_for_test(
+        [hook = std::move(hook)](GuardianArmAckLedger::DrainFaultSite site,
+                                 std::string_view rule_id) {
+            if (site == GuardianArmAckLedger::DrainFaultSite::AfterAccounting)
+                hook(rule_id);
+        });
+}
+
+bool GuardianEngine::ack_latched_for_test() const {
+    std::lock_guard lock(mtx_);
+    return ack_ledger_->latched_failure_for_test();
+}
+
 std::uint32_t GuardianEngine::boot_catchup_failures_for_test() const {
     std::lock_guard lock(mtx_);
     return boot_catchup_failures_;
@@ -1982,7 +2162,7 @@ std::uint32_t GuardianEngine::boot_report_holdoff_for_test() const {
 std::optional<GuardianArmStats> GuardianEngine::arm_stats() const {
     std::lock_guard lock(mtx_);
     // Check A (rung 9c PR-3 KICKOFF-v2, see this accessor's own doc comment in
-    // guardian_engine.hpp): begin_application() runs unconditionally in
+    // guardian_engine.hpp): begin_*_application() runs unconditionally in
     // apply_rules() regardless of prefer_spark_, so ack_ledger_->arm_stats() alone
     // cannot distinguish "spark dormant" from "spark live, currently clean" - a
     // legacy agent has a live, empty Application on every push. Gate on all three
@@ -2010,6 +2190,31 @@ std::uint64_t GuardianEngine::baseline_persist_failures() const {
     // tick's OTHER GuardianEngine getters do take mtx_; this one just never adds to the wait.
     const auto* p = baseline_persister_published_.load(std::memory_order_acquire);
     return p ? p->failure_signals() : 0;
+}
+
+std::optional<std::uint64_t> GuardianEngine::baseline_unpersisted() const {
+    // Lock-free by design (never mtx_), like baseline_persist_failures(): prefer_spark_ is a
+    // const bool and the published pointer is atomic, so no lock is needed for the dormancy
+    // gate. nullopt (not 0) when dormant, so the heartbeat omits the tag rather than reporting
+    // a fabricated "live, nothing pending" (the arm_stats() false-present trap).
+    if (!prefer_spark_)
+        return std::nullopt;
+    const auto* p = baseline_persister_published_.load(std::memory_order_acquire);
+    if (!p)
+        return std::nullopt;
+    return p->pending_captures();
+}
+
+std::uint64_t GuardianEngine::baseline_rebaselined_at_boot() const noexcept {
+    return boot_rebaselined_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuardianEngine::baseline_malformed_at_boot() const noexcept {
+    return boot_malformed_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuardianEngine::baseline_unreadable_at_boot() const noexcept {
+    return boot_unreadable_.load(std::memory_order_relaxed);
 }
 
 std::uint64_t GuardianEngine::baseline_persist_refusals() const {
@@ -2072,9 +2277,33 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
         std::lock_guard lock(mtx_);
         if (spark_runtime_)
             s = guardian_spark_claim_health_stats(*spark_runtime_);
+        if (fix_coordinator_)
+            s.fix_writes_stalled = fix_coordinator_->stalled_writes();
     }
+    // #7658: filled after the lock is released, like ack_maint_exceptions: engine atomics.
     s.ack_maint_exceptions = ack_maint_exceptions();
+    s.rules_skipped = rules_skipped();
+    s.rules_rebuilt_unhealthy = rules_rebuilt_unhealthy();
     return s;
+}
+
+std::optional<GuardianSparkFixStats> GuardianEngine::spark_fix_stats() const { // #10159
+    if (!prefer_spark_)
+        return std::nullopt;
+    std::lock_guard lock(mtx_);
+    if (!spark_runtime_ || stopped_ || spark_availability_ != SparkAvailability::Available)
+        return std::nullopt;
+    return GuardianSparkFixStats{spark_fix_disabled_,
+                                 fix_coordinator_ ? fix_coordinator_->dropped_records() : 0};
+}
+
+std::optional<GuardianSparkFaultStats> GuardianEngine::spark_fault_stats() const { // #7658
+    if (!prefer_spark_) // const, immutable for the object's lifetime: no lock needed to decide
+        return std::nullopt;
+    std::lock_guard lock(mtx_);
+    if (!spark_runtime_)
+        return std::nullopt;
+    return guardian_spark_fault_stats(*spark_runtime_);
 }
 
 std::map<SparkType, std::uint64_t> GuardianEngine::unsupported_counts_by_type() const {
@@ -2088,30 +2317,59 @@ std::map<SparkType, std::uint64_t> GuardianEngine::unsupported_counts_by_type() 
 std::expected<std::size_t, std::string>
 GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
     std::lock_guard lock(mtx_);
+    // #5719: the forced-rebuild record of the previous push survives until here (it is not
+    // cleared when its own push ends), so it is cleared first thing, before ANY early return
+    // below (stopped, no kv, lower generation, invalid id, a later put_rule_locked failure): a
+    // push that follows one which bailed out can then never consume stale reasons. noexcept
+    // (unordered_map::clear), so it cannot itself throw before the lock is released.
+    forced_rebuilds_.clear();
     if (stopped_)
         return std::unexpected("guardian engine stopped");
     if (!kv_)
         return std::unexpected("kv store unavailable");
 
+    // #5611: refuse a full_sync labelled BELOW the generation this agent holds, before ANY
+    // other work (no teardown, no ack-ledger application, no rule write). The held generation
+    // only ever advances, so applying an older full_sync would replace the rule set with older
+    // content while the agent keeps reporting the higher generation: the server then sees
+    // "converged" and the older rules stay in force until the next policy change. Two delivery
+    // paths can race into this (the REST/dashboard fan-out and the heartbeat reconcile, and a
+    // second server replica after a gateway re-home). A full_sync EQUAL to the held generation
+    // is still applied: the boot re-arm catch-up is a same-generation full_sync (#5513). A
+    // delta push (full_sync=false) is not covered. Recovery note: an agent that holds a
+    // generation HIGHER than a server's counter (the server lost its generation state, for
+    // example a database restore) refuses every full_sync until the server's generation
+    // exceeds the held one; see docs/user-manual/guaranteed-state.md.
+    if (push.full_sync() && push.policy_generation() < policy_generation_) {
+        lower_generation_refusals_.fetch_add(1, std::memory_order_relaxed);
+        spdlog::warn("Guardian: refusing full_sync policy_generation={} below the held "
+                     "generation {} (nothing was changed)",
+                     push.policy_generation(), policy_generation_);
+        return std::unexpected("refusing full_sync: policy_generation " +
+                               std::to_string(push.policy_generation()) +
+                               " is below the held generation " +
+                               std::to_string(policy_generation_));
+    }
+
     // #4665: reject the WHOLE push on ANY invalid rule_id, before touching
     // anything else - including the full_sync teardown below AND
-    // ack_ledger_->begin_application()'s own bookkeeping mutation further
+    // ack_ledger_->begin_*_application()'s own bookkeeping mutation further
     // down. A full_sync push that tore down every existing guard, then
     // skipped just the one rule with a bad id while arming the rest, would
     // still advance policy_generation_ to the pushed value - silently
     // dropping that rule's enforcement while reporting the agent as
     // caught-up on the generation. Pure read-only scan over push.rules() -
     // no reconcile_rule_locked call, no guard/spark state touched, and (by
-    // running before begin_application()) no ack-ledger application exists
+    // running before begin_*_application()) no ack-ledger application exists
     // yet for this push to disturb, so a PRIOR push's still-pending
     // application is left completely untouched by this push's rejection.
-    // Same rationale as the UP-1 comment on begin_application()'s own
+    // Same rationale as the UP-1 comment on begin_*_application()'s own
     // allocation firewall below: nothing has been reconciled or staged yet
     // at this point, so returning std::unexpected here is a clean,
     // side-effect-free abort - ack_ledger_->latch_failure() is deliberately
     // NOT called (unlike put_rule_locked's failure path further down): it is
     // a no-op with no current application (its own doc comment), and there
-    // is no current application until begin_application() runs, below this
+    // is no current application until begin_*_application() runs, below this
     // check.
     for (const auto& rule : push.rules()) {
         if (!is_valid_rule_id(rule.rule_id())) {
@@ -2119,6 +2377,43 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
                 "rejecting push: rule '" + log_id_token(rule.rule_id()) + "' (name='" +
                 log_key_token(rule.name()) + "') has an invalid or missing rule_id");
         }
+    }
+
+    // #5547: the id set of this push, built ONCE here. It names the rules a delta covers
+    // (begin_delta_application() carries every other rule's unresolved outcome), and it is the set
+    // the full_sync sweep, teardown and unsupported_rules_ pruning below keep. A duplicate rule id
+    // is rejected here with the invalid-id error shape: it would leave one id in two sets of the
+    // ack application (a receipt and a failure for the same rule), and the second occurrence would
+    // silently overwrite the first. The server cannot emit one (guaranteed_state_rules.rule_id is
+    // the primary key and pushes are built from list_rules()), so this is defensive against a
+    // hand-built push. Built in its OWN try returning std::unexpected, like the begin-application
+    // firewall below: this is pre-publication, so a failure is a clean side-effect-free abort.
+    // It also runs before the retry-suppression check below, so an allocation failure here aborts
+    // a push that decide_retry() would have Suppressed, with the same error and before anything
+    // has changed.
+    // (The error-string allocation in the invalid-id and duplicate returns is unfirewalled, as it
+    // was before this change.)
+    // transparent comparator: contains(string_view) allocates nothing
+    std::set<std::string, std::less<>> push_ids;
+    const gpb::GuaranteedStateRule* duplicate_rule = nullptr;
+    try {
+        for (const auto& rule : push.rules()) {
+            if (!push_ids.insert(rule.rule_id()).second) {
+                duplicate_rule = &rule;
+                break;
+            }
+        }
+    } catch (const std::exception& e) {
+        ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
+        return std::unexpected(std::string("failed to index push rules: ") + e.what());
+    } catch (...) {
+        ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
+        return std::unexpected("failed to index push rules: unknown exception");
+    }
+    if (duplicate_rule != nullptr) {
+        return std::unexpected("rejecting push: rule '" + log_id_token(duplicate_rule->rule_id()) +
+                               "' (name='" + log_key_token(duplicate_rule->name()) +
+                               "') appears more than once");
     }
 
     // rung 9c PR-2 Unit 6 (§R5.3 duplicate-retry suppression): the server's 25s
@@ -2134,7 +2429,7 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
     // stays the cheap path. Before #4415 each retry tore down and re-armed every rule,
     // withdrawing and re-dispatching a claim that was already correctly in flight (an
     // arm slower than the retry interval would never converge). content_id is
-    // computed BEFORE begin_application() below can supersede the application this
+    // computed BEFORE begin_*_application() below can supersede the application this
     // checks against. guardian_push_content_id() allocates on the unguarded dispatch
     // thread (#2037) - contained; on a throw, an empty id never matches a real one,
     // so this degrades to Reapply (always safe), never a wrongly-suppressed retry.
@@ -2147,10 +2442,42 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         content_id.clear();
         ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (spark_runtime_ &&
+    // #5718: a push that carries emit_verdicts (a census resync request, set only by the operator
+    // push twins) is NEVER Suppressed. The flag is not part of guardian_push_content_id (it hashes
+    // full_sync and the rules only), so an identical flagged push is indistinguishable from the
+    // 25s heartbeat retry to the ledger; without this bypass it would be swallowed whenever
+    // pending is non-empty (a Committed receipt the maintenance tick has not drained) or a wedge
+    // is outstanding, and the request would be lost without a word. The bypass applies to every
+    // flagged push that passed the gates above (stopped, no kv, #5611, invalid and duplicate id)
+    // and to nothing else: the reconcile re-push, a Baseline deploy or delete and an unflagged
+    // operator push keep suppression exactly as before.
+    // Consequence (read from begin_full_application / begin_delta_application in
+    // guardian_arm_ack.cpp, each of which builds a fresh Application): a flagged push is ALWAYS a
+    // Reapply, so it starts a new application and wedge_suppress_count restarts at 0 (a delta also
+    // carries the unresolved outcome of every rule it does not name, a full_sync only the
+    // unattributed legacy debt). That is the same effect as the safety valve's own forced Reapply
+    // (decide_retry), not a new state. A flagged push during a hold therefore runs one full
+    // reconcile, in which a healthy unchanged rule and an identical in-flight arm are left alone
+    // and a rule that is not healthy is rebuilt (#4415, described in the comment above this
+    // check). Storm cases S1 to S7 in test_guardian_spark_reapply_skip_engine.cpp pin this for
+    // three flagged pushes in a row.
+    if (!push.emit_verdicts() && spark_runtime_ &&
         ack_ledger_->decide_retry(push.policy_generation(), content_id, push.full_sync(),
                                   *spark_runtime_) == GuardianArmAckLedger::RetryDecision::Suppress)
         return ack_ledger_->applied_count();
+
+    // A push identical to the last one applied, while this agent still reports another
+    // generation, is taken for the server retrying: it must not restart a given-up fix
+    // policy. emit_verdicts is set only by an operator, so such a push is never a retry.
+    repush_is_retry_ = !push.emit_verdicts() && !content_id.empty() &&
+                       content_id == last_applied_content_id_ &&
+                       push.policy_generation() == last_applied_generation_ &&
+                       (boot_unresolved_ || policy_generation_ != push.policy_generation());
+    // Recorded before the rule loop: a push cut short and retried must not restart the
+    // policies of the rules ahead of the failure on every retry.
+    last_applied_content_id_ = content_id;
+    last_applied_generation_ = push.policy_generation();
+    fix_repush_marks_ = 0;
 
     // Supersedes whatever the previous push's application still had pending (a stale
     // receipt from a superseded generation can never satisfy this one - see
@@ -2160,15 +2487,46 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
     // applied_count().
     //
     // Governance finding UP-1 (Gate 4, unhappy-path, verified): this allocation
-    // (std::make_unique<Application>() inside begin_application()) sat immediately
+    // (std::make_unique<Application>() inside begin_*_application()) sat immediately
     // after the ONE call this preamble already firewalls (guardian_push_content_id(),
     // #2037) with no firewall of its own - a bad_alloc here would have escaped onto
     // the unfirewalled dispatch thread before GuardianRollback's own scope guard is
     // even declared below. Nothing has been reconciled or staged yet at this point,
     // so returning std::unexpected is a clean, side-effect-free abort of this push.
+    //
+    // #5547: a full_sync replaces the open application and carries only the unattributed legacy
+    // debt (inherited_latch); a delta carries every unresolved per-rule outcome of a rule the push
+    // does NOT name (pending receipts, retained wedges, drained failures, synchronous failures),
+    // so omitting a rule cannot drop its retry obligation. Both build the new application in
+    // full before publishing it, so a throw here leaves the open one exactly as it was.
+    //
+    // #5547 unwind guard. begin_*_application() PUBLISHES the new application, and what follows
+    // it (the persist, the full_sync sweep's id and key containers, the rule loop) is not all
+    // firewalled: dispatch() has no try around apply_rules(), so an allocation failure there
+    // unwinds with a published application that holds no pending receipt and no failure, which a
+    // later tick can acknowledge as fully applied. This guard latches the application if the
+    // function unwinds before the normal tail disarms it. ORDER IS LOAD-BEARING: (1) the id set
+    // above is built, (2) fn is assigned (a std::function assignment can allocate, so it sits
+    // INSIDE the pre-publication try where a throw is still a clean abort), (3)
+    // begin_*_application() publishes, (4) the guard is armed in the very next statement (a bool
+    // store). Declared after the lock_guard so it fires with mtx_ held. latch_failure() is
+    // noexcept and GuardianRollback never propagates, so firing it during unwinding is safe; a
+    // second latch (the put_rule early return latches too) is idempotent. Whatever escapes
+    // dispatch() still escapes: the guard only ensures that nothing can inherit an
+    // acknowledgeable empty application.
+    GuardianRollback incomplete_application;
+    incomplete_application.committed = true; // inactive until step (4)
     try {
-        ack_ledger_->begin_application(push.policy_generation(), content_id, push.full_sync(),
-                                       /*applied=*/0);
+        incomplete_application.fn = [this] { ack_ledger_->latch_failure(); }; // (2)
+        if (apply_pre_begin_hook_for_test_)
+            apply_pre_begin_hook_for_test_();
+        if (push.full_sync())
+            ack_ledger_->begin_full_application(push.policy_generation(), content_id,
+                                                /*applied=*/0);
+        else
+            ack_ledger_->begin_delta_application(push.policy_generation(), content_id,
+                                                 /*applied=*/0, push_ids);
+        incomplete_application.committed = false; // (4) armed: the application is published
     } catch (const std::exception& e) {
         ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
         return std::unexpected(std::string("failed to begin ack application: ") + e.what());
@@ -2179,7 +2537,7 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
     // #5513: only now has this push superseded the boot application. The #4665 reject above and
     // the Suppress return above both leave the boot application current (and its unresolved
     // flag owned by it), so this is NOT cleared at the top of the function. A throw out of
-    // begin_application() above returns before this line, so the boot application stays open
+    // begin_*_application() above returns before this line, so the boot application stays open
     // and the next push retries.
     boot_app_open_ = false;
 
@@ -2220,36 +2578,55 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
     if (apply_post_drain_hook_for_test_)
         apply_post_drain_hook_for_test_();
     std::size_t applied = 0;
+    // #5547 (F9): reconcile_failures is the TOTAL of this call's synchronous failures; it drives
+    // `clean` at the tail and the failed= field of the final log line. unattributed_failures is
+    // the SUBSET with no rule id to record them against (the full_sync sweep, del_keys and
+    // teardown failures, and a per-rule failure whose note_sync_failure() itself threw); only
+    // that subset latches the whole application at the tail. A per-rule failure is recorded
+    // against its rule id instead, so a later push naming the rule can clear exactly it.
     std::size_t reconcile_failures = 0;
+    std::size_t unattributed_failures = 0;
+    // Records a per-rule synchronous failure against its rule (so it survives a replacing delta
+    // that omits the rule). note_sync_failure() allocates and can throw; the callers are catch
+    // blocks and failure branches that must not, so a throw falls back to the application-wide
+    // latch (and counts as unattributed, which keeps the tail consistent with it).
+    const auto note_rule_failure = [this, &unattributed_failures](const std::string& rule_id) noexcept {
+        try {
+            ack_ledger_->note_sync_failure(rule_id, /*boot_origin=*/false);
+        } catch (...) {
+            ack_ledger_->latch_failure();
+            ++unattributed_failures;
+        }
+    };
     // rung 9c PR-2 Unit 6 (R5.3): rules ACCEPTED this push whose arm has not yet
     // resolved - a diagnostic count only (the "pending" field in the log line
     // below); the actual generation-hold gate reads ack_ledger_->can_advance(),
     // never this counter (arm_failures_/reconcile_failures stay a genuine-failure
     // signal only, unaffected by Accepted).
     std::size_t pending_arms = 0;
-    // F7: rule_ids seen in a full_sync push, for the unsupported_rules_ sweep below, and (#4415)
-    // the set the spark teardown below keeps. Legacy guards are still torn down and rebuilt
+    // F7: push_ids (built before the ack application above, #5547) is, for a full_sync push, the
+    // set for the unsupported_rules_ sweep below and (#4415) the set the spark teardown below
+    // keeps. Legacy guards are still torn down and rebuilt
     // wholesale by stop_all_guards_locked() + the loop below, but a spark-attached rule the push
     // still carries is left to reconcile_rule_locked, which skips it when healthy and unchanged;
     // only an omitted one is detached here. unsupported_rules_ is passive bookkeeping, not a live
     // resource, so it is deliberately NOT blanket-cleared (see the comment further down) - it
-    // needs this set instead. Filled for EVERY rule in the push, disabled ones included:
+    // needs this set instead. It holds EVERY rule in the push, disabled ones included:
     // reconcile_rule_locked detaches a disabled rule itself.
-    std::set<std::string, std::less<>> full_sync_ids; // transparent: contains(string_view) allocates nothing
     if (push.full_sync()) {
-        for (const auto& rule : push.rules())
-            full_sync_ids.insert(rule.rule_id());
         // #4021: NEVER kv_->clear(kKvNamespace) here — a blanket clear would also
         // wipe every kBaselinePrefix baseline record, reintroducing exactly the
         // silent-relaunder bug this file's baseline persistence exists to close (a
         // rule's captured "known good" state must survive a full_sync). Scoped to
-        // kRulePrefix keys only — the ONLY other keys ever written under this
-        // namespace are kKeyGen (rewritten unconditionally just below regardless)
-        // and kBaselinePrefix records (deliberately untouched by full_sync — see
-        // guardian_seed_baseline's doc for why absence-from-a-push must not sweep
-        // a baseline either).
+        // kRulePrefix keys only: this sweep is `rule:`-prefixed and must never become a
+        // blanket clear, because other keys live in the same namespace - kKeyGen
+        // (meta:policy_generation, rewritten unconditionally just below regardless),
+        // kBaselinePrefix records (deliberately untouched by full_sync: see
+        // guardian_seed_baseline's doc for why absence-from-a-push must not sweep a
+        // baseline either), and, UP-14, meta:boot_epoch, whose loss would drop the boot
+        // epoch back to the wall clock.
         // #4415: within kRulePrefix the sweep removes only the rows the push OMITS
-        // (absent from full_sync_ids). A row the push still carries is left in place and
+        // (absent from push_ids). A row the push still carries is left in place and
         // put_rule_locked rewrites it only when the stored bytes differ, so an identical
         // re-push no longer deletes and re-inserts every rule row (~2R KV events per push).
         // Every latch below is unchanged and now applies to the omitted set: it is the set
@@ -2276,6 +2653,7 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         auto rule_key_rows = kv_->list_entries(kKvNamespace, kRulePrefix);
         if (!rule_key_rows) {
             ++reconcile_failures;
+            ++unattributed_failures;
             arm_failures_.fetch_add(1, std::memory_order_relaxed);
             spdlog::error("Guardian: full_sync rule-key sweep failed ({}) - holding "
                          "policy_generation for retry rather than risk a partial delete",
@@ -2304,10 +2682,10 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
                                                   ? key_view.substr(kRulePrefix.size())
                                                   : std::string_view{};
                 // #4415: a row the push still carries is kept (put_rule_locked below
-                // decides whether to rewrite it). full_sync_ids holds only ids the
+                // decides whether to rewrite it). push_ids holds only ids the
                 // up-front validation accepted, so a non-conforming stored row never
                 // matches and is still swept and counted.
-                if (full_sync_ids.contains(rid))
+                if (push_ids.contains(rid))
                     continue;
                 if (!is_valid_rule_id(rid))
                     ++non_conforming;
@@ -2334,6 +2712,7 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
                     // rule: key lingering one extra cycle is safe, a failed delete
                     // silently reported as ordinary success is not.
                     ++reconcile_failures;
+                    ++unattributed_failures;
                     arm_failures_.fetch_add(1, std::memory_order_relaxed);
                     spdlog::error("Guardian: full_sync del_keys cleared {}/{} rule(s) - "
                                  "holding policy_generation for retry rather than trust a "
@@ -2355,7 +2734,7 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         // Full sync replaces the active set - tear down the legacy backend and the spark
         // rules the push omits before re-arming (rung 7: a spark-attached rule the new push
         // omits must be withdrawn too, not left dangling - Sol's rev-2 review; #4415: a rule it
-        // still carries is NOT detached here, see full_sync_ids above). FIREWALLED like the
+        // still carries is NOT detached here, see push_ids above). FIREWALLED like the
         // per-rule reconcile below: stop_all_guards_locked/detach_rules_except allocate (lifecycle
         // enqueue, disarm, Key strings), and a bad_alloc here would otherwise escape
         // apply_rules onto the un-firewalled dispatch/run() thread and abort the whole
@@ -2364,16 +2743,49 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         // then proceed to re-arm what we can.
         try {
             stop_all_guards_locked();
-            if (spark_runtime_)
-                spark_runtime_->detach_rules_except(full_sync_ids);
+            if (spark_runtime_) {
+                // #5719: the scoped detach returns the kept rules it tore down because their key
+                // was faulted, dead or unreadable, each with the cause recorded for the key. It is
+                // installed as the engine's override so that, for such a rule whose attach is then
+                // rebuilt and reports a reason, reconcile_rule_locked tallies THAT cause, but only
+                // when the attach targets the key the cause was recorded against (a rule the same
+                // push moves to another key is a first attach of that key). The override exists
+                // because, after the detach, the kept rule's own attach sees KeyBusy (an io-class
+                // mechanism whose disarm claim is still queued) or FirstAttach (an inline type, or
+                // a disarm that already completed) depending on timing, not the key's cause. The
+                // local map is built first and installed with a move-assign (noexcept), in its
+                // own firewall below. The record is diagnostic only: no arm, skip or generation decision reads
+                // it, and it is cleared at the top of the next apply_rules.
+                const auto forced = spark_runtime_->detach_rules_except(push_ids);
+                // The map is diagnostic only, so it is built in its OWN firewall: an allocation
+                // failure here must not count a reconcile failure or hold the generation (the
+                // detach above has already succeeded, so a throw here would only mislabel a
+                // completed teardown as a failed one). On failure forced_rebuilds_ stays empty
+                // and the affected rules are reported under whichever reason their own attach
+                // observes.
+                // This catch is DELIBERATELY uncounted and unlogged (owner ruling: in-process
+                // counters only, no new counter surface). The record is diagnostic only, and an
+                // allocation failure here changes only the label of the affected kept rules in
+                // the rebuild line, to key_busy or first_attach instead of their faulted/dead
+                // cause. No arm, skip or generation decision depends on the map.
+                try {
+                    std::unordered_map<std::string, ForcedRebuildEntry> forced_map;
+                    forced_map.reserve(forced.size());
+                    for (const auto& f : forced)
+                        forced_map.emplace(f.rule_id, ForcedRebuildEntry{f.key, f.why});
+                    forced_rebuilds_ = std::move(forced_map); // noexcept: only after a full build
+                } catch (...) {
+                }
+            }
             // F7: deliberately NOT unsupported_rules_.clear() here - that would make
             // every rule the loop below re-classifies Unsupported look "newly"
             // unsupported (the per-outcome erase/insert in reconcile_rule_locked can't
             // detect "already tracked" against an emptied map), spamming the
             // edge-triggered log on every full_sync. Swept precisely, after the loop,
-            // against full_sync_ids instead.
+            // against push_ids instead.
         } catch (...) {
             ++reconcile_failures;
+            ++unattributed_failures;
             arm_failures_.fetch_add(1, std::memory_order_relaxed);
             try {
                 spdlog::error("Guardian: full_sync teardown threw - partial teardown, "
@@ -2384,6 +2796,8 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
     }
 
     preserved_tally_.reset(); // #4415: this push's skipped-rule record starts empty
+    verdict_resync_marked_ = 0; // #5718: this push's forced-verdict marks start at zero
+    rebuild_tally_.reset();   // #5719: this push's rebuilt-rule record starts empty
     for (const auto& rule : push.rules()) {
         // #4665: an empty rule_id is one shape of an invalid rule_id, already
         // rejected for the WHOLE push by the pre-validation scan at the top of
@@ -2408,10 +2822,11 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         // that triggered this). (rung 7.7b PR-1 item 3 / Sol B1 + Fable.)
         ReconcileOutcome outcome = ReconcileOutcome::Inert;
         try {
-            outcome = reconcile_rule_locked(rule); // step 4: arm/withdraw (rung 7)
+            outcome = reconcile_rule_locked(rule, push.emit_verdicts()); // step 4: arm/withdraw (rung 7)
         } catch (...) {
             ++reconcile_failures;
             arm_failures_.fetch_add(1, std::memory_order_relaxed);
+            note_rule_failure(rule.rule_id()); // #5547: attributed, survives a delta omitting it
             try {
                 spdlog::error("Guardian: reconcile threw for rule '{}' - persisted; whether its "
                               "previous arm survives is not guaranteed",
@@ -2429,6 +2844,7 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         if (outcome == ReconcileOutcome::Failed) {
             ++reconcile_failures;
             arm_failures_.fetch_add(1, std::memory_order_relaxed);
+            note_rule_failure(rule.rule_id()); // #5547: attributed, survives a delta omitting it
             continue; // not counted as applied - reconcile_rule_locked already logged why
         }
         // rung 9c PR-2 Unit 6 (§R5.3): Accepted is not a failure - the rule was
@@ -2450,6 +2866,31 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         ++applied;
     }
 
+    if (push.emit_verdicts()) {
+        // #5718: one count-only line per FLAGGED push that reaches the end of the rule loop, full
+        // AND delta (unlike the full_sync-only preserved and rebuild lines below), so an operator
+        // can tell that a census resync request was applied and on which path. `marked` is how many
+        // rules were marked for a forced verdict: healthy, unchanged, committed rules on the Spark
+        // path. It is NOT the number of verdicts that will be emitted (a marked rule's verdict is
+        // owed until its next evaluation commits) and it never names a rule id. The path uses the
+        // SAME expression as the rebuild line below and reconcile_rule_locked's try_spark, so
+        // `path=legacy` covers a legacy-path agent AND a Spark-preferring one whose Spark is
+        // Unwired or SparkFailed, where marked is always 0. In its OWN try, best-effort like the
+        // neighbouring lines; the count is read-only here, the marks were set under mtx_ above.
+        try {
+            const bool spark_path =
+                prefer_spark_ && spark_availability_ == SparkAvailability::Available;
+            auto line = "Guardian: census resync requested (marked=" +
+                        std::to_string(verdict_resync_marked_) +
+                        ", full_sync=" + (push.full_sync() ? "true" : "false") +
+                        ", path=" + (spark_path ? "spark" : "legacy") + ")";
+            spdlog::info("{}", line);
+            last_census_resync_line_for_test_ = std::move(line);
+            ++census_resync_line_count_for_test_;
+        } catch (...) {
+        }
+    }
+
     if (push.full_sync()) {
         // #4415: name the rules this full_sync left in place, so a reader can account for every
         // rule in the push (re-armed, preserved or neither) instead of inferring by count. One
@@ -2459,6 +2900,40 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
             auto line = preserved_tally_.format();
             spdlog::info("{}", line);
             last_full_sync_preserved_line_for_test_ = std::move(line);
+        } catch (...) {
+        }
+        // #5719: one bounded line per full_sync naming WHY each carried rule was rebuilt rather
+        // than preserved. In its OWN try so a throw formatting one line never suppresses the
+        // other. Notes the reader needs:
+        //  - It prints `path=legacy ... rebuilt 0` on a legacy-path agent (prefer_spark_ false,
+        //    the production default): the only note() site is in the Spark branch of
+        //    reconcile_rule_locked, which that agent never reaches. `rebuilt 0` there does NOT
+        //    mean nothing was rebuilt: the legacy guards were all stopped and every carried rule
+        //    that has a legacy guard was armed again (a disabled or invalid rule, or one whose
+        //    guard cannot start on the host, has none). The line itself is NOT gated on
+        //    prefer_spark_.
+        //  - The count includes Pending/Accepted outcomes that may still fail asynchronously
+        //    (hence "rebuild attempted"): there is no pending split.
+        //  - Only a full_sync logs it. A delta push and the boot re-arm loop populate the tally
+        //    but never log it, and an apply_rules that returns early logs neither this line nor
+        //    the preserved one: a persist failure (the put_rule_locked return above), a
+        //    rejection (engine stopped, a generation that moves backwards, an invalid or
+        //    duplicate rule id), or a push decide_retry() Suppresses as an identical retry,
+        //    which returns before the rule loop runs.
+        //  - A wedge re-observation carries no reason and appears in neither line.
+        try {
+            // The path marker uses the SAME expression reconcile_rule_locked uses to choose the
+            // Spark attach path (its try_spark), so `path=spark` is exactly the case in which the
+            // tally can have been fed. `path=legacy` means it was not: in production
+            // (prefer_spark_ false) the legacy guards were stopped and every carried rule that
+            // has a legacy guard was armed again; with prefer_spark_ set but Spark Unwired or
+            // SparkFailed the carried rules are armed on neither backend.
+            const auto path = prefer_spark_ && spark_availability_ == SparkAvailability::Available
+                                  ? GuardianRebuildPath::Spark
+                                  : GuardianRebuildPath::Legacy;
+            auto line = rebuild_tally_.format(path);
+            spdlog::info("{}", line);
+            last_full_sync_rebuild_line_for_test_ = std::move(line);
         } catch (...) {
         }
         // F7: a rule_id that was Unsupported before this full_sync but is absent from
@@ -2472,7 +2947,7 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         // mid-rebuild on that path (generation held, existing pre-F7 behavior), and
         // the next successful push's sweep heals it; not a new gap F7 introduces.
         for (auto it = unsupported_rules_.begin(); it != unsupported_rules_.end();) {
-            if (!full_sync_ids.count(it->first))
+            if (!push_ids.count(it->first))
                 it = unsupported_rules_.erase(it);
             else
                 ++it;
@@ -2487,9 +2962,33 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
     // otherwise see nothing latched and no resolved_failed once every accepted rule's
     // arm eventually commits, and wrongly advance a generation that had a genuine
     // failure this call.
-    if (reconcile_failures > 0)
+    // #5547: only a failure with no rule id latches the whole application. A per-rule failure
+    // was recorded against its rule above (note_rule_failure) and holds can_advance() through
+    // that record instead, so it is carried by a delta that omits the rule and cleared by a push
+    // that names it; latching it here too would make it unclearable by a delta (the latch is
+    // inherited by every later application).
+    if (unattributed_failures > 0)
         ack_ledger_->latch_failure();
     ack_ledger_->set_applied(applied);
+    // #5547: the rule loop finished and every failure it saw is recorded in the application (the
+    // per-rule records and the tail latch above), so the application is complete: disarm the
+    // unwind guard declared where it was published. Anything that unwinds from here on (the
+    // generation persist, the log line) no longer leaves an incomplete application behind.
+    incomplete_application.committed = true;
+    // #5547 (spark flip gate AC-11 (3)): a full_sync whose synchronous phases ALL succeeded is
+    // the authoritative repair of the unattributed debt earlier applications handed down
+    // (inherited_latch), so it is discharged here. ORDER IS LOAD-BEARING: after set_applied() and
+    // BEFORE `clean` is computed below. Computed after, the repairing full_sync would judge itself
+    // unclean (can_advance() reads inherited_latch), leave the boot flag set, not advance the
+    // generation and extend the #5513 holdoff; at prefer_spark=false there is no tick to advance
+    // it later. The condition is the TOTAL failure count: a full_sync that swept fine but failed
+    // to reconcile one rule has not repaired anything, so its inherited debt stays. This clears
+    // only the inherited debt; this application's own failures (latched above, sync_failed_ids,
+    // failed_ids) are a separate obligation and still hold can_advance(). Known limit: a clean
+    // synchronous tail proves withdrawals were issued and queued, not that each backend disarm()
+    // completed (the ledger does not track Disarm claims).
+    if (push.full_sync() && reconcile_failures == 0)
+        ack_ledger_->discharge_inherited_latch();
 
     // Do NOT advance the policy generation when any rule failed to arm. The server's
     // heartbeat reconcile fn re-pushes only while the agent reports a generation BEHIND
@@ -2551,15 +3050,22 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
                      "failure; a legacy arm that returned false is not detected, #2797), "
                      "reporting policy_generation={} again",
                      policy_generation_);
-    } else if (!clean && boot_unresolved_) {
+    } else if (!clean && boot_unresolved_ && push.full_sync()) {
         // #5513 back-off (governance finding P-1): this catch-up did not resolve the boot
         // re-arm, and reporting 0 on every heartbeat would make the server re-push a full sync
         // about every heartbeat for as long as the rule keeps failing. Only an application that
-        // reached this tail counts: the #4665 reject, the Suppress return, the begin_application
-        // and put_rule early returns above all leave the counters alone. A pending Spark arm
-        // also lands here (!can_advance()); the tick clears the flag, and the counters, once it
-        // commits, so at worst the real generation is reported for a few heartbeats first. The
-        // internal generation is untouched; only the next generation_report() calls change.
+        // reached this tail counts: the #4665 reject, the Suppress return, the begin_*_application
+        // and put_rule early returns above all leave the counters alone.
+        // #5547: and only a FULL_SYNC counts. The catch-up the server sends for a boot failure is
+        // always a full_sync (the heartbeat reconcile re-pushes full_sync=true), whereas a delta
+        // now carries the boot debt (a delta that omits the failed rule is unclean, except when the
+        // boot application could not be opened, see start_local()), so counting it would let a
+        // stream of unrelated operator deltas keep extending the holdoff and postpone the real
+        // catch-up indefinitely. The whole update is gated, not only the increment: a delta also
+        // leaves the existing holdoff untouched. A pending Spark arm also lands here
+        // (!can_advance()); the tick clears the flag, and the counters, once it commits, so at
+        // worst the real generation is reported for a few heartbeats first. The internal generation
+        // is untouched; only the next generation_report() calls change.
         if (boot_catchup_failures_ < kBootCatchupFailuresCap)
             ++boot_catchup_failures_;
         boot_report_holdoff_ = std::min<std::uint32_t>(1u << (boot_catchup_failures_ - 1),
@@ -2728,6 +3234,31 @@ std::string GuardianEngine::last_full_sync_preserved_line_for_test() const {
     return last_full_sync_preserved_line_for_test_;
 }
 
+std::string GuardianEngine::last_full_sync_rebuild_line_for_test() const {
+    std::lock_guard lock(mtx_);
+    return last_full_sync_rebuild_line_for_test_;
+}
+
+std::size_t GuardianEngine::last_fix_repush_marks_for_test() const {
+    std::lock_guard lock(mtx_);
+    return fix_repush_marks_;
+}
+
+std::size_t GuardianEngine::last_verdict_resync_marked_for_test() const {
+    std::lock_guard lock(mtx_);
+    return verdict_resync_marked_;
+}
+
+std::string GuardianEngine::last_census_resync_line_for_test() const {
+    std::lock_guard lock(mtx_);
+    return last_census_resync_line_for_test_;
+}
+
+std::uint64_t GuardianEngine::census_resync_line_count_for_test() const {
+    std::lock_guard lock(mtx_);
+    return census_resync_line_count_for_test_;
+}
+
 GuardianEngine::UnsupportedLogRecord GuardianEngine::last_unsupported_log_for_test() const {
     std::lock_guard lock(mtx_);
     return last_unsupported_log_for_test_;
@@ -2767,16 +3298,27 @@ bool GuardianEngine::boot_rearm_unresolved() const {
     return boot_unresolved_;
 }
 
-void GuardianEngine::note_boot_rearm_failure_locked() noexcept {
+void GuardianEngine::note_boot_rearm_failure_locked(const std::string& rule_id) noexcept {
     boot_unresolved_ = true;
     arm_failures_.fetch_add(1, std::memory_order_relaxed);
-    // For the boot application the latch's effect is can_advance() == false, the predicate the
-    // tick's clear reads (see start_local()'s boot-application comment). decide_retry() also
-    // reads latched_failure, but the boot application's empty content_id sentinel returns
-    // Reapply before that check is reached. Calls GuardianArmAckLedger::latch_failure(), which
-    // is noexcept: this function is noexcept and runs inside the exhaustion catch.
-    // A no-op when begin_application() failed (no current application).
-    ack_ledger_->latch_failure();
+    // #5547 (spark flip gate AC-13): the failure is recorded AGAINST ITS RULE, tagged boot-origin,
+    // instead of as the application-wide latch. Its effect on this application is the same
+    // (note_sync_failure() makes can_advance() false, the predicate the tick's clear reads; see
+    // start_local()'s boot-application comment; decide_retry() returns Reapply on the boot
+    // application's empty content_id sentinel before any of that is consulted), but the identity
+    // travels: a replacing delta that omits the rule carries it, so an unrelated delta cannot
+    // clear the flag, and a push that NAMES the rule and arms it cleanly drops exactly this
+    // entry. note_sync_failure() allocates (a set insertion) and can throw, and this function is
+    // noexcept and runs inside the exhaustion catch; a throw falls back to the application-wide
+    // latch, which is strictly more conservative (it survives every delta and is cleared only by
+    // a clean full_sync) but loses the rule's identity. Both are no-ops when the boot
+    // begin_full_application() failed (no current application): identity is lost then and the
+    // synchronous flag set above is all that remains, as before.
+    try {
+        ack_ledger_->note_sync_failure(rule_id, /*boot_origin=*/true);
+    } catch (...) {
+        ack_ledger_->latch_failure(); // noexcept
+    }
 }
 
 bool GuardianEngine::put_rule_locked(const gpb::GuaranteedStateRule& rule) {
@@ -2888,12 +3430,26 @@ void GuardianEngine::emit_guard_event(
     // doc comment in guardian_engine.hpp) rather than from `now_ms` above -
     // `event_id` keeps using `now_ms` regardless, so this touches ONLY the
     // event's timestamp, not its identity.
-    const auto timestamp_secs = timestamp_override.has_value()
-                                    ? std::chrono::duration_cast<std::chrono::seconds>(
-                                          timestamp_override->time_since_epoch())
-                                          .count()
-                                    : now_ms / 1000;
-    ev.mutable_timestamp()->set_seconds(timestamp_secs);
+    // Sub-second resolution matters to the server: it orders the Guardian census by this stamp
+    // (#5690), and two verdicts stamped with the same instant can only be ordered by arrival,
+    // which the server flags as `order_uncertain`. Whole-second stamps made every drift followed by
+    // its remediation within one second such a pair. Both sources are FLOORED to milliseconds so a
+    // gap-repair stamp (`timestamp_override`) and a live event are on one scale, and so the
+    // conversion goes from a finer unit to a coarser one and cannot overflow.
+    const std::int64_t stamp_ms = timestamp_override.has_value()
+                                      ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            timestamp_override->time_since_epoch())
+                                            .count()
+                                      : static_cast<std::int64_t>(now_ms);
+    std::int64_t stamp_secs = stamp_ms / 1000;
+    std::int64_t stamp_sub_ms = stamp_ms % 1000;
+    if (stamp_sub_ms <
+        0) { // C++ division truncates toward zero; correct to a floor so nanos is in [0, 1e9)
+        stamp_sub_ms += 1000;
+        --stamp_secs;
+    }
+    ev.mutable_timestamp()->set_seconds(stamp_secs);
+    ev.mutable_timestamp()->set_nanos(static_cast<std::int32_t>(stamp_sub_ms * 1'000'000));
     // Stamp the agent's real platform (mirrors get_status) — not a hardcoded
     // "windows", which would mislabel every drift event once Linux/macOS guards land.
 #if defined(_WIN32)
@@ -3027,9 +3583,9 @@ std::uint64_t GuardianEngine::legacy_sink_dropped_unwired() const {
 void GuardianEngine::set_legacy_sink_max_events_for_test(std::size_t max_events) {
     assert(!started_ &&
            "set_legacy_sink_max_events_for_test: must be called before start_local()");
-    GuardianLegacySinkExecutor::Config cfg;
-    cfg.max_events = max_events;
-    legacy_sink_executor_ = std::make_unique<GuardianLegacySinkExecutor>(cfg);
+    // UP-14: through the shared builder so the rebuilt executor still carries the engine's
+    // emit-order source (a bare Config would silently revert it to a private epoch-0 source).
+    legacy_sink_executor_ = make_legacy_sink_executor(max_events);
 }
 
 // #4783 TEST-ONLY seams (see guardian_engine.hpp's own doc comments). None of these
@@ -3156,8 +3712,9 @@ bool GuardianEngine::start_guard_for_rule_locked(const gpb::GuaranteedStateRule&
             // Captures kv_ BY VALUE (a raw pointer, not `this`/GuardianEngine&) —
             // see guardian_persist_baseline's doc for why that's safe from a guard
             // worker thread.
-            // The outcome is DELIBERATELY discarded on this LEGACY path: a failed write is
-            // logged by guardian_persist_baseline and nothing retries or counts it (the Spark
+            // The outcome is DELIBERATELY discarded on this LEGACY path: a failed write, or a
+            // refused write after a failed re-check read (#9077), is logged by
+            // guardian_persist_baseline and nothing retries or counts it (the Spark
             // path, by contrast, retries and counts; see the "Scope" note above
             // kBaselineSchemaVersion and the #4045 row in docs/spark-legacy-delta-registry.md).
             fcfg.on_baseline = [kv = kv_, rule_id = rule.rule_id(),
@@ -3324,7 +3881,7 @@ bool GuardianEngine::start_guard_for_rule_locked(const gpb::GuaranteedStateRule&
 }
 
 GuardianEngine::ReconcileOutcome
-GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
+GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool emit_verdicts) {
     if (!rule.enabled()) {
         if (spark_runtime_)
             spark_runtime_->detach_rule(rule.rule_id());
@@ -3401,8 +3958,26 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
         if (auto it = rule.assertion().params().find("path"); it != rule.assertion().params().end())
             path = it->second;
         const auto fingerprint = guardian_baseline_fingerprint("file-hash-equals", path);
-        if (auto seeded = guardian_seed_baseline(*kv_, rule.rule_id(), fingerprint))
+        // #5605: the ONE place a boot re-arm's "no persisted baseline" is counted. This block is
+        // before the backend fork, so it runs once per rule on BOTH backends (the legacy branch
+        // seeds a second time inside start_guard_for_rule_locked, which is deliberately NOT
+        // instrumented: counting there would double-count) and before the Unwired/SparkFailed
+        // return below. A genuinely Absent record counts in boot_rebaselined_, a PRESENT but
+        // malformed one counts in boot_malformed_ (#8019) and a read error from the KV store
+        // counts in boot_unreadable_ (#5718): disjoint, at most one per rule, all only while the
+        // boot walk runs. A read error and a malformed record already log. A fingerprint
+        // mismatch (a retarget) reads as Ok here and is not counted; a retarget whose new
+        // capture was never persisted before a crash reads the same way, so a lost capture of
+        // that kind moves no signal (documented gap).
+        BaselineReadOutcome seed_outcome = BaselineReadOutcome::Ok;
+        if (auto seeded = guardian_seed_baseline(*kv_, rule.rule_id(), fingerprint, &seed_outcome))
             assertion->expected_hash = *seeded;
+        else if (boot_rearm_walk_ && seed_outcome == BaselineReadOutcome::Absent)
+            boot_rebaselined_.fetch_add(1, std::memory_order_relaxed);
+        else if (boot_rearm_walk_ && seed_outcome == BaselineReadOutcome::Malformed)
+            boot_malformed_.fetch_add(1, std::memory_order_relaxed);
+        else if (boot_rearm_walk_ && seed_outcome == BaselineReadOutcome::ReadError)
+            boot_unreadable_.fetch_add(1, std::memory_order_relaxed);
         if (seed_read_hook_for_test_)
             seed_read_hook_for_test_(rule.rule_id());
     }
@@ -3422,16 +3997,31 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
     if (try_spark) {
         // Capability set: registered AND ARMABLE (not boot-inert) mechanisms (#4685) -
         // NOT spark_heartbeat.hpp's own inert-filtering, which excludes the UNION of
-        // boot-inert and runtime-degraded. A mechanism mid a TRANSIENT runtime-degraded
+        // boot-inert and every runtime cause. A mechanism mid a TRANSIENT runtime-degraded
         // episode (Registry's sweeper / File's worker, three consecutive failed passes)
         // still accepts watch() and serves it once a pass next succeeds, so it must stay
         // armable here - filtering it out would strand every rule of that type
         // Unsupported for the whole episode with nothing to proactively re-reconcile on
         // recovery (the bug this fixes). Only a mechanism that could not bind its OS
-        // facility at start() (every watch() refused) is excluded. `registered` tracks
-        // every type this engine has ANY mechanism for, regardless of boot_inert - it
-        // backs the Unsupported-branch log split below (never-registered vs
-        // registered-but-boot-inert).
+        // facility at start() (every watch() refused) is excluded. A DEAD Linux or Windows
+        // Service worker is inert (#8985) yet is NOT excluded either: boot_inert is never set
+        // by a runtime cause, so its rule stays in this set and is not reclassified
+        // Unsupported. A new arm attempt is refused by watch() and logged; where a refused arm
+        // lands under prefer_spark is a flip-time check (design doc R5.7 (g)(5), the #8985
+        // owner ruling). A stalled or bus-lost Service worker is inert but still accepts
+        // watch(). A File worker stalled inside a pass (an active interval past the 180 s
+        // stall deadline, #8985) never sets boot_inert, so Guardian still treats it as armable:
+        // its rule stays in this set and is not reclassified Unsupported, and the stall clears
+        // when the pass ends (a pass that never ends needs an agent restart). If the mechanism
+        // lock is held across the stalled interval, either by the worker's own pass or by a
+        // caller thread the worker is waiting on, watch() waits for it rather than failing.
+        // The arm below is a non-waiting attach: its backend call runs on a detached runtime
+        // worker, a claim unresolved after backend_op_deadline (5 s default) is abandoned as
+        // Wedged on the next heartbeat maintenance tick, and a worker blocked inside watch()
+        // holds the per-type mechanism-operations mutex (SparkEngine arm_impl), so other File
+        // arms and disarms queue behind it. `registered` tracks every type this engine has ANY
+        // mechanism for, regardless of boot_inert - it backs the
+        // Unsupported-branch log split below (never-registered vs registered-but-boot-inert).
         std::set<SparkType> supported;
         std::set<SparkType> registered;
         if (spark_engine_)
@@ -3444,6 +4034,16 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
         if (placement == RulePlacement::Arm) {
             withdraw_legacy_guard_locked(rule.rule_id());
             unsupported_rules_.erase(rule.rule_id()); // F7: about to arm (or fail arming) - not Unsupported either way
+            // #5719: the key this attach targets, taken BEFORE `spec` is moved. A forced cause (the
+            // scoped detach's record for a kept rule on a faulted key) applies only when it was
+            // recorded against this same key. Diagnostic only: a failure to build it leaves it
+            // empty, which matches no forced entry, so the rule is reported under its own
+            // attach's reason.
+            std::string forced_target_key;
+            try {
+                forced_target_key = spark_key(*spec);
+            } catch (...) {
+            }
             // rung 9c PR-2 Unit 6: non-waiting entry point - attach_rule() no longer blocks
             // for its own claim's outcome. `res` resolves to Armed (already committed,
             // synchronously - an inline-type arm, or a same-key claim whose owner already
@@ -3452,10 +4052,18 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
             // (#4221 up-2) - re-observing an already-Wedged head via an identical retry,
             // whose receipt is in that case already terminal) before ever throwing a
             // synchronous error.
-            auto res = spark_runtime_->attach_rule(GuardianSparkRuntime::NonWaiting{},
-                                                   rule.rule_id(), std::move(*spec),
-                                                   std::move(*assertion),
-                                                   /*emit_compliant_edge=*/true);
+            // #5718: a flagged push asks the runtime to mark this rule for a forced verdict IF the
+            // attach turns out to be an Armed skip (healthy, unchanged, committed). Any other
+            // outcome (a first attach, a rebuild, an in-flight or wedged re-observation) is
+            // unaffected: a rebuilt rule emits its own first verdict, and a re-observed arm emits one
+            // when it commits. Production always passes emit_compliant_edge true, so a marked rule
+            // can produce a compliant verdict (a generation built without the edge could not).
+            auto res = spark_runtime_->attach_rule(
+                GuardianSparkRuntime::NonWaiting{}, rule.rule_id(), std::move(*spec),
+                std::move(*assertion),
+                /*emit_compliant_edge=*/true,
+                emit_verdicts ? GuardianSparkRuntime::VerdictResync::Yes
+                              : GuardianSparkRuntime::VerdictResync::No);
             // TEST-ONLY: the fence (baseline_fence) is still held here, after attach_core's
             // staged read; pins that it spans the whole attach, not just the seed read.
             if (post_attach_hook_for_test_)
@@ -3491,11 +4099,48 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
             // the runtime's mechanism path; apply_rules logs the aggregate after the rule loop.
             // A skip that is still Pending (Accepted) is NOT a confirmed arm: it is reported
             // separately so the reader keeps waiting for its outcome (R5.7 completeness).
+            if (res->verdict_forced)
+                ++verdict_resync_marked_; // #5718: mtx_ held; reset at the top of apply_rules' loop
             if (res->skipped) {
-                if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed)
+                if (!repush_is_retry_) {
+                    spark_runtime_->mark_repushed(rule.rule_id());
+                    ++fix_repush_marks_;
+                }
+                if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed) {
                     preserved_tally_.note(rule.rule_id());
-                else
+                    // #7658: the CONFIRMED skip only; the pending skip below is not counted.
+                    rules_skipped_.fetch_add(1, std::memory_order_relaxed);
+                } else
                     preserved_tally_.note_pending(rule.rule_id());
+            } else {
+                // #5719: a NON-skipped Armed or Accepted outcome is a rule the runtime (re)built.
+                // Why: the cause a full_sync's scoped detach forced for this rule, if any (the
+                // override), else the reason attach_rule reported. The override wins because,
+                // after a scoped detach, the kept rule's attach sees KeyBusy (io-class mechanism,
+                // disarm still queued) or FirstAttach (inline type, or disarm complete) depending
+                // on timing, never the key's faulted/dead/unknown cause. Same thread and lock as
+                // the preserved tally above (apply_rules or start_local under mtx_). note() with
+                // None is a no-op, so a wedge re-observation (reason None) appears in neither
+                // line. A skipped outcome is never noted here: it is the preserved tally's.
+                // The override is consulted ONLY when attach_rule reported a reason: a wedge
+                // re-observation carries None and must appear in neither line, even for a kept
+                // rule whose key the scoped detach recorded as faulted.
+                if (res->rebuild_reason != GuardianRebuildReason::None) {
+                    // Only when this attach targets the key the cause was recorded against: a
+                    // rule kept on a faulted key and retargeted in the same push is a first
+                    // attach of its new key.
+                    const auto forced = forced_rebuilds_.find(rule.rule_id());
+                    const bool forced_applies = forced != forced_rebuilds_.end() &&
+                                                !forced_target_key.empty() &&
+                                                forced->second.key == forced_target_key;
+                    const auto effective_why =
+                        forced_applies ? forced->second.why : res->rebuild_reason;
+                    rebuild_tally_.note(rule.rule_id(), effective_why);
+                    // #7658: the EFFECTIVE reason decides, not attach_rule's own (which after a
+                    // scoped detach reads key_busy or first_attach for a faulted key).
+                    if (is_unhealthy_reason(effective_why))
+                        rules_rebuilt_unhealthy_.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed)
                 return ReconcileOutcome::Armed; // attach_rule already enqueued its own "armed" audit entry,
@@ -3510,7 +4155,7 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
             // PR-5c #4221 up-2, registers a receipt that is already terminal - the
             // Wedged head it observes - so ack_ledger_'s very next drain resolves it
             // immediately rather than waiting on anything new.)
-            ack_ledger_->add_pending(rule.rule_id(), std::move(res->receipt));
+            ack_ledger_->add_pending(rule.rule_id(), std::move(res->receipt), boot_app_open_);
             return ReconcileOutcome::Accepted;
         }
         if (placement == RulePlacement::Unrecognized) {
@@ -3529,11 +4174,16 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
         // placement == Unsupported (F7, #2298 rung 2 / design doc §R2 + §Platform-
         // rejection): a known spark type with NO mechanism registered on this host, OR
         // one that is registered but BOOT-INERT (#4685) - a TRANSIENT runtime-degraded
-        // mechanism is EXCLUDED from this branch (it stays armable, see the capability
-        // set above). A distinct terminal state now, not a legacy fallback - withdraw
-        // from BOTH backends and record it. Enforcement is unchanged from before F7 for
-        // the common off-Windows File/Registry case (legacy already no-ops there); what
-        // changes is reporting. That is NOT a universal guarantee, though:
+        // mechanism (a failed-pass File/Registry episode, or a bus-lost Service worker) is
+        // EXCLUDED from this branch (it stays armable, see the capability set above), and so
+        // is a stalled File or Service worker (a stall clears when its pass ends, and one that
+        // never ends needs an agent restart; it is not a transient episode), and
+        // so is a DEAD Service worker (boot_inert is never set by a runtime cause, so its rule
+        // stays in the supported set; a new arm attempt is refused by watch() and logged). A
+        // distinct terminal state now, not a legacy fallback - withdraw from BOTH backends and
+        // record it. Enforcement is unchanged from before F7 for the common off-Windows
+        // File/Registry case (legacy already no-ops there); what changes is reporting. That is
+        // NOT a universal guarantee, though:
         // classify() keys off the REGISTERED-AND-ARMABLE capability set above, so a
         // registration failure or a registered-but-boot-inert mechanism can also land a
         // rule here on a platform where legacy might otherwise have worked. Fleet-loud
@@ -3563,8 +4213,10 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
                     // mechanism's OS facility, so every watch() is refused - a real host
                     // capability was expected and did not come up, distinct from "no
                     // mechanism on this host at all" below. Loud (warn), never emitted
-                    // for a merely runtime-degraded episode (that mechanism stays in
-                    // `supported` above and never reaches this branch at all).
+                    // for a merely runtime-degraded episode (including a File worker stalled
+                    // inside a pass), nor for a dead Service worker
+                    // (those mechanisms stay in `supported` above and never reach this
+                    // branch at all).
                     last_unsupported_log_for_test_.level = UnsupportedLogLevel::Warn;
                     spdlog::warn("Guardian: rule '{}' classified unsupported ({} is "
                                  "registered but initialisation refused at start() "
@@ -3656,6 +4308,13 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
         GuardianSparkRuntime::Config spark_runtime_cfg{};
         if (test_spark_backend_op_deadline_)
             spark_runtime_cfg.backend_op_deadline = *test_spark_backend_op_deadline_;
+        if (test_spark_outbox_capacity_)
+            spark_runtime_cfg.outbox_capacity = *test_spark_outbox_capacity_;
+        // UP-14: the runtime co-owns the engine's emit-order source (shared_ptr, per the
+        // own-everything-borrow-nothing rule below) so Spark lifecycle entries and legacy
+        // events draw from ONE sequence. The source lives in the engine, not here, because
+        // this runtime can be absent (SparkDisabled / SparkFailed).
+        spark_runtime_cfg.emit_seq_source = emit_seq_source_;
         spark_runtime_ = std::make_shared<GuardianSparkRuntime>(spark_reader_, spark_backend_,
                                                                 spark_runtime_cfg);
         // Provider captures a COPY of agent_id_, never `this` (#2237): the runtime is the
@@ -3686,8 +4345,10 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
                       "anything but a real KvStore (see kv_store.hpp's IJournalStore doc)");
         lifecycle_journal_ = std::make_shared<GuardianLifecycleJournal>(kv_);
         baseline_persister_ = std::make_shared<GuardianBaselinePersister>(
-            kv_, spark_runtime_->staged_baseline_drops_source()); // #4045
-        // Published for the lock-free heartbeat getters; never cleared (see the member's doc).
+            kv_, spark_runtime_->staged_baseline_drops_source(),
+            spark_runtime_->staged_baseline_count_source()); // #4045, #5605
+        // Published for the lock-free heartbeat getters; only rollback_spark_wiring_locked ever
+        // unpublishes it (see the member's doc).
         baseline_persister_published_.store(baseline_persister_.get(), std::memory_order_release);
 
         auto id = engine->register_consumer("guardian-spark",
@@ -3703,9 +4364,12 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
         spark_backend_->bind_consumer(consumer_id);
 
         spark_scheduler_ = std::make_unique<ConvergenceScheduler>(*spark_runtime_);
-        // Wrap the send so that after a PAGED batch's LAST entry is delivered, its best-effort
-        // sent-label is written (item 7 PR-Ag). Live / compliance / health entries carry no
-        // batch key → no-op.
+        // Wrap the send so that after a batch's LAST entry is delivered, its best-effort
+        // sent-label is written (item 7 PR-Ag). That covers PAGED entries AND live lifecycle
+        // entries once their batch is persisted (backfill_batch_provenance stamps the key on
+        // them too); compliance / health entries never carry a batch key → no-op. The key is
+        // therefore NOT a replay marker: whether an entry carries a wire ordering pair is
+        // decided by OutboxEntry::boot_epoch (0 on paged entries), not by this key.
         //
         // Captures the journal HANDLE, not `this` (C0 #2298): re-reading the lifecycle_journal_
         // member from wherever this wrap runs would be an unlocked read of engine state, and
@@ -3735,6 +4399,8 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
             maint.page_interval = test_page_interval_;
         if (test_prune_interval_.count() > 0)
             maint.prune_interval = test_prune_interval_;
+        if (test_send_stall_threshold_.count() > 0)
+            maint.send_stall_threshold = test_send_stall_threshold_;
         spark_drain_worker_ = std::make_unique<GuardianOutboxDrainWorker>(
             *spark_runtime_, std::move(journaled_send),
             test_periodic_bound_ms_ > 0 ? test_periodic_bound_ms_
@@ -3752,6 +4418,23 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
         if (prefer_spark_) {
             spark_scheduler_->start();
             spark_drain_worker_->start();
+            // The fix path, last so nothing after it can fail: no rule arms until this
+            // function returns, so every enforce rule is signalled from its first pass.
+            // --spark-fix-disable builds no fix path at all: drifts are reported by the
+            // evaluation itself and no fixer thread exists.
+            auto actions = spark_fix_disabled_ ? nullptr
+                           : test_fix_actions_ ? test_fix_actions_
+                                               : make_platform_fix_actions();
+            if (spark_fix_disabled_)
+                spdlog::info("Guardian: spark fixing disabled by --spark-fix-disable - enforce "
+                             "rules on the spark path report drift and are not fixed");
+            if (actions) {
+                fix_coordinator_ = std::make_unique<GuardianFixCoordinator>(
+                    std::move(actions), std::make_shared<RuntimeFixPort>(spark_runtime_));
+                spark_runtime_->set_fix_observer(fix_coordinator_->observer());
+                spark_runtime_->set_fix_dispatcher(fix_coordinator_->dispatcher());
+                spdlog::info("Guardian: spark fixing enabled");
+            }
         }
 
         spark_engine_ = engine;
@@ -3780,6 +4463,11 @@ void GuardianEngine::rollback_spark_wiring_locked(SparkEngine* engine, bool regi
     // and without this the join below blocks BOOT for the length of that pass.
     if (lifecycle_journal_)
         lifecycle_journal_->request_stop();
+    if (fix_coordinator_) {
+        spark_runtime_->set_fix_dispatcher({});
+        spark_runtime_->set_fix_observer({});
+        fix_coordinator_.reset();
+    }
     if (spark_drain_worker_)
         spark_drain_worker_->stop();
     spark_drain_worker_.reset();
@@ -3791,6 +4479,11 @@ void GuardianEngine::rollback_spark_wiring_locked(SparkEngine* engine, bool regi
     spark_runtime_.reset();
     spark_backend_.reset();
     spark_reader_.reset();
+    // #5605: unpublish the persister (the object, baseline_persister_, stays alive until the
+    // destructor). A wiring that failed AFTER the publish leaves this agent SparkFailed, where
+    // nothing can ever stage: the lock-free heartbeat getters must read "no persister", not a
+    // live 0 that baseline_unpersisted() would report as "Spark path live, nothing pending".
+    baseline_persister_published_.store(nullptr, std::memory_order_release);
     if (registered)
         engine->unregister_consumer(consumer_id);
     spark_engine_ = nullptr;
@@ -3816,7 +4509,7 @@ std::size_t GuardianEngine::active_io_workers() const {
     // producers' events - always live (constructed unconditionally, not gated on
     // prefer_spark_), and its injected `send` callback reaches AgentImpl state the
     // exact same way (guardian_sink_stream_ + stream_write_mu_ via emit_guardian_
-    // event()). All FOUR must be summed here: this is the orphan-exit contract's
+    // event()). All of them must be summed here: this is the orphan-exit contract's
     // sole source of truth (hard_exit.hpp / guardian_io_executor.hpp) -
     // main.cpp/service_win.cpp refuse normal C++ teardown while this is nonzero, and
     // a source left out of the sum would let a detached worker survive teardown
@@ -3828,6 +4521,9 @@ std::size_t GuardianEngine::active_io_workers() const {
     if (spark_drain_worker_)
         n += spark_drain_worker_->active_send_workers();
     n += legacy_sink_executor_->active_worker_count();
+    // Fifth: the fix coordinator's detached fixer threads, which may be inside a write.
+    if (fix_coordinator_)
+        n += fix_coordinator_->active_workers();
     return n;
 }
 
@@ -3852,8 +4548,10 @@ guardian_dispatch_push_bytes_for_test(GuardianEngine& engine,
 // Test-support helper — see guardian_engine.hpp. Friend of GuardianEngine so it
 // can reach the private emit_guard_event(); production drift only ever enters
 // that method from a guard worker's sink lambda (see start_guard_for_rule_locked).
-void guardian_emit_drift_for_test(GuardianEngine& engine, const GuardDrift& drift) {
-    engine.emit_guard_event(drift);
+void guardian_emit_drift_for_test(
+    GuardianEngine& engine, const GuardDrift& drift,
+    std::optional<std::chrono::system_clock::time_point> timestamp_override) {
+    engine.emit_guard_event(drift, /*is_gap_repair=*/false, timestamp_override);
 }
 
 // Test-support helpers — see guardian_engine.hpp (#4021 adversarial-review
@@ -3864,13 +4562,30 @@ void guardian_emit_drift_for_test(GuardianEngine& engine, const GuardDrift& drif
 // nothing else about them changes. Needed because the real call site
 // (`FileGuard::Config::on_baseline`) fires only from a running Windows-only
 // guard worker thread, which this platform's tests cannot exercise end-to-end.
-void guardian_persist_baseline_for_test(KvStore& kv, const std::string& rule_id,
+void guardian_persist_baseline_for_test(IJournalStore& kv, const std::string& rule_id,
                                         const std::string& fingerprint,
                                         const std::string& hash) {
-    guardian_persist_baseline(&kv, rule_id, fingerprint, hash);
+    (void)guardian_persist_baseline(&kv, rule_id, fingerprint, hash);
 }
 
-std::optional<std::string> guardian_seed_baseline_for_test(KvStore& kv,
+// #9077: the same forwarder, returning the outcome by name so a test can tell Failed (the
+// Spark persister keeps the capture staged and retries) from Refused (it erases it).
+std::string guardian_persist_baseline_outcome_for_test(IJournalStore& kv,
+                                                       const std::string& rule_id,
+                                                       const std::string& fingerprint,
+                                                       const std::string& hash) {
+    switch (guardian_persist_baseline(&kv, rule_id, fingerprint, hash)) {
+    case BaselinePersistOutcome::Written:
+        return "written";
+    case BaselinePersistOutcome::Refused:
+        return "refused";
+    case BaselinePersistOutcome::Failed:
+        break;
+    }
+    return "failed";
+}
+
+std::optional<std::string> guardian_seed_baseline_for_test(IJournalStore& kv,
                                                            const std::string& rule_id,
                                                            const std::string& fingerprint) {
     return guardian_seed_baseline(kv, rule_id, fingerprint);

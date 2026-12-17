@@ -55,13 +55,15 @@ a review question into a compile-time impossibility.
 
 ### The exemplar: `discover_routes.{hpp,cpp}`
 
-`server/core/src/discover_routes.hpp` (158 lines) declares five pure builder functions —
+`server/core/src/discover_routes.hpp` declares six pure builder functions —
 `build_permissions_catalog`, `build_instructions_catalog`, `build_routes_catalog`,
-`scope_kinds_catalog`, `build_plugins_catalog` — each taking only the store/registry it needs and
-returning a `DiscoveryDoc { std::string json; std::string etag; }`. The file header states the
-intent explicitly:
+`scope_kinds_catalog`, `plugin_docs_catalog`, `build_plugins_catalog` — each taking only the
+store/registry it needs and returning a `DiscoveryDoc { std::string json; std::string etag; }`.
+`DiscoveryDoc` and the one builder declared outside `discover_routes.hpp`, `build_routes_catalog`,
+are declared in `server/core/src/discover_catalog_types.hpp`, which `discover_routes.hpp`
+re-includes; the other five stay in `discover_routes.hpp`. The file header states the intent explicitly:
 
-> "The five builder functions (`build_*_catalog`) are pure — no I/O beyond reading the
+> "The six builder functions (`build_*_catalog`) are pure — no I/O beyond reading the
 > store/registry pointer passed in — and are declared here specifically so `mcp_server.cpp` can
 > call the SAME functions for the mirrored `discover_*` MCP tools... REST and MCP therefore cannot
 > drift from each other by construction."
@@ -163,11 +165,11 @@ Two headers, split on whether they touch `httplib`:
 
 Every new REST error path goes through `detail::a4_error(res, "...")` or `detail::a4_denial(...)`
 — never a hand-rolled `{"error": "..."}` body. The legacy bare `error_json()` helper is retired
-(#1470; see the comment at `rest_api_v1.cpp:215-218`).
+(#1470; see the comment between `ok_json` and `list_json` in `rest_api_v1.cpp`).
 
 ### Success envelopes
 
-`rest_api_v1.cpp:211` (`ok_json`) and `:220` (`list_json`), both near the top of the file:
+`ok_json` and `list_json` in `rest_api_v1.cpp`, both near the top of the file:
 
 ```cpp
 std::string ok_json(std::string_view data_json) {
@@ -186,20 +188,126 @@ Use `ok_json` for a single object/scalar result, `list_json` for anything return
 total count. Both wrap the shared builder's output (§1) — they never build the `data` payload
 themselves.
 
+A checked list reader that caps its page reads one row past the cap and exposes `truncated`;
+it never reports the page size as a `total` (see `GET /api/v1/deployments`).
+
 ### OpenAPI entry
 
-`openapi_spec()` (`rest_api_v1.cpp:516`) is a hand-maintained raw-string literal (split into
-several `R"json(...)"` segments to stay under MSVC's ~16 KB per-literal cap — see the comment at
-`:1109-1111`), **not** generated from the live route table. `docs/agentic-first-principle.md` §A2
-flags this explicitly: `GET /api/v1/discover/routes` subsets this same document and inherits its
-"can under-report" caveat. Add one `"/<path>": { "get"/"post": {...} }` entry per route, following
-the density of an existing entry in the same tag family — e.g. `/network/fleet`
-(`rest_api_v1.cpp:1107`) for a short read, or `/dex/devices/{id}/app-perf`
-(`rest_api_v1.cpp:1076`) for one that documents its audit/fail-closed posture inline. Match that
-density: summary, tag, a description paragraph naming the required permission and any audit verb,
-full `parameters`, and every realistic `responses` status (200/400/403/503, plus the
-`Sec-Audit-Failed` header block on any audited route — see `/network/devices`'s entry at
-`rest_api_v1.cpp:1113` for the header-documentation shape).
+`openapi_spec()` (in `rest_api_v1.cpp`) is a hand-maintained raw-string literal (split into
+several `R"json(...)"` segments to stay under MSVC's ~16 KB per-literal cap — see the C2026 split
+comment inside the chain), **not** generated from the live route table.
+`docs/agentic-first-principle.md` §A2 flags this explicitly: `GET /api/v1/discover/routes` subsets
+this same document and inherits its "can under-report" caveat. Add one
+`"/<path>": { "get"/"post": {...} }` entry per route, following the density of an existing entry
+in the same tag family — e.g. the `"/network/fleet"` path item for a short read, or the
+`"/dex/devices/{id}/app-perf"` one for one that documents its audit/fail-closed posture inline.
+Match that density: summary, tag, a description paragraph naming the required permission and any
+audit verb, full `parameters`, and every realistic `responses` status (200/400/403/503, plus the
+`Sec-Audit-Failed` header block on any audited route — see the `"/network/devices"` path item for
+the header-documentation shape).
+
+Three more things the entry must carry, because the served document is read by code generators
+and by the `/swagger` page as well as by people:
+
+- **`operationId`.** Every operation has one, unique across the document: the lower-case method,
+  then the path (without the `/api/v1` base) in PascalCase, with each path parameter written as
+  `By` plus its name. `GET /hardware/{id}` is `getHardwareById`, `POST /hardware/{id}/sync` is
+  `postHardwareByIdSync`, `DELETE /upload-grants/{grant_id}` is `deleteUploadGrantsByGrantId`. A
+  new operation follows the same rule. One test in `tests/unit/server/test_openapi_spec_completeness.cpp`
+  checks presence, shape and uniqueness, in both forms of the document, and pins the whole set:
+  `openapi documents: every operation has a unique, well-formed and pinned operationId in both forms`.
+- **Group guides.** Prose for a group lives in the guide of the matching top-level `tags` entry
+  under `x-yuzu-guide`, not inside an operation. `GET /api/v1/openapi.json` leaves the guides out
+  and `?guides=true` includes them; the MCP resource `yuzu://openapi` and the discover tools serve
+  only the form without them.
+- **Unserved routes.** An operation that is documented but not registered on a running server,
+  because the store behind it is not started, carries an `x-yuzu-unavailable` string on the
+  operation saying so. The `/swagger` page labels such operations unavailable, and the route
+  catalog (`GET /api/v1/discover/routes`, MCP `discover_routes`) repeats the string as an
+  `unavailable` field on that row. A route that is registered must not carry it. When a store
+  becomes wired in `server.cpp`, remove its markers in the same change:
+  `tests/test_unavailable_store_wiring.py` fails if they disagree.
+
+**Checklist for a new operation.** Steps 1 to 5 are checked by the server unit-test binary, so a
+step skipped is found only after a full build, and not all at once: a missing `operationId` stops
+the id test before it reports the checksum, which appears on the next run. Do all six before the
+first build. The document is the template literal, not generated, so nothing below is done for you.
+
+1. **Path item.** Add the entry, and declare its tag in the top-level `tags` list. A registered
+   `/api/v1` route with no `paths` entry fails `RestApiV1::register_routes vs openapi_spec_json():
+   every registered /api/v1 route has a matching OpenAPI paths entry`, and a tag that is not
+   declared fails `openapi documents: every tag an operation uses is declared in the tag list`.
+2. **`operationId`.** Give it one by the rule above. It must match `^[a-z][A-Za-z0-9]*$` and be
+   unique. The id test stops at the first operation that has none, so it does not get as far as
+   the checksum (step 5) until every operation has an id.
+3. **Typed success response.** At least one `2xx` response must carry `content`, and a media type
+   under it must carry a `schema` (a `$ref` counts). The test `openapi documents: all but two
+   operations declare a typed success response` compares the set of operations without one to its
+   `kUntyped` list, which holds the two that answer `204` with no body
+   (`delete /upload-grants/{grant_id}` and `delete /uploads/{upload_id}`). Add a name to that list
+   only for another operation that answers with no body, never to skip the schema. The comparison
+   is for equality, so whoever gives a listed operation a body schema removes its name in the same
+   change. A schema is checked against its handler only for the routes in the `ResponsePin` table
+   in the same file, so write the schema from the handler, and add a row if the shape is easy to
+   get wrong.
+4. **Served text.** Every string in the document, in both forms, is checked by `openapi documents:
+   no text cites an issue, an ADR, a build wave or the review process`. Describe behaviour, not
+   where it came from: no `#1234` or `Issue 12`, ADR or SOC 2 references, `§` section marks,
+   source file names such as `x.cpp`, `Class::member` or `name()` identifiers, `snake_case_fn`
+   helper names, or gate and wave labels. A `summary` is held to a stricter list, which also
+   rejects a bare `Gate` or `ADR`. The regular expressions are in that test case.
+5. **Checksum.** The same id test as step 2 compares a hash of every `operationId method path`
+   to `kOperationIdChecksum`, so adding any operation changes it. Run the test: its failure prints
+   `sorted operationId pairs hash to "<hex>"`. Copy the value, quotes included, into
+   `kOperationIdChecksum`. It is `content_etag` (FNV-1a 64, `content_etag.hpp`) over the lines
+   `<id> <method> <path>`, one per operation with a lower-case method and the path without
+   `/api/v1`, sorted by id, each ending in a newline. A rename must also be stated in the
+   `operationId` note of `docs/user-manual/upgrading.md` and the changelog fragment, because it
+   changes generated clients.
+6. **Literal size.** MSVC rejects one string token over 16,380 bytes, and only the Windows leg
+   compiles it. `tests/test_openapi_literal_segments.py` (meson `docs` suite, no build, run it with
+   `python3 tests/test_openapi_literal_segments.py`) fails any raw-string piece of 15,000 bytes or
+   more. When a piece nears that, split it at the end of a line after a comma or closing brace:
+   close it with `)json"` and open the next piece with `R"json(` on the following line. A
+   clean merge of `dev` into your branch can push a piece over the ceiling without a conflict, so
+   run the script again after every merge.
+
+One command checks steps 2, 3, 5 and 6 without a build (step 4, the wording rules, still needs the
+C++ tests after a build): `python3 -I tests/test_openapi_operation_authoring.py` (meson `docs`
+suite). The C++ cases carry the `[openapi]` tag and are in the `server` suite:
+`meson test -C build-linux --suite server`, or run `build-linux/tests/yuzu_server_tests "[openapi]"`
+alone. The script reads the served document and the constants out of
+`test_openapi_spec_completeness.cpp`, checks the `operationId` shape and uniqueness, the typed
+success response, the checksum pin and the segment ceiling in one run, and prints the checksum to
+paste into `kOperationIdChecksum`. It does not replace the C++ tests after the build.
+
+**The `ecosystem` tokens.** Three placeholders in the literal are expanded once, on first use, by
+`expand_ecosystem_tokens()`: `"@@ECOSYSTEM_ENUM@@"` (the software routes),
+`"@@ECOSYSTEM_ENUM_OR_EMPTY@@"` (routes where a present-empty value selects rows with no
+ecosystem — the `/crypto` reads) and `@@ECOSYSTEM_LIST@@` (the `ecosystem (a|b|c)` prose). All
+three are generated from `kEcosystemFamilies` (`software_catalog_rules.hpp`), so a new route with
+an `ecosystem` query parameter uses the token, never a hand-typed array. The enum is written
+`"enum": ["@@ECOSYSTEM_ENUM@@"]` (or the `_OR_EMPTY` token): the brackets are the author's, the
+quotes belong to the token. Two gates hold that, and they guarantee different things:
+
+- `tests/unit/server/test_openapi_spec_completeness.cpp` sweeps every `ecosystem` parameter in the
+  served document (referenced parameters and schemas resolved) and fails one whose enum diverges
+  from the table or the table-plus-empty form; the named route pins fix which routes get which
+  form. That guarantees the **values**.
+- `tests/test_software_vocabulary_consistency.py` fails any `ecosystem` enum in the unexpanded
+  literal that is not one of the two tokens. That guarantees the **provenance**, which the served
+  document cannot show: an array copied from the table is value-identical once served. The gate
+  decodes the literal through `check-api-parity.py`'s lexer and checks, in the decoded document,
+  every parameter named `ecosystem` (schema `$ref`s resolved) and every enum-bearing property keyed
+  `ecosystem`, so spelling, key order and JSON escapes cannot matter, and a parameter with no enum
+  fails too.
+
+The template is `expand_ecosystem_tokens(<literal chain>)`. `scripts/ci/check-api-parity.py` lexes
+this source and accepts exactly one wrapper call around the chain: no nested call, second argument
+or non-literal. The initializer must then be followed by `return spec;` and the function's closing
+`}`, so the document is retained once, never copied into a second static. Comments inside
+`openapi_spec()`, between the chunks and before `return spec;`, are `//` line comments; a `/* */`
+comment there fails the lexer with a named error rather than being read past.
 
 ### `docs/user-manual/rest-api.md` entry
 
@@ -215,8 +323,10 @@ group, or start a new `###` group if the twin is the first route in a new domain
 
 ### Four tables plus a dispatch branch
 
-Every MCP tool touches five things in `server/core/src/mcp_server.cpp`, and all five must agree or
-the server refuses to boot. (A destructive action-twin also has a sixth thing to decide, in
+Every legacy-path MCP tool touches five things in `server/core/src/mcp_server.cpp`, and all five must
+agree or the server refuses to boot. (A tool moved onto the registry declares the first four as one
+record instead, though its handler still repeats its own tier/permission pair and must keep it in step
+with the record; see "The registry route" below.) (A destructive action-twin also has a sixth thing to decide, in
 `mcp_policy.hpp` rather than `mcp_server.cpp` — `requires_approval()`, not boot-enforced; see
 below.)
 
@@ -224,7 +334,7 @@ below.)
 |---|---|---|
 | `kTools[]` | 365 | `{name, description, input_schema_json, output_schema_json}` — the served tool |
 | `kToolSecurityRows[]` | 1850 | `{name, {securable_type, operation, service_scope}}` — RBAC pair + confinement class |
-| `kWriteToolsRaw[]` / `kWriteTools` | 1750 / 1783 | raw array + derived set of every non-Read tool name (the `--mcp-read-only` guard keys on this) |
+| `kWriteToolsRaw[]` / `catalogue().writes` | 1750 / 1783 | raw array + derived set of every non-Read tool name (the `--mcp-read-only` guard keys on this) |
 | `kToolAnnotation` | 2332 | `{effect (ReadOnly/Additive/Destructive), idempotent, title}` — served `annotations` |
 | dispatch branch | wherever the tool's domain cluster lives | `if (tool_name == "...") { ... }` |
 
@@ -232,7 +342,7 @@ below.)
 `2332`. `kToolSecurityRows[]` and `kTools[]` matched their cited lines, `1850` and `365`, exactly.)*
 
 A served tool with no `kToolSecurityRows` row, a row naming no served tool, a non-Read tool missing
-from `kWriteTools`, a Read tool wrongly present in it, an operation/securable outside the RBAC
+from the write set (`kWriteToolsRaw[]`), a Read tool wrongly present in it, an operation/securable outside the RBAC
 catalogue, or a `global_safe` service-scope claim with no backing `kServiceScopeGlobalSafe` entry —
 all of these are **boot failures**, not lint warnings. `validate_tool_security_registration`
 (`mcp_server.cpp:2153`) collects every such offence into one deterministic, sorted message and
@@ -240,6 +350,108 @@ all of these are **boot failures**, not lint warnings. `validate_tool_security_r
 (the ctor calls it at `mcp_server.cpp:2895`). There is no partial-boot fallback — get any one of the
 four tables wrong and the server does not start. Treat that as the safety net it is, not an
 obstacle: run the server locally after adding a tool and let it tell you what's missing.
+
+### The registry route (alternative to the four tables)
+
+A tool can instead be declared as one `ToolRecord` in its own file, `server/core/src/mcp_tools_<domain>.cpp`
+(`server/core/src/mcp_tool_registry.hpp` defines the record and `ToolCallContext`). The record carries
+what the first four rows above and the dispatch branch carry between them: name, description, input and
+output schema, `securable` / `operation`, `ServiceScopeClass`, `ToolEffect` / `idempotent` / `title`, and a
+`void handle_<name>(const ToolCallContext& ctx)` handler. There is no `kWriteToolsRaw[]` row to add:
+write-set membership is derived from `operation != "Read"`. The record drives the generic tier,
+approval, C7 and C8 gates, but a `perm_fn`-gated handler repeats its own `tier_allows` / `perm_fn` pair,
+so the record is not a single point of truth: keep the two in step. (A confined read gated by
+`fleet_read_fn` repeats neither.)
+
+1. **Declare the accessor.** Add `std::span<const ToolRecord> <domain>_tool_records();` to
+   `mcp_tool_registry.hpp`.
+2. **Write the file.** `server/core/src/mcp_tools_<domain>.cpp` (the name must match
+   `mcp_tools_[a-z0-9_]+\.cpp`), copying `mcp_tools_discovery.cpp`: `#include "mcp_tool_registry.hpp"`
+   and `<span>`, an anonymous namespace holding the handler(s) and `constexpr ToolRecord kToolRecords[] =
+   {...};` (the array name is the same in every domain file, one `    {"name",` line per record,
+   positional initialisers, no preprocessor lines inside it), and the accessor returning
+   `std::span<const ToolRecord>` over that array. The record name must match `^[a-z][a-z0-9_]*$`.
+3. **Write the handler** as `void handle_<exact tool name>(const ToolCallContext& ctx)` in the same
+   file; the parameter must be called `ctx`, because that is the shape `check-mcp-retry-hints.py`
+   scans. Knownness, C7, C8, tier and approval have already run by the time it is called, **but the
+   #2405 input-schema check runs only inside the approval-gated branch**: for a tool that is not
+   approval-gated the handler receives `ctx.args` guaranteed to be a JSON object (the central check
+   refuses anything else, so it does not test `is_object()`) but otherwise unvalidated, so it must
+   validate its own keys, types and ranges (a tool that takes none, like `discover_routes`, has
+   nothing to check). A handler gated by `ctx.perm_fn` then makes its own `tier_allows` and
+   `ctx.perm_fn` calls; a confined read gated by `ctx.deps->fleet_read_fn` calls neither, because
+   that gate is self-sufficient and stacking either is a blocking review defect (`authz_gates.hpp`).
+   Either kind builds results with `ctx.tool_result`, errors with `ctx.a4_error` and audit rows with
+   `ctx.audit`. Those are `std::function`s, so pass every argument: `-1` for `retry_after_ms` when
+   there is none, and when it is not `-1` write the `/*retry_after_ms=*/` comment next to the value,
+   because the gate matches that token. `answer_unwired` in `mcp_tool_helpers.hpp` is the shared
+   unwired-provider answer: it hardwires a non-retryable `kInternalError` by design (the retry-hint
+   gate scans a new or changed `mcp_tool*.hpp` too, as a tripwire for a retryable branch added to a
+   helper), so a fault that is transient needs its own `ctx.a4_error` call with a
+   hint, and it writes a domain audit row only when you pass one. The handler must complete synchronously and must never
+   capture or store `ctx` (it borrows request-frame objects). A handler that returns without
+   responding is turned into an A4 internal error (-32603) plus a `failure` audit row, never an
+   empty 200.
+4. **Register it.** Add the accessor to the initializer list in `registered_tool_records()` in
+   `mcp_server.cpp`, and the file to `server/core/meson.build` (alphabetical position).
+5. **Add the tool to a family** in `server/core/src/mcp_orientation.cpp`; the "tool families cover
+   exactly the tools/list surface" test (staleness tether B, `test_mcp_server.cpp`) fails on a served
+   tool that no family names.
+6. **Regenerate the ledger block** (the MCP tool count changes): run
+   `python3 scripts/ci/check-api-parity.py --render-doc` and splice its output between the BEGIN and END
+   markers of `docs/api-parity-ledger.md` (see §7 step 12 for the full ledger procedure).
+7. **Decide `requires_approval()`.** It lives in `mcp_policy.hpp`, is NOT a `ToolRecord` field and is
+   not boot-enforced, so a destructive twin needs it decided here exactly as on the legacy path
+   (see "A fifth registration point" below).
+8. **Complete the twin set.** A registry tool also needs a `kExpectedTwins[]` row (the
+   twin-completeness test, `tests/unit/server/test_twin_completeness.cpp`, fails a registry record with
+   no row or no ledger `mcp_twin`), and a domain test file `tests/unit/server/test_mcp_tools_<domain>.cpp`
+   that names the tool, calls `schema_violation(` on a served body and asserts the audit row
+   (string literals do not count as the call and a negative audit assertion such as
+   `audit.empty()` does not count as the row; `check-api-parity.py` check 7 reads it and requires the file to be listed in `tests/meson.build`; the
+   schema pair and the audit pair are each checked inside one `TEST_CASE`, and the two may sit in
+   different cases; a tripwire, not a proof). A brand-new `mcp_tools_<domain>.cpp` also sets
+   `MIN_REGISTRY_FILES` (an exact count) in `scripts/ci/check-api-parity.py` and `kRegistryDomainFiles`
+   in `tests/unit/server/test_mcp_dispatch_coverage.cpp`, and a new `mcp_tool*.hpp` sets
+   `kToolHeaderFiles` there, in the same change. The seam-closure CI gate
+   (`scripts/ci/check-seam-closure.py`, "MCP registry lane") additionally include-closure-checks every
+   `mcp_tools_*.cpp`, the three shared `mcp_tool*.hpp` headers and the seven store-free `*_types.hpp`
+   headers against its store-header patterns, pins the file count (`MCP_REGISTRY_EXPECTED_TU_COUNT`, with
+   `EXPECTED_MCP_REGISTRY_TU_COUNT` and `EXPECTED_MCP_REGISTRY_CPPS` in its self-test — and
+   `MCP_REGISTRY_HEADERS` / `MCP_REGISTRY_TYPES_HEADERS` for a new shared or types header — which also
+   cross-checks the count against `MIN_REGISTRY_FILES` and `kRegistryDomainFiles`), and checks that each
+   `<domain>_tool_records()` accessor declared in `mcp_tool_registry.hpp` has its `mcp_tools_<domain>.cpp`.
+
+What rejects a mistake: building the catalogue (first done in the `ServerImpl` constructor, so it
+applies under `--mcp-disable` too) throws `std::logic_error` naming the record for a null handler, a
+null string field, a name outside the grammar, or an `effect` / `operation` mismatch
+(`ToolEffect::ReadOnly` with a non-`Read` operation, or the reverse). The boot validator, `tools/list`,
+C7/C8 and test accessors then read the merged `catalogue()`: a registry name that is also a `kTools[]`
+entry is a boot failure, as is a served tool with no annotation entry. In CI,
+`tests/unit/server/test_mcp_dispatch_coverage.cpp` fails a leftover `tool_name == "..."` branch for a
+moved tool and a `mcp_tools_*.cpp` file whose accessor is missing from `registered_tool_records()`, and
+both lexical gates named in §7 (`scripts/ci/check-api-parity.py` reads the `kToolRecords[]` slice,
+`scripts/ci/check-mcp-retry-hints.py` the `handle_<name>` block) fail closed on a registry file they
+cannot scan, and the retry-hints check also fails closed on a missing `handle_<name>` for a new tool
+(it runs over tools new in the compared range).
+
+**Limits, stated plainly.** A handler gets no store, registry or agent access. What it can reach is
+`ctx.deps`, a `ToolDeps` (`mcp_tool_deps.hpp`) of provider closures: the `fleet_read_fn` gate, the
+domain-verb `audit_fn`, the same roster, CI-detail, DEX-score and quarantine-list closures the REST
+`HardwareRoutes` receives (one instance wired into both in `server.cpp`), and the `/crypto` closures (five
+forwards to the `CryptoApi` instance `CryptoRoutes` serves, `crypto_access_fn`, and `username_fn`, which
+re-resolves the caller's username from the request because the registry path carries no session), so a
+twin reuses the route's composition instead of re-deriving it from a store. `ctx.deps` is `nullptr` when unwired and each closure
+may be empty: a handler checks both and answers an internal error, never an empty result. A tool that
+needs a store, `AgentRegistry` or a write-capable callable (other than the audit-row writers `audit_fn` / `audit_as_session_fn` and a closure meeting the criterion in `mcp_tool_deps.hpp`, which admits two shapes and keeps the gate central in both: (i) a pure forward of the REST twin's own `*Api` method, with the handler writing "attempted" before the call and refusing to run without a sink; (ii) a pure forward of the REST twin's shared audit-first apply function, with the audit sink injected per request and the handler refusing to call the closure without one; a write tool that wants REST-parity attribution binds its DOMAIN audit rows through `ToolDeps::session_fn` plus `audit_as_session_fn` (see `writer_identity` in `mcp_tools_dex.cpp`), while the older registry write tools still use the per-row `audit_fn` pattern) still belongs on the legacy path, and a lexical
+test fails an `mcp_tools_*.cpp` that includes a `*_store.hpp`, `agent_registry.hpp`, `mcp_server.hpp`,
+`auth_db*` or `pg/` header. Tools are compiled in-tree with no runtime or plugin registration, and a fork adding a domain file must edit
+`registered_tool_records()` itself. **Served order:** `tools/list` lists the merged legacy and registry
+tools in tool-name order (sorted once in `build_catalogue`), so a migration does not move a tool; clients
+key by name, and `tools/list` advertises `listChanged:false`. The legacy path above remains valid, and is
+the only path for every tool not yet moved (`discover_routes`, in `mcp_tools_discovery.cpp`, was the first;
+the seven `/crypto` tools, in `mcp_tools_crypto.cpp`, are the pilot carve of the multi-family
+`mcp_server.cpp`); #2422 is not closed by this seam alone.
 
 ### Tier vs RBAC — and the lesson already paid for once
 
@@ -274,16 +486,17 @@ by something broader, the fix is always a new operation string — never a tool-
 ### A fifth registration point: `requires_approval()`
 
 `tier_allows()` decides *whether* a supervised-tier token may call a tool at all; a separate
-function, `requires_approval(mcp_tier, securable_type, operation)` (`mcp_policy.hpp:97`), decides
+function, `requires_approval(mcp_tier, securable_type, operation)` (in `mcp_policy.hpp`), decides
 *whether that call must go through the maker-checker approval workflow first* — checked, per its
 own doc comment, "AFTER `tier_allows()` returns true." **It is not derived from anything else — it
 is its own hard-coded, exact-match `(securable_type, operation)` list** (supervised tier:
 `Execution:Execute`, any `Delete`, `Policy:Write`, `Security:Write`, `Security:Execute`,
-`UserManagement:Write`, `ManagementGroup:Write`; operator tier: `Tag:Delete` only —
-`mcp_policy.hpp:105-158`). A pair that is destructive in the everyday sense but **absent** from this
-list runs un-approved at supervised tier, full stop — there is no fallback heuristic ("Write implies
-approval" is not the rule; `ApiToken:Write` itself is not in the list, deliberately, per the comment
-at `mcp_policy.hpp:124-151`).
+`UserManagement:Write`, `ManagementGroup:Write`, `Workflow:Execute`, `ApiToken:Write`, `RevocationSource:Write`; operator
+tier: `Tag:Delete` only; read the supervised branch of `requires_approval()` in `mcp_policy.hpp`
+for the current list, which this paragraph can fall behind). A pair that is destructive in the
+everyday sense but **absent** from this list runs un-approved at supervised tier, full stop: there
+is no fallback heuristic ("Write implies approval" is not the rule; `ApiToken:Rotate` is
+deliberately absent from the list, with its rationale in the comment after the `ApiToken:Write` line in that branch).
 
 **This means a twin PR for a destructive action-twin must explicitly decide, and state in the tool
 description, whether its `(securable_type, operation)` pair belongs in `requires_approval()`** — not
@@ -330,9 +543,20 @@ explicitly:
 
 **A twin PR must implement all three postures on its own surface — never pick one and apply it to
 the others.** Concretely: a REST route must check the bool and fail closed; the same data's MCP
-twin must check the bool and add `audit_persisted:false` on failure, never fail the whole call; and
+twin must, by default, check the bool and add `audit_persisted:false` on failure rather than fail the
+whole call (a behavioural-PII twin may fail closed instead: see the footnote beneath this paragraph); and
 if a dashboard fragment already exists for the same data, its `(void)`-discard must not be
 "fixed" to also fail closed.
+
+**Footnote: behavioural-PII MCP twins may fail closed.** The MCP row above is the default, not a
+rule for every tool. A twin whose data is behavioural PII (ADR-0016: serial, system UUID and MAC)
+and whose REST route already fails closed may do the same: it withholds the data when either audit
+row drops and answers a retryable `kInternalError`, with no `audit_persisted` key.
+`get_agent_app_usage`, the hardware CI twins (`list_hardware_ci`, `get_hardware_ci`, `list_hardware_ci_records`), `list_device_removals` (the removals feed; device identifiers tied to a decommission event) and `get_device_live` take this
+posture; `get_device_live`, `get_dex_device_perf_live` and `get_dex_device_procperf_live` take a narrower form of it (only the `requested` row is fail-closed, so no probe is sent without durable evidence, while their generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. `get_execution_targets` takes the full posture by owner ruling: its page names the
+devices an execution targeted, and its REST route fails closed on the same audit row. State the
+choice explicitly in the PR, and do not copy it onto a tool whose data is not behavioural PII without
+such a ruling.
 
 ### The two functions involved
 
@@ -432,8 +656,28 @@ the fact without either double-executing or leaving the system in an inconsisten
 `software_deployment.start`/`.rollback`/`.cancel` sites (`rest_api_v1.cpp:9041-9130`, and see the
 comment at `:8965-8969`) show the resulting pattern: the store call runs first, `try_persist_audit`
 runs second, and a failure only sets `Sec-Audit-Failed: true` — the mutation's success response
-still ships. **Don't try to make a mutating twin "fail closed" on audit failure** the way a read
-can; set the header (REST), surface `audit_persisted:false` (MCP), and ship the result either way.
+still ships. **Don't try to make a mutating twin "fail closed" on audit failure AFTER the side
+effect has run** the way a read can; set the header (REST), surface `audit_persisted:false` (MCP),
+and ship the result either way. A REST route may also add `data.audit_persisted:false` beside the
+header, as the Guardian rule create, update and delete do and as the MCP twin does.
+
+Some mutations deliberately audit **first** instead, where an owner or review decision chose it:
+they write an `attempted` row before the store call and refuse if it cannot be stored, then write
+the outcome row once the store answers. `PUT /api/config/{key}`, the plugin-config/secret/kill-switch
+tools and upload-grant revoke (#6169) work this way. That needs the target id before the store call,
+so a create whose id the store generates (`mint_upload_grant`) cannot. It is a per-surface decision,
+not the default for every update by id. The refusal shapes are not yet uniform: REST answers `503`;
+MCP `revoke_upload_grant` answers a retryable `kInternalError` with `retry_after_ms`, while the MCP
+plugin-config tools still answer `503` with no hint (#6178).
+
+The removals feed epoch bump (`POST /api/v1/inventory/removals/epoch-bump` and `bump_device_removals_epoch`)
+audits first too, and its outcome row follows the rule above even though the mutation is NOT idempotent:
+the epoch it replaces is read before the `attempted` row (a failed read is a `503` and no row; that read feeds only the `attempted` and `failure` rows, the `success` row and the result take the value read inside the bump transaction), an
+`attempted` row that cannot be stored refuses the bump (REST `503` with `Sec-Audit-Failed`, MCP an error
+carrying `audit_persisted:false`), and an outcome row that cannot be stored after the bump took effect
+answers `200` / a success result with `audit_persisted:false`, never a `503` that would invite a repeat.
+It is a legacy-path MCP tool (the registry record cannot reach `AuthDB` or `RbacStore`, which the
+administrator predicate needs), and its `ToolDeps` closure is shape (i) of `mcp_tool_deps.hpp`.
 
 ---
 
@@ -514,8 +758,8 @@ TU can assert against them without duplicating the maps: `tool_security_rows_for
 `tool_annotation_names_for_test()`, `write_tool_names_for_test()`, `tool_names_for_test()`, plus
 wrappers running the real C8 dispatch classifier/validator over synthetic tables.
 
-`tests/unit/server/test_operator_surface_twins.cpp`'s `kExpectedTwins[]` array (line 417) is the
-pattern to extend:
+The `kExpectedTwins[]` array in `tests/unit/server/test_expected_twins.hpp` (shared by
+`test_operator_surface_twins.cpp` and `test_twin_completeness.cpp`) is the pattern to extend:
 
 ```cpp
 constexpr TwinRow kExpectedTwins[] = {
@@ -526,7 +770,7 @@ constexpr TwinRow kExpectedTwins[] = {
 };
 ```
 
-Each row is checked against the served `kToolSecurityRows`/`kWriteTools`/annotation/schema tables
+Each row is checked against the served `catalogue().security` / `.writes` / annotation / schema data
 by three `TEST_CASE`s beneath it (lines 433, 447, 462) — securable/operation parity, write-tool
 classification, and the full A5 annotation+schema contract. **Add one row per new tool your twin PR
 ships.**
@@ -562,32 +806,114 @@ see §5 for which chokepoints apply.
    down, and add a line to `docs/auth-architecture.md`'s RBAC section (the routed-concern doc for
    this area) — `docs/authz-model.md` (ADR-0033 §2's dispatch-visibility model) is a narrower,
    separate document and not the general permission reference.
-5. **OpenAPI entry.** One `"/<path>"` object per route in `openapi_spec()` (`rest_api_v1.cpp:516`),
-   matching an existing entry's density in the same tag family (§2).
-6. **MCP registration.** `kTools[]`, `kToolSecurityRows[]`, `kWriteTools` (if non-Read),
-   `kToolAnnotation`, plus the `if (tool_name == "...")` dispatch branch (§3) — all boot-enforced.
+5. **OpenAPI entry.** One `"/<path>"` object per route in `openapi_spec()` (`rest_api_v1.cpp`),
+   matching an existing entry's density in the same tag family (§2). An `ecosystem` parameter's
+   enum is `["@@ECOSYSTEM_ENUM@@"]` (§2, OpenAPI entry).
+6. **MCP registration.** `kTools[]`, `kToolSecurityRows[]`, `kWriteToolsRaw[]` (if non-Read),
+   `kToolAnnotation`, plus the `if (tool_name == "...")` dispatch branch (§3), all boot-enforced; or
+   one `ToolRecord` (§3, "The registry route", which also lists the header declaration, the
+   `registered_tool_records()` entry, the orientation family, the ledger block and the completeness
+   inputs). Two lexical CI
+   gates read the result: `scripts/ci/check-api-parity.py` (the tool name set, from `kTools[]` and
+   every `kToolRecords[]` slice; its check 6, gate parity, also compares the REST route's first gate
+   call with the tool's `"Securable", "Operation"` pair and confinement class for every ledger row that
+   names both twins (a call to a helper on the closed, size-pinned `_FIXED_PAIR_GATES` list, today
+   `admit_approval_read` (#4654, owner ruling 2026-12-13) and `refuse_owner_request` (#4654, owner ruling
+   2026-12-14), carries no pair literal and is read as the gate
+   the helper's own body makes, checked against that body, and also as a further gate the twin must match
+   by calling the same helper; `refuse_owner_request` only refuses, so on its own it does not count as a
+   route's gate), so a twin whose gate differs from its REST route fails unless the pair is
+   listed with a reason in `GATE_PARITY_KNOWN_MISMATCHES`; a REST handler that refuses a service-scoped
+   token before its gate reads as `refused`, an MCP handler whose own fleet read confines is read as
+   confining, and every further REST gate call must agree or be matched, one to one, by a gate call the MCP
+   handler makes, and in the other direction a gate call in a derived MCP handler for a pair other than
+   the tool's declared one is a finding too (for rows with a REST object twin; an MCP-only tool or a
+   handler that shares a dispatch branch is not held to it); a route whose gate the script cannot read
+   fails closed unless it is in `GATE_PARITY_NO_GATE_ALLOWED`; that table and `GATE_PARITY_KNOWN_MISMATCHES` are each pinned to an exact size, `GATE_PARITY_NO_GATE_MAX` and `GATE_PARITY_KNOWN_MISMATCHES_MAX`: a pin is lowered in the change that retires an entry and raised only under a ruling recorded in ADR-1005) and `scripts/ci/check-mcp-retry-hints.py` (a new tool's handler
+   block, and a new or changed `mcp_tool*.hpp`: a store/query-fault branch needs a retry hint or a
+   `// retry-hint-exempt:` comment).
    For a destructive action-twin, also decide `requires_approval()` (§3's "fifth registration
    point") explicitly — it is **not** boot-enforced, so a missed decision here fails silently, not
    loudly. Run the server locally after wiring the four tables — `validate_tool_security_registration`
-   will refuse to boot on any mismatch, which is the fastest way to find a missed table.
+   will refuse to boot on any mismatch, which is the fastest way to find a missed table. A tool
+   with an `ecosystem` enum writes the token, not an array, and joins the closed lists in
+   `test_mcp_server.cpp` (`docs/mcp-server.md`, "Adding a tool (checklist)").
 7. **Audit verb.** Pick (or reuse, if a REST/fragment twin already has one) a `noun.verb` action
    string per `docs/observability-conventions.md`'s audit envelope shape. Apply the correct posture
    per surface (§4) — fail-closed REST, set-and-proceed fragment, `audit_persisted:false` MCP, with
    the read-vs-mutate distinction from §4's closing note.
-8. **`kExpectedTwins[]` test row.** Add one row per new tool to
-   `tests/unit/server/test_operator_surface_twins.cpp:417` (§6).
+8. **`kExpectedTwins[]` test row.** Add one row per new tool (legacy or registry) to the shared table in
+   `tests/unit/server/test_expected_twins.hpp` (§6); the twin-completeness test fails a registry tool
+   that has no row or no ledger `mcp_twin`.
 9. **Tests.** A `TestRouteSink` fixture for the REST handler (mind the two gotchas, §6) and an MCP
    round-trip test dispatching the new tool through the JSON-RPC surface.
 10. **Docs.** `docs/user-manual/rest-api.md` entry (§2) + `docs/mcp-server.md` entry (following its
     own "Adding a tool" checklist, §3).
 11. **Changelog fragment.** One file, `changelog.d/<PR#>-<slug>.added.md`, per
     `changelog.d/README.md`'s format — never a direct `CHANGELOG.md` edit.
-12. **F1 ledger row flip.** Issue #3991 (open at the time of writing; this recipe does not depend on
-    its files existing yet) will add `docs/api-parity-ledger.md` plus per-domain machine files at
-    `scripts/ci/api-parity/<domain>.json`, one row per capability with a `status` of `twinned` /
-    `planned:#N` / `composed-of:<ids>` / `exception:<...>` / `retire`. Once that ledger lands, a
-    twin PR's last step is flipping its domain's row from `planned:#N` to `twinned` — described here
-    in prose only, since the ledger itself is a separate, not-yet-landed deliverable.
+12. **F1 ledger row flip.** The parity ledger (`docs/api-parity-ledger.md` plus the per-domain
+    files at `scripts/ci/api-parity/<domain>.json`, gated by `scripts/ci/check-api-parity.py`) has
+    one row per capability with a `status` of `twinned` (BOTH a REST v1 and an MCP twin; the
+    `mcp_twin` may be `resource:<uri>` for a fixed `kResources[]` entry) / `twinned-rest-only` (for
+    a NEW one, name the tracker for the missing side in an issue or an ADR-1005 entry) /
+    `twinned-mcp-only` / `planned:#N` / `composed-of:<ids>` /
+    `exception:#<issue> revisit:<YYYY-MM-DD> <reason>` / `retire`. A twin PR's last step is
+    flipping its row to `twinned`, then lowering the baselines in the script to the values the
+    checker prints: `BASELINE_UNTWINNED` always, `BASELINE_GENERIC_PLANNED` only if the flipped
+    row was exactly `planned:#2146` (a row with a specific `planned:#N` lowers only
+    `BASELINE_UNTWINNED`). Twinning or retiring a grandfathered (free-form) exception row removes
+    its id from `GRANDFATHERED_LEGACY_EXCEPTIONS` and lowers `GRANDFATHERED_MAX`; converting one to
+    the strict shape does the same. A new exception needs a recorded ruling named in ADR-1005, and every strict
+    exception row needs its entry in `STRICT_EXCEPTION_PINS` (capability id -> issue, revisit date):
+    adding, re-dating, relabelling, twinning or retiring one edits that table in the same change,
+    and re-confirming a date edits the pin, the JSON row and the ADR date together.
+    Re-tagging a `planned:#2146` row as a strict exception lowers `BASELINE_GENERIC_PLANNED` and
+    leaves `BASELINE_UNTWINNED` unchanged; a NEW exception row (a new route) raises
+    `BASELINE_UNTWINNED`.
+    If the gate reports a preprocessor line in `kTools[]` or `kResources[]`, the scan does not model
+    conditional compilation there: teach it that directive, or move the line out of the array (a line
+    inside a raw-string schema that begins with `#` or `%:` is refused too, and so is one that
+    follows a `*/`). A revisit-date notice also appears on the run's summary page when one is near.
+    These scans are a text pre-check, not a C++ parser: an entry wrapped in a block comment inside
+    `kTools[]` would still count as a tool, so confirm a new twin's tool or resource is really
+    registered (`tools/list` or `resources/list` on a built server) when you add the ledger row.
+    `kResources[]` is also scanned without recognising char literals (none occurs there today).
+    A compiled Catch2 test, `tests/unit/server/test_api_parity_ledger_catalogue.cpp` (tag `[mcp][parity]`),
+    closes the block-comment limit for ledger-claimed names: it checks every non-null `mcp_twin` against
+    the compiled tool names and `kResources[]` URIs, where a commented-out entry does not exist. It runs in
+    the unit suite, not in the merge-gating preflight, so the preflight scan still counts a commented-out
+    tool and still refuses a `#`-leading line inside a raw-string schema (the test does not lift that
+    refusal). The test is also stricter than the preflight on at least two points: it checks a claim on
+    a row of any status (the preflight checks only `twinned*` rows), and it counts an empty-string claim
+    on every row (the preflight treats it as no twin: it skips it on a non-twinned row, errors on
+    `twinned` and `twinned-mcp-only`, and accepts it on `twinned-rest-only`). A `retire` or `exception`
+    row that still names a removed tool must therefore null its `mcp_twin`. The test requires exactly
+    `kLedgerFiles` ledger files (a constant in the test file, repeated in `test_twin_completeness.cpp`):
+    when a domain is added to or removed from `DOMAINS`, move both constants with it (a new domain's
+    file may start as `[]`). The test checks
+    that each claimed name is in the compiled catalogue, which `tools/list` and `resources/list` return in
+    full; the `--mcp-*` runtime gates act at call time. It is not evidence of handler, behaviour or
+    authorization parity, and it does not check that a dispatch branch exists. It is the
+    compiled-catalogue check for the block-comment limit.
+    Then regenerate the doc block: run `python3 scripts/ci/check-api-parity.py --render-doc` and
+    replace the region from the BEGIN line through the END line inclusive, in
+    `docs/api-parity-ledger.md`, with its output. A PR that edits a `BASELINE_*` constant (raise or
+    lower, `BASELINE_GENERIC_PLANNED` included) or the `GRANDFATHERED_MAX` / set-size pair should be
+    rebased immediately before merge: two PRs that each change the same baseline by the same
+    amount merge cleanly yet fail the ratchet on the merged tree, and two PRs that each remove a
+    different grandfathered id and lower the max merge clean and leave the set one id smaller than
+    the max. The fix is to set the constants to the values the checker prints, then re-run
+    `--render-doc` and splice the block again. A route rename changes its derived
+    `capability_id`: rename the id in the JSON (a grandfathered row that is renamed must be
+    converted to the strict shape (and gain its `STRICT_EXCEPTION_PINS` entry), unless the set is
+    edited, which is review-only, since the set is keyed by id; a renamed strict exception row
+    needs its pin key renamed). `--render-doc` and `--baseline-inventory` exit 1 over a malformed
+    ledger instead of printing counts; fix the ledger first. Pins are keyed, so two PRs that add
+    different pins merge correctly (a textual conflict on adjacent lines is resolved by keeping
+    both); the same-delta race above concerns the baseline and maximum constants only.
+    Flipping a converted #520 row to twinned also needs the MCP tier decision amended
+    (`mcp_policy.hpp` `tier_allows`, the ADR-1005 #4028 entry and the `docs/mcp-server.md` bullet
+    "Server administration surfaces stay REST-only (#520)"), which the gate does not check.
 
 ---
 
@@ -689,21 +1015,22 @@ handler needs a `SoftwareDeploymentStore*` to call, which means threading one in
 same way every other store-backed tool family does — either a constructor parameter (see
 `app_perf_providers` at `mcp_server.cpp:3092`, passed in alongside the other store pointers) or a
 private member set at construction (see `upload_grant_store_`, referenced in the
-`revoke_upload_grant` handler this example's dispatch branch is modeled on). REST already captures
+`revoke_upload_grant` handler). REST already captures
 `sw_deploy_store` by value in its route lambdas (`rest_api_v1.cpp:8972`); MCP needs the equivalent
 plumbing on its own construction path — this is usually the first thing a twin author has to find,
 before any of the table edits below.
 
 Next, the decision §3's "fifth registration point"
 calls out explicitly: `SoftwareDeployment:Execute` is **not** in `requires_approval()`'s hard-coded
-supervised-tier list today (verified — the full list is `Execution:Execute`, any `Delete`,
-`Policy:Write`, `Security:Write`, `Security:Execute`, `UserManagement:Write`,
-`ManagementGroup:Write`; `mcp_policy.hpp:105-121`). Starting a deployment pushes a package to live
+supervised-tier list today (verified; the list at the time of writing is `Execution:Execute`,
+any `Delete`, `Policy:Write`, `Security:Write`, `Security:Execute`, `UserManagement:Write`,
+`ManagementGroup:Write`, `Workflow:Execute`, `ApiToken:Write`, `RevocationSource:Write`; read the supervised branch of
+`requires_approval()` in `mcp_policy.hpp` for the current one). Starting a deployment pushes a package to live
 endpoints — REST gates the equivalent action behind an MFA step-up (`step_up_fn`,
 `rest_api_v1.cpp:9053`) precisely because it is consequential. The twin PR's job is to make that
 call explicitly rather than silently ship an unapproved supervised-tier action: add
 `if (securable_type == "SoftwareDeployment" && operation == "Execute") return true;` to the
-supervised-tier block in `requires_approval()` (`mcp_policy.hpp:105`), with a short comment
+supervised-tier block in `requires_approval()` (`mcp_policy.hpp`), with a short comment
 recording the REST-parity rationale (matching the style of the existing entries there) — this is
 the MCP-native answer to a step-up gate MCP tokens cannot satisfy interactively (they're
 non-interactive; see the engine-principal tools' "platform-wide MCP step-up exemption" note,
@@ -711,7 +1038,7 @@ non-interactive; see the engine-principal tools' "platform-wide MCP step-up exem
 leaving it implicit).
 
 ```cpp
-// mcp_policy.hpp:105 -- add to the supervised-tier block in requires_approval():
+// mcp_policy.hpp -- add to the supervised-tier block in requires_approval():
 if (securable_type == "SoftwareDeployment" && operation == "Execute") return true;
 // Deployment start pushes a package to live endpoints -- REST parity with its
 // step_up_fn MFA gate (rest_api_v1.cpp POST .../start); MCP tokens are non-interactive,
@@ -750,7 +1077,8 @@ if (securable_type == "SoftwareDeployment" && operation == "Execute") return tru
 {"list_software_deployments", {ToolEffect::ReadOnly, true, "List software deployments"}},
 {"start_software_deployment", {ToolEffect::Destructive, false, "Start software deployment"}},
 
-// dispatch branch, modeled on revoke_upload_grant's shape (mcp_server.cpp:11958):
+// dispatch branch, shown mutate-then-audit (the default posture; see "read vs. mutate" in §4
+// for when a mutation should audit first and refuse instead):
 if (tool_name == "list_software_deployments") {
     if (!tier_allows(tier, "SoftwareDeployment", "Read")) { /* a4_error kTierDenied */ }
     if (!perm_fn(req, res, "SoftwareDeployment", "Read")) return;
@@ -818,8 +1146,12 @@ the actual regression test for Rule 1 holding.
   parity (api-parity programme, #2146).
 ```
 
-**12. Ledger.** Flip `software-deployments`' row from `planned:#<this-PR>` to `twinned` in the F1
-ledger once #3991 lands.
+**12. Ledger.** Flip `software-deployments`' row from `planned:#<this-PR>` to `twinned`, naming
+BOTH twins (a one-sided row is `twinned-rest-only` / `twinned-mcp-only`). Lower
+`BASELINE_UNTWINNED` in `scripts/ci/check-api-parity.py` to the measured value (the row had a
+specific `planned:#N`, so `BASELINE_GENERIC_PLANNED` is untouched), then regenerate the doc block
+with `python3 scripts/ci/check-api-parity.py --render-doc` and splice it into
+`docs/api-parity-ledger.md`.
 
 </br>
 

@@ -65,6 +65,8 @@
 #endif
 
 #include "netstat_parsers.hpp" // yuzu::netstat::escape_pipes -- pure, unit-tested (test_netstat_parsers.cpp)
+#include <proc_access.hpp>     // WP13 UP14: refusal tally (CAP_SYS_PTRACE-less /proc reads)
+#include <proc_net_sockets.hpp> // /proc/net address, port and TCP-state helpers (shared with agent core)
 
 namespace {
 
@@ -73,64 +75,10 @@ using yuzu::netstat::escape_pipes;
 // -- Linux implementation -----------------------------------------------------
 #ifdef __linux__
 
-constexpr std::string_view tcp_state_str(int st) noexcept {
-    switch (st) {
-    case 0x01:
-        return "ESTABLISHED";
-    case 0x02:
-        return "SYN_SENT";
-    case 0x03:
-        return "SYN_RECV";
-    case 0x04:
-        return "FIN_WAIT1";
-    case 0x05:
-        return "FIN_WAIT2";
-    case 0x06:
-        return "TIME_WAIT";
-    case 0x07:
-        return "CLOSE";
-    case 0x08:
-        return "CLOSE_WAIT";
-    case 0x09:
-        return "LAST_ACK";
-    case 0x0A:
-        return "LISTEN";
-    case 0x0B:
-        return "CLOSING";
-    default:
-        return "UNKNOWN";
-    }
-}
-
-std::string parse_ipv4(std::string_view hex_addr) {
-    uint32_t addr = 0;
-    std::from_chars(hex_addr.data(), hex_addr.data() + hex_addr.size(), addr, 16);
-    struct in_addr in{};
-    std::memcpy(&in, &addr, sizeof(addr));
-    char buf[INET_ADDRSTRLEN]{};
-    inet_ntop(AF_INET, &in, buf, sizeof(buf));
-    return buf;
-}
-
-std::string parse_ipv6(std::string_view hex_addr) {
-    struct in6_addr in6{};
-    // Kernel prints four 32-bit words in host byte order, 8 hex chars each
-    for (int i = 0; i < 4; ++i) {
-        auto chunk = hex_addr.substr(static_cast<size_t>(i) * 8, 8);
-        uint32_t word = 0;
-        std::from_chars(chunk.data(), chunk.data() + chunk.size(), word, 16);
-        std::memcpy(&in6.s6_addr[i * 4], &word, sizeof(word));
-    }
-    char buf[INET6_ADDRSTRLEN]{};
-    inet_ntop(AF_INET6, &in6, buf, sizeof(buf));
-    return buf;
-}
-
-uint16_t parse_hex_port(std::string_view hex) {
-    unsigned int port = 0;
-    std::from_chars(hex.data(), hex.data() + hex.size(), port, 16);
-    return static_cast<uint16_t>(port);
-}
+using yuzu::shared::proc_net::parse_hex_port;
+using yuzu::shared::proc_net::parse_ipv4;
+using yuzu::shared::proc_net::parse_ipv6;
+using yuzu::shared::proc_net::tcp_state_str;
 
 // Scan /proc/[pid]/fd/ symlinks to build inode → PID mapping.
 //
@@ -144,7 +92,7 @@ uint16_t parse_hex_port(std::string_view hex) {
 // shape during this branch's governance gate-3 cpp-safety review -- fixed
 // here to match its sibling rather than leaving one of the two /proc
 // walkers unRAII'd in the same file.
-std::unordered_map<uint64_t, int> build_inode_to_pid_map() {
+std::unordered_map<uint64_t, int> build_inode_to_pid_map(yuzu::shared::ProcAccessTally& tally) {
     std::unordered_map<uint64_t, int> map;
 
     const std::unique_ptr<DIR, int (*)(DIR*)> proc_dir{opendir("/proc"), &closedir};
@@ -160,9 +108,12 @@ std::unordered_map<uint64_t, int> build_inode_to_pid_map() {
             continue;
 
         std::string fd_path = std::format("/proc/{}/fd", pid);
+        errno = 0;
         const std::unique_ptr<DIR, int (*)(DIR*)> fd_dir{opendir(fd_path.c_str()), &closedir};
-        if (!fd_dir)
+        if (!fd_dir) {
+            tally.note(errno); // another user's process without CAP_SYS_PTRACE: unattributable
             continue;
+        }
 
         char link_buf[128];
         struct dirent* fd_entry = nullptr;
@@ -249,13 +200,24 @@ void parse_proc_net_file(const char* path, std::string_view proto,
     }
 }
 
+// WP13 UP14: a walk that could not read another user's /proc/<pid>/fd lists every socket but
+// leaves those rows' pid blank; say so (CONSTRAINED/PARTIAL) instead of presenting it as a clean,
+// complete attribution.
+void report_attribution_gaps(yuzu::CommandContext& ctx, const yuzu::shared::ProcAccessTally& t) {
+    if (t.constrained())
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "netstat:proc_fd_unreadable");
+}
+
 void enumerate_and_stream(yuzu::CommandContext& ctx) {
-    auto inode_map = build_inode_to_pid_map();
+    yuzu::shared::ProcAccessTally tally;
+    auto inode_map = build_inode_to_pid_map(tally);
 
     parse_proc_net_file("/proc/net/tcp", "tcp", inode_map, ctx, true, false);
     parse_proc_net_file("/proc/net/tcp6", "tcp6", inode_map, ctx, true, true);
     parse_proc_net_file("/proc/net/udp", "udp", inode_map, ctx, false, false);
     parse_proc_net_file("/proc/net/udp6", "udp6", inode_map, ctx, false, true);
+    report_attribution_gaps(ctx, tally);
 }
 
 // -- attribution: /proc inode→pid + pid→process enrichment (ex-sockwho) -----
@@ -275,9 +237,10 @@ struct ProcInfo {
 // insertion) runs between opendir() and the matching closedir(), so an
 // exception there would previously skip the manual cleanup and leak the fd
 // for the life of the agent (CLAUDE.md's non-RAII-manual-cleanup floor).
-// Same idiom as tar_proc_perf.cpp's read_proc_counters().
+// Same idiom as echo_proc_perf.cpp's read_proc_counters().
 void build_socket_and_proc_maps(std::unordered_map<uint64_t, int>& inode_map,
-                                std::unordered_map<int, ProcInfo>& proc_map) {
+                                std::unordered_map<int, ProcInfo>& proc_map,
+                                yuzu::shared::ProcAccessTally& tally) {
     const std::unique_ptr<DIR, int (*)(DIR*)> proc_dir{opendir("/proc"), &closedir};
     if (!proc_dir)
         return;
@@ -308,9 +271,12 @@ void build_socket_and_proc_maps(std::unordered_map<uint64_t, int>& inode_map,
             proc_map.emplace(pid, std::move(info));
 
         std::string fd_path = proc_path + "/fd";
+        errno = 0;
         const std::unique_ptr<DIR, int (*)(DIR*)> fd_dir{opendir(fd_path.c_str()), &closedir};
-        if (!fd_dir)
+        if (!fd_dir) {
+            tally.note(errno);
             continue;
+        }
 
         char link_buf[128];
         struct dirent* fd_entry = nullptr;
@@ -399,12 +365,14 @@ void parse_proc_net_file_attributed(const char* path, std::string_view proto,
 void enumerate_and_stream_attribution(yuzu::CommandContext& ctx) {
     std::unordered_map<uint64_t, int> inode_map;
     std::unordered_map<int, ProcInfo> proc_map;
-    build_socket_and_proc_maps(inode_map, proc_map);
+    yuzu::shared::ProcAccessTally tally;
+    build_socket_and_proc_maps(inode_map, proc_map, tally);
 
     parse_proc_net_file_attributed("/proc/net/tcp", "tcp", inode_map, proc_map, ctx, true, false);
     parse_proc_net_file_attributed("/proc/net/tcp6", "tcp6", inode_map, proc_map, ctx, true, true);
     parse_proc_net_file_attributed("/proc/net/udp", "udp", inode_map, proc_map, ctx, false, false);
     parse_proc_net_file_attributed("/proc/net/udp6", "udp6", inode_map, proc_map, ctx, false, true);
+    report_attribution_gaps(ctx, tally);
 }
 
 // -- macOS implementation -----------------------------------------------------
@@ -806,7 +774,10 @@ void enumerate_and_stream_attribution(yuzu::CommandContext& ctx) {
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "netstat_list",
-        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/proc/net/{tcp,udp}[6]", nullptr},
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/net/{tcp,udp}[6]",
+         "CONSTRAINED/PARTIAL when another user's /proc/<pid>/fd is unreadable (no "
+         "CAP_SYS_PTRACE): netstat:proc_fd_unreadable"},
         /* .macos_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "libproc", nullptr},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "GetExtendedTcpTable/GetExtendedUdpTable", nullptr},
@@ -814,7 +785,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "attribution",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/net/* + /proc/[pid]/{comm,exe,fd}", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/net/* + /proc/[pid]/{comm,exe,fd}",
+         "CONSTRAINED/PARTIAL when another user's /proc/<pid>/fd is unreadable (no "
+         "CAP_SYS_PTRACE): netstat:proc_fd_unreadable"},
         /* .macos_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "libproc", nullptr},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "IP Helper API + QueryFullProcessImageNameW", nullptr},

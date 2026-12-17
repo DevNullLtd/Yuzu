@@ -7,6 +7,15 @@
  *               where the OS exposes it, wear indicators.
  *   "volumes" — The mapping between physical drives and the logical volumes
  *               they back.
+ *   "partitions" — read on Windows (Win32_DiskPartition + Win32_LogicalDiskToPartition,
+ *               cross-checked against Win32_LogicalDisk, through bounded WMI), on macOS
+ *               (`diskutil list`, internal physical disks) and on Linux
+ *               (/proc/self/mountinfo + /sys/class/block).
+ *   "topology"   — read on macOS (`diskutil apfs list`: APFS containers on internal physical
+ *               disks) and on Linux (LVM, md and multipath from /sys/class/block); PLANNED on
+ *               Windows.
+ *               A planned action answers one `status|<action>|unsupported|<os>:planned` row
+ *               until its leg lands.
  *
  * SCOPE, decided deliberately (Alex ruling, Wave 6 planning). `volumes` is NOT
  * a third volume inventory. `hardware.disks` already enumerates physical
@@ -83,9 +92,14 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "volumes",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr,
-         "not implemented in this change: the physical-to-logical join is only meaningful "
-         "alongside a bound smart leg, and the Linux smart leg is deferred with it"},
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition,slaves,dm/name}",
+         "one row per mounted block device, with the whole disks under it (a partition's disk; "
+         "the disks under a logical volume or md array, walked through slaves) and every mount "
+         "point; total_bytes is the raw media size from sysfs. Network mounts, pseudo "
+         "filesystems, loop-backed image mounts and zfs datasets are not listed, and nothing "
+         "under a mount point is opened. A source or attribute that cannot be read answers a "
+         "constrained or unavailable status, never an empty success"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "IOKit IOMedia provider walk + getmntinfo_r_np(3) MNT_NOWAIT",
          "one row per IOMedia object, keyed on that object's BSD name, carrying the physical whole "
@@ -103,6 +117,50 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "no assigned drive letter or mount point reports '-' for mount points rather than being "
          "omitted"},
     },
+    {
+        /* .action      = */ "partitions",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition}",
+         "one row per block device that has a partition number, with its disk, size, the mounted "
+         "filesystem type and mount points; the partition type is the mounted filesystem or '-' "
+         "(no partition table is read); the partitions of a loop device are not listed. A source or attribute that cannot be read answers a "
+         "constrained or unsupported status row, never an empty success"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 2,
+         "run_bounded_subprocess(diskutil list -plist internal physical)",
+         "one row per partition of an internal physical disk; external disks and disk images are "
+         "not listed, and a partition that backs an APFS container shows no mount point (the "
+         "volumes inside it are mounted from the synthesized disk, which `volumes` reports). "
+         "Measured on one Apple Silicon host; Intel and Fusion Drive layouts are unmeasured"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded)",
+         "one row per partition Windows exposes through Win32_DiskPartition, with its drive "
+         "letters; the 16 MiB Microsoft Reserved partition is not listed by that class, and a "
+         "volume mounted on a folder rather than a drive letter shows no mount point"},
+    },
+    {
+        /* .action      = */ "topology",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1, "/sys/class/block/dm-*/dm/{name,uuid}, md*/md/{level,uuid}, slaves",
+         "LVM logical volumes and volume groups, md arrays and multipath maps, from sysfs only; "
+         "constrained because no LVM, md or multipath layout has been captured on real hardware. "
+         "Other device-mapper targets are not listed, and a physical volume with no active "
+         "logical volume is not listed (sysfs has no volume-group object)"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 2,
+         "run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal "
+         "physical)",
+         "one row per APFS container on internal physical disks; containers on external disks or "
+         "disk images are omitted. An APFS partition with no listed container, or a container on a "
+         "whole disk, makes the answer constrained (macos:topology:apfs_store_uncovered), as "
+         "does an AppleRAID or CoreStorage partition (macos:topology:non_apfs_set_unread), whose "
+         "set is not read. Measured on one Apple Silicon host; Intel and Fusion Drive layouts are "
+         "unmeasured"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_PLANNED, 1, "no source ruled; stays planned",
+         "not read yet: one unsupported status row, windows:planned"},
+    },
 };
 
 } // namespace
@@ -117,7 +175,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"smart", "volumes", nullptr};
+        static const char* acts[] = {"smart", "volumes", "partitions", "topology", nullptr};
         return acts;
     }
 
@@ -138,6 +196,10 @@ public:
             return yuzu::disk_actions::emit_smart(ctx);
         if (action == "volumes")
             return yuzu::disk_actions::emit_volumes(ctx);
+        if (action == "partitions")
+            return yuzu::disk_actions::emit_partitions(ctx);
+        if (action == "topology")
+            return yuzu::disk_actions::emit_topology(ctx);
 
         // `action` is request-supplied and lands in a pipe-delimited stream, so
         // it goes through the shared escaper like any other untrusted field.

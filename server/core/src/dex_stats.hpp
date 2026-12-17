@@ -2,8 +2,9 @@
  * dex_stats.hpp -- the one home for the statistics the DEX application views
  * print, so every number is derived once and tested once.
  *
- * What is here (intervals are two-sided at kDexStatsConfidence = 95 percent,
- * except the one-sided rule of three):
+ * What is here (intervals are two-sided at kDexStatsConfidence = 95 percent
+ * unless the caller passes a confidence level, and the one-sided rule of three
+ * is always 95 percent):
  *   - dex_proportion      Wilson score interval for events / trials
  *   - dex_rule_of_three   plain-language upper bound when zero events were seen
  *   - dex_rate            Poisson interval for events / exposure: exact (Garwood)
@@ -11,8 +12,18 @@
  *   - dex_rate_ratio      rate A / rate B with the exact conditional (binomial,
  *                         Clopper-Pearson) interval and a minimum-exposure guard
  *   - dex_floored_*       the same for a proportion and a rate, but below the
- *                         cohort floor (kDexCohortFloor devices) only the DEVICE
+ *                         cohort floor (kDexCohortFloor devices, one since the
+ *                         2026-10-14 ruling: an empty cohort) only the DEVICE
  *                         count and a below-floor flag are returned
+ *
+ * The confidence level is a parameter of dex_proportion and dex_rate only
+ * (default kDexStatsConfidence, valid range [kDexStatsConfidenceMin,
+ * kDexStatsConfidenceMax], a level outside it is invalid input and yields
+ * nullopt). Its one caller is the Apps stability read, where the score policy
+ * sets it (dex_score_policy.hpp); dex_rate_ratio, dex_rule_of_three and the
+ * floored helpers stay at 95 percent. At the default level the pinned
+ * kDexStatsZ is used, so every number is bit-identical to the fixed-level
+ * code; any other level takes its normal quantile by bisection on erfc.
  *
  * Honesty rules:
  *   - std::optional carries ONE meaning: "no statistic can be stated for these
@@ -25,25 +36,19 @@
  *     numerator saw fewer than kDexStatsReliableMinEvents (20) events (for a
  *     rate ratio, either arm falling short) -- the NCHS small-count convention --
  *     is still printed, marked indicative.
- *   - Below the cohort floor the number of devices is honest but their events
- *     and rates single people out, so the floored helpers return only the device
- *     count and a below_floor flag, and withhold events and statistics.
+ *   - Below the cohort floor only the device count and a below_floor flag are
+ *     returned. The floor is one device (maintainer ruling, 2026-10-14, named in
+ *     the routed Guardian/DEX row): a figure is published whenever at least one
+ *     device contributed, so below_floor marks an empty cohort, nothing else.
  *
  * Consumer duties (this header does not enforce them; a surface must):
- *   - The floor is per cohort. Floor every cohort a surface shows, complements
- *     and nested or overlapping cohorts included. Flooring each shown cohort is
- *     not enough: where one cohort contains others (a total and its parts, a
- *     fleet and a group), the remainder (the total minus the parts shown) is a
- *     cohort too, and a surface must not show a total with parts whose remainder
- *     holds 1 to kDexCohortFloor - 1 devices; withhold or merge a part into the
- *     remainder. The floor applies per cohort AND per time point (every point of
- *     a trend is floored on its own). `devices` is the number of distinct
- *     devices that contributed THE events and exposure passed alongside it,
- *     counted in the same window: a count from another window or population
- *     passes the floor and misstates the cohort. dex_proportion, dex_rate and
- *     dex_rate_ratio are unfloored primitives; there is no floored ratio helper,
- *     so floor each rate-ratio arm by DEVICES before calling (the ratio's own
- *     guard is on exposure, and one device over ten days passes it).
+ *   - The floor is per cohort AND per time point (every point of a trend is
+ *     floored on its own). `devices` is the number of distinct devices that
+ *     contributed THE events and exposure passed alongside it, counted in the
+ *     same window: a count from another window or population misstates the
+ *     cohort. dex_proportion, dex_rate and dex_rate_ratio are unfloored
+ *     primitives; there is no floored ratio helper (the ratio's own guard is on
+ *     exposure, not devices).
  *   - `reliable` means "not flagged as small-count", never "precise":
  *     dex_rate(20, 1.0) is [12.2, 30.9]. A ratio with a zero-event denominator
  *     is always unreliable. Print the interval beside the flag, and send an
@@ -52,7 +57,7 @@
  *     two-decimal formatter such as the REST JObj::add(double) (a rate under
  *     0.005 prints as 0.00 there). A consumer that only uses the bounds need not
  *     gate on `reliable`.
- *   - 95 percent coverage assumes independent Poisson events (independent
+ *   - The stated coverage assumes independent Poisson events (independent
  *     trials for a proportion). Events clustered on one crash-looping device
  *     make the interval falsely narrow.
  *   - Cost, at -O2 on one thread: about 0.4 ms per rate at one million events
@@ -67,7 +72,9 @@
  *     result, inside the cap.
  *   - dex_rate has no minimum exposure: an exposure in the wrong unit yields a
  *     confident finite number. Only dex_rate_ratio guards, at
- *     kDexRateRatioMinExposure.
+ *     kDexRateRatioMinExposure by default (one exposure unit, derived from the
+ *     cohort floor); a zero or negative exposure is refused whatever the
+ *     minimum.
  *   - Counts are assumed to stay below 2^53; above it the int64-to-double
  *     conversion rounds and an interval can collapse to zero width.
  *
@@ -113,9 +120,20 @@ namespace yuzu::server {
 /// rule of three excepted).
 inline constexpr double kDexStatsConfidence = 0.95;
 
-/// Normal quantile for kDexStatsConfidence, pinned rather than computed (no
-/// inverse-normal code); the unit test locks the pair together.
+/// Normal quantile for kDexStatsConfidence, pinned rather than computed so the
+/// default level stays bit-identical; the unit test locks the pair together.
 inline constexpr double kDexStatsZ = 1.959963984540054;
+
+/// Closed range of the confidence level a caller may request (the score policy
+/// validates against it). Below 0.5 an interval is narrower than its own
+/// estimate's noise; above 0.999 the bisection quantile loses its meaning.
+inline constexpr double kDexStatsConfidenceMin = 0.5;
+inline constexpr double kDexStatsConfidenceMax = 0.999;
+
+/// Finite and inside [kDexStatsConfidenceMin, kDexStatsConfidenceMax] (false for NaN).
+[[nodiscard]] inline bool dex_stats_confidence_valid(double c) {
+    return c >= kDexStatsConfidenceMin && c <= kDexStatsConfidenceMax;
+}
 
 /// A rate or proportion on fewer numerator events than this is flagged
 /// unreliable (NCHS small-count convention). For a Poisson count the relative
@@ -123,7 +141,11 @@ inline constexpr double kDexStatsZ = 1.959963984540054;
 inline constexpr std::int64_t kDexStatsReliableMinEvents = 20;
 
 /// Both arms of a rate ratio need at least this much exposure (the caller's
-/// unit, device-days for the views) or no ratio is produced.
+/// unit, device-days for the views) or no ratio is produced. Derived from the
+/// cohort floor on purpose (one constant, no second threshold): one device-unit
+/// of exposure since the 2026-10-14 ruling. The guard protects the division
+/// (dex_rate_ratio refuses zero or negative exposure whatever the minimum); the
+/// exact conditional interval and `reliable` carry the uncertainty of a thin arm.
 inline constexpr double kDexRateRatioMinExposure = static_cast<double>(kDexCohortFloor);
 
 /// Largest event count dex_rate serves with the exact Poisson kernels. They need
@@ -336,38 +358,58 @@ struct Bounds {
     double upper;
 };
 
+/// Standard normal quantile for a two-sided level `c` (valid range only). The
+/// default level returns the pinned kDexStatsZ; any other solves
+/// Phi(z) = 1 - (1 - c) / 2 by bisection on Phi(z) = erfc(-z / sqrt(2)) / 2
+/// over [0, 40] (the same identity the unit test pins kDexStatsZ against),
+/// under the kBisections cap.
+inline double z_for_confidence(double c) {
+    if (c == kDexStatsConfidence)
+        return kDexStatsZ;
+    const double target = 1.0 - (1.0 - c) / 2.0;
+    double lo = 0.0;
+    double hi = 40.0;
+    for (int i = 0; i < kBisections; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        if (mid <= lo || mid >= hi)
+            break;
+        (0.5 * std::erfc(-mid / std::sqrt(2.0)) < target ? lo : hi) = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
 /// Exact (Garwood) Poisson bounds on the mean for k observed events. They equal
 /// chi2(alpha/2; 2k) / 2 and chi2(1 - alpha/2; 2k + 2) / 2.
-inline Bounds poisson_bounds_exact(double k) {
-    return {k == 0.0 ? 0.0 : gamma_quantile(k, kAlpha / 2.0),
-            gamma_quantile(k + 1.0, 1.0 - kAlpha / 2.0)};
+inline Bounds poisson_bounds_exact(double k, double alpha = kAlpha) {
+    return {k == 0.0 ? 0.0 : gamma_quantile(k, alpha / 2.0),
+            gamma_quantile(k + 1.0, 1.0 - alpha / 2.0)};
 }
 
 /// Wilson-Hilferty approximation of the same bounds: chi2_p(nu) ~
 /// nu * (1 - 2 / (9 nu) + z_p * sqrt(2 / (9 nu)))^3. Used only above
 /// kDexStatsExactMaxEvents, where it is within 1e-10 relative of the exact
 /// bounds (measured about 1.5e-11 at the switch).
-inline Bounds poisson_bounds_large(double k) {
+inline Bounds poisson_bounds_large(double k, double z = kDexStatsZ) {
     const auto chi2_half = [](double nu, double z) {
         const double t = 2.0 / (9.0 * nu);
         const double u = 1.0 - t + z * std::sqrt(t);
         return 0.5 * nu * u * u * u;
     };
-    return {chi2_half(2.0 * k, -kDexStatsZ), chi2_half(2.0 * k + 2.0, kDexStatsZ)};
+    return {chi2_half(2.0 * k, -z), chi2_half(2.0 * k + 2.0, z)};
 }
 
 /// Wilson score bounds for proportion p over n trials (p in [0, 1], n > 0).
-inline Bounds wilson_bounds(double p, double n) {
-    const double z2 = kDexStatsZ * kDexStatsZ;
+inline Bounds wilson_bounds(double p, double n, double z = kDexStatsZ) {
+    const double z2 = z * z;
     const double denom = 1.0 + z2 / n;
     const double centre = (p + z2 / (2.0 * n)) / denom;
-    const double half = kDexStatsZ / denom * std::sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n));
+    const double half = z / denom * std::sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n));
     return {(std::max)(0.0, centre - half), (std::min)(1.0, centre + half)};
 }
 
 } // namespace dex_stats_detail
 
-/// A point estimate with its 95 percent interval, shared by every statistic
+/// A point estimate with its two-sided interval, shared by every statistic
 /// here; see each function for what `estimate` and `reliable` mean.
 struct DexInterval {
     double estimate;
@@ -380,14 +422,17 @@ struct DexInterval {
 /// `reliable` is events >= kDexStatsReliableMinEvents, judged on the numerator
 /// the caller counts (crashes, say), never its complement. nullopt iff
 /// trials <= 0, events < 0 or events > trials. events == 0 gives lower exactly
-/// 0 and events == trials gives upper exactly 1.
-[[nodiscard]] inline std::optional<DexInterval> dex_proportion(std::int64_t events,
-                                                                 std::int64_t trials) {
-    if (trials <= 0 || events < 0 || events > trials)
+/// 0 and events == trials gives upper exactly 1. `confidence` is the two-sided
+/// level (default 95 percent); one outside [kDexStatsConfidenceMin,
+/// kDexStatsConfidenceMax] is invalid input and gives nullopt.
+[[nodiscard]] inline std::optional<DexInterval>
+dex_proportion(std::int64_t events, std::int64_t trials,
+               double confidence = kDexStatsConfidence) {
+    if (trials <= 0 || events < 0 || events > trials || !dex_stats_confidence_valid(confidence))
         return std::nullopt;
     const double n = static_cast<double>(trials);
     const double p = static_cast<double>(events) / n;
-    auto b = dex_stats_detail::wilson_bounds(p, n);
+    auto b = dex_stats_detail::wilson_bounds(p, n, dex_stats_detail::z_for_confidence(confidence));
     if (events == 0)
         b.lower = 0.0;
     if (events == trials)
@@ -420,14 +465,20 @@ struct DexInterval {
 /// exposure and `reliable` is events >= kDexStatsReliableMinEvents. There is no
 /// minimum exposure here (dex_rate_ratio has one). nullopt iff events < 0 or
 /// exposure is non-finite or <= 0, or the rate or a bound overflows a double
-/// (never infinity), or a kernel does not converge.
-[[nodiscard]] inline std::optional<DexInterval> dex_rate(std::int64_t events, double exposure) {
-    if (events < 0 || !std::isfinite(exposure) || exposure <= 0.0)
+/// (never infinity), or a kernel does not converge, or `confidence` (the
+/// two-sided level, default 95 percent) lies outside [kDexStatsConfidenceMin,
+/// kDexStatsConfidenceMax].
+[[nodiscard]] inline std::optional<DexInterval>
+dex_rate(std::int64_t events, double exposure, double confidence = kDexStatsConfidence) {
+    if (events < 0 || !std::isfinite(exposure) || exposure <= 0.0 ||
+        !dex_stats_confidence_valid(confidence))
         return std::nullopt;
     const double k = static_cast<double>(events);
+    const double alpha = 1.0 - confidence;
     const auto lam = events <= kDexStatsExactMaxEvents
-                         ? dex_stats_detail::poisson_bounds_exact(k)
-                         : dex_stats_detail::poisson_bounds_large(k);
+                         ? dex_stats_detail::poisson_bounds_exact(k, alpha)
+                         : dex_stats_detail::poisson_bounds_large(
+                               k, dex_stats_detail::z_for_confidence(confidence));
     const double rate = k / exposure;
     const double lower = lam.lower / exposure;
     const double upper = lam.upper / exposure;
@@ -448,16 +499,20 @@ struct DexInterval {
 /// representable. events_b == 0 with events_a > 0 gives ratio and upper of
 /// +infinity (the data are valid; the lower bound is finite). A reliable ==
 /// false ratio is printed as indicative, never hidden. The exposure guard is on
-/// exposure, not devices, and there is no floored ratio helper: a surface
-/// applies the device floor to each arm before calling.
+/// exposure, not devices, and there is no floored ratio helper. `min_exposure`
+/// overrides the default guard (the fleet app-perf per-version join passes 1.0
+/// explicitly, equal to the default since the 2026-10-14 ruling); an exposure
+/// that is zero or negative is refused whatever the minimum, so a lowered guard
+/// never divides by zero.
 [[nodiscard]] inline std::optional<DexInterval>
-dex_rate_ratio(std::int64_t events_a, double exposure_a, std::int64_t events_b, double exposure_b) {
+dex_rate_ratio(std::int64_t events_a, double exposure_a, std::int64_t events_b, double exposure_b,
+               double min_exposure = kDexRateRatioMinExposure) {
     constexpr double kInf = std::numeric_limits<double>::infinity();
     if (events_a < 0 || events_b < 0 || events_a > kDexRateRatioMaxEvents ||
         events_b > kDexRateRatioMaxEvents)
         return std::nullopt;
-    if (!std::isfinite(exposure_a) || !std::isfinite(exposure_b) ||
-        exposure_a < kDexRateRatioMinExposure || exposure_b < kDexRateRatioMinExposure)
+    if (!std::isfinite(exposure_a) || !std::isfinite(exposure_b) || exposure_a < min_exposure ||
+        exposure_b < min_exposure || exposure_a <= 0.0 || exposure_b <= 0.0)
         return std::nullopt;
     if (events_a == 0 && events_b == 0)
         return std::nullopt;
@@ -482,8 +537,8 @@ dex_rate_ratio(std::int64_t events_a, double exposure_a, std::int64_t events_b, 
                            events_b >= kDexStatsReliableMinEvents};
 }
 
-/// A statistic withheld below the cohort floor. Only the device count is carried:
-/// events are the behaviour the floor withholds. `below_floor` says why `stats`
+/// A statistic withheld below the cohort floor (one device: an empty cohort).
+/// Only the device count is carried. `below_floor` says why `stats`
 /// is absent; `stats` absent with `below_floor` false means invalid input or an
 /// unrepresentable result, which a consumer counts as a computation failure.
 /// The floor is checked before the inputs: an invalid pair below the floor, and
@@ -500,9 +555,8 @@ struct DexFloored {
 
 /// The floor is on the DEVICE population (the cohort floor constant of the
 /// per-version trend reads), not on exposure: below kDexCohortFloor devices
-/// the events and the proportion single people out, so only the device count and
-/// below_floor are returned. A negative device count is invalid input, not a
-/// small cohort: below_floor is false.
+/// only the device count and below_floor are returned. A negative device count
+/// is invalid input, not a small cohort: below_floor is false.
 [[nodiscard]] inline DexFloored dex_floored_proportion(std::int64_t events,
                                                        std::int64_t devices) {
     return {devices, devices >= 0 && devices < kDexCohortFloor,

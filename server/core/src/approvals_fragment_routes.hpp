@@ -40,7 +40,17 @@
 /// NEVER rendered as "No approval requests.". Any other perm_fn status (401, 503)
 /// passes through exactly as the gate wrote it.
 ///
-/// AUDIT: preserved verbatim — this route is a pure read, never audited.
+/// READ TIER (#4654): each row is FULL or REDUCED (`approval_read_tier.hpp`), decided per row
+/// from the submitter match and ONE request-level `Approval:Approve` answer resolved through
+/// `deps.tier_fn` after the store read. An unwired or unavailable `tier_fn` renders the
+/// `data-degraded="tier"` note (distinct from the store's `"store"`) and no rows (never a reduced list on an unknown answer). A reduced row
+/// hides the four withheld fields everywhere (cells and `data-*`), shows the confined
+/// placeholder where the scope would be, carries `data-redacted="1"`, and offers no decision
+/// controls (the reader cannot see what would be decided). The tier is NOT `can_decide`: that
+/// stays the render hint for the buttons.
+///
+/// AUDIT: preserved verbatim: this route is a pure read, never audited. The tier probe writes
+/// no row either (owner ruling R7: the fragments write no read row).
 ///
 /// STORE-UNAVAILABLE (preserved verbatim): a null `deps.approval_manager`
 /// degrades to the same "Not available" HTML the equivalent null-check
@@ -50,6 +60,8 @@
 /// code's own fragment-vs-JSON convention, same as
 /// `instruction_fragment_routes.cpp`'s analogous split from
 /// `instruction_routes.cpp`).
+
+#include "approval_read_tier.hpp" // ApprovalTierFn (#4654)
 
 #include <yuzu/server/auth.hpp>
 
@@ -76,8 +88,23 @@ struct Deps {
     using PermFn = std::function<bool(const httplib::Request&, httplib::Response&,
                                        const std::string&, const std::string&)>;
 
+    /// Side-effect-free permission probe for RENDERING decisions only (never a gate): bound in
+    /// server.cpp to `perm_fn` with a throwaway Response, so the denial's response body is
+    /// discarded (the gate still writes one `auth.permission_required` audit row per probe
+    /// for a caller without the grant). The fragment keeps gating on `perm_fn`; the probe
+    /// only decides whether to RENDER a decision control. Unwired = cannot decide: no
+    /// control is rendered (the server still refuses the POST).
+    using ProbePermFn = std::function<bool(const httplib::Request&, const std::string&,
+                                           const std::string&)>;
+
     AuthFn auth_fn;
     PermFn perm_fn;
+    ProbePermFn probe_perm_fn;
+    /// The request-level `Approval:Approve` answer for the READ TIER (#4654), the SAME closure
+    /// the JSON surfaces use (`approval_tier_fn` in server.cpp; it writes no audit row). An
+    /// EMPTY closure is an outage, never a silent full or reduced list: the fragment renders
+    /// the degraded note and no rows.
+    ApprovalTierFn tier_fn;
     /// `ServerImpl::approval_manager_`. Null -> the fragment renders "Not
     /// available" without touching it. No `is_open()` check — matches the
     /// original inline code exactly (unlike `approval_routes.cpp`'s JSON

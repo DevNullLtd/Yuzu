@@ -146,17 +146,6 @@ std::optional<std::string> win_machine_env_var(std::string_view name) {
     return yuzu::win::from_wide(buf.c_str(), static_cast<int>(len2));
 }
 
-std::string_view hive_status_token(yuzu::win::HiveAccessStatus st) {
-    switch (st) {
-    case yuzu::win::HiveAccessStatus::ok:                return "ok";
-    case yuzu::win::HiveAccessStatus::not_found:         return "not_found";
-    case yuzu::win::HiveAccessStatus::privilege_missing: return "privilege_missing";
-    case yuzu::win::HiveAccessStatus::mount_failed:      return "mount_failed";
-    case yuzu::win::HiveAccessStatus::file_refused:      return "file_refused";
-    }
-    return "not_found";
-}
-
 /// True when `status` (an LSTATUS from RegOpenKeyExW) reflects a
 /// genuinely-absent key -- several of this leg's keys are legitimately
 /// absent on a given host (RunOnceEx unused, no per-app IFEO override
@@ -1207,9 +1196,15 @@ int collect_windows(yuzu::CommandContext& ctx, std::string_view filter) {
             for (SourceOutcome* o : {&run_hku, &runonce_hku, &startup_approved,
                                      &startup_folder_user})
                 note_constraint(*o, "profile_list_unreadable");
+        } else if (const auto hku = yuzu::win::enumerate_hku_subkeys_checked();
+                   !hku.error.empty()) {
+            // A failed or unstable HKEY_USERS listing is not "no hives loaded": the same
+            // constraint as an unreadable ProfileList, never a per-user pass on a guess.
+            for (SourceOutcome* o : {&run_hku, &runonce_hku, &startup_approved,
+                                     &startup_folder_user})
+                note_constraint(*o, "hku_list_incomplete");
         } else {
-            const auto hku_subkeys = yuzu::win::enumerate_hku_subkeys();
-            const auto profiles = yuzu::profiles::build_profile_list(records, hku_subkeys);
+            const auto profiles = yuzu::profiles::build_profile_list(records, hku.names);
 
             for (const auto& profile : profiles) {
                 const std::string_view user =
@@ -1321,12 +1316,13 @@ int collect_windows(yuzu::CommandContext& ctx, std::string_view filter) {
                     &report);
 
                 for (const auto& line : yuzu::profiles::render_hive_access_lines(
-                         status, report.unload_failed, report.mount_name, profile.sid))
+                         status, report.unload_failed, report.mount_name, profile.sid,
+                         report.refusal))
                     ctx.write_output(line); // unload_failed warnings surfaced, never dropped
 
                 if (status != yuzu::win::HiveAccessStatus::ok) {
                     const std::string token =
-                        profile.sid + ":" + std::string{hive_status_token(status)};
+                        profile.sid + ":" + yuzu::profiles::hive_access_token(status, report.refusal);
                     if (want(filter, SourceId::win_run_hku)) note_constraint(run_hku, token);
                     if (want(filter, SourceId::win_runonce_hku))
                         note_constraint(runonce_hku, token);

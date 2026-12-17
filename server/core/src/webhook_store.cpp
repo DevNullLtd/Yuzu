@@ -1,5 +1,11 @@
 #include "webhook_store.hpp"
 
+#include "delivery_pool_metrics.hpp"
+
+#include "outbound_destination_guard.hpp"
+#include "outbound_http_client.hpp"
+#include "outbound_url_policy.hpp"
+
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
@@ -305,6 +311,12 @@ bool WebhookStore::quiesce(std::chrono::milliseconds timeout) {
     return delivery_pool_.quiesce(timeout);
 }
 
+std::size_t WebhookStore::delivery_pool_pending() const { return delivery_pool_.pending(); }
+
+std::size_t WebhookStore::delivery_pool_capacity() const noexcept {
+    return delivery_pool_.capacity();
+}
+
 // ── CRUD ────────────────────────────────────────────────────────────────────
 
 std::expected<int64_t, WebhookWriteError>
@@ -312,8 +324,22 @@ WebhookStore::create_webhook(const std::string& url, const std::string& event_ty
                              const std::string& secret, bool enabled) {
     // Validate URL scheme — only http:// and https:// are allowed.
     if (!url.starts_with("http://") && !url.starts_with("https://")) {
-        spdlog::warn("WebhookStore: rejected webhook with invalid URL scheme: {}", url);
+        spdlog::warn("WebhookStore: rejected webhook with invalid URL scheme");
         return std::unexpected(WebhookWriteError::invalid_url);
+    }
+    // URL and event types reach the audit detail and the analytics stream
+    // verbatim: refuse embedded userinfo (a bearer secret) and control bytes
+    // (audit-row line splitting). The URL is never logged on this path.
+    if (url_has_userinfo(url) || url_has_control_bytes(url) || url_has_control_bytes(event_types)) {
+        spdlog::warn("WebhookStore: rejected webhook with userinfo or control bytes in url/event_types");
+        return std::unexpected(WebhookWriteError::invalid_url);
+    }
+    // A LITERAL link-local / metadata / unspecified / multicast / reserved destination is refused
+    // here (#4816); names are vetted at delivery (outbound_destination_guard.hpp).
+    if (url_literal_destination_refused(url)) {
+        spdlog::warn("WebhookStore: rejected webhook whose url host is a link-local, metadata, "
+                     "unspecified, multicast or reserved address (or a numeric spelling of one)");
+        return std::unexpected(WebhookWriteError::destination_refused);
     }
     if (!open_)
         return std::unexpected(WebhookWriteError::store_unavailable);
@@ -350,7 +376,7 @@ WebhookStore::create_webhook(const std::string& url, const std::string& event_ty
         if (!enc.has_value()) {
             // Encrypt failure aborts here — never write plaintext, never
             // write anything at all (ADR-0010 encrypt-failure semantics).
-            spdlog::error("WebhookStore::create_webhook: secret encrypt failed for {}", url);
+            spdlog::error("WebhookStore::create_webhook: secret encrypt failed for {}", url_log_host(url));
             return std::unexpected(WebhookWriteError::db_error);
         }
         encrypted = std::move(*enc);
@@ -377,8 +403,8 @@ WebhookStore::create_webhook(const std::string& url, const std::string& event_ty
         "RETURNING id",
         params);
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0) {
-        spdlog::error("WebhookStore::create_webhook: insert failed for {}: {}", url,
-                      PQerrorMessage(lease.get()));
+        spdlog::error("WebhookStore::create_webhook: insert failed for {}: {}", url_log_host(url),
+                      first_line(PQerrorMessage(lease.get())));
         return std::unexpected(WebhookWriteError::db_error);
     }
     return id;
@@ -427,12 +453,19 @@ std::optional<std::vector<Webhook>> WebhookStore::list(int limit, int offset) co
     return out;
 }
 
-std::optional<Webhook> WebhookStore::get(int64_t id) const {
-    if (!open_)
+std::optional<Webhook> WebhookStore::get(int64_t id, bool* store_ok) const {
+    if (store_ok)
+        *store_ok = true;
+    if (!open_) {
+        if (store_ok)
+            *store_ok = false;
         return std::nullopt;
+    }
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease) {
         spdlog::debug("WebhookStore::get: no connection in time ({})", pool_.last_error());
+        if (store_ok)
+            *store_ok = false;
         return std::nullopt;
     }
     // Never selects `secret` — same rule as list().
@@ -442,8 +475,11 @@ std::optional<Webhook> WebhookStore::get(int64_t id) const {
         "FROM webhook_store.webhooks WHERE id=$1::bigint",
         std::vector<std::string>{std::to_string(id)});
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0) {
-        if (res.status() != PGRES_TUPLES_OK)
+        if (res.status() != PGRES_TUPLES_OK) {
             spdlog::debug("WebhookStore::get: query failed: {}", PQerrorMessage(lease.get()));
+            if (store_ok)
+                *store_ok = false;
+        }
         return std::nullopt;
     }
     Webhook w;
@@ -477,9 +513,14 @@ std::expected<bool, WebhookWriteError> WebhookStore::delete_webhook(int64_t id) 
 }
 
 std::vector<WebhookDelivery> WebhookStore::get_deliveries(int64_t webhook_id, int limit) const {
+    return get_deliveries_checked(webhook_id, limit).value_or(std::vector<WebhookDelivery>{});
+}
+
+std::optional<std::vector<WebhookDelivery>>
+WebhookStore::get_deliveries_checked(int64_t webhook_id, int limit) const {
     std::vector<WebhookDelivery> results;
     if (!open_)
-        return results;
+        return std::nullopt;
     if (limit <= 0)
         limit = 50;
     limit = std::min(limit, kListRowCap);
@@ -488,7 +529,7 @@ std::vector<WebhookDelivery> WebhookStore::get_deliveries(int64_t webhook_id, in
     if (!lease) {
         spdlog::debug("WebhookStore::get_deliveries: no connection in time ({})",
                       pool_.last_error());
-        return results;
+        return std::nullopt;
     }
     pg::PgResult res = pg::exec_params(
         lease.get(),
@@ -498,7 +539,7 @@ std::vector<WebhookDelivery> WebhookStore::get_deliveries(int64_t webhook_id, in
         std::vector<std::string>{std::to_string(webhook_id), std::to_string(limit)});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::debug("WebhookStore::get_deliveries: query failed: {}", PQerrorMessage(lease.get()));
-        return results;
+        return std::nullopt;
     }
 
     const int rows = PQntuples(res.get());
@@ -558,6 +599,29 @@ void WebhookStore::deliver_single(const WebhookDeliveryTarget& wh, const std::st
     int status_code = 0;
     std::string error;
 
+    // Vet the destination BEFORE the secret is decrypted or any socket opened (#4816). A name is
+    // resolved ONCE here (through the delivery resolver pool) and the connects below go only to
+    // addresses that were judged; an address in the never-allowed tier (link-local/metadata,
+    // unspecified, multicast, reserved), an unresolvable name and a busy resolver all decline the
+    // delivery, record why, and are counted under `refused_total{cause}` (NOT delivery_failed_total).
+    const VettedDestination vetted = vet_delivery_destination(
+        wh.url, DestinationPolicy::legacy_delivery(), std::chrono::seconds(3), lookup_for_test_);
+    if (vetted.verdict != DestinationVerdict::Allow) {
+        const char* cause = destination_cause(vetted.verdict);
+        if (metrics_)
+            metrics_->counter("yuzu_server_webhook_delivery_refused_total", {{"cause", cause}})
+                .increment();
+        if (refusal_throttle_.admit(wh.id)) {
+            spdlog::warn("WebhookStore: delivery to {} (webhook {}) declined - {}{}{}",
+                         url_log_host(wh.url), wh.id, cause,
+                         *vetted.refused_class != '\0' ? ": " : "", vetted.refused_class);
+            if (refused_sink_)
+                refused_sink_(wh.id, cause, vetted.refused_class, url_audit_detail(wh.url));
+        }
+        record_delivery(wh.id, event_type, payload_json, 0, cause);
+        return;
+    }
+
     // Decrypt-on-use, right here, before ANY network work, and reduce to the
     // HMAC hex digest immediately below — the raw secret exists in memory
     // only for the hmac_sha256 call itself, never across the connect/write/
@@ -571,9 +635,9 @@ void WebhookStore::deliver_single(const WebhookDeliveryTarget& wh, const std::st
         auto dec = secret_codec_.decrypt(
             pg::SecretCodec::SecretId{"webhook_store", "webhooks", "secret", pk}, wh.secret_blob);
         if (!dec.has_value()) {
-            spdlog::warn("WebhookStore: delivery to {} skipped - signing secret unavailable "
-                         "({})",
-                         wh.url, pg::SecretCodec::to_external_error());
+            spdlog::warn("WebhookStore: delivery to {} (webhook {}) skipped - signing secret "
+                         "unavailable ({})",
+                         url_log_host(wh.url), wh.id, pg::SecretCodec::to_external_error());
             if (metrics_)
                 metrics_->counter("yuzu_server_webhook_delivery_secret_unavailable_total")
                     .increment();
@@ -599,30 +663,8 @@ void WebhookStore::deliver_single(const WebhookDeliveryTarget& wh, const std::st
 
     try {
         // Parse the URL to extract scheme, host, port, path
-        std::string url = wh.url;
-        std::string scheme = "http";
-        std::string host_port;
-        std::string path = "/";
-
-        if (url.starts_with("https://")) {
-            scheme = "https";
-            url = url.substr(8);
-        } else if (url.starts_with("http://")) {
-            url = url.substr(7);
-        }
-
-        auto path_pos = url.find('/');
-        if (path_pos != std::string::npos) {
-            host_port = url.substr(0, path_pos);
-            path = url.substr(path_pos);
-        } else {
-            host_port = url;
-        }
-
-        httplib::Client cli(scheme + "://" + host_port);
-        cli.set_connection_timeout(5);
-        cli.set_read_timeout(10);
-        cli.set_write_timeout(10);
+        // One parser for validation and delivery (outbound_url_policy.hpp).
+        const auto [scheme, host_port, path] = url_delivery_parts(wh.url);
 
         httplib::Headers headers;
         headers.emplace("Content-Type", "application/json");
@@ -632,16 +674,56 @@ void WebhookStore::deliver_single(const WebhookDeliveryTarget& wh, const std::st
             headers.emplace("X-Yuzu-Signature", "sha256=" + *signature);
         }
 
-        auto result = cli.Post(path, headers, payload_json, "application/json");
-        if (result) {
-            status_code = result->status;
+        // A resolved name keeps its dual-stack fallback: each vetted address (IPv4 first) is tried
+        // in turn, every one of them judged above. A literal host has nothing to pin.
+        std::vector<std::string> targets =
+            vetted.pinned_ips.empty() ? std::vector<std::string>{std::string{}} : vetted.pinned_ips;
+        if (targets.size() > kMaxDeliveryConnectAddresses) { // PERF-1: bounded fallback
+            spdlog::warn("WebhookStore: {} vetted addresses for {}, trying the first {} only",
+                         targets.size(), url_log_host(wh.url), kMaxDeliveryConnectAddresses);
+            if (metrics_)
+                metrics_->counter("yuzu_server_delivery_connect_addresses_truncated_total").increment();
+            targets.resize(kMaxDeliveryConnectAddresses);
+        }
+        StatusOnlyOutcome outcome;
+        for (const auto& ip : targets) {
+            httplib::Client cli(scheme + "://" + host_port);
+            harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
+            if (!ip.empty())
+                cli.set_hostname_addr_map({{vetted.host, ip}});
+            cli.set_connection_timeout(5);
+            cli.set_read_timeout(10);
+            cli.set_write_timeout(10);
+            outcome = post_status_only(cli, path, headers, payload_json, "application/json");
+            if (outcome.error == httplib::Error::Success)
+                break;
+            // Move to the next vetted address ONLY when no connection was made (the connect failed or
+            // the CONNECT timed out: nothing was sent): once the POST may have reached the receiver
+            // (a read or write error or timeout) a second POST to another address would deliver the
+            // event twice.
+            if (outcome.error != httplib::Error::Connection &&
+                outcome.error != httplib::Error::ConnectionTimeout)
+                break;
+        }
+        if (outcome.status != 0) {
+            // The status came from the response head; an answer body over the cap is discarded and
+            // does not turn an accepted delivery into a failed one.
+            status_code = outcome.status;
+            if (outcome.body_discarded)
+                spdlog::warn("WebhookStore: delivery to {} (webhook {}): status {} received, response "
+                             "body discarded (over the {} byte cap, or the read failed): {}",
+                             url_log_host(wh.url), wh.id, outcome.status,
+                             static_cast<std::size_t>(OutboundBodyCap::StatusOnly),
+                             httplib::to_string(outcome.error));
         } else {
             error = "connection_failed";
-            spdlog::warn("WebhookStore: delivery to {} failed: connection error", wh.url);
+            spdlog::warn("WebhookStore: delivery to {} (webhook {}) failed: {}",
+                         url_log_host(wh.url), wh.id, httplib::to_string(outcome.error));
         }
     } catch (const std::exception& ex) {
         error = ex.what();
-        spdlog::warn("WebhookStore: delivery to {} failed: {}", wh.url, error);
+        spdlog::warn("WebhookStore: delivery to {} (webhook {}) failed: {}", url_log_host(wh.url),
+                     wh.id, error);
     }
     // `signature` is a hex digest, not secret material — nothing left to
     // wipe here. The SecureBuffer itself was already destroyed (and wiped)
@@ -712,14 +794,15 @@ void WebhookStore::fire_event(const std::string& event_type, const std::string& 
     // plaintext, so this closure never holds a decrypted secret while
     // queued.
     for (const auto& wh : matching) {
-        const bool queued = delivery_pool_.submit(
+        const auto queued = delivery_pool_.try_submit(
             [this, wh, event_type, payload_json]() { deliver_single(wh, event_type, payload_json); });
-        if (!queued) {
-            spdlog::warn("WebhookStore: dropped delivery to {} - worker pool queue full or "
-                         "server shutting down",
-                         wh.url);
+        if (queued != StoreWorkerPool::SubmitResult::kQueued) {
+            const char* reason = StoreWorkerPool::drop_reason(queued);
+            spdlog::warn("WebhookStore: dropped delivery to {} (webhook {}) - the delivery worker "
+                         "pool refused it ({})",
+                         url_log_host(wh.url), wh.id, reason);
             if (metrics_)
-                metrics_->counter("yuzu_server_webhook_delivery_dropped_total").increment();
+                metrics_->counter(kWebhookDeliveryDroppedMetric, {{"reason", reason}}).increment();
         }
     }
 }

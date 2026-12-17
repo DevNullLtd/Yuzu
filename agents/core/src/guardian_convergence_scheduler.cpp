@@ -155,8 +155,19 @@ void ConvergenceScheduler::sweep_lane(SparkType type) {
 }
 
 void ConvergenceScheduler::sweep_pending_initial() {
-    for (const std::string& key : rt_.keys_with_pending_initial())
-        rt_.evaluate_key(key, EvalReason::Convergence);
+    // #5718: the worklist is the keys owing a first verdict followed by the keys owed a forced
+    // verdict that are not already in it, so a key that is both is evaluated once per sweep (one
+    // pass serves both). A rejected forced pass defers its bit and the key leaves the forced
+    // list, so a full outbox costs one read per request, not one per sweep.
+    std::vector<std::string> keys = rt_.keys_with_pending_initial();
+    for (std::string& key : rt_.keys_with_forced_verdict())
+        if (std::ranges::find(keys, key) == keys.end())
+            keys.push_back(std::move(key));
+    // Each key has its OWN firewall: one key whose pass throws (a bad_alloc in the eval or the
+    // entry build) is counted in sweep_exceptions_ and skipped for this sweep, so the keys
+    // behind it are still served rather than abandoned every ~5 s behind a poisoned head.
+    for (const std::string& key : keys)
+        firewalled_sweep([this, &key] { rt_.evaluate_key(key, EvalReason::Convergence); });
 }
 
 void ConvergenceScheduler::revalidate_subscriptions() { rt_.revalidate_subscriptions(); }

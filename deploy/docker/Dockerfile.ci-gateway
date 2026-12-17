@@ -11,7 +11,7 @@
 #       runs-on: ubuntu-24.04
 #       container: ghcr.io/devnullltd/yuzu-ci-gateway:latest
 
-FROM erlang:28@sha256:1cefc2727a3a04664fd41019d9f40b4412e04b29d1944fc92229eea745a12302
+FROM erlang:28@sha256:607ab95511779861c1ff5a042c7948bce70cfdb9010d6667d8bd974d05d31221
 
 ARG REBAR3_VERSION=3.24.0
 
@@ -45,8 +45,6 @@ RUN curl -fsSL "https://github.com/erlang/rebar3/releases/download/${REBAR3_VERS
 # Copy gateway source and compile deps so CI only compiles app code
 COPY gateway/rebar.config gateway/rebar.lock /tmp/gateway/
 COPY gateway/apps/yuzu_gw/src/yuzu_gw.app.src /tmp/gateway/apps/yuzu_gw/src/
-# Vendored+patched grpcbox (PKI PR5c) — pre-bake the checkout, not stock grpcbox.
-COPY gateway/_checkouts /tmp/gateway/_checkouts/
 RUN cd /tmp/gateway \
     && rebar3 compile --deps_only 2>/dev/null || true \
     && mkdir -p /opt/rebar3_deps \

@@ -2,16 +2,22 @@
  * test_web_utils.cpp — Unit tests for server web utility functions
  *
  * Covers: base64_decode, html_escape, url_decode, extract_form_value,
- *         form_value_supplied, extract_plugin
+ *         form_value_supplied, plural_word / plural_count, html_escape_marked
  */
 
 #include "mcp_jsonrpc.hpp"
+#include "plural.hpp"
 #include "web_utils.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <string>
+#include <vector>
 
 using namespace yuzu::server;
 
@@ -433,6 +439,72 @@ TEST_CASE("origin_is_same_site: `Origin: null` is never admitted", "[web_utils][
     CHECK_FALSE(origin_is_same_site("yuzu-server:8080", "null", "", {}));
 }
 
+TEST_CASE("origin_is_same_site: a raw `null` allowlist entry is still refused", "[web_utils][csrf]") {
+    // The gate must not depend on `normalise_trusted_origins` having dropped the entry.
+    const std::vector<std::string> raw{"null"};
+    CHECK_FALSE(origin_is_same_site("yuzu-server:8080", "null", "", raw));
+    CHECK_FALSE(origin_is_same_site("yuzu-server:8080", "NULL", "", raw));
+    CHECK_FALSE(origin_is_same_site("yuzu-server:8080", "", "null", raw));
+    CHECK_FALSE(origin_is_same_site("yuzu-server:8080", "null", "", raw, /*listener_is_tls=*/true));
+}
+
+TEST_CASE("origin_is_same_site: a TLS listener requires an https source", "[web_utils][csrf]") {
+    constexpr bool tls = true;
+    const std::vector<std::string> none;
+    CHECK(origin_is_same_site("h", "https://h", "", none, tls));
+    CHECK(origin_is_same_site("h:443", "https://h", "", none, tls));
+    CHECK(origin_is_same_site("h", "https://h:443", "", none, tls));
+    CHECK(origin_is_same_site("h:8443", "https://h:8443", "", none, tls));
+    CHECK(origin_is_same_site("h", "HTTPS://h", "", none, tls)); // case-insensitive scheme
+    CHECK(origin_is_same_site("h:443", "", "https://h/page", none, tls));
+    // The loose compare would admit all of these; a TLS listener does not.
+    CHECK_FALSE(origin_is_same_site("h:443", "http://h", "", none, tls));
+    CHECK_FALSE(origin_is_same_site("h", "http://h", "", none, tls));
+    CHECK_FALSE(origin_is_same_site("h:443", "https://h:80", "", none, tls));
+    CHECK_FALSE(origin_is_same_site("h:8443", "http://h:8443", "", none, tls));
+    CHECK_FALSE(origin_is_same_site("h:443", "", "http://h/page", none, tls));
+    CHECK_FALSE(origin_is_same_site("h", "h", "", none, tls)); // no scheme at all
+    CHECK_FALSE(origin_is_same_site("h", "ftp://h", "", none, tls));
+    // No headers is still the non-browser case; userinfo still fails closed.
+    CHECK(origin_is_same_site("h", "", "", none, tls));
+    CHECK_FALSE(origin_is_same_site("h", "https://u@h", "", none, tls));
+    // A malformed authority with two port-like suffixes is never same-host.
+    CHECK_FALSE(origin_is_same_site("h:80:443", "https://h:80", "", none, tls));
+    CHECK_FALSE(origin_is_same_site("h:443", "https://h:80:443", "", none, tls));
+    CHECK(origin_is_same_site("[::1]:443", "https://[::1]", "", none, tls));
+    CHECK(origin_is_same_site("[::1]:8443", "https://[::1]:8443", "", none, tls));
+    CHECK_FALSE(origin_is_same_site("[::1]:80:443", "https://[::1]:80", "", none, tls));
+    // The legacy default is unchanged.
+    CHECK(origin_is_same_site("h:443", "http://h", "", none));
+}
+
+TEST_CASE("origin_is_same_site: a TLS listener still admits scheme-qualified trusted entries",
+          "[web_utils][csrf]") {
+    const auto trusted =
+        normalise_trusted_origins(std::vector<std::string>{"https://console.example"});
+    CHECK(origin_is_same_site("proxy:8443", "https://console.example", "", trusted, true));
+    CHECK_FALSE(origin_is_same_site("proxy:8443", "http://console.example", "", trusted, true));
+}
+
+TEST_CASE("origin_is_same_site: a declared https entry pins the scheme on a plain listener",
+          "[web_utils][csrf]") {
+    const auto pin = normalise_trusted_origins(std::vector<std::string>{"https://h"});
+    // Legacy loose behaviour without a declaration.
+    CHECK(origin_is_same_site("h", "http://h", "", {}));
+    // With the declaration, plain http for that host is refused; https is admitted.
+    CHECK_FALSE(origin_is_same_site("h", "http://h", "", pin));
+    CHECK_FALSE(origin_is_same_site("h:443", "http://h", "", pin));
+    CHECK_FALSE(origin_is_same_site("h", "", "http://h/page", pin));
+    CHECK(origin_is_same_site("h", "https://h", "", pin));
+    // Unrelated host unaffected.
+    CHECK(origin_is_same_site("other", "http://other", "", pin));
+    // A port-qualified entry pins that port only.
+    const auto pin_port = normalise_trusted_origins(std::vector<std::string>{"https://h:8443"});
+    CHECK_FALSE(origin_is_same_site("h:8443", "http://h:8443", "", pin_port));
+    CHECK(origin_is_same_site("h:9090", "http://h:9090", "", pin_port));
+    CHECK(origin_is_same_site("h", "http://h", "", pin_port));
+}
+
 TEST_CASE("origin_is_same_site: allowlist admits a proxied Origin", "[web_utils][csrf]") {
     // The #2537 shape: proxy rewrote Host, so Host and Origin legitimately differ.
     const auto trusted = normalise_trusted_origins(
@@ -611,36 +683,6 @@ TEST_CASE("form_value_supplied: the real key after a decoy suffix key IS a match
     CHECK(form_value_supplied("myscope=x&scope=", "scope"));
 }
 
-// ── extract_plugin ──────────────────────────────────────────────────────────
-
-TEST_CASE("extract_plugin: standard command_id with timestamp", "[web_utils][plugin]") {
-    REQUIRE(extract_plugin("chargen-12345") == "chargen");
-    REQUIRE(extract_plugin("netstat-98765") == "netstat");
-    REQUIRE(extract_plugin("hardware-1234567890") == "hardware");
-}
-
-TEST_CASE("extract_plugin: no dash returns whole string", "[web_utils][plugin]") {
-    REQUIRE(extract_plugin("chargen") == "chargen");
-    REQUIRE(extract_plugin("netstat") == "netstat");
-}
-
-TEST_CASE("extract_plugin: empty string", "[web_utils][plugin]") {
-    REQUIRE(extract_plugin("") == "");
-}
-
-TEST_CASE("extract_plugin: multiple dashes uses first", "[web_utils][plugin]") {
-    REQUIRE(extract_plugin("my-plugin-12345") == "my");
-}
-
-TEST_CASE("extract_plugin: dash at start", "[web_utils][plugin]") {
-    REQUIRE(extract_plugin("-12345") == "");
-}
-
-TEST_CASE("extract_plugin: underscore plugin name", "[web_utils][plugin]") {
-    REQUIRE(extract_plugin("vuln_scan-12345") == "vuln_scan");
-    REQUIRE(extract_plugin("script_exec-12345") == "script_exec");
-}
-
 // ── Time formatters ─────────────────────────────────────────────────────────
 //
 // format_iso_utc and format_relative_time anchor the executions surface; the
@@ -659,6 +701,21 @@ TEST_CASE("format_iso_utc: epoch 0 sentinel vs known UTC moment",
     REQUIRE(format_iso_utc(1735689600) == "2025-01-01T00:00:00Z");
     // 2026-04-29T12:34:56Z — middle-of-day UTC moment, well-formed leap-year-aware.
     REQUIRE(format_iso_utc(1777466096) == "2026-04-29T12:34:56Z");
+}
+
+TEST_CASE("format_iso_utc: a value past year 9999 or beyond the platform range is the sentinel",
+          "[web_utils][time]") {
+    REQUIRE(format_iso_utc(INT64_MAX) == "—");
+    REQUIRE(format_iso_utc(INT64_MIN) == "—");
+    REQUIRE(format_iso_utc(12345678901234567LL) == "—"); // 17 digits
+#ifdef _WIN32
+    // MSVC's gmtime_s fails past year 3000 (32535215999), so 3001-9999 is the sentinel there.
+    REQUIRE(format_iso_utc(32535215999LL) == "3000-12-31T23:59:59Z");
+    REQUIRE(format_iso_utc(253402300799LL) == "—");
+#else
+    REQUIRE(format_iso_utc(253402300799LL) == "9999-12-31T23:59:59Z");
+#endif
+    REQUIRE(format_iso_utc(253402300800LL) == "—");
 }
 
 TEST_CASE("format_iso_utc: format is fixed-width", "[web_utils][time]") {
@@ -769,7 +826,7 @@ TEST_CASE("render_status_sparkbar: zero-count buckets emit no <rect>",
     // fallback tail; assert on the token name only.
     REQUIRE(svg.find("--mds-color-bg-success-emphasis") != std::string::npos);
     REQUIRE(svg.find("--mds-color-theme-indicator-error") == std::string::npos);
-    REQUIRE(svg.find("--mds-color-theme-indicator-stable") == std::string::npos);
+    REQUIRE(svg.find("--mds-color-theme-indicator-info") == std::string::npos);
     REQUIRE(svg.find("--mds-color-theme-text-tertiary") == std::string::npos);
 }
 
@@ -860,7 +917,7 @@ TEST_CASE("render_status_sparkbar: every fill has a two-arg var() fallback (UP-1
             != std::string::npos);
     REQUIRE(svg.find("var(--mds-color-theme-indicator-error,var(--red))")
             != std::string::npos);
-    REQUIRE(svg.find("var(--mds-color-theme-indicator-stable,var(--accent))")
+    REQUIRE(svg.find("var(--mds-color-theme-indicator-info,var(--info))")
             != std::string::npos);
     REQUIRE(svg.find("var(--mds-color-theme-text-tertiary,var(--muted))")
             != std::string::npos);
@@ -886,6 +943,21 @@ TEST_CASE("audit_token: neutralises k=v structural delimiters + control bytes",
     CHECK(audit_token(std::string("a\r\nb")) == "a__b");
     CHECK(audit_token(std::string("a\x7F" "b")) == "a_b");
     CHECK(audit_token(std::string("a\tb")) == "a_b");
+}
+
+TEST_CASE("flatten_audit_text: one line, trailing whitespace dropped, nothing else changed",
+          "[web_utils][audit]") {
+    CHECK(flatten_audit_text("") == "");
+    CHECK(flatten_audit_text("plain text") == "plain text");
+    // A libpq message: trailing newline, often a second CONTEXT line.
+    CHECK(flatten_audit_text("revoke did not persist: ERROR: boom\n") ==
+          "revoke did not persist: ERROR: boom");
+    CHECK(flatten_audit_text("ERROR: boom\nCONTEXT: PL/pgSQL function f()\n") ==
+          "ERROR: boom CONTEXT: PL/pgSQL function f()");
+    CHECK(flatten_audit_text("a\r\nb\r\n") == "a  b");
+    CHECK(flatten_audit_text("trailing \t \n") == "trailing");
+    // Delimiters are left alone: this is not the caller-value neutraliser.
+    CHECK(flatten_audit_text("k=v, x") == "k=v, x");
 }
 
 // ── mcp_body_exceeds_cap (#2437) ────────────────────────────────────────────
@@ -1155,10 +1227,26 @@ TEST_CASE("is_login_exempt_path: unrelated API paths are NOT exempt",
     // pre-routing chokepoint must resolve a session for it like every other
     // /api/v1/* route rather than skip straight to the handler.
     CHECK_FALSE(is_login_exempt_path("/api/v1/openapi.json"));
+    // Near-misses of the exempt literals: each needs a session, so each is gated.
+    CHECK_FALSE(is_login_exempt_path("/logout"));
+    CHECK_FALSE(is_login_exempt_path("/mcp/v1/"));
+    CHECK_FALSE(is_login_exempt_path("/static")); // the prefix needs its trailing slash
+    CHECK_FALSE(is_login_exempt_path("/login/"));
+    CHECK_FALSE(is_login_exempt_path("/login/mfa/"));
+    CHECK_FALSE(is_login_exempt_path("/saml/acs/"));
+    CHECK_FALSE(is_login_exempt_path("/auth/saml"));
+    // Probe and metrics paths are bypassed by their own earlier branches, not by this predicate.
+    CHECK_FALSE(is_login_exempt_path("/livez"));
+    CHECK_FALSE(is_login_exempt_path("/readyz"));
+    CHECK_FALSE(is_login_exempt_path("/metrics"));
 }
 
 TEST_CASE("is_login_exempt_path: every pre-existing exempt path is unchanged",
           "[web_utils][login_exempt][regression]") {
+    // The landing and sign-in page renders for a visitor with no session.
+    CHECK(is_login_exempt_path("/home"));
+    CHECK_FALSE(is_login_exempt_path("/home/"));
+    CHECK_FALSE(is_login_exempt_path("/homes"));
     CHECK(is_login_exempt_path("/login"));
     CHECK(is_login_exempt_path("/login/mfa"));
     CHECK(is_login_exempt_path("/login/mfa/enroll"));
@@ -1179,17 +1267,17 @@ TEST_CASE("agent_error_display bounds the FIRST record, not a byte window",
           "[web_utils][agent-error]") {
     // Sol adversarial review. Agent replies are newline-separated records, so a
     // byte-count truncation of the raw output is wrong in both directions.
-    // `tar status`'s offline reply is `error|<long line>` followed by
+    // `echo status`'s offline reply is `error|<long line>` followed by
     // `storage_state|offline`, and the 300-byte window that replaced a 200-byte
     // one ran PAST the newline and rendered a trailing `storage_stat` as debris.
     const std::string offline =
-        "error|TAR storage is offline on this endpoint; the database was closed after a "
+        "error|Echo storage is offline on this endpoint; the database was closed after a "
         "transaction could not be rolled back. Collection and retention are both stopped. The "
-        "read-only query connection is unavailable too, so `tar sql` cannot read the historical "
-        "data either. Restart the agent to recover.\nstorage_state|offline";
+        "read-only query connection is unavailable too, so `echo sql` cannot read the historical "
+        "data either. Restart the agent to recover.\nstorage_state|offline|rollback_wedged";
 
     const auto shown = yuzu::server::agent_error_display(offline);
-    CHECK(shown.starts_with("TAR storage is offline")); // prefix stripped
+    CHECK(shown.starts_with("Echo storage is offline")); // prefix stripped
     CHECK(shown.ends_with("Restart the agent to recover."));
     // The whole point: no debris from the NEXT record, at any length.
     CHECK(shown.find("storage_state") == std::string::npos);
@@ -1215,4 +1303,346 @@ TEST_CASE("agent_error_display bounds the FIRST record, not a byte window",
     // Genuinely empty input stays empty without reading out of bounds.
     CHECK(yuzu::server::agent_error_display("error|").empty());
     CHECK(yuzu::server::agent_error_display("").empty());
+}
+
+// ── url_path_segment / url_query_value / is_dot_segment / path_segment_ok ───
+
+namespace {
+// Hostile ids a page link must never carry through verbatim.
+const std::vector<std::string> kHostileIds = {
+    "./bulk-approve?",
+    "../auto-approve/mode?",
+    "../users/x",
+    "a/b",
+    "%2e%2e",
+    "%2E%2E/x",
+    "..",
+    ".",
+    "a#b",
+    "a?b",
+    "caf\xC3\xA9",
+    std::string("a\0b", 3),
+    "a b",
+    "a&b=c;d",
+    "a\"b<c>'d",
+    std::string(5000, '/'),
+};
+
+bool only_encoded_chars(const std::string& s) {
+    for (const char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' ||
+                        c == '%';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+} // namespace
+
+TEST_CASE("url_path_segment: unreserved bytes pass, everything else is %XX",
+          "[web_utils][url_path_segment]") {
+    CHECK(url_path_segment("Az09-._~") == "Az09-._~");
+    CHECK(url_path_segment("") == "");
+    CHECK(url_path_segment("a/b") == "a%2Fb");
+    CHECK(url_path_segment("a?b#c") == "a%3Fb%23c");
+    CHECK(url_path_segment("100%") == "100%25");
+    CHECK(url_path_segment("a b&c") == "a%20b%26c");
+    CHECK(url_path_segment("caf\xC3\xA9") == "caf%C3%A9");
+    CHECK(url_path_segment(std::string("a\0b", 3)) == "a%00b");
+    // Dots stay (RFC 3986 unreserved) - the dot-only refusal is is_dot_segment's job.
+    CHECK(url_path_segment("..") == "..");
+}
+
+TEST_CASE("url_path_segment: no hostile id leaves '/', '?', '#' or a raw delimiter in the output",
+          "[web_utils][url_path_segment]") {
+    for (const auto& id : kHostileIds) {
+        const auto out = url_path_segment(id);
+        INFO("id size " << id.size());
+        CHECK(only_encoded_chars(out));
+        CHECK(out.find('/') == std::string::npos);
+        CHECK(out.find('?') == std::string::npos);
+        CHECK(out.find('#') == std::string::npos);
+        CHECK(out.find('"') == std::string::npos);
+    }
+    CHECK(url_path_segment(std::string(5000, '/')).size() == 15000);
+}
+
+TEST_CASE("url_path_segment: output is not double-escaped by a later html_escape",
+          "[web_utils][url_path_segment]") {
+    // Percent-encoded output has no HTML metacharacter, so html_escape is a no-op:
+    // a caller that escapes the assembled URL once does not change it.
+    for (const auto& id : kHostileIds) {
+        const auto out = url_path_segment(id);
+        CHECK(html_escape(out) == out);
+    }
+}
+
+TEST_CASE("url_query_value matches url_path_segment byte for byte",
+          "[web_utils][url_path_segment]") {
+    for (const auto& id : kHostileIds)
+        CHECK(url_query_value(id) == url_path_segment(id));
+    CHECK(url_query_value("a&b=c#d") == "a%26b%3Dc%23d");
+}
+
+TEST_CASE("is_dot_segment: '.', '..' and their %2e spellings", "[web_utils][url_path_segment]") {
+    CHECK(is_dot_segment("."));
+    CHECK(is_dot_segment(".."));
+    CHECK(is_dot_segment("%2e"));
+    CHECK(is_dot_segment("%2E"));
+    CHECK(is_dot_segment(".%2e"));
+    CHECK(is_dot_segment("%2e."));
+    CHECK(is_dot_segment("%2e%2e"));
+    CHECK(is_dot_segment("%2E%2E"));
+    // Not dot segments: a real name, a longer dot run, or a trailing delimiter.
+    CHECK_FALSE(is_dot_segment(""));
+    CHECK_FALSE(is_dot_segment("..."));
+    CHECK_FALSE(is_dot_segment("a.b"));
+    CHECK_FALSE(is_dot_segment(".hidden"));
+    CHECK_FALSE(is_dot_segment("..x"));
+    CHECK_FALSE(is_dot_segment("%2e%2e%2e"));
+    CHECK_FALSE(is_dot_segment("%2e%2"));  // truncated escape is not a dot
+    CHECK_FALSE(is_dot_segment("%2e%zz")); // malformed escape is not a dot
+    CHECK_FALSE(is_dot_segment("../x"));   // gets encoded, not a bare dot segment
+}
+
+TEST_CASE("path_segment_ok: empty and dot-only ids are refused, everything else may be encoded",
+          "[web_utils][url_path_segment]") {
+    CHECK_FALSE(path_segment_ok(""));
+    CHECK_FALSE(path_segment_ok("."));
+    CHECK_FALSE(path_segment_ok(".."));
+    CHECK_FALSE(path_segment_ok("%2e%2E"));
+    CHECK(path_segment_ok("a/b"));
+    CHECK(path_segment_ok("./bulk-approve?"));
+    CHECK(path_segment_ok("550e8400-e29b-41d4-a716-446655440000"));
+    CHECK(path_segment_ok(std::string(5000, 'x')));
+}
+
+// ── plural_word / plural_count (#7540) ──────────────────────────────────────
+
+TEST_CASE("plural_word: one only at exactly 1, zero and negative counts take the plural",
+          "[web_utils][plural]") {
+    CHECK(plural_word(1, "device", "devices") == "device");
+    CHECK(plural_word(0, "device", "devices") == "devices");
+    CHECK(plural_word(2, "device", "devices") == "devices");
+    CHECK(plural_word(-1, "device", "devices") == "devices");
+    CHECK(plural_word(1, " is", " are") == " is");
+    CHECK(plural_word(3, " is", " are") == " are");
+}
+
+TEST_CASE("plural_count: 'N word' for int, int64 and size_t", "[web_utils][plural]") {
+    CHECK(plural_count(1, "day", "days") == "1 day");
+    CHECK(plural_count(std::int64_t{41}, "permission", "permissions") == "41 permissions");
+    CHECK(plural_count(std::size_t{0}, "retry", "retries") == "0 retries");
+    CHECK(plural_count(std::size_t{1}, "retry", "retries") == "1 retry");
+}
+
+TEST_CASE("plural_word: the std::string result concatenates in leading, middle and trailing position",
+          "[web_utils][plural]") {
+    // The compile-level proof of the return type: a string_view result has no operator+ before C++26.
+    const std::string lead = plural_word(1, "one", "many") + " tail";
+    const std::string mid = "head " + plural_word(2, "one", "many") + " tail";
+    const std::string trail = "head " + plural_word(2, "one", "many");
+    CHECK(lead == "one tail");
+    CHECK(mid == "head many tail");
+    CHECK(trail == "head many");
+}
+
+// ── html_escape_marked (#7535) ──────────────────────────────────────────────
+
+TEST_CASE("html_escape_marked: each listed character prints as visible text",
+          "[web_utils][escape_marked]") {
+    CHECK(html_escape_marked("a\xD8\x9C" "b") == "a&lt;U+061C&gt;b");           // U+061C
+    CHECK(html_escape_marked("a\xE2\x80\xAE" "b") == "a&lt;U+202E&gt;b");      // U+202E
+    CHECK(html_escape_marked("a\xE2\x81\xA6" "b") == "a&lt;U+2066&gt;b");      // U+2066
+    CHECK(html_escape_marked("a\xE2\x80\x8B" "b") == "a&lt;U+200B&gt;b");      // U+200B
+    CHECK(html_escape_marked("a\xE2\x80\x8D" "b") == "a&lt;U+200D&gt;b");      // U+200D
+    CHECK(html_escape_marked("a\xEF\xBB\xBF" "b") == "a&lt;U+FEFF&gt;b");      // U+FEFF
+    CHECK(html_escape_marked("\xE2\x80\xA8") == "\xE2\x80\xA8");             // U+2028 is not listed
+    CHECK(html_escape_marked("\xE2\x81\xA0") == "&lt;U+2060&gt;");              // U+2060
+    CHECK(html_escape_marked("\xE2\x81\xA9") == "&lt;U+2069&gt;");              // U+2069
+}
+
+namespace {
+// UTF-8 for one code point (the two- and three-byte forms the marked list and its neighbours use).
+std::string utf8_of(std::uint32_t cp) {
+    std::string out;
+    if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+    return out;
+}
+} // namespace
+
+TEST_CASE("html_escape_marked: every listed code point is marked and its neighbours are not",
+          "[web_utils][escape_marked]") {
+    // The list in web_utils.hpp (invisible_code_point_at), range by range: 21 code points.
+    std::vector<std::uint32_t> listed = {0x061C, 0xFEFF};
+    for (std::uint32_t cp = 0x200B; cp <= 0x200F; ++cp)
+        listed.push_back(cp);
+    for (std::uint32_t cp = 0x202A; cp <= 0x202E; ++cp)
+        listed.push_back(cp);
+    for (std::uint32_t cp = 0x2060; cp <= 0x2064; ++cp)
+        listed.push_back(cp);
+    for (std::uint32_t cp = 0x2066; cp <= 0x2069; ++cp)
+        listed.push_back(cp);
+    REQUIRE(listed.size() == 21);
+    for (const std::uint32_t cp : listed) {
+        const std::string raw = utf8_of(cp);
+        const std::string label = std::format("&lt;U+{:04X}&gt;", cp);
+        INFO("code point " << label);
+        const std::string out = html_escape_marked("a" + raw + "b");
+        CHECK(out == "a" + label + "b");
+        CHECK(out.find(raw) == std::string::npos);
+    }
+    // One below and one above each range's ends, and the ordinary spaces beside them: printed as
+    // they are (html_escape leaves them alone), never marked.
+    for (const std::uint32_t cp : {0x061Bu, 0x061Du, 0x200Au, 0x2010u, 0x2029u, 0x202Fu, 0x205Fu, 0x2065u,
+                                   0x206Au, 0x3000u, 0xFEFEu}) {
+        const std::string raw = utf8_of(cp);
+        INFO("neighbour U+" << std::format("{:04X}", cp));
+        CHECK(html_escape_marked("a" + raw + "b") == "a" + raw + "b");
+    }
+}
+
+TEST_CASE("html_escape_marked: ordinary text and ordinary spaces are byte-identical to html_escape",
+          "[web_utils][escape_marked]") {
+    const std::vector<std::string> same = {
+        "notepad.exe",
+        "caf\xC3\xA9",                           // accented Latin
+        "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E",  // CJK
+        "a\xC2\xA0" "b",                         // U+00A0
+        "a\xE3\x80\x80" "b",                    // U+3000
+        "a\xE2\x80\x83" "b",                    // U+2003
+        "a\xE2\x80\xA8" "b",                    // U+2028
+        "a\xE2\x80\xA9" "b",                    // U+2029
+        "\xE2\x82\xAC",                         // a three-byte lead (U+20AC) that is not listed
+    };
+    for (const auto& s : same)
+        CHECK(html_escape_marked(s) == html_escape(s));
+}
+
+TEST_CASE("html_escape_marked: markup is still escaped and a marker cannot be forged into live markup",
+          "[web_utils][escape_marked]") {
+    CHECK(html_escape_marked("<b>\"x\"&'y'</b>") == html_escape("<b>\"x\"&'y'</b>"));
+    // Literal marker text is escaped like any other text; it never becomes a tag.
+    CHECK(html_escape_marked("<U+202E>") == "&lt;U+202E&gt;");
+    CHECK(html_escape_marked("a\xE2\x80\xAE<script>") == "a&lt;U+202E&gt;&lt;script&gt;");
+}
+
+TEST_CASE("html_escape_marked: truncated and malformed UTF-8 passes through without reading past the end",
+          "[web_utils][escape_marked]") {
+    for (const std::string& s : {std::string("\xD8"), std::string("\xE2"), std::string("\xE2\x80"),
+                                std::string("\xEF\xBB"), std::string("x\xE2\x81"),
+                                std::string("\xE2\x80\x8"), std::string("\xEF\xBB\xBE"),
+                                std::string("\xD8\x9D")})
+        CHECK(html_escape_marked(s) == html_escape(s));
+    // A marked character after a truncated lead is still found.
+    CHECK(html_escape_marked(std::string("\xE2\xE2\x80\xAE")) == "\xE2&lt;U+202E&gt;");
+}
+
+// ── metrics_loopback_peer_exempt (WP06 F57) ────────────────────────────────
+
+TEST_CASE("metrics_loopback_peer_exempt: only a direct loopback peer with no forwarding "
+          "evidence qualifies (the caller additionally requires the operator opt-in)",
+          "[web_utils][metrics]") {
+    CHECK(metrics_loopback_peer_exempt("127.0.0.1", false));
+    CHECK(metrics_loopback_peer_exempt("::1", false));
+    // A proxy-evidence header demotes a loopback peer to remote.
+    CHECK_FALSE(metrics_loopback_peer_exempt("127.0.0.1", true));
+    CHECK_FALSE(metrics_loopback_peer_exempt("::1", true));
+}
+
+TEST_CASE("metrics_loopback_peer_exempt: remote, empty and lookalike addresses fail closed",
+          "[web_utils][metrics]") {
+    CHECK_FALSE(metrics_loopback_peer_exempt("10.0.0.5", false));
+    CHECK_FALSE(metrics_loopback_peer_exempt("", false));
+    CHECK_FALSE(metrics_loopback_peer_exempt("127.0.0.1.evil", false));
+    CHECK_FALSE(metrics_loopback_peer_exempt("::ffff:127.0.0.1", false));
+    CHECK_FALSE(metrics_loopback_peer_exempt("127.0.0.2", false));
+}
+
+// ── unauthenticated_answer (#8732) ─────────────────────────────────────────
+// These cases prove the pure decision. That server.cpp's pre-routing handler calls it is pinned
+// lexically (`PINNED_RESOLVE_TO_GATE` in tests/test_same_site_wiring_lexical.py); no test drives a
+// live handler, so the default loopback refusal and the `--metrics-trust-loopback` and
+// `--metrics-no-auth` admissions are covered only by `metrics_loopback_peer_exempt`'s cases above.
+
+TEST_CASE("unauthenticated_answer: /metrics is a 401 JSON for a scraper, with or without an "
+          "htmx header",
+          "[web_utils][metrics]") {
+    CHECK(unauthenticated_answer("/metrics", false) == UnauthenticatedAnswer::Json401);
+    // The 401 JSON branch is ahead of the htmx branch.
+    CHECK(unauthenticated_answer("/metrics", true) == UnauthenticatedAnswer::Json401);
+}
+
+TEST_CASE("unauthenticated_answer: the other machine paths stay 401 JSON",
+          "[web_utils][metrics]") {
+    for (auto p : {"/api/v1/agents", "/api/", "/events", "/mcp/v1/", "/mcp/v1/sse"})
+        CHECK(unauthenticated_answer(p, false) == UnauthenticatedAnswer::Json401);
+}
+
+TEST_CASE("unauthenticated_answer: the bare machine prefixes are 401 JSON too (#8775)",
+          "[web_utils][metrics]") {
+    // `/api` and `/mcp` have no trailing slash, so a prefix test on `/api/` or `/mcp/` misses
+    // them. `/mcp/v1` starts with `/mcp/`, so the prefix test already covers it.
+    for (auto p : {"/api", "/mcp", "/mcp/", "/mcp/v1"}) {
+        INFO("path " << p);
+        CHECK(unauthenticated_answer(p, false) == UnauthenticatedAnswer::Json401);
+        // The 401 JSON branch is ahead of the htmx branch.
+        CHECK(unauthenticated_answer(p, true) == UnauthenticatedAnswer::Json401);
+    }
+}
+
+TEST_CASE("unauthenticated_answer: pages redirect, htmx panels get a 401 with HX-Redirect",
+          "[web_utils][metrics]") {
+    CHECK(unauthenticated_answer("/fleet", false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/fleet", true) == UnauthenticatedAnswer::HtmxRedirect401);
+}
+
+TEST_CASE("unauthenticated_answer: lookalike paths are not machine paths", "[web_utils][metrics]") {
+    // Matching is exact for /metrics, /events, /api and /mcp, and prefix-with-slash for /api/ and
+    // /mcp/.
+    CHECK(unauthenticated_answer("/metrics/x", false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/metricsx", false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/apix", false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/mcpx", false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/api2", false) == UnauthenticatedAnswer::SignInRedirect);
+    // Matching is case-sensitive and exact: no folding, no dot or slash tolerance.
+    for (auto p : {"/API", "/MCP", "//api", "/mcp."}) {
+        INFO("path " << p);
+        CHECK(unauthenticated_answer(p, false) == UnauthenticatedAnswer::SignInRedirect);
+    }
+    CHECK(unauthenticated_answer("/events/x", false) == UnauthenticatedAnswer::SignInRedirect);
+}
+
+TEST_CASE("kForwardingEvidenceHeaders names the common proxy headers", "[web_utils][metrics]") {
+    bool xff = false, fwd = false, real = false;
+    for (auto h : kForwardingEvidenceHeaders) {
+        xff |= h == "X-Forwarded-For";
+        fwd |= h == "Forwarded";
+        real |= h == "X-Real-IP";
+    }
+    CHECK(xff);
+    CHECK(fwd);
+    CHECK(real);
+}
+
+// WP06 F57 wiring: the default is OFF and the pre-routing handler consults the opt-in first.
+TEST_CASE("server.cpp: /metrics loopback exemption is gated on the opt-in flag",
+          "[web_utils][metrics]") {
+#ifndef YUZU_SERVER_SRC_DIR
+#error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
+#endif
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(in.is_open());
+    std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    CHECK(src.find("cfg_.metrics_trust_loopback &&") != std::string::npos);
+    CHECK(src.find("req.remote_addr == \"127.0.0.1\"") == std::string::npos);
 }

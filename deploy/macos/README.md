@@ -63,12 +63,11 @@ sudo rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in_progress
 CLT SDK is sufficient for CI parity: the ES SDK (`usr/lib/libEndpointSecurity.tbd`
 + `usr/include/EndpointSecurity/`) ships with the Command Line Tools SDK too
 (it is not an `.framework` bundle, and "needs full Xcode" is a myth — see
-`docs/darwin-compat.md`'s EndpointSecurity row); today's build probe is
-mis-formed and never finds it on any SDK (`feat/macos-spark-a0.5-es-probe`
-fixes this), so the real ES client currently compiles as a `required:false`
-no-op regardless of SDK. The `com.apple.developer.endpoint-security.client`
-entitlement + root + a signed/notarized binary are the actual on-device
-gates for the real ES path, not the SDK choice.
+`docs/darwin-compat.md`'s EndpointSecurity row), and the build probe finds it
+on either SDK, so the real ES client compiles with CLT alone. The `com.apple.developer.endpoint-security.client`
+entitlement (granted to a signed app bundle through its provisioning
+profile), root, and Full Disk Access are the actual on-device gates for the
+real ES path, not the SDK choice. Notarization is not one of them.
 
 ### 2. Shared build substrate
 
@@ -125,7 +124,7 @@ never run two cold builds at once:
 export VCPKG_ROOT=/opt/ci/vcpkg VCPKG_DEFAULT_BINARY_CACHE=/opt/ci/tool_cache/yuzu-vcpkg-binary-cache-macos
 export X_VCPKG_ASSET_SOURCES="clear;x-script,/opt/ci/vcpkg-fetch.sh {url} {sha512} {dst};x-block-origin"
 git clone https://github.com/microsoft/vcpkg /opt/ci/vcpkg
-git -C /opt/ci/vcpkg checkout 4b77da7fed37817f124936239197833469f1b9a8
+git -C /opt/ci/vcpkg checkout 9eec002df1cd109f8f104cd966a763daf9751489
 /opt/ci/vcpkg/bootstrap-vcpkg.sh -disableMetrics
 # in tmux, under caffeinate, from a Yuzu checkout:
 ./scripts/setup.sh --tests --native-file meson/native/macos-appleclang.ini
@@ -251,7 +250,7 @@ Planned shape:
 ```json
 {
   "generated": "<date>", "host": "BIGMAGS", "runner_count": 2,
-  "pins": { "vcpkg_baseline": "4b77da7f…", "cmake": "4.3.4", "meson": "1.11.2",
+  "pins": { "vcpkg_baseline": "9eec002df1cd", "cmake": "4.3.4", "meson": "1.11.2",
             "pyyaml": "6.0.3", "build_jobs": 6 },
   "env": { "RUNNER_TOOL_CACHE": "/opt/ci/tool_cache",
            "VCPKG_BINARY_CACHE": "/opt/ci/tool_cache/yuzu-vcpkg-binary-cache-macos" },

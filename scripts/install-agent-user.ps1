@@ -2,7 +2,8 @@
 .SYNOPSIS
     Provision the unprivileged Windows account the Yuzu agent runs under,
     plus the narrow privilege grants it needs to operate plugins like
-    quarantine, services.set_start_mode, and registry writes against HKLM.
+    the firewall containment actions, services.set_start_mode, and registry
+    writes against HKLM.
 
 .DESCRIPTION
 
@@ -62,7 +63,7 @@ WHAT THIS SCRIPT DOES
                                    filesystem.read with system paths)
         SeRestorePrivilege      — paired with SeBackupPrivilege; restore
                                   semantics for the same paths, and required by
-                                  RegLoadKeyA/RegUnLoadKeyA (TAR `software`
+                                  RegLoadKeyA/RegUnLoadKeyA (Echo `software`
                                   per-user scope mounts logged-off NTUSER.DAT)
         SeSecurityPrivilege     — read Security event log, manage SACLs
         SeIncreaseQuotaPrivilege — adjust process quotas (some WMI
@@ -104,8 +105,8 @@ WHAT THIS SCRIPT DOES NOT DO
     `meson install` (dev) for that.
 - Register the agent service with the SCM (`sc.exe create`). That happens
     at MSI install or in `scripts/start-UAT.ps1`.
-- Configure Windows Firewall rules. The quarantine plugin manages those
-    via `netsh advfirewall` at runtime.
+- Configure Windows Firewall rules. The firewall plugin's containment
+    actions manage those through the Windows Firewall API at runtime.
 - Provision certificates. The agent gets its mTLS material from the
     server enrollment flow.
 
@@ -191,7 +192,7 @@ param(
     [string]$BinaryPath  = "C:\Program Files\Yuzu\yuzu-agent.exe",
     # The agent's data directory — MUST equal the value passed to the agent's
     # `--data-dir`, because the boot AutoLogger writes `procboot.etl` here and the
-    # agent reads it from the same directory it writes `tar.db` to. Defaults to
+    # agent reads it from the same directory it writes `echo.db` to. Defaults to
     # the production service data dir (C:\ProgramData\Yuzu); override when the
     # agent runs with a different --data-dir (e.g. a UAT data dir) so the
     # boot-window backfill actually finds the trace.
@@ -845,7 +846,7 @@ function Test-Install {
 # the boot window its live session missed. **Takes effect on the NEXT boot.**
 #
 # The .etl path MUST match the agent's --data-dir: the agent reads `procboot.etl`
-# from the SAME directory it writes `tar.db` to (NOT a `state` subdirectory).
+# from the SAME directory it writes `echo.db` to (NOT a `state` subdirectory).
 # Driven by the -DataDir parameter (default C:\ProgramData\Yuzu = the production
 # service data dir). Override -DataDir when the agent runs with a different
 # --data-dir, or the backfill silently finds no file. The production InnoSetup

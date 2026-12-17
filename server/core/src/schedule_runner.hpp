@@ -34,16 +34,24 @@
 ///     ticket for the same definition/creator/scope) and leaves the
 ///     schedule due — it re-checks each tick,
 ///   * fires within a tick of the ticket being APPROVED. One-approval ==
-///     one-run is enforced by the occurrence anchor: firing advances the
-///     schedule, and only tickets submitted strictly AFTER the last advance
-///     count for the next occurrence, so a spent ticket can never re-fire,
+///     at-most-one-run is enforced by state plus a clock-free ledger: after
+///     the occurrence is durably queued the tickets this tick observed are
+///     retired (a guarded `consumed_at` transition on database time,
+///     ApprovalManager::retire_schedule_tickets) before the schedule
+///     advances, only unretired tickets are eligible, and before firing the
+///     command outbox is asked which occurrences already used the ticket
+///     (Deps::outbox_occurrences_fn): a ticket with a row for a DIFFERENT
+///     occurrence was spent, whatever consumed_at says. No clock comparison
+///     is involved (#6096),
 ///   * skips the occurrence and advances when the ticket is REJECTED —
 ///     the next occurrence submits a fresh ticket.
 ///
 /// Advance discipline: every non-approval outcome advances the schedule
 /// (fire-and-advance — a missed/failed occurrence is recorded and skipped,
-/// never retried into a backlog). Only a pending approval holds a schedule
-/// at its due time.
+/// never retried into a backlog). Among others (a failed or fenced-out
+/// enqueue, a definition-store read failure), a pending approval, a ticket
+/// that could not be settled (retire failure or exception), or an
+/// unreadable outbox ledger holds a schedule at its due time (#6096).
 ///
 /// Arming re-check (D7, PLAN-003) — a schedule can sit dormant for months
 /// between occurrences, long enough for the authority it was armed under to
@@ -55,6 +63,8 @@
 /// not a second copy of it — a denial here means fire_with_approval never
 /// runs at all for that occurrence.
 
+#include <cstdint>
+#include <expected>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -98,9 +108,22 @@ public:
     /// leave every auto schedule dispatching under stale authority. This
     /// package owns only the fail-closed seam and its tests: an UNSET
     /// callback denies every fire. p14 wires the real RBAC/arming lookup.
-    using ArmingCheckFn = std::function<bool(const std::string& principal,
+    using ArmingCheckFn = std::function<std::expected<bool, std::string>(const std::string& principal,
                                              const std::string& plugin,
-                                             const std::string& action)>;
+                                             const std::string& action,
+                                             const std::unordered_map<std::string, std::string>&
+                                                 parameters)>;
+
+    /// #6096: the outbox as a SPENT-TICKET LEDGER (clock-free). Every occurrence key the
+    /// outbox holds for an approval ticket id; an approved scheduled ticket with a row for a
+    /// DIFFERENT occurrence than the one being fired has already been used. A store error is
+    /// an error, never an empty vector. REQUIRED for approval-gated schedules: an unwired
+    /// seam fails closed (the occurrence is held), exactly like the arming check.
+    using OutboxOccurrencesFn =
+        std::function<std::expected<std::vector<std::string>, std::string>(const std::string&)>;
+    /// #6096: does an outbox row exist for this occurrence key (an occurrence that already ran
+    /// but whose schedule did not advance)? Same error and fail-closed contract.
+    using OutboxExistsFn = std::function<std::expected<bool, std::string>(const std::string&)>;
 
     struct Deps {
         ScheduleEngine* schedule_engine{nullptr};       // required
@@ -111,6 +134,8 @@ public:
         yuzu::MetricsRegistry* metrics{nullptr};        // optional observability sink
         EnqueueFn enqueue_fn;                            // required (WS-3 3.3) — see doc comment
         ArmingCheckFn arming_check;                      // fail-closed when unset — see above
+        OutboxOccurrencesFn outbox_occurrences_fn;       // #6096 ledger; fail-closed when unset
+        OutboxExistsFn outbox_exists_fn;                 // #6096 ledger; fail-closed when unset
         // #3495: lets a shutdown request stop tick() from firing further due
         // schedules once stop_requested_ flips — checked once per schedule,
         // before fire() runs, so a schedule already firing still completes
@@ -119,6 +144,9 @@ public:
         // (governance Gate 5, #3425). Unset (default) = never stop, matching
         // every existing production/test Deps that predates this field.
         std::function<bool()> should_stop;
+        // Wall clock in epoch seconds for the arming hold below. Unset = the system clock;
+        // a test injects one to step past the hold without sleeping.
+        std::function<std::int64_t()> now_epoch_fn;
     };
 
     explicit ScheduleRunner(Deps deps);
@@ -128,13 +156,36 @@ public:
     /// (logged + counted) so one bad schedule cannot starve the rest.
     void tick();
 
+    /// Called by the owner's loop on a tick it is NOT the leader for: drops every arming hold and
+    /// zeroes `yuzu_schedule_due_held` so a demoted replica does not keep reporting held work it is
+    /// no longer responsible for. Same thread as tick().
+    void on_demoted();
+
 private:
+    // Round-robin start for the next tick: the id of the last schedule asked UNAVAILABLE. Holds lapse
+    // after kArmingHoldSeconds, so without a cursor the head of the due order is asked again before
+    // the tail is ever reached.
+    std::string arming_cursor_;
+    // UNAVAILABLE arming answers spent by the current tick (reset at the top of tick(); the
+    // runner's tick is single-threaded). See kMaxArmingUnavailablePerTick.
+    int arming_unavailable_this_tick_{0};
+
+    // Per-schedule hold: a schedule whose arming answer was UNAVAILABLE is not asked again (and not
+    // counted against the per-tick cap) until this epoch second. Without it the held schedules
+    // pinned the head of the due order and every schedule behind them - including a Read-pair one
+    // that needs no auth-store read - was starved for the whole outage. Erased on any answer and
+    // pruned of ids no longer due. Touched only by the single tick thread.
+    std::unordered_map<std::string, std::int64_t> arming_held_until_;
+    [[nodiscard]] std::int64_t now_secs() const;
+
     // Fire one due schedule: approval gate, tracked dispatch, advance.
     void fire(const InstructionSchedule& s);
 
     // The approval-gated arm of fire(). Returns true when the occurrence is
-    // settled (fired, skipped-rejected, or submit failed) and the schedule
-    // was advanced; false when it stays due waiting on a pending ticket.
+    // settled (fired, skipped-rejected, already in the outbox, or submit
+    // failed) and the caller should advance the schedule; false when it stays
+    // due: waiting on a pending ticket, a failed enqueue, a ticket that could
+    // not be retired (error or exception), or an unreadable outbox ledger.
     bool fire_with_approval(const InstructionSchedule& s, const std::string& plugin,
                             const std::string& action);
 
@@ -147,6 +198,16 @@ private:
     // agents — the delivery loop does that.
     bool enqueue_occurrence(const InstructionSchedule& s, const std::string& plugin,
                             const std::string& action, const std::string& approval_id);
+
+    // #6096: settle (retire) the tickets observed this tick after an occurrence is queued or
+    // skipped. false = hold the occurrence (store error or exception).
+    // `key` is the occurrence key stored as `consumed_by` ("ledger-spent:<key>" marks tickets
+    // the outbox ledger showed were used by an earlier occurrence).
+    bool settle_tickets(const InstructionSchedule& s, const std::vector<std::string>& observed,
+                        const std::string& decided_by, const std::string& key);
+    std::expected<std::vector<std::string>, std::string>
+    outbox_occurrences_for(const std::string& approval_id);
+    std::expected<bool, std::string> outbox_has_occurrence(const std::string& key);
 
     void audit(const InstructionSchedule& s, const std::string& action,
                const std::string& result, const std::string& detail);

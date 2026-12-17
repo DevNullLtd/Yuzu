@@ -1,7 +1,7 @@
 ## Disk Actions Definitions
 ## Reports physical drive health and the mapping between physical drives and
 ## the logical volumes they back.
-## Plugin: disk_actions | Actions: smart, volumes
+## Plugin: disk_actions | Actions: smart, volumes, partitions, topology
 ##
 ## Sources by platform:
 ##   Windows: IOCTL_STORAGE_QUERY_PROPERTY — StorageDeviceProperty (identity,
@@ -11,13 +11,19 @@
 ##            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS +
 ##            GetVolumePathNamesForVolumeNameW for `volumes`. The device handle
 ##            is opened with ZERO access rights, which an unprivileged service
-##            account may do.
+##            account may do. `partitions` reads Win32_DiskPartition and
+##            Win32_LogicalDiskToPartition through the bounded WMI helper (no
+##            device handle; measured under a non-admin service account).
 ##   macOS:   IOKit IOBlockStorageDevice device characteristics (identity,
 ##            medium type, NVMe-SMART capability) for `smart`; IOKit IOMedia
 ##            provider walk + getmntinfo_r_np(3) MNT_NOWAIT for `volumes`.
-##   Linux:   not implemented in this release — no mechanism could be bound
-##            against real hardware, and shipping one written only from
-##            documentation is how a leg reaches production doing nothing.
+##   Linux:   /proc/self/mountinfo and /sys/class/block (dev, size, partition,
+##            slaves, dm/name, dm/uuid, md/level, md/uuid) for `volumes`,
+##            `partitions` and `topology`; no privilege, and nothing under a
+##            mount point is opened. `smart` is not implemented — no mechanism
+##            could be bound against real hardware, and shipping one written
+##            only from documentation is how a leg reaches production doing
+##            nothing.
 ##
 ## SCOPE NOTE. `volumes` is deliberately NOT a third volume inventory:
 ## `hardware.disks` already enumerates physical devices and
@@ -149,20 +155,25 @@ metadata:
     letter or mount point reports "-" for mount points rather than being
     omitted. On macOS the physical drive is resolved by walking the IOKit
     provider chain, so an APFS volume on a synthesized container correctly
-    reports the underlying physical disk rather than the container. The Linux
-    leg is not implemented in this release.
+    reports the underlying physical disk rather than the container. On Linux
+    a volume is a mounted block device, named by its kernel block name, and the
+    physical drives are the whole disks under it (a partition's disk; the disks
+    under an LVM logical volume or md array); network mounts, pseudo
+    filesystems, loop-backed image mounts and zfs datasets are not listed, and
+    a source or attribute that cannot be read answers a constrained or
+    unavailable result rather than a short list.
 
     total_bytes here is RAW MEDIA CAPACITY, not filesystem capacity, and it is
     NOT comparable with crossplatform.storage.mounts.total_bytes: on Windows it
-    is the sum of the volume's disk extents, on macOS the IOMedia size, while
-    the mounts action reports the filesystem's own total. fstype and total_bytes
+    is the sum of the volume's disk extents, on macOS the IOMedia size, on Linux
+    the sysfs size of the block device, while the mounts action reports the filesystem's own total. fstype and total_bytes
     are carried only to identify the volume in the join; for capacity reporting
     use crossplatform.storage.mounts or crossplatform.storage.free.
   tags: [storage, disk, volume, mapping]
 
 spec:
   type: question
-  platforms: [windows, darwin]
+  platforms: [windows, linux, darwin]
 
   execution:
     plugin: disk_actions
@@ -183,42 +194,249 @@ spec:
       - name: volume
         type: string
         description: >-
-          Volume GUID path (Windows) or BSD name (macOS); "-" only on the
-          empty-result placeholder row.
+          Volume GUID path (Windows), BSD name (macOS) or kernel block name
+          (Linux); "-" only on the empty-result placeholder row.
         example: disk3s1s1
-        platforms: [windows, darwin]
+        platforms: [windows, linux, darwin]
       - name: mount_points
         type: string
         description: Comma-separated mount points or drive letters, or "-" when the volume serves none.
         example: /System/Volumes/Data
-        platforms: [windows, darwin]
+        platforms: [windows, linux, darwin]
       - name: device
         type: string
-        description: Backing physical drive; several, comma-separated, on a spanned volume.
+        description: >-
+          Backing physical drive; several, comma-separated, on a spanned volume
+          (Linux: the whole disks under the mounted device).
         example: disk0
-        platforms: [windows, darwin]
+        platforms: [windows, linux, darwin]
       - name: fstype
         type: string
-        description: Filesystem of the volume (NTFS, FAT32, apfs, ...), or "-" when unmounted or unknown.
+        description: Filesystem of the volume (NTFS, FAT32, apfs, ext4, ...), or "-" when unmounted or unknown.
         example: apfs
-        platforms: [windows, darwin]
+        platforms: [windows, linux, darwin]
       - name: total_bytes
         type: int64
         description: >-
           Raw media capacity (sum of disk extents on Windows, IOMedia size on
-          macOS), not filesystem capacity. Not comparable with
-          crossplatform.storage.mounts.total_bytes.
+          macOS, the sysfs size of the block device on Linux), not filesystem
+          capacity. Not comparable with crossplatform.storage.mounts.total_bytes.
         example: "494384795648"
-        platforms: [windows, darwin]
+        platforms: [windows, linux, darwin]
       - name: detail
         type: string
-        description: Free text, or "-".
+        description: >-
+          Free text, or "-" (Linux: sysfs).
         example: "-"
     aggregation:
       groupBy:
         - device
       operations:
         - count
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.storage.partitions
+  displayName: Partitions
+  version: 1.0.0
+  description: >
+    Reports the partitions of each physical disk with size, partition type and
+    mount points. Read on Windows (Win32_DiskPartition with the drive letters from
+    Win32_LogicalDiskToPartition; the 16 MiB Microsoft Reserved partition is not
+    listed by that class, and a folder mount point shows no mount point). Read on
+    Linux from /proc/self/mountinfo and /sys/class/block: one row per block device
+    that carries a partition number, whose type is the mounted filesystem (or "-"
+    when unmounted; no partition table is read) and whose mount points are those
+    of the device, with no privilege and nothing under a mount point opened; the
+    partitions of a loop device are not listed. Read on macOS through diskutil
+    list: the partitions of internal physical disks only; a failed read is
+    constrained with macos:diskutil_list:<cause>. It is dispatched by the daily
+    device-record sync, so its status is recorded as the partition section of the
+    record.
+  tags: [storage, disk, partitions]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: disk_actions
+    action: partitions
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    # status|partitions|<level>|<reason>   (always first; the only row where the leg is planned)
+    # partition|<disk>|<partition>|<size_bytes>|<type>|<mount_points>|<detail>
+    columns:
+      - name: row_kind
+        type: string
+        description: >-
+          Row shape discriminator (the wire row's leading tag). Values: status
+          (exactly one per result, always first), partition (one per record read).
+        values: [status, partition]
+        example: status
+        platforms: [windows, linux, darwin]
+      - name: disk
+        type: string
+        description: >-
+          Physical disk the partition belongs to (Windows: PhysicalDrive<N>; macOS: disk<N>;
+          Linux: the kernel name of the whole disk, "-" when it is not in the snapshot; the
+          spelling smart and volumes use). Status rows: the action name.
+        example: "disk0"
+        platforms: [windows, linux, darwin]
+      - name: partition
+        type: string
+        description: >-
+          Partition identifier (Windows: the provider's DeviceID, e.g. "Disk #0, Partition
+          #1", 0-based; macOS: disk<N>s<M>; Linux: the kernel block name, e.g. sda1). Status rows: the level (supported, constrained or unsupported).
+        example: "disk0s2"
+        platforms: [windows, linux, darwin]
+      - name: size_bytes
+        type: string
+        description: >-
+          Partition size in bytes, or "-" when unread. Status rows: the reason token(s),
+          comma-separated (windows:partitions:..., macos:partitions:...,
+          macos:diskutil_list:<cause>, linux:partitions:...), or "-" when clean.
+        example: "494384795648"
+        platforms: [windows, linux, darwin]
+      - name: type
+        type: string
+        description: >-
+          Partition type or filesystem hint, or "-" (Windows: the Win32_DiskPartition.Type
+          string, e.g. "GPT: Basic Data"; macOS: the diskutil content type, e.g. "Apple_APFS";
+          Linux: the mounted filesystem type, "-" when unmounted). Absent on status rows.
+        example: "apfs"
+        platforms: [windows, linux, darwin]
+      - name: mount_points
+        type: string
+        description: >-
+          Comma-separated mount points or drive letters, or "-". On Windows "-" means no
+          drive letter was mapped, unless detail says mount_points_unread or
+          mount_points_partial, in which case the mapping could not be fully read or trusted
+          (including a local fixed drive letter no partition was associated with). Windows
+          shows drive letters only (a folder mount shows "-"). On macOS a partition that backs
+          an APFS container shows "-": its volumes are mounted from the synthesized disk, which
+          volumes reports. Absent on status rows.
+        example: "/"
+        platforms: [windows, linux, darwin]
+      - name: detail
+        type: string
+        description: >-
+          Free text, or "-" (Windows: the fixed token wmi, wmi,mount_points_unread or
+          wmi,mount_points_partial; macOS: diskutil; Linux: sysfs).
+          Absent on status rows.
+        example: "-"
+        platforms: [windows, linux, darwin]
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.storage.topology
+  displayName: Storage Topology
+  version: 1.0.0
+  description: >
+    Reports the logical storage layers above the physical disks: LVM volume
+    groups and logical volumes, md arrays, multipath maps and APFS containers.
+    Read on Linux from /sys/class/block (device-mapper uuid and name, md level and
+    uuid, slaves) with no privilege: an LVM- uuid gives logical volume and volume
+    group rows, an mpath- uuid a multipath row, an md device an md row. The leg is
+    constrained (linux:topology:uncaptured_layout) whenever it lists a layer or meets
+    an LVM layer it cannot list (the internal layers of a thin pool, snapshot or
+    cache), because no LVM, md or multipath layout has been captured on real
+    hardware; those layers, other device-mapper targets, and a physical volume
+    with no active logical volume, are not listed. Read on macOS: one row per APFS
+    container on internal physical disks, naming its physical store partitions
+    (containers on external disks and disk images are omitted). It is constrained
+    with macos:topology:apfs_store_uncovered when a listed APFS partition is the
+    store of no reported container or a container that is not reported has a whole
+    listed disk as a store, with macos:topology:no_partitions when the disk list
+    holds no partition, with macos:topology:non_apfs_set_unread when an
+    AppleRAID or CoreStorage partition is present (that set is not read), and with
+    macos:diskutil_apfs_list:<cause> or macos:diskutil_list:<cause> when a read
+    failed. Windows does not read it yet: every dispatch there answers one
+    unsupported status row (windows:planned); Windows has no source ruled yet and
+    stays planned. It is dispatched by the daily device-record sync, so its status
+    (including the planned one) is recorded as the topology section of the record.
+  tags: [storage, disk, topology]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: disk_actions
+    action: topology
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    # status|topology|<level>|<reason>   (always first; the only row where the leg is planned)
+    # topology|<kind>|<name>|<uuid>|<members>|<detail>
+    columns:
+      - name: row_kind
+        type: string
+        description: >-
+          Row shape discriminator (the wire row's leading tag). Values: status
+          (exactly one per result, always first), topology (one per record read).
+        values: [status, topology]
+        example: status
+        platforms: [windows, linux, darwin]
+      - name: kind
+        type: string
+        description: >-
+          Layer kind. Values: lvm_vg, lvm_lv, md, multipath, apfs_container. Status rows: the action name.
+        example: "lvm_vg"
+        platforms: [windows, linux, darwin]
+      - name: name
+        type: string
+        description: >-
+          Layer name (macOS: the container reference, disk<N>). Status rows: the level (supported,
+          constrained or unsupported).
+        example: "vg0"
+        platforms: [windows, linux, darwin]
+      - name: uuid
+        type: string
+        description: >-
+          Layer UUID, or "-". Status rows: the reason token(s), comma-separated (<os>:planned,
+          or the Linux tokens linux:topology:...), or "-" when clean.
+        example: "-"
+        platforms: [windows, linux, darwin]
+      - name: members
+        type: string
+        description: >-
+          Comma-separated member devices, or "-". Absent on status rows.
+        example: "sda2,sdb2"
+        platforms: [windows, linux, darwin]
+      - name: detail
+        type: string
+        description: >-
+          Free text, or "-" (macOS: diskutil). Absent on status rows.
+        example: "-"
+        platforms: [windows, linux, darwin]
 
   approval:
     mode: auto

@@ -58,7 +58,7 @@
     "**`get_instance` never reports truncation.** `query` surfaces `error|row_cap_exceeded` when the shared helper's row cap is hit (`wmi_plugin.cpp:163-167`), but `get_instance` sets `row_cap = 1` deliberately (`wmi_plugin.cpp:192-195`) and never inspects `qres.truncated`, so a class with more properties than the helper can enumerate before its own cap looks identical to a class that genuinely has one property.",
     "**This plugin never sets a typed result status.** Every capture shows `UNDECLARED / UNKNOWN /` regardless of success or failure (`docs/samples/windows.txt:5,62`); a consumer must parse the `error|` row and exit code, not the status field, to tell success from failure.",
     "**Method invocation is dormant, not exposed.** `agents/shared/wmi_bounded.hpp` ships `exec_object_method` for calling a WMI instance method, whose only production caller (`bitlocker`, fixed method names, no action input) predates this gate, with an explicit warning that the first caller must add its own namespace/method allow-list (the `exec_object_method` doc comment in `wmi_bounded.hpp`) — do not wire it into this plugin without adding that gate.",
-    "**No row-index or discriminator column in the definition schema.** `query`'s real output is `row<N>|property|value`, but `content/definitions/wmi.yaml`'s `result.columns` only declares `property`/`value` for both actions — the row index is not modeled as a column."
+    "**No row-index or discriminator column in the definition schema.** `query`'s real output is `row<N>|property|value`, but `content/definitions/wmi.yaml`'s `result.columns` only declares `property`/`value` for both actions — the row index is not modeled as a column. A property value that ends in a backslash reads `/` in its last position (the row escape folds a trailing backslash so it cannot glue onto the delimiter); interior backslashes are kept."
   ],
   "definitions": [
     {
@@ -196,7 +196,7 @@
       "definition_id": "windows.wmi.query"
     }
   ],
-  "outputs_note": "Both actions emit pipe-delimited lines, not the two-column `property`/`value` shape the definition YAML's `result.columns` implies on its own: `query` writes one `row<N>|<property>|<value>` line per returned property (`wmi_plugin.cpp:159-160`) followed by a terminal `rows|<count>` line (`wmi_plugin.cpp:168`) and, if the shared helper's row cap was hit, an `error|row_cap_exceeded` line before it (`wmi_plugin.cpp:163-168`); `get_instance` writes one `property|<name>|<value>` line per property of the single matched instance, with no trailing count line (`wmi_plugin.cpp:201-203`). A property is omitted from either action's output entirely — never emitted with an empty value — when its VARIANT type isn't one `variant_to_string` knows how to stringify, including `VT_NULL`/`VT_EMPTY` (`variant_to_string` / `extract_row` in `wmi_bounded.hpp`).",
+  "outputs_note": "Both actions emit pipe-delimited lines (the property name and the value are each escaped: `|` becomes `\\|`, CR and LF become a space, interior backslashes are kept and a trailing backslash becomes `/`, so a WMI string cannot add columns or rows), not the two-column `property`/`value` shape the definition YAML's `result.columns` implies on its own: `query` writes one `row<N>|<property>|<value>` line per returned property (`wmi_plugin.cpp:159-160`) followed by a terminal `rows|<count>` line (`wmi_plugin.cpp:168`) and, if the shared helper's row cap was hit, an `error|row_cap_exceeded` line before it (`wmi_plugin.cpp:163-168`); `get_instance` writes one `property|<name>|<value>` line per property of the single matched instance, with no trailing count line (`wmi_plugin.cpp:201-203`). A property is omitted from either action's output entirely — never emitted with an empty value — when its VARIANT type isn't one `variant_to_string` knows how to stringify, including `VT_NULL`/`VT_EMPTY` (`variant_to_string` / `extract_row` in `wmi_bounded.hpp`).",
   "platforms": {
     "linux": "unsupported",
     "macos": "unsupported",
@@ -390,14 +390,13 @@
     "capability_rows": [
       "server/core/src/capability_decls/plugin_action_catalogue_d.hpp"
     ],
-    "changelog": [
-      "changelog.d/4895-wmi-firmware-vuln-hardening.fixed.md"
-    ],
+    "changelog": [],
     "definitions": [
       "content/definitions/wmi.yaml"
     ],
     "plugin": [
-      "agents/plugins/wmi/src/wmi_plugin.cpp"
+      "agents/plugins/wmi/src/wmi_plugin.cpp",
+      "agents/plugins/wmi/src/wmi_rows.hpp"
     ],
     "privilege_row": false,
     "tests": [
@@ -409,7 +408,7 @@
   "version": "1.1.0",
   "where_the_data_goes": [
     "**Instruction result only.** Rows travel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. Nothing in `server/` references `windows.wmi.query`/`windows.wmi.get_instance` or the `wmi` plugin name outside the capability-catalogue declaration (`server/core/src/capability_decls/plugin_action_catalogue_d.hpp:409-431`) — confirmed by grep across `server/`.",
-    "**Not consumed by** daily-sync inventory, the TAR warehouse, DEX, or metrics. Nothing runs on a schedule; the plugin executes only when an operator or workflow dispatches one of its two definitions (`content/definitions/wmi.yaml`, both `spec.execution.concurrency: per-device` with no `gather`).",
+    "**Not consumed by** daily-sync inventory, the Echo warehouse, DEX, or metrics. Nothing runs on a schedule; the plugin executes only when an operator or workflow dispatches one of its two definitions (`content/definitions/wmi.yaml`, both `spec.execution.concurrency: per-device` with no `gather`).",
     "**Sensitivity.** `query`/`get_instance` return whatever properties the requested WMI class exposes, so a row can carry anything that class holds — device identity (the sample capture's own `CSName|DESKTOP-04DNSIG`, plus serials/MACs from other classes), installed software (`Win32_Product` and similar), or user identity (`Win32_UserAccount`, `Win32_ComputerSystem.UserName`). The plugin constrains only the namespace and the SELECT-only/class-name shape, not which properties or classes are readable, so sensitivity is entirely caller- and class-dependent.",
     "**Siblings:** none declared — `wmi` is the operator-facing ad-hoc query surface; several other plugins (`hardware`, `license_scan`) use `agents/shared/wmi_bounded.hpp` internally for their own fixed queries (see the `wmi_bounded.hpp` header banner), and `bitlocker`'s parser reuses the helper's `WmiRow` type alias (`bitlocker_windows_wmi.hpp:17`) — none of them are peers of this plugin's two definitions.",
     "**MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition(\"windows.wmi.query\")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`."

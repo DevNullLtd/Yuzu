@@ -13,38 +13,24 @@ const char* const kInstructionPageTemplate =
 <title>Yuzu — Instructions</title>
 <link rel="stylesheet" href="/static/yuzu.css">
 <script src="/static/htmx.js"></script>
+<script src="/static/yuzu-dialog.js" defer></script>
+<script src="/static/yuzu-operate-extras.js" defer></script>
 <style>
 body{padding:0}
 button,input,select,textarea{font:inherit;color:inherit}
 code{font-family:var(--mds-font-family-mono);font-size:12.5px}
 /* page frame */
 .pg{padding:22px 28px 36px;display:flex;flex-direction:column;gap:20px}
-.ph h1{font-size:24px;font-weight:600;letter-spacing:-.015em;line-height:1.2;color:var(--ink)}
-.ph p{color:var(--mut);margin-top:4px;max-width:70ch}
-.tabs{display:flex;flex-wrap:wrap;gap:2px;border-bottom:1px solid var(--line)}
-.tab{padding:8px 14px;cursor:pointer;color:var(--mut);border-bottom:2px solid transparent;margin-bottom:-1px;font-weight:500;transition:color .12s}
-.tab:hover{color:var(--ink)}
-.tab.active{color:var(--ink);border-bottom-color:var(--hl);font-weight:600}
-/* panel: a bordered region, not a floating card */
-.panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--rad-panel);min-width:0}
+/* tabs, panel, .tw and tables are yuzu.css's; only the stacked-panel gap is local */
 .panel+.panel{margin-top:22px}
-.panel>.hd{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:12px 16px;border-bottom:1px solid var(--line)}
-.panel>.hd h2{font-size:14px;font-weight:600;color:var(--ink)}
-.panel>.hd .end{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.panel>.pb{padding:16px}
-.tw{overflow-x:auto}
 .empty-state{color:var(--mut);text-align:center;padding:32px 16px;font-size:13.5px;background:var(--surface);border:1px solid var(--line);border-radius:var(--rad-panel)}
 .panel .empty-state,.exec-detail .empty-state{background:none;border:0}
 .exec-detail .empty-state{padding:12px}
-.note{margin-bottom:12px;padding:12px 14px;border:1px solid var(--line2);border-radius:var(--rad-panel);background:var(--surface2);color:var(--ink2);font-size:13.5px}
-.note.warn{border-color:color-mix(in srgb,var(--warn) 50%,var(--line2))}
+.exec-detail .empty-state.result-degrade-banner{margin-bottom:12px;padding:8px 12px;text-align:left;color:var(--ink2);background:var(--surface2);border:1px solid color-mix(in srgb,var(--warn) 50%,var(--line2));border-radius:var(--rad-panel)}
+.exec-detail .result-degrade-banner b{color:var(--ink)}
+.note{margin-bottom:12px}
 .hint{color:var(--mut);font-size:12.5px}
-/* tables */
-table{width:100%;border-collapse:collapse}
-th{text-align:left;font-size:12.5px;font-weight:500;color:var(--mut);padding:8px 16px;background:var(--surface2);border-bottom:1px solid var(--line);white-space:nowrap}
-td{padding:var(--cell-y) 16px;border-bottom:1px solid var(--line);color:var(--ink2)}
-tr:last-child>td{border-bottom:0}
-tbody tr:hover>td{background:var(--surface2)}
+/* tables: row skin comes from yuzu.css (.tw table / .panel table) */
 td strong{color:var(--ink);font-weight:600}
 td.act{text-align:right;white-space:nowrap}
 .sub-id{display:block;font-size:12px;color:var(--faint)}
@@ -58,6 +44,13 @@ td.act{text-align:right;white-space:nowrap}
 .btn-danger{background:var(--raise);color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--line2))}
 .btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bad) 12%,transparent);border-color:var(--bad)}
 .btn-sm{height:28px;padding:0 10px;font-size:13px}
+.ox-filter{display:flex;flex-wrap:wrap;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line)}
+.ox-filter input{flex:1 1 140px;min-width:0}
+.ox-set{max-width:160px}
+.ox-pad{padding:10px 16px}
+#ox-expr{width:100%;box-sizing:border-box;font-family:var(--mds-font-family-mono);font-size:12.5px;min-height:60px}
+#ox-expr-box{display:none;margin-top:8px}
+#ox-expr-note{display:none;margin-top:8px;overflow-wrap:anywhere}
 /* forms */
 .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:16px}
 .form-group{display:flex;flex-direction:column;gap:5px;min-width:0}
@@ -171,13 +164,13 @@ textarea{height:auto;padding:8px 10px;min-height:84px;resize:vertical;font-famil
 .exec-detail-scope,.exec-detail-params{display:block;font-size:12.5px;background:var(--bg);border:1px solid var(--line);padding:6px 8px;border-radius:var(--rad-ctl);white-space:pre-wrap;word-break:break-all}
 @media (max-width:900px){.pg{padding:16px}.exec-form,.exec-detail-grid{grid-template-columns:1fr}.exec-detail-sidebar{grid-column:1;grid-row:auto}}
 </style>
-</head><body>
+</head><body data-page="instructions">
 
   <!--yuzu:shell--><!--/yuzu:shell-->
 
 )HTM"
     R"HTM(<div class="pg">
-<header class="ph"><div><h1>Instructions</h1><p>Author, validate and dispatch instructions.</p></div></header>
+<header class="page-header"><div><h1>Instructions</h1><p class="subtitle">Author, validate and dispatch instructions.</p></div></header>
 <div class="tabs">
     <div class="tab active" onclick="showTab('definitions',this)">Definitions</div>
     <div class="tab" onclick="showTab('executions',this)">Executions</div>
@@ -230,6 +223,21 @@ textarea{height:auto;padding:8px 10px;min-height:84px;resize:vertical;font-famil
             <select id="exec-scope">
               <option value="__all__">All agents</option>
             </select>
+          </div>
+          <div class="form-group">
+            <label for="ox-target-mode">Target</label>
+            <select id="ox-target-mode">
+              <option value="picker">Agent or group</option>
+              <option value="expression">Scope expression</option>
+            </select>
+            <div id="ox-expr-box">
+              <textarea id="ox-expr" maxlength="8192" spellcheck="false" aria-label="Scope expression" placeholder="ostype == &quot;windows&quot; AND tag:env == &quot;prod&quot;"></textarea>
+              <div class="ox-row-btns">
+                <button type="button" class="btn btn-secondary btn-sm" data-ox="expr-validate">Validate</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-ox="expr-preview">Preview</button>
+              </div>
+              <div id="ox-expr-note" class="note" role="status"></div>
+            </div>
           </div>
           <div id="exec-agent-list" class="agent-list"></div>
         </div>
@@ -482,6 +490,12 @@ function executeInstruction() {
   if (!selectedDef) return;
   var btn = document.getElementById('exec-btn');
   var status = document.getElementById('exec-status');
+  // The confirmation dialog lives in yuzu-operate-extras.js; without it this would be a
+  // one-click dispatch to the whole scope, so refuse.
+  if (!window.__yuzuExtrasReady) {
+    status.textContent = 'Page scripts did not load. Reload the page before dispatching.';
+    return;
+  }
   btn.disabled = true;
   status.textContent = 'Dispatching...';
 
@@ -626,7 +640,15 @@ function execCssEsc(s) {
   return String(s).replace(/(["\\])/g, '\\$1');
 }
 
+/* execId -> the one live watch of an open drawer: its pending retry and backoff. */
+var execWatches = (window.execWatches = window.execWatches || new Map());
+
 function execStopLiveUpdates(execId) {
+  var watch = execWatches.get(execId);
+  if (watch) {
+    clearTimeout(watch.timer);
+    execWatches.delete(execId);
+  }
   var es = execEventSources.get(execId);
   if (es) {
     try { es.close(); } catch (e) {}
@@ -727,22 +749,42 @@ function execScheduleDrawerRefresh(drawerEl, execId) {
     var content = drawerEl.querySelector('.exec-detail-content');
     if (!content) return;
     if (typeof htmx === 'undefined') return; // graceful no-op in tests
+    /* Issued from the row, like its first-load request, so htmx runs one after the
+       other: a slow first load cannot land after this read and overwrite it (#3844). */
     htmx.ajax('GET', '/fragments/executions/' + encodeURIComponent(execId) + '/detail',
-              { target: content, swap: 'innerHTML' });
+              { source: drawerEl.previousElementSibling, target: content, swap: 'innerHTML' });
   }, 500);
   execDrawerRefreshTimers.set(execId, t);
 }
 
 function execStartLiveUpdates(drawerEl, execId) {
   if (!execId || execEventSources.has(execId)) return;
-  /* `EventSource` is reused across reconnects via Last-Event-ID; the
-     server ring buffer replays anything we missed. The handler returns
-     410 Gone when the execution is already terminal — the browser
-     surfaces that as `error` and `readyState=CLOSED`. */
+  execStopLiveUpdates(execId);
+  var off = drawerEl.querySelector('.exec-live-off');
+  if (off) off.remove();
+  var watch = { drawer: drawerEl, opened: false, openedAt: 0, closes: 0, tries: 0, delay: 0,
+                timer: 0 };
+  execWatches.set(execId, watch);
+  execOpenStream(execId, watch);
+}
+
+function execOpenStream(execId, watch) {
+  var drawerEl = watch.drawer;
+  /* The browser's own reconnect (after a drop or `stream-renew`) keeps
+     Last-Event-ID, so the server ring buffer replays what was missed. A
+     refused one ends the EventSource; execProbe then opens a new one. */
   var url = '/sse/executions/' + encodeURIComponent(execId);
   var es;
   try { es = new EventSource(url); } catch (e) { return; }
   execEventSources.set(execId, es);
+  es.onopen = function() {
+    /* After a retry the new source has no Last-Event-ID: re-read the run. */
+    if (watch.delay) execScheduleDrawerRefresh(drawerEl, execId);
+    watch.opened = true;
+    watch.openedAt = Date.now();
+    watch.tries = 0;
+    watch.delay = 0;
+  };
   es.addEventListener('agent-transition', function(ev) {
     try { execApplyAgentTransition(drawerEl, execId, JSON.parse(ev.data)); }
     catch (err) {}
@@ -755,18 +797,95 @@ function execStartLiveUpdates(drawerEl, execId) {
     try { execApplyProgress(drawerEl, execId, JSON.parse(ev.data)); } catch (err) {}
   });
   es.addEventListener('execution-completed', function() {
-    /* Final refresh so the terminal state's responses + KPI duration
-       percentiles render correctly, then stop the EventSource. */
-    execScheduleDrawerRefresh(drawerEl, execId);
+    /* Stop the EventSource, then schedule the final refresh so the terminal
+       state's responses + KPI duration percentiles render. This order
+       matters: execStopLiveUpdates clears any pending refresh timer (#3844). */
     execStopLiveUpdates(execId);
+    execScheduleDrawerRefresh(drawerEl, execId);
   });
   es.addEventListener('heartbeat', function() {});
+  es.addEventListener('stream-closed', function(ev) {
+    var reason = '';
+    try { reason = JSON.parse(ev.data).reason; } catch (err) {}
+    if (reason !== 'authority_changed') {
+      /* The server ended this caller's access (#7815): no reconnect. */
+      execStopLiveUpdates(execId);
+      execScheduleDrawerRefresh(drawerEl, execId);
+      return;
+    }
+    /* What the caller may see changed: probe, and reattach if still admitted.
+       The wait doubles, up to 5 min, while streams keep closing within a minute. */
+    es.close();
+    execEventSources.delete(execId);
+    if (Date.now() - watch.openedAt >= 60000) watch.closes = 0;
+    watch.delay = watch.closes ? Math.min(1000 * Math.pow(2, watch.closes - 1), 300000) : 0;
+    watch.closes++;
+    execRetryLater(execId, watch, 300000);
+  });
   es.onerror = function() {
-    /* CONNECTING (0) is the auto-reconnect path — let it work. CLOSED (2)
-       means the server hung up permanently (410 Gone or auth lapsed);
-       drop the source. */
-    if (es.readyState === 2 /* CLOSED */) execStopLiveUpdates(execId);
+    /* CONNECTING (0) is the auto-reconnect path, let it work. CLOSED (2) means
+       a connect or reconnect was refused (410 for a finished run, a stream
+       limit, lapsed auth, or an outage). A stream that was open is retried
+       with backoff; one that never opened is dropped and the run re-read once:
+       it may have finished while nothing was listening (#3844). */
+    if (es.readyState !== 2 /* CLOSED */) return;
+    if (!watch.opened) {
+      execStopLiveUpdates(execId);
+      execScheduleDrawerRefresh(drawerEl, execId);
+      return;
+    }
+    es.close();
+    execEventSources.delete(execId);
+    execRetryLater(execId, watch);
   };
+}
+
+/* 1 s doubling to `cap` (60 s), each wait shortened by up to a quarter so tabs
+   spread out. Reset only by a successful open; 30 tries without one end the watch
+   (a lapsed session looks like an outage here, and each probe can be audited). */
+function execRetryLater(execId, watch, cap) {
+  clearTimeout(watch.timer);
+  if (++watch.tries > 30) {
+    execStopLiveUpdates(execId);
+    /* Outside the content box, so a later re-read does not wipe it. */
+    var box = watch.drawer.querySelector('.exec-detail-content');
+    if (box) box.insertAdjacentHTML('beforebegin',
+        '<p class="hint exec-live-off" role="status">Live updates unavailable.</p>');
+    return;
+  }
+  watch.delay = Math.min(watch.delay ? watch.delay * 2 : 1000, cap || 60000);
+  watch.timer = setTimeout(function() { execProbe(execId, watch); },
+                           watch.delay - Math.floor(Math.random() * watch.delay / 4));
+}
+
+/* EventSource hides the status, so ask with a plain fetch before reconnecting.
+   Not htmx: an htmx request during an outage gets HX-Redirect and leaves the
+   page. An outage or lapsed session reads as a sign-in redirect, 401 or 5xx
+   (retry); 403/404 is a real answer (stop). */
+function execProbe(execId, watch) {
+  if (execWatches.get(execId) !== watch) return;
+  if (watch.drawer.isConnected === false) { execStopLiveUpdates(execId); return; }
+  var init = { credentials: 'same-origin', cache: 'no-store' };
+  try { init.signal = AbortSignal.timeout(10000); } catch (e) {}
+  fetch('/fragments/executions/' + encodeURIComponent(execId) + '/detail?view=page', init)
+    .then(function(r) {
+      if (!r.redirected && (r.status === 403 || r.status === 404)) return null;
+      return r.ok && !r.redirected ? r.text() : '';
+    })
+    .catch(function() { return ''; })
+    .then(function(html) {
+      if (execWatches.get(execId) !== watch) return;
+      if (html === null) { execStopLiveUpdates(execId); return; }
+      var m = /data-slot="selected"[^>]*data-execution-status="([a-z_]+)"/.exec(html);
+      if (!m) {
+        execRetryLater(execId, watch);
+      } else if (m[1] === 'running' || m[1] === 'pending') {
+        execOpenStream(execId, watch);
+      } else {
+        execStopLiveUpdates(execId);
+        execScheduleDrawerRefresh(watch.drawer, execId);
+      }
+    });
 }
 
 function toggleExecDetail(row) {
@@ -810,6 +929,8 @@ function toggleExecDetail(row) {
    server holds the per-connection sink_state until httplib's keep-alive
    timeout (~5s) expires. */
 window.addEventListener('beforeunload', function() {
+  execWatches.forEach(function(watch) { clearTimeout(watch.timer); });
+  execWatches.clear();
   execEventSources.forEach(function(es) { try { es.close(); } catch (e) {} });
   execEventSources.clear();
 });
@@ -933,6 +1054,7 @@ extern const char* const kInstructionEditorHtml = R"HTM(
     <div id="yaml-mode" style="display:none">
         <form hx-post="/api/instructions/yaml" hx-target="#editor-alerts" hx-swap="innerHTML">
             <input type="hidden" name="id" value="{{DEF_ID}}">
+            <input type="hidden" name="updated_at" value="{{DEF_UPDATED_AT}}">
             <div class="form-group full">
                 <label>YAML Source (apiVersion: yuzu.io/v1alpha1)</label>
                 <div class="yaml-legend">

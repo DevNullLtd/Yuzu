@@ -22,11 +22,11 @@
 /// fully exercised through the sink; the wire-level chunked SSE framing
 /// itself is deliberately NOT unit-tested (covered by UAT/integration
 /// instead) because `TestRouteSink` does not drive httplib's actual socket
-/// I/O loop. `HttplibRouteSink::Get` forwards byte-identically to
-/// `httplib::Server::Get` in production, so nothing about moving this
-/// route's REGISTRATION onto the sink changes its runtime behaviour — only
-/// its TEST reachability changes (for the better: this route previously had
-/// NO unit coverage at all). `test_legacy_events_routes.cpp` mirrors
+/// I/O loop. `HttplibRouteSink::Get` registers the handler wrapped by the server's
+/// post-read stage (and throws `std::logic_error` when the server has none and the sink is
+/// not `ExemptNoStage`); the wrapper runs the stage before this handler. Moving this
+/// route's REGISTRATION onto the sink also changes its TEST reachability (for the better:
+/// this route previously had NO unit coverage at all). `test_legacy_events_routes.cpp` mirrors
 /// `test_rest_api_events.cpp`'s split exactly.
 ///
 /// Every handler body is copied verbatim from server.cpp; the changes are
@@ -57,23 +57,28 @@
 ///
 /// Route (1) — gate in parens:
 ///   GET /events   (deny_service_scoped_fn "events.stream.access_denied",
-///                  THEN a permissive best-effort `resolve_session_fn` call
-///                  that only affects the per-principal admission-control
-///                  bucket size — never a hard 401; the pre-routing
-///                  chokepoint is the actual authentication gate for this
-///                  route, exactly as documented in the handler's own
-///                  in-body comment, preserved verbatim below)
+///                  THEN `fleet_read_fn` on Response:Read and Execution:Read, unrestricted
+///                  only, THEN `resolve_session_fn`: it names the principal the lease, the
+///                  recheck and the close row use, and no answer there is a 503. The
+///                  pre-routing chokepoint is the authentication gate for this route.)
+
+#include "authz_gates.hpp"
+#include "stream_attach.hpp" // authz::FleetReadGate - FleetReadFn (WP06 F11)
 
 #include <yuzu/server/auth.hpp>
 
 #include <httplib.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 
 namespace yuzu::server {
 class HttpRouteSink;
+namespace stream_revalidate {
+struct StreamAuthorityApi; // #7815: stream_authority_api.hpp
+} // namespace stream_revalidate
 namespace detail {
 class EventBus;
 class StreamBudget;
@@ -98,14 +103,37 @@ struct Deps {
                            const std::string& target_id)>;
     /// Wraps `AuthRoutes::resolve_session` — same shape/posture as every
     /// other #2542 module's `resolve_session_fn` (non-blocking, never
-    /// writes to `res`). Here it is a best-effort "who is this" lookup that
-    /// only widens the per-principal admission-control bucket for a
-    /// resolvable session; an unresolvable one keeps the anonymous bucket,
-    /// never a denial.
+    /// writes to `res`). It only confirms the session the gates admitted
+    /// (`stream_attach.hpp`): when wired and it returns nothing, or another
+    /// credential, for a request both gates just admitted, the route answers
+    /// 503 (#7815).
     using ResolveSessionFn = std::function<std::optional<auth::Session>(const httplib::Request&)>;
 
+    /// WP06 F11: the injected twin of `AuthRoutes::require_fleet_read` (same
+    /// shape and the SAME server.cpp lambda as `WorkflowRoutes::FleetReadFn`).
+    /// The legacy bus carries pre-rendered, UNTAGGED fragments for every agent,
+    /// so it cannot be filtered per agent: the stream is admitted ONLY to a
+    /// caller with unrestricted (TOP) `Response:Read` AND `Execution:Read`
+    /// authority. Empty (unwired) fails CLOSED (503), never falls through.
+    using FleetReadFn =
+        std::function<authz::FleetReadGate(const httplib::Request&, httplib::Response&,
+                                           const std::string& securable_type,
+                                           const std::string& operation)>;
+
+    /// Same shape as every sibling route's audit closure (`WorkflowRoutes::Deps::audit_fn`). Used
+    /// to record the refusal of an ADMITTED-but-scoped caller (the fleet-read gate audits its own
+    /// 401/403/503 refusals; this one is the route's own). Unwired: the refusal still stands.
+    using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
+                                       const std::string& result, const std::string& target_type,
+                                       const std::string& target_id, const std::string& detail)>;
+
     DenyServiceScopedFn deny_service_scoped_fn;
+    FleetReadFn fleet_read_fn;
+    AuditFn audit_fn;
     ResolveSessionFn resolve_session_fn;
+    /// `AuthRoutes::audit_as_session_fn()`: the route's own refusal row names the admitted
+    /// session. Unwired (tests): `audit_fn`.
+    yuzu::server::stream_attach::AuditAsSessionFn audit_as_session_fn;
     /// `ServerImpl::event_bus_` (`detail::EventBus`, by-value member) — the
     /// legacy dashboard bus this route subscribes to. Never null in
     /// production.
@@ -115,6 +143,11 @@ struct Deps {
     /// httplib pool. Null disables admission control for this route (same
     /// posture as every other streaming surface's null-budget fallback).
     yuzu::server::detail::StreamBudget* stream_budget{nullptr};
+    /// #7815: the stream authority seam of this stream (recheck, close audit, clock, cadence).
+    /// Unwired (null) fails CLOSED: the route answers 503 at attach, before the lease and the
+    /// bus subscription, because an unwired seam must never mean "the stream is never
+    /// rechecked". server.cpp always wires it (a lexical gate pins that).
+    std::shared_ptr<const yuzu::server::stream_revalidate::StreamAuthorityApi> stream_authority_api;
 };
 
 /// Register the legacy `GET /events` SSE route against `sink`.

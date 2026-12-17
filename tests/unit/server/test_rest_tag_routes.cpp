@@ -13,10 +13,12 @@
 #include "tag_store.hpp"
 
 #include "../test_helpers.hpp"
+#include "test_mgmt_group_pg_helper.hpp" // PG-backed ManagementGroupStore
 #include "test_route_sink.hpp"
 #include "test_tag_store_pg_helper.hpp" // PG-backed TagStore (ADR-0050)
 
 #include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
 
 #include "pg/pg_raii.hpp"
 
@@ -108,7 +110,7 @@ struct TagRouteHarness {
                             /*response_store=*/nullptr, /*instruction_store=*/nullptr,
                             /*execution_tracker=*/nullptr, /*schedule_engine=*/nullptr,
                             /*approval_manager=*/nullptr, &tag_store,
-                            /*audit_store=*/nullptr, /*service_group_fn=*/{},
+                            /*audit_store=*/nullptr,
                             /*tag_push_fn=*/{}, /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
                             /*device_token_store=*/nullptr, /*license_store=*/nullptr,
@@ -339,11 +341,9 @@ TEST_CASE("REST DELETE /api/v1/tags — a non-service-scoped session deleting "
 TEST_CASE("REST PUT /api/v1/tags — a non-service-scoped session writing the "
           "service tag is unaffected (#3289 regression)",
           "[pg][rest][tag][service_scope]") {
-    // NOTE: the harness registers an empty service_group_fn, so this does
-    // NOT exercise ensure_service_management_group's own firing — only that
-    // the #3289 guard doesn't block a non-service-scoped write. The
-    // management-group side effect has its own coverage in
-    // test_rest_api_v1.cpp / the legacy-dashboard tests, not here.
+    // Only that the #3289 guard doesn't block a non-service-scoped write.
+    // That a `service` write creates no management group is pinned by the
+    // case "a service tag write creates no management group" below.
     TagRouteHarness h; // token_scope_service left empty
     h.scope_allow = true;
     auto res = h.put(kBody);
@@ -351,6 +351,71 @@ TEST_CASE("REST PUT /api/v1/tags — a non-service-scoped session writing the "
     CHECK(res->status == 200);
     CHECK(h.scope_fn_called);
     CHECK(tag_value(h.tag_store, "agent-B", "service") == "ServiceA");
+}
+
+// ── #6352: a `service` tag write creates NO management group ──────────────
+//
+// The route used to call a server helper that created a dynamic
+// `Service: <value>` group. The helper and its parameter are gone. This case
+// registers the routes with a REAL ManagementGroupStore (the shared
+// TagRouteHarness passes none) and proves the write leaves the group table
+// untouched. The handler's capture list holds no group store today, so this is
+// an end-to-end pin for a future change that adds one, not proof of a removed
+// code path on its own.
+
+TEST_CASE("REST PUT /api/v1/tags: a service tag write creates no management group (#6352)",
+          "[pg][rest][tag][service_scope]") {
+    yuzu::test::TagStorePg tag_bundle;
+    yuzu::test::ManagementGroupStorePg groups;
+    REQUIRE(tag_bundle->is_open());
+    auto before = groups->list_groups_checked();
+    REQUIRE(before.has_value());
+
+    yuzu::server::test::TestRouteSink sink;
+    RestApiV1 api;
+    auto auth_fn = [](const httplib::Request&,
+                      httplib::Response&) -> std::optional<auth::Session> {
+        auth::Session s;
+        s.username = "alice";
+        return s;
+    };
+    auto perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                      const std::string&) -> bool { return true; };
+    auto audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
+                       const std::string&, const std::string&, const std::string&) -> bool {
+        return true;
+    };
+    RestApiV1::ScopedPermFn scoped_fn = [](const httplib::Request&, httplib::Response&,
+                                           const std::string&, const std::string&,
+                                           const std::string&) -> bool { return true; };
+    api.register_routes(sink, auth_fn, perm_fn, audit_fn,
+                        /*rbac_store=*/nullptr, /*mgmt_store=*/groups.get(),
+                        /*token_store=*/nullptr, /*quarantine_store=*/nullptr,
+                        /*response_store=*/nullptr, /*instruction_store=*/nullptr,
+                        /*execution_tracker=*/nullptr, /*schedule_engine=*/nullptr,
+                        /*approval_manager=*/nullptr, tag_bundle.get(),
+                        /*audit_store=*/nullptr,
+                        /*tag_push_fn=*/{}, /*inventory_store=*/nullptr,
+                        /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
+                        /*device_token_store=*/nullptr, /*license_store=*/nullptr,
+                        /*guaranteed_state_store=*/nullptr, /*metrics_registry=*/nullptr,
+                        /*session_revoke_fn=*/{}, /*execution_event_bus=*/nullptr,
+                        /*result_set_store=*/nullptr, /*command_dispatch_fn=*/{},
+                        /*step_up_fn=*/{}, /*guardian_push_fn=*/{}, /*dex_perf_fn=*/{},
+                        /*network_api=*/{}, /*lockout_clear_fn=*/{},
+                        /*baseline_store=*/nullptr, scoped_fn);
+
+    auto res = sink.Put("/api/v1/tags",
+                        R"({"agent_id":"agent-B","key":"service","value":"printers"})",
+                        "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(tag_value(*tag_bundle, "agent-B", "service") == "printers");
+
+    CHECK_FALSE(groups->find_group_by_name("Service: printers").has_value());
+    auto after = groups->list_groups_checked();
+    REQUIRE(after.has_value());
+    CHECK(after->size() == before->size());
 }
 
 // ── Store-degrade classification at the ROUTE layer (governance qa-1: the
@@ -410,4 +475,83 @@ TEST_CASE("REST v1 tag routes classify caller errors as 400 (the 503/400 mutant 
     REQUIRE(del);
     CHECK(del->status == 404);
     CHECK(has_audit(h.audit_events, "tag.delete/not_found/agent-B:missing-key"));
+}
+
+// #7811: the id reaches `target_id` (agent_id:key) on every audit row of these routes, and the
+// service-tag guard writes a denial row from it before the scoped gate, so an over-long or
+// control-byte id is refused with a 400 before either and before any audit row. A service-scoped
+// session is used so the service-tag guard would deny and audit `service` writes if it ran first.
+TEST_CASE("REST PUT and DELETE /api/v1/tags: an unsafe agent id is a 400 before the service-tag "
+          "guard, the scoped gate or any audit row",
+          "[pg][rest][tag][authz][audit]") {
+    TagRouteHarness h;
+    h.token_scope_service = "ServiceA";
+    const std::vector<std::string> bad = {std::string(257, 'a'), std::string("dev\0A", 5),
+                                          "dev\r\nA", "dev\nA", "dev\tA"};
+    for (const auto& id : bad) {
+        INFO(id.substr(0, 16));
+        auto put =
+            h.put(nlohmann::json{{"agent_id", id}, {"key", "service"}, {"value", "ServiceA"}}.dump());
+        REQUIRE(put);
+        CHECK(put->status == 400);
+        CHECK(nlohmann::json::parse(put->body)["error"]["message"] == "Invalid device id.");
+        auto del = h.del(id, "service");
+        REQUIRE(del);
+        CHECK(del->status == 400);
+        CHECK(nlohmann::json::parse(del->body)["error"]["message"] == "Invalid device id.");
+    }
+    CHECK_FALSE(h.scope_fn_called);
+    CHECK(h.audit_events.empty());
+
+    // A 256-byte printable id is safe: it reaches the service-tag guard, which denies the
+    // service-scoped session's `service` write (403) and audits it.
+    auto edge = h.put(nlohmann::json{{"agent_id", std::string(256, 'a')},
+                                     {"key", "service"},
+                                     {"value", "ServiceB"}}
+                          .dump());
+    REQUIRE(edge);
+    CHECK(edge->status == 403);
+    CHECK(h.audit_events.size() == 1);
+}
+
+// #7811: the tag KEY reaches `target_id` (agent_id:key) on the failure row `set_tag_checked` leaves
+// and on a delete's `not_found` row, and the audit store keeps CR, LF and TAB, so a key over 64
+// bytes or with a byte below 0x20 is refused with a 400 before the service-tag guard, the scoped
+// gate and any audit row. The gate here admits every caller, so a 400 with the gate never asked
+// proves the key check runs first; a revert leaves a row carrying the key.
+TEST_CASE("REST PUT and DELETE /api/v1/tags: an unsafe tag key is a 400 before the service-tag "
+          "guard, the scoped gate or any audit row",
+          "[pg][rest][tag][authz][audit]") {
+    TagRouteHarness h;
+    h.token_scope_service = "ServiceA";
+    const std::vector<std::string> bad = {std::string(65, 'k'), std::string("k\0y", 3), "k\r\ny",
+                                          "k\ny", "k\ty"};
+    for (const auto& key : bad) {
+        INFO(key.substr(0, 16));
+        auto put =
+            h.put(nlohmann::json{{"agent_id", "agent-A"}, {"key", key}, {"value", "v"}}.dump());
+        REQUIRE(put);
+        CHECK(put->status == 400);
+        CHECK(nlohmann::json::parse(put->body)["error"]["message"] == "Invalid tag key.");
+        auto del = h.del("agent-A", key);
+        REQUIRE(del);
+        CHECK(del->status == 400);
+        CHECK(nlohmann::json::parse(del->body)["error"]["message"] == "Invalid tag key.");
+    }
+    CHECK_FALSE(h.scope_fn_called);
+    CHECK(h.audit_events.empty());
+
+    // A 64-byte printable key is safe: the write reaches the scoped gate and is stored, and the
+    // delete reaches the store.
+    const std::string edge(64, 'k');
+    auto put =
+        h.put(nlohmann::json{{"agent_id", "agent-A"}, {"key", edge}, {"value", "v"}}.dump());
+    REQUIRE(put);
+    CHECK(put->status == 200);
+    CHECK(h.scope_fn_called);
+    CHECK(tag_value(h.tag_store, "agent-A", edge) == "v");
+    auto del = h.del("agent-A", edge);
+    REQUIRE(del);
+    CHECK(del->status == 200);
+    CHECK(tag_value(h.tag_store, "agent-A", edge).empty());
 }

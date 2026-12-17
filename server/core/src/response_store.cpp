@@ -6,10 +6,13 @@
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "response_cap_rules.hpp"
 #include "result_parsing.hpp"
 #include "utf8_sanitize.hpp"
 
+#include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp>
+#include <yuzu/server/auth.hpp>
 
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
@@ -26,6 +29,11 @@
 
 namespace yuzu::server {
 
+// The cap-refusal warning budget keys on a whole agent id (the budget treats keys that share its
+// key bound as one agent, bounded_audit_budget.hpp).
+static_assert(kCapLogBudgetKeyBytes >= auth::kMaxAgentIdLength,
+              "the cap-refusal warning budget must key on a whole agent id");
+
 namespace {
 
 constexpr const char* kStoreName = "response_store";
@@ -41,23 +49,30 @@ constexpr std::chrono::milliseconds kIngestTimeout{500};
 // Ingest bounds (#2691, Doomgoose finding #4): this store shares the same PG
 // pool the auth/RBAC substrate leases from — an enrolled agent streaming
 // large or high-cardinality output can pressure that shared pool, degrading
-// auth reads, not just this store's own. `kMaxIngestBytes` matches the
-// agent's own per-dispatch cap (agent.cpp's `kCaptureMaxBytes`, 2 MiB) —
-// generous enough that a well-behaved agent never truncates, a backstop
-// against a compromised agent binary that bypasses its own cap (the same
-// premise finding #8's resolution already accepted for the NUL-density
-// question). `kMaxFacetsPerResponse` bounds facet cardinality independent of
-// output size — a highly-repetitive tabular output can carry many distinct
-// values without approaching the byte cap.
+// auth reads, not just this store's own. `kMaxIngestBytes` bounds ONE ROW's
+// output/error_detail and matches the agent's own per-dispatch cap
+// (agent.cpp's `kCaptureMaxBytes`, 2 MiB) — generous enough that a
+// well-behaved agent never truncates, a backstop against a compromised agent
+// binary that bypasses its own cap (the same premise finding #8's resolution
+// already accepted for the NUL-density question). It does NOT bound how many
+// rows one (instruction_id, agent_id) pair can accumulate: that is
+// `max_rows_per_agent_` (#561). `kMaxFacetsPerResponse` bounds facet
+// cardinality independent of output size — a highly-repetitive tabular output
+// can carry many distinct values without approaching the byte cap.
 constexpr std::size_t kMaxIngestBytes = 2ull * 1024 * 1024;
 constexpr std::size_t kMaxFacetsPerResponse = 5'000;
 constexpr const char* kTruncationMarker = "\n...[truncated by server ingest cap]";
+// Appended to a capped pair's newest retained row (#561) so a reader can tell a stream whose
+// tail was dropped by the per-pair row cap from a complete one; the sibling of kTruncationMarker
+// (which marks the per-ROW byte cap).
+constexpr const char* kRowCapMarker = "\n...[rows past per-agent cap dropped]";
 
 // Ingest-drop / read-degrade reason labels (ADR-0037 label convention).
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
 constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
 constexpr const char* kReasonQueryError = "query_error";
 constexpr const char* kReasonMalformedIdentity = "malformed_identity_field";
+constexpr const char* kReasonPerAgentCap = "per_agent_cap";
 constexpr const char* kDegradeSource = "response_store";
 // Sample the per-site degrade WARN so a sustained PG outage cannot flood the
 // log — the counter is the continuous signal, the log a sampled breadcrumb.
@@ -283,6 +298,12 @@ void note_ingest_dropped(yuzu::MetricsRegistry* metrics, const char* reason) {
             .increment();
 }
 
+void note_facets_dropped(yuzu::MetricsRegistry* metrics, const char* reason, std::size_t n) {
+    if (metrics && n > 0)
+        metrics->counter(kResponseFacetsDroppedMetric, {{"reason", reason}})
+            .increment(static_cast<double>(n));
+}
+
 // Shared body for every degrade-distinguishable read (ADR-0039, mirrors
 // GuaranteedStateStore's `dex_read<Result>` template — adapted to return
 // `std::optional<Result>` since ResponseStore's reads are nullopt-on-degrade,
@@ -386,10 +407,45 @@ const std::vector<pg::PgMigration>& migrations() {
         // Landed as a NEW migration, not folded into v1's CREATE TABLE:
         // PgMigrationRunner stamps schema_meta(store, version) once per
         // numbered migration and never replays a modified one, so editing
-        // v1 in place would silently no-op on any database that already
-        // ran this store's migrations (#2691, Sol plan review).
+        // v1 in place would not run on any database that already ran this
+        // store's migrations (#2691, Sol plan review); since #7158 the runner
+        // also refuses such a database at start, because the recorded hash of
+        // v1 no longer matches.
         {2, R"(
             ALTER TABLE responses ADD COLUMN plugin_result_status INTEGER NOT NULL DEFAULT 0;
+        )"},
+        // v3 (Echo rename, upgrade window): stored responses and their facets follow the renamed
+        // definition ids so the per-instruction response views keep pre-rename rows, and the
+        // stored plugin label follows the renamed plugin. Three sequential passes over the
+        // retained history (a default-collation btree cannot serve a prefix LIKE), idempotent.
+        // SET LOCAL lifts the pool's per-lease statement_timeout for this step's transaction only
+        // (precedent: approval_manager.cpp v2): a multi-million-row store runs past the 30 s cap,
+        // which would cancel the statement, roll the version back and leave the store reporting
+        // "persistence disabled" on every boot.
+        {3, R"(
+            SET LOCAL statement_timeout = 0;
+            UPDATE responses SET instruction_id = replace(instruction_id,
+                'crossplatform.tar.', 'crossplatform.echo.')
+                WHERE instruction_id LIKE 'crossplatform.tar.%';
+            UPDATE response_facets SET instruction_id = replace(instruction_id,
+                'crossplatform.tar.', 'crossplatform.echo.')
+                WHERE instruction_id LIKE 'crossplatform.tar.%';
+            UPDATE responses SET plugin = 'echo' WHERE plugin = 'tar';
+        )"},
+        // v4 (#561): serves store()'s per-pair row count and its terminal probe (`status <> 0`,
+        // carried by the third column): both are bounded by the (instruction_id, agent_id)
+        // prefix, so neither touches more than the pair's own rows. SET LOCAL for the same
+        // reason v3 states: a multi-million row build past the 30 s pool statement_timeout would
+        // cancel, roll the version back and refuse boot. (The pool's 10 s lock_timeout is not
+        // lifted: a build that cannot take its SHARE lock in that time rolls back and refuses
+        // boot too; docs/postgres-store-playbook.md has the recovery.) IF NOT EXISTS: a re-run
+        // against a database whose version stamp was rewound (the
+        // Echo rename upgrade-window tests do exactly that) must not fail on the index it
+        // already built.
+        {4, R"(
+            SET LOCAL statement_timeout = 0;
+            CREATE INDEX IF NOT EXISTS idx_resp_instr_agent_status
+                ON responses(instruction_id, agent_id, status);
         )"},
     };
     return kMigrations;
@@ -400,8 +456,9 @@ const std::vector<pg::PgMigration>& migrations() {
 // ── Construction ─────────────────────────────────────────────────────────────
 
 ResponseStore::ResponseStore(pg::PgPool& pool, int retention_days,
-                             std::function<int64_t()> now_fn)
-    : pool_(pool), retention_days_(retention_days), now_fn_(std::move(now_fn)) {
+                             std::function<int64_t()> now_fn, int max_rows_per_agent)
+    : pool_(pool), retention_days_(retention_days), now_fn_(std::move(now_fn)),
+      max_rows_per_agent_(max_rows_per_agent) {
     auto lease = pool_.acquire();
     if (!lease) {
         spdlog::error("ResponseStore: no database connection at construction ({}) — response "
@@ -414,8 +471,8 @@ ResponseStore::ResponseStore(pg::PgPool& pool, int retention_days,
         return;
     }
     open_ = true;
-    spdlog::info("ResponseStore initialized (schema {}, retention={}d)", kStoreName,
-                retention_days_);
+    spdlog::info("ResponseStore initialized (schema {}, retention={}d, max_rows_per_agent={})",
+                 kStoreName, retention_days_, max_rows_per_agent_);
 }
 
 int64_t ResponseStore::compute_ttl_epoch() const {
@@ -431,12 +488,26 @@ int64_t ResponseStore::compute_ttl_epoch() const {
     return now_epoch() + static_cast<int64_t>(retention_days_) * 86400;
 }
 
+void seed_response_facet_metrics(yuzu::MetricsRegistry& m) {
+    m.describe(kResponseFacetsDroppedMetric,
+               "Response facet rows that did not persist, by reason (value_too_long = longer "
+               "than the facet value bound and excluded; cap = past the per-response facet "
+               "cardinality cap; batch_failed = the facet insert failed and none of the "
+               "response's facets persisted) - counted only for responses that were stored, "
+               "whose row and output persist in every counted case; a failure of the "
+               "SAVEPOINT machinery itself aborts the whole response and is counted by "
+               "ingest_dropped_total{reason=query_error} only",
+               "counter");
+    for (const auto* reason : {kFacetDropValueTooLong, kFacetDropCap, kFacetDropBatchFailed})
+        m.counter(kResponseFacetsDroppedMetric, {{"reason", reason}});
+}
+
 // ── Ingest (fail-soft) ────────────────────────────────────────────────────────
 
-void ResponseStore::store(const StoredResponse& resp) {
+StoreOutcome ResponseStore::store(const StoredResponse& resp) {
     if (!open_) {
         note_ingest_dropped(metrics_, kReasonStoreNotOpen);
-        return;
+        return StoreOutcome::Failed;
     }
 
     // #2691 (UP-5, widened by Gate 8 security-guardian): reject before
@@ -451,9 +522,9 @@ void ResponseStore::store(const StoredResponse& resp) {
         has_embedded_nul(resp.plugin) || has_embedded_nul(resp.agent_id)) {
         spdlog::warn("ResponseStore: dropping response with an embedded NUL byte in "
                      "instruction_id/execution_id/plugin/agent_id (agent={})",
-                     resp.agent_id);
+                     ::yuzu::log_id_token(resp.agent_id));
         note_ingest_dropped(metrics_, kReasonMalformedIdentity);
-        return;
+        return StoreOutcome::Failed;
     }
 
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -496,8 +567,79 @@ void ResponseStore::store(const StoredResponse& resp) {
     // from "began, but something inside failed" (kReasonQueryError) — the
     // pool/BEGIN failure classes with_txn_for's own bool return collapses.
     bool reached_txn = false;
+    bool capped = false;
+    // Facet-drop deltas are accumulated here and published only once the response
+    // transaction has committed: a facet counter counts facets of a STORED response.
+    // If the SAVEPOINT machinery itself fails, the transaction is aborted and the
+    // whole response is dropped (counted by ingest_dropped alone), so publishing
+    // from inside the callback would count facets of a response that never persisted.
+    std::size_t facets_too_long = 0;
+    std::size_t facets_capped = 0;
+    std::size_t facets_batch_failed = 0;
     const bool ok = pool_.with_txn_for(kIngestTimeout, [&](PGconn* conn) -> bool {
         reached_txn = true;
+        // Per-pair row cap (#561; the bound: response_cap_rules.hpp). One round trip, both
+        // halves bounded by the pair's prefix on idx_resp_instr_agent_status (at most cap +
+        // overshoot entries, whatever the status values): the pair's row count and, for a
+        // terminal frame only (the CASE skips the probe for RUNNING), whether the pair already
+        // holds a terminal row. "Terminal" is `status <> 0` in BOTH places (the admit predicate
+        // and the probe): CommandResponse.Status is an open proto3 enum, so an agent can put a
+        // value outside 0..4 on the wire (the callers cast it unchecked), and two different
+        // definitions would let such a frame be admitted past the cap forever. A probe that
+        // cannot run refuses the row (query_error) rather than admit it unbounded. No advisory
+        // lock; bound under concurrency: response_cap_rules.hpp.
+        const bool is_terminal = resp.status != 0;
+        pg::PgResult probe = pg::exec_params(
+            conn,
+            "SELECT (SELECT count(*) FROM (SELECT 1 FROM response_store.responses "
+            "WHERE instruction_id=$1 AND agent_id=$2 LIMIT $3::bigint) s), "
+            "CASE WHEN $4::boolean THEN EXISTS(SELECT 1 FROM response_store.responses "
+            "WHERE instruction_id=$1 AND agent_id=$2 AND status <> 0) ELSE false END",
+            std::vector<std::string>{resp.instruction_id, resp.agent_id,
+                                     std::to_string(max_rows_per_agent_),
+                                     is_terminal ? "true" : "false"});
+        if (probe.status() != PGRES_TUPLES_OK || PQntuples(probe.get()) != 1) {
+            spdlog::warn("ResponseStore: per-agent cap probe failed for instruction={} "
+                         "agent={}: {}",
+                         ::yuzu::log_id_token(resp.instruction_id),
+                         ::yuzu::log_id_token(resp.agent_id), PQerrorMessage(conn));
+            return false;
+        }
+        if (!per_agent_cap_admits(to_i64(PQgetvalue(probe.get(), 0, 0)), max_rows_per_agent_,
+                                  is_terminal, to_bool(PQgetvalue(probe.get(), 0, 1)))) {
+            // Mark the pair's newest retained row so a reader can tell a capped stream from a
+            // complete one (the sibling of kTruncationMarker). One idempotent UPDATE in this
+            // transaction: the suffix compare makes every refusal after the first a no-op.
+            // `timestamp + 0` is deliberate: a bare `ORDER BY timestamp DESC LIMIT 1` lets the
+            // planner walk idx_resp_instr_ts backwards filtering on agent_id, which reads every
+            // row of the instruction newer than this pair (measured: 10,000 entries filtered on a
+            // 2,000-agent command whose capped pair was its oldest). The expression forces the
+            // access path to be the pair's prefix on idx_resp_instr_agent_status (at most cap +
+            // overshoot entries) and a top-1 sort over them. Fail-closed like the probe: a marker
+            // that cannot be written rolls back (query_error).
+            pg::PgResult mark = pg::exec_params(
+                conn,
+                "UPDATE response_store.responses SET output = output || $3::text "
+                "WHERE id = (SELECT id FROM response_store.responses "
+                "WHERE instruction_id=$1 AND agent_id=$2 "
+                "ORDER BY timestamp + 0 DESC, id DESC LIMIT 1) "
+                "AND right(output, length($3::text)) <> $3::text",
+                std::vector<std::string>{resp.instruction_id, resp.agent_id, kRowCapMarker});
+            if (mark.status() != PGRES_COMMAND_OK) {
+                spdlog::warn("ResponseStore: per-agent cap marker failed for instruction={} "
+                             "agent={}: {}",
+                             ::yuzu::log_id_token(resp.instruction_id),
+                             ::yuzu::log_id_token(resp.agent_id), PQerrorMessage(conn));
+                return false;
+            }
+            capped = true;
+            return true; // commits the marker; not a query_error
+        }
+        // The overflow terminal row admitted at rows == cap is deliberately NOT marked here: that
+        // state is reachable with zero drops (the probe is LIMIT-bounded and reads no output), so
+        // a marker would label a complete stream as capped. The marker stays on the row before the
+        // gap; a terminal row admitted after a refusal is marked itself only if frames are
+        // refused after it.
         pg::PgResult ins = pg::exec_params(
         conn,
         "INSERT INTO response_store.responses (instruction_id, agent_id, timestamp, status, "
@@ -512,7 +654,8 @@ void ResponseStore::store(const StoredResponse& resp) {
                                  std::to_string(resp.plugin_result_status)});
         if (ins.status() != PGRES_TUPLES_OK || PQntuples(ins.get()) != 1) {
             spdlog::warn("ResponseStore: insert failed for instruction={} agent={}: {}",
-                         resp.instruction_id, resp.agent_id, PQerrorMessage(conn));
+                         ::yuzu::log_id_token(resp.instruction_id),
+                         ::yuzu::log_id_token(resp.agent_id), PQerrorMessage(conn));
             return false; // with_txn_for rolls back
         }
         const int64_t response_id = to_i64(PQgetvalue(ins.get(), 0, 0));
@@ -543,10 +686,28 @@ void ResponseStore::store(const StoredResponse& resp) {
                         facets[i][fields[i]]++;
                 }
             }
+            // Exclude (never truncate) a value over kMaxFacetValueBytes: one value the
+            // btree cannot index fails the whole INSERT batch and with it every other
+            // facet of the response. Filtered here, not at accumulation, so the count
+            // is of DISTINCT excluded (column, value) pairs.
             std::vector<std::tuple<int, std::string, int>> flat;
+            std::size_t excluded_too_long = 0;
             for (const auto& [col_idx, value_counts] : facets)
-                for (const auto& [value, count] : value_counts)
-                    flat.emplace_back(col_idx, value, count);
+                for (const auto& [value, count] : value_counts) {
+                    if (facet_value_over_bound(value))
+                        ++excluded_too_long;
+                    else
+                        flat.emplace_back(col_idx, value, count);
+                }
+            if (excluded_too_long > 0) {
+                // debug, not warn: this fires per ingested response and a fleet-wide
+                // command with a long field would log once per agent; the counter
+                // below carries the signal.
+                spdlog::debug("ResponseStore: response_id={} excluded {} facet value(s) longer "
+                              "than {} bytes; the response and its other facets persist",
+                              response_id, excluded_too_long, kMaxFacetValueBytes);
+                facets_too_long = excluded_too_long;
+            }
 
             // Bound facet cardinality independently of output size (#2691,
             // Doomgoose finding #4) — a highly-repetitive tabular output can
@@ -554,12 +715,36 @@ void ResponseStore::store(const StoredResponse& resp) {
             // above. Deterministic truncation (not a random subset) so a
             // repeated ingest of the same over-wide output truncates the
             // same facets every time, rather than jittering which columns
-            // the dashboard's facet filter can see.
+            // the dashboard's facet filter can see. `flat` is built from
+            // unordered_maps, so its order is hash order and means nothing:
+            // the survivors are chosen by a total order: higher line_count
+            // first, then column index, then value bytes. The order exists to
+            // be stable, not because frequent values matter more: a rare value
+            // (one line, such as a single vulnerable package) sorts late and is
+            // the first to be cut, so a filter on a cut value finds no agent
+            // for it. Nothing marks the response as capped to its readers
+            // today (the `cap` counter and the warning are the only signals);
+            // a per-response marker is tracked in #5630.
+            // partial_sort keeps the cost at O(n log cap) for n distinct facets. n is
+            // bounded by the ingest byte cap, but memory per input byte is large: a
+            // reviewer's standalone harness measured about 354 MB for a 2 MiB line of
+            // single-character columns (existing behaviour, not changed here; #5782).
             if (flat.size() > kMaxFacetsPerResponse) {
                 spdlog::warn("ResponseStore: response_id={} facet count ({}) exceeds the "
-                            "per-response cap ({}); only the first {} persist",
+                            "per-response cap ({}); only the {} most frequent persist",
                             response_id, flat.size(), kMaxFacetsPerResponse,
                             kMaxFacetsPerResponse);
+                std::partial_sort(flat.begin(),
+                                  flat.begin() + static_cast<std::ptrdiff_t>(kMaxFacetsPerResponse),
+                                  flat.end(),
+                                  [](const auto& a, const auto& b) {
+                                      if (std::get<2>(a) != std::get<2>(b))
+                                          return std::get<2>(a) > std::get<2>(b);
+                                      if (std::get<0>(a) != std::get<0>(b))
+                                          return std::get<0>(a) < std::get<0>(b);
+                                      return std::get<1>(a) < std::get<1>(b);
+                                  });
+                facets_capped = flat.size() - kMaxFacetsPerResponse;
                 flat.resize(kMaxFacetsPerResponse);
             }
 
@@ -569,6 +754,10 @@ void ResponseStore::store(const StoredResponse& resp) {
                 if (sp.status() != PGRES_COMMAND_OK) {
                     spdlog::warn("ResponseStore: facet SAVEPOINT failed for response_id={}: {}",
                                  response_id, PQerrorMessage(conn));
+                    // Never published: with_txn_for refuses to commit on this branch (the
+                    // transaction is aborted), so store() returns early and the whole
+                    // response is counted by ingest_dropped{query_error} instead.
+                    facets_batch_failed = flat.size();
                 } else {
                     bool facets_ok = true;
                     // Chunk so `3 + 3*chunk` stays well under libpq's
@@ -604,6 +793,7 @@ void ResponseStore::store(const StoredResponse& resp) {
                                         "response_id={}: {}",
                                         response_id, PQerrorMessage(conn));
                             facets_ok = false;
+                            facets_batch_failed = flat.size();
                         }
                     }
                     const char* fin_sql = facets_ok ? "RELEASE SAVEPOINT facet_batch"
@@ -621,9 +811,33 @@ void ResponseStore::store(const StoredResponse& resp) {
 
     if (!ok) {
         spdlog::warn("ResponseStore: store failed for instruction={} agent={}: {}",
-                     resp.instruction_id, resp.agent_id, pool_.last_error());
+                     ::yuzu::log_id_token(resp.instruction_id),
+                     ::yuzu::log_id_token(resp.agent_id), pool_.last_error());
         note_ingest_dropped(metrics_, reached_txn ? kReasonQueryError : kReasonPoolTimeout);
+        return StoreOutcome::Failed;
     }
+    if (capped) {
+        // The counter is unsampled; only the log line is budgeted (bounded_audit_budget.hpp), so
+        // an agent cannot turn its refusals into unbounded log volume.
+        note_ingest_dropped(metrics_, kReasonPerAgentCap);
+        const auto admit = cap_log_budget_.try_admit(resp.agent_id);
+        if (admit.closed_window_suppressed > 0)
+            spdlog::warn("ResponseStore: per-agent cap-refusal warnings suppressed in the last "
+                         "window: {} (the counter is exact)",
+                         admit.closed_window_suppressed);
+        if (admit.admitted)
+            spdlog::warn("ResponseStore: per-agent row cap ({}) reached for instruction={} "
+                         "agent={}; frame dropped",
+                         max_rows_per_agent_, ::yuzu::log_id_token(resp.instruction_id),
+                         ::yuzu::log_id_token(resp.agent_id));
+        // A refused TERMINAL frame means the pair already holds a terminal row (response_cap_rules),
+        // so its answer is durable; a refused non-terminal frame's output is lost.
+        return resp.status != 0 ? StoreOutcome::CappedTerminal : StoreOutcome::CappedRunning;
+    }
+    note_facets_dropped(metrics_, kFacetDropValueTooLong, facets_too_long);
+    note_facets_dropped(metrics_, kFacetDropCap, facets_capped);
+    note_facets_dropped(metrics_, kFacetDropBatchFailed, facets_batch_failed);
+    return StoreOutcome::Stored;
 }
 
 ResponseStore::FinalizeResult ResponseStore::finalize_terminal_status(
@@ -648,7 +862,10 @@ ResponseStore::FinalizeResult ResponseStore::finalize_terminal_status(
     //
     // Bound it BEFORE sanitizing, exactly as store() does for error_detail
     // (#2691): a terminal frame's message must not exceed the documented
-    // per-row worst case (kMaxIngestBytes plus the marker).
+    // per-row worst case: kMaxIngestBytes bounds the agent-supplied bytes of
+    // each field; output may additionally carry the two server-authored
+    // markers (kTruncationMarker, kRowCapMarker), error_detail at most
+    // kTruncationMarker.
     const std::string sanitized_error =
         sanitize_pg_text(truncate_ingest(error_detail, kMaxIngestBytes));
     pg::PgResult res = pg::exec_params(
@@ -665,6 +882,26 @@ ResponseStore::FinalizeResult ResponseStore::finalize_terminal_status(
         return FinalizeResult::Error;
     }
     return affected_rows(res) > 0 ? FinalizeResult::Updated : FinalizeResult::NoRow;
+}
+
+bool ResponseStore::shorten_ttl(const std::string& instruction_id, const std::string& agent_id,
+                                std::chrono::seconds keep) {
+    if (!open_)
+        return false;
+    auto lease = pool_.try_acquire_for(kIngestTimeout);
+    if (!lease)
+        return false;
+    const std::string expires = std::to_string(now_epoch() + static_cast<int64_t>(keep.count()));
+    // Only SHORTENS a lifetime. A row with an earlier expiry keeps it, and a row with no expiry
+    // (0 = kept forever, a server set to keep responses forever) is left alone: the operator's
+    // retention choice outranks this reconciler's wish to tidy its own replies. (The reaper takes
+    // only `ttl_expires_at > 0`, so giving such a row an expiry would delete it.)
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "UPDATE response_store.responses SET ttl_expires_at = $1::bigint WHERE instruction_id = $2 "
+        "AND agent_id = $3 AND ttl_expires_at > $1::bigint",
+        std::vector<std::string>{expires, instruction_id, agent_id});
+    return res.status() == PGRES_COMMAND_OK;
 }
 
 // ── Reads (degrade-distinguishable) ──────────────────────────────────────────
@@ -733,11 +970,55 @@ void append_scope_clause(std::string& sql, std::vector<std::string>& binds, int&
     binds.push_back(pg::to_text_array(sv));
 }
 
+// #4990: the Forensics tier, pushed into the WHERE exactly like `append_scope_clause` (same
+// ordering rule: BEFORE ORDER BY / LIMIT / OFFSET / GROUP BY, or a page/aggregate is computed over
+// rows the caller may not see). Bind parameters only. `col_prefix` qualifies the columns when the
+// predicate is evaluated against an aliased `responses` row (the facet EXISTS); "" otherwise.
+//   * unrestricted / global Forensics:Read -> nothing appended
+//   * refuse_unwired (no plugin set wired) -> AND 1=0
+//   * otherwise                            -> AND lower(plugin COLLATE "C") <> ALL($n::text[])
+// There is no per-agent exemption arm: no scoped Forensics read tier exists (a present subset is
+// treated like present-empty in `ResponseTierFilter::exclude`), so the clause never names an agent.
+// `plugin` is stored as the agent sent it, so it is compared lowercased against the lowercase
+// excluded set. COLLATE "C" makes the fold ASCII-only whatever the database's LC_CTYPE, matching
+// `ascii_lower` (ascii_fold.hpp) on the C++ side; a locale-aware lower() could fold a non-ASCII
+// letter into an excluded name. The excluded set is never empty when `restricts()` (ForensicsPluginSet is non-empty).
+void append_tier_clause(std::string& sql, std::vector<std::string>& binds, int& idx,
+                        const ResponseTierFilter& tier, std::string_view col_prefix = {}) {
+    if (!tier.restricts())
+        return;
+    if (tier.refuses_every_row()) {
+        sql += " AND 1=0"; // unwired plugin set: no row is provably non-Forensics
+        return;
+    }
+    const std::string plugin_col = std::string(col_prefix) + "plugin";
+    const auto& excluded = tier.excluded_plugins();
+    sql += " AND lower(" + plugin_col + " COLLATE \"C\") <> ALL($" + std::to_string(idx++) +
+           "::text[])";
+    binds.push_back(pg::to_text_array(std::vector<std::string_view>(excluded.begin(), excluded.end())));
+}
+
+// #4990: the facet tables carry no `plugin`, so the tier is tested on the owning `responses` row.
+// The caller's outer query must alias `response_store.response_facets` as `f`. A no-op when the
+// filter restricts nothing.
+void append_facet_tier_clause(std::string& sql, std::vector<std::string>& binds, int& idx,
+                              const ResponseTierFilter& tier) {
+    if (!tier.restricts())
+        return;
+    if (tier.refuses_every_row()) {
+        sql += " AND 1=0";
+        return;
+    }
+    sql += " AND EXISTS (SELECT 1 FROM response_store.responses r WHERE r.id = f.response_id";
+    append_tier_clause(sql, binds, idx, tier, "r.");
+    sql += ")";
+}
+
 } // namespace
 
-std::optional<std::vector<StoredResponse>> ResponseStore::query(const std::string& instruction_id,
-                                                                 const ResponseQuery& q,
-                                                                 const AggregateScope& scope) const {
+std::optional<std::vector<StoredResponse>>
+ResponseStore::query(const std::string& instruction_id, const ResponseTierFilter& tier,
+                     const ResponseQuery& q, const AggregateScope& scope) const {
     static DegradeSampler sampler;
     return resp_read<std::vector<StoredResponse>>(
         open_, pool_, metrics_, "query", sampler, [&](PGconn* conn) -> std::optional<std::vector<StoredResponse>> {
@@ -762,6 +1043,7 @@ std::optional<std::vector<StoredResponse>> ResponseStore::query(const std::strin
                 binds.push_back(std::to_string(*q.until));
             }
             append_scope_clause(sql, binds, idx, scope);
+            append_tier_clause(sql, binds, idx, tier);
             sql += " ORDER BY timestamp DESC LIMIT $" + std::to_string(idx++) + "::integer";
             binds.push_back(std::to_string(sanitize_limit(q.limit)));
             if (q.offset > 0) {
@@ -779,16 +1061,18 @@ std::optional<std::vector<StoredResponse>> ResponseStore::query(const std::strin
         });
 }
 
-std::optional<BoundedResponses> ResponseStore::query_bounded(const std::string& instruction_id,
-                                                              const ResponseQuery& q,
-                                                              const AggregateScope& scope,
-                                                              std::size_t max_payload_bytes) const {
+std::optional<BoundedResponses>
+ResponseStore::query_bounded(const std::string& instruction_id, const ResponseTierFilter& tier,
+                             const ResponseQuery& q, const AggregateScope& scope,
+                             std::size_t max_payload_bytes) const {
     static DegradeSampler sampler;
     return resp_read<BoundedResponses>(
         open_, pool_, metrics_, "query_bounded", sampler,
         [&](PGconn* conn) -> std::optional<BoundedResponses> {
-            // Predicates and the scope clause are byte-identical to query() (ADR-0017
-            // INV-3: scope BEFORE the limit/cut).
+            // Predicates, the scope clause and the tier clause are byte-identical to query()
+            // (ADR-0017 INV-3: scope BEFORE the limit/cut; #4990: the tier is in the same WHERE, so
+            // `total`, `cut_bytes` and therefore row_cap_hit / byte_cap_hit are computed over the
+            // permitted rows only and cannot reveal a withheld one).
             std::string where = " WHERE instruction_id = $1";
             std::vector<std::string> binds{instruction_id};
             int idx = 2;
@@ -809,6 +1093,7 @@ std::optional<BoundedResponses> ResponseStore::query_bounded(const std::string& 
                 binds.push_back(std::to_string(*q.until));
             }
             append_scope_clause(where, binds, idx, scope);
+            append_tier_clause(where, binds, idx, tier);
             // bigint, not integer: the statement computes limit + 1, and an integer
             // placeholder would raise "integer out of range" at INT_MAX (a 503).
             const std::string limit_ph = "$" + std::to_string(idx++) + "::bigint";
@@ -824,26 +1109,64 @@ std::optional<BoundedResponses> ResponseStore::query_bounded(const std::string& 
             // `meta`: the candidate count and how many in-limit rows the cap dropped.
             // Only `kept` rows are joined back for the full columns, so a cut-off row's
             // output/error_detail is never sent over the wire or parsed.
+            // The ranking is one of two fixed literals, never caller text.
+            const char* const rank = q.order_by_id ? "id DESC" : "timestamp DESC, id DESC";
+            const char* const out_rank = q.order_by_id ? "r.id DESC" : "r.timestamp DESC, r.id DESC";
+            // Decision facts (live poll only): computed over EVERY row the WHERE admits, before the
+            // row limit and the byte cut, so the cut cannot hide a failure, a terminal row or an
+            // `error|` head chunk. The same `where` (scope and tier included) is repeated, so a row
+            // the caller may not read cannot reach a fact. Absent unless requested: other callers
+            // keep byte-identical SQL.
+            const std::string chars = std::to_string(kBoundedFactsTextChars);
+            std::string facts_cte;
+            std::string facts_cols;
+            std::string facts_join;
+            // Facts are per agent: with no agent predicate they would span the whole command.
+            const bool want_facts = q.with_decision_facts && !q.agent_id.empty();
+            if (want_facts) {
+                // `id + 0` in the two top-1 subselects: a bare `ORDER BY id` lets the planner walk
+                // `responses_pkey` and filter on the pair, which reads every older row of the table
+                // (measured 41 to 95 ms against 0.5 ms); the expression keeps the pair's index plan.
+                // MATERIALIZED: the CTE is referenced once, so Postgres would inline it, and the
+                // planner (which underestimates the pair's rows) then re-runs the aggregate once
+                // per kept row (measured 4 ms against 0.8 ms at 256 rows).
+                facts_cte =
+                    ", facts AS MATERIALIZED (SELECT COALESCE(bool_or(status >= 2), false) AS any_failed, "
+                    "COALESCE(bool_or(status >= 1), false) AS any_terminal, "
+                    "COALESCE((SELECT left(error_detail, " + chars +
+                    ") FROM response_store.responses" + where +
+                    " AND status >= 2 ORDER BY id + 0 DESC LIMIT 1), '') AS failed_detail, "
+                    "COALESCE((SELECT left(output, " + chars + ") FROM response_store.responses" +
+                    where +
+                    " AND COALESCE(output, '') <> '' ORDER BY id + 0 ASC LIMIT 1), '') AS head_output "
+                    "FROM response_store.responses" + where + ")";
+                facts_cols = ", facts.any_failed, facts.any_terminal, facts.failed_detail, "
+                             "facts.head_output";
+                facts_join = " CROSS JOIN facts";
+            }
             std::string sql =
                 "WITH lim AS (SELECT id, timestamp, "
                 "COALESCE(octet_length(output), 0) + COALESCE(octet_length(error_detail), 0) "
                 "AS sz FROM response_store.responses" +
-                where + " ORDER BY timestamp DESC, id DESC LIMIT (" + limit_ph +
+                where + " ORDER BY " + rank + " LIMIT (" + limit_ph +
                 " + 1)), "
                 "ranked AS (SELECT id, sz, ROW_NUMBER() OVER w AS rn, SUM(sz) OVER w AS running "
-                "FROM lim WINDOW w AS (ORDER BY timestamp DESC, id DESC)), "
+                "FROM lim WINDOW w AS (ORDER BY " +
+                rank +
+                ")), "
                 "meta AS (SELECT COUNT(*) AS total, "
                 "COUNT(*) FILTER (WHERE rn <= " +
                 limit_ph + " AND rn > 1 AND running - sz >= " + cap_ph +
                 ") AS cut_bytes FROM ranked), "
                 "kept AS (SELECT id FROM ranked WHERE rn <= " +
                 limit_ph + " AND (rn = 1 OR running - sz < " + cap_ph +
-                ")) "
-                "SELECT r.id, r.instruction_id, r.agent_id, r.timestamp, r.status, r.output, "
+                "))" + facts_cte +
+                " SELECT r.id, r.instruction_id, r.agent_id, r.timestamp, r.status, r.output, "
                 "r.error_detail, r.ttl_expires_at, r.plugin, r.execution_id, r.received_at_ms, "
-                "COALESCE(r.plugin_result_status, 0), meta.total, meta.cut_bytes "
-                "FROM kept JOIN response_store.responses r ON r.id = kept.id CROSS JOIN meta "
-                "ORDER BY r.timestamp DESC, r.id DESC";
+                "COALESCE(r.plugin_result_status, 0), meta.total, meta.cut_bytes" +
+                facts_cols +
+                " FROM kept JOIN response_store.responses r ON r.id = kept.id CROSS JOIN meta" +
+                facts_join + " ORDER BY " + std::string(out_rank);
             pg::PgResult res = pg::exec_params(conn, sql.c_str(), binds);
             if (res.status() != PGRES_TUPLES_OK)
                 return std::nullopt;
@@ -852,20 +1175,28 @@ std::optional<BoundedResponses> ResponseStore::query_bounded(const std::string& 
             out.rows.reserve(static_cast<std::size_t>(n));
             for (int i = 0; i < n; ++i)
                 out.rows.push_back(parse_response_row(res.get(), i));
+            if (want_facts)
+                out.facts = BoundedFacts{}; // no kept row means no permitted row: all facts empty
             if (n > 0) {
                 // A zero-row result still carries its column descriptors, so the memory
                 // size is only reported when rows came back (0 otherwise, as documented).
                 out.result_bytes = PQresultMemorySize(res.get());
                 out.row_cap_hit = to_i64(PQgetvalue(res.get(), 0, 12)) > limit;
                 out.byte_cap_hit = to_i64(PQgetvalue(res.get(), 0, 13)) > 0;
+                if (want_facts) {
+                    out.facts->any_failed = PQgetvalue(res.get(), 0, 14)[0] == 't';
+                    out.facts->any_terminal = PQgetvalue(res.get(), 0, 15)[0] == 't';
+                    out.facts->failed_detail = PQgetvalue(res.get(), 0, 16);
+                    out.facts->head_output = PQgetvalue(res.get(), 0, 17);
+                }
             }
             return out;
         });
 }
 
 std::optional<std::vector<StoredResponse>>
-ResponseStore::query_by_execution(const std::string& execution_id, const ResponseQuery& q,
-                                  const AggregateScope& scope) const {
+ResponseStore::query_by_execution(const std::string& execution_id, const ResponseTierFilter& tier,
+                                  const ResponseQuery& q, const AggregateScope& scope) const {
     static DegradeSampler sampler;
     if (execution_id.empty()) {
         // arch-B1 (ported): empty execution_id is the legacy sentinel and
@@ -896,8 +1227,25 @@ ResponseStore::query_by_execution(const std::string& execution_id, const Respons
                 sql += " AND timestamp <= $" + std::to_string(idx++) + "::bigint";
                 binds.push_back(std::to_string(*q.until));
             }
+            if (q.continue_after) {
+                // Keyset cursor over the read's total order (`timestamp DESC, id DESC`): the
+                // row comparison selects the rows strictly after the cursor in that order.
+                // Two placeholders: number them in separate statements, because the operand
+                // order of one `+` chain is unspecified and a swap would silently compare the
+                // id against the timestamp.
+                const int ts_idx = idx++;
+                const int id_idx = idx++;
+                sql += " AND (timestamp, id) < ($" + std::to_string(ts_idx) + "::bigint, $" +
+                       std::to_string(id_idx) + "::bigint)";
+                binds.push_back(std::to_string(q.continue_after->first));
+                binds.push_back(std::to_string(q.continue_after->second));
+            }
             append_scope_clause(sql, binds, idx, scope);
-            sql += " ORDER BY timestamp DESC LIMIT $" + std::to_string(idx++) + "::integer";
+            append_tier_clause(sql, binds, idx, tier);
+            // `id DESC` makes the order total: timestamps are epoch seconds and a fleet answers
+            // in bursts, so a page boundary inside a tie must be deterministic.
+            sql += " ORDER BY timestamp DESC, id DESC LIMIT $" + std::to_string(idx++) +
+                   "::integer";
             binds.push_back(std::to_string(sanitize_limit(q.limit)));
             if (q.offset > 0) {
                 sql += " OFFSET $" + std::to_string(idx++) + "::integer";
@@ -915,8 +1263,9 @@ ResponseStore::query_by_execution(const std::string& execution_id, const Respons
 }
 
 std::optional<std::vector<StoredResponse>>
-ResponseStore::get_by_instruction(const std::string& instruction_id) const {
-    return query(instruction_id);
+ResponseStore::get_by_instruction(const std::string& instruction_id,
+                                  const ResponseTierFilter& tier) const {
+    return query(instruction_id, tier);
 }
 
 const std::vector<std::string>& ResponseStore::allowed_group_by() {
@@ -930,8 +1279,9 @@ const std::vector<std::string>& ResponseStore::allowed_op_column() {
 }
 
 std::optional<std::vector<AggregationResult>>
-ResponseStore::aggregate(const std::string& instruction_id, const AggregationQuery& aq,
-                         const ResponseQuery& filter, const AggregateScope& scope) const {
+ResponseStore::aggregate(const std::string& instruction_id, const ResponseTierFilter& tier,
+                         const AggregationQuery& aq, const ResponseQuery& filter,
+                         const AggregateScope& scope) const {
     static DegradeSampler sampler;
     return resp_read<std::vector<AggregationResult>>(
         open_, pool_, metrics_, "aggregate", sampler,
@@ -977,6 +1327,8 @@ ResponseStore::aggregate(const std::string& instruction_id, const AggregationQue
             }
             // #1634 management-group scope (filter-BEFORE-aggregate).
             append_scope_clause(sql, binds, idx, scope);
+            // #4990: filter-BEFORE-aggregate, so a group count never includes a withheld row.
+            append_tier_clause(sql, binds, idx, tier);
             if (filter.status >= 0) {
                 sql += " AND status = $" + std::to_string(idx++) + "::integer";
                 binds.push_back(std::to_string(filter.status));
@@ -1008,16 +1360,19 @@ ResponseStore::aggregate(const std::string& instruction_id, const AggregationQue
 }
 
 std::optional<std::vector<std::string>>
-ResponseStore::distinct_agent_ids(const std::string& instruction_id) const {
+ResponseStore::distinct_agent_ids(const std::string& instruction_id,
+                                  const ResponseTierFilter& tier) const {
     static DegradeSampler sampler;
     return resp_read<std::vector<std::string>>(
         open_, pool_, metrics_, "distinct_agent_ids", sampler,
         [&](PGconn* conn) -> std::optional<std::vector<std::string>> {
-            pg::PgResult res = pg::exec_params(
-                conn,
-                "SELECT DISTINCT agent_id FROM response_store.responses WHERE instruction_id = "
-                "$1 ORDER BY agent_id",
-                std::vector<std::string>{instruction_id});
+            std::string sql =
+                "SELECT DISTINCT agent_id FROM response_store.responses WHERE instruction_id = $1";
+            std::vector<std::string> binds{instruction_id};
+            int idx = 2;
+            append_tier_clause(sql, binds, idx, tier);
+            sql += " ORDER BY agent_id";
+            pg::PgResult res = pg::exec_params(conn, sql.c_str(), binds);
             if (res.status() != PGRES_TUPLES_OK)
                 return std::nullopt;
             std::vector<std::string> ids;
@@ -1029,18 +1384,21 @@ ResponseStore::distinct_agent_ids(const std::string& instruction_id) const {
 }
 
 std::optional<std::vector<std::string>>
-ResponseStore::distinct_agent_ids_by_execution(const std::string& execution_id) const {
+ResponseStore::distinct_agent_ids_by_execution(const std::string& execution_id,
+                                               const ResponseTierFilter& tier) const {
     static DegradeSampler sampler;
     if (execution_id.empty())
         return std::vector<std::string>{}; // arch-B1 sentinel, see query_by_execution
     return resp_read<std::vector<std::string>>(
         open_, pool_, metrics_, "distinct_agent_ids_by_execution", sampler,
         [&](PGconn* conn) -> std::optional<std::vector<std::string>> {
-            pg::PgResult res = pg::exec_params(
-                conn,
-                "SELECT DISTINCT agent_id FROM response_store.responses WHERE execution_id = "
-                "$1 ORDER BY agent_id",
-                std::vector<std::string>{execution_id});
+            std::string sql =
+                "SELECT DISTINCT agent_id FROM response_store.responses WHERE execution_id = $1";
+            std::vector<std::string> binds{execution_id};
+            int idx = 2;
+            append_tier_clause(sql, binds, idx, tier);
+            sql += " ORDER BY agent_id";
+            pg::PgResult res = pg::exec_params(conn, sql.c_str(), binds);
             if (res.status() != PGRES_TUPLES_OK)
                 return std::nullopt;
             std::vector<std::string> ids;
@@ -1051,15 +1409,17 @@ ResponseStore::distinct_agent_ids_by_execution(const std::string& execution_id) 
         });
 }
 
-std::size_t ResponseStore::total_count() const {
+std::size_t ResponseStore::total_count(const ResponseTierFilter& tier) const {
     if (!open_)
         return 0;
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
         return 0;
-    pg::PgResult res =
-        pg::exec_params(lease.get(), "SELECT COUNT(*) FROM response_store.responses",
-                        std::vector<std::string>{});
+    std::string sql = "SELECT COUNT(*) FROM response_store.responses WHERE TRUE";
+    std::vector<std::string> binds;
+    int idx = 1;
+    append_tier_clause(sql, binds, idx, tier);
+    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), binds);
     if (res.status() != PGRES_TUPLES_OK)
         return 0;
     return static_cast<std::size_t>(to_i64(PQgetvalue(res.get(), 0, 0)));
@@ -1068,7 +1428,8 @@ std::size_t ResponseStore::total_count() const {
 // -- Faceted query methods -----------------------------------------------------
 
 std::optional<std::vector<FacetValue>>
-ResponseStore::facet_values(const std::string& instruction_id, int col_idx,
+ResponseStore::facet_values(const std::string& instruction_id, const ResponseTierFilter& tier,
+                            int col_idx,
                             const std::optional<std::vector<std::string>>& agent_scope) const {
     // Engaged-empty scope (ADR-0017 INV-3 / #1712): zero visible agents means
     // zero facet values, without touching the pool or issuing a query —
@@ -1081,16 +1442,20 @@ ResponseStore::facet_values(const std::string& instruction_id, int col_idx,
         open_, pool_, metrics_, "facet_values", sampler,
         [&](PGconn* conn) -> std::optional<std::vector<FacetValue>> {
             std::string sql =
-                "SELECT value, SUM(line_count) FROM response_store.response_facets WHERE "
+                "SELECT value, SUM(line_count) FROM response_store.response_facets f WHERE "
                 "instruction_id = $1 AND col_idx = $2::integer";
             std::vector<std::string> binds{instruction_id, std::to_string(col_idx)};
+            int idx = 3;
             if (agent_scope.has_value()) {
                 // ADR-0017 INV-3: the visible set is applied IN SQL, before
                 // the aggregate — never a C++ post-filter.
                 std::vector<std::string_view> sv(agent_scope->begin(), agent_scope->end());
-                sql += " AND agent_id = ANY($3::text[])";
+                sql += " AND agent_id = ANY($" + std::to_string(idx++) + "::text[])";
                 binds.push_back(pg::to_text_array(sv));
             }
+            // #4990: before the GROUP BY, so a distinct value that only a withheld row carries
+            // never appears (a facet value is a slice of that row's output).
+            append_facet_tier_clause(sql, binds, idx, tier);
             sql += " GROUP BY value ORDER BY SUM(line_count) DESC";
             pg::PgResult res = pg::exec_params(conn, sql.c_str(), binds);
             if (res.status() != PGRES_TUPLES_OK)
@@ -1125,13 +1490,15 @@ void append_facet_filters(std::string& sql, std::vector<std::string>& binds, int
                "::integer AND value = $" + std::to_string(p3) + ")";
         binds.push_back(instruction_id);
         binds.push_back(std::to_string(f.col_idx));
-        binds.push_back(f.value);
+        // The stored form: facets are indexed after sanitize_pg_text, and a raw NUL would end the
+        // bind at the NUL (libpq takes a C string) while invalid UTF-8 would be refused outright.
+        binds.push_back(sanitize_pg_text(f.value));
     }
 }
 } // namespace
 
 std::optional<std::vector<std::string>>
-ResponseStore::facet_agent_ids(const std::string& instruction_id,
+ResponseStore::facet_agent_ids(const std::string& instruction_id, const ResponseTierFilter& tier,
                                const std::vector<FacetFilter>& filters) const {
     static DegradeSampler sampler;
     if (filters.empty())
@@ -1139,11 +1506,12 @@ ResponseStore::facet_agent_ids(const std::string& instruction_id,
     return resp_read<std::vector<std::string>>(
         open_, pool_, metrics_, "facet_agent_ids", sampler,
         [&](PGconn* conn) -> std::optional<std::vector<std::string>> {
-            std::string sql = "SELECT DISTINCT agent_id FROM response_store.response_facets "
+            std::string sql = "SELECT DISTINCT agent_id FROM response_store.response_facets f "
                               "WHERE instruction_id = $1";
             std::vector<std::string> binds{instruction_id};
             int idx = 2;
             append_facet_filters(sql, binds, idx, instruction_id, filters);
+            append_facet_tier_clause(sql, binds, idx, tier);
             pg::PgResult res = pg::exec_params(conn, sql.c_str(), binds);
             if (res.status() != PGRES_TUPLES_OK)
                 return std::nullopt;
@@ -1156,7 +1524,7 @@ ResponseStore::facet_agent_ids(const std::string& instruction_id,
 }
 
 std::optional<int64_t>
-ResponseStore::facet_agent_count(const std::string& instruction_id,
+ResponseStore::facet_agent_count(const std::string& instruction_id, const ResponseTierFilter& tier,
                                  const std::vector<FacetFilter>& filters,
                                  const std::optional<std::vector<std::string>>& agent_scope) const {
     // Engaged-empty scope (ADR-0017 INV-3 / #1712): zero visible agents means
@@ -1176,7 +1544,7 @@ ResponseStore::facet_agent_count(const std::string& instruction_id,
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
         return std::nullopt;
-    std::string sql = "SELECT COUNT(DISTINCT agent_id) FROM response_store.response_facets "
+    std::string sql = "SELECT COUNT(DISTINCT agent_id) FROM response_store.response_facets f "
                       "WHERE instruction_id = $1";
     std::vector<std::string> binds{instruction_id};
     int idx = 2;
@@ -1188,6 +1556,7 @@ ResponseStore::facet_agent_count(const std::string& instruction_id,
         sql += " AND agent_id = ANY($" + std::to_string(idx++) + "::text[])";
         binds.push_back(pg::to_text_array(sv));
     }
+    append_facet_tier_clause(sql, binds, idx, tier);
     pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), binds);
     if (res.status() != PGRES_TUPLES_OK)
         return std::nullopt;
@@ -1195,7 +1564,7 @@ ResponseStore::facet_agent_count(const std::string& instruction_id,
 }
 
 std::optional<int64_t>
-ResponseStore::facet_line_count(const std::string& instruction_id,
+ResponseStore::facet_line_count(const std::string& instruction_id, const ResponseTierFilter& tier,
                                 const std::vector<FacetFilter>& filters) const {
     // See facet_agent_count's comment: no filter is a genuine 0, distinct
     // from the read-failure cases below (#2691, Doomgoose finding #7).
@@ -1210,19 +1579,20 @@ ResponseStore::facet_line_count(const std::string& instruction_id,
     // matching that filter. For multi-filter intersection, the count is an
     // upper bound (true intersection count requires row-level parsing) —
     // matches the SQLite original's documented approximation.
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "SELECT SUM(line_count) FROM response_store.response_facets WHERE instruction_id = $1 "
-        "AND col_idx = $2::integer AND value = $3",
-        std::vector<std::string>{instruction_id, std::to_string(filters[0].col_idx),
-                                 filters[0].value});
+    std::string sql = "SELECT SUM(line_count) FROM response_store.response_facets f WHERE "
+                      "instruction_id = $1 AND col_idx = $2::integer AND value = $3";
+    std::vector<std::string> binds{instruction_id, std::to_string(filters[0].col_idx),
+                                   sanitize_pg_text(filters[0].value)};
+    int idx = 4;
+    append_facet_tier_clause(sql, binds, idx, tier);
+    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), binds);
     if (res.status() != PGRES_TUPLES_OK)
         return std::nullopt;
     return to_i64(PQgetvalue(res.get(), 0, 0));
 }
 
 std::optional<std::vector<int64_t>>
-ResponseStore::facet_response_ids(const std::string& instruction_id,
+ResponseStore::facet_response_ids(const std::string& instruction_id, const ResponseTierFilter& tier,
                                   const std::vector<FacetFilter>& filters, int limit,
                                   int offset) const {
     static DegradeSampler sampler;
@@ -1231,11 +1601,12 @@ ResponseStore::facet_response_ids(const std::string& instruction_id,
     return resp_read<std::vector<int64_t>>(
         open_, pool_, metrics_, "facet_response_ids", sampler,
         [&](PGconn* conn) -> std::optional<std::vector<int64_t>> {
-            std::string sql = "SELECT DISTINCT response_id FROM response_store.response_facets "
+            std::string sql = "SELECT DISTINCT response_id FROM response_store.response_facets f "
                               "WHERE instruction_id = $1";
             std::vector<std::string> binds{instruction_id};
             int idx = 2;
             append_facet_filters(sql, binds, idx, instruction_id, filters);
+            append_facet_tier_clause(sql, binds, idx, tier);
             const int limit_idx = idx++;
             const int offset_idx = idx++;
             sql += " ORDER BY response_id LIMIT $" + std::to_string(limit_idx) +
@@ -1254,7 +1625,8 @@ ResponseStore::facet_response_ids(const std::string& instruction_id,
 }
 
 std::optional<std::vector<StoredResponse>>
-ResponseStore::query_by_ids(const std::vector<int64_t>& response_ids) const {
+ResponseStore::query_by_ids(const std::vector<int64_t>& response_ids,
+                            const ResponseTierFilter& tier) const {
     static DegradeSampler sampler;
     if (response_ids.empty())
         return std::vector<StoredResponse>{};
@@ -1270,9 +1642,13 @@ ResponseStore::query_by_ids(const std::vector<int64_t>& response_ids) const {
                 in_list += std::to_string(response_ids[i]);
             }
             std::string sql = std::string("SELECT ") + kResponseCols +
-                              " FROM response_store.responses WHERE id IN (" + in_list +
-                              ") ORDER BY id";
-            pg::PgResult res = pg::exec_params(conn, sql.c_str(), std::vector<std::string>{});
+                              " FROM response_store.responses WHERE id IN (" + in_list + ")";
+            std::vector<std::string> binds;
+            int idx = 1;
+            // #4990: a withheld id is dropped exactly like an unknown id.
+            append_tier_clause(sql, binds, idx, tier);
+            sql += " ORDER BY id";
+            pg::PgResult res = pg::exec_params(conn, sql.c_str(), binds);
             if (res.status() != PGRES_TUPLES_OK)
                 return std::nullopt;
             std::vector<StoredResponse> out;
@@ -1446,7 +1822,7 @@ void ResponseStore::reap_expired() {
             // "Clock-guarded retention" part 6): decline — AuditStore's/
             // GuaranteedStateStore's answer, not ResultSetStore's. A
             // mis-timed pass here would destroy agent command/instruction
-            // results powering the executions drawer + `/tar` dashboard,
+            // results powering the executions drawer + `/echo` dashboard,
             // some of which carry usage-class behavioral PII (device.live.*,
             // per-app panels) — not ResultSetStore's reproducible
             // one-TTL-window scratch result sets.
@@ -1683,6 +2059,17 @@ void ResponseStore::reap_expired() {
         facets_predrained_.fetch_add(static_cast<uint64_t>(facets_predrained),
                                      std::memory_order_relaxed);
     }
+}
+
+std::string facet_filter_stored_form(std::string_view raw_value) {
+    return sanitize_pg_text(raw_value);
+}
+
+bool facet_filter_value_over_bound(std::string_view raw_value) {
+    // The scrub grows a byte to at most 3, so a value this short cannot reach the bound.
+    if (raw_value.size() * 3 <= kMaxFacetValueBytes)
+        return false;
+    return facet_value_over_bound(sanitize_pg_text(raw_value));
 }
 
 } // namespace yuzu::server

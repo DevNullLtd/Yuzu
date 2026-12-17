@@ -310,20 +310,24 @@ bool ScimStore::has_token() const {
 }
 
 bool ScimStore::validate_token(const std::string& raw) const {
+    return validate_token_checked(raw) == TokenCheck::Valid;
+}
+
+ScimStore::TokenCheck ScimStore::validate_token_checked(const std::string& raw) const {
     if (!open_ || raw.empty())
-        return false;
+        return TokenCheck::Invalid; // permanent: not a store FAULT
 
     std::string hash = auth::AuthManager::sha256_hex(raw);
 
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
-        return false;
+        return TokenCheck::Unavailable; // #6835: the credential was NOT checked
 
     pg::PgResult res =
         pg::exec_params(lease.get(), "SELECT token_hash FROM scim_store.scim_tokens WHERE revoked_at IS NULL",
                         std::vector<std::string>{});
     if (res.status() != PGRES_TUPLES_OK)
-        return false;
+        return TokenCheck::Unavailable; // #6835: the credential was NOT checked
 
     // Scan every active hash rather than short-circuiting on first match —
     // each individual comparison is constant-time via CRYPTO_memcmp, and not
@@ -340,7 +344,7 @@ bool ScimStore::validate_token(const std::string& raw) const {
             matched = true;
         }
     }
-    return matched;
+    return matched ? TokenCheck::Valid : TokenCheck::Invalid;
 }
 
 // ── SCIM resources ───────────────────────────────────────────────────────
@@ -385,6 +389,27 @@ std::optional<ScimResource> ScimStore::get_by_scim_id(const std::string& scim_id
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0)
         return std::nullopt;
     return read_resource(res.get(), 0);
+}
+
+std::optional<std::optional<ScimResource>>
+ScimStore::get_by_scim_id_checked(const std::string& scim_id) const {
+    if (!open_)
+        return std::nullopt; // store unusable: never conflate with "not found"
+    if (scim_id.empty())
+        return std::optional<ScimResource>{}; // nothing asked for: a definitive miss
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::nullopt; // lease timeout: a store fault, not "not found"
+
+    std::string sql =
+        std::string("SELECT ") + kResourceCols + " FROM scim_store.scim_resources WHERE scim_id = $1";
+    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{scim_id});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::nullopt; // query failed: a store fault, not "not found"
+    if (PQntuples(res.get()) == 0)
+        return std::optional<ScimResource>{}; // the store answered: genuinely no such row
+    return std::optional<ScimResource>{read_resource(res.get(), 0)};
 }
 
 std::optional<bool> ScimStore::resource_exists(const std::string& scim_id) const {
@@ -598,6 +623,55 @@ std::optional<bool> ScimStore::delete_by_scim_id(const std::string& scim_id) {
     return PQntuples(res.get()) > 0;
 }
 
+std::optional<bool> ScimStore::delete_inactive_by_scim_id(const std::string& scim_id) {
+    if (!open_ || scim_id.empty())
+        return std::nullopt;
+
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::nullopt;
+
+    // The `active = FALSE` predicate is evaluated by the DELETE itself, so a reactivation that
+    // commits first leaves the row alone (a re-read followed by an unconditional delete would
+    // leave a window in which the live mapping is removed and its link orphaned).
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "DELETE FROM scim_store.scim_resources WHERE scim_id = $1 AND active = FALSE "
+        "RETURNING scim_id",
+        std::vector<std::string>{scim_id});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("ScimStore::delete_inactive_by_scim_id: query failed: {}",
+                      PQerrorMessage(lease.get()));
+        return std::nullopt;
+    }
+    return PQntuples(res.get()) > 0;
+}
+
+std::optional<bool> ScimStore::delete_by_scim_id_if_version(const std::string& scim_id,
+                                                             int64_t expected_etag) {
+    if (!open_ || scim_id.empty())
+        return std::nullopt;
+
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::nullopt;
+
+    // The version predicate is evaluated by the DELETE itself: a write that landed, or a
+    // reactivation that committed, bumped `etag_version`, so the row is left alone with no
+    // re-read window in which a live mapping could be removed.
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "DELETE FROM scim_store.scim_resources WHERE scim_id = $1 AND etag_version = $2::bigint "
+        "RETURNING scim_id",
+        std::vector<std::string>{scim_id, std::to_string(expected_etag)});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("ScimStore::delete_by_scim_id_if_version: query failed: {}",
+                      PQerrorMessage(lease.get()));
+        return std::nullopt;
+    }
+    return PQntuples(res.get()) > 0;
+}
+
 // ── SCIM groups ──────────────────────────────────────────────────────────
 
 std::optional<ScimGroup> ScimStore::create_group(const std::string& display_name,
@@ -658,6 +732,49 @@ ScimStore::get_group_by_display_name(const std::string& display_name) const {
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0)
         return std::nullopt;
     return read_group(res.get(), 0);
+}
+
+std::optional<std::optional<ScimGroup>>
+ScimStore::get_group_by_id_checked(const std::string& scim_id) const {
+    if (!open_)
+        return std::nullopt;
+    if (scim_id.empty())
+        return std::optional<ScimGroup>{};
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::nullopt;
+
+    std::string sql =
+        std::string("SELECT ") + kGroupCols + " FROM scim_store.scim_groups WHERE scim_id = $1";
+    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{scim_id});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::nullopt;
+    if (PQntuples(res.get()) == 0)
+        return std::optional<ScimGroup>{};
+    return std::optional<ScimGroup>{read_group(res.get(), 0)};
+}
+
+std::optional<std::optional<ScimGroup>>
+ScimStore::get_group_by_display_name_checked(const std::string& display_name) const {
+    if (!open_)
+        return std::nullopt;
+    if (display_name.empty())
+        return std::optional<ScimGroup>{};
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::nullopt;
+
+    std::string sql =
+        std::string("SELECT ") + kGroupCols + " FROM scim_store.scim_groups WHERE display_name = $1";
+    pg::PgResult res =
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{display_name});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::nullopt;
+    if (PQntuples(res.get()) == 0)
+        return std::optional<ScimGroup>{};
+    return std::optional<ScimGroup>{read_group(res.get(), 0)};
 }
 
 std::vector<ScimGroup> ScimStore::list_groups(int start_index, int count, int& total_out) const {
@@ -1114,6 +1231,53 @@ ScimStore::saml_linked_resource_active(const std::string& entity_id,
     state.scim_id = col(res.get(), 0, 0);
     if (!PQgetisnull(res.get(), 0, 1))
         state.active = to_bool(PQgetvalue(res.get(), 0, 1));
+    return state;
+}
+
+std::optional<LinkedResourceState>
+ScimStore::linked_resource_active_for_principal(const std::string& principal_id) const {
+    if (!open_)
+        return std::nullopt; // store unusable - the gate reports unavailable, never "no link"
+
+    // The two prefixes are the ones oidc_principal_id / saml_principal_id build. The SQL
+    // concatenates the same literals, so the comparison is byte-for-byte the builder's output.
+    const char* sql = nullptr;
+    if (principal_id.starts_with("oidc:")) {
+        sql = "SELECT il.scim_id, sr.active FROM scim_store.identity_links il "
+              "LEFT JOIN scim_store.scim_resources sr ON sr.scim_id = il.scim_id "
+              "WHERE 'oidc:' || il.iss || '#' || il.sub = $1 "
+              "ORDER BY (sr.active IS TRUE) ASC LIMIT 1";
+    } else if (principal_id.starts_with("saml:")) {
+        sql = "SELECT sl.scim_id, sr.active FROM scim_store.saml_identity_links sl "
+              "LEFT JOIN scim_store.scim_resources sr ON sr.scim_id = sl.scim_id "
+              "WHERE 'saml:' || sl.entity_id || '#' || sl.name_id = $1 "
+              "ORDER BY (sr.active IS TRUE) ASC LIMIT 2";
+    } else {
+        return LinkedResourceState{}; // not an SSO principal: definitively unlinked
+    }
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::nullopt; // lease timeout - store error, not "no link"
+
+    pg::PgResult res = pg::exec_params(lease.get(), sql, std::vector<std::string>{principal_id});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::nullopt; // query failed - store error, not "no link"
+    if (PQntuples(res.get()) == 0)
+        return LinkedResourceState{}; // no link row
+
+    LinkedResourceState state;
+    state.scim_id = col(res.get(), 0, 0);
+    if (!PQgetisnull(res.get(), 0, 1))
+        state.active = to_bool(PQgetvalue(res.get(), 0, 1));
+    // A SAML entity id may contain '#', so two distinct links (entity_id, name_id) can build ONE
+    // principal string ('a#b' + 'c' and 'a' + 'b#c'): the string does not name one identity, and
+    // the first-row rule above only fails closed when one of them is not active. Two rows (the
+    // query stops at two) is ambiguous whatever their state, so it is refused like a
+    // deactivated link; the pair (entity_id, name_id) is UNIQUE, so two rows are two identities.
+    // The OIDC query is LIMIT 1: an issuer cannot contain '#', so its string splits one way.
+    if (PQntuples(res.get()) > 1)
+        state.active = false;
     return state;
 }
 

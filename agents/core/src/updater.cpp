@@ -13,6 +13,8 @@
 
 #include "updater_rpc_guard.hpp"
 
+#include <atomic_file_write.hpp> // yuzu::shared::write_file_atomic: the update-verified marker
+
 #include <yuzu/metrics.hpp>
 
 // Generated protobuf/gRPC headers (flat output from YuzuProto.cmake)
@@ -199,6 +201,13 @@ bool iequal(std::string_view a, std::string_view b) {
         return std::tolower(static_cast<unsigned char>(lhs)) ==
                std::tolower(static_cast<unsigned char>(rhs));
     });
+}
+
+/// The update-verified marker, beside the executable. ONE definition for its writer
+/// (Updater::mark_update_verified) and its reader (Updater::rollback_if_needed): if the two paths
+/// drift apart, a verified build is rolled back (#7291).
+std::filesystem::path update_verified_marker(const std::filesystem::path& exe_path) {
+    return exe_path.parent_path() / ".yuzu-update-verified";
 }
 
 } // anonymous namespace
@@ -980,6 +989,12 @@ std::expected<bool, UpdateError> Updater::apply_update(const std::filesystem::pa
 
 void Updater::cleanup_old_binary() {
     namespace fs = std::filesystem;
+    // Self-guarded, not just guarded by perform_startup_maintenance(): a disabled
+    // updater never touches files beside the executable, whichever caller asks
+    // (a sealed macOS app bundle's signature covers that directory).
+    if (!config_.enabled) {
+        return;
+    }
 
     auto old_path = exe_path_;
 #ifdef _WIN32
@@ -998,8 +1013,41 @@ void Updater::cleanup_old_binary() {
     }
 }
 
+void Updater::mark_update_verified() {
+    if (!config_.enabled) { // self-guarded: a disabled updater writes nothing beside the binary
+        return;
+    }
+    const auto marker = update_verified_marker(exe_path_);
+    // REPLACE whatever sits at the name, never write through it: remove() takes a link itself,
+    // never its target, and the shared writer renames an exclusive-create, no-follow temp over
+    // the name. A refused write is not an option here: no marker is exactly what sends
+    // rollback_if_needed down its rollback branch, so a planted link must not leave none.
+    std::error_code ec;
+    std::filesystem::remove(marker, ec);
+    auto written = yuzu::shared::write_file_atomic(marker, "ok");
+    if (!written) {
+        spdlog::warn("Could not write the update verification marker '{}': {}", marker.string(),
+                     written.error().message);
+        return;
+    }
+    spdlog::debug("Wrote update verification marker: {}", marker.string());
+}
+
+bool Updater::perform_startup_maintenance() {
+    if (!config_.enabled) {
+        return false;
+    }
+
+    const bool rolled_back = rollback_if_needed();
+    cleanup_old_binary();
+    return rolled_back;
+}
+
 bool Updater::rollback_if_needed() {
     namespace fs = std::filesystem;
+    if (!config_.enabled) { // self-guarded; see cleanup_old_binary()
+        return false;
+    }
 
     auto old_path = exe_path_;
 #ifdef _WIN32
@@ -1014,9 +1062,12 @@ bool Updater::rollback_if_needed() {
         return false;
     }
 
-    // Check for the verification marker written by the agent after successful
-    // registration following an update
-    auto marker_path = exe_path_.parent_path() / ".yuzu-update-verified";
+    // Check for the verification marker the agent writes (mark_update_verified) as soon as
+    // registration succeeds, before this check runs. So with the marker written at registration this
+    // rollback branch is reachable only when that write failed (or an earlier run's marker was
+    // never consumed): it is not a crash guard. A build that dies before it registers is never
+    // seen by this check at all.
+    const auto marker_path = update_verified_marker(exe_path_);
 
     if (fs::exists(marker_path, ec)) {
         // The update was verified — clean up the old binary and the marker
@@ -1032,6 +1083,34 @@ bool Updater::rollback_if_needed() {
     // The marker does not exist — the update may have failed (agent could not
     // register or crashed on startup). Roll back to the previous binary.
     spdlog::warn("Update verification marker not found — rolling back to previous binary");
+
+#ifndef _WIN32
+    // The rename below makes .old the executable the service manager runs next.
+    // Only this process's own account may have written it: a planted file left
+    // in a once-writable directory would otherwise be promoted to the daemon
+    // (PR #4482 governance ch-4). lstat, so a symlink is refused, not followed.
+    // A second link means the bytes are shared with another path, such as a
+    // hard link to some other file this account owns (governance g8c-2).
+    struct stat old_st {};
+    if (::lstat(old_path.c_str(), &old_st) != 0) {
+        spdlog::error("Refusing rollback: cannot inspect '{}'", old_path.string());
+        return false;
+    }
+    // root's own files are trusted too: a non-root agent never wrote them, but
+    // no other account could have planted them (governance xp-19).
+    const bool owner_trusted = old_st.st_uid == ::geteuid() || old_st.st_uid == 0;
+    if (!S_ISREG(old_st.st_mode) || !owner_trusted || old_st.st_nlink != 1 ||
+        (old_st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        spdlog::error("Refusing rollback: '{}' is not a singly-linked regular file owned by this "
+                      "account or root and writable only by its owner (uid {}, mode {:o}, links {}, "
+                      "inode {})",
+                      old_path.string(), static_cast<unsigned long>(old_st.st_uid),
+                      static_cast<unsigned>(old_st.st_mode & 07777),
+                      static_cast<unsigned long>(old_st.st_nlink),
+                      static_cast<unsigned long long>(old_st.st_ino));
+        return false;
+    }
+#endif
 
     fs::rename(old_path, exe_path_, ec);
     if (ec) {

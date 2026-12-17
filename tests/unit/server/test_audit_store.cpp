@@ -18,6 +18,7 @@
  */
 
 #include "audit_store.hpp"
+#include "rbac_assignable_principal.hpp"
 #include <yuzu/audit_retention_rules.hpp>
 
 #include "pg/pg_exec.hpp"
@@ -36,6 +37,7 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -293,6 +295,14 @@ TEST_CASE("AuditStore: open against a fresh template clone", "[pg][audit_store][
     CHECK(store.last_pass_unixtime() == 0);
 }
 
+TEST_CASE("AuditStore: retention_days() reports the constructor-time window",
+          "[pg][audit_store][db][retention]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auditstore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AuditStore store(pool, 366);
+    REQUIRE(store.is_open());
+    CHECK(store.retention_days() == 366);
+}
 TEST_CASE("AuditStore: bad-path constructor (unroutable DSN) is closed and fails hard/degrades",
           "[audit_store]") {
     PgPool bad{{.conninfo = "host=192.0.2.1 port=1 connect_timeout=1", .size = 1}};
@@ -501,6 +511,43 @@ TEST_CASE("AuditStore: time range filter", "[pg][audit_store]") {
     REQUIRE(r->size() == 3);
 }
 
+TEST_CASE("AuditStore: AuditQuery since and until are presence-tracked and a literal 0 is not the "
+          "unbounded sentinel (#4644)",
+          "[pg][audit_store][since_until]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auditstore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AuditStore store(pool);
+    for (int64_t ts : {100, 200, 300}) {
+        AuditEvent e = mk("admin", "test");
+        e.timestamp = ts;
+        CHECK(store.log(e));
+    }
+    const auto rows = [&](const AuditQuery& q) {
+        auto r = store.query(q);
+        REQUIRE(r.has_value());
+        return r->size();
+    };
+    AuditQuery none;
+    CHECK_FALSE(none.since.has_value());
+    CHECK_FALSE(none.until.has_value());
+    CHECK(rows(none) == 3);
+    AuditQuery since_zero;
+    since_zero.since = 0; // literal bound at the epoch: every stored timestamp is positive
+    CHECK(rows(since_zero) == 3);
+    AuditQuery until_set;
+    until_set.until = 200; // inclusive upper bound
+    CHECK(rows(until_set) == 2);
+    AuditQuery window;
+    window.since = 200;
+    window.until = 200;
+    CHECK(rows(window) == 1);
+    // Presence, not a sentinel: a literal `until = 0` matches nothing. The REST/MCP edges refuse
+    // it before it can get here; the store must not turn it back into "the whole log".
+    AuditQuery until_zero;
+    until_zero.until = 0;
+    CHECK(rows(until_zero) == 0);
+}
+
 TEST_CASE("AuditStore: non-UTF-8 / embedded-NUL free text is defanged, the write still lands",
           "[pg][audit_store]") {
     // FAIL-HARD write must never be taken down by a hostile/mis-encoded byte —
@@ -615,6 +662,101 @@ TEST_CASE("AuditStore: wildcard-bearing / all-empty prefixes fail closed (M-2)",
     auto r3 = store.query(q3);
     REQUIRE(r3.has_value());
     CHECK(r3->empty());
+}
+
+// Echo rename, upgrade window: audit rows written before the rename keep their `tar.` action
+// spelling and are never rewritten; an `echo.` filter must reach both. The legacy spellings are the
+// point of these cases.
+TEST_CASE("AuditStore: an echo.* action filter also matches the pre-rename tar.* spelling",
+          "[pg][audit_store][echo_rename]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auditstore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AuditStore store(pool);
+    CHECK(store.log(mk("admin", "tar.status.scan")));
+    CHECK(store.log(mk("admin", "echo.status.scan")));
+    CHECK(store.log(mk("admin", "tar.source.purge")));
+    CHECK(store.log(mk("admin", "auth.login")));
+
+    AuditQuery q;
+    q.action = "echo.status.scan";
+    auto r = store.query(q);
+    REQUIRE(r.has_value());
+    CHECK(r->size() == 2);
+    for (const auto& e : *r)
+        CHECK((e.action == "tar.status.scan" || e.action == "echo.status.scan"));
+
+    // The legacy spelling still means exactly the legacy rows.
+    AuditQuery legacy;
+    legacy.action = "tar.status.scan";
+    auto lr = store.query(legacy);
+    REQUIRE(lr.has_value());
+    REQUIRE(lr->size() == 1);
+    CHECK((*lr)[0].action == "tar.status.scan");
+}
+
+TEST_CASE("AuditStore: an echo. action_prefix matches both spellings; other prefixes are unchanged",
+          "[pg][audit_store][echo_rename]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auditstore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AuditStore store(pool);
+    for (const auto& a : {"tar.status.scan", "echo.status.scan", "tar.source.purge",
+                          "echo.source.purge", "auth.login", "target.thing"})
+        CHECK(store.log(mk("admin", a)));
+
+    AuditQuery q;
+    q.action_prefixes = {"echo."};
+    auto r = store.query(q);
+    REQUIRE(r.has_value());
+    CHECK(r->size() == 4); // both spellings of both actions; not target.thing, not auth.login
+
+    AuditQuery auth;
+    auth.action_prefixes = {"auth."};
+    auto ar = store.query(auth);
+    REQUIRE(ar.has_value());
+    REQUIRE(ar->size() == 1);
+    CHECK((*ar)[0].action == "auth.login");
+}
+
+// The bind arithmetic: an `echo.` exact action adds a SECOND bound parameter (the tar. twin), so
+// every filter after it shifts by one, and a prefix list mixing an `echo.` entry with others adds
+// one OR-term per echo entry. A principal filter ahead of the action, and a non-echo prefix beside
+// an echo one, are the shapes that would expose an off-by-one in the placeholder numbering.
+TEST_CASE("AuditStore: the echo. twin keeps later binds aligned with a principal filter and mixed prefixes",
+          "[pg][audit_store][echo_rename]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auditstore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AuditStore store(pool);
+    CHECK(store.log(mk("admin", "tar.status.scan")));
+    CHECK(store.log(mk("admin", "echo.status.scan")));
+    CHECK(store.log(mk("other", "tar.status.scan")));
+    CHECK(store.log(mk("other", "echo.status.scan")));
+    CHECK(store.log(mk("admin", "auth.login")));
+    CHECK(store.log(mk("other", "auth.login")));
+
+    // principal ahead of the action pair: both spellings, this principal only.
+    AuditQuery pq;
+    pq.principal = "admin";
+    pq.action = "echo.status.scan";
+    auto pr = store.query(pq);
+    REQUIRE(pr.has_value());
+    REQUIRE(pr->size() == 2);
+    for (const auto& e : *pr)
+        CHECK(e.principal == "admin");
+
+    // A mixed prefix list: auth. rows plus both spellings of the echo. rows, nothing else.
+    AuditQuery mq;
+    mq.action_prefixes = {"auth.", "echo."};
+    auto mr = store.query(mq);
+    REQUIRE(mr.has_value());
+    CHECK(mr->size() == 6);
+
+    // The same list with the principal filter first: the later binds still line up.
+    mq.principal = "other";
+    auto mpr = store.query(mq);
+    REQUIRE(mpr.has_value());
+    REQUIRE(mpr->size() == 3);
+    for (const auto& e : *mpr)
+        CHECK(e.principal == "other");
 }
 
 TEST_CASE("AuditStore: random_sample over the scan cap is recency-capped + bounded by limit",
@@ -1271,4 +1413,52 @@ TEST_CASE("AuditStore #2360: classify pins the anomaly precedence with no databa
                     .prev_unusable = true}) == Anomaly::BadState); // BadState outranks all
     CHECK(classify({.has_expired = false, .would_wipe = false, .big_step = false,
                     .prev_unusable = false}) == Anomaly::None);
+}
+
+// ── The audit target of an over-length principal id (A2 assign/unassign) ─────
+//
+// `target_id` sits under the btree `idx_audit_target_ts(target_type, target_id, timestamp)`, which
+// refuses a key of about 2.7 KB AFTER compression. The DELETE path form accepts a stored plain id
+// of any length up to the request-target cap, so the audit row of its removal must carry a bounded
+// target (`rbac_audit_target`). This is the one test that drives the real index: the REST/MCP
+// harness sinks are in memory and cannot see the refusal, and an id of one repeated character
+// compresses far below the limit, so the id here is random text from the path-form character class.
+
+TEST_CASE("AuditStore: a long random principal id is refused as a raw target_id and stored as "
+          "its rbac_audit_target",
+          "[pg][audit_store][db][audit][rbac][a2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auditstore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AuditStore store(pool);
+    REQUIRE(store.is_open());
+
+    static constexpr std::string_view kAlphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    std::mt19937 rng(0x5eed1234u); // fixed seed: the same incompressible id every run
+    std::uniform_int_distribution<size_t> pick(0, kAlphabet.size() - 1);
+    std::string id;
+    for (size_t i = 0; i < 8000; ++i)
+        id.push_back(kAlphabet[pick(rng)]);
+
+    AuditEvent ev;
+    ev.principal = "admin";
+    ev.action = "rbac.role.unassigned";
+    ev.target_type = "User";
+    ev.detail = "Operator; removed=true";
+    ev.result = "success";
+
+    // The defect: the unbounded target does not fit the index, so the audit write fails.
+    ev.target_id = ::yuzu::log_token(id);
+    CHECK_FALSE(store.log(ev));
+
+    // The fix: the bounded target is stored, and a query by it finds the row.
+    ev.target_id = rbac_audit_target(id);
+    REQUIRE(ev.target_id.size() < 300);
+    CHECK(store.log(ev));
+    AuditQuery q;
+    q.action = "rbac.role.unassigned";
+    q.target_id = ev.target_id;
+    auto rows = store.query(q);
+    REQUIRE(rows.has_value());
+    CHECK(rows->size() == 1);
 }

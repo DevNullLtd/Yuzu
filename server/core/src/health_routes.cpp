@@ -1,5 +1,7 @@
 #include "health_routes.hpp"
+#include "model_param_helpers.hpp"
 
+#include "home_panels_render.hpp"
 #include "http_route_sink.hpp"
 
 #include "agent_registry.hpp"
@@ -12,6 +14,8 @@
 #include "audit_store.hpp"
 #include "baseline_store.hpp"
 #include "ca_store.hpp"
+#include "crypto_dashboard_layout_store.hpp"
+#include "revocation_source_store.hpp"
 #include "custom_properties_store.hpp"
 #include "default_certs.hpp"
 #include "deployment_store.hpp"
@@ -20,25 +24,32 @@
 #include "discovery_store.hpp"
 #include "engine_principal_store.hpp"
 #include "command_outbox_store.hpp" // WS-3 3.3
+#include "file_search_job_store.hpp"
 #include "execution_tracker.hpp"
 #include "fleet_topology_store.hpp"
 #include "guaranteed_state_store.hpp"
 #include "instruction_store.hpp"
 #include "inventory_store.hpp"
+#include "leader_elector.hpp" // HA WS-11: LeaderElector::Stats (stats() only)
+#include "leader_metrics.hpp" // HA WS-11
 #include "management_group_store.hpp"
 #include "notification_store.hpp"
 #include "nvd_db.hpp"
 #include "nvd_sync.hpp"
 #include "offline_endpoint_store.hpp"
 #include "offload_target_store.hpp"
+#include "outbound_connection_store.hpp"
 #include "patch_manager.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg_reachability_probe.hpp" // HA WS-8
+#include "enablement_store.hpp"
 #include "plugin_config_store.hpp"
 #include "policy_store.hpp"
 #include "process_health.hpp"
 #include "product_pack_store.hpp"
 #include "product_registry_store.hpp"
+#include "software_collection_settings_store.hpp"
+#include "software_lifecycle_store.hpp"
 #include "quarantine_store.hpp"
 #include "rbac_store.hpp"
 #include "response_store.hpp"
@@ -48,6 +59,7 @@
 #include "software_inventory_store.hpp"
 #include "software_licensing_store.hpp"
 #include "app_usage_store.hpp"
+#include "certificate_inventory_store.hpp"
 #include "tag_store.hpp"
 #include "update_registry.hpp"
 #include "upload_grant_store.hpp"
@@ -65,6 +77,8 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server::health {
@@ -86,6 +100,10 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
     if (!deps.deny_service_scoped_fn)
         throw std::invalid_argument(
             "register_health_routes: deps.deny_service_scoped_fn must be bound");
+    if (deps.plaintext_probe_sink && !deps.main_listener_serving_fn)
+        throw std::invalid_argument(
+            "register_health_routes: deps.main_listener_serving_fn must be bound when "
+            "plaintext_probe_sink is set");
 
     // -- Prometheus metrics endpoint ----------------------------------------
     // Per-scrape serialization lock for the NVD failure-count delta loop
@@ -96,7 +114,10 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
     // (see this file's header comment). The `ServerImpl` member declaration
     // is deleted by this extraction.
     auto scrape_mu = std::make_shared<std::mutex>();
-    sink.Get("/metrics", [deps, scrape_mu](const httplib::Request&, httplib::Response& res) {
+    // HA WS-11: serializes the leader counter delta-sync across concurrent scrapes.
+    auto leader_publisher = std::make_shared<yuzu::server::LeaderMetricsPublisher>();
+    sink.Get("/metrics", [deps, scrape_mu, leader_publisher](const httplib::Request&,
+                                                             httplib::Response& res) {
         // WS-3 3.3 (sre-F2/WS-11): refresh the command-outbox delivery-backlog
         // gauge on scrape (regardless of leadership — a stuck loop that never
         // acquires leadership shows flat event counters, so this gauge is the
@@ -121,6 +142,43 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             if (snap.last_success_ns != yuzu::server::pg_reachability::kNever)
                 deps.metrics->gauge("yuzu_server_pg_reachability_last_success_age_seconds")
                     .set(static_cast<double>(now - snap.last_success_ns) / 1e9);
+        }
+        // HA WS-11 (#4014): leader-election observability. A lock-free Stats copy
+        // (never an elector reference), so a scrape cannot stall behind the
+        // election loop's blocking libpq calls; counters/age are computed here so
+        // they keep moving if that loop wedges.
+        if (deps.leader_elector) {
+            leader_publisher->publish(
+                *deps.metrics, deps.leader_elector->stats(),
+                deps.leader_loop_errors ? deps.leader_loop_errors->load(std::memory_order_relaxed)
+                                        : 0,
+                yuzu::server::LeaderMetricsPublisher::steady_now_ns());
+        }
+        // #6527: CRL freshness. Absolute timestamps, not "seconds remaining", so a scrape whose
+        // read fails or is skipped leaves the last value in place and Prometheus's `- time()`
+        // keeps counting down from it: for ONE replica that value stays true (only a publish moves
+        // nextUpdate). With several replicas a replica whose reads keep failing holds an OLDER
+        // nextUpdate than the shared row, which is why the alerts aggregate `max by (job)`: the
+        // freshest replica wins and a stale one cannot page. Nothing is published while no CRL
+        // exists, and a successful read that finds no row also leaves the last value (the re-root
+        // runbook restarts every instance, docs/pki-architecture.md). Every replica reads the shared
+        // row, so a wedged or absent leader is visible from any scrape. The read omits the DER; the
+        // pool lease wait is bounded by the store's read timeout (the query itself by the pool's
+        // statement timeout). It is skipped while the reachability probe (no I/O) says Postgres is
+        // down, so this series adds no stall to a scrape during that outage; a null probe means
+        // "unknown", so the read proceeds.
+        const bool pg_known_down =
+            deps.pg_reachability_probe &&
+            yuzu::server::pg_reachability::classify(deps.pg_reachability_probe->snapshot(),
+                                                    yuzu::server::PgReachabilityProbe::now_ns()) !=
+                yuzu::server::pg_reachability::Verdict::Ready;
+        if (!pg_known_down && deps.ca_store && deps.ca_store->is_open()) {
+            if (auto fresh = deps.ca_store->latest_crl_freshness(); fresh.has_value() && *fresh) {
+                deps.metrics->gauge("yuzu_server_ca_crl_next_update_timestamp_seconds")
+                    .set(static_cast<double>((*fresh)->next_update));
+                deps.metrics->gauge("yuzu_server_ca_crl_published_timestamp_seconds")
+                    .set(static_cast<double>((*fresh)->published_at));
+            }
         }
         // Refresh management group gauges before serializing
         if (deps.mgmt_group_store && deps.mgmt_group_store->is_open()) {
@@ -164,20 +222,23 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
     // Mounted on both /health and /api/health (issue #620). The /api alias
     // exists so monitoring integrations that prefix every REST call with
     // /api/ keep working — a side-effect of #401's move from /api/health → /health.
-    auto health_handler = [deps](const httplib::Request& req, httplib::Response& res) {
-        // Resolve auth FIRST so we can gate expensive work on it.
-        // Governance Gate 7 round 2 (security MEDIUM): /health and
-        // /api/health are rate-limit-exempt for monitoring stability;
-        // the bounded but non-trivial work below (a pending-agents scan
-        // and bounded execution_tracker reads — two PG pool leases,
-        // ADR-0065) must only run for authenticated callers, otherwise
-        // an unauth flood becomes a DoS amplification primitive. Unauth
-        // callers get the cheap
-        // probe response — status, uptime, agent count from in-memory
-        // registry, store ok flags from is_open() (constant-time member
-        // checks), and version. Authed callers additionally get
-        // pending-agent count, execution stats, and process sampler.
-        bool is_authenticated = static_cast<bool>(deps.resolve_session_fn(req));
+    //
+    // `health_body` is the ONE body behind every /health alias; its callers
+    // decide `is_authenticated` (main sink: a session resolve, which is a store
+    // lookup and runs only when the request carries a credential; plaintext sink: hard
+    // false, #5906).
+    auto health_body = [deps](const httplib::Request&, httplib::Response& res,
+                              bool is_authenticated) {
+        // `is_authenticated` gates the expensive work below. The bounded but
+        // non-trivial work (a pending-agents scan and bounded execution_tracker
+        // reads: two PG pool leases, ADR-0065) runs only for authenticated
+        // callers. Unauthenticated callers get the probe response: status,
+        // uptime, agent count from the in-memory registry, store ok flags from
+        // is_open() (constant-time member checks), and version. Authenticated
+        // callers additionally get pending-agent count, execution stats, and
+        // process sampler. /health and /api/health are rate limited per source
+        // in server.cpp's pre-routing handler (`health::admit_probe_request`),
+        // so even the authenticated shape is bounded per source.
 
         auto now = std::chrono::steady_clock::now();
         auto uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(
@@ -342,6 +403,17 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
         // WS-3 3.3 (arch-F1/sre-F1): born-on-PG command outbox on the live
         // scheduled-dispatch path — mirrors its /readyz row.
         bool command_outbox_ok = deps.command_outbox_store && deps.command_outbox_store->is_open();
+        bool file_search_job_ok = deps.file_search_job_store && deps.file_search_job_store->is_open();
+        // Outbound connections (ADR-0077): born on Postgres, latched at boot; mirrors its
+        // /readyz row.
+        bool outbound_connection_ok =
+            deps.outbound_connection_store && deps.outbound_connection_store->is_open();
+        // ADR-3006: the enablement tables live in the plugin-config schema, and
+        // both stores are latched at boot like the rows above. The plugin-config store
+        // was /readyz-only until now (the same readyz-vs-healthz drift class), so its
+        // row joins here with the new one.
+        bool plugin_config_store_ok = deps.plugin_config_store && deps.plugin_config_store->is_open();
+        bool enablement_store_ok = deps.enablement_store && deps.enablement_store->is_open();
 
         // Determine overall status
         bool all_stores_ok =
@@ -353,7 +425,8 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             discovery_ok && deployment_ok && quarantine_ok && notification_ok && upload_grant_ok &&
             tag_ok && runtime_config_ok && patch_manager_ok && session_store_ok &&
             directory_sync_ok && workflow_engine_ok && schedule_engine_ok && execution_tracker_ok &&
-            command_outbox_ok;
+            command_outbox_ok && file_search_job_ok && outbound_connection_ok &&
+            plugin_config_store_ok && enablement_store_ok;
         std::string status = all_stores_ok ? "healthy" : "degraded";
 
         nlohmann::json health = {
@@ -405,11 +478,18 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
               {"workflow_engine", workflow_engine_ok ? "ok" : "error"},
               {"schedule_engine", schedule_engine_ok ? "ok" : "error"},
               {"execution_tracker", execution_tracker_ok ? "ok" : "error"},
-              {"command_outbox_store", command_outbox_ok ? "ok" : "error"}}},
+              {"command_outbox_store", command_outbox_ok ? "ok" : "error"},
+              {"file_search_job_store", file_search_job_ok ? "ok" : "error"},
+              {"outbound_connection_store", outbound_connection_ok ? "ok" : "error"},
+              {"plugin_config_store", plugin_config_store_ok ? "ok" : "error"},
+              {"enablement_store", enablement_store_ok ? "ok" : "error"}}},
             // #401: was hardcoded "0.1.0" — now derived from the
             // meson-generated yuzu/version.hpp so the health endpoint
             // tracks the actual build instead of a stale literal.
             {"version", std::string(yuzu::kVersionString)}};
+        // I/O-free (a cached read): true while the enablement store is declared regressed.
+        health["enablement_regressed"] =
+            deps.enablement_store ? deps.enablement_store->regression().regressed : false;
 
         // TLS posture — intentionally UNAUTHENTICATED: operators and
         // monitoring MUST be able to see when the install is on built-in
@@ -472,7 +552,8 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
                 auto recent = deps.execution_tracker->query_executions({.limit = 1000});
                 for (const auto& e : recent) {
                     if (e.completed_at >= hour_ago) {
-                        if (e.status == "completed")
+                        // A run finishes `succeeded` or `completed` (#2673): both count here.
+                        if (e.status == "completed" || e.status == "succeeded")
                             ++completed_last_hour;
                         else if (e.status == "failed")
                             ++failed_last_hour;
@@ -501,20 +582,31 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
 
         res.set_content(health.dump(), "application/json");
     };
-    // Both URLs MUST be served by the SAME handler instance — do not split
-    // into two lambda bodies. The unauthenticated `system.*` gating above
-    // is load-bearing and must run identically on both routes; forking the
-    // body invites a future regression where the alias diverges in subtle
-    // ways. Governance Gate 7, architect NICE-2.
+    auto health_handler = [deps, health_body](const httplib::Request& req, httplib::Response& res) {
+        // A request with no Cookie, Authorization or X-Yuzu-Token header cannot resolve to a
+        // session, so it is answered as unauthenticated without a session-store lookup. A
+        // request that carries any of them resolves exactly as before.
+        const bool authenticated = health::request_carries_credential(req) &&
+                                   static_cast<bool>(deps.resolve_session_fn(req));
+        health_body(req, res, authenticated);
+    };
+    // Every /health alias — main-sink /health and /api/health via health_handler,
+    // plaintext-sink via plain_health — MUST route through the ONE health_body
+    // above; the thin closures differ only in how is_authenticated is derived
+    // (session resolved vs. hard false). Do not fork the body: the
+    // unauthenticated `system.*` gating is load-bearing and must run identically
+    // on every alias. Governance Gate 7, architect NICE-2; extended for the
+    // plaintext sink in #5906.
     sink.Get("/health", health_handler);
     sink.Get("/api/health", health_handler);
 
     // -- Kubernetes probe endpoints (/livez, /readyz) -------------------------
-    sink.Get("/livez", [](const httplib::Request&, httplib::Response& res) {
+    auto livez_handler = [](const httplib::Request&, httplib::Response& res) {
         res.set_content(R"({"status":"ok"})", "application/json");
-    });
+    };
+    sink.Get("/livez", livez_handler);
 
-    sink.Get("/readyz", [deps](const httplib::Request&, httplib::Response& res) {
+    auto readyz_handler = [deps](const httplib::Request&, httplib::Response& res) {
         // NOTE (Gate 3/Gate 2 governance, #2542 PR-10): unlike every other
         // graceful-degrade Deps field in this file, a null `draining` fails
         // OPEN here (falls through to the normal store sweep, i.e. "not
@@ -550,6 +642,13 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
         //
         // LEADERSHIP IS NOT READINESS (#4014 decision): a follower serves every
         // operator-synchronous path, so the LeaderElector is deliberately absent.
+        // That includes "the elector is not open": a replica that cannot lead is a
+        // ready follower (it still serves every operator-synchronous path), and
+        // gating it out would evict a working replica from the LB -- on a single
+        // replica, take the whole API down over an HA-substrate fault. The pause
+        // of the FencedLeaderOnly loops is surfaced by the yuzu_server_leader_*
+        // series and the YuzuLeaderNoLeader alert instead. The elector is read on
+        // /metrics only, through the lock-free stats() snapshot.
         struct StoreCheck {
             const char* name;
             bool ok;
@@ -639,6 +738,14 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // pg_reachable row below catches — this row does not.
             {"command_outbox_store",
              deps.command_outbox_store && deps.command_outbox_store->is_open()},
+            // Outbound connections (ADR-0077): born on Postgres, fail-closed at boot.
+            {"outbound_connection_store",
+             deps.outbound_connection_store && deps.outbound_connection_store->is_open()},
+            // Fleet file search jobs: the runner ticks on a store that is not open as a no-op,
+            // so a node whose store failed would look healthy while no job advanced. Boot
+            // state only (is_open() is latched, #3061); read faults are the degrade counters.
+            {"file_search_job_store",
+             deps.file_search_job_store && deps.file_search_job_store->is_open()},
             // gov R3 HC-1: FleetTopologyStore became load-bearing for
             // /api/v1/viz/fleet/topology + /fragments/viz/fleet/topology.
             // Pure in-memory store with no is_open(); pointer-not-null is
@@ -696,7 +803,7 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // software_inventory_store row above (silent no-ingest ack if dead).
             {"device_inventory_store",
              deps.device_inventory_store && deps.device_inventory_store->is_open()},
-            // ADR-0024 SLE born-on-Pg stores (roadmap G-10, HC-1 Pattern E). Same
+            // ADR-3018 SLE born-on-Pg stores (roadmap G-10, HC-1 Pattern E). Same
             // rationale as the inventory stores: fail-closed at boot; a store that
             // failed to open would make ReportInventory silently ack the licensing
             // blob with no ingest (software_licensing_store) and the /api/v1/sle/*
@@ -710,8 +817,20 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // with no ingest and the Forensics REST/MCP reads degrade to
             // 503/kInternalError — surface that boot state (latched, #3061).
             {"app_usage_store", deps.app_usage_store && deps.app_usage_store->is_open()},
+            // Slice-2 PR 2a-2a born-on-Pg store (ADR-0070 D12 "Lifecycle"). Same rationale as
+            // app_usage_store above: fail-closed at boot; a store that failed to open would make
+            // ReportInventory/ProxyInventory acknowledge the certificate_inventory blob with no
+            // rows (and, from 2a-2b, every certificate read answer 503) — surface that boot
+            // state (latched, #3061).
+            {"certificate_inventory_store",
+             deps.certificate_inventory_store && deps.certificate_inventory_store->is_open()},
             {"product_registry_store",
              deps.product_registry_store && deps.product_registry_store->is_open()},
+            {"software_collection_settings_store",
+             deps.software_collection_settings_store &&
+                 deps.software_collection_settings_store->is_open()},
+            {"software_lifecycle_store",
+             deps.software_lifecycle_store && deps.software_lifecycle_store->is_open()},
             // gov W7.4 R1 sre-B1: ProductPackStore became more load-bearing
             // post-#802. UP-2 from the W7.4 Gate 4 risk register: a store
             // that fails to open AND `--allow-unsigned-packs` set produces
@@ -811,6 +930,16 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // yuzu::protective). Same readyz-vs-healthz drift class
             // the rows above document; boot state only (latched, #3061).
             {"plugin_config_store", deps.plugin_config_store && deps.plugin_config_store->is_open()},
+            // ADR-3006 — the enablement tables ride the plugin-config schema; boot
+            // state only (latched), like the row above.
+            {"enablement_store", deps.enablement_store && deps.enablement_store->is_open()},
+            // ADR-0070 R1 - registered CRL sources. AUTHORITATIVE per ADR-0012 section 1: the
+            // registered egress targets and the CA keys every later revocation statement is
+            // judged against. Construction fail-closed already makes a not-open state
+            // unreachable in production (startup_failed_ stops the server before it serves);
+            // boot state only (is_open() is latched, #3061).
+            {"revocation_source_store",
+             deps.revocation_source_store && deps.revocation_source_store->is_open()},
         };
 
         // Non-gating (governance Gate 2, 2026-08-16): ADR-0049's own construction
@@ -826,11 +955,20 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
         // is always constructed, so a null pointer or a not-open handle is
         // genuinely "broken", not "feature off". Without this row a dead CVE
         // cache showed only as the yuzu_nvd_* gauges going absent.
+        // crypto_dashboard_layout_store is the third (ADR-0071, owner decision
+        // 2026-10-19): a layout is a loss-tolerant UI preference, so a store that
+        // did not open DEGRADES the boot (server.cpp resets the pointer; operators
+        // see the default layout and cannot save) instead of refusing it. Gating
+        // here would pull a node that serves everything else out of rotation for
+        // a dashboard preference; the notice keeps the boot failure visible. The
+        // store is always constructed when Postgres is up, so null = did not open.
         std::vector<StoreCheck> notices = {
             {"analytics_event_store",
              !deps.cfg->analytics_enabled ||
                  (deps.analytics_store && deps.analytics_store->is_open())},
             {"nvd_db", deps.nvd_db && deps.nvd_db->is_open()},
+            {"crypto_dashboard_layout_store",
+             deps.crypto_dashboard_layout_store && deps.crypto_dashboard_layout_store->is_open()},
         };
 
         std::string failed_list;
@@ -854,11 +992,27 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             }
         }
 
+        // ONE non-gating `enablement` object (never two members with the same key), from
+        // the I/O-free cache, present in both the ready and the not-ready body whenever
+        // the store is wired. A pending regression, an unwitnessed anchor and report-ahead
+        // endpoints are all visible at once; none of them changes the verdict.
+        std::string enablement_member;
+        if (deps.enablement_store) {
+            const auto st = deps.enablement_store->regression();
+            enablement_member = std::string(",\"enablement\":{\"regression_pending\":") +
+                                (st.regressed ? "true" : "false") +
+                                ",\"anchor_unwitnessed_at_boot\":" +
+                                (st.anchor_unwitnessed ? "true" : "false") +
+                                ",\"report_ahead\":" +
+                                (st.report_ahead_endpoints > 0 ? "true" : "false") + "}";
+        }
+
         if (failed_list.empty()) {
-            res.set_content(degraded_list.empty()
-                                ? R"({"status":"ready"})"
-                                : "{\"status\":\"ready\",\"degraded\":[" + degraded_list + "]}",
-                            "application/json");
+            std::string body = "{\"status\":\"ready\"";
+            if (!degraded_list.empty())
+                body += ",\"degraded\":[" + degraded_list + "]";
+            body += enablement_member + "}";
+            res.set_content(body, "application/json");
         } else {
             res.status = 503;
             std::string body = "{\"status\":\"not ready\",\"failed_stores\":[" + failed_list + "]";
@@ -869,9 +1023,90 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
                         yuzu::server::pg_reachability::reason(pg_verdict) + "\"";
             if (!degraded_list.empty())
                 body += ",\"degraded\":[" + degraded_list + "]";
-            body += "}";
+            body += enablement_member + "}";
             res.set_content(body, "application/json");
         }
+    };
+    sink.Get("/readyz", readyz_handler);
+
+    // Plaintext redirect listener probes (#5906): the posture, the no-session rule, the 503
+    // gate and the drain-window caveat are in the AUTH POSTURE banner in health_routes.hpp.
+    if (deps.plaintext_probe_sink) {
+        auto plain_health = [health_body](const httplib::Request& req, httplib::Response& res) {
+            health_body(req, res, /*is_authenticated=*/false);
+        };
+        auto gated = [serving = deps.main_listener_serving_fn](HttpRouteSink::Handler h) {
+            return HttpRouteSink::Handler{
+                [serving, h = std::move(h)](const httplib::Request& req, httplib::Response& res) {
+                    if (!serving()) {
+                        res.status = 503;
+                        res.set_content(
+                            R"({"status":"not ready","reason":"https_listener_not_serving"})",
+                            "application/json");
+                        return;
+                    }
+                    h(req, res);
+                }};
+        };
+        auto& ps = *deps.plaintext_probe_sink;
+        ps.Get("/livez", gated(livez_handler));
+        ps.Get("/readyz", gated(readyz_handler));
+        ps.Get("/health", gated(plain_health));
+        ps.Get("/api/health", gated(plain_health));
+    }
+
+    // -- Dashboard "Server health" panel (HM-2; on Home until the 2026-10-14 delta) --
+    // Lives here so it can call the registered `health_handler` in-process: one
+    // definition of "healthy". Gate order matches /fragments/health/summary
+    // (deny_service_scoped_fn, then auth_fn). Every outcome is a 200 panel note
+    // so htmx swaps it. The JSON is parsed and only seven fields are read;
+    // `system.*`, `tls.*` and `agents.pending` are never rendered.
+    sink.Get("/fragments/dashboard/health", [deps, health_handler](const httplib::Request& req,
+                                                                   httplib::Response& res) {
+        using home_panels::Fact;
+        using home_panels::FactState;
+        using home_panels::HealthPanel;
+        const auto now_secs = std::chrono::duration_cast<std::chrono::seconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+        auto serve = [&](const Fact<HealthPanel>& f) {
+            res.status = 200;
+            res.set_header("Cache-Control", "no-store");
+            res.set_content(home_panels::render_health_panel(f, now_secs), "text/html; charset=utf-8");
+        };
+        {
+            httplib::Response scratch;
+            if (deps.deny_service_scoped_fn(req, scratch, "dashboard.fragment.access_denied",
+                                            "service-scoped tokens may not read the Dashboard health panel",
+                                            "", "")) {
+                serve(Fact<HealthPanel>::with(FactState::Denied, "an interactive session"));
+                return;
+            }
+        }
+        if (!deps.auth_fn(req, res))
+            return;
+        httplib::Response doc;
+        health_handler(req, doc);
+        // A fresh httplib::Response carries status -1 until the server finalises
+        // it, so "handler wrote a body and no error" is -1 or 200.
+        const bool doc_ok = doc.status == 200 || doc.status == -1;
+        auto panel = doc_ok ? home_panels::parse_health_json(doc.body) : std::nullopt;
+        if (!panel) {
+            serve(Fact<HealthPanel>::with(FactState::Unavailable));
+            return;
+        }
+        // `agents.online` is the same unauthenticated /api/health field and is
+        // exempt from the scope rule. `executions.in_flight` is fleet-wide and
+        // unconfined, so it needs an admitted, unscoped Execution:Read.
+        bool show_exec = false;
+        if (deps.fleet_read_fn) {
+            httplib::Response scratch;
+            const auto gate = deps.fleet_read_fn(req, scratch, "Execution", "Read");
+            show_exec = gate.admitted && !gate.scope.has_value();
+        }
+        if (!show_exec)
+            panel->executions_running.reset();
+        serve(Fact<HealthPanel>::make_ok(std::move(*panel)));
     });
 
     // -- Health summary dashboard fragment (7.2) ----------------------------
@@ -996,6 +1231,63 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
         html += "</div>";
         res.set_content(html, "text/html; charset=utf-8");
     });
+}
+
+void install_plaintext_redirect_pre_routing(httplib::Server& srv, std::string web_address,
+                                            int https_port) {
+    srv.set_pre_routing_handler(
+        [web_address = std::move(web_address),
+         https_port](const httplib::Request& req,
+                     httplib::Response& res) -> httplib::Server::HandlerResponse {
+            if (is_plaintext_probe_request(req))
+                return httplib::Server::HandlerResponse::Unhandled;
+            auto host = req.get_header_value("Host");
+            // Strip port from host if present
+            auto colon = host.find(':');
+            if (colon != std::string::npos) {
+                host = host.substr(0, colon);
+            }
+            if (host.empty())
+                host = web_address;
+            auto location = "https://" + host + ":" + std::to_string(https_port) + req.path;
+            if (!req.params.empty()) {
+                location += "?";
+                bool first = true;
+                for (const auto& [k, v] : model_detail::to_params(req.params)) {
+                    if (!first)
+                        location += "&";
+                    location += k + "=" + v;
+                    first = false;
+                }
+            }
+            // set_redirect (void in httplib 0.37.1 and 0.59.0) silently ignores a location carrying a
+            // CR/LF/control byte (a decoded %00 in the path) and leaves the status unset, which
+            // would answer an empty 200.
+            res.set_redirect(location, 301);
+            if (res.status != 301)
+                res.status = 400;
+            // This listener answers before any body is read and never consumes one. From
+            // httplib 0.59 a response below 400 that leaves a declared request body unread must
+            // carry `Connection: close` (httplib.h v0.59.0:14797-14806); the response therefore
+            // closes the connection. The redirect answer closes unconditionally, with
+            // or without a declared body; the probe requests this handler leaves to the normal
+            // routes (Unhandled above) are not affected.
+            // Pinned by test_health_routes.cpp (the 301 head and EOF over a raw socket).
+            res.set_header("Connection", "close");
+            return httplib::Server::HandlerResponse::Handled;
+        });
+}
+
+void install_plaintext_post_routing(
+    httplib::Server& srv, security::HeaderBundle headers,
+    std::function<void(const httplib::Request&, const httplib::Response&)> on_response) {
+    srv.set_post_routing_handler(
+        [headers = std::move(headers), on_response = std::move(on_response)](
+            const httplib::Request& req, httplib::Response& res) {
+            headers.apply(res);
+            if (on_response)
+                on_response(req, res);
+        });
 }
 
 } // namespace yuzu::server::health

@@ -91,10 +91,10 @@ repeats were correctly recognized as valid versus wrongly voided, which is exact
 early attempts under-counted valid samples so badly.
 
 1. **Partial-plugin rebuild crash (rig ops, not a product defect).** The first rebuild
-   compiled only the `yuzu-agent` target, leaving `agents/plugins/tar/tar.dll` at its stale
+   compiled only the `yuzu-agent` target, leaving `agents/plugins/echo/echo.dll` at its stale
    pre-rebuild build. The mismatched core-vs-plugin vintage crashed the agent deterministically
    ~16s after boot - momentarily misdiagnosed as a regression in the just-merged PR #4017
-   (power-capture source) before an empirical rebuild-and-retest (rebuilding `tar` too)
+   (power-capture source) before an empirical rebuild-and-retest (rebuilding `echo` too)
    disproved that and reproduced a stable agent past the crash point. No GitHub issue filed.
    Corrected instruction: a rebuild that moves to a new `origin/dev` tip must rebuild the FULL
    plugin set, not just the agent target.
@@ -185,7 +185,7 @@ this uncontrolled scale, for this specific measurand.
 
 **A separate, real effect found at this catalogue size, worth recording even though it isn't
 part of B**: on restart into the **legacy** backend at N=5652, the agent registered with the
-server successfully but then produced NO further log output (Guardian OR the unrelated TAR
+server successfully but then produced NO further log output (Guardian OR the unrelated Echo
 triggers) for **~6 minutes**, while `(Get-Process yuzu-agent).CPU` grew by under 1.5s of CPU
 time across that whole window (near-idle, not a busy spin) and the process held **~5683
 threads / ~28,500 OS handles** - roughly one thread and five handles per armed legacy guard.
@@ -289,6 +289,10 @@ message-construction time (accurate), but the underlying bytes can sit in the si
 `ofstream` for an unpredictable period - observed live anywhere from ~2 seconds to ~108
 seconds under this rig's ambient log volume - before becoming visible to ANY external reader,
 this diagnostic's own polling included.
+
+**Later note (2026-11-28):** this describes the agent as measured then. The agent now sets
+`flush_on(warn)` on its logger (`agents/core/src/log_handoff.cpp`), so a warn or error line
+flushes the file; info lines with no later warn or error line can still lag (#4608).
 
 **Correction (Sol/`gpt-5.6-sol` opine, 2026-09-07)**: "this was never a bug in the driver's
 window/timestamp-matching logic" and "only its timeout was too short" overstate what was
@@ -546,7 +550,8 @@ than just this one.
 `flush_level_=off`, `main.cpp`) - filed
 as [#4608](https://github.com/Tr3kkR/Yuzu/issues/4608), after a later re-measurement round on
 this same diagnostic's methodology hit the identical gap a second time. Fixing it here remained
-out of scope (it would alter the executable under measurement).
+out of scope (it would alter the executable under measurement). (Later note, 2026-11-28: the
+agent now sets `flush_on(warn)`, in `log_handoff.cpp`; `info` lines can still lag.)
 
 ## Does NOT claim
 

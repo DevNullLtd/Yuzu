@@ -14,6 +14,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
+#include <optional>
+#include <string>
+#include <vector>
+
 using namespace yuzu::power_health;
 
 // ─────────────────────────────────────────────────────── Windows battery ──
@@ -253,6 +258,112 @@ TEST_CASE("parse_linux_power_supply_uevent: present=0 — honest ac_no_battery, 
     CHECK(row->state == BatteryState::ac_no_battery);
 }
 
+// ───────────────────────────────────────── one read reduced to a power fact ─
+
+namespace {
+
+using yuzu::shared::battery_power;
+using yuzu::shared::BatteryRead;
+using yuzu::shared::PowerSource;
+
+BatteryRead complete_read(std::vector<BatteryRow> rows) { return {true, true, std::move(rows)}; }
+BatteryRow supply(BatteryState state, int percent = -1, bool present = true) {
+    BatteryRow row;
+    row.present = present;
+    row.state = state;
+    row.percent = percent;
+    return row;
+}
+
+} // namespace
+
+TEST_CASE("battery_power: a failed read is unreadable, a complete one with no present source is no battery",
+          "[power_health][battery]") {
+    CHECK(battery_power(BatteryRead{}).source == PowerSource::unreadable);
+    CHECK(battery_power({false, false, {supply(BatteryState::full, 100)}}).source == PowerSource::unreadable);
+    CHECK(battery_power(complete_read({})).source == PowerSource::no_battery);
+    CHECK(battery_power(complete_read({supply(BatteryState::ac_no_battery, -1, false)})).source ==
+          PowerSource::no_battery);
+}
+
+TEST_CASE("battery_power: an incomplete read is unreadable whatever the sources that were read say",
+          "[power_health][battery]") {
+    for (const auto& rows : {std::vector<BatteryRow>{supply(BatteryState::charging, 80)},
+                             std::vector<BatteryRow>{supply(BatteryState::discharging, 10)},
+                             std::vector<BatteryRow>{}}) {
+        const auto power = battery_power({true, false, rows});
+        CHECK(power.source == PowerSource::unreadable);
+        CHECK(power.percent == -1);
+    }
+}
+
+TEST_CASE("battery_power: discharging is on battery with its charge; the other known states are external",
+          "[power_health][battery]") {
+    const auto draining = battery_power(complete_read({supply(BatteryState::discharging, 42)}));
+    CHECK(draining.source == PowerSource::battery);
+    CHECK(draining.percent == 42);
+    for (const auto state : {BatteryState::charging, BatteryState::full, BatteryState::not_charging})
+        CHECK(battery_power(complete_read({supply(state, 5)})).source == PowerSource::external);
+}
+
+TEST_CASE("battery_power: with two batteries the highest charge decides", "[power_health][battery]") {
+    const auto spare = battery_power(complete_read(
+        {supply(BatteryState::discharging, 10), supply(BatteryState::not_charging, 100)}));
+    CHECK(spare.source == PowerSource::battery);
+    CHECK(spare.percent == 100); // a second battery with charge left: the device is not low
+    CHECK(battery_power(complete_read({supply(BatteryState::discharging, 10), supply(BatteryState::discharging, 15)}))
+              .percent == 15);
+}
+
+TEST_CASE("battery_power: all unknown is unreadable, and an unknown charge stays unknown",
+          "[power_health][battery]") {
+    CHECK(battery_power(complete_read({supply(BatteryState::unknown, 50), supply(BatteryState::unknown)})).source ==
+          PowerSource::unreadable);
+    const auto uncharged = battery_power(complete_read({supply(BatteryState::discharging)}));
+    CHECK(uncharged.source == PowerSource::battery);
+    CHECK(uncharged.percent == -1);
+}
+
+namespace {
+
+/// One sysfs battery supply, parsed from its uevent; an empty `scope` leaves the key out.
+BatteryRow sysfs_battery(std::string_view status, int capacity, std::string_view scope = {}) {
+    std::string uevent = "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=" + std::string(status) +
+                         "\nPOWER_SUPPLY_CAPACITY=" + std::to_string(capacity) + "\n";
+    if (!scope.empty())
+        uevent += "POWER_SUPPLY_SCOPE=" + std::string(scope) + "\n";
+    return parse_linux_power_supply_uevent(uevent).value();
+}
+
+} // namespace
+
+TEST_CASE("parse_linux_power_supply_uevent: scope Device marks a peripheral and changes no wire column",
+          "[power_health][battery][linux]") {
+    const BatteryRow mouse = sysfs_battery("Discharging", 15, "Device");
+    CHECK(mouse.peripheral);
+    CHECK_FALSE(sysfs_battery("Discharging", 15, "System").peripheral);
+    CHECK_FALSE(sysfs_battery("Discharging", 15).peripheral);
+    CHECK(format_battery_row(mouse) == format_battery_row(sysfs_battery("Discharging", 15)));
+}
+
+TEST_CASE("battery_power: a peripheral's battery is never the device's", "[power_health][battery][linux]") {
+    // a mains desktop whose only battery is a mouse running low
+    CHECK(battery_power(complete_read({sysfs_battery("Discharging", 15, "Device")})).source ==
+          PowerSource::no_battery);
+    // an unplugged laptop running low, beside a well charged mouse
+    const auto beside_mouse = battery_power(complete_read(
+        {sysfs_battery("Discharging", 10, "System"), sysfs_battery("Discharging", 80, "Device")}));
+    CHECK(beside_mouse.source == PowerSource::battery);
+    CHECK(beside_mouse.percent == 10);
+    // a laptop on power, beside a mouse running low
+    CHECK(battery_power(complete_read({sysfs_battery("Charging", 15), sysfs_battery("Discharging", 10, "Device")}))
+              .source == PowerSource::external);
+    // the control: the same low laptop with no peripheral
+    const auto alone = battery_power(complete_read({sysfs_battery("Discharging", 10)}));
+    CHECK(alone.source == PowerSource::battery);
+    CHECK(alone.percent == 10);
+}
+
 // ──────────────────────────────────────────────────── Windows thermal PDH ─
 
 TEST_CASE("interpret_windows_pdh_thermal: zero instances — REAL CAPTURE the-rig, 2026-09-04 "
@@ -430,10 +541,13 @@ const std::array<PowerScheme, 2> kSeqSchemes{{
 /// called at all on a pre-set failure).
 struct SequenceMock {
     std::vector<std::string> log;
+    std::vector<std::string> requested_guids;
+    GuidBytes active_guid{kSeqSchemes[0].guid};
     std::optional<EnumerateResult> enumerate_result{EnumerateResult{
         std::vector<PowerScheme>(kSeqSchemes.begin(), kSeqSchemes.end()), /*complete=*/true}};
     std::optional<std::optional<GuidBytes>> prior_result{kSeqSchemes[0].guid};
     std::optional<std::optional<GuidBytes>> readback_result{kSeqSchemes[1].guid};
+    bool scripted_readback{false}; // fault injection; otherwise observe the actual set argument
     std::optional<bool> set_result{true};
     bool read_active_called_once_already{false};
 
@@ -456,11 +570,15 @@ struct SequenceMock {
                     return prior_result;
                 }
                 log.push_back("read_active(readback)");
-                return readback_result;
+                return scripted_readback ? readback_result
+                                         : std::optional<std::optional<GuidBytes>>{active_guid};
             },
             /* .set_active  = */
-            [this](const GuidBytes&) {
+            [this](const GuidBytes& requested) {
                 log.push_back("set_active");
+                requested_guids.push_back(format_guid(requested));
+                if (set_result && *set_result)
+                    active_guid = requested;
                 return set_result;
             },
         };
@@ -548,6 +666,7 @@ TEST_CASE("do_set_power_plan_sequence: PowerSetActiveScheme fails -> SetFailed, 
     CHECK(guids_equal(*r.previous_guid, kSeqSchemes[0].guid));
     CHECK_FALSE(r.new_guid.has_value());
     CHECK(mock.log == std::vector<std::string>{"enumerate", "read_active(prior)", "set_active"});
+    CHECK(mock.requested_guids == std::vector<std::string>{"11111111-1111-1111-1111-111111111111"});
 }
 
 TEST_CASE("do_set_power_plan_sequence: PowerSetActiveScheme TIMES OUT -> SetFailed, no mutation "
@@ -559,6 +678,7 @@ TEST_CASE("do_set_power_plan_sequence: PowerSetActiveScheme TIMES OUT -> SetFail
     const auto r = do_set_power_plan_sequence("Balanced", mock.ops());
     CHECK(r.outcome == SetPowerPlanOutcome::SetFailed);
     CHECK(mock.log == std::vector<std::string>{"enumerate", "read_active(prior)", "set_active"});
+    CHECK(mock.requested_guids == std::vector<std::string>{"11111111-1111-1111-1111-111111111111"});
 }
 
 TEST_CASE("do_set_power_plan_sequence: post-set read-back fails -> ReadbackFailed; previous_guid "
@@ -566,6 +686,7 @@ TEST_CASE("do_set_power_plan_sequence: post-set read-back fails -> ReadbackFaile
           "[power_health][power_plan][set_power_plan]") {
     SequenceMock mock;
     mock.readback_result = std::optional<GuidBytes>{std::nullopt};
+    mock.scripted_readback = true;
     const auto r = do_set_power_plan_sequence("Balanced", mock.ops());
     CHECK(r.outcome == SetPowerPlanOutcome::ReadbackFailed);
     REQUIRE(r.previous_guid.has_value());
@@ -573,6 +694,7 @@ TEST_CASE("do_set_power_plan_sequence: post-set read-back fails -> ReadbackFaile
     CHECK_FALSE(r.new_guid.has_value());
     CHECK(mock.log == std::vector<std::string>{"enumerate", "read_active(prior)", "set_active",
                                                 "read_active(readback)"});
+    CHECK(mock.requested_guids == std::vector<std::string>{"11111111-1111-1111-1111-111111111111"});
 }
 
 TEST_CASE("do_set_power_plan_sequence: post-set read-back TIMES OUT -> ReadbackFailed, same "
@@ -580,8 +702,10 @@ TEST_CASE("do_set_power_plan_sequence: post-set read-back TIMES OUT -> ReadbackF
           "[power_health][power_plan][set_power_plan]") {
     SequenceMock mock;
     mock.readback_result = std::nullopt;
+    mock.scripted_readback = true;
     const auto r = do_set_power_plan_sequence("Balanced", mock.ops());
     CHECK(r.outcome == SetPowerPlanOutcome::ReadbackFailed);
+    CHECK(mock.requested_guids == std::vector<std::string>{"11111111-1111-1111-1111-111111111111"});
 }
 
 TEST_CASE("do_set_power_plan_sequence: post-set read-back does not match the target -> "
@@ -590,26 +714,33 @@ TEST_CASE("do_set_power_plan_sequence: post-set read-back does not match the tar
     SequenceMock mock;
     // readback_result defaults to kSeqSchemes[1] -- but the target the test
     // resolves is kSeqSchemes[0] ("Balanced"), so this IS the mismatch.
+    mock.scripted_readback = true;
     const auto r = do_set_power_plan_sequence("Balanced", mock.ops());
     CHECK(r.outcome == SetPowerPlanOutcome::ReadbackMismatch);
     REQUIRE(r.target_guid.has_value());
     REQUIRE(r.new_guid.has_value());
     CHECK(guids_equal(*r.target_guid, kSeqSchemes[0].guid));
     CHECK(guids_equal(*r.new_guid, kSeqSchemes[1].guid));
+    CHECK(mock.requested_guids == std::vector<std::string>{"11111111-1111-1111-1111-111111111111"});
 }
 
 TEST_CASE("do_set_power_plan_sequence: full success -> Ok, previous_guid/new_guid both reported, "
           "call order is exactly enumerate -> read(prior) -> set -> read(readback)",
           "[power_health][power_plan][set_power_plan]") {
     SequenceMock mock;
-    mock.readback_result = kSeqSchemes[0].guid; // matches the resolved target this time
-    const auto r = do_set_power_plan_sequence("balanced", mock.ops()); // case-insensitive
+    // The target differs from the prior scheme, so setting the old scheme (or
+    // skipping the mutation) cannot satisfy the read-back and argument oracle.
+    const auto r = do_set_power_plan_sequence("high PERFORMANCE", mock.ops());
     CHECK(r.ok());
     CHECK(r.outcome == SetPowerPlanOutcome::Ok);
     REQUIRE(r.previous_guid.has_value());
     REQUIRE(r.new_guid.has_value());
+    REQUIRE(r.target_guid.has_value());
     CHECK(guids_equal(*r.previous_guid, kSeqSchemes[0].guid));
-    CHECK(guids_equal(*r.new_guid, kSeqSchemes[0].guid));
+    CHECK(guids_equal(*r.new_guid, kSeqSchemes[1].guid));
+    CHECK(guids_equal(*r.target_guid, kSeqSchemes[1].guid));
+    CHECK(guids_equal(mock.active_guid, kSeqSchemes[1].guid));
+    CHECK(mock.requested_guids == std::vector<std::string>{"22222222-2222-2222-2222-222222222222"});
     CHECK(mock.log == std::vector<std::string>{"enumerate", "read_active(prior)", "set_active",
                                                 "read_active(readback)"});
 }
@@ -618,12 +749,14 @@ TEST_CASE("do_set_power_plan_sequence: a GUID-shaped param resolves without enum
           "membership, same as resolve_power_scheme itself",
           "[power_health][power_plan][set_power_plan]") {
     SequenceMock mock;
-    mock.readback_result = *parse_guid("33333333-3333-3333-3333-333333333333");
     const auto r =
         do_set_power_plan_sequence("33333333-3333-3333-3333-333333333333", mock.ops());
     CHECK(r.ok());
     REQUIRE(r.target_guid.has_value());
     CHECK(format_guid(*r.target_guid) == "33333333-3333-3333-3333-333333333333");
+    REQUIRE(r.new_guid.has_value());
+    CHECK(format_guid(*r.new_guid) == "33333333-3333-3333-3333-333333333333");
+    CHECK(mock.requested_guids == std::vector<std::string>{"33333333-3333-3333-3333-333333333333"});
 }
 
 // ─────────────────────────────────────────────────────────── row shapes ───

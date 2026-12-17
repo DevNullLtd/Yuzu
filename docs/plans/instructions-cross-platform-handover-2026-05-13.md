@@ -30,7 +30,7 @@ Files touched:
 | `content/definitions/discovery.yaml` | D | `type: query` → `question` for `device.discovery.scan_subnet` |
 | `content/definitions/deployment.yaml` | D | `type: query` → `question` for `server.deployment.list_jobs` |
 | `content/definitions/procfetch.yaml` | C | `platforms:` adds `darwin` |
-| `agents/plugins/tar/src/tar_plugin.cpp` | E | `tar.export` UNION ALL projects uniform `(source, ts, snapshot_id, action, summary)` |
+| `agents/plugins/echo/src/echo_plugin.cpp` | E | `echo.export` UNION ALL projects uniform `(source, ts, snapshot_id, action, summary)` |
 | `agents/plugins/agent_logging/src/agent_logging_plugin.cpp` | F | "no log file" → `status\|empty` rc=0 |
 | `agents/plugins/procfetch/src/procfetch_plugin.cpp` | C | macOS branch via `libproc` + OpenSSL EVP |
 | `agents/plugins/wifi/src/wifi_plugin.cpp` | C | macOS fallback to `system_profiler SPAirPortDataType` when `airport` is gone (Sonoma+) |
@@ -42,7 +42,7 @@ Plus one diagnostic-only CI workflow added at the tail end:
 1b20f6f ci: one-shot workflow_dispatch to validate Instructions gate on Shulgi
 ```
 
-Adds `.github/workflows/instructions-windows-validate.yml`. **Currently unusable** — GitHub requires `workflow_dispatch` workflow files to live on the default branch (`main`), but we work off `dev`/feature branches and don't PR direct to main. Two options on resume:
+Adds `.github/workflows/instructions-windows-validate.yml`. *(2026-11-10: the workflow was deleted by ADR-0035 ladder step 1.)* **Currently unusable** — GitHub requires `workflow_dispatch` workflow files to live on the default branch (`main`), but we work off `dev`/feature branches and don't PR direct to main. Two options on resume:
 - **Delete the workflow** — it's dead weight if we never restore Tailscale before merging through `dev` → `main` (which would land it via the normal flow anyway).
 - **Keep it** as a backup plan for a future session where Tailscale is also blocked.
 
@@ -63,8 +63,8 @@ ssh Shulgi 'C:\msys64\usr\bin\bash.exe -lc "pacman -S --noconfirm --needed pytho
 # through 'agent registered at i=7' lives in the session transcript;
 # the meaningful invariants for re-deriving it:
 #   - taskkill /F /IM yuzu-{server,agent}.exe  (clean slate)
-#   - source /c/Users/natha/Yuzu/setup_msvc_env.sh
-#   - meson compile -C /c/Users/natha/Yuzu/build-windows  (if stale)
+#   - source /c/Users/<user>/Yuzu/setup_msvc_env.sh
+#   - meson compile -C /c/Users/<user>/Yuzu/build-windows  (if stale)
 #   - generate PBKDF2 admin config:
 #       python -c "..." > yuzu-server.cfg
 #   - start yuzu-server.exe with --web-port 18080
@@ -82,10 +82,10 @@ A reusable copy of the heredoc orchestration is preserved in
 ### Shulgi gotchas discovered today
 
 1. **Port 8080 is owned by `iphlpsvc`** (IP Helper) on Shulgi. The yuzu-server `httplib` listener appears to bind 0.0.0.0:8080 (netstat shows LISTENING), but the OS-level accept queue belongs to iphlpsvc and your connections time out at 2s. Use `--web-port 18080`.
-2. **Windows Defender Firewall blocks inbound TCP to fresh binaries.** You already added the allow rules for `yuzu-server.exe` and `yuzu-agent.exe` at `C:\Users\natha\Yuzu\build-windows\...`. If we rebuild to a different path the rules don't apply (rules are keyed by exact program path).
+2. **Windows Defender Firewall blocks inbound TCP to fresh binaries.** You already added the allow rules for `yuzu-server.exe` and `yuzu-agent.exe` at `C:\Users\<user>\Yuzu\build-windows\...`. If we rebuild to a different path the rules don't apply (rules are keyed by exact program path).
 3. **`set -e` + `curl -sf`** in the bash orchestration silently bails on connection-refused. Use `curl -s -o /dev/null -w "%{http_code}"` and check for 200 explicitly.
 4. **MSYS2 bash's `cd` doesn't seem to propagate when literal in the `ssh Shulgi '…'` command string** for reasons we didn't fully diagnose. Use `cat <<'EOF' | ssh Shulgi 'C:\msys64\usr\bin\bash.exe -l'` heredoc form — it works reliably.
-5. **OrbStack-mounts the Mac filesystem into the Linux VM** at the same `/Users/nathan/...` path. The git worktree at `/Users/nathan/Yuzu-viz` is reachable from the VM. The gateway release at `gateway/_build/prod/rel/yuzu_gw/` lives on this shared mount, so building it on the Linux VM with the standard `rebar3 as prod release` would clobber the Mac's Mach-O binaries. The workaround we used: `REBAR_BASE_DIR=~/yuzu-gw-linux rebar3 as prod release`, then `cp -a` the result into place before `start-UAT.sh`, then move the Mac backup back when done. The Linux gate completed; the Mac gateway was restored.
+5. **OrbStack-mounts the Mac filesystem into the Linux VM** at the same `/Users/<user>/...` path. The git worktree at `/Users/<user>/Yuzu-viz` is reachable from the VM. The gateway release at `gateway/_build/prod/rel/yuzu_gw/` lives on this shared mount, so building it on the Linux VM with the standard `rebar3 as prod release` would clobber the Mac's Mach-O binaries. The workaround we used: `REBAR_BASE_DIR=~/yuzu-gw-linux rebar3 as prod release`, then `cp -a` the result into place before `start-UAT.sh`, then move the Mac backup back when done. The Linux gate completed; the Mac gateway was restored.
 
 ## Three unrelated CI-side findings worth follow-ups
 

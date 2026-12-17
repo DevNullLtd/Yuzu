@@ -13,18 +13,21 @@
 #include "nvd_sync.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <httplib.h>
 #include <sqlite3.h>
 
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -66,6 +69,68 @@ TEST_CASE("compare_versions: numeric not lexicographic", "[nvd][version]") {
 TEST_CASE("compare_versions: missing segments", "[nvd][version]") {
     REQUIRE(compare_versions("1.0", "1.0.0") == 0);
     REQUIRE(compare_versions("1", "1.0.0") == 0);
+}
+
+TEST_CASE("compare_versions: oversized numeric segments compare exactly", "[nvd][version]") {
+    const std::string d19 = "9999999999999999999";                   // > LLONG_MAX
+    const std::string d19b = "9999999999999999998";
+    const std::string d30 = "999999999999999999999999999999";
+    const std::string d30b = "999999999999999999999999999998";
+    REQUIRE(compare_versions(d19, "1") > 0);
+    REQUIRE(compare_versions("1", d19) < 0);
+    REQUIRE(compare_versions(d30, d19) > 0);
+    REQUIRE(compare_versions(d19, d30) < 0);
+    // Two different oversized segments are never equal.
+    REQUIRE(compare_versions(d19, d19b) > 0);
+    REQUIRE(compare_versions(d19b, d19) < 0);
+    REQUIRE(compare_versions(d30, d30b) > 0);
+    REQUIRE(compare_versions(d30b, d30) < 0);
+    REQUIRE(compare_versions(d30, d30) == 0);
+    REQUIRE(compare_versions("1." + d30, "1." + d30b) > 0);
+    // Straddling LLONG_MAX.
+    REQUIRE(compare_versions("9223372036854775807", "9223372036854775808") < 0);
+    REQUIRE(compare_versions("9223372036854775808", "9223372036854775807") > 0);
+    REQUIRE(compare_versions("9223372036854775808", "9223372036854775808") == 0);
+}
+
+TEST_CASE("compare_versions: oversized segment mixed with other shapes", "[nvd][version]") {
+    // Oversized numeric vs non-numeric: the raw byte compare applies ('9' > '1').
+    REQUIRE(compare_versions("99999999999999999999", "1a") > 0);
+    REQUIRE(compare_versions("1a", "99999999999999999999") < 0);
+
+    // Differing segment counts: the missing segment is zero.
+    REQUIRE(compare_versions("1.9999999999999999999", "1") > 0);
+    REQUIRE(compare_versions("1", "1.9999999999999999999") < 0);
+
+    // LLONG_MAX - 1 vs LLONG_MAX.
+    REQUIRE(compare_versions("9223372036854775806", "9223372036854775807") < 0);
+    REQUIRE(compare_versions("9223372036854775807", "9223372036854775806") > 0);
+}
+
+TEST_CASE("compare_versions: 1 MiB digit-run segments order correctly", "[nvd][version]") {
+    const std::string big(1024 * 1024, '9');
+    std::string big_lo = big;
+    big_lo.back() = '8';
+    REQUIRE(compare_versions(big, big_lo) > 0);
+    REQUIRE(compare_versions(big_lo, big) < 0);
+    REQUIRE(compare_versions(big, big) == 0);
+}
+
+TEST_CASE("compare_versions: leading zeros and empty segments", "[nvd][version]") {
+    REQUIRE(compare_versions("007", "7") == 0);
+    REQUIRE(compare_versions("1.007", "1.7") == 0);
+    REQUIRE(compare_versions("000", "0") == 0);
+    REQUIRE(compare_versions("0000000000000000000000000000007", "7") == 0);
+    REQUIRE(compare_versions("1..2", "1.0.2") == 0);
+    REQUIRE(compare_versions("1..2", "1.0.3") < 0);
+    REQUIRE(compare_versions("1.", "1") == 0);
+    REQUIRE(compare_versions("", "0") == 0);
+}
+
+TEST_CASE("compare_versions: non-numeric segments keep the raw compare", "[nvd][version]") {
+    REQUIRE(compare_versions("1.9.5p2", "1.9.5p3") < 0);
+    REQUIRE(compare_versions("1a", "1b") < 0);
+    REQUIRE(compare_versions("1.a", "1.1") > 0);
 }
 
 // ── NVD-grade comparator (nvd_version_compare) ───────────────────────────────
@@ -139,6 +204,23 @@ TEST_CASE("nvd_version_in_range: start excluding", "[nvd][range]") {
     VersionRange r{"", "", "2.0", "", ""}; // (2.0, )
     REQUIRE_FALSE(nvd_version_in_range("2.0", r));
     REQUIRE(nvd_version_in_range("2.1", r));
+}
+
+TEST_CASE("nvd_version_in_range: inclusive and exclusive bounds set together all hold",
+          "[nvd][range]") {
+    // Pins the routing through the shared interval core: every one of the four bounds applies.
+    VersionRange both_starts{"", "2.0", "2.5", "", ""}; // >= 2.0 and > 2.5
+    REQUIRE_FALSE(nvd_version_in_range("2.2", both_starts));
+    REQUIRE_FALSE(nvd_version_in_range("2.5", both_starts));
+    REQUIRE(nvd_version_in_range("2.6", both_starts));
+    VersionRange both_ends{"", "", "", "4.0", "3.5"}; // <= 4.0 and < 3.5
+    REQUIRE(nvd_version_in_range("3.4", both_ends));
+    REQUIRE_FALSE(nvd_version_in_range("3.5", both_ends));
+    REQUIRE_FALSE(nvd_version_in_range("4.0", both_ends));
+    VersionRange all_four{"", "1.0", "1.5", "3.0", "2.5"}; // >=1.0, >1.5, <=3.0, <2.5
+    REQUIRE_FALSE(nvd_version_in_range("1.5", all_four));
+    REQUIRE(nvd_version_in_range("2.0", all_four));
+    REQUIRE_FALSE(nvd_version_in_range("2.5", all_four));
 }
 
 TEST_CASE("nvd_version_in_range: exact pin", "[nvd][range]") {
@@ -1350,6 +1432,31 @@ TEST_CASE("NvdClient::fetch_paginated: a cancel during the 429 backoff aborts pr
     REQUIRE(elapsed < std::chrono::seconds(3));
 }
 
+TEST_CASE("NvdClient::fetch_paginated: a Content-Encoding: br response is refused as a parse failure (#8209)",
+          "[nvd][http]") {
+    std::atomic<int> hits{0};
+    std::string accept_encoding;
+    std::mutex mu;
+    LocalNvdServer server([&](const httplib::Request& req, httplib::Response& res) {
+        ++hits;
+        {
+            std::lock_guard lk(mu);
+            accept_encoding = req.get_header_value("Accept-Encoding");
+        }
+        res.status = 200;
+        res.set_header("Content-Encoding", "br");
+        res.set_content(R"({"totalResults":0,"vulnerabilities":[]})", "application/json");
+    });
+    NvdClient c("test-key", /*proxy=*/{}, server.url());
+    auto r = c.fetch_by_published_window("2024-01-01T00:00:00.000", "2024-01-02T00:00:00.000");
+    REQUIRE_FALSE(r.ok);
+    // kParse (not kConnection): the response arrived undecoded and was refused, not retried.
+    REQUIRE(r.reason == NvdFailureReason::kParse);
+    REQUIRE(hits.load() == 1);
+    std::lock_guard lk(mu);
+    REQUIRE(accept_encoding == "identity");
+}
+
 // ── PR1: assess() typed-identity API + vendor index (ADR-0018) ───────────────
 
 namespace {
@@ -2106,4 +2213,192 @@ TEST_CASE("NvdClient parse+append stays memory-clean across 2 synthetic 2000-CVE
     REQUIRE(combined.records[500].matches.size() == 2);
     REQUIRE(combined.records[500].matches[0].cpe_vendor == "vendor500");
     REQUIRE(combined.records[3000].matches[1].cpe_product == "product3000b");
+}
+
+// ── parse_nvd_proxy_url: where the proxy points, and nothing of who configured it ──
+
+TEST_CASE("parse_nvd_proxy_url: scheme port and no-scheme shapes", "[nvd][proxy]") {
+    struct Case {
+        const char* url;
+        const char* host;
+        int port;
+    };
+    const Case cases[] = {
+        {"http://proxy.lan:3128", "proxy.lan", 3128},
+        {"https://proxy.lan:8443", "proxy.lan", 8443},
+        {"HTTP://Proxy.LAN:3128", "Proxy.LAN", 3128}, // a scheme is case-insensitive; the host is kept
+        {"Https://proxy.lan", "proxy.lan", 8080},
+        {"proxy.lan:3128", "proxy.lan", 3128},         // no scheme
+        {"proxy.lan", "proxy.lan", 8080},              // no port: the long-standing default
+        {"  proxy.lan:3128\n", "proxy.lan", 3128},     // a flag, env var or file leaves whitespace
+        {"http://proxy.lan:3128/", "proxy.lan", 3128}, // trailing slash
+        {"http://proxy.lan:3128/some/path?x=1#f", "proxy.lan", 3128}, // path/query/fragment dropped
+        {"http://proxy.lan:notaport", "proxy.lan", 8080},
+        {"http://proxy.lan:0", "proxy.lan", 8080},
+        {"http://proxy.lan:65536", "proxy.lan", 8080},
+        {"http://proxy.lan:80x", "proxy.lan", 8080}, // the old parse read this as 80
+    };
+    for (const auto& c : cases) {
+        INFO("url: " << c.url);
+        const auto ep = parse_nvd_proxy_url(c.url);
+        CHECK(ep.host == c.host);
+        CHECK(ep.port == c.port);
+    }
+    CHECK(parse_nvd_proxy_url("").host.empty());
+}
+
+TEST_CASE("parse_nvd_proxy_url: userinfo never reaches the host or the port",
+          "[nvd][proxy][security]") {
+    struct Case {
+        const char* url;
+        const char* host;
+        int port;
+    };
+    const Case cases[] = {
+        {"http://svc:hunter2@proxy.lan:3128", "proxy.lan", 3128}, // the reported case
+        {"svc:hunter2@proxy.lan:3128", "proxy.lan", 3128},         // no scheme
+        {"http://svc@proxy.lan:3128", "proxy.lan", 3128},          // user only
+        {"http://svc:p@ss@proxy.lan:3128", "proxy.lan", 3128},     // '@' inside the password
+        {"http://svc:p%40ss%3A@proxy.lan:3128", "proxy.lan", 3128}, // percent-encoded password
+        {"http://svc:hunter2@proxy.lan", "proxy.lan", 8080},        // credentials, no port
+        {"http://svc:hunter2@[::1]:3128", "::1", 3128},             // IPv6 literal
+        {"http://svc:hunter2@[2001:db8::5]", "2001:db8::5", 8080},  // IPv6, no port
+        {"[::1]:3128", "::1", 3128},                                // IPv6, no scheme or userinfo
+        // Over-stripping on ambiguity, like the settings-panel sanitiser: a path '@' cannot be told
+        // from the end of a password, so everything up to the last '@' is treated as userinfo.
+        {"http://svc:hunter2@proxy.lan:3128/p@th", "th", 8080},
+        {"admin:1234/ss@proxy.lan:3128", "proxy.lan", 3128}, // '/' in a password, digit-led
+    };
+    for (const auto& c : cases) {
+        INFO("url: " << c.url);
+        const auto ep = parse_nvd_proxy_url(c.url);
+        CHECK(ep.host == c.host);
+        CHECK(ep.port == c.port);
+        // The credential text appears nowhere in the parsed endpoint.
+        CHECK(ep.host.find("hunter2") == std::string::npos);
+        CHECK(ep.host.find("svc") == std::string::npos);
+        CHECK(ep.host.find("admin") == std::string::npos);
+        CHECK(ep.host.find("1234") == std::string::npos); // a digit-led password prefix
+        CHECK(ep.host.find('@') == std::string::npos);
+    }
+}
+
+TEST_CASE("parse_nvd_proxy_url: an unusable URL yields no host", "[nvd][proxy][security]") {
+    // Each of these must come back with an EMPTY host (the caller then refuses to fetch): none may
+    // become a bogus host that resolves somewhere, or leak any part of the value.
+    for (const char* url : {
+             "http://svc:p?ss@proxy.lan:3128",    // '?' ahead of the userinfo '@' (ambiguous)
+             "http://svc:p#ss@proxy.lan:3128",    // '#' ahead of the userinfo '@' (ambiguous)
+             "socks5://proxy.lan:1080",           // not an HTTP proxy
+             "socks5h://u:p@proxy.lan:1080",
+             "ftp://proxy.lan",
+             "http://",
+             "https://@",
+             "@",
+             ":3128",
+             "http://proxy.lan\r\nX-Injected: 1", // control characters in the host
+             "proxy .lan:3128",                    // whitespace inside the host
+             "   ",
+         }) {
+        INFO("url: " << url);
+        CHECK(parse_nvd_proxy_url(url).host.empty());
+    }
+}
+
+// ── NvdClient: the startup line, and the fail-closed refusal ──
+
+TEST_CASE("NvdClient: the startup line names the proxy host and port and no credentials",
+          "[nvd][proxy][security]") {
+    yuzu::test::LogCapture capture;
+    { NvdClient client{"", "http://svc:hunter2@proxy.lan:3128"}; }
+    capture.stop();
+    const auto line = capture.text();
+    CHECK(line.find("proxy.lan:3128") != std::string::npos);
+    CHECK(line.find("svc") == std::string::npos);
+    CHECK(line.find("hunter2") == std::string::npos);
+    CHECK(line.find("@") == std::string::npos);
+    CHECK(line.find("credentials in the URL are ignored") != std::string::npos);
+}
+
+namespace {
+std::size_t count_of(const std::string& hay, const std::string& needle) {
+    std::size_t n = 0;
+    for (auto pos = hay.find(needle); pos != std::string::npos; pos = hay.find(needle, pos + 1))
+        ++n;
+    return n;
+}
+} // namespace
+
+TEST_CASE("NvdClient: an unusable proxy is reported and every fetch is refused",
+          "[nvd][proxy][security]") {
+    yuzu::test::LogCapture capture;
+    NvdFetchResult published;
+    NvdFetchResult modified;
+    {
+        // A closed loopback port as the base URL: if the refusal ever regressed into a direct
+        // dial, this would fail to connect locally and never reach the real NVD host.
+        NvdClient client{"", "http://svc:p?ss@proxy.lan:3128", "http://127.0.0.1:1"};
+        published = client.fetch_by_published_window("2026-01-01T00:00:00.000",
+                                                     "2026-01-02T00:00:00.000");
+        modified = client.fetch_modified_between("2026-01-01T00:00:00.000",
+                                                 "2026-01-02T00:00:00.000");
+    }
+    capture.stop();
+    for (const auto* r : {&published, &modified}) {
+        CHECK_FALSE(r->ok);
+        CHECK(r->reason == NvdFailureReason::kConnection);
+        CHECK(r->records.empty());
+    }
+    const auto text = capture.text();
+    CHECK(text.find("[error]") != std::string::npos);
+    CHECK(text.find("no usable host") != std::string::npos);
+    // One refusal per entry point: both fetchers went through the refusal, and nothing else
+    // (no connection attempt) logged a failure of its own.
+    CHECK(count_of(text, "NVD fetch refused") == 2);
+    // Nothing of the configured value is echoed.
+    CHECK(text.find("svc") == std::string::npos);
+    CHECK(text.find("p?ss") == std::string::npos);
+    CHECK(text.find("@") == std::string::npos);
+}
+
+TEST_CASE("NvdClient: a whitespace-only proxy value is unusable and refuses fetches",
+          "[nvd][proxy][security]") {
+    yuzu::test::LogCapture capture;
+    NvdFetchResult r;
+    {
+        NvdClient client{"", "   ", "http://127.0.0.1:1"};
+        r = client.fetch_modified_between("2026-01-01T00:00:00.000", "2026-01-02T00:00:00.000");
+    }
+    capture.stop();
+    CHECK_FALSE(r.ok);
+    CHECK(r.reason == NvdFailureReason::kConnection);
+    CHECK(count_of(capture.text(), "NVD fetch refused") == 1);
+}
+
+TEST_CASE("NvdClient: a proxy without credentials does not mention credentials",
+          "[nvd][proxy]") {
+    yuzu::test::LogCapture capture;
+    { NvdClient client{"", "proxy.lan:3128"}; }
+    capture.stop();
+    const auto line = capture.text();
+    CHECK(line.find("proxy.lan:3128") != std::string::npos);
+    CHECK(line.find("credentials") == std::string::npos);
+}
+
+TEST_CASE("nvd_sync_wait: retries soon while backfilling and never spins",
+          "[nvd][sync]") {
+    using std::chrono::seconds;
+    CHECK(nvd_sync_wait(seconds{14400}, /*backfill_complete=*/false) == seconds{60});
+    CHECK(nvd_sync_wait(seconds{14400}, /*backfill_complete=*/true) == seconds{14400});
+    CHECK(nvd_sync_wait(seconds{30}, false) == seconds{60});
+    // An interval of 0 (the flag accepts it) must not make a zero wait.
+    CHECK(nvd_sync_wait(seconds{0}, true) == seconds{60});
+    CHECK(nvd_sync_wait(seconds{0}, false) == seconds{60});
+}
+
+TEST_CASE("NvdClient: no proxy configured logs nothing about a proxy", "[nvd][proxy]") {
+    yuzu::test::LogCapture capture;
+    { NvdClient client{"", ""}; }
+    capture.stop();
+    CHECK(capture.text().find("proxy") == std::string::npos);
 }

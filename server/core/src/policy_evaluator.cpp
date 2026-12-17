@@ -1,16 +1,21 @@
 #include "policy_evaluator.hpp"
 
 #include "agent_registry.hpp"
+#include "audit_store.hpp"
 #include "compliance_eval.hpp"
 #include "custom_properties_store.hpp"
 #include "instruction_store.hpp"
 #include "management_group_store.hpp"
+#include "on_behalf_guard.hpp" // onbehalf::sanitize_for_log (CWE-117: exception text can embed agent bytes)
 #include "mcp_jsonrpc.hpp" // json_exceeds_depth / kMcpMaxJsonDepth (#2437-class depth guard)
+#include "policy_restricted_verdict.hpp" // #9402
 #include "policy_store.hpp"
 #include "response_store.hpp"
+#include "response_tier_filter.hpp" // #4990
 #include "result_envelope.hpp"
 #include "scope_engine.hpp"
 #include "tag_store.hpp"
+#include "web_utils.hpp" // audit_token (er-2: fragment id in the refusal detail)
 
 #include <yuzu/server/auth.hpp>
 
@@ -20,6 +25,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <new>
 
 #include <chrono>
 #include <format>
@@ -139,7 +145,7 @@ latest_per_agent(const std::vector<StoredResponse>& rows) {
 /// Evaluate one agent's check response into a status string.
 std::string verdict_for(const StoredResponse& r, const std::string& policy_id,
                         const std::string& instruction_id, const std::string& cel,
-                        InstructionStore* istore) {
+                        InstructionStore* istore, std::string* unevaluable_reason = nullptr) {
     if (is_terminal_failure(r.status))
         return "error"; // the check plugin itself failed/timed out/was rejected
 
@@ -186,7 +192,10 @@ std::string verdict_for(const StoredResponse& r, const std::string& policy_id,
         spdlog::error("policy_evaluator: policy {} check {} response from agent {} has output "
                      "nested past the depth guard (max {}); treating as evaluation error, "
                      "cannot be safely parsed",
-                     policy_id, instruction_id, r.agent_id, yuzu::server::mcp::kMcpMaxJsonDepth);
+                     policy_id, instruction_id, onbehalf::sanitize_for_log(r.agent_id, 128),
+                     yuzu::server::mcp::kMcpMaxJsonDepth);
+        if (unevaluable_reason)
+            *unevaluable_reason = "depth";
         return "error";
     }
 
@@ -222,6 +231,9 @@ std::string verdict_for(const StoredResponse& r, const std::string& policy_id,
     case ComplianceResult::non_compliant:
         return "non_compliant";
     default:
+        // The compliance expression itself failed to evaluate (division by zero, timeout, ...).
+        if (unevaluable_reason)
+            *unevaluable_reason = "expression";
         return "error";
     }
 }
@@ -229,8 +241,15 @@ std::string verdict_for(const StoredResponse& r, const std::string& policy_id,
 std::string make_check_result(const StoredResponse& r) {
     nlohmann::json j;
     j["status"] = r.status;
-    j["output"] = r.output.size() > 1000 ? r.output.substr(0, 1000) : r.output;
-    return j.dump();
+    // Agent-supplied bytes: cut on a UTF-8 boundary (never mid-sequence) and
+    // dump with `replace` so invalid UTF-8 cannot throw type_error 316 (F6).
+    std::size_t n = std::min<std::size_t>(r.output.size(), 1000);
+    if (n < r.output.size()) {
+        while (n > 0 && (static_cast<unsigned char>(r.output[n]) & 0xC0) == 0x80)
+            --n;
+    }
+    j["output"] = r.output.substr(0, n);
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 /// HA WS-3 3.4 (fold-in #3, PR #3939 review / #3424 / #3511): `.sent` is a
@@ -294,15 +313,77 @@ compute_delivered(const std::vector<std::string>& claimed,
     return delivered;
 }
 
+/// The text a log line may carry for an exception raised while evaluating a check. For a restricted
+/// row the exception can embed the answer, so only a closed token is logged (#9402).
+std::string exception_text_for_log(bool restricted, const std::exception& e) {
+    return restricted ? std::string{"restricted_answer"} : onbehalf::sanitize_for_log(e.what(), 256);
+}
+
 } // namespace
 
 PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
+    if (!d_.steady_now_fn) {
+        d_.steady_now_fn = [] {
+            return std::chrono::duration_cast<std::chrono::seconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        };
+    }
     if (!d_.now_fn) {
         d_.now_fn = [] {
             return std::chrono::duration_cast<std::chrono::seconds>(
                        std::chrono::system_clock::now().time_since_epoch())
                 .count();
         };
+    }
+
+    // Closed-set `reason` label (observability-conventions: pre-seed so the family and HELP/TYPE
+    // exist on a healthy server). Reasons: depth (output nested past the depth guard), exception
+    // (evaluation threw) and expression (the compliance expression failed to evaluate).
+    if (d_.metrics) {
+        d_.metrics->describe("yuzu_server_policy_unevaluable_responses_total",
+                             "Policy check responses that could not be evaluated and scored error",
+                             "counter");
+        for (const char* r : {"depth", "exception", "expression"})
+            d_.metrics->counter("yuzu_server_policy_unevaluable_responses_total", {{"reason", r}});
+        // Pre-seeded so increase() sees the first skip (a series born at 1 contributes no
+        // increase) and the YuzuPolicyCollectSkipped alert can fire on it.
+        for (const char* ph : {"collect_target", "collect_item"})
+            d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", ph}});
+        // The error-verdict writer's two failure classes, seeded for the same reason.
+        for (const char* ph : {"error_verdict_write", "error_verdict_retry", "blocked_verdict_write",
+                               "remediate_release", "remediate_after_send"})
+            d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", ph}});
+        // WP06 F4: the snapshot signals, one series per phase. `pair_mismatch` is a definition that
+        // now resolves to another pair than the author was authorised for; `snapshot_missing` is a
+        // fragment with no snapshot at all, kept apart so it never reads as a repointed
+        // instruction; `instruction_missing` is a deleted instruction.
+        d_.metrics->describe("yuzu_server_policy_instruction_pair_mismatch_total",
+                             "Policy dispatches whose instruction definition resolves to a different "
+                             "(plugin, action) than the pair the fragment's author was authorised "
+                             "for. One increment per dispatch call, counted even when the dispatch "
+                             "gate refuses the pair first.",
+                             "counter");
+        d_.metrics->describe("yuzu_server_policy_snapshot_missing_total",
+                             "Policy dispatches of a fragment that holds no authorised-pair snapshot "
+                             "(no record of the actions its instructions were approved for). One "
+                             "increment per dispatch call.",
+                             "counter");
+        d_.metrics->describe("yuzu_server_policy_instruction_missing_total",
+                             "Policy dispatches whose instruction does not exist (deleted after the "
+                             "fragment was stored). One increment per dispatch call.",
+                             "counter");
+        for (const char* name : {"yuzu_server_policy_instruction_pair_mismatch_total",
+                                 "yuzu_server_policy_snapshot_missing_total",
+                                 "yuzu_server_policy_instruction_missing_total"})
+            for (const char* ph : {"check", "fix", "verify"})
+                d_.metrics->counter(name, {{"phase", ph}});
+        // A state gauge with a true zero: seeded at 0 so a healthy server exports the family.
+        d_.metrics->describe("yuzu_server_policy_error_verdict_unwritten_agents",
+                             "Agents (per policy and agent) whose error or blocked verdict write was "
+                             "lost and not yet rewritten for that agent. Zero means none.",
+                             "gauge");
+        d_.metrics->gauge("yuzu_server_policy_error_verdict_unwritten_agents").set(0.0);
     }
 
     // ADR-0056: the boot-time stranded-'fixing' reset that used to live here
@@ -312,9 +393,180 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
     // PolicyStore::claim_due_policies' per-tick, age-gated staleness sweep
     // (last_fix_at older than Deps::fixing_stale_seconds), which runs
     // continuously rather than only at boot.
+
+    // G01: describe and pre-seed the refusal counter at 0, one series per reason, so a rate()
+    // over it exists before the first refusal. The ten labels are the lowercase tokens the
+    // `blocked` row, the audit detail and the log use too (`to_string`).
+    if (d_.metrics) {
+        d_.metrics->describe(
+            "yuzu_server_policy_dispatch_denied_total",
+            "Policy dispatches refused before anything was sent, labelled by reason. One increment "
+            "per refused dispatch call (per policy and phase per attempt, not per target), "
+            "whether or not an audit row is written. Reasons: unclassified, ambiguous, gated, "
+            "destructive, reserved, unwired, dispatch_identifier_invalid, approval_required, "
+            "instruction_pair_mismatch, snapshot_missing.",
+            "counter");
+        for (const auto reason :
+             {PolicyDispatchDenialReason::Unclassified, PolicyDispatchDenialReason::Ambiguous,
+              PolicyDispatchDenialReason::Gated, PolicyDispatchDenialReason::Destructive,
+              PolicyDispatchDenialReason::Reserved, PolicyDispatchDenialReason::Unwired,
+              PolicyDispatchDenialReason::DispatchIdentifierInvalid,
+              PolicyDispatchDenialReason::ApprovalRequired,
+              PolicyDispatchDenialReason::InstructionPairMismatch,
+              PolicyDispatchDenialReason::SnapshotMissing}) {
+            d_.metrics->counter("yuzu_server_policy_dispatch_denied_total",
+                                {{"reason", std::string(to_string(reason))}});
+        }
+    }
 }
 
 int64_t PolicyEvaluator::now() const { return d_.now_fn(); }
+int64_t PolicyEvaluator::steady_now() const { return d_.steady_now_fn(); }
+
+void PolicyEvaluator::publish_unwritten_locked() {
+    if (!d_.metrics)
+        return;
+    d_.metrics->gauge("yuzu_server_policy_error_verdict_unwritten_agents")
+        .set(static_cast<double>(unwritten_total_));
+}
+
+void PolicyEvaluator::note_unwritten(const std::string& policy_id,
+                                     const std::vector<std::string>& agent_ids) {
+    if (agent_ids.empty())
+        return;
+    const auto t = now();
+    std::lock_guard<std::mutex> lk(unwritten_mu_);
+    auto& agents = unwritten_[policy_id];
+    for (const auto& id : agent_ids)
+        if (agents.insert_or_assign(id, t).second)
+            ++unwritten_total_;
+    publish_unwritten_locked();
+}
+
+void PolicyEvaluator::clear_unwritten(const std::string& policy_id,
+                                      const std::vector<std::string>& agent_ids) {
+    std::lock_guard<std::mutex> lk(unwritten_mu_);
+    auto pol = unwritten_.find(policy_id);
+    if (pol == unwritten_.end())
+        return;
+    std::size_t erased = 0;
+    for (const auto& id : agent_ids)
+        erased += pol->second.erase(id);
+    if (pol->second.empty())
+        unwritten_.erase(pol);
+    if (erased > 0) {
+        unwritten_total_ -= erased;
+        publish_unwritten_locked();
+    }
+}
+
+void PolicyEvaluator::prune_and_publish_unwritten() {
+    // Which policies hold entries, read under the lock; whether each still exists and is enabled,
+    // read from the store WITHOUT it (never a store call under unwritten_mu_).
+    std::vector<std::string> policies;
+    {
+        std::lock_guard<std::mutex> lk(unwritten_mu_);
+        if (unwritten_.empty())
+            return;
+        policies.reserve(unwritten_.size());
+        for (const auto& [id, agents] : unwritten_)
+            policies.push_back(id);
+    }
+    std::set<std::string> gone; // deleted or disabled: never writes again
+    if (d_.policy_store) {
+        for (const auto& id : policies) {
+            auto p = d_.policy_store->get_policy(id);
+            if (!p)
+                continue; // unreadable: keep the entry (a degraded read never clears an alert)
+            if (!p->has_value() || !(*p)->enabled)
+                gone.insert(id);
+        }
+    }
+    std::lock_guard<std::mutex> lk(unwritten_mu_);
+    const auto cutoff = now() - kUnwrittenMaxAgeSeconds;
+    for (auto pol = unwritten_.begin(); pol != unwritten_.end();) {
+        if (gone.contains(pol->first)) {
+            unwritten_total_ -= pol->second.size();
+            pol = unwritten_.erase(pol);
+            continue;
+        }
+        for (auto it = pol->second.begin(); it != pol->second.end();) {
+            if (it->second < cutoff) {
+                it = pol->second.erase(it);
+                --unwritten_total_;
+            } else {
+                ++it;
+            }
+        }
+        pol = pol->second.empty() ? unwritten_.erase(pol) : std::next(pol);
+    }
+    publish_unwritten_locked();
+}
+
+bool PolicyEvaluator::write_error_verdicts(const std::string& policy_id,
+                                           const std::vector<std::string>& targets,
+                                           const std::string& result_json,
+                                           std::optional<int64_t> claim_gen) {
+    if (!d_.policy_store)
+        return false;
+    if (targets.empty())
+        return true;
+    // One batched write for every target, not one round trip each. `should_stop` ends the call's
+    // retries once shutdown begins, but every chunk still gets its first attempt while the call's
+    // budget lasts: the claim already stamped the interval, so a skipped tail would keep a stale
+    // verdict as current. Runs on policy_eval_thread_ and, for an operator's /evaluate or
+    // /remediate, on an HTTP worker (see kErrorVerdictBudget in policy_store.cpp).
+    auto r = d_.policy_store->set_agents_error_status(policy_id, targets, result_json, claim_gen,
+                                                      d_.should_stop);
+    const std::set<std::string> distinct(targets.begin(), targets.end());
+    const std::vector<std::string> distinct_ids(distinct.begin(), distinct.end());
+    if (!r) {
+        // Nothing could be attempted (store closed, bad argument): every target is unwritten.
+        spdlog::warn("policy_evaluator: error-verdict write not attempted for policy {} ({} "
+                     "target(s)): {}",
+                     policy_id, distinct.size(), r.error());
+        if (d_.metrics)
+            d_.metrics
+                ->counter("yuzu_server_policy_eval_errors_total", {{"phase", "error_verdict_write"}})
+                .increment();
+        note_unwritten(policy_id, distinct_ids);
+        return false;
+    }
+    if (d_.metrics) {
+        if (r->retries > 0)
+            d_.metrics
+                ->counter("yuzu_server_policy_eval_errors_total", {{"phase", "error_verdict_retry"}})
+                .increment(static_cast<double>(r->retries));
+        // A fenced-out id is a sibling's reclaim, the same skip every fenced write counts.
+        if (r->fenced_out > 0)
+            d_.metrics->counter("yuzu_server_policy_remediation_fence_skip_total")
+                .increment(static_cast<double>(r->fenced_out));
+    }
+    if (r->superseded > 0)
+        spdlog::info("policy_evaluator: error-verdict write for policy {} left {} target(s) alone: "
+                     "a newer verdict was written meanwhile",
+                     policy_id, r->superseded);
+    if (r->failed > 0) {
+        spdlog::warn("policy_evaluator: error-verdict write failed for policy {}: {} of {} "
+                     "target(s) not written",
+                     policy_id, r->failed, r->requested);
+        if (d_.metrics)
+            d_.metrics
+                ->counter("yuzu_server_policy_eval_errors_total", {{"phase", "error_verdict_write"}})
+                .increment();
+    }
+    // Per agent: every target the write reached (or that a sibling now owns, fenced out) no longer
+    // holds a lost verdict of ours; the ids of a failed chunk do.
+    const std::set<std::string> failed(r->failed_ids.begin(), r->failed_ids.end());
+    std::vector<std::string> reached;
+    reached.reserve(distinct.size());
+    for (const auto& id : distinct)
+        if (!failed.contains(id))
+            reached.push_back(id);
+    clear_unwritten(policy_id, reached);
+    note_unwritten(policy_id, r->failed_ids);
+    return r->failed_ids.empty();
+}
 
 std::string PolicyEvaluator::gen_execution_id() {
     return "polchk-" + auth::AuthManager::bytes_to_hex(auth::AuthManager::random_bytes(8));
@@ -366,10 +618,151 @@ std::vector<std::string> PolicyEvaluator::resolve_targets(const Policy& p,
     return out;
 }
 
+namespace {
+
+/// safe-1: owns a durable remediation claim from the moment it is won until it is either released
+/// or handed over to the in-flight fix. Every way out of `remediate_impl` before the fix is sent
+/// (an early return, or an exception from the operator's authorise callback or anything else)
+/// releases the claimed ids unchanged, so a refused or failed remediation never leaves them
+/// looking "in flight" until `fixing_stale_seconds`. An arm that must order the release against
+/// another write calls `release()` itself; once the fix is sent the claim belongs to the FixWait
+/// entry and the guard is `disarm()`ed. UP-g8-1: once the send may have started (`watch_send`'s
+/// flag is set), the destructor never releases: an exception thrown during or after the send
+/// leaves the claim to the stale sweep, so a second fix cannot be claimed and sent while the
+/// first may be running. That path is counted (`phase="remediate_after_send"`, UP-g8b-1) and
+/// marks every claimed device `fixing`, fenced on the claim's generation, so the attempt counts
+/// against the retry cap as a fix that returned normally would (UP-g8b-2); a device the send did
+/// not reach is counted too, the safe direction for a cap on a fix that may not be idempotent.
+/// A release that fails is logged and counted
+/// (`yuzu_server_policy_eval_errors_total{phase="remediate_release"}`, UP-8); the claim then ages
+/// out through the stale sweep. The destructor never throws.
+class RemediationClaimGuard {
+public:
+    RemediationClaimGuard(PolicyStore& store, yuzu::MetricsRegistry* metrics, std::string policy_id,
+                          std::vector<std::string> ids, int64_t generation)
+        : policy_store_(store), metrics_(metrics), policy_id_(std::move(policy_id)), ids_(std::move(ids)),
+          generation_(generation) {}
+    RemediationClaimGuard(const RemediationClaimGuard&) = delete;
+    RemediationClaimGuard& operator=(const RemediationClaimGuard&) = delete;
+    ~RemediationClaimGuard() {
+        if (armed_ && send_started_ && *send_started_) {
+            armed_ = false;
+            keep_after_send();
+            return;
+        }
+        release("before the fix was sent");
+    }
+    /// UP-g8-1: `flag` becomes true when the send may have started; it must outlive the guard.
+    void watch_send(const bool* flag) noexcept { send_started_ = flag; }
+
+    /// Release now (idempotent). `why` names the arm in the log line.
+    void release(std::string_view why) noexcept {
+        if (!armed_)
+            return;
+        armed_ = false;
+        try {
+            auto rel = policy_store_.release_remediation_claim(policy_id_, ids_, generation_);
+            if (rel)
+                return;
+            spdlog::warn("policy_evaluator: remediate: failed to release claim for policy {} {}: {}",
+                         policy_id_, why, rel.error());
+        } catch (...) {
+            spdlog::warn("policy_evaluator: remediate: releasing the claim for policy {} {} threw",
+                         policy_id_, why);
+        }
+        try {
+            if (metrics_)
+                metrics_
+                    ->counter("yuzu_server_policy_eval_errors_total",
+                              {{"phase", "remediate_release"}})
+                    .increment();
+        } catch (...) {
+        }
+    }
+    /// The fix was sent: the claim is the in-flight entry's now.
+    void disarm() noexcept { armed_ = false; }
+
+private:
+    /// UP-g8b-1/2: the call failed once the send may have started. Count it, mark the claimed
+    /// devices `fixing` (each write fenced on this claim's generation; it counts the attempt),
+    /// and keep the claim for the stale sweep. Never throws.
+    void keep_after_send() noexcept {
+        try {
+            if (metrics_)
+                metrics_
+                    ->counter("yuzu_server_policy_eval_errors_total",
+                              {{"phase", "remediate_after_send"}})
+                    .increment();
+        } catch (...) {
+        }
+        std::size_t unmarked = 0;
+        for (const auto& id : ids_) {
+            try {
+                auto r = policy_store_.update_agent_status(policy_id_, id, "fixing", "", generation_);
+                if (!r)
+                    ++unmarked;
+            } catch (...) {
+                ++unmarked;
+            }
+        }
+        try {
+            spdlog::warn("policy_evaluator: remediate: policy {} failed after the fix may have "
+                         "been sent; {} device(s) marked fixing ({} not marked), and the claim is "
+                         "left to expire after fixing_stale_seconds",
+                         policy_id_, ids_.size() - unmarked, unmarked);
+        } catch (...) {
+        }
+    }
+
+    PolicyStore& policy_store_; // named for the receiver check in test_forensics_tier_wiring_lexical.py
+    yuzu::MetricsRegistry* metrics_;
+    std::string policy_id_;
+    std::vector<std::string> ids_;
+    int64_t generation_;
+    bool armed_{true};
+    const bool* send_started_{nullptr};
+};
+
+/// How a definition's current pair compares with the fragment's authorised-pair snapshot.
+enum class SnapshotState { Match, Mismatch, Missing };
+
+/// The snapshot is `{"<id>":{"plugin":"p","action":"a"}}`, two fields never a joined string (both
+/// parts may contain '.', so "a.b"+"c" and "a"+"b.c" would collide). The compare is two string
+/// equalities. No snapshot at all (empty, or not an object) is `Missing`; a snapshot that has no
+/// usable entry for this id, or a different pair, is `Mismatch`. On a mismatch with an entry the
+/// AUTHORISED pair is returned for the audit row.
+SnapshotState compare_snapshot(const std::string& snapshot_json, const std::string& instruction_id,
+                               const std::string& plugin, const std::string& action,
+                               std::string* approved_plugin, std::string* approved_action) {
+    if (snapshot_json.empty())
+        return SnapshotState::Missing;
+    const auto snap = nlohmann::json::parse(snapshot_json, nullptr, false);
+    if (!snap.is_object())
+        return SnapshotState::Missing;
+    const auto it = snap.find(instruction_id);
+    if (it == snap.end() || !it->is_object() || !it->contains("plugin") ||
+        !it->at("plugin").is_string() || !it->contains("action") || !it->at("action").is_string())
+        return SnapshotState::Mismatch;
+    const auto& want_plugin = it->at("plugin").get_ref<const std::string&>();
+    const auto& want_action = it->at("action").get_ref<const std::string&>();
+    if (want_plugin == plugin && want_action == action)
+        return SnapshotState::Match;
+    if (approved_plugin)
+        *approved_plugin = want_plugin;
+    if (approved_action)
+        *approved_action = want_action;
+    return SnapshotState::Mismatch;
+}
+
+} // namespace
+
 std::expected<PolicyEvaluator::DispatchInstructionResult, std::string>
 PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
                                       const std::unordered_map<std::string, std::string>& parameters,
-                                      const std::vector<std::string>& targets) {
+                                      const std::vector<std::string>& targets,
+                                      std::string_view phase, const std::string& snapshot,
+                                      const CallerAuthorizeFn* caller_authorize,
+                                      bool* send_started) {
     if (targets.empty() || !d_.dispatch_fn)
         return DispatchInstructionResult{};
     // db_error, not a legitimate no-op (gov Gate 3 architect finding): a null
@@ -395,17 +788,267 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
         return std::unexpected(def_result.error());
     }
     if (!*def_result) {
-        spdlog::warn("policy_evaluator: unknown check/fix instruction '{}'", instruction_id);
-        return DispatchInstructionResult{};
+        // WP06 F4 (D3): a deleted instruction is an ERROR the caller records against every target,
+        // never a silent no-op that leaves the last verdict standing as current.
+        spdlog::warn("policy_evaluator: unknown check/fix instruction '{}'",
+                     onbehalf::sanitize_for_log(instruction_id, 128));
+        if (d_.metrics)
+            d_.metrics
+                ->counter("yuzu_server_policy_instruction_missing_total",
+                          {{"phase", std::string(phase)}})
+                .increment();
+        DispatchInstructionResult missing;
+        missing.instruction_missing = true;
+        return missing;
     }
     const auto& def = **def_result;
+
+    // WP06 F4 (D2, D4): compare the definition's current pair with the pair the author was
+    // authorised for. Counted HERE, before the gate, so a definition repointed at a pair the gate
+    // refuses (a repoint to a gated or destructive pair) still reaches the mismatch signal.
+    std::string approved_plugin;
+    std::string approved_action;
+    const auto snapshot_state = compare_snapshot(snapshot, instruction_id, def.plugin, def.action,
+                                                 &approved_plugin, &approved_action);
+    if (d_.metrics && snapshot_state != SnapshotState::Match)
+        d_.metrics
+            ->counter(snapshot_state == SnapshotState::Mismatch
+                          ? "yuzu_server_policy_instruction_pair_mismatch_total"
+                          : "yuzu_server_policy_snapshot_missing_total",
+                      {{"phase", std::string(phase)}})
+            .increment();
+
+    // G01: the action approval requirement is applied HERE, before anything is minted or
+    // sent. This is the only place `dispatch_fn` is reached, so one refusal covers the check,
+    // the fix and the post-fix verify, from every entry point. A refusal is a value, not an
+    // error: the caller records it.
+    {
+        std::optional<PolicyDispatchDenial> denial;
+        if (!d_.capability_registry) {
+            denial = PolicyDispatchDenial{PolicyDispatchDenialReason::Unwired};
+        } else if (auto allowed =
+                       authorize_policy_dispatch(*d_.capability_registry, def.plugin, def.action,
+                                         def.approval_mode);
+                   !allowed) {
+            denial = allowed.error();
+        }
+        if (denial) {
+            DispatchInstructionResult refused;
+            refused.denial = denial;
+            refused.denied_plugin = def.plugin;
+            refused.denied_action = def.action;
+            // C-4: the approved pair is reported only when it differs from the current one.
+            if (snapshot_state == SnapshotState::Mismatch) {
+                refused.approved_plugin = approved_plugin;
+                refused.approved_action = approved_action;
+            }
+            return refused;
+        }
+    }
+
+    // WP06 F4 (F1): the operator, after the gate and before the snapshot. A refused operator
+    // causes no status write: the snapshot refusal below is only ever written for a caller who
+    // was already authorised. The pair handed over is the one about to be dispatched.
+    // (These two results are NOT named `refused`: tests/test_policy_dispatch_wiring_lexical.py pins
+    // that the first `return refused;` in this file is the gate's, ahead of dispatch_fn.)
+    if (caller_authorize) {
+        DispatchInstructionResult caller_result;
+        if (!*caller_authorize) {
+            caller_result.caller_refusal =
+                CallerRefusal{503, "operator authorization is not available"}; // unwired: fail closed
+            return caller_result;
+        }
+        if (auto refusal = (*caller_authorize)(instruction_id, def.plugin, def.action)) {
+            caller_result.caller_refusal = std::move(*refusal);
+            return caller_result;
+        }
+    }
+
+    if (snapshot_state != SnapshotState::Match) {
+        DispatchInstructionResult snapshot_result;
+        snapshot_result.denial =
+            PolicyDispatchDenial{snapshot_state == SnapshotState::Mismatch
+                                     ? PolicyDispatchDenialReason::InstructionPairMismatch
+                                     : PolicyDispatchDenialReason::SnapshotMissing};
+        snapshot_result.denied_plugin = def.plugin; // F3: the blocked row keeps the CURRENT pair
+        snapshot_result.denied_action = def.action;
+        snapshot_result.approved_plugin = approved_plugin;
+        snapshot_result.approved_action = approved_action;
+        return snapshot_result;
+    }
+
     auto execid = gen_execution_id();
+    if (send_started)
+        *send_started = true; // UP-g8-1: past this point the instruction may have been sent
     auto outcome = d_.dispatch_fn(def.plugin, def.action, targets, /*scope_expr=*/"", parameters,
                                   execid);
-    return DispatchInstructionResult{.execution_id = execid, .outcome = std::move(outcome)};
+    return DispatchInstructionResult{.execution_id = execid,
+                                     .outcome = std::move(outcome),
+                                     .denial = std::nullopt,
+                                     .denied_plugin = {},
+                                     .denied_action = {}};
 }
 
-std::expected<std::string, std::string> PolicyEvaluator::kickoff_check(const Policy& p) {
+PolicyEvaluator::DenialAudit
+PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_view phase,
+                                      const std::vector<std::string>& targets,
+                                      const DispatchInstructionResult& r, DispatchOrigin origin,
+                                      std::optional<int64_t> expected_gen) {
+    DenialAudit audit;
+    if (!r.denial)
+        return audit;
+    const std::string token(to_string(r.denial->reason));
+    // The pair is only ever shown when it is a well formed identifier (letters, digits, '_',
+    // '.', '-'), so it carries nothing a log or audit reader could be misled by; otherwise
+    // only its byte lengths are shown. The status row follows the same rule (mark_blocked).
+    const bool well_formed = dispatch_pair_well_formed(r.denied_plugin, r.denied_action);
+
+    if (d_.metrics)
+        d_.metrics->counter("yuzu_server_policy_dispatch_denied_total", {{"reason", token}})
+            .increment();
+    // er-2: a snapshot refusal is fixed on the FRAGMENT (re-approve), so name it. One policy read,
+    // only on these two reasons; an unreadable policy leaves it out rather than failing the record.
+    std::string fragment_id;
+    if (r.denial->reason == PolicyDispatchDenialReason::InstructionPairMismatch ||
+        r.denial->reason == PolicyDispatchDenialReason::SnapshotMissing) {
+        if (d_.policy_store) {
+            if (auto pol = d_.policy_store->get_policy(policy_id); pol && *pol)
+                fragment_id = (*pol)->fragment_id;
+        }
+    }
+    const std::string fragment_part =
+        fragment_id.empty() ? std::string{} : " fragment=" + audit_token(fragment_id);
+    if (well_formed)
+        spdlog::warn("policy_evaluator: dispatch refused: policy={} phase={} reason={}{} plugin={} "
+                     "action={}",
+                     policy_id, phase, token, fragment_part, r.denied_plugin, r.denied_action);
+    else
+        spdlog::warn("policy_evaluator: dispatch refused: policy={} phase={} reason={}{} "
+                     "plugin_len={} action_len={}",
+                     policy_id, phase, token, fragment_part, r.denied_plugin.size(),
+                     r.denied_action.size());
+
+    int64_t changed = 0;
+    bool write_error = false;
+    if (d_.policy_store && !targets.empty()) {
+        PolicyStore::MarkBlockedProgress progress;
+        auto marked = d_.policy_store->mark_blocked(policy_id, targets, phase, r.denied_plugin,
+                                                    r.denied_action, token, expected_gen, &progress);
+        if (marked) {
+            // Every target now carries this refusal (a fenced-out one belongs to a sibling): an
+            // earlier lost write for these agents no longer stands. Other agents' entries stay.
+            clear_unwritten(policy_id, targets);
+            changed = marked->changed;
+            if (d_.metrics) {
+                // A target a sibling reclaimed is a real fence skip (the alert watches it); a
+                // refusal recorded again unchanged is not.
+                if (marked->fenced_out > 0)
+                    d_.metrics->counter("yuzu_server_policy_remediation_fence_skip_total")
+                        .increment(static_cast<double>(marked->fenced_out));
+                if (changed > 0)
+                    d_.metrics->counter("yuzu_server_policy_verdicts_total", {{"status", "blocked"}})
+                        .increment(static_cast<double>(changed));
+            }
+        } else {
+            // Never reverses the refusal (nothing was sent). The error text can carry store
+            // detail, so only a generic line is logged and the audit row is written anyway.
+            write_error = true;
+            spdlog::warn("policy_evaluator: blocked status write failed for policy {} phase {}",
+                         policy_id, phase);
+            // A lost blocked write is counted like a lost error write (the critical alert's gauge
+            // and this counter), never only logged.
+            if (d_.metrics)
+                d_.metrics
+                    ->counter("yuzu_server_policy_eval_errors_total",
+                              {{"phase", "blocked_verdict_write"}})
+                    .increment();
+            // F4-gauge: the targets the write did not reach hold their previous verdict, which can
+            // read compliant. Taken per agent from the store's partial progress: the ids it
+            // reached are cleared, the rest noted. When the call failed before it counted (store
+            // closed) none was reached.
+            std::vector<std::string> unwritten = progress.unwritten_ids;
+            if (progress.distinct == 0) {
+                const std::set<std::string> all(targets.begin(), targets.end());
+                unwritten.assign(all.begin(), all.end());
+            }
+            const std::set<std::string> missed(unwritten.begin(), unwritten.end());
+            std::vector<std::string> reached;
+            for (const auto& id : std::set<std::string>(targets.begin(), targets.end()))
+                if (!missed.contains(id))
+                    reached.push_back(id);
+            clear_unwritten(policy_id, reached);
+            note_unwritten(policy_id, unwritten);
+        }
+    }
+
+    // Audit (rulings F and 4a): an operator-triggered refusal is always evidence of the
+    // attempt; on the tick and verify paths a row is written only when something changed or
+    // the status write failed, so a refusal that repeats every interval stays silent.
+    if (d_.audit_store && (origin == DispatchOrigin::Operator || changed > 0 || write_error)) {
+        std::string detail = "phase=" + std::string(phase);
+        if (well_formed)
+            detail += " plugin=" + r.denied_plugin + " action=" + r.denied_action;
+        else
+            detail += " plugin_len=" + std::to_string(r.denied_plugin.size()) +
+                      " action_len=" + std::to_string(r.denied_action.size());
+        detail += " reason=" + token;
+        detail += fragment_part;
+        // F3: the pair the author was authorised for goes in the AUDIT row only, under the same
+        // charset rule as the current pair. The `blocked` row keeps the current pair.
+        if (!r.approved_plugin.empty() || !r.approved_action.empty()) {
+            if (dispatch_pair_well_formed(r.approved_plugin, r.approved_action))
+                detail += " approved_plugin=" + r.approved_plugin +
+                          " approved_action=" + r.approved_action;
+            else
+                detail += " approved_plugin_len=" + std::to_string(r.approved_plugin.size()) +
+                          " approved_action_len=" + std::to_string(r.approved_action.size());
+        }
+        detail += origin == DispatchOrigin::Operator ? " origin=operator" : " origin=tick";
+        if (write_error)
+            detail += " status_write=error";
+        audit.due = true;
+        audit.policy_id = policy_id;
+        audit.phase = std::string(phase);
+        audit.reason = token;
+        audit.detail = std::move(detail);
+    }
+    return audit;
+}
+
+void PolicyEvaluator::emit_denial_audit(const DenialAudit& a) {
+    if (!a.due || !d_.audit_store)
+        return;
+    AuditEvent ev;
+    ev.timestamp = now();
+    ev.principal = "system";
+    ev.action = "policy.dispatch";
+    ev.target_type = "policy";
+    ev.target_id = a.policy_id;
+    ev.result = "denied";
+    ev.detail = a.detail;
+    // Synchronous and fail-hard: AuditStore::log returns false on a closed store, a pool
+    // timeout or an INSERT error, and the row is then lost (the store counts every such
+    // failure in its emit_failed_ metric, and logs its own error on a pool timeout or an
+    // INSERT error, not on a closed store). Observed here, never reversed: the refusal
+    // already happened and nothing was sent. One warning names the policy, phase and reason,
+    // and carries no store text. The row is not retried: a repeated tick refusal changes
+    // nothing, so it writes no row, and a post-fix-check refusal is not dispatched a second
+    // time. The operator's own row is the route's.
+    if (!d_.audit_store->log(ev))
+        spdlog::warn("policy_evaluator: policy.dispatch audit row not written: policy={} "
+                     "phase={} reason={}",
+                     a.policy_id, a.phase, a.reason);
+}
+
+void PolicyEvaluator::record_denial(const std::string& policy_id, std::string_view phase,
+                                    const std::vector<std::string>& targets,
+                                    const DispatchInstructionResult& r, DispatchOrigin origin,
+                                    std::optional<int64_t> expected_gen) {
+    emit_denial_audit(record_denial_status(policy_id, phase, targets, r, origin, expected_gen));
+}
+
+std::expected<PolicyEvaluator::KickoffOutcome, std::string>
+PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
     if (!d_.policy_store)
         return std::unexpected("policy store not wired");
     auto frag_res = d_.policy_store->get_fragment(p.fragment_id);
@@ -421,7 +1064,7 @@ std::expected<std::string, std::string> PolicyEvaluator::kickoff_check(const Pol
         return std::unexpected("degraded fragment read for policy " + p.id);
     }
     if (!*frag_res || (*frag_res)->check_instruction.empty())
-        return "";
+        return KickoffOutcome{};
     const PolicyFragment& frag = **frag_res;
     // #4981 PR-1 adversarial-review MEDIUM fix: distinguish "the policy's
     // scope genuinely matched nobody" from "the scope evaluation itself
@@ -438,7 +1081,7 @@ std::expected<std::string, std::string> PolicyEvaluator::kickoff_check(const Pol
     if (!degrade_reason.empty())
         return std::unexpected("scope evaluation degraded: " + degrade_reason);
     if (targets.empty())
-        return "";
+        return KickoffOutcome{};
 
     // Dedupe (gov UP-5 / UP-13): if a Check for this policy is already in flight,
     // do not dispatch another — otherwise rapid /evaluate calls or a tick landing
@@ -448,14 +1091,15 @@ std::expected<std::string, std::string> PolicyEvaluator::kickoff_check(const Pol
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& f : in_flight_)
             if (f.phase == Phase::Check && f.policy_id == p.id)
-                return "";
+                return KickoffOutcome{};
     }
 
     auto params = build_params(frag.check_parameters, p.inputs);
     // dispatch_instruction invokes the blocking dispatch_fn — call it WITHOUT mu_.
     // ADR-0058: a genuine InstructionStore error propagates as `unexpected` here
     // too, the same way the degraded-fragment-read path above does.
-    auto dispatch_result = dispatch_instruction(frag.check_instruction, params, targets);
+    auto dispatch_result = dispatch_instruction(frag.check_instruction, params, targets,
+                                                "check", frag.instruction_pairs);
     if (!dispatch_result)
         // gov Gate 8 (#4981 PR-1 fix-round re-review, security-guardian HIGH):
         // dispatch_result.error() can carry a raw PQerrorMessage() (via
@@ -470,12 +1114,70 @@ std::expected<std::string, std::string> PolicyEvaluator::kickoff_check(const Pol
         return std::unexpected(
             yuzu::server::genericize_db_error("PolicyEvaluator::kickoff_check dispatch",
                                               dispatch_result.error()));
+    if (dispatch_result->instruction_missing) {
+        // WP06 F4 (D3): a deleted check instruction must not leave the last verdict standing as
+        // current. Every target gets an explicit `error` with a named reason (unfenced: a check
+        // holds no claim), and the caller is told it was not the benign "nothing to dispatch".
+        // UP-4: at most one such write per policy at a time, and none again within
+        // kMissingRewriteSeconds of one that reached every target.
+        bool write_now = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = missing_written_at_.find(p.id);
+            if (it == missing_written_at_.end() ||
+                (it->second != kMissingWriteInProgress &&
+                 steady_now() - it->second >= kMissingRewriteSeconds)) {
+                missing_written_at_[p.id] = kMissingWriteInProgress;
+                write_now = true;
+            }
+        }
+        if (write_now) {
+            bool complete = false;
+            // Whatever happens in the write (an exception included), the in-progress mark goes:
+            // a completed write is timestamped, anything else lets the next kickoff write again.
+            struct MarkGuard {
+                PolicyEvaluator& ev;
+                const std::string& id;
+                const bool& complete;
+                // Never throws (safe-g8-1): it can run while an exception from the write is
+                // unwinding. If recording the time fails the mark is dropped, so the next
+                // kickoff writes again (never a suppression that outlives a failed write).
+                ~MarkGuard() {
+                    try {
+                        std::lock_guard<std::mutex> lk(ev.mu_);
+                        if (complete)
+                            ev.missing_written_at_[id] = ev.steady_now();
+                        else
+                            ev.missing_written_at_.erase(id);
+                    } catch (...) {
+                        try {
+                            std::lock_guard<std::mutex> lk(ev.mu_);
+                            ev.missing_written_at_.erase(id);
+                        } catch (...) {
+                        }
+                    }
+                }
+            } mark{*this, p.id, complete};
+            complete = write_error_verdicts(
+                p.id, targets, R"({"phase":"check","result":"instruction_missing"})", std::nullopt);
+        }
+        return KickoffOutcome{.execution_id = {}, .denial = std::nullopt, .instruction_missing = true};
+    }
+    if (dispatch_result->denial) {
+        // Refused (G01): nothing was sent and no execution id exists, so there is no in-flight
+        // entry to keep. Record it for every resolved target, then report it to the caller.
+        record_denial(p.id, "check", targets, *dispatch_result, origin, std::nullopt);
+        return KickoffOutcome{.execution_id = {},
+                              .denial = dispatch_result->denial,
+                              .instruction_missing = false};
+    }
     if (dispatch_result->execution_id.empty())
-        return "";
+        return KickoffOutcome{};
     const std::string& execid = dispatch_result->execution_id;
 
     {
         std::lock_guard<std::mutex> lk(mu_);
+        missing_written_at_.erase(p.id); // the check instruction resolves again
         in_flight_.push_back(InFlight{.phase = Phase::Check,
                                       .policy_id = p.id,
                                       .execution_id = execid,
@@ -483,11 +1185,13 @@ std::expected<std::string, std::string> PolicyEvaluator::kickoff_check(const Pol
                                       .compliance_expr = frag.check_compliance,
                                       .targets = std::move(targets),
                                       .dispatched_at = now(),
+                                      .claim_gen = 0, // a scheduled check holds no claim
                                       .verify_instruction = "",
                                       .verify_compliance = "",
-                                      .verify_parameters_json = ""});
+                                      .verify_parameters_json = "",
+                                      .verify_snapshot = ""});
     }
-    return execid;
+    return KickoffOutcome{.execution_id = execid, .denial = std::nullopt, .instruction_missing = false};
 }
 
 void PolicyEvaluator::dispatch_due() {
@@ -545,7 +1249,7 @@ void PolicyEvaluator::dispatch_due() {
     // server fails fast, so an un-gated loop over N claimed policies does
     // not multiply the shutdown-time cost by N.
     for (const auto& p : *claimed) {
-        auto k = kickoff_check(p); // does its own brief locking; dispatch runs without mu_
+        auto k = kickoff_check(p, DispatchOrigin::Tick); // does its own brief locking; dispatch runs without mu_
         if (!k) {
             // Governance UP-2 (2026-08-24): this policy's durable dispatch
             // claim already committed as part of `claimed`'s single
@@ -565,7 +1269,7 @@ void PolicyEvaluator::dispatch_due() {
     }
 }
 
-std::expected<std::string, std::string>
+std::expected<PolicyEvaluator::KickoffOutcome, std::string>
 PolicyEvaluator::evaluate_now(const std::string& policy_id) {
     if (!d_.policy_store)
         return std::unexpected("policy store not wired");
@@ -575,7 +1279,7 @@ PolicyEvaluator::evaluate_now(const std::string& policy_id) {
         return std::unexpected("degraded policy read for " + policy_id);
     }
     if (!*p_res)
-        return "";
+        return KickoffOutcome{};
     // Manual, operator-triggered — bypasses the interval claim entirely (an
     // explicit "check now" request), matching the pre-ADR-0056 behavior.
     // Runs on whichever replica received the REST call; if that replica
@@ -615,15 +1319,56 @@ PolicyEvaluator::evaluate_now(const std::string& policy_id) {
                     policy_id, r.error());
         return std::unexpected("dispatch claim failed for " + policy_id + ": " + r.error());
     }
-    auto k = kickoff_check(**p_res); // dispatch runs without mu_ held
+    auto k = kickoff_check(**p_res, DispatchOrigin::Operator); // dispatch runs without mu_ held
     if (!k)
         return std::unexpected("kickoff_check degraded for " + policy_id + ": " + k.error());
     return *k;
 }
 
+PolicyEvaluator::InstructionCheck
+PolicyEvaluator::authorize_instruction(const std::string& instruction_id) const {
+    // No registry or no instruction store is an unavailable answer, not a verdict: an
+    // unwired evaluator reads as degraded (503) here, the same fail-closed posture the
+    // dispatch seam takes (`unwired`), never as an accept.
+    if (!d_.instruction_store || !d_.capability_registry) {
+        // A wiring defect a retry will not clear; logged so an operator can see it without
+        // reading source (the 503 carries no store text).
+        spdlog::error("policy_evaluator: authorize_instruction: evaluator is not wired (no "
+                      "instruction store or no capability registry)");
+        return {InstructionCheck::Kind::Degraded, std::nullopt, /*transient=*/false};
+    }
+    auto def = d_.instruction_store->get_definition(instruction_id);
+    if (!def) {
+        spdlog::warn("policy_evaluator: authorize_instruction: instruction store unavailable");
+        return {InstructionCheck::Kind::Degraded, std::nullopt, /*transient=*/true};
+    }
+    if (!*def)
+        return {InstructionCheck::Kind::Allowed, std::nullopt};
+    auto allowed =
+        authorize_policy_dispatch(*d_.capability_registry, (*def)->plugin, (*def)->action,
+                                 (*def)->approval_mode);
+    if (!allowed)
+        return {InstructionCheck::Kind::Refused, allowed.error()};
+    return {InstructionCheck::Kind::Allowed, std::nullopt};
+}
+
 PolicyEvaluator::RemediateResult
 PolicyEvaluator::remediate(const std::string& policy_id,
                            const std::vector<std::string>& agent_ids) {
+    // The system caller: unfiltered, nothing to authorise.
+    return remediate_impl(policy_id, agent_ids, nullptr);
+}
+
+PolicyEvaluator::RemediateResult
+PolicyEvaluator::remediate(const std::string& policy_id, const std::vector<std::string>& agent_ids,
+                           const RemediateCaller& caller) {
+    return remediate_impl(policy_id, agent_ids, &caller);
+}
+
+PolicyEvaluator::RemediateResult
+PolicyEvaluator::remediate_impl(const std::string& policy_id,
+                                const std::vector<std::string>& agent_ids,
+                                const RemediateCaller* caller) {
     RemediateResult out;
     if (!d_.policy_store) {
         out.error = "policy store unavailable";
@@ -708,6 +1453,16 @@ PolicyEvaluator::remediate(const std::string& policy_id,
             return out;
         }
     }
+    // WP06 F4 (F1): the fix reaches only the devices the operator may execute on. Decided BEFORE
+    // any claim is taken, so a device the operator cannot see is never claimed, and never marked.
+    // present-empty is none; only a null `visible` is unfiltered.
+    if (caller && caller->visible.has_value()) {
+        targets = authz::filter_to_scope(targets, caller->visible);
+        if (targets.empty()) {
+            out.error = "no in-scope agents to remediate (outside your visible device scope)";
+            return out;
+        }
+    }
     if (targets.empty()) {
         out.error = "no non_compliant agents to remediate";
         return out;
@@ -757,6 +1512,13 @@ PolicyEvaluator::remediate(const std::string& policy_id,
         return out;
     }
 
+    // safe-1: from here until the fix is sent, the guard releases the claim on every way out,
+    // except once the send may have started (UP-g8-1): `send_started` is declared first so it
+    // outlives the guard that reads it.
+    bool send_started = false;
+    RemediationClaimGuard claim_guard(*d_.policy_store, d_.metrics, policy_id, claimed, claim_gen);
+    claim_guard.watch_send(&send_started);
+
     auto fix_params = build_params(frag->fix_parameters, p->inputs);
     std::string verify_instr = !frag->post_check_instruction.empty() ? frag->post_check_instruction
                                                                      : frag->check_instruction;
@@ -769,15 +1531,14 @@ PolicyEvaluator::remediate(const std::string& policy_id,
     // Dispatch the fix to the CLAIMED subset only (never the full `targets`
     // — a target the claim above did not win must never be dispatched to).
     // dispatch_instruction must run without mu_ held.
-    auto dispatch_result = dispatch_instruction(frag->fix_instruction, fix_params, claimed);
+    auto dispatch_result =
+        dispatch_instruction(frag->fix_instruction, fix_params, claimed, "fix",
+                             frag->instruction_pairs,
+                             caller ? &caller->authorize : nullptr, &send_started);
     if (!dispatch_result) {
         // Dispatch never happened — release every claim so it does not sit
         // orphaned until the stale window expires.
-        auto rel = d_.policy_store->release_remediation_claim(policy_id, claimed, claim_gen);
-        if (!rel)
-            spdlog::warn("policy_evaluator: remediate: failed to release claim for policy {} "
-                        "after a dispatch error: {}",
-                        policy_id, rel.error());
+        claim_guard.release("after a dispatch error");
         out.degraded = true;
         // Gate 3 ARCH-1: dispatch_result.error() carries raw PQerrorMessage() text on a
         // genuine DB failure — genericized here at the source so both consumers
@@ -787,15 +1548,52 @@ PolicyEvaluator::remediate(const std::string& policy_id,
                                                        dispatch_result.error());
         return out;
     }
-    if (dispatch_result->execution_id.empty()) {
-        auto rel = d_.policy_store->release_remediation_claim(policy_id, claimed, claim_gen);
-        if (!rel)
-            spdlog::warn("policy_evaluator: remediate: failed to release claim for policy {} "
-                        "after an empty dispatch: {}",
-                        policy_id, rel.error());
+    if (dispatch_result->caller_refusal) {
+        // WP06 F1: the operator may not run the fix. NOTHING is written to any agent's row (their
+        // status says nothing about this attempt), and the claims are released unchanged so an
+        // authorised caller is not told the targets are in flight.
+        claim_guard.release("after a refused caller");
+        out.caller_refusal = std::move(dispatch_result->caller_refusal);
+        out.error = "operator not authorized for the fix instruction";
+        return out;
+    }
+    if (dispatch_result->instruction_missing) {
+        // WP06 F4 (D3): the fix instruction was deleted. Write the `error` FIRST, fenced on this
+        // claim's generation while the claim is still held (the same order as a refusal), then
+        // release. The route answers with its own 409 (reason instruction_missing), decided on
+        // `instruction_missing`, never on the text below.
+        write_error_verdicts(policy_id, claimed,
+                             R"({"phase":"fix","result":"instruction_missing"})", claim_gen);
+        claim_guard.release("after a missing fix instruction");
+        out.instruction_missing = true;
         out.error = "fix dispatch failed (unknown instruction or no agents)";
         return out;
     }
+    if (dispatch_result->denial) {
+        // Refused (G01). Write `blocked` FIRST, fenced on this claim's generation while the
+        // claim is still held, then release: releasing first would leave a window in which a
+        // sibling replica or an operator reclaims the row and an unfenced write overwrites
+        // their `fixing`. Fenced, the write matches no row after a reclaim.
+        // The audit row is written after the release: AuditStore::log is synchronous and can
+        // wait on the pool, and the claim must not be held across it.
+        const auto pending = record_denial_status(policy_id, "fix", claimed, *dispatch_result,
+                                                  DispatchOrigin::Operator, claim_gen);
+        claim_guard.release("after a refused dispatch");
+        emit_denial_audit(pending);
+        // Not a store failure: `degraded` stays false. The message is neutral; the route
+        // answers on `denial`.
+        out.denial = dispatch_result->denial;
+        out.error = "policy dispatch refused";
+        return out;
+    }
+    if (dispatch_result->execution_id.empty()) {
+        claim_guard.release("after an empty dispatch");
+        out.error = "fix dispatch failed (unknown instruction or no agents)";
+        return out;
+    }
+    // The fix was sent: the delivered ids' claims now belong to the FixWait entry below, and the
+    // undelivered ones are released by id. Nothing may release the whole claim after this point.
+    claim_guard.disarm();
     const auto& execid = dispatch_result->execution_id;
 
     // fold-in #3 (PR #3939 review, #3424/#3511): `.sent` is a COUNT, not a
@@ -812,10 +1610,16 @@ PolicyEvaluator::remediate(const std::string& policy_id,
         // Release WITHOUT touching fix_attempt_count (ADR-2002 §6 finding
         // 6a(ii)): a failed DELIVERY must never burn a capped retry attempt.
         auto rel = d_.policy_store->release_remediation_claim(policy_id, not_delivered, claim_gen);
-        if (!rel)
+        if (!rel) {
             spdlog::warn("policy_evaluator: remediate: failed to release claim for {} "
                         "not-delivered target(s) of policy {}: {}",
                         not_delivered.size(), policy_id, rel.error());
+            if (d_.metrics)
+                d_.metrics
+                    ->counter("yuzu_server_policy_eval_errors_total",
+                              {{"phase", "remediate_release"}})
+                    .increment();
+        }
     }
 
     // Now mark fixing (increments the attempt counter; >3 auto-transitions to
@@ -824,7 +1628,7 @@ PolicyEvaluator::remediate(const std::string& policy_id,
         auto r = d_.policy_store->update_agent_status(policy_id, tgt, "fixing", "", claim_gen);
         if (!r)
             spdlog::warn("policy_evaluator: remediate: failed to mark {} fixing for policy {}: {}",
-                        tgt, policy_id, r.error());
+                        onbehalf::sanitize_for_log(tgt, 128), policy_id, r.error());
         else if (!*r && d_.metrics)
             // fenced no-op — a sibling reclaimed this row between our claim and
             // this write (see PolicyStore::update_agent_status); visible so a
@@ -844,7 +1648,8 @@ PolicyEvaluator::remediate(const std::string& policy_id,
                                       .claim_gen = claim_gen,
                                       .verify_instruction = std::move(verify_instr),
                                       .verify_compliance = std::move(verify_cel),
-                                      .verify_parameters_json = map_to_json_obj(verify_params)});
+                                      .verify_parameters_json = map_to_json_obj(verify_params),
+                                      .verify_snapshot = frag->instruction_pairs});
     }
     out.ok = true;
     out.execution_id = execid;
@@ -895,45 +1700,141 @@ void PolicyEvaluator::collect_ready() {
                          "remaining ready item(s) deferred");
             break;
         }
+        // Item-level failure domain: `f` was moved out of in_flight_ above, so an escape would
+        // also abort every later ready item. Log + count + move on (the item is NOT retried;
+        // its policy re-evaluates at its next interval). Fail-closed: nothing is recorded as
+        // compliant here.
+        bool item_restricted = false;
+        try {
+        if (d_.before_item_hook)
+            d_.before_item_hook(f.policy_id);
         // Degrade → empty (ADR-0039 deny-or-benign): a transient read failure
         // reads as "no terminal response yet", the same as a genuinely slow
         // agent — verdict_for() below already treats an unmatched target as
         // "unknown", never a fabricated compliant/drifted verdict.
+        // #4990, #9402: the verdict and the first bytes of a check's output (`make_check_result`)
+        // are served by the compliance routes and MCP to readers below the Forensics tier.
+        // The Check phase reads the answer through `policy_verdict_read` and reduces a
+        // Forensics-tier row to its verdict: `policy_status.check_result` holds the fixed
+        // `kRestrictedCheckResult`, never the output, and no log line, audit row or metric label
+        // carries any of it (`policy_restricted_verdict.hpp`). That is the ONE call of the factory
+        // (tests/test_response_store_read_tripwire.py, CHECK 2c). A check of a plugin on the
+        // Forensics securable is not dispatched at all: every such action carries an execute gate,
+        // so `dispatch_instruction` refuses it and the targets show `blocked`; the same holds for
+        // `certificates.scan`, `certificates.walk` and `certificates.delete`. A check of an
+        // ungated Forensics-tier action (the `certificates` read actions `list`, `details`,
+        // `discover` and `protocols`, and `interaction.survey_result`) is dispatched and scored;
+        // `interaction.survey_cancel` is refused as destructive. The FixWait phase reads no
+        // verdict from an answer: its read excludes the Forensics plugins outright.
+        const auto tier = f.phase == Phase::Check
+                              ? ResponseTierFilter::policy_verdict_read(d_.forensics_plugins)
+                          : d_.forensics_plugins
+                              ? ResponseTierFilter::exclude(*d_.forensics_plugins, authz::deny_all())
+                              : ResponseTierFilter::refuse_unwired();
         auto rows = d_.response_store
-                        ? d_.response_store->query_by_execution(f.execution_id)
+                        ? d_.response_store->query_by_execution(f.execution_id, tier)
                               .value_or(std::vector<StoredResponse>{})
                         : std::vector<StoredResponse>{};
+        item_restricted = std::ranges::any_of(rows, [&](const StoredResponse& r) {
+            return stored_row_is_restricted(d_.forensics_plugins, r.plugin);
+        });
         auto best = latest_per_agent(rows);
 
         if (f.phase == Phase::Check) {
             for (const auto& tgt : f.targets) {
-                auto it = best.find(tgt);
-                std::string status, cr;
-                if (it == best.end() || it->second.status == kStatusRunning) {
-                    status = "unknown"; // no terminal response within the grace window
-                } else {
-                    status = verdict_for(it->second, f.policy_id, f.instruction_id,
-                                         f.compliance_expr, d_.instruction_store);
-                    cr = make_check_result(it->second);
-                }
-                if (d_.policy_store) {
-                    // Shared Check-phase write: a REMEDIATION verify entry
-                    // carries claim_gen != 0 and its verdict is fenced on it
-                    // (a sibling may have reclaimed while the verify was in
-                    // flight); an ordinary DETECTION entry carries 0 and writes
-                    // unconditionally.
-                    std::optional<int64_t> gen =
-                        f.claim_gen != 0 ? std::optional<int64_t>(f.claim_gen) : std::nullopt;
-                    auto r = d_.policy_store->update_agent_status(f.policy_id, tgt, status, cr, gen);
-                    if (!r)
-                        spdlog::warn("policy_evaluator: update_agent_status failed: {}", r.error());
-                    else if (!*r && d_.metrics)
-                        d_.metrics->counter("yuzu_server_policy_remediation_fence_skip_total")
+                // F6: `f` was already moved out of in_flight_, so an exception escaping this
+                // body would silently drop every LATER target (their verdict never recorded,
+                // never retried). Each target is therefore its own failure domain: whatever
+                // throws (a hostile response, a throwing store write) skips THAT target only.
+                bool restricted = item_restricted;
+                try {
+                    auto it = best.find(tgt);
+                    restricted = it != best.end() &&
+                                 stored_row_is_restricted(d_.forensics_plugins, it->second.plugin);
+                    std::string status, cr;
+                    if (it == best.end() || it->second.status == kStatusRunning) {
+                        status = "unknown"; // no terminal response within the grace window
+                    } else {
+                        // The response is agent-supplied. A response that cannot be evaluated
+                        // degrades THIS target to the existing fail-closed "error" verdict and
+                        // is counted by reason. std::bad_alloc is NOT an evaluation verdict
+                        // (a transient resource fault would overwrite a good verdict with
+                        // `error`): it propagates to the per-target handler below, which logs
+                        // and skips the target so its previous status stands.
+                        std::string why;
+                        try {
+                            if (d_.before_evaluate_hook)
+                                d_.before_evaluate_hook(tgt);
+                            status = verdict_for(it->second, f.policy_id, f.instruction_id,
+                                                 f.compliance_expr, d_.instruction_store, &why);
+                            cr = restricted ? std::string(kRestrictedCheckResult)
+                                            : make_check_result(it->second);
+                        } catch (const std::bad_alloc&) {
+                            throw;
+                        } catch (const std::exception& e) {
+                            spdlog::warn("policy_evaluator: policy {} check {} response from "
+                                         "agent {} could not be evaluated ({}); verdict=error",
+                                         f.policy_id, f.instruction_id, onbehalf::sanitize_for_log(tgt, 128),
+                                         exception_text_for_log(restricted, e));
+                            status = "error";
+                            // Evidence for the operator, without echoing the response that
+                            // could not be evaluated.
+                            cr = restricted ? std::string(kRestrictedCheckResult)
+                                            : std::string(R"({"reason":"unevaluable_response"})");
+                            why = "exception";
+                        }
+                        if (!why.empty() && d_.metrics)
+                            d_.metrics
+                                ->counter("yuzu_server_policy_unevaluable_responses_total",
+                                          {{"reason", why}})
+                                .increment();
+                    }
+                    if (d_.policy_store) {
+                        // Shared Check-phase write: a REMEDIATION verify entry
+                        // carries claim_gen != 0 and its verdict is fenced on it
+                        // (a sibling may have reclaimed while the verify was in
+                        // flight); an ordinary DETECTION entry carries 0 and writes
+                        // unconditionally.
+                        std::optional<int64_t> gen =
+                            f.claim_gen != 0 ? std::optional<int64_t>(f.claim_gen) : std::nullopt;
+                        auto r = d_.policy_store->update_agent_status(f.policy_id, tgt, status, cr,
+                                                                      gen);
+                        if (!r)
+                            spdlog::warn("policy_evaluator: update_agent_status failed: {}",
+                                         r.error());
+                        else {
+                            // The policy is writing real verdicts again: an earlier lost
+                            // error-verdict write no longer stands.
+                            clear_unwritten(f.policy_id, {tgt});
+                            if (!*r && d_.metrics)
+                                d_.metrics->counter("yuzu_server_policy_remediation_fence_skip_total")
+                                    .increment();
+                        }
+                    }
+                    if (d_.metrics)
+                        d_.metrics
+                            ->counter("yuzu_server_policy_verdicts_total", {{"status", status}})
+                            .increment();
+                } catch (const std::exception& e) {
+                    spdlog::error("policy_evaluator: policy {} target {} skipped, check-phase "
+                                  "evaluation threw: {}",
+                                  f.policy_id, onbehalf::sanitize_for_log(tgt, 128),
+                                  exception_text_for_log(restricted, e));
+                    if (d_.metrics)
+                        d_.metrics
+                            ->counter("yuzu_server_policy_eval_errors_total",
+                                      {{"phase", "collect_target"}})
+                            .increment();
+                } catch (...) {
+                    spdlog::error("policy_evaluator: policy {} target {} skipped, check-phase "
+                                  "evaluation threw a non-std exception",
+                                  f.policy_id, onbehalf::sanitize_for_log(tgt, 128));
+                    if (d_.metrics)
+                        d_.metrics
+                            ->counter("yuzu_server_policy_eval_errors_total",
+                                      {{"phase", "collect_target"}})
                             .increment();
                 }
-                if (d_.metrics)
-                    d_.metrics->counter("yuzu_server_policy_verdicts_total", {{"status", status}})
-                        .increment();
             }
         } else { // Phase::FixWait — fix dispatched; failures error out, the rest go to verify.
             // HA WS-3 3.4: this FixWait entry maturing is the normal,
@@ -957,25 +1858,15 @@ void PolicyEvaluator::collect_ready() {
                                 "claim for policy {}: {}",
                                 f.policy_id, rel.error());
             }
+            // The claim generation this entry owns (0 = none), the fence of every write below.
+            const std::optional<int64_t> gen =
+                f.claim_gen != 0 ? std::optional<int64_t>(f.claim_gen) : std::nullopt;
             std::vector<std::string> verify_targets;
+            std::vector<std::string> fix_failed;
             for (const auto& tgt : f.targets) {
                 auto it = best.find(tgt);
                 if (it != best.end() && is_terminal_failure(it->second.status)) {
-                    if (d_.policy_store) {
-                        auto r = d_.policy_store->update_agent_status(
-                            f.policy_id, tgt, "error", R"({"phase":"fix","result":"failed"})",
-                            f.claim_gen);
-                        if (!r)
-                            spdlog::warn("policy_evaluator: fix-failure status write failed for "
-                                        "{}/{}: {}",
-                                        f.policy_id, tgt, r.error());
-                        else if (!*r && d_.metrics)
-                            // fenced no-op: a sibling reclaimed after our
-                            // release above — do not stomp its fresh 'fixing'.
-                            d_.metrics
-                                ->counter("yuzu_server_policy_remediation_fence_skip_total")
-                                .increment();
-                    }
+                    fix_failed.push_back(tgt);
                     if (d_.metrics)
                         d_.metrics
                             ->counter("yuzu_server_policy_eval_errors_total", {{"phase", "fix"}})
@@ -984,10 +1875,37 @@ void PolicyEvaluator::collect_ready() {
                     verify_targets.push_back(tgt);
                 }
             }
+            // One batched write, fenced: a sibling that reclaimed after our release above keeps
+            // its fresh 'fixing' (counted as a fence skip).
+            write_error_verdicts(f.policy_id, fix_failed, R"({"phase":"fix","result":"failed"})",
+                                 gen);
             if (!verify_targets.empty()) {
                 auto vparams = params_from_json_obj(f.verify_parameters_json);
-                auto result = dispatch_instruction(f.verify_instruction, vparams, verify_targets);
-                if (result && !result->execution_id.empty()) {
+                auto result = dispatch_instruction(f.verify_instruction, vparams, verify_targets,
+                                                   "verify", f.verify_snapshot);
+                if (result && result->denial) {
+                    // Refused (G01). The fix already ran and is not undone: the targets leave
+                    // `fixing` and become `blocked` (phase verify). The claim was released
+                    // above with its generation unchanged, so the write is fenced on it. This
+                    // must not take the error arm below and is not counted in
+                    // `yuzu_server_policy_eval_errors_total{phase="verify"}`: a refusal is not
+                    // a failed dispatch.
+                    record_denial(f.policy_id, "verify", verify_targets, *result,
+                                  DispatchOrigin::Tick,
+                                  f.claim_gen != 0 ? std::optional<int64_t>(f.claim_gen)
+                                                   : std::nullopt);
+                } else if (result && result->instruction_missing) {
+                    // WP06 F4 (D3): the post-fix check's instruction was deleted. Named as such
+                    // (not folded into dispatch_failed), batched and fenced on the claim.
+                    write_error_verdicts(f.policy_id, verify_targets,
+                                         R"({"phase":"verify","result":"instruction_missing"})", gen);
+                    if (d_.metrics)
+                        for (std::size_t i = 0; i < verify_targets.size(); ++i)
+                            d_.metrics
+                                ->counter("yuzu_server_policy_eval_errors_total",
+                                          {{"phase", "verify"}})
+                                .increment();
+                } else if (result && !result->execution_id.empty()) {
                     std::lock_guard<std::mutex> lk(mu_);
                     in_flight_.push_back(InFlight{.phase = Phase::Check,
                                                   .policy_id = f.policy_id,
@@ -1002,33 +1920,39 @@ void PolicyEvaluator::collect_ready() {
                                                   .claim_gen = f.claim_gen,
                                                   .verify_instruction = "",
                                                   .verify_compliance = "",
-                                                  .verify_parameters_json = ""});
+                                                  .verify_parameters_json = "",
+                                                  .verify_snapshot = ""});
                 } else if (d_.policy_store) {
                     // A store-unavailable verify dispatch is a transient infra failure, not
                     // a genuine post-fix verification failure — the result JSON records which
                     // it was rather than collapsing both into the same "dispatch_failed".
                     const char* result_tag = !result ? "store_unavailable" : "dispatch_failed";
-                    for (const auto& tgt : verify_targets) {
-                        auto r = d_.policy_store->update_agent_status(
-                            f.policy_id, tgt, "error",
-                            std::format(R"({{"phase":"verify","result":"{}"}})", result_tag),
-                            f.claim_gen);
-                        if (!r)
-                            spdlog::warn("policy_evaluator: verify-dispatch-failed status write "
-                                        "failed for {}/{}: {}",
-                                        f.policy_id, tgt, r.error());
-                        else if (!*r && d_.metrics)
-                            d_.metrics
-                                ->counter("yuzu_server_policy_remediation_fence_skip_total")
-                                .increment();
-                        if (d_.metrics)
+                    write_error_verdicts(f.policy_id, verify_targets,
+                                         std::format(R"({{"phase":"verify","result":"{}"}})",
+                                                     result_tag),
+                                         gen);
+                    if (d_.metrics)
+                        for (std::size_t i = 0; i < verify_targets.size(); ++i)
                             d_.metrics
                                 ->counter("yuzu_server_policy_eval_errors_total",
                                           {{"phase", "verify"}})
                                 .increment();
-                    }
                 }
             }
+        }
+        } catch (const std::exception& e) {
+            spdlog::error("policy_evaluator: collect_ready item for policy {} skipped: {}",
+                          f.policy_id, exception_text_for_log(item_restricted, e));
+            if (d_.metrics)
+                d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", "collect_item"}})
+                    .increment();
+        } catch (...) {
+            spdlog::error("policy_evaluator: collect_ready item for policy {} skipped: "
+                          "non-std exception",
+                          f.policy_id);
+            if (d_.metrics)
+                d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", "collect_item"}})
+                    .increment();
         }
     }
 }
@@ -1046,6 +1970,19 @@ void PolicyEvaluator::tick(bool dispatch_due_allowed) {
     collect_ready();
     if (dispatch_due_allowed)
         dispatch_due();
+    prune_and_publish_unwritten(); // an entry for a policy that never writes again ages out
+    sweep_missing_marks();
+}
+
+void PolicyEvaluator::sweep_missing_marks() {
+    // cpp-g8-3: a mark past its window suppresses nothing, and a deleted policy's mark is never
+    // cleared by a later dispatch, so the tick drops every mark past the window. A write in
+    // progress keeps its mark.
+    const auto t = steady_now();
+    std::lock_guard<std::mutex> lk(mu_);
+    std::erase_if(missing_written_at_, [t](const auto& kv) {
+        return kv.second != kMissingWriteInProgress && t - kv.second >= kMissingRewriteSeconds;
+    });
 }
 
 } // namespace yuzu::server

@@ -24,8 +24,13 @@
 #   scripts/ci/check-portable-paths.sh              # scan the real tree (git ls-files)
 #   scripts/ci/check-portable-paths.sh --selftest    # fixture self-test (no git needed)
 #
-# Exit status: 0 = clean (or selftest passed), 1 = an illegal path was found
-# (or selftest failed), 2 = usage error.
+# Exit status: 0 = clean (or selftest passed); 1 = at least one illegal path
+# was found, or the scan could not run (`git ls-files` failed or overran its
+# bound: not a checkout, safe.directory refusal, git missing -- reported as a
+# named ::error::), or
+# the selftest failed; 2 = usage error, or no working python interpreter. An
+# uncaught Python exception (a traceback) also exits 1, so a red run with a
+# traceback is a bug in the lint, not a finding.
 
 set -euo pipefail
 
@@ -61,11 +66,15 @@ if [ -z "$PYTHON_BIN" ]; then
 fi
 
 "$PYTHON_BIN" - "$REPO_ROOT" "$SELFTEST" <<'PYEOF'
-import subprocess
+import os
 import sys
 
 repo_root = sys.argv[1]
 selftest_flag = sys.argv[2] == "1"
+# REPO_ROOT is this script's own checkout (SCRIPT_DIR/../..), so its
+# scripts/ci holds the bounded_git.py beside this script (#9637).
+sys.path.insert(0, os.path.join(repo_root, "scripts", "ci"))
+import bounded_git  # noqa: E402
 
 # Characters NTFS/Win32 reject outright in a path component, plus control
 # characters (0x00-0x1F, also illegal). ':' is listed explicitly even though
@@ -198,6 +207,19 @@ def run_selftest():
         print("SELFTEST FAILED: run_full_scan did not fail a list containing the colon path")
         return 1
 
+    # git ls-files failure must fail closed (exit 1) with a named ::error::,
+    # never an uncaught RuntimeError traceback. A nonexistent -C target
+    # makes git fail deterministically without needing a non-repo directory;
+    # bounded_git raises RuntimeError for it, as for an overrun.
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = scan_tracked("/nonexistent/yuzu_test_no_such_checkout")
+    if rc != 1 or "::error::check-portable-paths: could not list tracked paths" not in buf.getvalue():
+        print(f"SELFTEST FAILED: git ls-files failure gave rc={rc}, output={buf.getvalue()!r}")
+        return 1
+
     print("check-portable-paths --selftest: all fixtures behaved as expected.")
     return 0
 
@@ -205,16 +227,29 @@ def run_selftest():
 def real_tracked_paths(root):
     """The exact set of paths `git checkout` would try to materialize.
     -z / NUL-terminated so a path containing a newline (legal on POSIX,
-    itself something this gate would flag) can't desync the list."""
-    out = subprocess.run(
-        ["git", "-C", root, "ls-files", "-z"],
-        check=True, capture_output=True,
-    ).stdout
-    return [p for p in out.decode("utf-8", errors="surrogateescape").split("\0") if p]
+    itself something this gate would flag) can't desync the list.
+    Only the names are checked, never the files, so a skip-worktree
+    entry is listed like any other (reads: none)."""
+    return bounded_git.ls_files(root, reads=lambda _rel: False)
+
+
+def scan_tracked(root):
+    """Real scan entry. A failure to enumerate tracked paths (not a checkout,
+    safe.directory refusal, git missing) fails CLOSED: exit 1 with a named
+    ::error::, not a Python traceback."""
+    try:
+        paths = real_tracked_paths(root)
+    except RuntimeError as exc:
+        # bounded_git's message names the command, the repository and the
+        # cause (git's stderr, an overrun, or git missing).
+        print(f"::error::check-portable-paths: could not list tracked paths "
+              f"({exc}); the scan did not run.")
+        return 1
+    return run_full_scan(paths)
 
 
 if selftest_flag:
     sys.exit(run_selftest())
 else:
-    sys.exit(run_full_scan(real_tracked_paths(repo_root)))
+    sys.exit(scan_tracked(repo_root))
 PYEOF

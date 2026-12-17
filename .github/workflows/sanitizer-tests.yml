@@ -51,8 +51,14 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  VCPKG_COMMIT: "4b77da7fed37817f124936239197833469f1b9a8"
-  CCACHE_MAXSIZE: "500M"
+  VCPKG_COMMIT: "9eec002df1cd109f8f104cd966a763daf9751489"
+  # Must equal every other self-hosted job's CCACHE_MAXSIZE: these legs
+  # write to the Big Tam runner's own ccache, which ci.yml, nightly.yml,
+  # release.yml and codeql.yml also use, and ccache trims that directory
+  # to the cap of whichever job is writing. At 500M each dispatch could cut the
+  # runner's cache to a few GB, as the daily CodeQL trace did (see
+  # codeql.yml; tests/test_ci_ccache_cap.py).
+  CCACHE_MAXSIZE: "30G"
   CCACHE_COMPRESS: "true"
   # Big Tam allocates one 8C/16T L3 domain to each runner.
   YUZU_BUILD_JOBS: "16"
@@ -147,7 +153,11 @@ jobs:
           # Sanity-check the install above landed meson/gcc-15 on PATH and
           # libsystemd is discoverable (the Linux Guardian systemd service
           # guard links sd-bus at configure time). Fail loudly otherwise.
-          for tool in meson ninja gcc-15 g++-15 ccache python3 bison flex autoconf automake libtool; do
+          #
+          # `libtoolize`, not `libtool`: Ubuntu's `libtool` package ships only
+          # `libtoolize`; the `libtool` script itself is in `libtool-bin`, which
+          # nothing here installs.
+          for tool in meson ninja gcc-15 g++-15 ccache python3 bison flex autoconf automake libtoolize; do
               if ! command -v "$tool" >/dev/null; then
                   echo "::error::$tool not on PATH on yuzu-bigtam-linux runner"
                   exit 1
@@ -262,7 +272,7 @@ jobs:
 
       - name: Upload ASan artifacts
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sanitizer-asan${{ inputs.run_id && format('-{0}', inputs.run_id) || '' }}
           path: |
@@ -317,7 +327,10 @@ jobs:
 
       - name: Assert toolchain available
         run: |
-          for tool in meson ninja gcc-15 g++-15 ccache python3 bison flex autoconf automake libtool; do
+          # `libtoolize`, not `libtool`: Ubuntu's `libtool` package ships only
+          # `libtoolize`; the `libtool` script itself is in `libtool-bin`, which
+          # nothing here installs.
+          for tool in meson ninja gcc-15 g++-15 ccache python3 bison flex autoconf automake libtoolize; do
               if ! command -v "$tool" >/dev/null; then
                   echo "::error::$tool not on PATH on yuzu-bigtam-linux runner"
                   exit 1
@@ -410,6 +423,14 @@ jobs:
       - name: Test (TSan)
         env:
           LD_PRELOAD: ${{ runner.temp }}/libgai_sync_shim.so
+          # #2181: the boot-window SIGTERM fuzz entry (tests/meson.build) only gives
+          # #2181 evidence under TSan. On the unfixed code TSan reported the race in
+          # ~1% of launches (5/480, uniform mode; the kvstore-mode rate was not
+          # measured). If that rate holds in both modes, 30 iterations x 2 modes = 60
+          # launches catch a regression in ~45% of runs (~84% over three runs).
+          # Runtime ~265 s (60 x ~4.4 s); keep it well inside the entry's meson
+          # timeout x this step's --timeout-multiplier.
+          YUZU_BOOT_SIGTERM_FUZZ_ITERS: "30"
         run: |
           set -o pipefail
           # --timeout-multiplier 2: same rationale as nightly.yml — the #2092
@@ -423,7 +444,7 @@ jobs:
 
       - name: Upload TSan artifacts
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sanitizer-tsan${{ inputs.run_id && format('-{0}', inputs.run_id) || '' }}
           path: |

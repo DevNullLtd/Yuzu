@@ -2,28 +2,35 @@
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/auth_db.hpp>
 
+#include "analytics_sink_destination.hpp" // parse_clickhouse_url (#8277)
 #include "audit_store.hpp"
+#include "bulk_read_slots.hpp" // kMaxBulkReadSlots (--hardware-ci-read-concurrency bound)
 #include <yuzu/server/server.hpp>
 #include <yuzu/version.hpp>
 
 #include "gateway_mgmt_stub_pool.hpp" // parse_gateway_cluster_addrs
 #include "gateway_service_impl.hpp"   // detail::kMaxClusterIdLen
 #include "guardian_ingest.hpp"        // detail::create_t_server_logger / set_t_server_logger (#4666 PR-4)
+#include "healthcheck_probe.hpp"      // #5906: --healthcheck run_healthcheck
 #include "insecure_tls_gate.hpp"
 #include "kek_rotate_control.hpp" // detail::kKekMaxLiveVersionsDefault / kek_ceiling_is_risk_acceptance
 #include "key_provider.hpp"
+#include "mfa_disable_owner.hpp" // --mfa-reset: one-transaction factor clear (#6079 PR 2c)
 #include "pg/multi_host_dsn.hpp" // HA WS-8: multi-host DSN must use target_session_attrs=read-write
 #include "pg/pg_pool.hpp"
 #include "pg/secret_codec.hpp"
 #include "rbac_store.hpp" // fresh-start Administrator bootstrap (RbacStore::provision_first_admin)
 #include "scim_routes.hpp"
 #include "security_headers.hpp"
+#include "session_store.hpp" // --mfa-reset ends the account's durable sessions (#6079)
 #include "sso_boot_guard.hpp" // sso_only_boot_guard_ok / *_config_complete (CC6.3)
 
 #include <CLI/CLI.hpp>
 
+#include "oidc_egress_policy.hpp"
 #include "secret_file.hpp"        // --postgres-dsn-file / --oidc-client-secret-file (#5272)
 #include "server_gateway_peer_options.hpp"
+#include "server_guardian_reconcile_options.hpp"
 #include "server_ota_options.hpp"
 #include "shutdown_drain_rules.hpp" // HA WS-8: --shutdown-drain-seconds bound
 #include "stream_budget.hpp" // detail::kMaxHttpWorkerThreads (pool ceiling)
@@ -37,6 +44,7 @@
 #endif
 #include <yuzu/tls_policy.hpp> // #4722: shared TLS 1.2 cipher allow-list
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -345,6 +353,17 @@ int main(int argc, char* argv[]) {
         ->default_val(16)
         ->check(CLI::PositiveNumber)
         ->envname("YUZU_POSTGRES_POOL_SIZE");
+    app.add_option("--hardware-ci-read-concurrency", cfg.hardware_ci_read_concurrency,
+                   "Max bulk device-CI reads (GET /api/v1/hardware-ci, GET /api/v1/inventory/removals "
+                   "and the MCP list_hardware_ci_records and list_device_removals tools) that may "
+                   "hold a PostgreSQL connection at once on "
+                   "this server (1-8). Default: min(2, max(1, pool/4)) for the effective "
+                   "--postgres-pool-size, logged at boot. Capped at half the pool "
+                   "(rounded down, minimum 1; a higher explicit value refuses boot). A read "
+                   "over the cap waits 500 ms, then gets a retryable 503. "
+                   "Fleet-wide capacity is this value x the number of server replicas.")
+        ->check(CLI::Range(1, yuzu::server::kMaxBulkReadSlots))
+        ->envname("YUZU_HARDWARE_CI_READ_CONCURRENCY");
     app.add_option("--shutdown-drain-seconds", cfg.shutdown_drain_seconds,
                    "On shutdown, keep serving for at least this many seconds after /readyz "
                    "starts answering 503, so a load balancer stops routing here before the "
@@ -368,8 +387,9 @@ int main(int argc, char* argv[]) {
     app.add_option("--csrf-trusted-origin", cfg.csrf_trusted_origins,
                    "External origin the dashboard is served on, for the CSRF same-site check "
                    "(repeatable; a single value may be comma-separated). Set this when a reverse "
-                   "proxy rewrites Host, otherwise every CSRF-gated dashboard action is refused "
-                   "with 403 because the browser's Origin cannot match the proxied Host. Forms: "
+                   "proxy rewrites Host, otherwise every cookie-session write is refused with "
+                   "403 because the browser's Origin cannot match the proxied Host. Environment "
+                   "variable: YUZU_CSRF_TRUSTED_ORIGIN. Forms: "
                    "'https://yuzu.example' (matched on scheme AND host) or a bare 'yuzu.example' "
                    "(host only). Wildcards are NOT supported. No forwarded header is consulted.")
         // Comma-splitting is done ONCE, in normalise_trusted_origins (web_utils.hpp),
@@ -463,9 +483,11 @@ int main(int argc, char* argv[]) {
                  "Register-bound identity (#1128). SAFE ONLY WITH PER-AGENT CLIENT CERTS — a "
                  "shared fleet-wide cert makes this a session-replay bypass. Default off.")
         ->envname("YUZU_NAT_TRUST_MTLS_IDENTITY");
-    app.add_option("--max-agents", cfg.max_agents, "Maximum concurrent agent connections")
-        ->default_val(10000)
-        ->envname("YUZU_MAX_AGENTS");
+    auto* max_agents_opt =
+        app.add_option("--max-agents", cfg.max_agents,
+                       "[DEPRECATED] No effect (never enforced); will be removed")
+            ->default_val(10000)
+            ->envname("YUZU_MAX_AGENTS");
     app.add_option("--log-level", log_level, "Log level: trace|debug|info|warn|error")
         ->default_val("info")
         ->envname("YUZU_LOG_LEVEL");
@@ -480,11 +502,15 @@ int main(int argc, char* argv[]) {
     app.add_option("--log-max-files", log_max_files, "Max rotated log files (default: 5)")
         ->default_val(5)
         ->envname("YUZU_LOG_MAX_FILES");
-    app.add_option("--rate-limit", rate_limit, "Max API requests/second per IP (default: 100)")
+    app.add_option("--rate-limit", rate_limit,
+                   "Max API requests/second per IP (default: 100). Also the per-source budget "
+                   "for /health and /api/health requests that carry a credential; values "
+                   "below 1 are treated as 1")
         ->default_val(100)
         ->envname("YUZU_RATE_LIMIT");
     app.add_option("--login-rate-limit", login_rate_limit,
-                   "Max login attempts/second per IP (default: 10)")
+                   "Max login attempts/second per IP (default: 10); also SAML and OIDC sign-in "
+                   "start and callback")
         ->default_val(10)
         ->envname("YUZU_LOGIN_RATE_LIMIT");
     app.add_option("--principal-max-concurrency", cfg.principal_max_concurrency,
@@ -516,10 +542,30 @@ int main(int argc, char* argv[]) {
     // combination may boot) is made in ServerImpl::run() after certificate bootstrap.
     register_gateway_peer_options(app, cfg);
 
+    // WP01: proof of identity when an already-enrolled agent id re-registers
+    // (agent_reregistration_gate.hpp). Default `audit` for one release: decide and count, admit as
+    // before; `enforce` refuses an unproven re-registration; `off` is the pre-WP01 behaviour. An
+    // unknown spelling refuses to start (CLI::IsMember) rather than falling back to a weaker mode.
+    app.add_option("--agent-reregistration-proof", cfg.agent_reregistration_proof,
+                   "Proof required when an already-enrolled agent id re-registers: off | audit "
+                   "(default: count what enforce would refuse, admit as before) | enforce "
+                   "(refuse with a gRPC status unless the agent presents its current client "
+                   "certificate or a fresh single-use enrollment token). Only agents holding a "
+                   "certificate issued by this server's own CA are covered.")
+        ->check(CLI::IsMember({"off", "audit", "enforce"}))
+        ->envname("YUZU_AGENT_REREGISTRATION_PROOF");
+
+    // Guardian heartbeat-reconcile admission budget (#5513): per-replica time budget, burst and
+    // count ceiling. Registered from server_guardian_reconcile_options.hpp; a non-positive or
+    // non-finite value is refused at startup (guardian_reconcile_options_error, below).
+    register_guardian_reconcile_options(app, cfg);
+
     // MFA / TOTP — SOC 2 CC6.6. See docs/auth-mfa-design.md.
     app.add_option("--mfa-enforcement", cfg.mfa_enforcement,
-                   "MFA enforcement (default: optional). \"optional\" = self-service "
-                   "enrollment, login never requires it. \"admin-only\" = admins must "
+                   "MFA enforcement (default: optional). \"optional\" = login never requires "
+                   "it; only an administrator can enrol, from Settings, so a non-admin cannot "
+                   "enrol itself (see the runbook \"Enrolling a non-admin approver\"). "
+                   "\"admin-only\" = admins must "
                    "enrol before login completes. \"required\" = every role must enrol. "
                    "Under admin-only/required an un-enrolled login is redirected through "
                    "TOTP enrollment (POST /login/mfa/enroll) before a session is minted.")
@@ -528,7 +574,16 @@ int main(int argc, char* argv[]) {
         ->envname("YUZU_MFA_ENFORCEMENT");
     app.add_option("--mfa-step-up-window-secs", cfg.mfa_step_up_window_secs,
                    "Seconds after a TOTP proof that high-risk endpoints accept the session as "
-                   "stepped-up (default: 300)")
+                   "stepped-up (default: 300). A value <= 0 disables the stale-proof "
+                   "requirement on the 41 ordinary step-up routes only: a stale or absent proof "
+                   "is neither refused nor recorded, SAML sessions pass, and the auth store is "
+                   "not read; engine denials and unwired-store refusals still apply and are "
+                   "recorded. Two route classes are NOT switched off by <= 0: approval "
+                   "approve/reject always need an enrolled factor and a proof within the "
+                   "approver window, and the two factor-credential routes (regenerate recovery "
+                   "codes, disable MFA) always need a local session with a proof inside the "
+                   "approver window. The approver window is 300 seconds when this value is <= 0, "
+                   "otherwise the smaller of this value and 300")
         ->default_val(300)
         ->envname("YUZU_MFA_STEP_UP_WINDOW_SECS");
     app.add_option("--mfa-login-pending-secs", cfg.mfa_login_pending_secs,
@@ -602,6 +657,15 @@ int main(int argc, char* argv[]) {
         ->check(CLI::PositiveNumber)
         ->envname("YUZU_AUTH_LOCKOUT_WINDOW_SECS");
 
+    app.add_option("--auth-pbkdf2-per-source-cap", cfg.auth_pbkdf2_per_source_cap,
+                   "Concurrent password-hash (PBKDF2) slots one client address may hold on the "
+                   "unauthenticated login lane (default: 4, range 1-64). The address is the TCP "
+                   "peer: behind a reverse proxy, load balancer or NAT every user shares it, so "
+                   "raise this to the expected concurrent-login burst through that address.")
+        ->default_val(4)
+        ->check(CLI::Range(1, 64))
+        ->envname("YUZU_AUTH_PBKDF2_PER_SOURCE_CAP");
+
     // JIT admin elevation — SOC 2 CC6.3/CC6.6. See docs/auth-architecture.md.
     app.add_option("--jit-max-elevation-secs", cfg.jit_max_elevation_secs,
                    "Maximum lifetime (seconds) of a time-boxed admin elevation granted via "
@@ -636,6 +700,13 @@ int main(int argc, char* argv[]) {
     app.add_flag("--metrics-no-auth", "Allow unauthenticated /metrics access from any source")
         ->each([&cfg](const std::string&) { cfg.metrics_require_auth = false; })
         ->envname("YUZU_METRICS_NO_AUTH");
+    // WP06 F57: the loopback /metrics exemption is opt-in (default OFF).
+    app.add_flag("--metrics-trust-loopback", cfg.metrics_trust_loopback,
+                 "Allow unauthenticated /metrics from a direct loopback (127.0.0.1/::1) peer. "
+                 "Off by default: set it only when nothing on this host (reverse proxy, mesh "
+                 "sidecar, tunnel) forwards requests to the server, or those requests would "
+                 "bypass /metrics authentication")
+        ->envname("YUZU_METRICS_TRUST_LOOPBACK");
 
     // Security response headers (SOC2-C1)
     app.add_option("--csp-extra-sources", cfg.csp_extra_sources,
@@ -690,17 +761,60 @@ int main(int argc, char* argv[]) {
                    "--max-sse-streams, which is what you want; setting it clamps the stream "
                    "target to what your pool can carry. The whole pool is created at BOOT, so "
                    "size the host's process/thread limit (systemd TasksMax, container pids) at "
-                   "or above this number before starting.")
+                   "or above this number before starting. With HTTPS on, the HTTP->HTTPS "
+                   "redirect listener also creates its own fixed pool at boot (at most 64 "
+                   "threads); count them in the same budget.")
         // Ceiling is the real clamp the server applies (kMaxHttpWorkerThreads), so the
         // flag cannot accept a value the pool will silently refuse to honour.
         ->check(CLI::Range(std::size_t{0}, yuzu::server::detail::kMaxHttpWorkerThreads))
         ->envname("YUZU_HTTP_WORKER_THREADS");
+    app.add_option("--inventory-export-concurrency", cfg.inventory_export_concurrency,
+                   "Concurrent streamed installed-software exports, server-wide "
+                   "(GET /api/v1/inventory/software/export). Each open export holds one HTTP "
+                   "worker until it finishes and is one lease from the --max-sse-streams "
+                   "budget; this caps those leases. A request over the cap is answered 503 "
+                   "with a retry hint. Default 2.")
+        ->check(CLI::Range(1, 16))
+        ->envname("YUZU_INVENTORY_EXPORT_CONCURRENCY");
+    app.add_option("--inventory-export-max-rows", cfg.inventory_export_max_rows,
+                   "Most rows one streamed installed-software export may write "
+                   "(GET /api/v1/inventory/software/export, JSONL, CSV and XLSX). A stream that "
+                   "would pass it is cut without its terminating chunk, so the client sees an "
+                   "aborted transfer, never a file that looks complete. An XLSX export is built "
+                   "whole before anything is sent, so one that would pass it is answered 413 "
+                   "instead; the XLSX sheet's own limit of 1048575 data rows also applies. "
+                   "Default 5000000.")
+        ->check(CLI::Range(std::int64_t{1000}, std::int64_t{1'000'000'000}))
+        ->envname("YUZU_INVENTORY_EXPORT_MAX_ROWS");
+    app.add_option("--inventory-export-max-bytes", cfg.inventory_export_max_bytes,
+                   "Most body bytes one streamed installed-software export may write (JSONL and "
+                   "CSV). Cut like --inventory-export-max-rows when passed. For XLSX it bounds "
+                   "the UNCOMPRESSED SHEET (cell text plus markup and escaping), not the "
+                   "finished file; an XLSX export holds up to 3 times that on the data volume "
+                   "(under <data dir>/export-tmp) while it is built and sent, and is refused "
+                   "when that would leave under 1 GiB free. Default 1073741824 (1 GiB).")
+        ->check(CLI::Range(std::int64_t{1} << 20, std::int64_t{1} << 40))
+        ->envname("YUZU_INVENTORY_EXPORT_MAX_BYTES");
+    app.add_option("--inventory-sync-cooldown", cfg.inventory_sync_cooldown_s,
+                   "Seconds between two on-demand software-inventory sync runs of the same group, "
+                   "scope expression or the whole fleet (POST /api/v1/hardware/sync and the MCP "
+                   "tool sync_hardware_software). A repeat of a run still spreading joins it and is "
+                   "not held back. 0 = no gap. Per server process (default: 600)")
+        ->default_val(600)
+        ->check(CLI::Range(0, 86400)) // 86400 = software_sync::kMaxCooldownSecs
+        ->envname("YUZU_INVENTORY_SYNC_COOLDOWN");
 
     // Fleet visualization (PR 3 of feat/viz-engine ladder)
     app.add_flag("--viz-disable", cfg.viz_disable,
                  "Disable fleet visualization endpoints (/api/v1/viz/fleet/topology, "
                  "/fragments/viz/fleet/topology); both return 503")
         ->envname("YUZU_VIZ_DISABLE");
+
+    // File search job retention: on by default, this turns the prune off.
+    app.add_flag("--file-search-job-retention-disable", cfg.file_search_job_retention_disable,
+                 "Do not prune file search job rows (a settled device's results are deleted 90 "
+                 "days after it settled); the rows are then kept indefinitely")
+        ->envname("YUZU_FILE_SEARCH_JOB_RETENTION_DISABLE");
 
     // Product pack signature enforcement (#802 / W7.4)
     app.add_flag("--allow-unsigned-packs", cfg.allow_unsigned_packs,
@@ -776,12 +890,20 @@ int main(int argc, char* argv[]) {
     int generate_tokens = 0;
     std::string gen_label;
     int gen_max_uses = 1;
-    int gen_ttl_hours = 0;
+    int gen_ttl_hours = yuzu::server::auth::kDefaultEnrollmentTokenTtlHours;
     app.add_option("--generate-tokens", generate_tokens,
                    "Generate N enrollment tokens and print to stdout (JSON), then exit");
     app.add_option("--token-label", gen_label, "Label prefix for generated tokens");
-    app.add_option("--token-max-uses", gen_max_uses, "Max uses per token (default: 1)");
-    app.add_option("--token-ttl-hours", gen_ttl_hours, "Token TTL in hours (0 = no expiry)");
+    // Non-negative only: a negative --token-ttl-hours used to fall through to "no
+    // expiry" below, the opposite of what a signed number reads as (the REST twin
+    // refuses a negative ttl_hours), and a negative --token-max-uses was refused by the
+    // store rather than by the option parser. 0 is the explicit way to ask for either.
+    app.add_option("--token-max-uses", gen_max_uses,
+                   "Max uses per token (default: 1; 0 = unlimited)")
+        ->check(CLI::NonNegativeNumber);
+    app.add_option("--token-ttl-hours", gen_ttl_hours,
+                   "Token TTL in hours (default 72; 0 = no expiry)")
+        ->check(CLI::NonNegativeNumber);
 
     // Break-glass MFA reset mode (runs and exits, no server startup). Clears a
     // user's MFA enrollment out-of-band so an operator locked out by MFA
@@ -790,8 +912,10 @@ int main(int argc, char* argv[]) {
     // reset is audited (unlike the manual SQL break-glass it replaces). #1226.
     std::string mfa_reset_user;
     app.add_option("--mfa-reset", mfa_reset_user,
-                   "Break-glass: clear MFA enrollment for the named user, then exit "
-                   "(audited recovery from MFA lockout)");
+                   "Break-glass: clear MFA enrollment for the named user and end its sessions, "
+                   "then exit (audited recovery from MFA lockout; applies the auth and "
+                   "session_store v3 migrations, after which the previous build is not supported "
+                   "against this database)");
 
     // Break-glass arm mode (runs and exits, no server startup). Arms the
     // configured --break-glass-user for --break-glass-window-secs so it can log
@@ -801,7 +925,9 @@ int main(int argc, char* argv[]) {
     bool break_glass_arm = false;
     app.add_flag("--break-glass-arm", break_glass_arm,
                  "Break-glass: arm --break-glass-user for the configured window, then exit "
-                 "(audited; enables local login under --auth-mode=sso-only)");
+                 "(audited; enables local login under --auth-mode=sso-only). Arming also resets "
+                 "the account's second-factor failure lock; the exemption is from the password "
+                 "lockout only, so the MFA failure budget still applies to it afterwards.");
 
     // NVD CVE feed options
     int nvd_sync_hours = 4;
@@ -839,8 +965,23 @@ int main(int argc, char* argv[]) {
         ->envname("YUZU_HTTPS_CERT");
     app.add_option("--https-key", cfg.https_key_path, "PEM private key for HTTPS")
         ->envname("YUZU_HTTPS_KEY");
-    app.add_flag("--no-https-redirect", "Disable HTTP→HTTPS redirect")
+    app.add_flag("--no-https-redirect",
+                 "Disable the HTTP→HTTPS redirect listener (and with it the cleartext health "
+                 "probes on --web-port)")
         ->each([&cfg](const std::string&) { cfg.https_redirect = false; });
+
+    // #5906: in-image health probe. Deliberately NO envname on either option: a
+    // stray environment variable must never turn the server into a probe.
+    bool healthcheck = false;
+    std::string healthcheck_path = "/readyz";
+    app.add_flag("--healthcheck", healthcheck,
+                 "Probe this server's health endpoint over the configured listener and exit 0 "
+                 "(HTTP 200) or non-zero; uses the same --no-https/--https-port/--web-port/"
+                 "--web-address/--https-cert/--ca-dir flags and env as the server");
+    app.add_option("--healthcheck-path", healthcheck_path,
+                   "Probe path: /readyz (default) or /livez")
+        ->check(CLI::IsMember({"/readyz", "/livez"}))
+        ->needs("--healthcheck");
 
     // Certificate hot-reload options
     app.add_flag("--no-cert-reload", "Disable automatic certificate hot-reload")
@@ -853,7 +994,7 @@ int main(int argc, char* argv[]) {
 
     // OIDC SSO options
     app.add_option("--oidc-issuer", cfg.oidc_issuer,
-                   "OIDC issuer URL (e.g. https://login.microsoftonline.com/{tenant}/v2.0)")
+                   "OIDC issuer URL (e.g. https://login.microsoftonline.com/<tenant-guid>/v2.0)")
         ->envname("YUZU_OIDC_ISSUER");
     app.add_option("--oidc-client-id", cfg.oidc_client_id, "OIDC client ID (app registration)")
         ->envname("YUZU_OIDC_CLIENT_ID");
@@ -867,7 +1008,8 @@ int main(int argc, char* argv[]) {
                    "--oidc-client-secret / YUZU_OIDC_CLIENT_SECRET.")
         ->envname("YUZU_OIDC_CLIENT_SECRET_FILE");
     app.add_option("--oidc-redirect-uri", cfg.oidc_redirect_uri,
-                   "OIDC redirect URI (default: auto-computed from web address/port)")
+                   "OIDC redirect URI (default: http(s)://localhost:<port>/auth/callback; "
+                   "set it explicitly for any real IdP)")
         ->envname("YUZU_OIDC_REDIRECT_URI");
     app.add_option("--oidc-admin-group", cfg.oidc_admin_group,
                    "Entra group object ID that maps to admin role")
@@ -875,6 +1017,31 @@ int main(int argc, char* argv[]) {
     app.add_flag("--oidc-skip-tls-verify", cfg.oidc_skip_tls_verify,
                  "Disable TLS certificate verification for OIDC endpoints (INSECURE, dev only)")
         ->envname("YUZU_OIDC_SKIP_TLS_VERIFY");
+    app.add_flag("--oidc-allow-private-networks", cfg.oidc_allow_private_networks,
+                 "Allow the OIDC discovery/JWKS/token requests to connect to loopback, RFC 1918, "
+                 "carrier-grade NAT and IPv6 unique-local addresses (an IdP on the internal "
+                 "network). Link-local and cloud-metadata addresses are refused either way")
+        ->envname("YUZU_OIDC_ALLOW_PRIVATE_NETWORKS");
+    app.add_option("--oidc-nat64-prefix", cfg.oidc_nat64_prefixes,
+                   "Comma-separated NAT64 prefixes (RFC 6052: /32, /40, /48, /56, /64 or /96, "
+                   "e.g. 2001:db8:122:344::/64) used on this network. An IPv6 address inside one "
+                   "is classified by the IPv4 address it embeds, so a translator cannot be used "
+                   "to reach a private or link-local destination. Prefixes announced by the "
+                   "network's DNS64 (RFC 7050) are learned automatically; use this when the "
+                   "network does not announce them. A configured prefix asserts that a NAT64 "
+                   "translator lives there and can permit HTTPS connections to ULA addresses "
+                   "even when --oidc-allow-private-networks is off: declare only actual "
+                   "translation prefixes (always-refused addresses stay blocked). Default: none")
+        ->envname("YUZU_OIDC_NAT64_PREFIXES")
+        ->check(CLI::Validator(
+            [](const std::string& value) -> std::string {
+                return yuzu::server::oidc::egress::parse_nat64_prefix_list(value)
+                           ? std::string{}
+                           : std::string{"expected a comma-separated list of IPv6 prefixes with a "
+                                         "length of 32, 40, 48, 56, 64 or 96 and no bits set "
+                                         "after the prefix (at most 16)"};
+            },
+            "NAT64 PREFIX LIST"));
     // ADR-2001 §1 — selects which validated ID token claim is used as the
     // SCIM-externalId join key at login. "sub" (default) matches Okta's
     // typical externalId; "oid" matches Entra (whose externalId rides the
@@ -925,16 +1092,30 @@ int main(int argc, char* argv[]) {
                    "Used only as a display fallback and logged, never stored or used for identity")
         ->envname("YUZU_SAML_EMAIL_ATTRIBUTE");
 
-    // Data infrastructure options
-    app.add_option("--response-retention-days", cfg.response_retention_days,
+    // Data infrastructure options. Bound to plain ints (CLI11 cannot fill a LiveInt) and copied into
+    // the config right after the parse.
+    int response_retention_days = cfg.response_retention_days;
+    int response_max_rows_per_agent = cfg.response_max_rows_per_agent;
+    int audit_retention_days = cfg.audit_retention_days;
+    int guardian_event_retention_days = cfg.guardian_event_retention_days;
+    app.add_option("--response-retention-days", response_retention_days,
                    "Response retention period in days (default: 90)")
         ->default_val(90)
         ->envname("YUZU_RESPONSE_RETENTION_DAYS");
-    app.add_option("--audit-retention-days", cfg.audit_retention_days,
+    app.add_option("--response-max-rows-per-agent", response_max_rows_per_agent,
+                   "Most stored response rows per (command, agent) pair; frames past it are "
+                   "dropped at the store and counted on "
+                   "yuzu_server_response_ingest_dropped_total{reason=per_agent_cap}. One "
+                   "terminal-status frame is still kept past the cap. 1-65536 (default: 256, "
+                   "roughly 16 MiB of streamed output at the agent's ~64 KiB flush size)")
+        ->default_val(256)
+        ->check(CLI::Range(1, 65536))
+        ->envname("YUZU_RESPONSE_MAX_ROWS_PER_AGENT");
+    app.add_option("--audit-retention-days", audit_retention_days,
                    "Audit log retention period in days (default: 365)")
         ->default_val(365)
         ->envname("YUZU_AUDIT_RETENTION_DAYS");
-    app.add_option("--guardian-event-retention-days", cfg.guardian_event_retention_days,
+    app.add_option("--guardian-event-retention-days", guardian_event_retention_days,
                    "Guardian (guaranteed-state) event retention period in days (default: 30)")
         ->default_val(30)
         ->envname("YUZU_GUARDIAN_EVENT_RETENTION_DAYS");
@@ -957,7 +1138,9 @@ int main(int argc, char* argv[]) {
                    "Path for JSON Lines analytics output file")
         ->envname("YUZU_ANALYTICS_JSONL");
     app.add_option("--clickhouse-url", cfg.clickhouse_url,
-                   "ClickHouse HTTP URL (e.g. http://localhost:8123)")
+                   "ClickHouse HTTP URL, http or https only, no embedded credentials "
+                   "(e.g. http://localhost:8123); credentials go in --clickhouse-user and "
+                   "--clickhouse-password")
         ->envname("YUZU_CLICKHOUSE_URL");
     app.add_option("--clickhouse-database", cfg.clickhouse_database,
                    "ClickHouse database name (default: yuzu)")
@@ -979,6 +1162,18 @@ int main(int argc, char* argv[]) {
     app.add_flag("--remove-service", remove_service, "Remove Windows service and exit");
 
     CLI11_PARSE(app, argc, argv);
+    cfg.response_retention_days = response_retention_days;
+    // An out-of-range YUZU_RESPONSE_MAX_ROWS_PER_AGENT is dropped by CLI11 (env values that
+    // fail ->check() are skipped, App::_process_env) and the 256 default applies; only the
+    // flag form refuses. The cap therefore never reaches ResponseStore as 0 from the env.
+    cfg.response_max_rows_per_agent = response_max_rows_per_agent;
+    cfg.audit_retention_days = audit_retention_days;
+    cfg.guardian_event_retention_days = guardian_event_retention_days;
+
+    // #5906: probe-and-exit, before any server init (no config, secrets, DB, log or
+    // cert-dir side effects).
+    if (healthcheck)
+        return yuzu::server::healthcheck::run_healthcheck(cfg, healthcheck_path, std::cerr);
 
     // ── Secrets from files (#5272) ──
     // Resolved here, before anything reads cfg. A failure is reported again
@@ -993,6 +1188,13 @@ int main(int argc, char* argv[]) {
             "--oidc-client-secret / YUZU_OIDC_CLIENT_SECRET");
     if (!secret_file_error.empty())
         std::cerr << "Error: " << secret_file_error << "\n";
+
+    // Guardian reconcile admission flags (#5513): refuse a value the budget would otherwise
+    // silently clamp. Reported again after logging is set up, like secret_file_error.
+    const std::string guardian_reconcile_error =
+        yuzu::server::guardian_reconcile_options_error(cfg);
+    if (!guardian_reconcile_error.empty())
+        std::cerr << "Error: " << guardian_reconcile_error << "\n";
 
     // Apply configuration floors ONCE, before anything reads cfg, so the metrics,
     // the settings page and the docs all report the value the server enforces.
@@ -1036,6 +1238,12 @@ int main(int argc, char* argv[]) {
         spdlog::info("CSRF same-site gate: accepting {} operator-declared external origin(s) "
                      "in addition to the request Host — {}",
                      accepted, joined);
+    } else {
+        spdlog::info("CSRF same-site gate: cookie-session writes require a same-site Origin or "
+                     "Referer matching the request Host; no --csrf-trusted-origin value "
+                     "accepted. Behind a reverse proxy that rewrites Host, declare the public "
+                     "origin with --csrf-trusted-origin or dashboard writes will be refused "
+                     "with 403.");
     }
     // A config whose entries were ALL rejected previously logged nothing — boot
     // output byte-identical to not passing the flag, followed by every proxied
@@ -1056,7 +1264,7 @@ int main(int argc, char* argv[]) {
     // reading the boot log can confirm the deployment's posture (SOC 2
     // CC6.6 evidence). `admin-only` and `required` redirect an un-enrolled
     // login through TOTP enrollment before a session is minted; `optional`
-    // (default) leaves enrollment self-service.
+    // (default) never requires it; only an administrator can enrol from Settings.
     if (cfg.mfa_enforcement != "optional") {
         spdlog::info("MFA enforcement active: mode={} — un-enrolled {} must complete TOTP "
                      "enrollment at login before a session is issued.",
@@ -1132,23 +1340,34 @@ int main(int argc, char* argv[]) {
                      "absolute 8h session lifetime applies.");
     }
     // PR2 governance Gate 2 sec-M6: the step-up gate honours
-    // window_secs <= 0 as an "escape hatch" that lets every request
-    // through without re-prompting. The helper itself doesn't log on
-    // every skip (too noisy), so we surface it once at startup so the
-    // operator sees the disabled state in journald and an auditor
-    // reading the boot log can spot a misconfigured deployment. The JIT
+    // window_secs <= 0 as an "escape hatch" that stops a stale or absent
+    // MFA proof from being refused or re-prompted. It does not admit
+    // everything: the unwired-auth-store 503 (apply_step_up_chokepoint) and
+    // the engine-principal denial (decide_step_up) both run BEFORE the
+    // hatch, so they still apply and are still recorded. The helper itself
+    // doesn't log on every skip (too noisy), so we surface it once at
+    // startup so the operator sees the disabled state in journald and an
+    // auditor reading the boot log can spot a misconfigured deployment. The JIT
     // elevation handlers are the exception: AuthRoutes substitutes a 300 s window
     // for them when this flag is <= 0 (auth_routes.cpp, kElevationStepUpWindow),
-    // so they keep prompting and keep emitting their audit rows.
+    // so they keep prompting and keep emitting their audit rows. The approval
+    // decide routes (#6079) are the other exception: they do not consult the
+    // disabled state at all (see approver_step_up_window in mfa_factor_state.hpp).
     if (cfg.mfa_step_up_window_secs <= 0) {
         spdlog::warn(
-            "--mfa-step-up-window-secs={} disables the MFA step-up gate on every high-risk "
-            "REST + Settings endpoint except the JIT-elevation endpoints (POST /api/v1/elevate "
-            "and the elevation-eligibility routes), which still require an MFA-enrolled "
-            "caller's proof (local TOTP or IdP `amr`) to be no older than 300s. The "
-            "disabled endpoints will NOT re-prompt for MFA proof and emit no SOC 2 CC6.6 "
-            "`mfa.step_up.required` evidence rows. Set to a positive value (default 300) "
-            "to re-enable.",
+            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 41 ordinary "
+            "step-up routes only (REST, dashboard and Settings routes; the three JIT-elevation "
+            "routes keep their own 300 s window). On those 41 a stale or absent proof is neither "
+            "refused nor recorded (no SOC 2 CC6.6 `mfa.step_up.required` evidence row), they will "
+            "NOT re-prompt for MFA proof, SAML sessions pass, and the auth "
+            "store is not read. Engine-principal denials and unwired-auth-store refusals still "
+            "apply on those routes and are still recorded. Set to a positive value (default 300) "
+            "to restore the requirement. Two route classes ignore the setting: the two "
+            "factor-credential routes (regenerate recovery codes, disable MFA) always require a "
+            "local session with a proof inside the approver window, and the approval decide "
+            "routes (POST /api/approvals/{{id}}/approve and /reject) always require an ENROLLED "
+            "caller's proof inside that window; the approver window is 300 s when the setting is "
+            "<= 0 and never more than 300 s.",
             cfg.mfa_step_up_window_secs);
     }
 
@@ -1177,6 +1396,28 @@ int main(int argc, char* argv[]) {
     } else {
         std::cerr << "Invalid --csp-extra-sources: " << validated.error() << "\n";
         return EXIT_FAILURE;
+    }
+
+    // ── Validate the ClickHouse analytics sink destination (#8277) ──
+    // Always runs, also under --no-analytics: a bad value is a configuration error whichever way
+    // analytics is switched. Syntax and never-allowed literals only; a name is judged at delivery
+    // (no DNS at startup). Not a CLI11 ->check(): CLI11 drops an env value that fails a check
+    // silently. The error names the reason, never the value (it may carry credentials).
+    if (!cfg.clickhouse_url.empty()) {
+        if (auto target = yuzu::server::parse_clickhouse_url(cfg.clickhouse_url); !target) {
+            std::cerr << "Invalid --clickhouse-url: " << target.error() << "\n";
+            return EXIT_FAILURE;
+        }
+        if (!yuzu::server::is_valid_clickhouse_identifier(cfg.clickhouse_database, false, true)) {
+            std::cerr << "Invalid --clickhouse-database: use letters, digits, underscore and hyphen "
+                         "only\n";
+            return EXIT_FAILURE;
+        }
+        if (!yuzu::server::is_valid_clickhouse_identifier(cfg.clickhouse_table, true)) {
+            std::cerr << "Invalid --clickhouse-table: use letters, digits, underscore and at most one interior dot "
+                         "only\n";
+            return EXIT_FAILURE;
+        }
     }
 
     // ── Validate --gateway-cluster-addr (HA WS-4 4.3) ──
@@ -1314,6 +1555,10 @@ int main(int argc, char* argv[]) {
         spdlog::critical("Refusing to start: {}", secret_file_error);
         return EXIT_FAILURE;
     }
+    if (!guardian_reconcile_error.empty()) {
+        spdlog::critical("Refusing to start: {}", guardian_reconcile_error);
+        return EXIT_FAILURE;
+    }
 
     // ── Multi-host Postgres DSN guard (HA WS-8) ──
     // A multi-host DSN without target_session_attrs=read-write lets libpq put the
@@ -1359,6 +1604,13 @@ int main(int argc, char* argv[]) {
     if (deprecated_tls_flag_used) {
         spdlog::warn("--allow-one-way-tls is deprecated; use --insecure-skip-client-verify "
                      "instead (this flag will be removed in a future release).");
+    }
+    // #6165: --max-agents was never enforced. count() > 0 only when the CLI or
+    // YUZU_MAX_AGENTS supplied it, so the default stays silent.
+    if (max_agents_opt->count() > 0) {
+        spdlog::warn("--max-agents / YUZU_MAX_AGENTS is deprecated and has no effect "
+                     "(no agent cap is enforced, and there is no replacement); it will be "
+                     "removed in a future release. See docs/user-manual/upgrading.md.");
     }
     if (cfg.insecure_skip_client_verify && cfg.tls_enabled) {
         if (!yuzu::server::security::insecure_tls_env_authorized()) {
@@ -1527,9 +1779,18 @@ int main(int argc, char* argv[]) {
             cfg.ca_dir.empty() ? yuzu::server::auth::default_cert_dir() : cfg.ca_dir;
         auth_key_provider.emplace(key_dir);
         auth_secret_codec.emplace(*auth_key_provider);
-        auth_db = std::make_unique<yuzu::server::AuthDB>(*auth_pg_pool, *auth_secret_codec);
+        // The two host-CLI recovery one-shots open the store WITHOUT the MFA trigger refusal
+        // (#6079): an operator locked out because that check fails must still be able to clear
+        // a factor or arm the break-glass account. Every other mode, serving included, enforces
+        // it, and the serving ServerImpl builds its own stores with the default.
+        const bool recovery_oneshot = !mfa_reset_user.empty() || break_glass_arm;
+        auth_db = std::make_unique<yuzu::server::AuthDB>(
+            *auth_pg_pool, *auth_secret_codec, /*cleanup_interval_secs=*/60,
+            recovery_oneshot ? yuzu::server::MfaBindingCheck::kBypassForRecovery
+                             : yuzu::server::MfaBindingCheck::kEnforce);
         if (!auth_db->is_open()) {
-            spdlog::error("Failed to open the Postgres auth store (auth.users migration failed)");
+            spdlog::error("Failed to open the Postgres auth store (migration or MFA trigger check "
+                          "failed; see the preceding AuthDB log line)");
             return EXIT_FAILURE;
         }
         {
@@ -1793,11 +2054,12 @@ int main(int argc, char* argv[]) {
             return EXIT_FAILURE;
         }
         // Audit is MANDATORY for break-glass: the whole point of #1226 is to
-        // replace the manual-SQL path that left no evidence (SOC 2 CC6.6). So
-        // open + verify the audit store is WRITABLE *before* mutating MFA — if
-        // it isn't, refuse to proceed rather than silently clear a second factor
-        // with no record (H-1). This also gives the operator an actionable error
-        // instead of a buried warning during a stressful recovery.
+        // replace the manual-SQL path that left no evidence (SOC 2 CC6.6). The
+        // fail-closed gate is the INTENT row written below, before anything is
+        // mutated: if the audit store will not accept it, nothing is cleared. This
+        // open-and-verify step only avoids a pointless attempt and gives the
+        // operator an actionable error instead of a buried warning during a
+        // stressful recovery.
         // ADR-0040: AuditStore is Postgres-backed. Reuse the already-open,
         // validated break-glass PgPool (auth_pg_pool is non-null here — this
         // block is guarded by `if (!auth_db)` above, and auth_db only exists
@@ -1808,36 +2070,139 @@ int main(int argc, char* argv[]) {
             "record in change management).");
         if (!audit)
             return EXIT_FAILURE;
-        if (auto r = auth_db->mfa_disable(mfa_reset_user); !r) {
-            spdlog::error("--mfa-reset: failed to clear MFA for '{}'", mfa_reset_user);
-            return EXIT_FAILURE;
-        }
         // Attribute the break-glass to the KERNEL-AUTHORITATIVE OS identity, not
-        // getenv("USER") — the env var is inherited from the parent and trivially
+        // getenv("USER"): the env var is inherited from the parent and trivially
         // forgeable (USER=root ./yuzu-server --mfa-reset ...), which would let the
         // actor poison the very evidence this audit exists to provide (H-2).
         const std::string os_user = resolve_os_principal();
-        yuzu::server::AuditEvent ev;
-        ev.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
-                           std::chrono::system_clock::now().time_since_epoch())
-                           .count();
-        ev.principal = os_user;
-        ev.principal_role = "break-glass";
-        ev.action = "mfa.reset.breakglass";
-        ev.target_type = "User";
-        ev.target_id = mfa_reset_user;
-        ev.result = "success";
-        ev.detail = std::format("MFA enrollment cleared via --mfa-reset CLI (os_identity={})",
-                                os_user);
-        if (!audit->log(ev)) {
-            // The pre-check passed but the write failed (e.g. disk filled mid-op).
-            // MFA is already cleared; fail loudly and non-zero so automation and
-            // the operator know the evidence row is missing and must be recorded.
-            spdlog::error("--mfa-reset: MFA cleared for '{}' but the audit row failed to persist — "
-                          "record this reset manually in your change-management system NOW",
+        // Two rows per reset: an INTENT row ("attempted") written BEFORE the factor
+        // is touched, and an OUTCOME row written after. A kill or host loss between
+        // the clear and the outcome row then still leaves the intent row as evidence
+        // that a clear was requested (#6079 au-F1). Order the two by the audit `id`
+        // identity column; `timestamp` is whole seconds.
+        auto make_event = [&](std::string result, std::string detail) {
+            yuzu::server::AuditEvent ev;
+            ev.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+            ev.principal = os_user;
+            ev.principal_role = "break-glass";
+            ev.action = "mfa.reset.breakglass";
+            ev.target_type = "User";
+            ev.target_id = mfa_reset_user;
+            ev.result = std::move(result);
+            ev.detail = std::move(detail);
+            return ev;
+        };
+        // The recovery pointer every refusal below prints, byte for byte what the intent-row
+        // refusal has always printed (tests/shell/test_mfa_reset.sh and the runbook pin it). It
+        // is added as an extra stderr line AFTER each existing error line, never in place of one.
+        const auto print_fallback_pointer = [] {
+            std::cerr << "if you are locked out and cannot restore the audit store, see "
+                         "\"Fallback: direct SQL\" in the Auth Store Recovery Runbook "
+                         "(docs/ops-runbooks/auth-db-recovery.md)\n";
+        };
+        if (!audit->log(make_event("attempted", std::format("MFA clear requested via --mfa-reset "
+                                                            "CLI (os_identity={})",
+                                                            os_user)))) {
+            spdlog::error("--mfa-reset: the audit store did not accept the intent row for '{}'; "
+                          "MFA was NOT cleared. If you are locked out and cannot restore the "
+                          "audit store, see \"Fallback: direct SQL\" in the Auth Store Recovery "
+                          "Runbook (docs/ops-runbooks/auth-db-recovery.md)",
                           mfa_reset_user);
-            std::cerr << "error: MFA cleared but audit row failed to persist; record this reset "
-                         "manually\n";
+            std::cerr << "error: audit store did not accept the intent row; nothing was changed\n";
+            print_fallback_pointer();
+            return EXIT_FAILURE;
+        }
+        // #6079 PR 2c: the factor clear, the end of the account's durable sessions and the
+        // OUTCOME row now commit or abort TOGETHER in one MfaDisableOwner transaction, so there
+        // is no `partial` outcome (a clear whose sessions could not be ended used to leave the
+        // factor cleared and live sessions behind) and no window where the clear is durable but
+        // its row is not: a failure anywhere rolls back, and the factor stays as it was (the one
+        // exception is a connection lost at COMMIT, which commits all of it, so the error text
+        // still asks the operator to check the account before re-running). The `attempted` row
+        // above stays this function's job: it is written first and stops the reset if it cannot
+        // be stored.
+        //
+        // Opening the session store here applies the `session_store` v3 migrations the owner's
+        // session delete runs against (recovery one-shot: opens without the rebind-guard
+        // refusal, it only deletes rows). It must stay: the owner does not open the store.
+        const auto error_row = [&](std::string detail) {
+            // Best effort: the intent row already records that a clear was requested.
+            if (!audit->log(make_event("error", std::move(detail)))) {
+                spdlog::error("--mfa-reset: the outcome audit row for the failed clear of '{}' "
+                              "also failed to persist",
+                              mfa_reset_user);
+            }
+        };
+        yuzu::server::SessionStore sessions(*auth_pg_pool,
+                                            yuzu::server::MfaBindingCheck::kBypassForRecovery);
+        if (!sessions.is_open()) {
+            spdlog::error("--mfa-reset: the session store did not open; MFA for '{}' was NOT "
+                          "cleared",
+                          mfa_reset_user);
+            error_row(std::format("MFA clear refused; session store did not open, nothing "
+                                  "changed (os_identity={})",
+                                  os_user));
+            std::cerr << "error: session store unavailable; nothing was changed\n";
+            print_fallback_pointer();
+            return EXIT_FAILURE;
+        }
+        // `{sessions_ended}` is the owner's substitution token. The OS identity is part of the
+        // template, so a `{` or `}` in it must not be able to form one (the substitution runs
+        // over the whole template): neutralise both characters in the copy the template gets.
+        // The intent row above carries the raw identity (it is not a template), and so do the
+        // `error_row` rows: the neutralisation applies to the template copy only.
+        std::string template_identity = os_user;
+        std::replace(template_identity.begin(), template_identity.end(), '{', '_');
+        std::replace(template_identity.begin(), template_identity.end(), '}', '_');
+        yuzu::server::MfaDisableRequest clear;
+        clear.username = mfa_reset_user;
+        clear.expected_factor_gen = std::nullopt; // break-glass: no gate, clears whatever is there
+        clear.end_sessions_if_not_enrolled = true; // always end the sessions
+        clear.audit_template = make_event(
+            "success", "MFA enrollment cleared via --mfa-reset CLI (os_identity=" +
+                           template_identity + ", sessions_ended={sessions_ended})");
+        yuzu::server::MfaDisableOwner owner(*auth_pg_pool, audit.get());
+        const auto outcome = owner.commit(clear);
+        switch (outcome.result) {
+        case yuzu::server::MfaDisableResult::kOk:
+            break;
+        case yuzu::server::MfaDisableResult::kNotFound:
+            // The account was removed or deactivated after the existence check above.
+            spdlog::error("--mfa-reset: no active account '{}' at the clear; nothing was changed",
+                          mfa_reset_user);
+            error_row(std::format("MFA clear refused; no active account, nothing changed "
+                                  "(os_identity={})",
+                                  os_user));
+            std::cerr << "error: no active account '" << mfa_reset_user
+                      << "'; nothing was changed\n";
+            return EXIT_FAILURE;
+        case yuzu::server::MfaDisableResult::kAuditUnavailable:
+            // The audit store refused the outcome row, so the whole clear rolled back.
+            spdlog::error("--mfa-reset: the audit store did not accept the outcome row for '{}'; "
+                          "MFA was NOT cleared and no session was ended",
+                          mfa_reset_user);
+            error_row(std::format("MFA clear failed; audit store refused the outcome row, "
+                                  "nothing changed (os_identity={})",
+                                  os_user));
+            std::cerr << "error: audit store did not accept the outcome row; nothing was "
+                         "changed\n";
+            print_fallback_pointer();
+            return EXIT_FAILURE;
+        case yuzu::server::MfaDisableResult::kFactorChanged: // unreachable: no expected generation
+        case yuzu::server::MfaDisableResult::kStoreUnavailable:
+            // Rolled back. A lost COMMIT acknowledgement is the one case where the clear can
+            // have landed, so the operator is still told to check before re-running.
+            spdlog::error("--mfa-reset: failed to clear MFA for '{}'; nothing was changed unless "
+                          "the connection was lost at COMMIT",
+                          mfa_reset_user);
+            error_row(std::format("MFA clear failed; rolled back, re-run after checking status "
+                                  "(os_identity={})",
+                                  os_user));
+            std::cerr << "error: failed to clear MFA; nothing was changed (unless the connection "
+                         "was lost at commit): check the account's status and re-run\n";
+            print_fallback_pointer();
             return EXIT_FAILURE;
         }
         spdlog::info("Break-glass: MFA cleared for '{}'. The user can now sign in with their "
@@ -1927,7 +2292,7 @@ int main(int argc, char* argv[]) {
         ev.target_id = cfg.break_glass_user;
         ev.result = "success";
         ev.detail = std::format("break-glass armed until {} ({}s window) via --break-glass-arm "
-                                "CLI (os_identity={})",
+                                "CLI (os_identity={}); any MFA failure lock on the account was reset",
                                 armed->armed_until, cfg.break_glass_window_secs, os_user);
         if (!audit->log(ev)) {
             // COMPENSATING UN-ARM (review #1735 HIGH-2): the mandatory evidence
@@ -2026,7 +2391,13 @@ int main(int argc, char* argv[]) {
         // regardless of which entry point minted it.
         {
             constexpr std::size_t kMaxListed = 20;
-            std::string detail = "by=" + created_by + " max_uses=" + std::to_string(gen_max_uses) +
+            // `by=` and `label=` carry operator text: audit_token() keeps either from
+            // adding a key or a line to the detail (space, `=`, `,` and control bytes
+            // become `_`). The principal column keeps the raw value.
+            std::string detail = "by=" + yuzu::server::audit_token(created_by) +
+                                 " max_uses=" + std::to_string(gen_max_uses) +
+                                 " ttl_s=" + std::to_string(ttl.count()) +
+                                 " label=" + yuzu::server::audit_token(gen_label) +
                                  " count=" + std::to_string(token_ids.size());
             if (!token_ids.empty()) {
                 detail += " ids=";
@@ -2120,7 +2491,9 @@ int main(int argc, char* argv[]) {
         }
         // Name the active SSO path(s) so this CC6.3 evidence line is accurate
         // under an OIDC-only, SAML-only, or dual deployment (the boot guard above
-        // has already proven at least one is present).
+        // has already proven at least one is CONFIGURED; whether wiring then left
+        // it usable is re-checked in ServerImpl (#4160), which refuses to start
+        // if none is).
         std::string sso_providers;
         if (yuzu::server::oidc_config_complete(cfg))
             sso_providers = "OIDC";
@@ -2129,7 +2502,7 @@ int main(int argc, char* argv[]) {
             sso_providers += sso_providers.empty() ? "SAML" : " + SAML";
 #endif
         spdlog::warn("Hardened auth mode ACTIVE (--auth-mode=sso-only): local-password login is "
-                     "DISABLED fleet-wide; only SSO ({}) can mint a session.{}",
+                     "DISABLED fleet-wide; only SSO (configured: {}) can mint a session.{}",
                      sso_providers,
                      cfg.break_glass_user.empty()
                          ? std::string(" No break-glass account is configured.")

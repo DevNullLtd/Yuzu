@@ -236,6 +236,7 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
     // doc-scrape exists for yuzu.spark_* since metrics.md contains no yuzu.-prefixed
     // spark wire-key literal for a scrape to match (only the yuzu.spark_* family
     // glob; prose mentions like spark_running are unprefixed).
+    emit_guardian_spark_fix_tags(emitted, std::optional{GuardianSparkFixStats{}});
     emit_guardian_health_heartbeat_tags(
         emitted, GuardianHealthStats{
                      .unhealthy_suppressed = 1, .unhealthy_refreshed = 1, .priority_demoted = 1});
@@ -262,7 +263,16 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
                                      .detach_claim_failures = 1,
                                      .detach_post_commit_failures = 1,
                                      .claims_dropped_at_stop = 1,
-                                     .ack_maint_exceptions = 1});
+                                     .ack_maint_exceptions = 1,
+                                     .fix_writes_stalled = 1,
+                                     // #7658: the two routine Spark-path volume tags.
+                                     .rules_skipped = 1,
+                                     .rules_rebuilt_unhealthy = 1});
+    // #7658: metrics.md names the three Spark runtime catch-counter tags; they have their own
+    // struct + emitter (present including 0 only while the Spark path is live).
+    yuzu::agent::emit_guardian_spark_fault_tags(emitted,
+                                                std::optional<yuzu::agent::GuardianSparkFaultStats>{
+                                                    yuzu::agent::GuardianSparkFaultStats{}});
     emit_guardian_backend_heartbeat_tag(emitted, /*prefer_spark=*/true,
                                         GuardianEngine::SparkAvailability::SparkFailed);
     // rung 9c PR-3: union in the arm-ledger + io-ceiling emitters too - both are
@@ -275,6 +285,13 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
     // #4045: yuzu.guardian_baseline_persist_failures, so a metrics.md mention of it is checked
     // against its emitter instead of tripping this scrape with no way to satisfy it.
     emit_guardian_baseline_persist_heartbeat_tags(emitted, 1);
+    // #5605: the current-backlog tag and the boot-scan tag (non-zero, so the sparse one emits).
+    emit_guardian_baseline_unpersisted_heartbeat_tag(emitted, std::optional<std::uint64_t>{1});
+    emit_guardian_baseline_rebaselined_heartbeat_tag(emitted, 1);
+    // #8019: the malformed-at-boot tag (non-zero, so the sparse emitter writes it).
+    emit_guardian_baseline_malformed_heartbeat_tag(emitted, 1);
+    // #5718: the unreadable-at-boot tag (non-zero, so the sparse emitter writes it).
+    emit_guardian_baseline_unreadable_heartbeat_tag(emitted, 1);
     // Governance fix (Gate 8, doc-scrape false-negative): yuzu.guardian_generation is a
     // real, always-emitted heartbeat tag - a metrics.md doc edit mentioning it by name (the
     // arm-gauge alerting-hazard note) trips this scrape unless an emitter call covers it.

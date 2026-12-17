@@ -3,9 +3,16 @@
 
 #include "hardware_list_model.hpp"
 
+#include "device_ci_section_digest.hpp" // the one digest function the store also writes with
+#include "device_ci_kinds.hpp" // the section registry: kind order and declared columns (constexpr only)
+#include "tag_store.hpp" // TagStore::validate_key - the .cpp only; the header stays store-free (#6558)
+
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
+#include <chrono>
+#include <cstdint>
 #include <limits>
 #include <unordered_set>
 #include <utility>
@@ -23,6 +30,11 @@ std::string to_lower_ascii(std::string_view s) {
 }
 
 bool is_blank_sentinel(const std::string& s) { return s.empty() || s == "unknown"; }
+
+/// The blank sentinel PLUS the agent's literal `-` ("no value"): the v2 identifier scalars
+/// (chassis, board, machine id) and list-row cells can carry it, and it must read as "not
+/// reported" (JSON null, never a search term), exactly as the older fields' empty/`unknown` do.
+bool is_ci_placeholder(const std::string& s) { return is_blank_sentinel(s) || s == "-"; }
 
 // Local OS-token -> display-label mapping (this pure model must not pull in a UI
 // translation unit just for it).
@@ -110,6 +122,12 @@ std::string hw_search_haystack(const InventoryDeviceRow& row) {
     add(row.ci_os_build);
     add(row.ci_domain);
     add(row.ci_arch);
+    // v2 identifiers (H.7). These can hold the agent's `-` "nothing here" placeholder (an agent
+    // that predates the v2 writer, or a plugin that has no value), which must never be a search
+    // term: `q=-` would otherwise match every such device.
+    for (const std::string* part : {&row.ci_chassis_asset_tag, &row.ci_chassis_serial, &row.ci_board_serial})
+        if (!is_ci_placeholder(*part))
+            add(*part);
     add(row.agent_version);
     add(row.arch);
     for (const auto& ip : row.ips) add(ip);
@@ -170,6 +188,21 @@ bool status_token_matches(const InventoryDeviceRow& row, std::string_view status
 /// `nlohmann::json` null for a blank/"unknown" sentinel string field, else the value.
 nlohmann::json ci_json(const std::string& s) {
     if (is_blank_sentinel(s))
+        return nullptr;
+    return s;
+}
+
+/// As `ci_json`, for the v2 scalars: the `-` placeholder is also "not reported".
+nlohmann::json ci_json_ph(const std::string& s) {
+    if (is_ci_placeholder(s))
+        return nullptr;
+    return s;
+}
+
+/// One list-row cell: empty or `-` is null. `unknown` is kept - for a row it is a value the
+/// device reported (a DIMM type), not a missing one.
+nlohmann::json ci_cell_json(const std::string& s) {
+    if (s.empty() || s == "-")
         return nullptr;
     return s;
 }
@@ -249,6 +282,132 @@ std::optional<HardwareListQuery> normalise_hardware_query(HardwareListQuery raw)
     return q;
 }
 
+namespace {
+
+constexpr std::size_t kHwArgTextMax = 256; // q / tag, matching the MCP input schema maxLength
+
+// A string-typed argument: absent leaves `out` untouched; a non-string, or one over `max_len`
+// bytes, is a refusal.
+bool take_string_arg(const nlohmann::json& args, const char* key, std::size_t max_len,
+                     std::string& out, std::string* why) {
+    const auto it = args.find(key);
+    if (it == args.end())
+        return true;
+    if (!it->is_string() || it->get_ref<const std::string&>().size() > max_len) {
+        if (why)
+            *why = std::string(key) + " must be a string of at most " + std::to_string(max_len) + " bytes";
+        return false;
+    }
+    out = it->get<std::string>();
+    return true;
+}
+
+// An enum-typed argument: absent leaves `out` untouched; anything but exactly one of `allowed`
+// (case-sensitive: the schema enum is lowercase) is a refusal.
+template <std::size_t N>
+bool take_enum_arg(const nlohmann::json& args, const char* key,
+                   const std::array<std::string_view, N>& allowed, std::string& out, std::string* why) {
+    const auto it = args.find(key);
+    if (it == args.end())
+        return true;
+    if (it->is_string()) {
+        const auto& v = it->get_ref<const std::string&>();
+        if (std::find(allowed.begin(), allowed.end(), std::string_view(v)) != allowed.end()) {
+            out = v;
+            return true;
+        }
+    }
+    if (why)
+        *why = std::string(key) + " is not one of the documented values";
+    return false;
+}
+
+// An integer-typed argument bounded to [lo, hi]. JSON integers only: "50", 50.0, true and null
+// are refusals, as is anything outside the bounds (never clamped).
+bool take_int_arg(const nlohmann::json& args, const char* key, std::uint64_t lo, std::uint64_t hi,
+                  std::size_t& out, std::string* why) {
+    const auto it = args.find(key);
+    if (it == args.end())
+        return true;
+    bool ok = it->is_number_integer();
+    std::uint64_t v = 0;
+    if (ok) {
+        if (it->is_number_unsigned()) {
+            v = it->get<std::uint64_t>();
+        } else {
+            const auto signed_v = it->get<std::int64_t>();
+            ok = signed_v >= 0;
+            if (ok)
+                v = static_cast<std::uint64_t>(signed_v);
+        }
+    }
+    if (!ok || v < lo || v > hi) {
+        if (why)
+            *why = std::string(key) + " must be an integer from " + std::to_string(lo) + " to " +
+                   std::to_string(hi);
+        return false;
+    }
+    out = static_cast<std::size_t>(v);
+    return true;
+}
+
+} // namespace
+
+std::optional<HardwareListQuery> hardware_query_from_args(const nlohmann::json& args, std::string* why) {
+    if (!args.is_object()) {
+        if (why)
+            *why = "arguments must be an object";
+        return std::nullopt;
+    }
+    HardwareListQuery q;
+    constexpr std::array<std::string_view, 4> kOs{"all", "windows", "linux", "macos"};
+    constexpr std::array<std::string_view, 3> kStatus{"all", "online", "offline"};
+    constexpr std::array<std::string_view, 12> kSort{"name",  "os",        "status", "last_seen",
+                                                     "manufacturer", "model", "serial", "cpu",
+                                                     "ram",   "os_version", "version", "ip"};
+    constexpr std::array<std::string_view, 2> kDir{"asc", "desc"};
+    std::string dir = "asc";
+    if (!take_string_arg(args, "q", kHwArgTextMax, q.q, why) ||
+        !take_enum_arg(args, "os", kOs, q.os, why) ||
+        !take_enum_arg(args, "status", kStatus, q.status, why) ||
+        !take_enum_arg(args, "sort", kSort, q.sort, why) ||
+        !take_enum_arg(args, "dir", kDir, dir, why) ||
+        !take_string_arg(args, "tag", kHwArgTextMax, q.tag, why) ||
+        !take_int_arg(args, "offset", 0, std::numeric_limits<std::int64_t>::max(), q.offset, why) ||
+        !take_int_arg(args, "limit", 1, 200, q.limit, why))
+        return std::nullopt;
+    q.desc = dir == "desc";
+    return q;
+}
+
+std::pair<std::vector<InventoryDeviceRow>, std::size_t>
+scoped_roster(const InventoryDevicesResult& all, const authz::VisibleSet& scope) {
+    std::vector<InventoryDeviceRow> out;
+    std::size_t dropped = 0;
+    out.reserve(all.rows.size());
+    for (const auto& row : all.rows) {
+        if (!authz::in_scope(scope, row.agent_id)) { ++dropped; continue; }
+        out.push_back(row);
+    }
+    return {std::move(out), dropped};
+}
+
+HardwareCiRead classify_hardware_ci_read(const HardwareCiDetail& detail) {
+    const bool truly_absent = !detail.identity &&
+                              (!detail.ci.has_value() ? false : !detail.ci->has_value()) &&
+                              (!detail.software || detail.software->empty()) &&
+                              (!detail.tags || detail.tags->empty());
+    if (truly_absent && detail.identity_degraded)
+        return HardwareCiRead::RosterUnreadable; // a failed roster read is never a 404 (#5531)
+    if (truly_absent)
+        return HardwareCiRead::NotFound;
+    // Fourth arm, after NotFound by design (see the header: a failed sections read implies the
+    // record read returned a record, so it is never "nothing known").
+    if (hardware_ci_sections_unreadable(detail))
+        return HardwareCiRead::SectionsUnreadable;
+    return HardwareCiRead::Found;
+}
+
 std::vector<std::string> hw_search_tokens(std::string_view q) {
     std::vector<std::string> tokens;
     std::string cur;
@@ -286,9 +445,66 @@ bool hw_row_matches(const InventoryDeviceRow& row, const std::vector<std::string
     return true;
 }
 
+std::optional<double> median_ram_gb(const std::vector<InventoryDeviceRow>& rows,
+                                    std::size_t* count) {
+    std::vector<double> gb;
+    for (const auto& r : rows) {
+        const std::string& s = r.ci_ram_bytes;
+        if (is_blank_sentinel(s) || s.size() > 18 ||
+            !std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+            continue;
+        const double bytes = std::stod(s);
+        if (bytes > 0)
+            gb.push_back(bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+    if (count)
+        *count = gb.size();
+    if (gb.empty())
+        return std::nullopt;
+    std::sort(gb.begin(), gb.end());
+    const std::size_t mid = gb.size() / 2;
+    return gb.size() % 2 ? gb[mid] : (gb[mid - 1] + gb[mid]) / 2.0;
+}
+
+std::vector<std::pair<std::string, std::size_t>>
+count_by_manufacturer(const std::vector<InventoryDeviceRow>& rows, std::size_t top_n) {
+    std::vector<std::pair<std::string, std::size_t>> counts; // folded key -> count; first spelling kept
+    std::vector<std::string> keys;
+    for (const auto& r : rows) {
+        std::string m = r.ci_manufacturer;
+        const auto b = m.find_first_not_of(" \t");
+        if (b == std::string::npos)
+            continue;
+        m = m.substr(b, m.find_last_not_of(" \t") - b + 1);
+        if (is_blank_sentinel(m))
+            continue;
+        const std::string key = to_lower_ascii(m);
+        const auto it = std::find(keys.begin(), keys.end(), key);
+        if (it == keys.end()) {
+            keys.push_back(key);
+            counts.emplace_back(m, 1);
+        } else {
+            ++counts[static_cast<std::size_t>(it - keys.begin())].second;
+        }
+    }
+    std::stable_sort(counts.begin(), counts.end(), [](const auto& a, const auto& b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+    });
+    if (counts.size() > top_n) {
+        std::size_t other = 0;
+        for (std::size_t i = top_n; i < counts.size(); ++i)
+            other += counts[i].second;
+        counts.resize(top_n);
+        counts.emplace_back("Other", other);
+    }
+    return counts;
+}
+
 HardwareKpis hardware_kpis(const std::vector<InventoryDeviceRow>& roster) {
     HardwareKpis k;
     k.total = roster.size();
+    k.median_ram_gb = median_ram_gb(roster, &k.ram_devices);
+    k.by_manufacturer = count_by_manufacturer(roster);
     for (const auto& row : roster) {
         if (row.online)
             ++k.online;
@@ -488,6 +704,10 @@ nlohmann::json hardware_list_json(const HardwareListPage& page, bool ci_degraded
         {"devices_omitted", devices_omitted},
         {"ci_degraded", ci_degraded},
         {"tags_degraded", tags_degraded},
+        // #5712: a typed partial. `total_matching`, `kpis.*` and the pagination total are then LOWER
+        // BOUNDS and a search/filter miss is not proof of absence (use the CI record to confirm one).
+        {"roster_truncated", page.roster_truncated},
+        {"roster_cap", kOfflineRosterRowCap},
         {"kpis",
          {{"total", page.kpis.total},
           {"online", page.kpis.online},
@@ -509,6 +729,101 @@ nlohmann::json hardware_list_json(const HardwareListPage& page, bool ci_degraded
 bool agent_supports_sync_now(std::string_view agent_version) noexcept {
     const auto parts = parse_semver3(agent_version);
     return parts && *parts >= kSyncNowMinAgentVersion; // lexicographic on {major, minor, patch}
+}
+
+nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci) {
+    return nlohmann::json{
+        {"manufacturer", ci_json(ci.manufacturer)}, {"model", ci_json(ci.model)},
+        {"serial", ci_json(ci.serial)},             {"system_uuid", ci_json(ci.system_uuid)},
+        {"domain", ci_json(ci.domain)},             {"ou", ci_json(ci.ou)},
+        {"bios_vendor", ci_json(ci.bios_vendor)},   {"bios_version", ci_json(ci.bios_version)},
+        {"bios_date", ci_json(ci.bios_date)},       {"cpu_model", ci_json(ci.cpu_model)},
+        {"cpu_cores", ci_json_int(ci.cpu_cores)},   {"cpu_threads", ci_json_int(ci.cpu_threads)},
+        {"ram_bytes", ci_json_int(ci.ram_bytes)},   {"disks_summary", ci_json(ci.disks_summary)},
+        {"primary_mac", ci_json(ci.primary_mac)},   {"macs_summary", ci_json(ci.macs_summary)},
+        {"nic_count", ci_json_int(ci.nic_count)},   {"os_name", ci_json(ci.os_name)},
+        {"os_version", ci_json(ci.os_version)},     {"os_build", ci_json(ci.os_build)},
+        {"arch", ci_json(ci.arch)},                 {"first_seen", ci.first_seen},
+        {"last_seen", ci.last_seen},
+        // v2 identity scalars (H.7). Null on a v1 record and on a section the agent could not read.
+        {"chassis_type", ci_json_ph(ci.chassis_type)},
+        {"chassis_serial", ci_json_ph(ci.chassis_serial)},
+        {"chassis_asset_tag", ci_json_ph(ci.chassis_asset_tag)},
+        {"chassis_source", ci_json_ph(ci.chassis_source)},
+        {"board_vendor", ci_json_ph(ci.board_vendor)},
+        {"board_product", ci_json_ph(ci.board_product)},
+        {"board_serial", ci_json_ph(ci.board_serial)},
+        {"board_source", ci_json_ph(ci.board_source)},
+        {"machine_id_hash", ci_json_ph(ci.machine_id_hash)},
+        {"machine_id_algorithm", ci_json_ph(ci.machine_id_algorithm)},
+        {"machine_id_source", ci_json_ph(ci.machine_id_source)},
+    };
+}
+
+std::vector<std::string_view> ci_columns(const DeviceCiSectionDef& def) {
+    std::vector<std::string_view> out;
+    std::string_view cols = def.columns;
+    while (!cols.empty()) {
+        const auto comma = cols.find(',');
+        out.push_back(cols.substr(0, comma));
+        if (comma == std::string_view::npos)
+            break;
+        cols.remove_prefix(comma + 1);
+    }
+    return out;
+}
+
+/// `ci.sections`: one entry per section the device reported, in registry order. `complete` is true
+/// only for level `ok` after the row-count and content-digest checks (`verify_section_content`).
+/// Rows are served only for `ok` and `constrained` (a constrained section is a bounded or partial
+/// projection, so its `complete:false` is the whole point), and never for a section whose
+/// server-side integrity check failed (row-count or content-digest mismatch, #7165). Every other
+/// level - `unavailable`, `permission_denied`, or a level this server does not know - renders its
+/// reason and no rows, even if rows were somehow stored. The whole decision is
+/// `section_serves_rows`.
+ServedCiSections served_ci_sections(const DeviceCiRecord& ci, const std::vector<DeviceCiSection>& sections,
+                                    DigestFn digest) {
+    ServedCiSections out;
+    for (std::size_t i = 0; i < kDeviceCiSectionCount; ++i) {
+        const DeviceCiSectionDef& def = kDeviceCiSections[i];
+        const auto it = std::ranges::find(sections, std::string_view(def.section), &DeviceCiSection::kind);
+        if (it == sections.end())
+            continue; // not reported by this blob: absent from the array, never a fabricated empty section
+        nlohmann::json source = nullptr;
+        if (std::string_view(def.section) == "chassis")
+            source = ci_json_ph(ci.chassis_source);
+        else if (std::string_view(def.section) == "baseboard")
+            source = ci_json_ph(ci.board_source);
+        else if (std::string_view(def.section) == "machine_id")
+            source = ci_json_ph(ci.machine_id_source);
+        // The served level/reason: the stored status reconciled with the rows actually read
+        // (count, then content digest). The verdict only ever lowers ok to constrained; the rows of
+        // a section whose count or digest failed are then withheld below (#7165), decided from the
+        // verdict's fault, never from the token text.
+        const SectionVerdict verdict = served_section_verdict(*it, digest);
+        nlohmann::json rows = nlohmann::json::array();
+        if (section_serves_rows(def.table != nullptr, it->level, verdict.fault)) {
+            const auto cols = ci_columns(def);
+            for (const auto& r : it->rows) {
+                nlohmann::json row = nlohmann::json::object();
+                for (std::size_t c = 0; c < cols.size(); ++c)
+                    row[std::string(cols[c])] = c < r.size() ? ci_cell_json(r[c]) : nlohmann::json(nullptr);
+                rows.push_back(std::move(row));
+            }
+        }
+        out.json.push_back({{"kind", def.section},
+                            {"status", verdict.level.empty() ? nlohmann::json(nullptr) : nlohmann::json(verdict.level)},
+                            {"reason", ci_json_ph(verdict.reason)},
+                            {"source", std::move(source)},
+                            {"complete", verdict.level == "ok"},
+                            {"rows", std::move(rows)}});
+        out.faults.push_back(verdict.fault);
+    }
+    return out;
+}
+
+nlohmann::json hardware_ci_sections_json(const DeviceCiRecord& ci, const std::vector<DeviceCiSection>& sections) {
+    return served_ci_sections(ci, sections).json;
 }
 
 nlohmann::json hardware_ci_json(const HardwareCiDetail& detail, std::int64_t /*now_secs*/) {
@@ -538,22 +853,26 @@ nlohmann::json hardware_ci_json(const HardwareCiDetail& detail, std::int64_t /*n
         out["ci_state"] = "absent";
     } else {
         const DeviceCiRecord& ci = **detail.ci;
-        out["ci"] = {
-            {"manufacturer", ci_json(ci.manufacturer)}, {"model", ci_json(ci.model)},
-            {"serial", ci_json(ci.serial)},             {"system_uuid", ci_json(ci.system_uuid)},
-            {"domain", ci_json(ci.domain)},             {"ou", ci_json(ci.ou)},
-            {"bios_vendor", ci_json(ci.bios_vendor)},   {"bios_version", ci_json(ci.bios_version)},
-            {"bios_date", ci_json(ci.bios_date)},       {"cpu_model", ci_json(ci.cpu_model)},
-            {"cpu_cores", ci_json_int(ci.cpu_cores)},   {"cpu_threads", ci_json_int(ci.cpu_threads)},
-            {"ram_bytes", ci_json_int(ci.ram_bytes)},   {"disks_summary", ci_json(ci.disks_summary)},
-            {"primary_mac", ci_json(ci.primary_mac)},   {"macs_summary", ci_json(ci.macs_summary)},
-            {"nic_count", ci_json_int(ci.nic_count)},   {"os_name", ci_json(ci.os_name)},
-            {"os_version", ci_json(ci.os_version)},     {"os_build", ci_json(ci.os_build)},
-            {"arch", ci_json(ci.arch)},                 {"first_seen", ci.first_seen},
-            {"last_seen", ci.last_seen},
-        };
+        out["ci"] = hardware_ci_scalars_json(ci);
+        // [] = read and nothing stored. A failed sections read never reaches this serializer:
+        // both surfaces answer their retryable error first (`SectionsUnreadable`), and the
+        // two record-serving surfaces always read the sections, so ci.sections null (a failed
+        // or a not-read state) is not emitted by REST or MCP today; the null arms only keep
+        // the serializer total.
+        out["ci"]["sections"] = detail.ci_sections && *detail.ci_sections
+                                    ? hardware_ci_sections_json(ci, **detail.ci_sections)
+                                    : nlohmann::json(nullptr);
         out["ci_state"] = "found";
     }
+
+    // "degraded": the sections read failed, was never made (`ci_sections` is nullopt: the caller
+    // asked for `CiRead::RecordOnly`), or `ci` itself could not be read. Never "absent" for a
+    // not-read detail: "absent" claims the sections were read and none stored (#7162).
+    // "absent": read, nothing stored (a v1 agent or no record) - NOT "the device has none".
+    out["sections_state"] = !detail.ci.has_value() || !detail.ci_sections || !*detail.ci_sections
+                                ? "degraded"
+                            : (*detail.ci_sections)->empty() ? "absent"
+                                                             : "found";
 
     if (!detail.software) {
         out["software"] = nullptr;
@@ -583,8 +902,10 @@ nlohmann::json hardware_ci_json(const HardwareCiDetail& detail, std::int64_t /*n
 }
 
 bool apply_roster_read(InventoryDevicesResult& result, const OfflineRosterRead& eps) {
-    if (eps)
+    if (eps) {
+        result.roster_truncated = eps->truncated; // a partial is served and flagged, never refused
         return true;
+    }
     result.roster_degraded = true; // unread, not empty
     result.ci_degraded = true;
     result.tags_degraded = true;
@@ -608,28 +929,34 @@ void apply_tag_read(InventoryDevicesResult& result,
             r.tags.assign(it->second.begin(), it->second.end());
 }
 
+bool roster_row_online(const OfflineEndpoint& e, const std::unordered_set<std::string>& local_ids) {
+    return e.live || local_ids.count(e.agent_id) > 0;
+}
+
 std::expected<std::optional<InventoryDeviceRow>, PresenceReadError>
-offline_identity_row(const OfflineRosterRead& eps, std::string_view agent_id, std::int64_t now_ms,
+offline_identity_row(const OfflineEndpointRead& ep, std::int64_t now_ms,
                      std::string (*human_age)(std::int64_t)) {
-    if (!eps)
-        return std::unexpected(eps.error());
-    for (const auto& e : *eps) {
-        if (e.agent_id != agent_id)
-            continue;
-        InventoryDeviceRow r;
-        r.agent_id = e.agent_id;
-        r.hostname = e.hostname;
-        r.os = e.os;
-        r.agent_version = e.agent_version;
-        r.arch = e.arch;
-        r.online = false;
-        const std::int64_t age_ms = now_ms - e.last_heartbeat_ms;
-        r.stale = age_ms > kHardwareStaleAfterMs;
-        r.last_seen = human_age(age_ms);
-        r.last_seen_ms = e.last_heartbeat_ms;
-        return std::optional<InventoryDeviceRow>{std::move(r)};
-    }
-    return std::optional<InventoryDeviceRow>{};
+    if (!ep)
+        return std::unexpected(ep.error());
+    if (!*ep)
+        return std::optional<InventoryDeviceRow>{}; // confirmed absence from the window
+    const OfflineEndpoint& e = **ep;
+    InventoryDeviceRow r;
+    r.agent_id = e.agent_id;
+    r.hostname = e.hostname;
+    r.os = e.os;
+    r.agent_version = e.agent_version;
+    r.arch = e.arch;
+    // #7551: `live` is the database's answer (a non-blank session whose last_seen_at is inside the
+    // presence TTL), so a device connected to ANOTHER replica reads online here instead of being
+    // hard-coded offline. It is only set when the point read was given a TTL; a read without one
+    // leaves it false, which this maps to offline exactly as before.
+    r.online = e.live;
+    const std::int64_t age_ms = now_ms - e.last_heartbeat_ms;
+    r.stale = age_ms > kHardwareStaleAfterMs; // the same test the list applies
+    r.last_seen = r.online ? std::string("now") : human_age(age_ms);
+    r.last_seen_ms = r.online ? now_ms : e.last_heartbeat_ms;
+    return std::optional<InventoryDeviceRow>{std::move(r)};
 }
 
 void apply_identity_read(HardwareCiDetail& detail,
@@ -638,6 +965,130 @@ void apply_identity_read(HardwareCiDetail& detail,
         detail.identity = std::move(*ident);
     else
         detail.identity_degraded = true;
+}
+
+void apply_ci_with_sections_read(HardwareCiDetail& detail,
+                                 std::expected<DeviceCiWithSections, CiReadError> read) {
+    if (!read) {
+        // The record read itself failed: `ci` is the error, and no sections read was made.
+        detail.ci = std::unexpected(read.error());
+        detail.ci_sections.reset(); // NOT READ
+        return;
+    }
+    detail.ci = std::move(read->record);
+    if (read->sections_failed) {
+        // The record answered but its sections did not: keep the error (never flatten it to an
+        // empty list), so the REST route 503s and the MCP twin answers the same retryable error.
+        detail.ci_sections = std::unexpected(CiReadError::kDegraded);
+        return;
+    }
+    detail.ci_sections = std::vector<DeviceCiSection>{};
+    // Only a v2 record carries sections; a v1 record (or no record) leaves the empty list.
+    if (*detail.ci && (*detail.ci)->blob_version >= 2) {
+        detail.ci_sections = std::move((*detail.ci)->sections);
+        (*detail.ci)->sections.clear(); // moved-from: the sections live in `ci_sections` alone
+    }
+}
+
+namespace {
+
+/// True iff the section carries a persisted count, serves rows, and the rows read disagree with it.
+bool row_count_disagrees(const DeviceCiSection& section) {
+    if (!section.row_count.has_value())
+        return false; // not verifiable
+    if (section.level != "ok" && section.level != "constrained")
+        return false; // no rows by contract: nothing to reconcile
+    return static_cast<long long>(section.rows.size()) != static_cast<long long>(*section.row_count);
+}
+
+/// ok -> constrained (constrained stays) and `token` appended after any existing reason, once.
+void downgrade_with(SectionVerdict& v, std::string_view token) {
+    v.level = "constrained";
+    if (v.reason.find(token) == std::string::npos) {
+        if (!v.reason.empty())
+            v.reason += ';';
+        v.reason += token;
+    }
+}
+
+} // namespace
+
+SectionVerdict verify_section_row_count(const DeviceCiSection& section) {
+    SectionVerdict v{section.level, section.reason};
+    if (row_count_disagrees(section)) {
+        downgrade_with(v, kSectionRowCountMismatchReason);
+        v.fault = SectionFault::RowCount;
+    }
+    return v;
+}
+
+std::string_view section_fault_token(SectionFault fault) noexcept {
+    switch (fault) {
+    case SectionFault::RowCount:
+        return kSectionRowCountMismatchReason;
+    case SectionFault::Content:
+        return kSectionContentDigestMismatchReason;
+    case SectionFault::Unverifiable:
+        return kSectionContentDigestUnverifiableReason;
+    case SectionFault::None:
+        break;
+    }
+    return {};
+}
+
+std::string_view section_fault_label(SectionFault fault) noexcept {
+    switch (fault) {
+    case SectionFault::RowCount:
+        return "row_count_mismatch";
+    case SectionFault::Content:
+        return "content_digest_mismatch";
+    case SectionFault::Unverifiable:
+        return "digest_unverifiable";
+    case SectionFault::None:
+        break;
+    }
+    return {};
+}
+
+SectionVerdict verify_section_content(const DeviceCiSection& section) {
+    return verify_section_content(section, &sha256_hex);
+}
+
+SectionVerdict verify_section_content(const DeviceCiSection& section, DigestFn digest) {
+    if (digest == nullptr)
+        digest = &sha256_hex;
+    SectionVerdict v = verify_section_row_count(section);
+    if (row_count_disagrees(section))
+        return v; // the count already reports the loss; a lost row always changes the digest too
+    if (!section.content_digest.has_value())
+        return v; // not compared: served as the count rule left it
+    if (classify_stored_digest(*section.content_digest) == StoredDigestForm::kOtherLayout)
+        return v; // a well-formed digest of another layout version: unchecked. Anything else that
+                  // is not the current form falls through to the comparison and mismatches.
+    if (section.level != "ok" && section.level != "constrained")
+        return v; // no rows by contract: nothing to hash
+    const auto idx = device_ci_section_index(section.kind);
+    if (!idx || kDeviceCiSections[*idx].table == nullptr)
+        return v; // not a table-backed registered kind: no digest to compare
+    const auto computed = section_content_digest(kDeviceCiSections[*idx], section.rows, digest);
+    if (computed.has_value() && *computed == *section.content_digest)
+        return v;
+    if (!computed.has_value()) {
+        // The provider failed: a fault of this server, not of the rows (owner ruling 2026-11-09).
+        downgrade_with(v, kSectionContentDigestUnverifiableReason);
+        v.fault = SectionFault::Unverifiable;
+        return v;
+    }
+    downgrade_with(v, kSectionContentDigestMismatchReason);
+    v.fault = SectionFault::Content;
+    return v;
+}
+
+SectionVerdict served_section_verdict(const DeviceCiSection& section, DigestFn digest) {
+    const auto idx = device_ci_section_index(section.kind);
+    if (!idx || kDeviceCiSections[*idx].table == nullptr)
+        return SectionVerdict{section.level, section.reason}; // never compared: served as stored
+    return verify_section_content(section, digest);
 }
 
 } // namespace yuzu::server

@@ -116,10 +116,10 @@ TEST_CASE("pkg_inventory: tokens are wellformed and the fixed ones match the wir
     CHECK_FALSE(is_wellformed_token("linux:a::b"));
     CHECK_FALSE(is_wellformed_token("linux:Upper"));
     CHECK(pi::kTokenLinuxPackagesOwned == "linux:owned_by_installed_apps");
-    CHECK(pi::kTokenLinuxPlanned == "linux:planned");
+    CHECK(pi::kTokenMacosStoreOwned == "macos:owned_by_installed_apps");
     CHECK(pi::kTokenWindowsPlanned == "windows:planned");
     CHECK(is_wellformed_token(pi::kTokenLinuxPackagesOwned));
-    CHECK(is_wellformed_token(pi::kTokenLinuxPlanned));
+    CHECK(is_wellformed_token(pi::kTokenMacosStoreOwned));
     CHECK(is_wellformed_token(pi::kTokenWindowsPlanned));
     CHECK(pi::make_token("linux", "apt_sources_d", "entry_cap") == "linux:apt_sources_d:entry_cap");
     CHECK(is_wellformed_token(pi::make_token("macos", "homebrew_taps", "io_error")));
@@ -142,21 +142,22 @@ TEST_CASE("pkg_inventory: status row is supported+dash when nothing failed, cons
     // (emit_result) and is proven end to end by the seam cases in
     // test_pkg_inventory_macos_parsers.cpp; this pins the formatter and the
     // accumulator's exact-string dedupe + comma join.
-    CHECK(pi::format_status_row("managers", pi::StatusLevel::supported, "") ==
+    CHECK(yuzu::shared::format_status_row("managers", yuzu::shared::StatusLevel::supported, "") ==
           "status|managers|supported|-");
 
     yuzu::shared::ConstraintAccumulator bad;
     bad.add_failure("macos:homebrew_cellar:permission_denied");
     bad.add_failure("macos:homebrew_cellar:permission_denied"); // exact-string dedupe
     bad.add_failure("macos:homebrew_taps:entry_cap");
-    CHECK(pi::format_status_row("packages", pi::StatusLevel::constrained, bad.reason()) ==
+    CHECK(yuzu::shared::format_status_row("packages", yuzu::shared::StatusLevel::constrained,
+                                          bad.reason()) ==
           "status|packages|constrained|"
           "macos:homebrew_cellar:permission_denied,macos:homebrew_taps:entry_cap");
 
     CHECK(pi::unsupported_status_row("packages", pi::kTokenLinuxPackagesOwned) ==
           "status|packages|unsupported|linux:owned_by_installed_apps");
-    CHECK(pi::unsupported_status_row("managers", pi::kTokenLinuxPlanned) ==
-          "status|managers|unsupported|linux:planned");
+    CHECK(pi::unsupported_status_row("store_packages", pi::kTokenMacosStoreOwned) ==
+          "status|store_packages|unsupported|macos:owned_by_installed_apps");
     CHECK(pi::unsupported_status_row("managers", pi::kTokenWindowsPlanned) ==
           "status|managers|unsupported|windows:planned");
 }
@@ -229,7 +230,8 @@ TEST_CASE("pkg_inventory: a trailing backslash or pipe in an OS value never shif
     CHECK(pf[3] == "1\\|2/"); // the pipe survives as ONE escaped field character
     CHECK(pf[4] == "cask");
 
-    const auto status = pi::format_status_row("managers", pi::StatusLevel::constrained, "a\\");
+    const auto status =
+        yuzu::shared::format_status_row("managers", yuzu::shared::StatusLevel::constrained, "a\\");
     CHECK(split_wire(status).size() == 4);
 }
 
@@ -238,6 +240,181 @@ TEST_CASE("pkg_inventory: package row shape", "[pkg_inventory][parsers][rows]") 
           "package|homebrew|wget|1.24.5|formula");
     CHECK(pi::format_package_row("firefox", "130.0,1", pi::PackageKind::cask) ==
           "package|homebrew|firefox|130.0,1|cask");
+}
+
+// ── Homebrew receipts and the eleven-field row ───────────────────────────
+
+namespace {
+/// The SHAPE of a real INSTALL_RECEIPT.json (key order and nesting of a current Homebrew), with
+/// synthetic values: `time` and `installed_on_request` at the top level, `tap` inside `source`.
+constexpr std::string_view kReceiptShape =
+    R"({"homebrew_version":"4.5.0","used_options":[],"unused_options":[],"built_as_bottle":true,)"
+    R"("poured_from_bottle":true,"loaded_from_api":true,"installed_as_dependency":false,)"
+    R"("installed_on_request":true,"changed_files":["bin/x"],"time":1767225600,)"
+    R"("source_modified_time":1700000000,"tap_git_head":"abc","compiler":"clang","aliases":[],)"
+    R"("runtime_dependencies":[{"full_name":"dep","version":"1.0"}],)"
+    R"("source":{"path":"/synthetic/x.rb","tap":"homebrew/core","spec":"stable",)"
+    R"("versions":{"stable":"1.0"}},"arch":"arm64"})";
+
+std::string tap_doc(std::string_view value) {
+    return "{\"source\":{\"tap\":" + std::string{value} + "}}";
+}
+} // namespace
+
+TEST_CASE("pkg_inventory receipt: a real-shape receipt yields time, tap and on_request",
+          "[pkg_inventory][parsers][receipt]") {
+    const auto r = pi::parse_brew_receipt(kReceiptShape);
+    CHECK(r.install_time == "1767225600");
+    CHECK(r.tap == "homebrew/core");
+    CHECK(r.on_request == "true");
+}
+
+TEST_CASE("pkg_inventory receipt: missing keys, empty and non-JSON text give three empty fields",
+          "[pkg_inventory][parsers][receipt]") {
+    for (const std::string_view text :
+         {std::string_view{}, std::string_view{"{}"}, std::string_view{"not json at all"},
+          std::string_view{"{\"unrelated\":1}"}}) {
+        const auto r = pi::parse_brew_receipt(text);
+        CHECK(r.install_time.empty());
+        CHECK(r.tap.empty());
+        CHECK(r.on_request.empty());
+    }
+}
+
+TEST_CASE("pkg_inventory receipt: install time must be exactly ten digits in range, terminated",
+          "[pkg_inventory][parsers][receipt]") {
+    const auto time_of = [](std::string_view value) {
+        return pi::parse_brew_receipt("{\"time\":" + std::string{value}).install_time;
+    };
+    CHECK(time_of("1767225600}") == "1767225600");
+    CHECK(time_of("1767225600,\"x\":1}") == "1767225600");
+    CHECK(time_of("1767225600 }") == "1767225600");
+    CHECK(time_of("1230768000}") == "1230768000");  // the lower bound
+    CHECK(time_of("4102444799}") == "4102444799");  // the largest accepted
+    CHECK(time_of("-1767225600}").empty());         // negative
+    CHECK(time_of("1767225600.5}").empty());        // float
+    CHECK(time_of("176722560}").empty());           // 9 digits
+    CHECK(time_of("17672256000}").empty());         // 11 digits
+    CHECK(time_of("01767225600}").empty());         // a leading zero: 11 characters
+    CHECK(time_of("1230767999}").empty());          // below 2009
+    CHECK(time_of("4102444800}").empty());          // 2100 and later
+    CHECK(time_of("1767225600").empty());           // digits end at the end of the text
+    CHECK(time_of("\"1767225600\"}").empty());      // a string, not a number
+    CHECK(time_of("null}").empty());
+    CHECK(pi::parse_brew_receipt("{\"time\" : 1767225600 ,}").install_time == "1767225600");
+}
+
+TEST_CASE("pkg_inventory receipt: similarly named keys are never mistaken for time or tap",
+          "[pkg_inventory][parsers][receipt]") {
+    const auto r = pi::parse_brew_receipt(
+        R"({"source_modified_time":1700000000,"tap_git_head":"homebrew/core","tap_x":"a/b"})");
+    CHECK(r.install_time.empty());
+    CHECK(r.tap.empty());
+}
+
+TEST_CASE("pkg_inventory receipt: tap is <org>/<repo> of a closed alphabet and bounded length",
+          "[pkg_inventory][parsers][receipt]") {
+    CHECK(pi::parse_brew_receipt(tap_doc("\"homebrew/core\"")).tap == "homebrew/core");
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a.b_c-d/e.f\"")).tap == "a.b_c-d/e.f");
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a|b/c\"")).tap.empty());       // pipe
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a\x01/b\"")).tap.empty());     // control byte
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a\\\\b/c\"")).tap.empty());    // backslash
+    CHECK(pi::parse_brew_receipt(tap_doc("\"../..\"")).tap.empty());       // dot segments
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a/b/c\"")).tap.empty());       // two slashes
+    CHECK(pi::parse_brew_receipt(tap_doc("\"core\"")).tap.empty());        // no slash
+    CHECK(pi::parse_brew_receipt(tap_doc("\"/core\"")).tap.empty());       // empty org
+    CHECK(pi::parse_brew_receipt(tap_doc("\"org/\"")).tap.empty());        // empty repo
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a b/c\"")).tap.empty());       // space
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a@b/c\"")).tap.empty());       // at sign
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a\x7f/b\"")).tap.empty());     // DEL
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a\xc3\xa9/b\"")).tap.empty()); // bytes >= 0x80
+    CHECK(pi::parse_brew_receipt(tap_doc("\"-a/b\"")).tap.empty());        // leading `-`, org
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a/-b\"")).tap.empty());        // leading `-`, repo
+    CHECK(pi::parse_brew_receipt(tap_doc("\"_a/b\"")).tap.empty());        // leading `_`, org
+    CHECK(pi::parse_brew_receipt(tap_doc("\"a/_b\"")).tap.empty());        // leading `_`, repo
+    CHECK(pi::parse_brew_receipt(tap_doc("null")).tap.empty());
+    CHECK(pi::parse_brew_receipt(tap_doc("\"unterminated")).tap.empty());
+    const std::string nul_tap = std::string{"{\"tap\":\"a"} + '\0' + "b/c\"}";
+    CHECK(pi::parse_brew_receipt(nul_tap).tap.empty());                    // embedded NUL
+    const std::string t140 = "a/" + std::string(138, 'b');
+    const std::string t141 = "a/" + std::string(139, 'b');
+    REQUIRE(t140.size() == pi::kMaxBrewTapLen);
+    CHECK(pi::parse_brew_receipt(tap_doc("\"" + t140 + "\"")).tap == t140);
+    CHECK(pi::parse_brew_receipt(tap_doc("\"" + t141 + "\"")).tap.empty());
+}
+
+TEST_CASE("pkg_inventory receipt: installed_on_request is a bare true or false",
+          "[pkg_inventory][parsers][receipt]") {
+    const auto req = [](std::string_view value) {
+        return pi::parse_brew_receipt("{\"installed_on_request\":" + std::string{value}).on_request;
+    };
+    CHECK(req("true,") == "true");
+    CHECK(req("false}") == "false");
+    CHECK(req("true }") == "true");
+    CHECK(req("truex,").empty());
+    CHECK(req("\"true\",").empty()); // quoted
+    CHECK(req("null,").empty());
+    CHECK(req("1,").empty());
+    CHECK(req("true").empty());      // ends at the end of the text
+}
+
+TEST_CASE("pkg_inventory receipt: the first hit of a key wins, and key-shaped text inside a "
+          "string value is no hit",
+          "[pkg_inventory][parsers][receipt]") {
+    CHECK(pi::parse_brew_receipt(R"({"time":1767225600,"time":1700000000})").install_time ==
+          "1767225600");
+    // an invalid first hit is not replaced by a later valid one
+    CHECK(pi::parse_brew_receipt(R"({"time":"x","time":1767225600})").install_time.empty());
+    // the escaped quotes keep the whole text one string value
+    // (plain literals, not raw ones: MSVC mis-lexes a raw string holding \" inside a macro argument)
+    const std::string only_in_note = "{\"note\":\"say \\\"time\\\": 1767225600, ok\"}";
+    const std::string note_then_time =
+        "{\"note\":\"a \\\"time\\\": 1767225600 b\",\"time\":1700000000}";
+    CHECK(pi::parse_brew_receipt(only_in_note).install_time.empty());
+    CHECK(pi::parse_brew_receipt(note_then_time).install_time == "1700000000");
+}
+
+TEST_CASE("pkg_inventory receipt: hostile text neither throws nor loops",
+          "[pkg_inventory][parsers][receipt]") {
+    const std::string big(pi::kMaxBrewReceiptBytes, '"');
+    CHECK_NOTHROW(pi::parse_brew_receipt(big));
+    CHECK_NOTHROW(pi::parse_brew_receipt(std::string(pi::kMaxBrewReceiptBytes, '\\')));
+    CHECK(pi::parse_brew_receipt(std::string(1000, '{')).install_time.empty());
+}
+
+TEST_CASE("pkg_inventory: homebrew package rows carry eleven fields",
+          "[pkg_inventory][parsers][rows][receipt]") {
+    const pi::BrewReceipt full{"1767225600", "homebrew/core", "true"};
+    const auto machine = pi::format_homebrew_package_row(
+        "wget", "1.24.5", pi::PackageKind::formula, full, pi::BrewScope::machine, "", "/opt/homebrew");
+    CHECK(machine == "package|homebrew|wget|1.24.5|formula|1767225600|homebrew/core|true|machine|-|"
+                     "/opt/homebrew");
+    CHECK(pi::format_homebrew_package_row("wget", "1.24.5", pi::PackageKind::formula, full,
+                                          pi::BrewScope::user, "jsmith", "~/homebrew") ==
+          "package|homebrew|wget|1.24.5|formula|1767225600|homebrew/core|true|user|jsmith|~/homebrew");
+    CHECK(pi::format_homebrew_package_row("firefox", "130.0,1", pi::PackageKind::cask, {},
+                                          pi::BrewScope::machine, "", "/usr/local") ==
+          "package|homebrew|firefox|130.0,1|cask|-|-|-|machine|-|/usr/local");
+    CHECK(split_wire(machine).size() == 11);
+    // the first five fields are format_package_row's, unchanged
+    CHECK(machine.rfind(pi::format_package_row("wget", "1.24.5", pi::PackageKind::formula), 0) == 0);
+}
+
+TEST_CASE("pkg_inventory: a pipe or backslash in the owner or prefix cannot shift a column",
+          "[pkg_inventory][parsers][rows][receipt]") {
+    const auto row = pi::format_homebrew_package_row("a", "1", pi::PackageKind::formula, {},
+                                                     pi::BrewScope::user, "ev|il\\", "~/ho|me\\");
+    CHECK(split_wire(row).size() == 11);
+    CHECK(row.find("ev\\|il") != std::string::npos);
+}
+
+TEST_CASE("pkg_inventory: the user-walk tokens are wellformed", "[pkg_inventory][parsers]") {
+    for (const char* source : {"user_homes", "homebrew_user_prefix", "homebrew_user_cellar",
+                               "homebrew_user_caskroom"})
+        for (const char* detail : {"network_mount", "mounts_unreadable", "owner_mismatch",
+                                   "owner_name_unsupported", "walk_budget", "not_a_directory",
+                                   "permission_denied", "io_error", "row_cap", "byte_cap"})
+            CHECK(is_wellformed_token(pi::make_token("macos", source, detail)));
 }
 
 TEST_CASE("pkg_inventory: production resource-bound defaults are pinned",
@@ -259,9 +436,8 @@ TEST_CASE("pkg_inventory: production resource-bound defaults are pinned",
 
 TEST_CASE("pkg_inventory: the manager wire names are a pinned vocabulary",
           "[pkg_inventory][parsers][names]") {
-    // The header calls these a wire contract and the definition lists every value,
-    // although only `homebrew` is emitted today (the Linux leg follows). Pin all
-    // seven so the follow-up PR cannot rename one silently.
+    // The header calls these a wire contract and the definition lists every value.
+    // Pin all nine so none can be renamed silently.
     CHECK(pi::manager_name(pi::Manager::dpkg) == "dpkg");
     CHECK(pi::manager_name(pi::Manager::apt) == "apt");
     CHECK(pi::manager_name(pi::Manager::rpm) == "rpm");
@@ -269,6 +445,119 @@ TEST_CASE("pkg_inventory: the manager wire names are a pinned vocabulary",
     CHECK(pi::manager_name(pi::Manager::pacman) == "pacman");
     CHECK(pi::manager_name(pi::Manager::apk) == "apk");
     CHECK(pi::manager_name(pi::Manager::homebrew) == "homebrew");
+    CHECK(pi::manager_name(pi::Manager::snap) == "snap");
+    CHECK(pi::manager_name(pi::Manager::flatpak) == "flatpak");
+}
+
+// ── pure: store_packages row, snap grammar, flatpak commit ───────────────
+
+TEST_CASE("pkg_inventory: store names and state tokens are pinned", "[pkg_inventory][parsers][store]") {
+    CHECK(pi::store_name(pi::Store::snap) == "snap");
+    CHECK(pi::store_name(pi::Store::flatpak) == "flatpak");
+    CHECK(pi::store_state_token(pi::StoreState::active) == "active");
+    CHECK(pi::store_state_token(pi::StoreState::inactive) == "inactive");
+    CHECK(pi::store_state_token(pi::StoreState::unknown) == "unknown");
+}
+
+TEST_CASE("pkg_inventory: format_store_row writes nine columns, `-` for empties, escapes free fields",
+          "[pkg_inventory][parsers][store]") {
+    CHECK(pi::format_store_row(pi::Store::snap, "btop", "1.4.7", "app", "1073", "", "",
+                               pi::StoreState::active) == "package|snap|btop|1.4.7|app|1073|-|-|active");
+    CHECK(pi::format_store_row(pi::Store::flatpak, "org.gnome.Platform", "", "runtime", "abc",
+                               "x86_64", "51", pi::StoreState::inactive) ==
+          "package|flatpak|org.gnome.Platform|-|runtime|abc|x86_64|51|inactive");
+    CHECK(pi::format_store_row(pi::Store::snap, "", "", "unknown", "", "", "",
+                               pi::StoreState::unknown) == "package|snap|-|-|unknown|-|-|-|unknown");
+    // MUTATION: emitting id raw (outside safe_output_field) lets a pipe shift a column.
+    const auto hostile = pi::format_store_row(pi::Store::snap, "a|b", "1\\", "app", "1", "", "",
+                                              pi::StoreState::active);
+    CHECK(hostile.find("a|b") == std::string::npos);
+    CHECK(hostile.rfind("package|snap|a\\|b|", 0) == 0);
+}
+
+TEST_CASE("pkg_inventory: parse_snap_file_name follows snapd's instance-name grammar",
+          "[pkg_inventory][parsers][store]") {
+    auto expect = [](std::string_view file, std::string_view name, std::string_view rev) {
+        const auto f = pi::parse_snap_file_name(file);
+        INFO(file);
+        REQUIRE(f.has_value());
+        CHECK(f->name == name);
+        CHECK(f->revision == rev);
+    };
+    expect("btop_1073.snap", "btop", "1073");
+    expect("core24_2124.snap", "core24", "2124");
+    expect("core_17292.snap", "core", "17292");
+    expect("hello-world_29.snap", "hello-world", "29");
+    expect("jq_6.snap", "jq", "6");
+    expect("snapd_28254.snap", "snapd", "28254");
+    expect("jq_foo_7.snap", "jq_foo", "7"); // parallel instance: split at the LAST `_`
+    expect("jq_x12.snap", "jq", "x12");
+    for (const std::string_view bad :
+         {"partial", "README", "foo.snap", "Foo_1.snap", "-a_1.snap", "a--b_1.snap", "a-_1.snap",
+          "1234_1.snap", "a_1.snap", "btop_.snap", "btop_1.txt", ".snap", "_1.snap",
+          "btop_12345678901.snap", "btop_1x.snap"}) {
+        INFO(bad);
+        CHECK_FALSE(pi::parse_snap_file_name(bad).has_value());
+    }
+    CHECK_FALSE(pi::parse_snap_file_name(std::string(41, 'a') + "_1.snap").has_value());
+    CHECK(pi::parse_snap_file_name(std::string(40, 'a') + "_1.snap").has_value());
+}
+
+TEST_CASE("pkg_inventory: snap_yaml_top_level_value reads one-line scalars only",
+          "[pkg_inventory][parsers][store]") {
+    using pi::snap_yaml_top_level_value;
+    CHECK(snap_yaml_top_level_value("name: jq\nversion: 1.5+dfsg-1\n", "version") == "1.5+dfsg-1");
+    CHECK(snap_yaml_top_level_value("version: '20260824'\ntype: base\n", "version") == "20260824");
+    CHECK(snap_yaml_top_level_value("version: \"6.4\"\n", "version") == "6.4");
+    CHECK(snap_yaml_top_level_value("version: 2.77.1\r\ntype: snapd\r\n", "type") == "snapd");
+    // An indented key under `apps:` is not a hit.
+    CHECK_FALSE(snap_yaml_top_level_value("apps:\n  version: 9\n", "version").has_value());
+    CHECK_FALSE(snap_yaml_top_level_value("version:\n", "version").has_value());
+    CHECK_FALSE(snap_yaml_top_level_value("version:   \n", "version").has_value());
+    CHECK_FALSE(snap_yaml_top_level_value("name: x\n", "version").has_value());
+    // MUTATION: dropping the comment strip makes a commented plain scalar fail the version grammar.
+    CHECK(snap_yaml_top_level_value("version: 1.0  # bump\n", "version") == "1.0");
+    CHECK(snap_yaml_top_level_value("version: 1.0\t#c\n", "version") == "1.0");
+    CHECK(snap_yaml_top_level_value("version: 1.0#frag\n", "version") == "1.0#frag"); // no leading space
+    CHECK_FALSE(snap_yaml_top_level_value("version: # nothing\n", "version").has_value());
+    // A `#` inside quotes is not a comment; an unterminated quote is nullopt.
+    CHECK(snap_yaml_top_level_value("version: '1.0 # not a comment'\n", "version") ==
+          "1.0 # not a comment");
+    CHECK_FALSE(snap_yaml_top_level_value("version: \"unterminated\n", "version").has_value());
+    // Block and flow scalars are not representable on one line.
+    for (const char* v : {"version: >-\n", "version: |\n", "version: [1]\n", "version: {a: 1}\n"})
+        CHECK_FALSE(snap_yaml_top_level_value(v, "version").has_value());
+}
+
+TEST_CASE("pkg_inventory: snap_kind_token is a closed vocabulary", "[pkg_inventory][parsers][store]") {
+    for (const std::string_view t : {"gadget", "kernel", "base", "snapd", "os", "app"})
+        CHECK(pi::snap_kind_token(t) == t);
+    CHECK(pi::snap_kind_token(std::string_view{"application"}) == "app");
+    CHECK(pi::snap_kind_token(std::nullopt) == "app"); // snapd's default
+    CHECK(pi::snap_kind_token(std::string_view{"evil|x"}) == "other");
+    CHECK(pi::snap_kind_token(std::string_view{"BASE"}) == "other");
+}
+
+TEST_CASE("pkg_inventory: snap_version_ok is snapd's isValidVersion", "[pkg_inventory][parsers][store]") {
+    for (const std::string_view v : {"1.4.7", "16-2.61.4-20260225", "20260824", "6.4", "1.5+dfsg-1",
+                                     "2.77.1", "1.0+", "a~", "1", "a"})
+        CHECK(pi::snap_version_ok(v));
+    CHECK(pi::snap_version_ok(std::string(32, '1')));
+    CHECK_FALSE(pi::snap_version_ok(std::string(33, '1')));
+    // MUTATION: dropping the trailing-character rule accepts `1.`.
+    for (const std::string_view v : {"", "1.0|x", "-1", "1.", ".1", "1.0-", "1 0", "\xc3\xa9"})
+        CHECK_FALSE(pi::snap_version_ok(v));
+    CHECK_FALSE(pi::snap_version_ok(std::string_view{"1\0" "0", 3}));
+}
+
+TEST_CASE("pkg_inventory: is_hex64 accepts exactly 64 lowercase hex digits",
+          "[pkg_inventory][parsers][store]") {
+    CHECK(pi::is_hex64("00516a24d410ad62ed3e955fa5deb5af221ab6b181ed5549103f3670d10d2fca"));
+    CHECK(pi::is_hex64(std::string(64, '0')));
+    CHECK_FALSE(pi::is_hex64(std::string(63, 'a')));
+    CHECK_FALSE(pi::is_hex64(std::string(65, 'a')));
+    CHECK_FALSE(pi::is_hex64(std::string(64, 'A')));
+    CHECK_FALSE(pi::is_hex64(std::string(63, 'a') + "g"));
 }
 
 // ── pure: Homebrew directory-name validation ─────────────────────────────
@@ -362,15 +651,15 @@ TEST_CASE("pkg_inventory walk: macOS Homebrew over both prefixes",
     const auto packages = pi::mac::macos_package_rows_at(r, token);
     CHECK_FALSE(token.has_value());
     const std::vector<std::string> expected{
-        "package|homebrew|openssl@3|3.3.1|formula",
-        "package|homebrew|openssl@3|3.3.2|formula",
-        "package|homebrew|wget|1.24.5|formula",
-        "package|homebrew|some-cask|1.2.3,456|cask",
-        "package|homebrew|jq|1.7.1|formula",
+        "package|homebrew|openssl@3|3.3.1|formula|-|-|-|machine|-|/opt/homebrew",
+        "package|homebrew|openssl@3|3.3.2|formula|-|-|-|machine|-|/opt/homebrew",
+        "package|homebrew|wget|1.24.5|formula|-|-|-|machine|-|/opt/homebrew",
+        "package|homebrew|some-cask|1.2.3,456|cask|-|-|-|machine|-|/opt/homebrew",
+        "package|homebrew|jq|1.7.1|formula|-|-|-|machine|-|/usr/local",
     };
     CHECK(packages == expected);
     for (const auto& row : packages)
-        CHECK(split_wire(row).size() == 5);
+        CHECK(split_wire(row).size() == 11);
 }
 
 TEST_CASE("pkg_inventory walk: /usr/local without Homebrew markers is not Homebrew",
@@ -798,8 +1087,8 @@ TEST_CASE("pkg_inventory walk: symlinked and oddly named entries inside Cellar, 
     // Skips are silent by design (Homebrew creates real, well-named directories).
     CHECK_FALSE(token.has_value());
     const std::vector<std::string> expected{
-        "package|homebrew|good|1.0|formula",
-        "package|homebrew|goodcask|2.0|cask",
+        "package|homebrew|good|1.0|formula|-|-|-|machine|-|/opt/homebrew",
+        "package|homebrew|goodcask|2.0|cask|-|-|-|machine|-|/opt/homebrew",
     };
     CHECK(packages == expected);
     for (const auto& row : packages) {
@@ -850,8 +1139,12 @@ TEST_CASE("pkg_inventory walk: the output byte cap stops the rows and says so, c
     for (const char* id : {"pkg-a", "pkg-b", "pkg-c"})
         make_dir(dir.path, std::string{"opt/homebrew/Cellar/"} + id + "/1.0");
 
-    const std::size_t row_bytes =
-        pi::format_package_row("pkg-a", "1.0", pi::PackageKind::formula).size() + 1;
+    const auto row_of = [](const char* id, const char* ver, pi::PackageKind k) {
+        return pi::format_homebrew_package_row(id, ver, k, {}, pi::BrewScope::machine, "",
+                                               "/opt/homebrew");
+    };
+    const std::size_t row_bytes = row_of("pkg-a", "1.0", pi::PackageKind::formula).size() + 1;
+    const std::size_t cask_bytes = row_of("z", "1", pi::PackageKind::cask).size() + 1;
     pi::Limits lim;
     lim.max_output_bytes = 2 * row_bytes; // exactly two rows fit
     std::optional<std::string> token;
@@ -859,8 +1152,8 @@ TEST_CASE("pkg_inventory walk: the output byte cap stops the rows and says so, c
     REQUIRE(token.has_value());
     CHECK(*token == "macos:homebrew_cellar:byte_cap");
     REQUIRE(capped.size() == 2);
-    CHECK(capped[0] == "package|homebrew|pkg-a|1.0|formula");
-    CHECK(capped[1] == "package|homebrew|pkg-b|1.0|formula");
+    CHECK(capped[0] == "package|homebrew|pkg-a|1.0|formula|-|-|-|machine|-|/opt/homebrew");
+    CHECK(capped[1] == "package|homebrew|pkg-b|1.0|formula|-|-|-|machine|-|/opt/homebrew");
 
     lim.max_output_bytes = 3 * row_bytes; // exactly all three fit: complete, no token
     const auto full = pi::mac::macos_package_rows_at(dir.path, token, lim);
@@ -868,9 +1161,9 @@ TEST_CASE("pkg_inventory walk: the output byte cap stops the rows and says so, c
     CHECK(full.size() == 3);
 
     // Once the cap trips it stays tripped (like row_cap): a SHORTER row in a later
-    // container must not slip in. 30 spare bytes fit the 26-byte cask row.
+    // container must not slip in. The spare bytes fit the cask row but not a third formula row.
     make_dir(dir.path, "opt/homebrew/Caskroom/z/1");
-    lim.max_output_bytes = 2 * row_bytes + 30;
+    lim.max_output_bytes = 2 * row_bytes + cask_bytes + 4;
     const auto sticky = pi::mac::macos_package_rows_at(dir.path, token, lim);
     REQUIRE(token.has_value());
     CHECK(*token == "macos:homebrew_cellar:byte_cap,macos:homebrew_caskroom:byte_cap");

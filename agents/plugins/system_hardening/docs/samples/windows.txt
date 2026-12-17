@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-09-24 · LocalSystem (elevated) · leg-hash e678758a486f
+captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-02 · LocalSystem (elevated) · leg-hash 876faf1912b4
 == action=posture
 posture|windows|mitigation_options|-|absent
 posture|windows|mitigation_audit_options|-|absent
@@ -9,5 +9,14 @@ posture|windows|self.aslr_high_entropy|5|on
 posture|windows|self.cfg|0|off
 posture|windows|self.cfg_export_suppression|0|off
 posture|windows|self.cfg_strict_mode|0|off
+[result_status] OK / FULL / 
+
+== action=trace_sessions
+session|Circular Kernel Context Logger|0x02800480|0|0|32|-|-|-
+session|Eventlog-Security|0x188001c0|0|0|2|-|-|-
+session|DiagLog|0x10800180|0|0|2|-|-|-
+session|EventLog-Application|0x19800180|0|0|3|-|-|-
+session|EventLog-System|0x98800180|0|0|2|-|-|-
+summary|-|-|-|-|-|28|33|128
 [result_status] OK / FULL / 
 

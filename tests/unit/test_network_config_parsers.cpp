@@ -20,8 +20,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace yuzu::network_config;
 
@@ -150,16 +152,16 @@ TEST_CASE("dedupe_preserve_order simulates the macOS arp double-record regressio
     // "arp|-|ip|mac|-" lines, some repeated because the PF_ROUTE dump can
     // report the same neighbour twice.
     const std::vector<std::string> lines = {
-        "arp|-|192.168.0.131|fc:34:97:65:1e:0a|-",
-        "arp|-|192.168.0.66|00:11:22:33:44:55|-",
-        "arp|-|192.168.0.131|fc:34:97:65:1e:0a|-", // duplicate
+        "arp|-|192.0.2.131|00:00:5e:00:53:0a|-",
+        "arp|-|192.0.2.66|00:00:5e:00:53:42|-",
+        "arp|-|192.0.2.131|00:00:5e:00:53:0a|-", // duplicate
         "arp|-|224.0.0.251|01:00:5e:00:00:fb|-",
         "arp|-|224.0.0.251|01:00:5e:00:00:fb|-", // duplicate
     };
     const auto out = dedupe_preserve_order(lines);
     REQUIRE(out.size() == 3);
-    CHECK(out[0] == "arp|-|192.168.0.131|fc:34:97:65:1e:0a|-");
-    CHECK(out[1] == "arp|-|192.168.0.66|00:11:22:33:44:55|-");
+    CHECK(out[0] == "arp|-|192.0.2.131|00:00:5e:00:53:0a|-");
+    CHECK(out[1] == "arp|-|192.0.2.66|00:00:5e:00:53:42|-");
     CHECK(out[2] == "arp|-|224.0.0.251|01:00:5e:00:00:fb|-");
 }
 
@@ -892,7 +894,7 @@ TEST_CASE("parse_rtnetlink_route_chunk honours an RTA_TABLE override above 255",
           "[network_config][rtnetlink]") {
     constexpr std::uint32_t kSeq = 12;
     const unsigned char big_table_gw[4] = {10, 8, 0, 1};
-    const unsigned char main_gw[4] = {192, 168, 0, 1};
+    const unsigned char main_gw[4] = {192, 0, 2, 1};
 
     // rtm_table cannot hold 51820 (WireGuard's default), so the kernel sets
     // rtm_table to RT_TABLE_UNSPEC and carries the real id in RTA_TABLE.
@@ -912,7 +914,7 @@ TEST_CASE("parse_rtnetlink_route_chunk honours an RTA_TABLE override above 255",
 
     const auto parsed = parse_rtnetlink_route_chunk(std::span{blob}, kSeq);
     REQUIRE(parsed.records.size() == 1);
-    CHECK(parsed.records[0].gateway == "192.168.0.1");
+    CHECK(parsed.records[0].gateway == "192.0.2.1");
 }
 
 // ── REGRESSION PIN: veth/VLAN adapter name carries no iproute2 @peer suffix ─
@@ -1229,3 +1231,236 @@ TEST_CASE("parse_default_route_dump reports truncation honestly on malformed inp
 }
 
 #endif // __APPLE__
+
+// ── Windows adapters / ip_addresses / dns_servers rows ───────────────────
+//
+// Pure builders over agent-core's adapter list, so they run on every host.
+
+namespace {
+
+yuzu::agent::win::AdapterList windows_adapter_fixture() {
+    using yuzu::agent::win::Adapter;
+    yuzu::agent::win::AdapterList list;
+    list.status = yuzu::agent::BoundedStatus::Completed;
+
+    Adapter loopback;
+    loopback.friendly_name = "Loopback Pseudo-Interface 1";
+    loopback.if_type = 24;
+    loopback.oper_status = 1;
+    loopback.unicast = {{"127.0.0.1", 4, 8}};
+    loopback.gateways = {"127.0.0.1"};
+    loopback.dns_servers = {{"127.0.0.1", 4, 0}};
+
+    Adapter tunnel = loopback;
+    tunnel.friendly_name = "Teredo Tunneling Pseudo-Interface";
+    tunnel.if_type = 131;
+
+    Adapter ethernet;
+    ethernet.friendly_name = "Ethernet";
+    ethernet.if_type = 6;
+    ethernet.oper_status = 1;
+    ethernet.transmit_link_speed = 1'000'000'000;
+    ethernet.physical_address = {0x00, 0x00, 0x5e, 0x00, 0x53, 0xab};
+    ethernet.unicast = {{"fe80::1", 6, 64}, {"", 4, 24}, {"192.0.2.10", 4, 24}};
+    ethernet.gateways = {"", "192.0.2.1", "192.0.2.2"};
+    ethernet.dns_servers = {{"192.0.2.53", 4, 0}, {"", 4, 0}, {"2001:db8::53", 6, 0}};
+
+    Adapter wifi; // down, unknown speed, an address longer than six bytes, no gateway
+    wifi.friendly_name = "Wi-Fi";
+    wifi.if_type = 71;
+    wifi.oper_status = 2;
+    wifi.transmit_link_speed = UINT64_MAX;
+    wifi.physical_address = {0x0a, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22};
+    wifi.unicast = {{"169.254.1.1", 4, 16}};
+    wifi.dns_servers = {{"fec0:0:0:ffff::1", 6, 0}};
+
+    Adapter short_mac;
+    short_mac.friendly_name = "Short";
+    short_mac.if_type = 23;
+    short_mac.oper_status = 1;
+    short_mac.physical_address = {0xaa, 0xbb, 0xcc, 0xdd, 0xee};
+
+    list.adapters = {loopback, tunnel, ethernet, wifi, short_mac};
+    return list;
+}
+
+} // namespace
+
+TEST_CASE("windows adapter, ip and dns rows from one adapter list",
+          "[network_config][windows][bounded_os_call]") {
+    const auto list = windows_adapter_fixture();
+
+    const auto adapters = windows_adapter_rows(list);
+    CHECK(adapters.rc == 0);
+    CHECK(adapters.rows == std::vector<std::string>{
+                               "adapter|Ethernet|00:00:5E:00:53:AB|1000|up",
+                               "adapter|Wi-Fi|0A:BB:CC:DD:EE:FF|18446744073709|down",
+                               "adapter|Short|-|0|up",
+                           });
+
+    const auto ips = windows_ip_rows(list);
+    CHECK(ips.rc == 0);
+    CHECK(ips.rows == std::vector<std::string>{
+                          "ip|Ethernet|fe80::1|64|192.0.2.1",
+                          "ip|Ethernet|192.0.2.10|24|192.0.2.1",
+                          "ip|Wi-Fi|169.254.1.1|16|-",
+                      });
+
+    const auto dns = windows_dns_rows(list);
+    CHECK(dns.rc == 0);
+    CHECK(dns.rows == std::vector<std::string>{
+                          "dns|Ethernet|192.0.2.53|IPv4",
+                          "dns|Ethernet|2001:db8::53|IPv6",
+                          "dns|Wi-Fi|fec0:0:0:ffff::1|IPv6",
+                      });
+}
+
+TEST_CASE("windows row builders on an empty table and on a failed read",
+          "[network_config][windows][bounded_os_call]") {
+    using yuzu::agent::BoundedStatus;
+    yuzu::agent::win::AdapterList list;
+    list.status = BoundedStatus::Completed;
+
+    SECTION("empty table") {
+        list.empty_table = true;
+        const auto adapters = windows_adapter_rows(list);
+        CHECK(adapters.rc == 0);
+        CHECK(adapters.rows ==
+              std::vector<std::string>{"adapter|No adapters found|-|0|unknown"});
+        CHECK(windows_ip_rows(list).rc == 0);
+        CHECK(windows_ip_rows(list).rows.empty());
+        CHECK(windows_dns_rows(list).rc == 0);
+        CHECK(windows_dns_rows(list).rows.empty());
+    }
+
+    const std::vector<std::string> error_row{"adapter|Error enumerating adapters|-|0|unknown"};
+
+    SECTION("OS error") {
+        list.win_error = 87;
+        CHECK(windows_adapter_rows(list).rc == 1);
+        CHECK(windows_adapter_rows(list).rows == error_row);
+        CHECK(windows_ip_rows(list).rc == 1);
+        CHECK(windows_ip_rows(list).rows.empty());
+        CHECK(windows_dns_rows(list).rc == 1);
+        CHECK(windows_dns_rows(list).rows.empty());
+    }
+
+    SECTION("the read did not complete") {
+        for (const auto status : {BoundedStatus::TimedOut, BoundedStatus::Busy,
+                                  BoundedStatus::Abandoned, BoundedStatus::Rejected}) {
+            list.status = status;
+            CHECK(windows_adapter_rows(list).rc == 1);
+            CHECK(windows_adapter_rows(list).rows == error_row);
+            CHECK(windows_ip_rows(list).rc == 1);
+            CHECK(windows_ip_rows(list).rows.empty());
+            CHECK(windows_dns_rows(list).rc == 1);
+            CHECK(windows_dns_rows(list).rows.empty());
+        }
+    }
+}
+
+// ── Windows proxy rows (the signed-in user's IE setting) ──────────────────
+
+TEST_CASE("ie_proxy_rows: a PAC URL gives the pac pair", "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = true;
+    cfg.pac_url = "http://pac.example/proxy.pac";
+    CHECK(ie_proxy_rows(cfg) == std::vector<std::string>{"proxy_type|pac",
+                                                         "proxy_address|http://pac.example/proxy.pac"});
+}
+
+TEST_CASE("ie_proxy_rows: a proxy list gives the http pair, then the bypass row",
+          "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = true;
+    cfg.proxy = "http=a.example:80;https=b.example:81";
+    cfg.bypass = "*.local;<local>";
+    CHECK(ie_proxy_rows(cfg) ==
+          std::vector<std::string>{"proxy_type|http", "proxy_address|http=a.example:80;https=b.example:81",
+                                   "bypass|*.local;<local>"});
+}
+
+TEST_CASE("ie_proxy_rows: a PAC URL and a proxy list are both reported, with no auto_detect row",
+          "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = true;
+    cfg.auto_detect = true;
+    cfg.pac_url = "http://pac.example/proxy.pac";
+    cfg.proxy = "a.example:80";
+    CHECK(ie_proxy_rows(cfg) ==
+          std::vector<std::string>{"proxy_type|pac", "proxy_address|http://pac.example/proxy.pac",
+                                   "proxy_type|http", "proxy_address|a.example:80"});
+}
+
+TEST_CASE("ie_proxy_rows: neither a PAC URL nor a proxy reads auto_detect or none, after the bypass row",
+          "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = true;
+    CHECK(ie_proxy_rows(cfg) == std::vector<std::string>{"proxy_type|none"});
+    cfg.auto_detect = true;
+    CHECK(ie_proxy_rows(cfg) == std::vector<std::string>{"proxy_type|auto_detect"});
+    cfg.bypass = "*.local";
+    CHECK(ie_proxy_rows(cfg) == std::vector<std::string>{"bypass|*.local", "proxy_type|auto_detect"});
+}
+
+TEST_CASE("ie_proxy_rows: userinfo is redacted and a pipe in a value cannot add a column",
+          "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = true;
+    cfg.proxy = "http://user:secret@proxy.example:8080";
+    cfg.bypass = "a|b";
+    const auto rows = ie_proxy_rows(cfg);
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[1] == "proxy_address|REDACTED@proxy.example:8080");
+    CHECK(rows[2] == "bypass|a\\|b");
+}
+
+TEST_CASE("ie_proxy_rows: a failed read is the single unavailable row, whatever else is set",
+          "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = false;
+    cfg.auto_detect = true;
+    cfg.pac_url = "http://pac.example/proxy.pac";
+    cfg.proxy = "a.example:80";
+    cfg.bypass = "*.local";
+    CHECK(ie_proxy_rows(cfg) == std::vector<std::string>{"proxy_type|unavailable"});
+}
+
+// ── Windows mapped_drives rows ────────────────────────────────────────────
+
+TEST_CASE("format_mapped_drive_row: a full entry keeps the UNC backslashes", "[network_config][drives]") {
+    const MappedDrive d{"Z:", R"(\\srv\share)", "Microsoft Windows Network"};
+    CHECK(format_mapped_drive_row(d) == R"(drive|Z:|\\srv\share|Microsoft Windows Network)");
+}
+
+TEST_CASE("format_mapped_drive_row: an empty local name or provider is a dash",
+          "[network_config][drives]") {
+    const MappedDrive d{"", R"(\\srv\share)", ""};
+    CHECK(format_mapped_drive_row(d) == R"(drive|-|\\srv\share|-)");
+}
+
+TEST_CASE("format_mapped_drive_row: a pipe, CR or LF in any field cannot add a column or a row",
+          "[network_config][drives]") {
+    const MappedDrive d{"Z:", "\\\\srv\\a|b\r\nforged|row\n", "P|Q"};
+    const auto row = format_mapped_drive_row(d);
+    CHECK(row == "drive|Z:|\\\\srv\\a\\|b  forged\\|row |P\\|Q");
+    CHECK(row.find('\n') == std::string::npos);
+    CHECK(row.find('\r') == std::string::npos);
+}
+
+TEST_CASE("format_mapped_drive_row: a trailing backslash cannot glue onto the delimiter",
+          "[network_config][drives]") {
+    const MappedDrive d{"Y:", R"(\\srv\share\)", "P"};
+    CHECK(format_mapped_drive_row(d) == R"(drive|Y:|\\srv\share/|P)");
+}
+
+TEST_CASE("mapped_drive_rows: no entries is drive|none; entries keep their order",
+          "[network_config][drives]") {
+    CHECK(mapped_drive_rows({}) == std::vector<std::string>{"drive|none"});
+    const auto rows = mapped_drive_rows({{"Z:", R"(\\a\b)", "P"}, {"", R"(\\c\d)", ""}});
+    CHECK(rows == std::vector<std::string>{R"(drive|Z:|\\a\b|P)", R"(drive|-|\\c\d|-)"});
+}
+
+TEST_CASE("kMappedDriveRowCap is the 256-row cap the Windows shell enforces", "[network_config][drives]") {
+    CHECK(kMappedDriveRowCap == 256);
+}

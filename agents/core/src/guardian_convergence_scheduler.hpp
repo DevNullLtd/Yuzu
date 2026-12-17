@@ -17,8 +17,9 @@
  * service) plus a priority lane, so a slow file hash never blocks a fast service
  * reconcile. Lanes carry different cadences (service / registry ~60s, file
  * ~5-15min) with per-lane jitter (fleet-kindness: no synchronised convergence
- * herd). The priority lane services keys that still owe an initial eval; it is
- * CV-woken the moment a rule is attached (set_pending_initial_waker) so a fresh
+ * herd). The priority lane services keys that still owe an initial eval, and (#5718)
+ * keys owed a forced verdict (keys_with_forced_verdict); it is CV-woken the moment a
+ * rule is attached or a forced-verdict bit is set (set_pending_initial_waker) so a fresh
  * rule learns its compliance promptly instead of waiting a full cadence.
  *
  * M1 item (b), decided entirely runtime-side (this scheduler's sweep is unchanged):

@@ -22,6 +22,14 @@ A typed unit of endpoint work. Instructions are defined as YAML-backed `Instruct
 
 A packaged set of instruction content that represents a coherent operational capability. Product packs are build-time embedded from `content/packs/*.yaml` and seed the server's instruction store on first boot.
 
+## Outbound pack
+
+A JSON document of request definitions for the outbound REST engine, embedded at build time from `content/packs/*.json` and checked at server start (`docs/outbound-pack-format.md`). Not a product pack, which is YAML instruction content.
+
+## Outbound connection
+
+A stored destination for the outbound REST engine: one public `https` host, how the server authenticates to it, and which request definitions may use it (`docs/outbound-connections.md`).
+
 ## Scope
 
 The device target expression for an instruction, policy, query, or workflow. Scopes compose filters such as tags, OS, management groups, and prior result sets; they are part of the authorization and audit boundary.
@@ -60,9 +68,9 @@ A Guard's response posture. **Observe** detects and alerts on drift without writ
 
 Applying Guardian policy to devices. Deploying a Baseline **converges every assigned device to its complete desired guard set** — the per-device union of the enabled member Guards of all deployed Baselines whose assignment includes that device, each gated by the device's Prerequisites. Convergence is to a device's *total* policy (as in Puppet/DSC/GPO), not to one Baseline's fragment; so removing a Guard from a Baseline and re-deploying actually removes it from any device no other deployed Baseline still delivers it to.
 
-## TAR
+## Echo
 
-Timeline Activity Record. TAR captures ordered endpoint activity and response history so operators and agentic workers can reconstruct what happened during investigation, remediation, and audit workflows.
+The agent-local record of ordered endpoint activity and response history, so operators and agentic workers can reconstruct what happened during investigation, remediation, and audit workflows. Echo was named TAR before 2026-10.
 
 ## Gateway
 
@@ -93,7 +101,7 @@ Distinct from **Scope**, which is a device-*set* target expression, not a graph;
 
 ## Cohort
 
-The comparison population for fleet-relative performance benchmarking: the set of reporting devices sharing a value for an **operator-chosen tag key** (e.g. every device tagged `model: Latitude 7440`, or `image: vanilla` vs `image: layered`). Cohorts are derived from tags — never from self-asserted inventory or a central hardware column — so hardware-model cohorts exist only where an operator (or an agentic worker, via the asset-tagging recipe) has tagged the fleet. A cohort below the statistical floor (10 reporting devices) is reported as too small rather than given noisy percentiles; devices carrying no value for the chosen key form an explicit untagged residual, never a silent omission. Distinct from **Scope** (a targeting expression) and from a Management Group (an authz/targeting grouping): a cohort is a read-side analytical grouping with no authorization meaning.
+The comparison population for fleet-relative performance benchmarking: the set of reporting devices sharing a value for an **operator-chosen tag key** (e.g. every device tagged `model: Latitude 7440`, or `image: vanilla` vs `image: layered`). Cohorts are derived from tags — never from self-asserted inventory or a central hardware column — so hardware-model cohorts exist only where an operator (or an agentic worker, via the asset-tagging recipe) has tagged the fleet. The cohort floor is one reporting device (maintainer ruling, 2026-10-14): a cohort with no reporting device is reported as too small, and any cohort with at least one is published; devices carrying no value for the chosen key form an explicit untagged residual, never a silent omission. Distinct from **Scope** (a targeting expression) and from a Management Group (an authz/targeting grouping): a cohort is a read-side analytical grouping with no authorization meaning.
 
 ## Reporting population
 
@@ -125,7 +133,7 @@ A service an attacker is assumed able to reach from outside a defended zone — 
 
 ## Attack path
 
-A directed chain through the reachability graph from an **entry point** to a **crown jewel**, where each hop is an observed reachability edge whose destination service carries an exploitable vulnerability. Each hop is weighted by the probability an attacker can exploit the destination service on arrival; the path's score is the product of its hop probabilities — found as a shortest *weighted* path so the **most probable** route surfaces, depth-bounded to the few hops that constitute a real threat. A finding's rank is driven by whether it sits on a short, probable attack path to value — **not** by raw CVSS. Distinct from **TAR** (observed temporal activity): an attack path is a structural statement about *possible* compromise routes, grounded in observed reachability but oriented toward what *could* happen. **AMAPC** formalizes this same shortest-weighted-path concept as a fleet-level board metric — the per-crown-jewel minimum, averaged (ADR-4003).
+A directed chain through the reachability graph from an **entry point** to a **crown jewel**, where each hop is an observed reachability edge whose destination service carries an exploitable vulnerability. Each hop is weighted by the probability an attacker can exploit the destination service on arrival; the path's score is the product of its hop probabilities — found as a shortest *weighted* path so the **most probable** route surfaces, depth-bounded to the few hops that constitute a real threat. A finding's rank is driven by whether it sits on a short, probable attack path to value — **not** by raw CVSS. Distinct from **Echo** (observed temporal activity): an attack path is a structural statement about *possible* compromise routes, grounded in observed reachability but oriented toward what *could* happen. **AMAPC** formalizes this same shortest-weighted-path concept as a fleet-level board metric — the per-crown-jewel minimum, averaged (ADR-4003).
 
 ## Chokepoint
 

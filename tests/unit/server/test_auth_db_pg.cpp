@@ -20,9 +20,12 @@
 
 #include "acquire_retry.hpp"
 #include "key_provider.hpp"
+#include "mfa_factor_state.hpp" // judge_local_mfa_binding: a stale proof must not re-match (#6079)
+#include "mfa_binding_gauge.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "pg/secret_codec.hpp"
+#include "session_store.hpp"
 #include "totp.hpp"
 
 #include <yuzu/server/auth.hpp>
@@ -37,9 +40,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
+#include <condition_variable>
 #include <expected>
+#include <functional>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -126,9 +134,15 @@ struct Harness {
     PgPool pool;
     AuthDB db;
 
+    // The background provisional-MFA reaper is OFF (`cleanup_interval_secs` 0), as in the shared
+    // yuzu::test::AuthDbPg fixture: no case here waits on its 60 s cadence, and with it on every
+    // destructor waited out the reaper's 1 s sleep step to join it - about 1 s per case. The
+    // production two-argument constructor (reaper on) is exercised by "AuthDB constructs,
+    // migrates, and opens" below.
     explicit Harness(const std::string& dsn)
         : provider(keys.path), codec(provider), conn(connect(dsn)),
-          pool(PgPool::Options{.conninfo = dsn, .size = 4}), db(pool, codec) {
+          pool(PgPool::Options{.conninfo = dsn, .size = 4}),
+          db(pool, codec, /*cleanup_interval_secs=*/0) {
         REQUIRE(codec.init(conn.get()).has_value());
         REQUIRE(pool.valid());
         REQUIRE(db.is_open());
@@ -153,6 +167,20 @@ TEST_CASE("is_store_unavailable classifies StoreBusy as unavailable (#2396)",
     CHECK(is_store_unavailable(AuthDBError::QueryFailed));
     CHECK(is_store_unavailable(AuthDBError::WriteFailed));
     CHECK(is_store_unavailable(AuthDBError::SecretUnavailable));
+    // #6995: a CSPRNG fault keeps its fail-closed 503 mapping. Dropping it from the
+    // helper would turn an MFA enrolment/regeneration entropy fault into a 500 or a
+    // "code rejected" response.
+    CHECK(is_store_unavailable(AuthDBError::EntropyUnavailable));
+    // #6995: the two named predicates split that set. Entropy is the one value that is
+    // fail-closed (is_store_unavailable) but NOT a store fault, so a site that counts store
+    // outages cannot misattribute it.
+    CHECK(yuzu::server::is_entropy_failure(AuthDBError::EntropyUnavailable));
+    CHECK_FALSE(yuzu::server::is_store_fault(AuthDBError::EntropyUnavailable));
+    for (const auto e : {AuthDBError::StoreBusy, AuthDBError::QueryFailed, AuthDBError::WriteFailed,
+                         AuthDBError::SecretUnavailable}) {
+        CHECK(yuzu::server::is_store_fault(e));
+        CHECK_FALSE(yuzu::server::is_entropy_failure(e));
+    }
     // ...and that genuine business outcomes stay OUT of it (never a 503).
     CHECK_FALSE(is_store_unavailable(AuthDBError::UserNotFound));
     CHECK_FALSE(is_store_unavailable(AuthDBError::InvalidCredentials));
@@ -226,9 +254,18 @@ TEST_CASE("acquire_with_bounded_retry rides a transient empty acquire out to suc
 
 TEST_CASE("AuthDB constructs, migrates, and opens", "[pg][auth_db]") {
     YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
-    Harness h{db.dsn()};
-    CHECK(h.db.is_ready());
-    CHECK(h.db.is_open());
+    // The PRODUCTION two-argument constructor, reaper thread on (60 s): the one case here that
+    // builds it, so its construction, and the join of its reaper on destruction, stay covered.
+    yuzu::test::TempDir keys;
+    FileKeyProvider provider(keys.path);
+    SecretCodec codec(provider);
+    PgConn conn = connect(db.dsn());
+    PgPool pool{PgPool::Options{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AuthDB adb(pool, codec);
+    REQUIRE(codec.init(conn.get()).has_value());
+    CHECK(adb.is_ready());
+    CHECK(adb.is_open());
 }
 
 TEST_CASE("AuthDB reports !is_open on a migration failure", "[pg][auth_db]") {
@@ -343,10 +380,13 @@ TEST_CASE("AuthDB::recheck_role_locked hands the current password_hash to the ca
     REQUIRE(h.db.upsert_user("rr", "h0", "s0", yuzu::server::auth::Role::admin).has_value());
     std::string seen_hash;
     yuzu::server::auth::Role seen_role = yuzu::server::auth::Role::user;
-    REQUIRE(h.db.recheck_role_locked("rr", [&](yuzu::server::auth::Role r, const std::string& hh) {
-                    seen_role = r;
-                    seen_hash = hh;
-                }).has_value());
+    REQUIRE(h.db.recheck_role_locked(
+                    "rr",
+                    [&](yuzu::server::auth::Role r, const std::string& hh, std::int64_t) {
+                        seen_role = r;
+                        seen_hash = hh;
+                    })
+                .has_value());
     CHECK(seen_role == yuzu::server::auth::Role::admin);
     CHECK(seen_hash == "h0");
     // A committed credential change (a plain UPDATE stands in for the owner's).
@@ -354,9 +394,9 @@ TEST_CASE("AuthDB::recheck_role_locked hands the current password_hash to the ca
                         "UPDATE auth.users SET password_hash = 'h1', salt_hex = 's1' "
                         "WHERE username = 'rr'")};
     REQUIRE(upd.ok());
-    REQUIRE(h.db.recheck_role_locked("rr", [&](yuzu::server::auth::Role, const std::string& hh) {
-                    seen_hash = hh;
-                }).has_value());
+    REQUIRE(h.db.recheck_role_locked("rr", [&](yuzu::server::auth::Role, const std::string& hh,
+                                               std::int64_t) { seen_hash = hh; })
+                .has_value());
     CHECK(seen_hash == "h1");
 }
 
@@ -385,7 +425,7 @@ TEST_CASE("AuthDB::mfa_verify_enrollment binds to the proven credential (Credent
     // The proven credential still stored → enrols.
     auto ok = h.db.mfa_verify_enrollment("bind", code, std::string("h0"));
     REQUIRE(ok.has_value());
-    CHECK(ok->size() == 10);
+    CHECK(ok->recovery_codes.size() == 10);
     CHECK(h.db.mfa_status("bind")->enrolled);
 }
 
@@ -516,7 +556,7 @@ TEST_CASE("AuthDB::mfa_verify_enrollment with no expected hash anchors to the ha
                               "UPDATE auth.users SET password_hash = 'h1' WHERE username = 'sett2'")};
             REQUIRE(u.ok());
         }
-        std::optional<std::expected<std::vector<std::string>, AuthDBError>> during;
+        std::optional<std::expected<AuthDB::MfaEnrolment, AuthDBError>> during;
         {
             std::jthread verifier(
                 [&] { during = h.db.mfa_verify_enrollment("sett2", code, std::nullopt); });
@@ -813,6 +853,7 @@ using yuzu::server::auth::EnrollmentTokenError;
 using yuzu::server::auth::PendingAgent;
 using yuzu::server::auth::PendingStatus;
 using yuzu::server::auth::RemovePendingOutcome;
+using yuzu::server::auth::PendingTransitionOutcome;
 
 PendingAgent mk_agent(const std::string& id, const std::string& host = "host") {
     PendingAgent a;
@@ -961,7 +1002,7 @@ TEST_CASE("AuthDB consume_and_enroll: admin-denied agent rolls the token use bac
     auto tok = h.db.create_token("t", 1, std::chrono::seconds(3600), "admin");
     REQUIRE(tok.has_value());
     REQUIRE(h.db.add_pending(mk_agent("evil")).value());
-    REQUIRE(h.db.deny_pending("evil", "alice").value());
+    REQUIRE(h.db.deny_pending("evil", "alice").value() == PendingTransitionOutcome::changed);
 
     // An attempted removal of the denied row is REFUSED (Fix 1) — the denial
     // holds, so the token below still cannot re-enroll the agent.
@@ -1028,7 +1069,7 @@ TEST_CASE("AuthDB consume_and_enroll: exactly one winner for max_uses=1 across c
     PgConn conn = connect(db.dsn());
     REQUIRE(codec.init(conn.get()).has_value());
     PgPool pool{PgPool::Options{.conninfo = db.dsn(), .size = 16}};
-    AuthDB adb(pool, codec);
+    AuthDB adb(pool, codec, /*cleanup_interval_secs=*/0);
     REQUIRE(adb.is_open());
 
     const std::string raw = make_token(adb, 1);
@@ -1049,7 +1090,7 @@ TEST_CASE("AuthDB consume_and_enroll: exactly N winners for max_uses=N across co
     PgConn conn = connect(db.dsn());
     REQUIRE(codec.init(conn.get()).has_value());
     PgPool pool{PgPool::Options{.conninfo = db.dsn(), .size = 16}};
-    AuthDB adb(pool, codec);
+    AuthDB adb(pool, codec, /*cleanup_interval_secs=*/0);
     REQUIRE(adb.is_open());
 
     const std::string raw = make_token(adb, 5);
@@ -1179,16 +1220,16 @@ TEST_CASE("AuthDB pending agents: add, five-state lookup, approve/deny/remove, e
     CHECK(**h.db.pending_status("agent-xyz") == PendingStatus::pending);
 
     // approve records the principal
-    CHECK(h.db.approve_pending("agent-xyz", "alice").value());
+    CHECK(h.db.approve_pending("agent-xyz", "alice").value() == PendingTransitionOutcome::changed);
     CHECK(**h.db.pending_status("agent-xyz") == PendingStatus::approved);
     CHECK(scalar(h.conn.get(), "SELECT status_changed_by FROM auth.pending_agents WHERE agent_id='agent-xyz'") == "alice");
-    CHECK_FALSE(h.db.approve_pending("ghost", "alice").value());
+    CHECK(h.db.approve_pending("ghost", "alice").value() == PendingTransitionOutcome::not_found);
 
     // deny
     REQUIRE(h.db.add_pending(mk_agent("agent-abc", "host2")).value());
-    CHECK(h.db.deny_pending("agent-abc", "bob").value());
+    CHECK(h.db.deny_pending("agent-abc", "bob").value() == PendingTransitionOutcome::changed);
     CHECK(**h.db.pending_status("agent-abc") == PendingStatus::denied);
-    CHECK_FALSE(h.db.deny_pending("ghost", "bob").value());
+    CHECK(h.db.deny_pending("ghost", "bob").value() == PendingTransitionOutcome::not_found);
 
     // list + filter (newest first, status carried)
     auto all = h.db.list_pending();
@@ -1229,14 +1270,53 @@ TEST_CASE("AuthDB pending agents: add, five-state lookup, approve/deny/remove, e
     CHECK(**h.db.pending_status("agent-xyz") == PendingStatus::approved);
 }
 
+// A stale Approve on a denied row used to flip it back to approved (reversing the denial) and
+// a stale Deny on an approved row used to flip an enrolled agent to denied: the UPDATE had no
+// status guard. Only a `pending` row moves; the principal and status of a decided row stay.
+TEST_CASE("AuthDB approve and deny are guarded transitions; a decided row is never reversed",
+          "[pg][auth_db][enrollment]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    for (const char* id : {"was-denied", "was-approved", "fresh"})
+        REQUIRE(h.db.add_pending(mk_agent(id)).value());
+    REQUIRE(h.db.deny_pending("was-denied", "admin").value() == PendingTransitionOutcome::changed);
+    REQUIRE(h.db.approve_pending("was-approved", "admin").value() ==
+            PendingTransitionOutcome::changed);
+
+    // Approve on a denied row: refused, the denial and its author stay.
+    CHECK(h.db.approve_pending("was-denied", "mallory").value() ==
+          PendingTransitionOutcome::wrong_status);
+    CHECK(**h.db.pending_status("was-denied") == PendingStatus::denied);
+    CHECK(scalar(h.conn.get(), "SELECT status_changed_by FROM auth.pending_agents WHERE agent_id='was-denied'") == "admin");
+
+    // Deny on an approved row: refused, the enrolled agent stays enrolled.
+    CHECK(h.db.deny_pending("was-approved", "mallory").value() ==
+          PendingTransitionOutcome::wrong_status);
+    CHECK(**h.db.pending_status("was-approved") == PendingStatus::approved);
+    CHECK(scalar(h.conn.get(), "SELECT status_changed_by FROM auth.pending_agents WHERE agent_id='was-approved'") == "admin");
+
+    // Repeating a decision is not a transition either, and an unknown id stays not_found.
+    CHECK(h.db.approve_pending("was-approved", "mallory").value() ==
+          PendingTransitionOutcome::wrong_status);
+    CHECK(h.db.deny_pending("was-denied", "mallory").value() ==
+          PendingTransitionOutcome::wrong_status);
+    CHECK(h.db.approve_pending("nobody", "mallory").value() == PendingTransitionOutcome::not_found);
+
+    // The still-pending row moves, exactly once.
+    CHECK(h.db.deny_pending("fresh", "carol").value() == PendingTransitionOutcome::changed);
+    CHECK(h.db.approve_pending("fresh", "mallory").value() ==
+          PendingTransitionOutcome::wrong_status);
+    CHECK(**h.db.pending_status("fresh") == PendingStatus::denied);
+}
+
 TEST_CASE("AuthDB bulk approve/deny transitions only currently-pending rows",
           "[pg][auth_db][enrollment]") {
     YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
     Harness h{db.dsn()};
     for (const char* id : {"p1", "p2", "p3", "d1", "a1"})
         REQUIRE(h.db.add_pending(mk_agent(id)).value());
-    REQUIRE(h.db.deny_pending("d1", "admin").value());
-    REQUIRE(h.db.approve_pending("a1", "admin").value());
+    REQUIRE(h.db.deny_pending("d1", "admin").value() == PendingTransitionOutcome::changed);
+    REQUIRE(h.db.approve_pending("a1", "admin").value() == PendingTransitionOutcome::changed);
 
     auto approved = h.db.approve_all_pending("carol");
     REQUIRE(approved.has_value());
@@ -1253,6 +1333,189 @@ TEST_CASE("AuthDB bulk approve/deny transitions only currently-pending rows",
     CHECK(denied->size() == 2);
     CHECK(**h.db.pending_status("q1") == PendingStatus::denied);
     CHECK(**h.db.pending_status("p1") == PendingStatus::approved); // earlier approvals untouched
+}
+
+// ── new-id charset re-check at row creation ─────────────────────────────────
+//
+// The Register handlers decide the charset gate from one status read; the writes
+// below re-apply it at the moment they would INSERT (opt-in `enforce_new_id_charset`,
+// default off so legacy callers are unchanged). An UPDATE of an existing row is never
+// refused: a legacy id keeps working.
+
+namespace {
+std::string token_use_count(PGconn* conn, const std::string& token_id) {
+    return scalar(conn, "SELECT use_count FROM auth.enrollment_tokens WHERE token_id = $1",
+                  {token_id});
+}
+std::string pending_rows_for(PGconn* conn, const std::string& id) {
+    return scalar(conn, "SELECT count(*) FROM auth.pending_agents WHERE agent_id = $1", {id});
+}
+} // namespace
+
+TEST_CASE("AuthDB consume_and_enroll(enforce_new_id_charset) refuses to CREATE a bad-charset row",
+          "[pg][auth_db][enrollment][5513]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+
+    for (const char* bad : {"bad id", "a@b", "..."}) {
+        INFO("id=" << bad);
+        auto tok = h.db.create_token("t", 0, std::chrono::seconds(3600), "admin");
+        REQUIRE(tok.has_value());
+
+        // enforce on, no row: refused, rolled back (no row, use NOT consumed).
+        auto refused = h.db.consume_and_enroll(tok->raw_token, bad, "h", "linux", "x86_64", "1",
+                                               /*enforce_new_id_charset=*/true);
+        REQUIRE(refused.has_value());
+        CHECK(refused->kind == CEK::charset_refused);
+        CHECK(pending_rows_for(h.conn.get(), bad) == "0");
+        CHECK(token_use_count(h.conn.get(), tok->token_id) == "0");
+
+        // enforce off (the default): the legacy behaviour is preserved.
+        auto legacy = h.db.consume_and_enroll(tok->raw_token, bad, "h", "linux", "x86_64", "1");
+        REQUIRE(legacy.has_value());
+        CHECK(legacy->kind == CEK::enrolled);
+        CHECK(pending_rows_for(h.conn.get(), bad) == "1");
+        CHECK(token_use_count(h.conn.get(), tok->token_id) == "1");
+    }
+}
+
+TEST_CASE("AuthDB consume_and_enroll(enforce_new_id_charset) still updates an EXISTING legacy row",
+          "[pg][auth_db][enrollment][5513]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+
+    // Pending legacy row.
+    REQUIRE(h.db.add_pending(mk_agent("bad id")).value());
+    auto tok = h.db.create_token("t", 0, std::chrono::seconds(3600), "admin");
+    REQUIRE(tok.has_value());
+    auto r = h.db.consume_and_enroll(tok->raw_token, "bad id", "h", "linux", "x86_64", "1", true);
+    REQUIRE(r.has_value());
+    CHECK(r->kind == CEK::enrolled);
+    CHECK(token_use_count(h.conn.get(), tok->token_id) == "1");
+    CHECK(**h.db.pending_status("bad id") == PendingStatus::approved);
+
+    // Already-approved legacy row: a second claim is again an update, consumed once more.
+    auto again = h.db.consume_and_enroll(tok->raw_token, "bad id", "h", "linux", "x86_64", "1", true);
+    REQUIRE(again.has_value());
+    CHECK(again->kind == CEK::enrolled);
+    CHECK(token_use_count(h.conn.get(), tok->token_id) == "2");
+
+    // A denied legacy row is still the admin_denied outcome, not charset_refused.
+    REQUIRE(h.db.add_pending(mk_agent("a@b")).value());
+    REQUIRE(h.db.deny_pending("a@b", "admin").value() == PendingTransitionOutcome::changed);
+    auto denied = h.db.consume_and_enroll(tok->raw_token, "a@b", "h", "linux", "x86_64", "1", true);
+    REQUIRE(denied.has_value());
+    CHECK(denied->kind == CEK::admin_denied);
+    CHECK(token_use_count(h.conn.get(), tok->token_id) == "2");
+}
+
+TEST_CASE("AuthDB consume_and_enroll(enforce_new_id_charset) is unchanged for a valid-charset id",
+          "[pg][auth_db][enrollment][5513]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    auto tok = h.db.create_token("t", 0, std::chrono::seconds(3600), "admin");
+    REQUIRE(tok.has_value());
+    auto r = h.db.consume_and_enroll(tok->raw_token, "good-id_1.2:3", "h", "linux", "x86_64", "1",
+                                     true);
+    REQUIRE(r.has_value());
+    CHECK(r->kind == CEK::enrolled);
+    CHECK(token_use_count(h.conn.get(), tok->token_id) == "1");
+    CHECK(**h.db.pending_status("good-id_1.2:3") == PendingStatus::approved);
+}
+
+TEST_CASE("AuthDB ensure_enrolled(enforce_new_id_charset) refuses to CREATE a bad-charset row",
+          "[pg][auth_db][enrollment][5513]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+
+    for (const char* bad : {"bad id", "a@b", "..."}) {
+        INFO("id=" << bad);
+        auto refused = h.db.ensure_enrolled(mk_agent(bad), "system", /*enforce=*/true);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == StoreError::CharsetRefused);
+        CHECK(pending_rows_for(h.conn.get(), bad) == "0");
+
+        // enforce off (the default): legacy behaviour preserved, the row is created.
+        auto legacy = h.db.ensure_enrolled(mk_agent(bad), "system");
+        REQUIRE(legacy.has_value());
+        CHECK(*legacy);
+        CHECK(pending_rows_for(h.conn.get(), bad) == "1");
+    }
+
+    // An existing legacy row (pending, approved) is updated/kept with enforce on.
+    REQUIRE(h.db.add_pending(mk_agent("legacy id")).value());
+    auto up = h.db.ensure_enrolled(mk_agent("legacy id"), "system", true);
+    REQUIRE(up.has_value());
+    CHECK(*up);
+    CHECK(**h.db.pending_status("legacy id") == PendingStatus::approved);
+    auto up2 = h.db.ensure_enrolled(mk_agent("legacy id"), "system", true);
+    REQUIRE(up2.has_value());
+    CHECK(*up2);
+
+    // A denied legacy row keeps answering false (denial), not CharsetRefused.
+    REQUIRE(h.db.add_pending(mk_agent("denied id")).value());
+    REQUIRE(h.db.deny_pending("denied id", "admin").value() == PendingTransitionOutcome::changed);
+    auto den = h.db.ensure_enrolled(mk_agent("denied id"), "system", true);
+    REQUIRE(den.has_value());
+    CHECK_FALSE(*den);
+
+    // Valid-charset id with enforce on: unchanged.
+    auto ok = h.db.ensure_enrolled(mk_agent("good-id"), "system", true);
+    REQUIRE(ok.has_value());
+    CHECK(*ok);
+    CHECK(**h.db.pending_status("good-id") == PendingStatus::approved);
+}
+
+TEST_CASE("AuthDB add_pending(enforce_new_id_charset) refuses to CREATE a bad-charset row",
+          "[pg][auth_db][enrollment][5513]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+
+    for (const char* bad : {"bad id", "a@b", "..."}) {
+        INFO("id=" << bad);
+        auto refused = h.db.add_pending(mk_agent(bad), /*enforce_new_id_charset=*/true);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == StoreError::CharsetRefused);
+        CHECK(pending_rows_for(h.conn.get(), bad) == "0");
+
+        // enforce off (the default): legacy behaviour preserved.
+        auto legacy = h.db.add_pending(mk_agent(bad));
+        REQUIRE(legacy.has_value());
+        CHECK(*legacy);
+        CHECK(pending_rows_for(h.conn.get(), bad) == "1");
+
+        // With the legacy row present, enforce on keeps the existing no-op `false`.
+        auto existing = h.db.add_pending(mk_agent(bad), true);
+        REQUIRE(existing.has_value());
+        CHECK_FALSE(*existing);
+        CHECK(pending_rows_for(h.conn.get(), bad) == "1");
+    }
+
+    // Valid-charset id with enforce on: added, then a second add is the plain `false`.
+    auto added = h.db.add_pending(mk_agent("good-id"), true);
+    REQUIRE(added.has_value());
+    CHECK(*added);
+    auto dup = h.db.add_pending(mk_agent("good-id"), true);
+    REQUIRE(dup.has_value());
+    CHECK_FALSE(*dup);
+}
+
+TEST_CASE("AuthDB kEnrollUpsertSql reports an insert only for a created row (xmax idiom)",
+          "[pg][auth_db][enrollment][5513]") {
+    // Pins, through the observable behaviour, that the INSERT-vs-UPDATE discriminator
+    // survives: a created row is refused under enforce, the same id once it exists is not.
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    auto first = h.db.ensure_enrolled(mk_agent("x y"), "system", true);
+    REQUIRE_FALSE(first.has_value());
+    CHECK(first.error() == StoreError::CharsetRefused);
+    REQUIRE(h.db.ensure_enrolled(mk_agent("x y"), "system", false).value());
+    // Row now exists: every further enforced call is an UPDATE and is never refused.
+    for (int i = 0; i < 3; ++i) {
+        auto r = h.db.ensure_enrolled(mk_agent("x y"), "system", true);
+        REQUIRE(r.has_value());
+        CHECK(*r);
+    }
 }
 
 TEST_CASE("AuthDB enrollment store degrade surfaces a typed error, never absent/empty",
@@ -1355,11 +1618,11 @@ TEST_CASE("AuthDB migrates v1 -> v2: clean enrollment/pending shape + import_met
     }
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
-    AuthDB adb{pool, codec};
-    REQUIRE(adb.is_open()); // the v2 step applied
+    AuthDB adb{pool, codec, /*cleanup_interval_secs=*/0};
+    REQUIRE(adb.is_open()); // the v2 and v3 steps applied
 
     PgConn conn = connect(db.dsn());
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "2");
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
 
     // v1 dead shapes gone, clean shape present (no `is_used`, has `max_uses`/`token_id`).
     CHECK(scalar(conn.get(), "SELECT count(*) FROM auth.enrollment_tokens") == "0");
@@ -1405,17 +1668,25 @@ TEST_CASE("AuthDB recovery codes regenerate + single-use consume", "[pg][auth_db
     YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
     Harness h{db.dsn()};
     REQUIRE(h.db.upsert_user("rec", "h", "s", yuzu::server::auth::Role::user).has_value());
+    // #6079: a recovery code is redeemable only by an ENROLLED account (the consume locks the
+    // users row with `mfa_enrolled_at IS NOT NULL`), so these fixtures enrol the account.
+    {
+        auto init = h.db.mfa_init_enrollment("rec", "Yuzu", std::nullopt);
+        REQUIRE(init.has_value());
+        REQUIRE(h.db.mfa_verify_enrollment("rec", totp_for(init->secret_base32), std::nullopt)
+                    .has_value());
+    }
 
-    auto codes = h.db.mfa_regenerate_recovery_codes("rec");
+    auto codes = h.db.mfa_regenerate_recovery_codes("rec", std::nullopt);
     REQUIRE(codes.has_value());
     REQUIRE(codes->size() == 10);
 
     const auto& one = (*codes)[0];
-    CHECK(h.db.mfa_consume_recovery_code("rec", one).value());
+    CHECK(h.db.mfa_consume_recovery_code("rec", one).value().ok);
     // Single-use: consuming again fails.
-    CHECK_FALSE(h.db.mfa_consume_recovery_code("rec", one).value());
+    CHECK_FALSE(h.db.mfa_consume_recovery_code("rec", one).value().ok);
     // A never-issued code fails cleanly (not an error).
-    CHECK_FALSE(h.db.mfa_consume_recovery_code("rec", "ZZZZZ-ZZZZZ").value());
+    CHECK_FALSE(h.db.mfa_consume_recovery_code("rec", "ZZZZZ-ZZZZZ").value().ok);
 }
 
 // ── #3779: concurrent recovery-code regenerate must serialize ───────────────
@@ -1435,6 +1706,14 @@ TEST_CASE("AuthDB MFA: concurrent recovery-code regenerate persists exactly one 
     YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
     Harness h{db.dsn()}; // pool size 4 — enough for two concurrent regenerates
     REQUIRE(h.db.upsert_user("regenrace", "h", "s", yuzu::server::auth::Role::user).has_value());
+    // #6079: a recovery code is redeemable only by an ENROLLED account (the consume locks the
+    // users row with `mfa_enrolled_at IS NOT NULL`), so these fixtures enrol the account.
+    {
+        auto init = h.db.mfa_init_enrollment("regenrace", "Yuzu", std::nullopt);
+        REQUIRE(init.has_value());
+        REQUIRE(h.db.mfa_verify_enrollment("regenrace", totp_for(init->secret_base32), std::nullopt)
+                    .has_value());
+    }
 
     std::atomic<int> ok{0};
     std::atomic<int> err{0};
@@ -1444,7 +1723,7 @@ TEST_CASE("AuthDB MFA: concurrent recovery-code regenerate persists exactly one 
         while (!go.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
-        auto r = h.db.mfa_regenerate_recovery_codes("regenrace");
+        auto r = h.db.mfa_regenerate_recovery_codes("regenrace", std::nullopt);
         if (r.has_value()) {
             *slot = *r;
             ok.fetch_add(1, std::memory_order_relaxed);
@@ -1474,8 +1753,8 @@ TEST_CASE("AuthDB MFA: concurrent recovery-code regenerate persists exactly one 
     // (its first code consumes), the other is cleanly dead (its first code does
     // not) — deterministic regardless of which thread committed last. Pre-fix,
     // ALL 20 rows are present so both would consume (this CHECK would fail).
-    const bool v1_live = h.db.mfa_consume_recovery_code("regenrace", v1[0]).value();
-    const bool v2_live = h.db.mfa_consume_recovery_code("regenrace", v2[0]).value();
+    const bool v1_live = h.db.mfa_consume_recovery_code("regenrace", v1[0]).value().ok;
+    const bool v2_live = h.db.mfa_consume_recovery_code("regenrace", v2[0]).value().ok;
     CHECK(v1_live != v2_live);
 
     // The consume above spent one code from the live set → 9 remain.
@@ -1490,7 +1769,7 @@ TEST_CASE("AuthDB MFA: regenerate for a nonexistent user returns UserNotFound",
           "[pg][auth_db][secrets]") {
     YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
     Harness h{db.dsn()};
-    auto r = h.db.mfa_regenerate_recovery_codes("nobody");
+    auto r = h.db.mfa_regenerate_recovery_codes("nobody", std::nullopt);
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error() == AuthDBError::UserNotFound);
 }
@@ -1505,15 +1784,61 @@ TEST_CASE("AuthDB MFA: regenerate refuses a deactivated account (no live codes)"
     YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
     Harness h{db.dsn()};
     REQUIRE(h.db.upsert_user("gone", "h", "s", yuzu::server::auth::Role::user).has_value());
-    REQUIRE(h.db.mfa_regenerate_recovery_codes("gone").has_value()); // seed a live set
+    REQUIRE(
+        h.db.mfa_regenerate_recovery_codes("gone", std::nullopt).has_value()); // seed a live set
     REQUIRE(h.db.remove_user("gone").has_value());                   // deactivate
 
-    auto r = h.db.mfa_regenerate_recovery_codes("gone");
+    auto r = h.db.mfa_regenerate_recovery_codes("gone", std::nullopt);
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error() == AuthDBError::UserNotFound);
     // mfa_status on a deactivated account also returns UserNotFound — there is no
     // active row to carry recovery codes, so none were (or could be) reissued.
     CHECK_FALSE(h.db.mfa_status("gone").has_value());
+}
+
+// #4058 residual: a deactivated account's recovery code must not be consumable.
+// remove_user() DELETEs the codes, which would hide the gap, so this deactivates
+// by raw UPDATE and leaves the code rows in place — the out-of-band state the
+// `is_active` guard exists for. Both the candidate SELECT and the consuming statement carry the
+// guard; this case pins the SELECT side (an inactive account yields no candidate, so the consuming
+// statement never runs). The in-lock side is pinned by the "deactivated between the scan and the
+// lock" section of "AuthDB recovery consume takes the users row lock first ...".
+TEST_CASE("AuthDB MFA: recovery code is not consumable on an inactive account (#4058)",
+          "[pg][auth_db][secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("deadrec", "h", "s", yuzu::server::auth::Role::user).has_value());
+    auto codes = h.db.mfa_regenerate_recovery_codes("deadrec", std::nullopt);
+    REQUIRE(codes.has_value());
+    REQUIRE(codes->size() == 10);
+
+    const char* v[] = {"deadrec"};
+    auto exec = [&](const char* sql) {
+        PgResult r{PQexecParams(h.conn.get(), sql, 1, nullptr, v, nullptr, nullptr, 0)};
+        REQUIRE(r.ok());
+        return r;
+    };
+    // #6079: consuming a code needs an enrolled factor (the consuming statement reads the factor
+    // generation under the row lock), so enrol by raw UPDATE; otherwise the later acceptance
+    // would fail for the wrong reason and the case would no longer isolate the `is_active` guard.
+    exec("UPDATE auth.users SET mfa_enrolled_at = now() WHERE username = $1");
+    exec("UPDATE auth.users SET is_active = FALSE WHERE username = $1");
+
+    // Inactive: a valid, unconsumed code is refused as "no match" (not an error).
+    auto refused = h.db.mfa_consume_recovery_code("deadrec", codes->front());
+    REQUIRE(refused.has_value());
+    CHECK_FALSE(refused->ok);
+
+    // ...and the row was not burned.
+    auto unconsumed = exec("SELECT COUNT(*) FROM auth.mfa_recovery_codes "
+                           "WHERE username = $1 AND consumed_at IS NULL");
+    CHECK(std::string(PQgetvalue(unconsumed.get(), 0, 0)) == "10");
+
+    // Reactivated: the same code works again (the guard keys on is_active, nothing else).
+    exec("UPDATE auth.users SET is_active = TRUE WHERE username = $1");
+    auto accepted = h.db.mfa_consume_recovery_code("deadrec", codes->front());
+    REQUIRE(accepted.has_value());
+    CHECK(accepted->ok);
 }
 
 // ── MFA enroll -> verify round trip THROUGH SecretCodec ──────────────────
@@ -1553,7 +1878,7 @@ TEST_CASE("AuthDB MFA enroll -> verify round trip is envelope-encrypted end to e
 
     auto verify = h.db.mfa_verify_enrollment("mfauser", code, std::nullopt);
     REQUIRE(verify.has_value());
-    CHECK(verify->size() == 10);
+    CHECK(verify->recovery_codes.size() == 10);
 
     // Enrolling twice is rejected.
     auto redo = h.db.mfa_init_enrollment("mfauser", "Yuzu", std::nullopt);
@@ -1570,17 +1895,121 @@ TEST_CASE("AuthDB MFA enroll -> verify round trip is envelope-encrypted end to e
     auto code2 = yuzu::server::mfa::generate(secret_view, counter + 1);
     auto login = h.db.mfa_verify_login_code("mfauser", code2);
     REQUIRE(login.has_value());
-    CHECK(*login == true);
+    CHECK(login->ok);
 
     // A wrong code is a clean `false`, not an error.
     auto wrong = h.db.mfa_verify_login_code("mfauser", "000000");
     REQUIRE(wrong.has_value());
-    CHECK(*wrong == false);
+    CHECK_FALSE(wrong->ok);
 
     REQUIRE(h.db.mfa_disable("mfauser").has_value());
     auto after_disable = h.db.mfa_status("mfauser");
     REQUIRE(after_disable.has_value());
     CHECK_FALSE(after_disable->enrolled);
+}
+
+// ── mfa_status result contract (unchanged by the single-lease restructure) ──────
+//
+// mfa_status is now on the hot path of the pre-routing MFA step-up chokepoint
+// (every gated request), so its result shape is pinned across every row state.
+
+namespace {
+// Enrol `username` end to end through the real codec.
+void enrol_user(AuthDB& db, const std::string& username) {
+    REQUIRE(db.upsert_user(username, "h", "s", yuzu::server::auth::Role::user).has_value());
+    auto init = db.mfa_init_enrollment(username, "Yuzu", std::nullopt);
+    REQUIRE(init.has_value());
+    auto raw = yuzu::server::mfa::base32_decode(init->secret_base32);
+    REQUIRE(raw.has_value());
+    auto view = std::string_view(reinterpret_cast<const char*>(raw->data()), raw->size());
+    auto code = yuzu::server::mfa::generate(
+        view, yuzu::server::mfa::current_counter(std::chrono::system_clock::now()));
+    REQUIRE(db.mfa_verify_enrollment(username, code, std::nullopt).has_value());
+}
+} // namespace
+
+TEST_CASE("AuthDB mfa_status: result contract per row state (enrolled / not enrolled / "
+          "mid-enrollment / unknown / invalid)",
+          "[pg][auth_db][mfa]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+
+    // Enrolled: enrolled flag, an enrollment timestamp, and the full recovery set.
+    enrol_user(h.db, "stat_enrolled");
+    auto enrolled = h.db.mfa_status("stat_enrolled");
+    REQUIRE(enrolled.has_value());
+    CHECK(enrolled->enrolled);
+    CHECK_FALSE(enrolled->enrolled_at.empty());
+    CHECK(enrolled->disabled_at.empty());
+    CHECK(enrolled->recovery_codes_remaining == 10);
+
+    // Not enrolled: a plain account with no MFA state at all.
+    REQUIRE(h.db.upsert_user("stat_plain", "h", "s", yuzu::server::auth::Role::user).has_value());
+    auto plain = h.db.mfa_status("stat_plain");
+    REQUIRE(plain.has_value());
+    CHECK_FALSE(plain->enrolled);
+    CHECK(plain->enrolled_at.empty());
+    CHECK(plain->recovery_codes_remaining == 0);
+
+    // Mid-enrollment: a provisional secret is set but mfa_enrolled_at is NULL.
+    // That is NOT enrolled (and must not need the secret to decrypt).
+    REQUIRE(h.db.upsert_user("stat_mid", "h", "s", yuzu::server::auth::Role::user).has_value());
+    REQUIRE(h.db.mfa_init_enrollment("stat_mid", "Yuzu", std::nullopt).has_value());
+    REQUIRE_FALSE(read_secret_hex(h.conn.get(), "stat_mid").empty());
+    auto mid = h.db.mfa_status("stat_mid");
+    REQUIRE(mid.has_value());
+    CHECK_FALSE(mid->enrolled);
+    CHECK(mid->enrolled_at.empty());
+    CHECK(mid->recovery_codes_remaining == 0);
+
+    // Unknown user / invalid username keep their distinct errors.
+    auto unknown = h.db.mfa_status("stat_nobody");
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error() == AuthDBError::UserNotFound);
+    auto invalid = h.db.mfa_status("bad name!");
+    REQUIRE_FALSE(invalid.has_value());
+    CHECK(invalid.error() == AuthDBError::InvalidUsername);
+
+    // Fail-closed is preserved: an enrolled row whose secret cannot decrypt is
+    // SecretUnavailable, never enrolled=false.
+    corrupt_secret(h.conn.get(), "stat_enrolled");
+    auto corrupt = h.db.mfa_status("stat_enrolled");
+    REQUIRE_FALSE(corrupt.has_value());
+    CHECK(corrupt.error() == AuthDBError::SecretUnavailable);
+}
+
+// Regression: mfa_status used to hold its first pool lease while acquiring a
+// SECOND for the recovery-code count. On a saturated pool (every worker inside
+// mfa_status, as under the step-up chokepoint) that starves itself. With a
+// pool of exactly one connection the nested acquire can NEVER succeed, so the
+// count was silently dropped to 0 (the best-effort branch swallowing the
+// failed acquire). One lease must be enough: the count is present.
+TEST_CASE("AuthDB mfa_status: completes on a single-connection pool (no nested lease)",
+          "[pg][auth_db][mfa]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    enrol_user(h.db, "nest_user");
+
+    PgPool tiny{PgPool::Options{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(tiny.valid());
+    // A codec registers a secret column once, so the second AuthDB needs its own
+    // (same provider, so it resolves the KEK the Harness codec minted).
+    SecretCodec tiny_codec(h.provider);
+    AuthDB tiny_db{tiny, tiny_codec, /*cleanup_interval_secs=*/0};
+    REQUIRE(tiny_db.is_open());
+    REQUIRE(tiny_codec.init(h.conn.get()).has_value());
+
+    auto status = tiny_db.mfa_status("nest_user");
+
+    REQUIRE(status.has_value());
+    CHECK(status->enrolled);
+    // The discriminator: the count is best-effort and falls back to 0 if a second lease is
+    // attempted on the one-connection pool and fails. Elapsed time is NOT asserted:
+    // try_acquire_for fast-fails on saturation, so a nested acquire does not reliably stall, and
+    // a wall-clock bound would only add a flake risk on a loaded runner.
+    CHECK(status->recovery_codes_remaining == 10);
+    // The lease was returned.
+    CHECK(tiny.in_use() == 0);
 }
 
 // ── #3762: enrollment double-verify is atomic — one winner, no orphaned codes ──
@@ -1621,7 +2050,7 @@ TEST_CASE("AuthDB MFA: concurrent enrollment verify enrolls exactly once, no orp
         }
         auto r = h.db.mfa_verify_enrollment("enrollrace", code, std::nullopt);
         if (r.has_value()) {
-            *slot = *r;
+            *slot = r->recovery_codes;
             ok.fetch_add(1, std::memory_order_relaxed);
         } else if (r.error() == AuthDBError::MfaAlreadyEnrolled) {
             already.fetch_add(1, std::memory_order_relaxed);
@@ -1650,7 +2079,7 @@ TEST_CASE("AuthDB MFA: concurrent enrollment verify enrolls exactly once, no orp
     REQUIRE(status.has_value());
     CHECK(status->enrolled);
     CHECK(status->recovery_codes_remaining == 10);
-    CHECK(h.db.mfa_consume_recovery_code("enrollrace", winner[0]).value());
+    CHECK(h.db.mfa_consume_recovery_code("enrollrace", winner[0]).value().ok);
 }
 
 // ── #3762: white-box coverage of the enrollment guard's WHERE predicate ─────
@@ -1723,6 +2152,213 @@ TEST_CASE("AuthDB MFA: enrollment guard claims only the row whose stored secret 
     CHECK(run_guard(kSecretA) == 0);
 }
 
+// ── #3808: the 0-row classifier grades a lost enroll-verify race by its real cause ──
+//
+// When the guarded UPDATE above matches nothing, `mfa_verify_enrollment` runs ONE classify
+// SELECT and maps its four facts through the pure `detail::classify_enroll_verify_miss`.
+// The REAL race is driven by the test further below. These two pin the halves separately:
+// the precedence ladder over every boolean combination, and the classify SELECT's facts
+// against seeded rows. NOTE the facts test runs a hand-copied MIRROR of the production
+// SELECT: it documents the SQL's semantics and CANNOT detect the production statement
+// drifting (mutating the production SQL leaves it green). The real-race test below is the
+// guard for that; do not cite this one as closure evidence.
+// The point of the whole ladder: a benign concurrent cancel must NOT land on WriteFailed,
+// which `is_store_unavailable()` routes to a false 503 + degrade metric.
+TEST_CASE("AuthDB MFA: classify_enroll_verify_miss precedence covers every combination (#3808)",
+          "[auth_db][mfa]") {
+    using yuzu::server::AuthDBError;
+    using yuzu::server::detail::classify_enroll_verify_miss;
+    for (int bits = 0; bits < 16; ++bits) {
+        const bool active = (bits & 8) != 0;
+        const bool enrolled = (bits & 4) != 0;
+        const bool cred = (bits & 2) != 0;
+        const bool secret_differs = (bits & 1) != 0;
+        AuthDBError want = AuthDBError::WriteFailed; // inactive, or nothing explains the miss
+        if (active) {
+            if (enrolled)
+                want = AuthDBError::MfaAlreadyEnrolled;
+            else if (cred)
+                want = AuthDBError::CredentialChanged; // outranks a cancel: a reset wipes the secret
+            else if (secret_differs)
+                want = AuthDBError::MfaEnrollmentCancelled;
+        }
+        CAPTURE(bits);
+        CHECK(classify_enroll_verify_miss(active, enrolled, cred, secret_differs) == want);
+    }
+    // The new outcome is a business result, never a store outage.
+    CHECK_FALSE(yuzu::server::is_store_unavailable(AuthDBError::MfaEnrollmentCancelled));
+}
+
+TEST_CASE("AuthDB MFA: enroll-verify classify SELECT reports a disabled or rotated secret (#3808)",
+          "[pg][auth_db][secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("enrollclass", "anchorhash", "s", yuzu::server::auth::Role::user)
+                .has_value());
+
+    auto set_col = [&](const char* sql) {
+        const char* v[] = {"enrollclass"};
+        PgResult r{PQexecParams(h.conn.get(), sql, 1, nullptr, v, nullptr, nullptr, 0)};
+        REQUIRE(r.ok());
+    };
+    auto provisional = [&] {
+        set_col("UPDATE auth.users SET is_active = TRUE, mfa_enrolled_at = NULL, "
+                "mfa_totp_secret = decode('0011223344','hex') WHERE username = $1");
+    };
+    // The exact classify statement from mfa_verify_enrollment: $2 = credential anchor,
+    // $3 = hex of the secret that was loaded and verified.
+    struct Facts {
+        bool active, enrolled, cred_changed, secret_differs;
+    };
+    auto classify = [&](const char* anchor, const char* loaded_hex) -> Facts {
+        const char* v[] = {"enrollclass", anchor, loaded_hex};
+        PgResult r{PQexecParams(h.conn.get(),
+                                "SELECT is_active, (mfa_enrolled_at IS NOT NULL), "
+                                "(password_hash IS DISTINCT FROM $2), "
+                                "(mfa_totp_secret IS DISTINCT FROM decode($3, 'hex')) "
+                                "FROM auth.users WHERE username = $1",
+                                3, nullptr, v, nullptr, nullptr, 0)};
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(r.get()) == 1);
+        auto b = [&](int c) { return std::string(PQgetvalue(r.get(), 0, c)) == "t"; };
+        return {b(0), b(1), b(2), b(3)};
+    };
+    const char* kLoadedA = "0011223344";
+
+    // Untouched provisional row: no fact set, so a miss would be unexplained (WriteFailed).
+    provisional();
+    auto f = classify("anchorhash", kLoadedA);
+    CHECK((f.active && !f.enrolled && !f.cred_changed && !f.secret_differs));
+
+    // Plain disable: mfa_disable NULLed the secret -> secret_differs (NULL IS DISTINCT FROM A).
+    provisional();
+    set_col("UPDATE auth.users SET mfa_totp_secret = NULL WHERE username = $1");
+    f = classify("anchorhash", kLoadedA);
+    CHECK((f.active && !f.enrolled && !f.cred_changed && f.secret_differs));
+
+    // Disable + re-init: a different provisional secret B -> secret_differs.
+    provisional();
+    set_col("UPDATE auth.users SET mfa_totp_secret = decode('aabbccddee','hex') WHERE username = $1");
+    f = classify("anchorhash", kLoadedA);
+    CHECK((f.active && !f.enrolled && !f.cred_changed && f.secret_differs));
+
+    // Password reset also wipes the secret: BOTH facts are set, and the ladder lets
+    // CredentialChanged win (covered by the precedence test above).
+    provisional();
+    set_col("UPDATE auth.users SET mfa_totp_secret = NULL, password_hash = 'newhash' WHERE username = $1");
+    f = classify("anchorhash", kLoadedA);
+    CHECK((f.active && !f.enrolled && f.cred_changed && f.secret_differs));
+
+    // Enrolled by a concurrent winner.
+    provisional();
+    set_col("UPDATE auth.users SET mfa_enrolled_at = now() WHERE username = $1");
+    f = classify("anchorhash", kLoadedA);
+    CHECK((f.active && f.enrolled));
+
+    // Deactivated: the ladder's first rung (WriteFailed) keys off this.
+    provisional();
+    set_col("UPDATE auth.users SET is_active = FALSE WHERE username = $1");
+    f = classify("anchorhash", kLoadedA);
+    CHECK_FALSE(f.active);
+}
+
+// ── #3808: the REAL race, through the real mfa_verify_enrollment ─────────────
+//
+// The two tests above pin the ladder and the classify SELECT's facts separately. This one
+// drives the actual production path: a committed `mfa_disable` (or disable + re-init) landing
+// BETWEEN the verify's secret load and its guarded UPDATE. `run_enroll_verify_race` holds a row
+// lock so the UPDATE queues, rendezvouses on pg_stat_activity (no sleeps), commits the
+// interference, and the released UPDATE re-evaluates its WHERE to 0 rows. The grade it gets
+// decides whether the operator sees a benign "cancelled" or a false store-outage 503.
+TEST_CASE("AuthDB MFA: a disable that lands inside enroll-verify is MfaEnrollmentCancelled, "
+          "not a store outage (#3808)",
+          "[pg][auth_db][secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+
+    struct Outcome {
+        std::optional<AuthDBError> error;
+        bool enrolled_after = true;
+    };
+    // Enrol `user` up to (but not through) the verify, race `interfering_sql` into the window,
+    // and report what the verify returned plus whether the row ended up enrolled.
+    auto race = [&](const std::string& user, std::initializer_list<const char*> interfering_sql) {
+        REQUIRE(h.db.upsert_user(user, "pwhash", "s", yuzu::server::auth::Role::user).has_value());
+        auto init = h.db.mfa_init_enrollment(user, "Yuzu", std::nullopt);
+        REQUIRE(init.has_value());
+        auto raw = yuzu::server::mfa::base32_decode(init->secret_base32);
+        REQUIRE(raw.has_value());
+        const auto code = yuzu::server::mfa::generate(
+            std::string_view(reinterpret_cast<const char*>(raw->data()), raw->size()),
+            yuzu::server::mfa::current_counter(std::chrono::system_clock::now()));
+
+        Outcome out;
+        const bool queued = yuzu::test::run_enroll_verify_race(db.dsn(), user, interfering_sql, [&] {
+            auto r = h.db.mfa_verify_enrollment(user, code, std::nullopt);
+            if (!r.has_value())
+                out.error = r.error();
+            else
+                out.error.reset();
+        });
+        // The victim's UPDATE was really queued behind the lock, so the 0-row branch ran.
+        REQUIRE(queued);
+
+        const char* v[] = {user.c_str()};
+        PgResult e{PQexecParams(h.conn.get(),
+                                "SELECT (mfa_enrolled_at IS NOT NULL) FROM auth.users WHERE "
+                                "username = $1",
+                                1, nullptr, v, nullptr, nullptr, 0)};
+        REQUIRE(e.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(e.get()) == 1);
+        out.enrolled_after = std::string(PQgetvalue(e.get(), 0, 0)) == "t";
+        return out;
+    };
+
+    // What mfa_disable does to the row: secret and enrolled_at both NULL.
+    const char* const kDisable =
+        "UPDATE auth.users SET mfa_totp_secret = NULL, mfa_enrolled_at = NULL WHERE username = $1";
+
+    SECTION("plain disable -> cancelled, nothing enrolled, not a store outage") {
+        auto o = race("raceplain", {kDisable});
+        REQUIRE(o.error.has_value());
+        CHECK(*o.error == AuthDBError::MfaEnrollmentCancelled);
+        CHECK_FALSE(yuzu::server::is_store_unavailable(*o.error));
+        CHECK_FALSE(o.enrolled_after);
+    }
+
+    SECTION("disable + re-init to a DIFFERENT secret -> cancelled, never enrolled over it") {
+        auto o = race("racerotated",
+                      {"UPDATE auth.users SET mfa_totp_secret = decode('aabbccddee','hex'), "
+                       "mfa_enrolled_at = NULL WHERE username = $1"});
+        REQUIRE(o.error.has_value());
+        CHECK(*o.error == AuthDBError::MfaEnrollmentCancelled);
+        CHECK_FALSE(yuzu::server::is_store_unavailable(*o.error));
+        // The #3781 guarantee: the account is NOT enrolled against a secret whose code was
+        // never verified.
+        CHECK_FALSE(o.enrolled_after);
+    }
+
+    SECTION("a password change in the same window outranks the cancel") {
+        // A reset also wipes the provisional secret, so BOTH facts are true; the uniform-401
+        // CredentialChanged refusal must win.
+        auto o = race("racecred",
+                      {kDisable, "UPDATE auth.users SET password_hash = 'changedhash' WHERE "
+                                 "username = $1"});
+        REQUIRE(o.error.has_value());
+        CHECK(*o.error == AuthDBError::CredentialChanged);
+        CHECK_FALSE(o.enrolled_after);
+    }
+
+    SECTION("an interference that changes nothing keeps the victim's success (control)") {
+        // Same lock-and-release dance with a no-op "interference": the guard must still let a
+        // legitimate verify through, proving the cancel above comes from the row change and not
+        // from the lock choreography itself.
+        auto o = race("racecontrol", {"UPDATE auth.users SET updated_at = now() WHERE username = $1"});
+        CHECK_FALSE(o.error.has_value());
+        CHECK(o.enrolled_after);
+    }
+}
+
 // ── #3762: the enrollment guard must NOT wedge a legitimate re-enroll ───────
 //
 // The `mfa_enrolled_at IS NULL` guard is safe against blocking a post-disable
@@ -1748,7 +2384,7 @@ TEST_CASE("AuthDB MFA: disable then re-enroll succeeds — the guard does not we
             sv, yuzu::server::mfa::current_counter(std::chrono::system_clock::now()));
         auto verify = h.db.mfa_verify_enrollment("reenroll", code, std::nullopt);
         REQUIRE(verify.has_value());
-        CHECK(verify->size() == 10);
+        CHECK(verify->recovery_codes.size() == 10);
     };
 
     enroll_once();
@@ -1807,7 +2443,7 @@ TEST_CASE("AuthDB MFA: concurrent submission of one valid code succeeds exactly 
         auto r = h.db.mfa_verify_login_code("racer", login_code);
         if (!r.has_value())
             errored.fetch_add(1, std::memory_order_relaxed);
-        else if (*r)
+        else if (r->ok)
             ok.fetch_add(1, std::memory_order_relaxed);
         else
             rejected.fetch_add(1, std::memory_order_relaxed);
@@ -1827,7 +2463,7 @@ TEST_CASE("AuthDB MFA: concurrent submission of one valid code succeeds exactly 
     // And the code stays burned for any later attempt.
     auto replay = h.db.mfa_verify_login_code("racer", login_code);
     REQUIRE(replay.has_value());
-    CHECK(*replay == false);
+    CHECK_FALSE(replay->ok);
 }
 
 // ── #2399: white-box coverage of the monotonic guard's WHERE predicate ──────
@@ -2121,7 +2757,7 @@ TEST_CASE("AuthDB MFA: a genuinely NOT-enrolled user still verifies as a plain f
 
     auto login = h.db.mfa_verify_login_code("noenroll", "123456");
     REQUIRE(login.has_value());
-    CHECK(*login == false);
+    CHECK_FALSE(login->ok);
 }
 
 TEST_CASE("AuthDB MFA fail-closed: mfa_init_enrollment never mints a fresh secret over a "
@@ -2172,4 +2808,1797 @@ TEST_CASE("AuthDB MFA fail-closed: mfa_verify_enrollment refuses a corrupted pro
     CHECK_FALSE(status->enrolled);
 }
 
+// ── MfaStatus enrolment state and the enrolment instant column (#6079) ───────
+// `mfa_status` reports whether a factor is enrolled and the account's factor generation; the
+// enrolment instant itself is the Postgres-authored `mfa_enrolled_at` column.
+
+namespace {
+std::int64_t db_now_ms(PGconn* conn) {
+    PgResult r{PQexec(conn, "SELECT (extract(epoch from now())*1000)::bigint")};
+    REQUIRE(r.status() == PGRES_TUPLES_OK);
+    REQUIRE(PQntuples(r.get()) == 1);
+    return std::stoll(PQgetvalue(r.get(), 0, 0));
+}
+
+void enroll(AuthDB& db, const std::string& user) {
+    auto init = db.mfa_init_enrollment(user, "Yuzu", std::nullopt);
+    REQUIRE(init.has_value());
+    auto raw = yuzu::server::mfa::base32_decode(init->secret_base32);
+    REQUIRE(raw.has_value());
+    const auto code = yuzu::server::mfa::generate(
+        std::string_view(reinterpret_cast<const char*>(raw->data()), raw->size()),
+        yuzu::server::mfa::current_counter(std::chrono::system_clock::now()));
+    REQUIRE(db.mfa_verify_enrollment(user, code, std::nullopt).has_value());
+}
+} // namespace
+
+namespace {
+std::int64_t enrolled_column_ms(PGconn* conn, const char* user) {
+    return std::stoll(scalar(conn,
+                             "SELECT COALESCE((extract(epoch from mfa_enrolled_at)*1000)::bigint, "
+                             "0) FROM auth.users WHERE username = $1",
+                             {user}));
+}
+} // namespace
+
+TEST_CASE("AuthDB::mfa_status is not enrolled, at generation 0, for a user who never enrolled, "
+          "including one with only a provisional secret",
+          "[pg][authdb][mfa]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("d1", "h", "s", yuzu::server::auth::Role::user).has_value());
+
+    auto never = h.db.mfa_status("d1");
+    REQUIRE(never.has_value());
+    CHECK_FALSE(never->enrolled);
+    CHECK(never->factor_gen == 0);
+    CHECK(enrolled_column_ms(h.conn.get(), "d1") == 0);
+
+    REQUIRE(h.db.mfa_init_enrollment("d1", "Yuzu", std::nullopt).has_value());
+    auto provisional = h.db.mfa_status("d1");
+    REQUIRE(provisional.has_value());
+    CHECK_FALSE(provisional->enrolled);
+    CHECK(provisional->factor_gen == 0);
+    CHECK(enrolled_column_ms(h.conn.get(), "d1") == 0);
+}
+
+TEST_CASE("AuthDB enrolment stamps mfa_enrolled_at with the database instant that completed it",
+          "[pg][authdb][mfa]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("d2", "h", "s", yuzu::server::auth::Role::user).has_value());
+
+    const std::int64_t lo = db_now_ms(h.conn.get());
+    enroll(h.db, "d2");
+    const std::int64_t hi = db_now_ms(h.conn.get());
+
+    auto st = h.db.mfa_status("d2");
+    REQUIRE(st.has_value());
+    REQUIRE(st->enrolled);
+    CHECK(st->factor_gen > 0);
+    const std::int64_t at = enrolled_column_ms(h.conn.get(), "d2");
+    CHECK(at >= lo);
+    CHECK(at <= hi);
+    CHECK(at > 0);
+}
+
+TEST_CASE(
+    "AuthDB::mfa_status reports not enrolled after mfa_disable and a different generation and "
+    "a later instant on re-enrolment",
+    "[pg][authdb][mfa]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("d3", "h", "s", yuzu::server::auth::Role::user).has_value());
+    enroll(h.db, "d3");
+    auto first = h.db.mfa_status("d3");
+    REQUIRE(first.has_value());
+    REQUIRE(first->enrolled);
+    const std::int64_t first_at = enrolled_column_ms(h.conn.get(), "d3");
+    REQUIRE(first_at > 0);
+
+    REQUIRE(h.db.mfa_disable("d3").has_value());
+    auto off = h.db.mfa_status("d3");
+    REQUIRE(off.has_value());
+    CHECK_FALSE(off->enrolled);
+    CHECK(enrolled_column_ms(h.conn.get(), "d3") == 0);
+
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(20)); // ms resolution: force a later instant
+    const std::int64_t lo = db_now_ms(h.conn.get());
+    enroll(h.db, "d3");
+    auto again = h.db.mfa_status("d3");
+    REQUIRE(again.has_value());
+    CHECK(again->enrolled);
+    CHECK(again->factor_gen > 0);
+    CHECK(again->factor_gen != first->factor_gen);
+    const std::int64_t again_at = enrolled_column_ms(h.conn.get(), "d3");
+    CHECK(again_at >= lo);
+    CHECK(again_at > first_at);
+}
+
+// ── #6079: database-owned MFA factor generation (auth v3) ────────────────────
+//
+// The generation is assigned a fresh random positive token by a row trigger on EVERY change of
+// `mfa_enrolled_at`, whichever binary issued the write, so "which factor is enrolled right now"
+// cannot be forged by a repeated or skewed enrolment timestamp, and a restored row cannot
+// re-issue a value a surviving stored proof carries. Consumers compare it for equality only. The
+// three verifiers return the generation read under the row lock plus the DATABASE instant captured
+// by the statement that loaded the secret (or the recovery candidates), before any cryptographic
+// check, and publish success only after COMMIT.
+
+namespace {
+
+// The pinned trigger function body, copied from auth_db.cpp's kUsersMfaFactorGenBody on purpose:
+// the validation compares prosrc byte for byte, so a change to the production text must fail here
+// and be re-pinned deliberately.
+constexpr const char* kBindingFnBody =
+    "\nBEGIN\n"
+    "  IF NEW.mfa_enrolled_at IS DISTINCT FROM OLD.mfa_enrolled_at THEN\n"
+    "    NEW.mfa_factor_gen := ('x' || substr(replace(gen_random_uuid()::text, '-', ''), 18, 15))"
+    "::bit(60)::bigint + 1;\n"
+    "    IF NEW.mfa_factor_gen = OLD.mfa_factor_gen THEN\n"
+    "      NEW.mfa_factor_gen := OLD.mfa_factor_gen + 1;\n"
+    "    END IF;\n"
+    "  ELSE\n"
+    "    NEW.mfa_factor_gen := OLD.mfa_factor_gen;\n"
+    "  END IF;\n"
+    "  RETURN NEW;\n"
+    "END\n";
+
+void run_sql(PGconn* c, const std::string& stmt) {
+    PgResult r{PQexec(c, stmt.c_str())};
+    INFO(stmt << " -> " << PQerrorMessage(c));
+    REQUIRE(r.ok());
+}
+
+std::int64_t gen_of(PGconn* c, const std::string& user) {
+    return std::stoll(
+        scalar(c, "SELECT mfa_factor_gen FROM auth.users WHERE username = $1", {user}));
+}
+
+std::int64_t counter_of(PGconn* c, const std::string& user) {
+    return std::stoll(
+        scalar(c, "SELECT mfa_last_counter FROM auth.users WHERE username = $1", {user}));
+}
+
+std::string code_ids(PGconn* c, const std::string& user) {
+    return scalar(c,
+                  "SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), '') "
+                  "FROM auth.mfa_recovery_codes WHERE username = $1",
+                  {user});
+}
+
+std::string code_for(const std::string& secret_b32, bool next_step) {
+    auto raw = yuzu::server::mfa::base32_decode(secret_b32);
+    REQUIRE(raw.has_value());
+    auto counter = yuzu::server::mfa::current_counter(std::chrono::system_clock::now());
+    if (next_step)
+        counter += 1;
+    return yuzu::server::mfa::generate(
+        std::string_view(reinterpret_cast<const char*>(raw->data()), raw->size()), counter);
+}
+
+struct Enrolled {
+    AuthDB::MfaEnrolment result;
+    std::string secret_b32;
+};
+
+Enrolled enroll_full(AuthDB& db, const std::string& user) {
+    auto init = db.mfa_init_enrollment(user, "Yuzu", std::nullopt);
+    REQUIRE(init.has_value());
+    auto e = db.mfa_verify_enrollment(user, code_for(init->secret_base32, false), std::nullopt);
+    REQUIRE(e.has_value());
+    return Enrolled{std::move(*e), init->secret_base32};
+}
+
+// A store built over a FRESH, un-initialised codec on the same database: exactly the boot path
+// (migrations + the trigger validation) with no secret to decrypt.
+bool second_store_opens(const std::string& dsn) {
+    yuzu::test::TempDir keys{"yuzu_test_keys_"};
+    FileKeyProvider provider(keys.path);
+    SecretCodec codec(provider);
+    PgPool pool{{.conninfo = dsn, .size = 1}};
+    AuthDB second{pool, codec, /*cleanup_interval_secs=*/0};
+    return second.is_open();
+}
+
+constexpr const char* kRestoreTriggerSql =
+    "ALTER TABLE auth.users ENABLE ALWAYS TRIGGER users_mfa_factor_gen";
+
+// A deferred constraint trigger that raises at COMMIT: the COMMIT itself fails after every
+// statement succeeded (the idiom of test_auth_password.cpp's "COMMIT itself fails" case).
+void install_commit_failer(PGconn* c, const std::string& table, const std::string& event) {
+    run_sql(c, "CREATE OR REPLACE FUNCTION public.yuzu_test_fail_commit() RETURNS trigger LANGUAGE "
+               "plpgsql AS $$ BEGIN RAISE EXCEPTION 'forced commit failure'; END $$");
+    run_sql(c, "CREATE CONSTRAINT TRIGGER yuzu_test_fail_commit AFTER " + event + " ON " + table +
+                   " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "
+                   "public.yuzu_test_fail_commit()");
+}
+
+void remove_commit_failer(PGconn* c, const std::string& table) {
+    run_sql(c, "DROP TRIGGER yuzu_test_fail_commit ON " + table);
+}
+
+} // namespace
+
+TEST_CASE("AuthDB migrates v3 -> v4: the MFA budget columns are added with inert defaults",
+          "[pg][auth_db][migration][mfa_budget]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    {
+        yuzu::test::TempDir keys{"yuzu_test_keys_"};
+        FileKeyProvider provider(keys.path);
+        SecretCodec codec(provider);
+        PgConn conn = connect(db.dsn());
+        REQUIRE(codec.init(conn.get()).has_value());
+        AuthDB first{pool, codec, 0};
+        REQUIRE(first.is_open());
+    }
+    PgConn conn = connect(db.dsn());
+    // Rewind to the v3 shape and seed a row that predates the columns.
+    run_sql(conn.get(), "ALTER TABLE auth.users DROP COLUMN mfa_failed_count, "
+                        "DROP COLUMN mfa_locked_until, DROP COLUMN mfa_last_attempt_at, "
+                        "DROP COLUMN idp_admin_group, DROP COLUMN idp_admin_asserted_at");
+    run_sql(conn.get(), "UPDATE public.schema_meta SET version = 3 WHERE store = 'auth'");
+    run_sql(conn.get(), "INSERT INTO auth.users (username) VALUES ('seed_v3')");
+    CHECK(second_store_opens(db.dsn())); // applies v4 and v5
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
+    CHECK(scalar(conn.get(), "SELECT mfa_failed_count FROM auth.users WHERE username='seed_v3'") ==
+          "0");
+    CHECK(scalar(conn.get(),
+                 "SELECT (mfa_locked_until IS NULL AND mfa_last_attempt_at IS NULL)::text FROM "
+                 "auth.users WHERE username='seed_v3'") == "true");
+}
+
+TEST_CASE("AuthDB migrates v4 -> v5: the administrator-group columns are added and existing "
+          "rows start NULL (nothing is attested at upgrade)",
+          "[pg][auth_db][migration][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    {
+        yuzu::test::TempDir keys{"yuzu_test_keys_"};
+        FileKeyProvider provider(keys.path);
+        SecretCodec codec(provider);
+        PgConn conn = connect(db.dsn());
+        REQUIRE(codec.init(conn.get()).has_value());
+        AuthDB first{pool, codec, 0};
+        REQUIRE(first.is_open());
+    }
+    PgConn conn = connect(db.dsn());
+    // Rewind to the v4 shape and seed OIDC and local rows that predate the columns.
+    run_sql(conn.get(), "ALTER TABLE auth.users DROP COLUMN idp_admin_group, "
+                        "DROP COLUMN idp_admin_asserted_at");
+    run_sql(conn.get(), "UPDATE public.schema_meta SET version = 4 WHERE store = 'auth'");
+    run_sql(conn.get(), "INSERT INTO auth.users (username, role, identity_source) VALUES "
+                        "('oidc:https://idp#seed_v4', 'admin', 'oidc'), ('seed_local_v4', "
+                        "'admin', 'local')");
+    CHECK(second_store_opens(db.dsn())); // applies v5
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
+    CHECK(scalar(conn.get(),
+                 "SELECT count(*) FROM auth.users WHERE idp_admin_group IS NULL AND "
+                 "idp_admin_asserted_at IS NULL AND username IN ('oidc:https://idp#seed_v4', "
+                 "'seed_local_v4')") == "2");
+    CHECK(scalar(conn.get(),
+                 "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'auth' AND "
+                 "table_name = 'users' AND column_name IN ('idp_admin_group', "
+                 "'idp_admin_asserted_at')") == "2");
+    CHECK(second_store_opens(db.dsn())); // re-opening is a no-op migration
+}
+
+TEST_CASE(
+    "AuthDB migrates v2 -> v3: existing rows start at generation 0 (hard cutover, no seed) and "
+    "the trigger is ENABLE ALWAYS",
+    "[pg][auth_db][migration][mfa_binding]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    {
+        yuzu::test::TempDir keys{"yuzu_test_keys_"};
+        FileKeyProvider provider(keys.path);
+        SecretCodec codec(provider);
+        PgConn conn = connect(db.dsn());
+        REQUIRE(codec.init(conn.get()).has_value());
+        AuthDB first{pool, codec, 0};
+        REQUIRE(first.is_open());
+    }
+    PgConn conn = connect(db.dsn());
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
+
+    // Rewind to the v2 shape (also drop the v4 MFA-budget and v5 administrator-group columns,
+    // which a v2 database lacks): no column, no trigger, schema_meta at 2.
+    run_sql(conn.get(), "DROP TRIGGER users_mfa_factor_gen ON auth.users");
+    run_sql(conn.get(), "DROP FUNCTION auth.users_mfa_factor_gen()");
+    run_sql(conn.get(), "ALTER TABLE auth.users DROP COLUMN mfa_factor_gen");
+    run_sql(conn.get(), "ALTER TABLE auth.users DROP COLUMN mfa_failed_count, "
+                        "DROP COLUMN mfa_locked_until, DROP COLUMN mfa_last_attempt_at, "
+                        "DROP COLUMN idp_admin_group, DROP COLUMN idp_admin_asserted_at");
+    run_sql(conn.get(), "UPDATE public.schema_meta SET version = 2 WHERE store = 'auth'");
+    run_sql(conn.get(), "INSERT INTO auth.users (username, mfa_enrolled_at) VALUES "
+                        "('seed_enrolled', now()), ('seed_never', NULL)");
+
+    CHECK(second_store_opens(db.dsn())); // applies v3, v4 and v5
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
+    // No seed: a row that was already enrolled when the migration ran reads generation 0, which
+    // every gate refuses until the account is re-enrolled (the cutover starts from a fresh
+    // database). The next enrolment change assigns it a fresh value.
+    CHECK(gen_of(conn.get(), "seed_enrolled") == 0);
+    CHECK(gen_of(conn.get(), "seed_never") == 0);
+    CHECK(scalar(conn.get(),
+                 "SELECT tgenabled FROM pg_trigger WHERE tgname = 'users_mfa_factor_gen' "
+                 "AND tgrelid = 'auth.users'::regclass") == "A");
+    // Re-opening is a no-op migration and the trigger stays in force.
+    CHECK(second_store_opens(db.dsn()));
+    CHECK(gen_of(conn.get(), "seed_enrolled") == 0);
+}
+
+TEST_CASE("AuthDB factor generation is a fresh positive token on every change of mfa_enrolled_at, "
+          "whoever writes it",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("g1", "h", "s", yuzu::server::auth::Role::user).has_value());
+
+    // Every value the column is ever assigned for this row: positive, and never seen before.
+    std::set<std::int64_t> issued;
+    const auto issue = [&](std::int64_t g) {
+        INFO("generation " << g);
+        CHECK(g > 0);
+        CHECK(issued.insert(g).second);
+    };
+
+    // Never enrolled, and a provisional secret: generation 0 (mfa_init is not a factor change).
+    CHECK(h.db.mfa_status("g1")->factor_gen == 0);
+    REQUIRE(h.db.mfa_init_enrollment("g1", "Yuzu", std::nullopt).has_value());
+    CHECK(gen_of(h.conn.get(), "g1") == 0);
+    REQUIRE(h.db.mfa_disable("g1").has_value());
+    CHECK(gen_of(h.conn.get(), "g1") == 0); // NULL -> NULL is not a change
+
+    auto f1 = enroll_full(h.db, "g1");
+    issue(f1.result.factor_gen);
+    CHECK(h.db.mfa_status("g1")->factor_gen == f1.result.factor_gen);
+    const std::string f1_instant =
+        scalar(h.conn.get(), "SELECT mfa_enrolled_at::text FROM auth.users WHERE username = 'g1'");
+
+    // Not changed: a login counter advance, a recovery-code regeneration, a lockout counter.
+    auto login = h.db.mfa_verify_login_code("g1", code_for(f1.secret_b32, true));
+    REQUIRE(login.has_value());
+    CHECK(login->ok);
+    CHECK(login->factor_gen == f1.result.factor_gen);
+    REQUIRE(h.db.mfa_regenerate_recovery_codes("g1", std::nullopt).has_value());
+    CHECK(gen_of(h.conn.get(), "g1") == f1.result.factor_gen);
+
+    REQUIRE(h.db.mfa_disable("g1").has_value()); // clear: a change, readable while un-enrolled
+    const std::int64_t cleared = h.db.mfa_status("g1")->factor_gen;
+    issue(cleared);
+    CHECK_FALSE(h.db.mfa_status("g1")->enrolled);
+    auto f2 = enroll_full(h.db, "g1");
+    issue(f2.result.factor_gen);
+
+    // THE repeated-timestamp case: put F1's exact enrolment instant back. The timestamp alone
+    // would read "F1 is enrolled again"; the generation is a new value no earlier proof carries.
+    run_sql(h.conn.get(), "UPDATE auth.users SET mfa_enrolled_at = '" + f1_instant +
+                              "'::timestamptz WHERE username = 'g1'");
+    CHECK(scalar(h.conn.get(),
+                 "SELECT mfa_enrolled_at::text FROM auth.users WHERE username = 'g1'") ==
+          f1_instant);
+    issue(gen_of(h.conn.get(), "g1"));
+
+    // A direct write of the generation column is reverted; one that also changes the instant
+    // gets a fresh token, not the written value; a no-op write of the instant changes nothing.
+    const std::int64_t before_direct = gen_of(h.conn.get(), "g1");
+    run_sql(h.conn.get(), "UPDATE auth.users SET mfa_factor_gen = 999 WHERE username = 'g1'");
+    CHECK(gen_of(h.conn.get(), "g1") == before_direct);
+    run_sql(h.conn.get(), "UPDATE auth.users SET mfa_factor_gen = 999, mfa_enrolled_at = now() "
+                          "WHERE username = 'g1'");
+    CHECK(gen_of(h.conn.get(), "g1") != 999);
+    issue(gen_of(h.conn.get(), "g1"));
+    const std::int64_t before_noop = gen_of(h.conn.get(), "g1");
+    run_sql(h.conn.get(),
+            "UPDATE auth.users SET mfa_enrolled_at = mfa_enrolled_at WHERE username = 'g1'");
+    CHECK(gen_of(h.conn.get(), "g1") == before_noop);
+
+    // Two changes of one row in one transaction stay distinct, each drawing its own value.
+    run_sql(h.conn.get(), "BEGIN");
+    run_sql(h.conn.get(), "UPDATE auth.users SET mfa_enrolled_at = now() - interval '1 day' "
+                          "WHERE username = 'g1'");
+    const std::int64_t in_txn_a = gen_of(h.conn.get(), "g1");
+    run_sql(h.conn.get(), "UPDATE auth.users SET mfa_enrolled_at = now() WHERE username = 'g1'");
+    const std::int64_t in_txn_b = gen_of(h.conn.get(), "g1");
+    run_sql(h.conn.get(), "COMMIT");
+    CHECK(in_txn_a != in_txn_b);
+    issue(in_txn_a);
+    issue(in_txn_b);
+    CHECK(gen_of(h.conn.get(), "g1") == in_txn_b);
+
+    // Soft delete clears the enrolment: a change.
+    REQUIRE(h.db.remove_user("g1").has_value());
+    issue(gen_of(h.conn.get(), "g1"));
+}
+
+// The trigger function is pinned to `search_path = pg_catalog, pg_temp`, so a caller whose
+// search_path lists a writable schema before pg_catalog cannot substitute `gen_random_uuid` and
+// force a known generation. Without the pin the shadow's constant UUID yields generation 1 (the
+// constant's 15 hex digits are all zero, plus one), which is what the assertions below would then
+// see.
+TEST_CASE("AuthDB factor generation ignores a gen_random_uuid shadowed on the caller's search_path",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("sh", "h", "s", yuzu::server::auth::Role::user).has_value());
+    const std::string constant_uuid = "00000000-0000-4000-8000-000000000000";
+    run_sql(h.conn.get(), "CREATE SCHEMA yuzu_test_shadow");
+    run_sql(h.conn.get(), "CREATE FUNCTION yuzu_test_shadow.gen_random_uuid() RETURNS uuid "
+                          "LANGUAGE sql AS $$ SELECT '" +
+                              constant_uuid + "'::uuid $$");
+    run_sql(h.conn.get(), "SET search_path = yuzu_test_shadow, pg_catalog");
+    // The shadow is live in the calling session (the test would otherwise prove nothing).
+    REQUIRE(scalar(h.conn.get(), "SELECT gen_random_uuid()::text") == constant_uuid);
+    run_sql(h.conn.get(), "UPDATE auth.users SET mfa_enrolled_at = now() WHERE username = 'sh'");
+    run_sql(h.conn.get(), "RESET search_path");
+    const std::int64_t gen = gen_of(h.conn.get(), "sh");
+    CHECK(gen > 0);
+    CHECK(gen != 1); // the value the shadow's constant would have produced
+    run_sql(h.conn.get(), "DROP SCHEMA yuzu_test_shadow CASCADE");
+}
+
+// pg_temp is searched FIRST for relations and types even when a pinned search_path omits it, so a
+// role with UPDATE on auth.users and the default TEMP privilege could make a temporary composite
+// type named `text` plus implicit casts through it and force generation 1. The function's path
+// lists pg_temp last, which is what keeps `text` and `uuid` resolving in pg_catalog. Runs in a
+// FRESH session (plpgsql caches plans per session) as a non-superuser role.
+TEST_CASE("AuthDB factor generation ignores a type shadowed in the caller's temporary schema",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("pt", "h", "s", yuzu::server::auth::Role::user).has_value());
+    // Roles are cluster-wide: salt the name with the per-test database name, and drop it on exit.
+    const std::string dbname = PQdb(h.conn.get());
+    const std::string role = dbname + "_r";
+    struct RoleGuard {
+        PGconn* c;
+        std::string role;
+        ~RoleGuard() {
+            PgResult owned{PQexec(c, ("DROP OWNED BY \"" + role + "\"").c_str())};
+            PgResult dropped{PQexec(c, ("DROP ROLE IF EXISTS \"" + role + "\"").c_str())};
+        }
+    } guard{h.conn.get(), role};
+    {
+        // Creating a role needs CREATEROLE or superuser. Skip ONLY on "insufficient privilege"
+        // (SQLSTATE 42501) so any other failure still fails loudly.
+        PgResult created{
+            PQexec(h.conn.get(), ("CREATE ROLE \"" + role + "\" NOSUPERUSER").c_str())};
+        if (!created.ok()) {
+            const char* state = PQresultErrorField(created.get(), PG_DIAG_SQLSTATE);
+            if (state != nullptr && std::string_view{state} == "42501") {
+                SKIP("test role cannot CREATE ROLE: the temp-schema shadow case needs CREATEROLE");
+            }
+            FAIL("CREATE ROLE failed: " << PQerrorMessage(h.conn.get()));
+        }
+    }
+    run_sql(h.conn.get(), "GRANT USAGE ON SCHEMA auth TO \"" + role + "\"");
+    run_sql(h.conn.get(), "GRANT SELECT, UPDATE ON auth.users TO \"" + role + "\"");
+    run_sql(h.conn.get(), "GRANT TEMP ON DATABASE \"" + dbname + "\" TO \"" + role + "\"");
+
+    PgConn session = connect(db.dsn()); // fresh session: no cached plan of the trigger function
+    run_sql(session.get(), "SET ROLE \"" + role + "\"");
+    run_sql(session.get(), "CREATE TYPE pg_temp.text AS (a int)");
+    // Prove the shadow is live in this session: with the old pg_catalog-only path the cast below
+    // would hand the trigger a temp type, so this must resolve through the temporary schema.
+    // (No `::text` here: in this session that name now resolves to the temporary type.)
+    REQUIRE(scalar(session.get(),
+                   "SELECT CASE WHEN (SELECT n.nspname LIKE 'pg\\_temp\\_%' FROM pg_type t "
+                   "JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.oid = "
+                   "pg_typeof(ROW(1)::pg_temp.text)) THEN 'yes' ELSE 'no' END") == "yes");
+    run_sql(session.get(), "CREATE FUNCTION pg_temp.mk(uuid) RETURNS pg_temp.text LANGUAGE sql "
+                           "AS 'SELECT ROW(1)::pg_temp.text'");
+    run_sql(session.get(), "CREATE FUNCTION pg_temp.back(pg_temp.text) RETURNS pg_catalog.text "
+                           "LANGUAGE sql AS 'SELECT ''x000000000000000''::pg_catalog.text'");
+    run_sql(session.get(), "CREATE CAST (uuid AS pg_temp.text) WITH FUNCTION pg_temp.mk(uuid) "
+                           "AS IMPLICIT");
+    run_sql(session.get(), "CREATE CAST (pg_temp.text AS pg_catalog.text) WITH FUNCTION "
+                           "pg_temp.back(pg_temp.text) AS IMPLICIT");
+    run_sql(session.get(), "UPDATE auth.users SET mfa_enrolled_at = now() WHERE username = 'pt'");
+    run_sql(session.get(), "RESET ROLE");
+    const std::int64_t gen = gen_of(h.conn.get(), "pt");
+    CHECK(gen > 0);
+    CHECK(gen != 1); // the value the temporary-schema shadow would have forced
+    CHECK(gen != 2);
+}
+
+// The restore case the random token exists for. An auth-only database restore (from a backup taken
+// before an enrolment) over a newer session_store leaves a stored session proof bound to G1 while
+// the restored users row is back at the earlier state. With a counter the row's next enrolment
+// would issue G1 again and the stale proof would re-match by equality; a random token does not
+// walk back onto it.
+TEST_CASE("AuthDB factor generation: re-enrolling a restored row does not re-issue a value a "
+          "surviving proof carries",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("rr", "h", "s", yuzu::server::auth::Role::user).has_value());
+
+    auto f1 = enroll_full(h.db, "rr");
+    const std::int64_t g1 = f1.result.factor_gen;
+    REQUIRE(g1 > 0);
+
+    // The restore: not enrolled, generation one below G1 (the worst case for a counter, where the
+    // next change lands exactly on G1). The trigger is switched off for the write only, in one
+    // transaction, and put back ENABLE ALWAYS as migration v3 leaves it.
+    REQUIRE(h.db.mfa_disable("rr").has_value());
+    run_sql(h.conn.get(), "BEGIN; ALTER TABLE auth.users DISABLE TRIGGER users_mfa_factor_gen; "
+                          "UPDATE auth.users SET mfa_factor_gen = " +
+                              std::to_string(g1 - 1) +
+                              " WHERE username = 'rr'; "
+                              "ALTER TABLE auth.users ENABLE ALWAYS TRIGGER users_mfa_factor_gen; "
+                              "COMMIT");
+    REQUIRE(gen_of(h.conn.get(), "rr") == g1 - 1);
+    REQUIRE_FALSE(h.db.mfa_status("rr")->enrolled);
+
+    auto f2 = enroll_full(h.db, "rr");
+    CHECK(f2.result.factor_gen > 0);
+    CHECK(f2.result.factor_gen != g1);
+    const auto st = h.db.mfa_status("rr");
+    REQUIRE(st.has_value());
+    REQUIRE(st->enrolled);
+    CHECK(st->factor_gen == f2.result.factor_gen);
+
+    // The surviving session proof, bound to G1, is a mismatch against the re-enrolled factor; a
+    // proof bound to the current one is the control that the judgement is not vacuous.
+    yuzu::server::auth::DurableMfaProof proof;
+    proof.source = yuzu::server::auth::DurableMfaProof::Source::kRow;
+    proof.db_now_ms = st->db_now_ms;
+    proof.mfa_verified_ms = st->db_now_ms - 1'000;
+    proof.mfa_factor_gen = g1;
+    CHECK(yuzu::server::judge_local_mfa_binding(proof, st->factor_gen, st->binding_enforced).kind ==
+          yuzu::server::LocalMfaBinding::kMismatch);
+    proof.mfa_factor_gen = f2.result.factor_gen;
+    CHECK(yuzu::server::judge_local_mfa_binding(proof, st->factor_gen, st->binding_enforced).kind ==
+          yuzu::server::LocalMfaBinding::kBound);
+}
+
+TEST_CASE("AuthDB::mfa_status carries the database clock and reports the binding as enforced",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("s1", "h", "s", yuzu::server::auth::Role::user).has_value());
+    const std::int64_t lo = db_now_ms(h.conn.get());
+    auto st = h.db.mfa_status("s1");
+    const std::int64_t hi = db_now_ms(h.conn.get());
+    REQUIRE(st.has_value());
+    CHECK(st->db_now_ms >= lo);
+    CHECK(st->db_now_ms <= hi);
+    CHECK(st->binding_enforced);
+    CHECK(st->factor_gen == 0);
+}
+
+TEST_CASE("AuthDB verifiers return the generation and an instant captured BEFORE the check",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("v1", "h", "s", yuzu::server::auth::Role::user).has_value());
+
+    SECTION("enrolment: the instant is the load, not the write, and the pause is counted") {
+        auto init = h.db.mfa_init_enrollment("v1", "Yuzu", std::nullopt);
+        REQUIRE(init.has_value());
+        const std::string code = code_for(init->secret_base32, false);
+        std::int64_t hook_now = 0;
+        h.db.set_enrolment_pre_txn_hook_for_test([&] {
+            // The pause between the TOTP check and the transaction. 25 ms forces a later
+            // millisecond than the load so the strict comparisons below can discriminate.
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            hook_now = db_now_ms(h.conn.get());
+        });
+        const std::int64_t lo = db_now_ms(h.conn.get());
+        auto e = h.db.mfa_verify_enrollment("v1", code, std::nullopt);
+        h.db.set_enrolment_pre_txn_hook_for_test(nullptr);
+        REQUIRE(e.has_value());
+        CHECK(e->factor_gen > 0);
+        CHECK(e->factor_gen == gen_of(h.conn.get(), "v1"));
+        CHECK(e->verified_ms >= lo);
+        CHECK(e->verified_ms <= hook_now);
+        const std::int64_t enrolled_ms = std::stoll(
+            scalar(h.conn.get(),
+                   "SELECT (extract(epoch from mfa_enrolled_at)*1000)::bigint FROM auth.users "
+                   "WHERE username = 'v1'"));
+        CHECK(e->verified_ms < enrolled_ms); // captured before the pause, so before the UPDATE
+        CHECK(e->recovery_codes.size() == 10);
+    }
+
+    SECTION("enrolment: a secret rotated in the pause is refused by the identity guard") {
+        auto init = h.db.mfa_init_enrollment("v1", "Yuzu", std::nullopt);
+        REQUIRE(init.has_value());
+        const std::string code = code_for(init->secret_base32, false);
+        h.db.set_enrolment_pre_txn_hook_for_test([&] {
+            REQUIRE(h.db.mfa_disable("v1").has_value());
+            REQUIRE(h.db.mfa_init_enrollment("v1", "Yuzu", std::nullopt).has_value());
+        });
+        auto e = h.db.mfa_verify_enrollment("v1", code, std::nullopt);
+        h.db.set_enrolment_pre_txn_hook_for_test(nullptr);
+        REQUIRE_FALSE(e.has_value());
+        CHECK(e.error() == AuthDBError::MfaEnrollmentCancelled);
+        CHECK_FALSE(h.db.mfa_status("v1")->enrolled);
+        CHECK(code_ids(h.conn.get(), "v1").empty());
+    }
+
+    SECTION("login code") {
+        auto f = enroll_full(h.db, "v1");
+        const std::int64_t lo = db_now_ms(h.conn.get());
+        auto v = h.db.mfa_verify_login_code("v1", code_for(f.secret_b32, true));
+        const std::int64_t hi = db_now_ms(h.conn.get());
+        REQUIRE(v.has_value());
+        CHECK(v->ok);
+        CHECK(v->factor_gen == f.result.factor_gen);
+        CHECK(v->verified_ms >= lo);
+        CHECK(v->verified_ms <= hi);
+        // A definitive "no" carries zeros.
+        auto replay = h.db.mfa_verify_login_code("v1", code_for(f.secret_b32, true));
+        REQUIRE(replay.has_value());
+        CHECK_FALSE(replay->ok);
+        CHECK(replay->factor_gen == 0);
+        CHECK(replay->verified_ms == 0);
+    }
+
+    SECTION("recovery code") {
+        auto f = enroll_full(h.db, "v1");
+        const std::int64_t lo = db_now_ms(h.conn.get());
+        auto v = h.db.mfa_consume_recovery_code("v1", f.result.recovery_codes[0]);
+        const std::int64_t hi = db_now_ms(h.conn.get());
+        REQUIRE(v.has_value());
+        CHECK(v->ok);
+        CHECK(v->factor_gen == f.result.factor_gen);
+        CHECK(v->verified_ms >= lo);
+        CHECK(v->verified_ms <= hi);
+        // The instant precedes the consume's own write.
+        CHECK(v->verified_ms <=
+              std::stoll(scalar(h.conn.get(),
+                                "SELECT (extract(epoch from max(consumed_at))*1000)::bigint "
+                                "FROM auth.mfa_recovery_codes WHERE username = 'v1'")));
+        auto again = h.db.mfa_consume_recovery_code("v1", f.result.recovery_codes[0]);
+        REQUIRE(again.has_value());
+        CHECK_FALSE(again->ok);
+        CHECK(again->verified_ms == 0);
+    }
+}
+
+TEST_CASE("AuthDB verifiers publish success only after COMMIT (a failing COMMIT is WriteFailed, "
+          "and a genuine rollback leaves the code valid)",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("c1", "h", "s", yuzu::server::auth::Role::user).has_value());
+
+    SECTION("login verifier") {
+        auto f = enroll_full(h.db, "c1");
+        const std::string code = code_for(f.secret_b32, true);
+        const auto before = counter_of(h.conn.get(), "c1");
+        install_commit_failer(h.conn.get(), "auth.users", "UPDATE");
+        auto v = h.db.mfa_verify_login_code("c1", code);
+        REQUIRE_FALSE(v.has_value()); // red on dev: it returned a bare `true` ignoring `committed`
+        CHECK(v.error() == AuthDBError::WriteFailed);
+        CHECK(yuzu::server::is_store_unavailable(v.error()));
+        CHECK(counter_of(h.conn.get(), "c1") == before);
+        remove_commit_failer(h.conn.get(), "auth.users");
+        auto retry = h.db.mfa_verify_login_code("c1", code); // the rollback left it valid
+        REQUIRE(retry.has_value());
+        CHECK(retry->ok);
+    }
+
+    SECTION("recovery consume") {
+        auto f = enroll_full(h.db, "c1");
+        install_commit_failer(h.conn.get(), "auth.mfa_recovery_codes", "UPDATE");
+        auto v = h.db.mfa_consume_recovery_code("c1", f.result.recovery_codes[0]);
+        REQUIRE_FALSE(v.has_value());
+        CHECK(v.error() == AuthDBError::WriteFailed);
+        CHECK(scalar(h.conn.get(),
+                     "SELECT count(*) FROM auth.mfa_recovery_codes WHERE username = 'c1' "
+                     "AND consumed_at IS NOT NULL") == "0");
+        remove_commit_failer(h.conn.get(), "auth.mfa_recovery_codes");
+        auto retry = h.db.mfa_consume_recovery_code("c1", f.result.recovery_codes[0]);
+        REQUIRE(retry.has_value());
+        CHECK(retry->ok);
+    }
+
+    SECTION("enrolment") {
+        auto init = h.db.mfa_init_enrollment("c1", "Yuzu", std::nullopt);
+        REQUIRE(init.has_value());
+        const std::string code = code_for(init->secret_base32, false);
+        install_commit_failer(h.conn.get(), "auth.mfa_recovery_codes", "INSERT");
+        auto e = h.db.mfa_verify_enrollment("c1", code, std::nullopt);
+        REQUIRE_FALSE(e.has_value());
+        CHECK(e.error() == AuthDBError::WriteFailed);
+        CHECK_FALSE(h.db.mfa_status("c1")->enrolled);
+        CHECK(code_ids(h.conn.get(), "c1").empty());
+        remove_commit_failer(h.conn.get(), "auth.mfa_recovery_codes");
+        auto retry = h.db.mfa_verify_enrollment("c1", code, std::nullopt);
+        REQUIRE(retry.has_value());
+        CHECK(retry->factor_gen > 0);
+        CHECK(retry->factor_gen == gen_of(h.conn.get(), "c1"));
+    }
+}
+
+TEST_CASE("AuthDB verifiers: a COMMIT whose acknowledgement is lost publishes nothing and "
+          "restores nothing",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("a1", "h", "s", yuzu::server::auth::Role::user).has_value());
+
+    SECTION("recovery consume") {
+        auto f = enroll_full(h.db, "a1");
+        h.db.set_commit_ack_lost_for_test(true);
+        auto v = h.db.mfa_consume_recovery_code("a1", f.result.recovery_codes[0]);
+        h.db.set_commit_ack_lost_for_test(false);
+        REQUIRE_FALSE(v.has_value());
+        CHECK(v.error() == AuthDBError::WriteFailed);
+        // The commit really happened: the code stays consumed, nothing restores it.
+        CHECK(scalar(h.conn.get(),
+                     "SELECT count(*) FROM auth.mfa_recovery_codes WHERE username = 'a1' "
+                     "AND consumed_at IS NOT NULL") == "1");
+        auto retry = h.db.mfa_consume_recovery_code("a1", f.result.recovery_codes[0]);
+        REQUIRE(retry.has_value());
+        CHECK_FALSE(retry->ok); // refused as a replay (the route answers 401); no proof row
+        auto next = h.db.mfa_consume_recovery_code("a1", f.result.recovery_codes[1]);
+        REQUIRE(next.has_value());
+        CHECK(next->ok);
+    }
+
+    SECTION("login verifier") {
+        auto f = enroll_full(h.db, "a1");
+        const std::string code = code_for(f.secret_b32, true);
+        const auto before = counter_of(h.conn.get(), "a1");
+        h.db.set_commit_ack_lost_for_test(true);
+        auto v = h.db.mfa_verify_login_code("a1", code);
+        h.db.set_commit_ack_lost_for_test(false);
+        REQUIRE_FALSE(v.has_value());
+        CHECK(v.error() == AuthDBError::WriteFailed);
+        CHECK(counter_of(h.conn.get(), "a1") > before); // the advance persisted
+        auto retry = h.db.mfa_verify_login_code("a1", code);
+        REQUIRE(retry.has_value());
+        CHECK_FALSE(retry->ok); // refused as a replay
+    }
+
+    SECTION("enrolment: the codes of an enrolment the caller cannot confirm are not revealed") {
+        auto init = h.db.mfa_init_enrollment("a1", "Yuzu", std::nullopt);
+        REQUIRE(init.has_value());
+        const std::string code = code_for(init->secret_base32, false);
+        h.db.set_commit_ack_lost_for_test(true);
+        auto e = h.db.mfa_verify_enrollment("a1", code, std::nullopt);
+        h.db.set_commit_ack_lost_for_test(false);
+        REQUIRE_FALSE(e.has_value());
+        CHECK(e.error() == AuthDBError::WriteFailed);
+        CHECK(h.db.mfa_status("a1")->enrolled); // it really committed
+        auto retry = h.db.mfa_verify_enrollment("a1", code, std::nullopt);
+        REQUIRE_FALSE(retry.has_value());
+        CHECK(retry.error() == AuthDBError::MfaAlreadyEnrolled);
+    }
+}
+
+TEST_CASE("AuthDB recovery consume takes the users row lock first, bounded, and fails closed",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("r1", "h", "s", yuzu::server::auth::Role::user).has_value());
+    auto f = enroll_full(h.db, "r1");
+
+    SECTION("a held users-row lock times out as QueryFailed and the code stays intact") {
+        PgConn locker = connect(db.dsn());
+        run_sql(locker.get(), "BEGIN");
+        run_sql(locker.get(), "SELECT 1 FROM auth.users WHERE username = 'r1' FOR UPDATE");
+        std::optional<std::expected<AuthDB::MfaVerification, AuthDBError>> res;
+        {
+            std::jthread t(
+                [&] { res = h.db.mfa_consume_recovery_code("r1", f.result.recovery_codes[0]); });
+            CHECK(yuzu::test::wait_for_pg_lock_waiter(db.dsn(), "%WITH u AS MATERIALIZED%"));
+        } // joins after the bounded lock wait expires
+        run_sql(locker.get(), "ROLLBACK");
+        REQUIRE(res.has_value());
+        REQUIRE_FALSE(res->has_value());
+        CHECK(res->error() == AuthDBError::QueryFailed);
+        CHECK(yuzu::server::is_store_unavailable(res->error())); // 503, never a burned attempt
+        auto retry = h.db.mfa_consume_recovery_code("r1", f.result.recovery_codes[0]);
+        REQUIRE(retry.has_value());
+        CHECK(retry->ok);
+    }
+
+    SECTION("an account cleared between the scan and the lock consumes nothing") {
+        // The codes survive (a direct clear, as a partial failure elsewhere would leave them).
+        run_sql(h.conn.get(), "UPDATE auth.users SET mfa_enrolled_at = NULL WHERE username = 'r1'");
+        auto v = h.db.mfa_consume_recovery_code("r1", f.result.recovery_codes[0]);
+        REQUIRE(v.has_value());
+        CHECK_FALSE(v->ok);
+        CHECK(scalar(h.conn.get(),
+                     "SELECT count(*) FROM auth.mfa_recovery_codes WHERE username = 'r1' "
+                     "AND consumed_at IS NOT NULL") == "0");
+    }
+
+    SECTION("a regeneration landing between the scan and the consume consumes nothing") {
+        PgConn locker = connect(db.dsn());
+        run_sql(locker.get(), "BEGIN");
+        run_sql(locker.get(), "SELECT 1 FROM auth.users WHERE username = 'r1' FOR UPDATE");
+        std::optional<std::expected<AuthDB::MfaVerification, AuthDBError>> res;
+        {
+            std::jthread t(
+                [&] { res = h.db.mfa_consume_recovery_code("r1", f.result.recovery_codes[0]); });
+            // The scan has run and matched; the consume is now queued on the users row.
+            CHECK(yuzu::test::wait_for_pg_lock_waiter(db.dsn(), "%WITH u AS MATERIALIZED%"));
+            run_sql(locker.get(), "DELETE FROM auth.mfa_recovery_codes WHERE username = 'r1'");
+            run_sql(locker.get(), "COMMIT");
+        }
+        REQUIRE(res.has_value());
+        REQUIRE(res->has_value());
+        CHECK_FALSE((*res)->ok);
+    }
+
+    SECTION("an account deactivated between the scan and the lock consumes nothing") {
+        PgConn locker = connect(db.dsn());
+        run_sql(locker.get(), "BEGIN");
+        run_sql(locker.get(), "SELECT 1 FROM auth.users WHERE username = 'r1' FOR UPDATE");
+        std::optional<std::expected<AuthDB::MfaVerification, AuthDBError>> res;
+        {
+            std::jthread t(
+                [&] { res = h.db.mfa_consume_recovery_code("r1", f.result.recovery_codes[0]); });
+            // The lock-free scan saw an active account and matched; the consume is queued on the
+            // users row, so only the consuming statement's own `is_active` test can refuse it.
+            CHECK(yuzu::test::wait_for_pg_lock_waiter(db.dsn(), "%WITH u AS MATERIALIZED%"));
+            run_sql(locker.get(), "UPDATE auth.users SET is_active = FALSE WHERE username = 'r1'");
+            run_sql(locker.get(), "COMMIT");
+        }
+        REQUIRE(res.has_value());
+        REQUIRE(res->has_value());
+        CHECK_FALSE((*res)->ok);
+        CHECK(scalar(h.conn.get(),
+                     "SELECT count(*) FROM auth.mfa_recovery_codes WHERE username = 'r1' "
+                     "AND consumed_at IS NOT NULL") == "0");
+    }
+
+    SECTION("two consumes of one code on two connections: exactly one wins") {
+        std::atomic<bool> go{false};
+        std::atomic<int> wins{0};
+        std::atomic<int> losses{0};
+        std::atomic<int> errors{0};
+        std::atomic<std::int64_t> gen_seen{-1};
+        // The stop token lets a jthread that is unwinding (a later construction threw) leave the
+        // start spin instead of waiting for a `go` that will never be set. `go` is re-read with
+        // the stop test: the scope exit requests a stop right after `go` is set, and a thread
+        // that saw `go` false just before must still run its consume, not return.
+        auto fire = [&](std::stop_token st) {
+            while (!go.load(std::memory_order_acquire)) {
+                if (st.stop_requested() && !go.load(std::memory_order_acquire))
+                    return;
+                std::this_thread::yield();
+            }
+            auto r = h.db.mfa_consume_recovery_code("r1", f.result.recovery_codes[0]);
+            if (!r.has_value())
+                errors.fetch_add(1);
+            else if (r->ok) {
+                wins.fetch_add(1);
+                gen_seen.store(r->factor_gen);
+            } else
+                losses.fetch_add(1);
+        };
+        {
+            std::jthread t1(fire);
+            std::jthread t2(fire);
+            go.store(true, std::memory_order_release);
+        }
+        CHECK(wins.load() == 1);
+        CHECK(losses.load() == 1);
+        CHECK(errors.load() == 0);
+        CHECK(gen_seen.load() == h.db.mfa_status("r1")->factor_gen);
+    }
+}
+
+TEST_CASE(
+    "AuthDB factor mutations compare the admitted generation under the row lock (FactorChanged)",
+    "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    CHECK_FALSE(yuzu::server::is_store_unavailable(AuthDBError::FactorChanged));
+    REQUIRE(h.db.upsert_user("m1", "h", "s", yuzu::server::auth::Role::user).has_value());
+    auto f = enroll_full(h.db, "m1");
+    const std::int64_t g = f.result.factor_gen;
+    const std::string ids = code_ids(h.conn.get(), "m1");
+    REQUIRE_FALSE(ids.empty());
+
+    // Regeneration admitted at a stale generation writes nothing at all.
+    auto stale = h.db.mfa_regenerate_recovery_codes("m1", g - 1);
+    REQUIRE_FALSE(stale.has_value());
+    CHECK(stale.error() == AuthDBError::FactorChanged);
+    CHECK(code_ids(h.conn.get(), "m1") == ids);
+
+    // Disable admitted at a stale generation clears nothing and leaves the codes.
+    auto no_clear = h.db.mfa_disable_report("m1", g - 1);
+    REQUIRE_FALSE(no_clear.has_value());
+    CHECK(no_clear.error() == AuthDBError::FactorChanged);
+    CHECK(h.db.mfa_status("m1")->enrolled);
+    CHECK(code_ids(h.conn.get(), "m1") == ids);
+
+    // At the admitted generation both proceed; with nullopt they behave exactly as before.
+    auto regen = h.db.mfa_regenerate_recovery_codes("m1", g);
+    REQUIRE(regen.has_value());
+    CHECK(regen->size() == 10);
+    CHECK(code_ids(h.conn.get(), "m1") != ids);
+    REQUIRE(h.db.mfa_regenerate_recovery_codes("m1", std::nullopt).has_value());
+    auto cleared = h.db.mfa_disable_report("m1", g);
+    REQUIRE(cleared.has_value());
+    CHECK(*cleared); // it was enrolled
+    CHECK_FALSE(h.db.mfa_status("m1")->enrolled);
+
+    // The provisional cancel: admitted UN-ENROLLED at the generation the clear assigned, then an
+    // enrolment lands in between and assigns another: the cancel is refused and must not strip a
+    // factor that did not exist at the gate.
+    const std::int64_t admitted = h.db.mfa_status("m1")->factor_gen;
+    CHECK(admitted > 0);
+    CHECK(admitted != g);
+    auto f2 = enroll_full(h.db, "m1");
+    CHECK(f2.result.factor_gen != admitted);
+    auto refused = h.db.mfa_disable_report("m1", admitted);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == AuthDBError::FactorChanged);
+    CHECK(h.db.mfa_status("m1")->enrolled);
+    CHECK(code_ids(h.conn.get(), "m1") != "");
+
+    // Cancelling a provisional enrolment at the matching generation works and reports false.
+    REQUIRE(h.db.mfa_disable("m1").has_value());
+    const std::int64_t now_gen = h.db.mfa_status("m1")->factor_gen;
+    REQUIRE(h.db.mfa_init_enrollment("m1", "Yuzu", std::nullopt).has_value());
+    auto cancel = h.db.mfa_disable_report("m1", now_gen);
+    REQUIRE(cancel.has_value());
+    CHECK_FALSE(*cancel);
+    CHECK(read_secret_hex(h.conn.get(), "m1").empty());
+
+    // An unknown account keeps the fail-safe answers.
+    auto unknown_disable = h.db.mfa_disable_report("nobody", 5);
+    REQUIRE(unknown_disable.has_value());
+    CHECK(*unknown_disable);
+    auto unknown_regen = h.db.mfa_regenerate_recovery_codes("nobody", 5);
+    REQUIRE_FALSE(unknown_regen.has_value());
+    CHECK(unknown_regen.error() == AuthDBError::UserNotFound);
+}
+
+TEST_CASE("AuthDB::recheck_role_locked hands the factor generation read under the row lock to the "
+          "callback",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("rg", "h0", "s", yuzu::server::auth::Role::user).has_value());
+    std::int64_t seen = -1;
+    REQUIRE(h.db.recheck_role_locked(
+                    "rg",
+                    [&](yuzu::server::auth::Role, const std::string& hash, std::int64_t gen) {
+                        seen = gen;
+                        CHECK(hash == "h0");
+                    })
+                .has_value());
+    CHECK(seen == 0);
+    auto f = enroll_full(h.db, "rg");
+    REQUIRE(h.db.recheck_role_locked("rg", [&](yuzu::server::auth::Role, const std::string&,
+                                               std::int64_t gen) { seen = gen; })
+                .has_value());
+    CHECK(seen == f.result.factor_gen);
+}
+
+TEST_CASE("AuthDB refuses to open when the generation trigger is not in force",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    PgConn conn = connect(db.dsn());
+    REQUIRE(second_store_opens(db.dsn())); // baseline: the migrated store opens
+
+    struct Tamper {
+        const char* name;
+        std::string apply;
+        std::string restore;
+    };
+    // The shipped definition: same body AND the same `SET search_path = pg_catalog, pg_temp`, so each row
+    // below that replaces the function isolates ONE pin of the boot check. `fn_with` builds the
+    // CREATE OR REPLACE with a chosen SET clause (empty: none, which resets proconfig).
+    const auto fn_with = [](const std::string& set_clause) {
+        return std::string("CREATE OR REPLACE FUNCTION auth.users_mfa_factor_gen() RETURNS "
+                           "trigger LANGUAGE plpgsql ") +
+               set_clause + " AS $$" + kBindingFnBody + "$$";
+    };
+    const std::string recreate_fn = fn_with("SET search_path = pg_catalog, pg_temp");
+    const std::string recreate_trigger =
+        "CREATE TRIGGER users_mfa_factor_gen BEFORE UPDATE OF mfa_enrolled_at, mfa_factor_gen ON "
+        "auth.users FOR EACH ROW EXECUTE FUNCTION auth.users_mfa_factor_gen()";
+    const std::vector<Tamper> tampers = {
+        {"dropped", "DROP TRIGGER users_mfa_factor_gen ON auth.users",
+         recreate_trigger + "; " + kRestoreTriggerSql},
+        {"disabled", "ALTER TABLE auth.users DISABLE TRIGGER users_mfa_factor_gen",
+         kRestoreTriggerSql},
+        {"replica only", "ALTER TABLE auth.users ENABLE REPLICA TRIGGER users_mfa_factor_gen",
+         kRestoreTriggerSql},
+        {"origin only (the default, skipped under replica)",
+         "ALTER TABLE auth.users ENABLE TRIGGER users_mfa_factor_gen", kRestoreTriggerSql},
+        {"function body replaced",
+         "CREATE OR REPLACE FUNCTION auth.users_mfa_factor_gen() RETURNS trigger LANGUAGE plpgsql "
+         "SET search_path = pg_catalog, pg_temp AS $$ BEGIN RETURN NEW; END $$",
+         recreate_fn},
+        {"function recreated without the search_path pin (proconfig reset to NULL)", fn_with(""),
+         recreate_fn},
+        {"function pinned to a different search_path", fn_with("SET search_path = public"),
+         recreate_fn},
+        // The regression pin for the temporary-schema finding: a path that omits pg_temp still
+        // searches it first for type names, so this must be refused, not accepted as pg_catalog.
+        {"function pinned to pg_catalog only (no pg_temp)", fn_with("SET search_path = pg_catalog"),
+         recreate_fn},
+        {"WHEN clause narrows the firing",
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; CREATE TRIGGER users_mfa_factor_gen "
+         "BEFORE "
+         "UPDATE OF mfa_enrolled_at, mfa_factor_gen ON auth.users FOR EACH ROW WHEN "
+         "(OLD.is_active) "
+         "EXECUTE FUNCTION auth.users_mfa_factor_gen(); " +
+             std::string(kRestoreTriggerSql),
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; " + recreate_trigger + "; " +
+             kRestoreTriggerSql},
+        {"recreated as AFTER (cannot set the generation on the row being written)",
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; CREATE TRIGGER users_mfa_factor_gen "
+         "AFTER "
+         "UPDATE OF mfa_enrolled_at, mfa_factor_gen ON auth.users FOR EACH ROW EXECUTE FUNCTION "
+         "auth.users_mfa_factor_gen(); " +
+             std::string(kRestoreTriggerSql),
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; " + recreate_trigger + "; " +
+             kRestoreTriggerSql},
+        {"recreated as a statement-level trigger (no per-row NEW/OLD)",
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; CREATE TRIGGER users_mfa_factor_gen "
+         "BEFORE "
+         "UPDATE OF mfa_enrolled_at, mfa_factor_gen ON auth.users FOR EACH STATEMENT EXECUTE "
+         "FUNCTION auth.users_mfa_factor_gen(); " +
+             std::string(kRestoreTriggerSql),
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; " + recreate_trigger + "; " +
+             kRestoreTriggerSql},
+        {"recreated to also fire on INSERT (tgtype 23, not 19)",
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; CREATE TRIGGER users_mfa_factor_gen "
+         "BEFORE INSERT OR UPDATE OF mfa_enrolled_at, mfa_factor_gen ON auth.users FOR EACH ROW "
+         "EXECUTE FUNCTION auth.users_mfa_factor_gen(); " +
+             std::string(kRestoreTriggerSql),
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; " + recreate_trigger + "; " +
+             kRestoreTriggerSql},
+        {"re-pointed at a byte-identical function under a different name",
+         "CREATE FUNCTION auth.users_mfa_factor_gen_shadow() RETURNS trigger LANGUAGE plpgsql "
+         "SET search_path = pg_catalog, pg_temp AS $$" +
+             std::string(kBindingFnBody) +
+             "$$; DROP TRIGGER users_mfa_factor_gen ON auth.users; CREATE TRIGGER "
+             "users_mfa_factor_gen BEFORE UPDATE OF mfa_enrolled_at, mfa_factor_gen ON auth.users "
+             "FOR EACH ROW EXECUTE FUNCTION auth.users_mfa_factor_gen_shadow(); " +
+             std::string(kRestoreTriggerSql),
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; " + recreate_trigger + "; " +
+             kRestoreTriggerSql + "; DROP FUNCTION auth.users_mfa_factor_gen_shadow()"},
+        {"re-pointed at a byte-identical function of the same name in another schema",
+         "CREATE SCHEMA yuzu_test_shadow; CREATE FUNCTION yuzu_test_shadow.users_mfa_factor_gen() "
+         "RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$" +
+             std::string(kBindingFnBody) +
+             "$$; DROP TRIGGER users_mfa_factor_gen ON auth.users; CREATE TRIGGER "
+             "users_mfa_factor_gen BEFORE UPDATE OF mfa_enrolled_at, mfa_factor_gen ON auth.users "
+             "FOR EACH ROW EXECUTE FUNCTION yuzu_test_shadow.users_mfa_factor_gen(); " +
+             std::string(kRestoreTriggerSql),
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; " + recreate_trigger + "; " +
+             kRestoreTriggerSql + "; DROP SCHEMA yuzu_test_shadow CASCADE"},
+        {"covers a wider column list (a superset of the two)",
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; CREATE TRIGGER users_mfa_factor_gen "
+         "BEFORE UPDATE OF mfa_enrolled_at, mfa_factor_gen, mfa_last_counter ON auth.users FOR "
+         "EACH ROW EXECUTE FUNCTION auth.users_mfa_factor_gen(); " +
+             std::string(kRestoreTriggerSql),
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; " + recreate_trigger + "; " +
+             kRestoreTriggerSql},
+        {"no longer covers the instant column",
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; CREATE TRIGGER users_mfa_factor_gen "
+         "BEFORE "
+         "UPDATE OF mfa_factor_gen ON auth.users FOR EACH ROW EXECUTE FUNCTION "
+         "auth.users_mfa_factor_gen(); " +
+             std::string(kRestoreTriggerSql),
+         "DROP TRIGGER users_mfa_factor_gen ON auth.users; " + recreate_trigger + "; " +
+             kRestoreTriggerSql},
+    };
+    for (const auto& t : tampers) {
+        INFO("tamper: " << t.name);
+        run_sql(conn.get(), t.apply);
+        CHECK_FALSE(second_store_opens(db.dsn()));
+        run_sql(conn.get(), t.restore);
+        CHECK(second_store_opens(db.dsn()));
+    }
+}
+
+TEST_CASE("AuthDB recovery bypass opens past a tampered trigger and never reports binding enforced",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    PgConn conn = connect(db.dsn());
+    // Opens a store with `check`, seeds the account t1 and reads its status, so the status
+    // assertions observe `MfaStatus::binding_enforced` (an absent account answers an error before
+    // that field is set). `after` runs on the open store, for the recovery primitive.
+    const auto open_with = [&](yuzu::server::MfaBindingCheck check, bool& opened,
+                               bool& enforced_flag, bool& enforced_status,
+                               const std::function<void(AuthDB&)>& after = {},
+                               bool read_status = true) {
+        yuzu::test::TempDir keys{"yuzu_test_keys_"};
+        FileKeyProvider provider(keys.path);
+        SecretCodec codec(provider);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        AuthDB store{pool, codec, /*cleanup_interval_secs=*/0, check};
+        opened = store.is_open();
+        enforced_flag = store.mfa_binding_enforced();
+        enforced_status = false;
+        if (opened) {
+            // The account is created on the first open; a later open finds it already there, so
+            // the upsert result is not asserted: the status read below is what must succeed.
+            (void)store.upsert_user("t1", "h", "s", yuzu::server::auth::Role::user);
+            if (read_status) {
+                const auto st = store.mfa_status("t1");
+                REQUIRE(st.has_value());
+                enforced_status = st->binding_enforced;
+            }
+            if (after)
+                after(store);
+        }
+    };
+    bool opened = false, flag = false, status = false;
+
+    // Tampered: the default refuses to open, the recovery bypass opens.
+    run_sql(conn.get(), "ALTER TABLE auth.users DISABLE TRIGGER users_mfa_factor_gen");
+    open_with(yuzu::server::MfaBindingCheck::kEnforce, opened, flag, status);
+    CHECK_FALSE(opened);
+    open_with(yuzu::server::MfaBindingCheck::kBypassForRecovery, opened, flag, status);
+    CHECK(opened);
+    CHECK_FALSE(flag); // fail closed for any binding decision made through it
+    CHECK_FALSE(status);
+
+    // The recovery promise itself: with the trigger disabled, the bypassed store can still clear
+    // an enrolled account's factor (the whole point of the bypass).
+    run_sql(conn.get(), "UPDATE auth.users SET mfa_totp_secret = '\\x01'::bytea, "
+                        "mfa_enrolled_at = now() WHERE username = 't1'");
+    // (The seeded secret is not a valid envelope, so the status of the still-enrolled row is not
+    // read: only the clear is under test.)
+    open_with(
+        yuzu::server::MfaBindingCheck::kBypassForRecovery, opened, flag, status,
+        [&](AuthDB& store) {
+            REQUIRE(store.mfa_disable("t1").has_value());
+            const auto after_clear = store.mfa_status("t1");
+            REQUIRE(after_clear.has_value());
+            CHECK_FALSE(after_clear->enrolled);
+        },
+        /*read_status=*/false);
+    CHECK(opened);
+
+    // Intact: the bypass still reports the binding as not enforced (a bypassed instance never
+    // vouches for it), while the default is unchanged and DOES report it enforced.
+    run_sql(conn.get(), kRestoreTriggerSql);
+    open_with(yuzu::server::MfaBindingCheck::kEnforce, opened, flag, status);
+    CHECK(opened);
+    CHECK(flag);
+    CHECK(status);
+    open_with(yuzu::server::MfaBindingCheck::kBypassForRecovery, opened, flag, status);
+    CHECK(opened);
+    CHECK_FALSE(flag);
+    CHECK_FALSE(status);
+}
+
+TEST_CASE("AuthDB trigger validation is sticky once it observes tampering",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    h.db.set_binding_validation_memo_for_test(std::chrono::milliseconds(0)); // validate every read
+    REQUIRE(h.db.upsert_user("t1", "h", "s", yuzu::server::auth::Role::user).has_value());
+    CHECK(h.db.mfa_status("t1")->binding_enforced);
+
+    run_sql(h.conn.get(), "ALTER TABLE auth.users DISABLE TRIGGER users_mfa_factor_gen");
+    auto seen = h.db.mfa_status("t1");
+    REQUIRE(seen.has_value()); // logins and proving keep working; only the binding is withdrawn
+    CHECK_FALSE(seen->binding_enforced);
+
+    // Re-enabling does not re-admit: changes made while it was off are not reconstructable.
+    run_sql(h.conn.get(), kRestoreTriggerSql);
+    CHECK_FALSE(h.db.mfa_status("t1")->binding_enforced);
+    CHECK_FALSE(h.db.mfa_status("t1")->binding_enforced);
+
+    // A new instance runs the boot check afresh and is the gate back in.
+    PgPool pool2{{.conninfo = db.dsn(), .size = 2}};
+    yuzu::test::TempDir keys2{"yuzu_test_keys_"};
+    FileKeyProvider provider2(keys2.path);
+    SecretCodec codec2(provider2);
+    AuthDB fresh{pool2, codec2, 0};
+    REQUIRE(fresh.is_open());
+    CHECK(fresh.mfa_status("t1")->binding_enforced);
+}
+
+// cpps-3 / up-2 (#6079 Gate 3/4/8): once ONE validation has come back inconclusive, no reader may
+// see "enforced" until a later check returns Valid. Only the compare-exchange winner runs the
+// catalog query; before the latch, a loser that arrived while a winner's query was in flight
+// read the stale "enforced". The forced-Unknown seam stands in for a catalog query that cannot
+// run, and the hook holds the winner INSIDE that check so the loser provably reads mid-flight.
+TEST_CASE("AuthDB inconclusive trigger validation reads not-enforced for a reader that loses the "
+          "exchange while the winner's check is in flight",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    h.db.set_binding_validation_memo_for_test(std::chrono::milliseconds(60'000));
+    REQUIRE(h.db.upsert_user("u1", "h", "s", yuzu::server::auth::Role::user).has_value());
+    CHECK(h.db.mfa_status("u1")->binding_enforced); // memo armed, check Valid
+
+    h.db.set_binding_check_unknown_for_test(true); // memo due now; every check is inconclusive
+    // First episode: latches (nothing in flight, so a plain sequential read).
+    CHECK_FALSE(h.db.mfa_status("u1")->binding_enforced);
+    CHECK(h.db.mfa_binding_enforced()); // the sticky gauge flag is NOT touched by an Unknown
+
+    // Second episode, mid-flight: the winner is held inside its inconclusive check; a second
+    // reader loses the exchange and must still read "not enforced" (the latch from episode 1).
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_check = false;
+    bool release = false;
+    h.db.set_binding_check_hook_for_test([&] {
+        std::unique_lock lk(mu);
+        in_check = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return release; });
+    });
+    std::optional<bool> winner_enforced;
+    std::optional<bool> loser_enforced;
+    {
+        std::jthread winner([&] {
+            auto s = h.db.mfa_status("u1");
+            if (s)
+                winner_enforced = s->binding_enforced;
+        });
+        // Declared AFTER the winner so it is destroyed BEFORE the jthread joins: it releases the
+        // winner even if a REQUIRE below throws, so the join can never hang (Gate 8b S1).
+        struct ReleaseGuard {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& release;
+            ~ReleaseGuard() {
+                {
+                    std::lock_guard lk(mu);
+                    release = true;
+                }
+                cv.notify_all();
+            }
+        } guard{mu, cv, release};
+        {
+            std::unique_lock lk(mu);
+            REQUIRE(cv.wait_for(lk, std::chrono::seconds(10), [&] { return in_check; }));
+        }
+        // The winner is inside the check and has advanced the memo: this read loses the exchange.
+        auto s = h.db.mfa_status("u1");
+        if (s)
+            loser_enforced = s->binding_enforced;
+    } // the guard releases the winner, then the winner joins, before any assertion about it
+    h.db.set_binding_check_hook_for_test({});
+    REQUIRE(winner_enforced.has_value());
+    REQUIRE(loser_enforced.has_value());
+    CHECK_FALSE(*winner_enforced);
+    CHECK_FALSE(*loser_enforced); // pre-fix: the loser read the stale "enforced"
+
+    // A concurrent burst while the fault persists: every reader that gets an answer refuses.
+    // (Four threads on a pool of four; a busy store is not asserted on.)
+    std::atomic<int> enforced{0};
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            workers.emplace_back([&] {
+                for (int round = 0; round < 20; ++round) {
+                    auto s = h.db.mfa_status("u1");
+                    if (s && s->binding_enforced)
+                        ++enforced;
+                }
+            });
+        }
+    } // jthreads join here, before any assertion
+    CHECK(enforced.load() == 0);
+
+    // Recovery: the latch clears on the next Valid check (the process was never poisoned).
+    h.db.set_binding_check_unknown_for_test(false);
+    CHECK(h.db.mfa_status("u1")->binding_enforced);
+    CHECK(h.db.mfa_binding_enforced());
+}
+
+TEST_CASE("AuthDB trigger validation latches (Invalid, sticky) on an AFTER or statement-level "
+          "recreation",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    h.db.set_binding_validation_memo_for_test(std::chrono::milliseconds(0));
+    REQUIRE(h.db.upsert_user("sh", "h", "s", yuzu::server::auth::Role::user).has_value());
+    CHECK(h.db.mfa_status("sh")->binding_enforced);
+    std::string shape;
+    SECTION("AFTER row trigger") {
+        shape = "AFTER UPDATE OF mfa_enrolled_at, mfa_factor_gen ON auth.users FOR EACH ROW";
+    }
+    SECTION("BEFORE statement-level trigger") {
+        shape = "BEFORE UPDATE OF mfa_enrolled_at, mfa_factor_gen ON auth.users FOR EACH STATEMENT";
+    }
+    run_sql(h.conn.get(), "DROP TRIGGER users_mfa_factor_gen ON auth.users");
+    run_sql(h.conn.get(), "CREATE TRIGGER users_mfa_factor_gen " + shape +
+                              " EXECUTE FUNCTION auth.users_mfa_factor_gen()");
+    run_sql(h.conn.get(), kRestoreTriggerSql);
+    CHECK_FALSE(h.db.mfa_status("sh")->binding_enforced);
+    CHECK_FALSE(h.db.mfa_binding_enforced());
+    // Restoring the canonical trigger does not re-admit: sticky until restart.
+    run_sql(h.conn.get(), "DROP TRIGGER users_mfa_factor_gen ON auth.users");
+    run_sql(h.conn.get(), "CREATE TRIGGER users_mfa_factor_gen BEFORE UPDATE OF mfa_enrolled_at, "
+                          "mfa_factor_gen ON auth.users FOR EACH ROW EXECUTE FUNCTION "
+                          "auth.users_mfa_factor_gen()");
+    run_sql(h.conn.get(), kRestoreTriggerSql);
+    CHECK_FALSE(h.db.mfa_status("sh")->binding_enforced);
+}
+
+TEST_CASE("AuthDB trigger validation under 8 concurrent readers latches when the trigger is "
+          "disabled between phases and stays latched after it is restored",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    constexpr int kThreads = 8;
+    constexpr int kCalls = 25;
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("cc", "h", "s", yuzu::server::auth::Role::user).has_value());
+    // A reader store with a pool wide enough for all threads at once (the harness pool is 4).
+    yuzu::test::TempDir keys2{"yuzu_test_keys_"};
+    FileKeyProvider provider2(keys2.path);
+    SecretCodec codec2(provider2);
+    PgPool wide{{.conninfo = db.dsn(), .size = kThreads + 1}};
+    AuthDB reader{wide, codec2, /*cleanup_interval_secs=*/0};
+    REQUIRE(reader.is_open());
+    reader.set_binding_validation_memo_for_test(
+        std::chrono::milliseconds(0)); // validate every read
+
+    // Three phases separated by barriers, so what each reader must see is deterministic: (1) the
+    // trigger is intact, every read is enforced; (2) thread 0 disabled it before the barrier
+    // opened, so EVERY read is not-enforced (a flag that did not publish to all threads, or a
+    // validation that raced and lost, shows here); (3) thread 0 restored it, and every read is
+    // STILL not-enforced (the latch is sticky: a re-enable cannot reconstruct the missed
+    // writes). Catch2 macros are used only after the join: they are not thread-safe.
+    std::barrier start(kThreads);
+    std::atomic<int> read_failures{0};
+    std::atomic<int> phase1_unenforced{0};
+    std::atomic<int> phase2_enforced{0};
+    std::atomic<int> phase3_enforced{0};
+    std::atomic<int> ddl_failures{0};
+    const auto ddl = [&](const char* statement) {
+        PgConn c{PQconnectdb(db.dsn().c_str())};
+        PgResult r{PQexec(c.get(), statement)};
+        if (PQstatus(c.get()) != CONNECTION_OK || !r.ok())
+            ++ddl_failures;
+    };
+    const auto read_phase = [&](std::atomic<int>& wrong, bool expect_enforced) {
+        for (int i = 0; i < kCalls; ++i) {
+            auto st = reader.mfa_status("cc");
+            if (!st.has_value()) {
+                ++read_failures;
+                continue;
+            }
+            if (st->binding_enforced != expect_enforced)
+                ++wrong;
+        }
+    };
+    {
+        std::vector<std::jthread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                start.arrive_and_wait();
+                read_phase(phase1_unenforced, /*expect_enforced=*/true);
+                start.arrive_and_wait();
+                if (t == 0) {
+                    ddl("ALTER TABLE auth.users DISABLE TRIGGER users_mfa_factor_gen");
+                    // One read completes the validation that observes the disabled trigger and
+                    // latches the flag, so the barrier below publishes a finished observation:
+                    // concurrent readers of the same expiry elect ONE validator and the losers
+                    // proceed on the previous flag, which would make "every read is
+                    // not-enforced" racy.
+                    (void)reader.mfa_status("cc");
+                }
+                start.arrive_and_wait();
+                read_phase(phase2_enforced, /*expect_enforced=*/false);
+                start.arrive_and_wait();
+                if (t == 0)
+                    ddl("ALTER TABLE auth.users ENABLE ALWAYS TRIGGER users_mfa_factor_gen");
+                start.arrive_and_wait();
+                read_phase(phase3_enforced, /*expect_enforced=*/false);
+            });
+        }
+    } // jthreads join here
+    CHECK(ddl_failures.load() == 0);
+    CHECK(read_failures.load() == 0);
+    CHECK(phase1_unenforced.load() == 0);
+    CHECK(phase2_enforced.load() == 0);
+    CHECK(phase3_enforced.load() == 0);
+    // Every call that starts after the join sees it too.
+    CHECK_FALSE(reader.mfa_binding_enforced());
+    CHECK_FALSE(reader.mfa_status("cc")->binding_enforced);
+}
+
+TEST_CASE(
+    "binding-enforcement gauge is registered, reads 1 while healthy, and flips to 0 per store",
+    "[pg][auth_db][mfa_binding]") {
+    using yuzu::server::SessionStore;
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    SessionStore sessions{h.pool}; // the production shape: one database, both stores
+    REQUIRE(sessions.is_open());
+
+    yuzu::MetricsRegistry reg;
+    yuzu::server::describe_mfa_binding_gauge(reg);
+    const auto sample = [&](const char* store) {
+        return reg.gauge(yuzu::server::kMfaBindingEnforcementGauge, {{"store", store}}).value();
+    };
+
+    // A store that is not wired publishes nothing: no series, never a false healthy value.
+    yuzu::server::publish_mfa_binding_gauges(reg, nullptr, nullptr);
+    CHECK(reg.serialize().find("{store=") == std::string::npos);
+
+    yuzu::server::publish_mfa_binding_gauges(reg, &h.db, &sessions);
+    const auto text = reg.serialize();
+    CHECK(text.find("# TYPE yuzu_auth_mfa_binding_enforcement_ok gauge") != std::string::npos);
+    CHECK(text.find("yuzu_auth_mfa_binding_enforcement_ok{store=\"auth\"} 1") != std::string::npos);
+    CHECK(text.find("yuzu_auth_mfa_binding_enforcement_ok{store=\"session\"} 1") !=
+          std::string::npos);
+
+    // The auth flag flips only once a validation observes the fault, and the session store is
+    // unaffected: the label names the store that failed.
+    h.db.set_binding_validation_memo_for_test(std::chrono::milliseconds(0));
+    sessions.set_binding_validation_memo_for_test(std::chrono::milliseconds{0});
+    REQUIRE(h.db.upsert_user("g1", "h", "s", yuzu::server::auth::Role::user).has_value());
+    run_sql(h.conn.get(), "ALTER TABLE auth.users DISABLE TRIGGER users_mfa_factor_gen");
+    yuzu::server::publish_mfa_binding_gauges(reg, &h.db, &sessions);
+    CHECK(sample("auth") == 1.0); // tampered but not yet observed: request-driven validation
+    REQUIRE(h.db.mfa_status("g1").has_value());
+    yuzu::server::publish_mfa_binding_gauges(reg, &h.db, &sessions);
+    CHECK(sample("auth") == 0.0);
+    CHECK(sample("session") == 1.0);
+
+    run_sql(h.conn.get(),
+            "ALTER TABLE session_store.sessions DISABLE TRIGGER sessions_mfa_rebind_guard");
+    REQUIRE(sessions.find("no-such-hash").has_value());
+    yuzu::server::publish_mfa_binding_gauges(reg, &h.db, &sessions);
+    CHECK(sample("session") == 0.0);
+    CHECK(reg.serialize().find("yuzu_auth_mfa_binding_enforcement_ok{store=\"auth\"} 0") !=
+          std::string::npos);
+
+    // Sticky: repairing the triggers does not bring either gauge back; a restart does.
+    run_sql(h.conn.get(), kRestoreTriggerSql);
+    run_sql(h.conn.get(),
+            "ALTER TABLE session_store.sessions ENABLE ALWAYS TRIGGER sessions_mfa_rebind_guard");
+    REQUIRE(h.db.mfa_status("g1").has_value());
+    REQUIRE(sessions.find("no-such-hash").has_value());
+    yuzu::server::publish_mfa_binding_gauges(reg, &h.db, &sessions);
+    CHECK(sample("auth") == 0.0);
+    CHECK(sample("session") == 0.0);
+}
+
+TEST_CASE("AuthDB trigger validation cannot see a disable that ends before the next validation",
+          "[pg][auth_db][mfa_binding][known-limitation]") {
+    // Documented limit, asserted so the docs cannot overclaim: validation is request-driven and
+    // looks at the catalog as it is NOW. A disable, a factor change and a re-enable that complete
+    // between two validations pass the next one, and the generation did not move for the change
+    // made in the window. The trust boundary is the database role.
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    h.db.set_binding_validation_memo_for_test(std::chrono::milliseconds(0));
+    REQUIRE(h.db.upsert_user("k1", "h", "s", yuzu::server::auth::Role::user).has_value());
+    auto f = enroll_full(h.db, "k1");
+    REQUIRE(h.db.mfa_status("k1")->binding_enforced);
+
+    run_sql(h.conn.get(), "ALTER TABLE auth.users DISABLE TRIGGER users_mfa_factor_gen");
+    run_sql(h.conn.get(), "UPDATE auth.users SET mfa_enrolled_at = NULL WHERE username = 'k1'");
+    run_sql(h.conn.get(), "UPDATE auth.users SET mfa_enrolled_at = now() WHERE username = 'k1'");
+    run_sql(h.conn.get(), kRestoreTriggerSql);
+
+    auto st = h.db.mfa_status("k1");
+    REQUIRE(st.has_value());
+    CHECK(st->binding_enforced);
+    CHECK(st->factor_gen == f.result.factor_gen); // the generation did not move
+}
+
+TEST_CASE("AuthDB generation trigger fires under session_replication_role = replica; an origin "
+          "trigger does not",
+          "[pg][auth_db][mfa_binding]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    REQUIRE(h.db.upsert_user("rp", "h", "s", yuzu::server::auth::Role::user).has_value());
+    {
+        PgResult probe{PQexec(h.conn.get(), "SET session_replication_role = replica")};
+        if (!probe.ok()) {
+            SKIP("test role is not a superuser: session_replication_role is not settable");
+        }
+    }
+    // Negative control: a default ('O') trigger on a scratch table is skipped under replica.
+    run_sql(h.conn.get(), "RESET session_replication_role");
+    run_sql(h.conn.get(),
+            "CREATE TABLE public.yuzu_test_ctrl (id int PRIMARY KEY, v int NOT NULL)");
+    run_sql(h.conn.get(), "INSERT INTO public.yuzu_test_ctrl VALUES (1, 0)");
+    run_sql(h.conn.get(),
+            "CREATE FUNCTION public.yuzu_test_ctrl_fn() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN NEW.v := OLD.v + 100; RETURN NEW; END $$");
+    run_sql(h.conn.get(),
+            "CREATE TRIGGER yuzu_test_ctrl_trg BEFORE UPDATE ON public.yuzu_test_ctrl "
+            "FOR EACH ROW EXECUTE FUNCTION public.yuzu_test_ctrl_fn()");
+    run_sql(h.conn.get(), "SET session_replication_role = replica");
+    run_sql(h.conn.get(), "UPDATE public.yuzu_test_ctrl SET v = 7 WHERE id = 1");
+    run_sql(h.conn.get(), "UPDATE auth.users SET mfa_enrolled_at = now() WHERE username = 'rp'");
+    const auto ctrl = scalar(h.conn.get(), "SELECT v FROM public.yuzu_test_ctrl WHERE id = 1");
+    const auto gen = gen_of(h.conn.get(), "rp");
+    run_sql(h.conn.get(), "RESET session_replication_role");
+    CHECK(ctrl == "7"); // the origin trigger did NOT fire under replica
+    CHECK(gen > 0);     // the ENABLE ALWAYS generation trigger DID (assigned a token)
+}
+
 #endif // YUZU_TEST_ENABLE_PG
+
+TEST_CASE("AuthDB consume_and_enroll(require_single_use): a multi-use token is refused INSIDE the "
+          "consume UPDATE, never counted, never enrolling; a single-use token still works (WP01)",
+          "[pg][auth_db][enrollment][wp01]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    auto multi = h.db.create_token("fleet", 5, std::chrono::seconds(3600), "admin");
+    auto unlimited = h.db.create_token("unlimited", 0, std::chrono::seconds(3600), "admin");
+    auto single = h.db.create_token("recover", 1, std::chrono::seconds(3600), "admin");
+    REQUIRE(multi.has_value());
+    REQUIRE(unlimited.has_value());
+    REQUIRE(single.has_value());
+
+    for (const auto& t : {*multi, *unlimited}) {
+        auto r = h.db.consume_and_enroll(t.raw_token, "agent-su", "h", "", "", "",
+                                         /*enforce_new_id_charset=*/true, /*require_single_use=*/true);
+        REQUIRE(r.has_value());
+        CHECK(r->kind == CEK::token_rejected);
+        CHECK(r->not_single_use);
+        // Nothing was consumed and no enrollment row was created.
+        CHECK(scalar(h.conn.get(),
+                     "SELECT use_count::text FROM auth.enrollment_tokens WHERE token_id = $1",
+                     {t.token_id}) == "0");
+        CHECK(scalar(h.conn.get(), "SELECT count(*) FROM auth.pending_agents WHERE agent_id = $1",
+                     {"agent-su"}) == "0");
+    }
+    // The same multi-use token is still usable WITHOUT the requirement (ordinary enrolment).
+    auto ok = h.db.consume_and_enroll(multi->raw_token, "agent-su", "h", "", "", "");
+    REQUIRE(ok.has_value());
+    CHECK(ok->kind == CEK::enrolled);
+    CHECK_FALSE(ok->not_single_use);
+
+    auto s1 = h.db.consume_and_enroll(single->raw_token, "agent-su2", "h", "", "", "", true, true);
+    REQUIRE(s1.has_value());
+    CHECK(s1->kind == CEK::enrolled);
+    // A spent single-use token is "already consumed", not "not single use".
+    auto s2 = h.db.consume_and_enroll(single->raw_token, "agent-su3", "h", "", "", "", true, true);
+    REQUIRE(s2.has_value());
+    CHECK(s2->kind == CEK::token_rejected);
+    CHECK_FALSE(s2->not_single_use);
+    CHECK(s2->token_error == EnrollmentTokenError::already_consumed);
+}
+
+// OIDC sign-in administrator-group fact (#5182)
+//
+// `upsert_sso_identity` records, on EVERY sign-in and in BOTH arms, the group the sign-in
+// resolved admin through (with the database clock) or NULL when it resolved user.
+
+namespace {
+
+struct IdpFact {
+    std::string group;       ///< "" when the column is NULL
+    bool group_null{false};
+    bool at_null{false};
+};
+
+IdpFact idp_fact(PGconn* c, const std::string& principal) {
+    const auto col = [&](const char* sql) { return scalar(c, sql, {principal}); };
+    return IdpFact{
+        col("SELECT coalesce(idp_admin_group, '') FROM auth.users WHERE username = $1"),
+        col("SELECT (idp_admin_group IS NULL)::text FROM auth.users WHERE username = $1") == "true",
+        col("SELECT (idp_admin_asserted_at IS NULL)::text FROM auth.users WHERE username = $1") ==
+            "true"};
+}
+
+} // namespace
+
+TEST_CASE("AuthDB upsert_sso_identity writes the administrator-group fact in the INSERT arm",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string admin = "oidc:https://idp.example#adm";
+    const std::string user = "oidc:https://idp.example#usr";
+    REQUIRE(h.db.upsert_sso_identity(admin, "https://idp.example", "adm", "A", "oidc", "grp-admin")
+                .has_value());
+    REQUIRE(h.db.upsert_sso_identity(user, "https://idp.example", "usr", "U", "oidc", "")
+                .has_value());
+    const auto a = idp_fact(h.conn.get(), admin);
+    CHECK(a.group == "grp-admin");
+    CHECK_FALSE(a.group_null);
+    CHECK_FALSE(a.at_null);
+    const auto u = idp_fact(h.conn.get(), user);
+    CHECK(u.group_null);
+    CHECK(u.at_null);
+    // The fact never promotes: role stays 'user' on first insert, whatever the group.
+    CHECK(h.db.get_user(admin)->role == yuzu::server::auth::Role::user);
+}
+
+TEST_CASE("AuthDB upsert_sso_identity asserts, clears and re-asserts the administrator-group fact "
+          "in the conflict arm without touching role, is_active or elevation_eligible",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#sub-9";
+    const auto sign_in = [&](const std::string& group) {
+        REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "sub-9", "N", "oidc", group)
+                    .has_value());
+    };
+    const auto frozen = [&] {
+        return scalar(h.conn.get(),
+                      "SELECT role || '|' || is_active::text || '|' || elevation_eligible::text "
+                      "FROM auth.users WHERE username = $1",
+                      {p});
+    };
+
+    sign_in(""); // INSERT arm, user: nothing attested
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+    // Out-of-band standing grants a re-login must never disturb.
+    run_sql(h.conn.get(), "UPDATE auth.users SET role = 'admin', elevation_eligible = TRUE "
+                          "WHERE username = '" + p + "'");
+    const std::string before = frozen();
+    CHECK(before == "admin|true|true");
+
+    sign_in("grp-admin"); // conflict arm asserts
+    auto f = idp_fact(h.conn.get(), p);
+    CHECK(f.group == "grp-admin");
+    CHECK_FALSE(f.at_null);
+    CHECK(frozen() == before);
+
+    sign_in(""); // a later non-admin sign-in clears both columns
+    f = idp_fact(h.conn.get(), p);
+    CHECK(f.group_null);
+    CHECK(f.at_null);
+    CHECK(frozen() == before);
+
+    sign_in("grp-admin-2"); // re-asserts, through a (reconfigured) group
+    f = idp_fact(h.conn.get(), p);
+    CHECK(f.group == "grp-admin-2");
+    CHECK_FALSE(f.at_null);
+    CHECK(frozen() == before);
+
+    // The five-argument form carries no admin decision and therefore clears.
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "sub-9", "N", "oidc").has_value());
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+
+    // A deactivated row stays deactivated (is_active untouched) while the fact is still written.
+    run_sql(h.conn.get(), "UPDATE auth.users SET is_active = FALSE WHERE username = '" + p + "'");
+    sign_in("grp-admin");
+    CHECK(scalar(h.conn.get(), "SELECT is_active::text FROM auth.users WHERE username = $1", {p}) ==
+          "false");
+    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+}
+
+TEST_CASE("AuthDB upsert_sso_identity refuses an embedded NUL in the group and leaves the fact",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#nul";
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "nul", "N", "oidc", "grp-admin")
+                .has_value());
+    auto bad = h.db.upsert_sso_identity(p, "https://idp.example", "nul", "N", "oidc",
+                                        std::string("grp\0x", 5));
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error() == AuthDBError::WriteFailed);
+    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+}
+
+TEST_CASE("AuthDB upsert_sso_identity drops an embedded NUL from the display name and still "
+          "writes the fact, while a NUL in the match key or the group is refused",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#nulname";
+    const std::string nul_name("Ev\0e", 4);
+    REQUIRE(nul_name.size() == 4);
+    // INSERT arm, then the conflict arm: both write the fact and the name with the NUL removed.
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "nulname", nul_name, "oidc",
+                                     "grp-admin")
+                .has_value());
+    const auto name = [&] {
+        return scalar(h.conn.get(), "SELECT display_name FROM auth.users WHERE username = $1",
+                      {p});
+    };
+    CHECK(name() == "Eve");
+    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "nulname",
+                                     std::string("Ann\0a", 5), "oidc", "")
+                .has_value());
+    CHECK(name() == "Anna");
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+
+    // The match key is never stripped: a NUL in `sub` or `iss` is refused and the row stays.
+    const std::string idp = "https://idp.example";
+    for (const auto& [iss, sub] : {std::pair<std::string, std::string>{idp, {"nul\0name", 8}},
+                                   std::pair<std::string, std::string>{{"https://idp\0x", 13},
+                                                                       "nulname"}}) {
+        auto bad = h.db.upsert_sso_identity(p, iss, sub, "Anna", "oidc", "grp-admin");
+        REQUIRE_FALSE(bad.has_value());
+        CHECK(bad.error() == AuthDBError::WriteFailed);
+    }
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+}
+
+// The assertion time is authored in SQL from the DATABASE clock, never by the replica. The test
+// makes the two clocks disagree: a function public.now() placed ahead of pg_catalog on the
+// database's search path answers a fixed instant in 2001, so a statement that reads `now()` gets
+// that instant, while a replica-authored timestamp (the system clock here) would not.
+TEST_CASE("AuthDB upsert_sso_identity authors idp_admin_asserted_at from the database clock",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    {
+        PgConn setup = connect(db.dsn());
+        run_sql(setup.get(), "CREATE FUNCTION public.now() RETURNS timestamptz LANGUAGE sql "
+                             "AS $$ SELECT '2001-02-03 04:05:06+00'::timestamptz $$");
+        PgResult alter{PQexec(setup.get(),
+                              "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = "
+                              "public, pg_catalog', current_database()); END $$")};
+        REQUIRE(alter.ok());
+    }
+    // New sessions (the harness pool) pick the search path up.
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#clock";
+    // The rig works: this session's now() is the planted one, not the real clock.
+    REQUIRE(scalar(h.conn.get(), "SELECT extract(year FROM now())::int::text") == "2001");
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "clock", "C", "oidc", "grp-admin")
+                .has_value());
+    const auto asserted = [&] {
+        return scalar(h.conn.get(),
+                      "SELECT to_char(idp_admin_asserted_at AT TIME ZONE 'UTC', "
+                      "'YYYY-MM-DD HH24:MI:SS') FROM auth.users WHERE username = $1",
+                      {p});
+    };
+    CHECK(asserted() == "2001-02-03 04:05:06"); // INSERT arm
+    run_sql(h.conn.get(), "UPDATE auth.users SET idp_admin_asserted_at = NULL WHERE username = '" +
+                              p + "'");
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "clock", "C", "oidc", "grp-admin")
+                .has_value());
+    CHECK(asserted() == "2001-02-03 04:05:06"); // conflict arm
+}
+
+// The upsert's wait on a contended users row is bounded by a transaction-scoped lock_timeout at
+// the write budget (kAuthRecheckLockTimeout, 2 s), not by the pool's longer per-connection
+// lock_timeout and statement_timeout. The expiry reads WriteFailed, leaves the row unchanged and
+// leaks no transaction, so a retry after the lock is released succeeds on the same pool.
+TEST_CASE("AuthDB upsert_sso_identity bounds its lock wait and fails closed on a held row",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#locked";
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "locked", "Old", "oidc", "")
+                .has_value());
+    const auto before = [&] {
+        return scalar(h.conn.get(),
+                      "SELECT display_name || '|' || (idp_admin_group IS NULL)::text "
+                      "FROM auth.users WHERE username = $1",
+                      {p});
+    };
+    REQUIRE(before() == "Old|true");
+
+    PgConn locker = connect(db.dsn());
+    run_sql(locker.get(), "BEGIN");
+    run_sql(locker.get(), "SELECT 1 FROM auth.users WHERE username = '" + p + "' FOR UPDATE");
+    std::optional<std::expected<void, AuthDBError>> res;
+    std::chrono::steady_clock::duration waited{};
+    {
+        std::jthread t([&] {
+            const auto start = std::chrono::steady_clock::now();
+            res = h.db.upsert_sso_identity(p, "https://idp.example", "locked", "New", "oidc",
+                                           "grp-admin");
+            waited = std::chrono::steady_clock::now() - start;
+        });
+        CHECK(yuzu::test::wait_for_pg_lock_waiter(db.dsn(), "%INSERT INTO auth.users%"));
+    } // joins once the bounded lock wait expires, with the row lock still held
+    run_sql(locker.get(), "ROLLBACK");
+    REQUIRE(res.has_value());
+    REQUIRE_FALSE(res->has_value());
+    CHECK(res->error() == AuthDBError::WriteFailed);
+    // Lower bound pins "waited the 2 s budget, then expired", not an instant refusal.
+    CHECK(waited >= std::chrono::milliseconds{1500});
+    CHECK(waited < std::chrono::seconds(5)); // below the pool's 10 s lock_timeout
+    CHECK(before() == "Old|true");            // rolled back: no half-written fact
+
+    // The pool is intact: the retry after the release lands both columns.
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "locked", "New", "oidc",
+                                     "grp-admin")
+                .has_value());
+    CHECK(before() == "New|false");
+    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+}

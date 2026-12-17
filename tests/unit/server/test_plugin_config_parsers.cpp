@@ -326,3 +326,102 @@ TEST_CASE("resolve_kill_switch: base layer ANDed with the per-OS layer",
     // rows for a different action are ignored.
     CHECK(resolve("a", {{"b", "", false}, {"b", "linux", false}}) == Set{});
 }
+
+TEST_CASE("resolve_kill_switch: the documented file_search stop command beats an action-level ON row",
+          "[plugin_config][parsers][killswitch]") {
+    using Rows = std::vector<KillSwitchRowView>;
+    using Set = std::unordered_set<std::string>;
+    // An operator-set action ON row: a plugin-level OFF alone leaves the search running,
+    // which is why the README, upgrading.md and the changelog name the action-level row.
+    CHECK(resolve_kill_switch("search", Rows{{"search", "", true}, {"", "", false}}) == Set{});
+    // PUT ...?action=search {"enabled":false} writes the same (search, "") key, so it
+    // replaces the ON row and the search is off on every OS whatever else is stored.
+    CHECK_FALSE(resolve_kill_switch("search", Rows{{"search", "", false}, {"", "", true},
+                                                   {"search", "windows", true}})
+                    .has_value());
+    // The Windows leg: search@windows ON overrides plugin@windows OFF ...
+    CHECK(resolve_kill_switch("search", Rows{{"search", "windows", true}, {"", "windows", false}}) ==
+          Set{});
+    // ... and ?action=search&os=windows OFF withholds Windows only.
+    CHECK(resolve_kill_switch("search", Rows{{"search", "windows", false}, {"", "windows", true}}) ==
+          Set{"windows"});
+}
+
+// ── kill_switch_set_detail: the reason reaches the audit evidence ────────────
+
+TEST_CASE("kill_switch_set_detail without a reason is the unchanged evidence format",
+          "[server][config][killswitch]") {
+    const KillSwitchScope plain{"echo", "sql", ""};
+    CHECK(kill_switch_set_detail(plain, false) == "enabled=false");
+    CHECK(kill_switch_set_detail(plain, true, "") == "enabled=true");
+    CHECK(kill_switch_set_detail(KillSwitchScope{"__guard__", "", ""}, false) ==
+          "enabled=false, protective_exempt=true");
+    // A plugin-level firewall row exempts the protective four but still gates state and rules:
+    // labelled `partial`, never the complete-exemption `true`. An action-level firewall row is
+    // exact.
+    CHECK(kill_switch_set_detail(KillSwitchScope{"firewall", "", ""}, false) ==
+          "enabled=false, protective_exempt=partial");
+    CHECK(kill_switch_set_detail(KillSwitchScope{"Firewall", "", "linux"}, true, "drill") ==
+          "enabled=true, protective_exempt=partial, reason=\"drill\"");
+    CHECK(kill_switch_set_detail(KillSwitchScope{"firewall", "release", ""}, false) ==
+          "enabled=false, protective_exempt=true");
+    CHECK(kill_switch_set_detail(KillSwitchScope{"firewall", "state", ""}, false) ==
+          "enabled=false");
+}
+
+TEST_CASE("kill_switch_set_detail appends a quoted, bounded, control-stripped reason",
+          "[server][config][killswitch]") {
+    const KillSwitchScope plain{"echo", "sql", ""};
+    CHECK(kill_switch_set_detail(plain, false, "incident INC-42") ==
+          "enabled=false, reason=\"incident INC-42\"");
+    // Protective marker first, then the reason.
+    CHECK(kill_switch_set_detail(KillSwitchScope{"__guard__", "", ""}, false, "drill") ==
+          "enabled=false, protective_exempt=true, reason=\"drill\"");
+    // A plugin-level firewall row is `partial` (it still gates state and rules); the reason follows.
+    CHECK(kill_switch_set_detail(KillSwitchScope{"firewall", "", ""}, false, "drill") ==
+          "enabled=false, protective_exempt=partial, reason=\"drill\"");
+    // Quote and backslash cannot close the field; tab and other controls flatten to a space.
+    CHECK(kill_switch_set_detail(plain, false, "a\"b\\c\td\x01" "e") ==
+          "enabled=false, reason=\"a\\\"b\\\\c d e\"");
+    // A reason longer than the cap is cut at 512 bytes: the evidence line stays bounded even
+    // for a caller that skipped is_valid_reason.
+    const auto long_detail = kill_switch_set_detail(plain, false, std::string(2000, 'x'));
+    CHECK(long_detail ==
+          "enabled=false, reason=\"" + std::string(512, 'x') + "\", reason_truncated=true");
+    // Exactly at the cap is whole, not truncated.
+    CHECK(kill_switch_set_detail(plain, false, std::string(kMaxReasonBytes, 'x')) ==
+          "enabled=false, reason=\"" + std::string(kMaxReasonBytes, 'x') + "\"");
+}
+
+TEST_CASE("kill_switch_set_detail never tears a UTF-8 sequence at the cut",
+          "[server][config][killswitch]") {
+    const KillSwitchScope plain{"echo", "sql", ""};
+    // 511 ASCII bytes then a two-byte e-acute (C3 A9) straddling the 512-byte cut: the whole
+    // character is dropped, not half of it.
+    const std::string two = std::string(511, 'x') + "\xC3\xA9" + "tail";
+    CHECK(kill_switch_set_detail(plain, false, two) ==
+          "enabled=false, reason=\"" + std::string(511, 'x') + "\", reason_truncated=true");
+    // A four-byte sequence (U+1F600) starting at byte 510 would end at 514: dropped whole.
+    const std::string four = std::string(510, 'x') + "\xF0\x9F\x98\x80" + "tail";
+    CHECK(kill_switch_set_detail(plain, false, four) ==
+          "enabled=false, reason=\"" + std::string(510, 'x') + "\", reason_truncated=true");
+    // A sequence that ENDS exactly on the cut is kept.
+    const std::string fits = std::string(510, 'x') + "\xC3\xA9" + "tail";
+    CHECK(kill_switch_set_detail(plain, false, fits) ==
+          "enabled=false, reason=\"" + std::string(510, 'x') + "\xC3\xA9\", reason_truncated=true");
+    // A three-byte sequence (U+20AC) whose lead is at byte 510 or 511 straddles the cut either way.
+    const std::string three510 = std::string(510, 'x') + "\xE2\x82\xAC" + "tail";
+    CHECK(kill_switch_set_detail(plain, false, three510) ==
+          "enabled=false, reason=\"" + std::string(510, 'x') + "\", reason_truncated=true");
+    const std::string three511 = std::string(511, 'x') + "\xE2\x82\xAC" + "tail";
+    CHECK(kill_switch_set_detail(plain, false, three511) ==
+          "enabled=false, reason=\"" + std::string(511, 'x') + "\", reason_truncated=true");
+    // Exactly 512 bytes ending in a whole three-byte character: kept, and not marked truncated.
+    const std::string whole = std::string(509, 'x') + "\xE2\x82\xAC";
+    CHECK(kill_switch_set_detail(plain, false, whole) ==
+          "enabled=false, reason=\"" + whole + "\"");
+    // Invalid UTF-8 (a bare run of continuation bytes) never reads past the string: the cut backs
+    // up to the start and the result is an empty, marked reason.
+    CHECK(kill_switch_set_detail(plain, false, std::string(600, '\x80')) ==
+          "enabled=false, reason=\"\", reason_truncated=true");
+}

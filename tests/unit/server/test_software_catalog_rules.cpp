@@ -9,6 +9,8 @@
 
 #include "software_catalog_rules.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -177,4 +179,109 @@ TEST_CASE("clamp_utf8 cuts at a codepoint start with no ellipsis", "[server][sof
     const auto c = clamp_utf8(multi, kSearchMaxBytes);
     REQUIRE(c.size() <= kSearchMaxBytes);
     REQUIRE(c.size() % 3 == 0);
+}
+
+TEST_CASE("expand_ecosystem_tokens: each token form expands from the table",
+          "[server][software_catalog][ecosystem]") {
+    std::vector<std::string> table;
+    for (const auto& e : kEcosystemFamilies)
+        table.emplace_back(e.ecosystem);
+
+    SECTION("ENUM is the table, in table order") {
+        const auto j = nlohmann::json::parse(
+            expand_ecosystem_tokens(R"({"enum":["@@ECOSYSTEM_ENUM@@"]})"), nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["enum"].get<std::vector<std::string>>() == table);
+    }
+    SECTION("ENUM_OR_EMPTY is the empty string then the table") {
+        const auto j = nlohmann::json::parse(
+            expand_ecosystem_tokens(R"({"enum":["@@ECOSYSTEM_ENUM_OR_EMPTY@@"]})"), nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        auto expected = table;
+        expected.insert(expected.begin(), "");
+        CHECK(j["enum"].get<std::vector<std::string>>() == expected);
+    }
+    SECTION("LIST is the pipe list") {
+        const std::string out = expand_ecosystem_tokens("x (@@ECOSYSTEM_LIST@@)");
+        CHECK(out == "x (" + ecosystem_pipe_list() + ")");
+        CHECK(std::ranges::count(out, '|') ==
+              static_cast<std::ptrdiff_t>(kEcosystemFamilies.size()) - 1);
+    }
+}
+
+TEST_CASE("expand_ecosystem_tokens: repeats and mixed kinds; no-op and empty input",
+          "[server][software_catalog][ecosystem]") {
+    const std::string tmpl = R"(a "@@ECOSYSTEM_ENUM@@" b "@@ECOSYSTEM_ENUM_OR_EMPTY@@" c )"
+                             R"("@@ECOSYSTEM_ENUM@@" d @@ECOSYSTEM_LIST@@ e @@ECOSYSTEM_LIST@@)";
+    const std::string out = expand_ecosystem_tokens(tmpl);
+    const auto count = [&out](const std::string& needle) {
+        std::size_t n = 0;
+        for (auto p = out.find(needle); p != std::string::npos; p = out.find(needle, p + 1))
+            ++n;
+        return n;
+    };
+    CHECK(out.find("@@") == std::string::npos);
+    CHECK(count("\"\", ") == 1);
+    CHECK(count(ecosystem_pipe_list()) == 2);
+    CHECK(count(ecosystem_json_enum_items()) == 3);
+
+    const std::string plain = R"({"kind":{"enum":["package","app"]}} no tokens)";
+    CHECK(expand_ecosystem_tokens(plain) == plain);
+    CHECK(expand_ecosystem_tokens("").empty());
+}
+
+TEST_CASE("expand_ecosystem_tokens: the quoted contract leaves malformed tokens for the guard",
+          "[server][software_catalog][ecosystem]") {
+    // The consumer's guard (build_catalogue's boot refusal) decides; the expander never invents
+    // a substitution for a token it cannot match exactly.
+    for (const char* bad : {"[@@ECOSYSTEM_ENUM@@]", "[\"@ECOSYSTEM_ENUM@@\"]",
+                            "[\"@@ECOSYSTEM_ENM@@\"]", "[\"@@ECOSYSTEM_ENUM_OR_EMPTY@@]"}) {
+        INFO(bad);
+        CHECK(expand_ecosystem_tokens(bad) == bad);
+    }
+    CHECK(expand_ecosystem_tokens("\"@@ECOSYSTEM_LIST@@\"") == "\"" + ecosystem_pipe_list() + "\"");
+    CHECK(expand_ecosystem_tokens("@@ECOSYSTEM_LIST@@") == ecosystem_pipe_list());
+}
+
+TEST_CASE("expand_ecosystem_tokens: one exact-size allocation",
+          "[server][software_catalog][ecosystem]") {
+    std::string tmpl(300, 'x');
+    for (int i = 0; i < 3; ++i) {
+        tmpl += R"( "@@ECOSYSTEM_ENUM@@" )";
+        tmpl += std::string(100, 'y');
+        tmpl += " @@ECOSYSTEM_LIST@@ ";
+    }
+    const std::string out = expand_ecosystem_tokens(tmpl);
+    REQUIRE(out.find("@@") == std::string::npos);
+    // reserve(peak) on an empty string never doubles: allocator rounding only.
+    CHECK(out.capacity() - out.size() < 64);
+}
+
+TEST_CASE("kSoftwareKinds and kSoftwareSources: UI vocabulary tables",
+          "[server][software_catalog][ui_vocab]") {
+    SECTION("kinds are exactly app, pkg, package, feat, driver, in order") {
+        std::vector<std::string> values;
+        for (const auto& k : kSoftwareKinds)
+            values.emplace_back(k.value);
+        CHECK(values == std::vector<std::string>{"app", "pkg", "package", "feat", "driver"});
+    }
+    SECTION("the pkg tooltip names the MSI, snap and flatpak products it covers") {
+        const auto it = std::find_if(kSoftwareKinds.begin(), kSoftwareKinds.end(),
+                                     [](const auto& k) { return k.value == "pkg"; });
+        REQUIRE(it != kSoftwareKinds.end());
+        CHECK(it->tooltip.find("MSI") != std::string_view::npos);
+        CHECK(it->tooltip.find("snap") != std::string_view::npos);
+        CHECK(it->tooltip.find("flatpak") != std::string_view::npos);
+    }
+    SECTION("sources are exactly the eleven collector sources, in order") {
+        std::vector<std::string> values;
+        for (const auto& s : kSoftwareSources)
+            values.emplace_back(s.value);
+        CHECK(values == std::vector<std::string>{
+                            "installed_apps.list_inventory", "pkg_inventory.managers",
+                            "pkg_inventory.packages", "pkg_inventory.store_packages",
+                            "windows_optional_features.list", "msi_packages.list_inventory",
+                            "runtimes.python", "middleware.ibm_mq", "runtimes.dotnet",
+                            "runtimes.jvm", "hardware.drivers_inventory"});
+    }
 }

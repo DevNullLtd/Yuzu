@@ -100,9 +100,10 @@ inline std::string json_escape(std::string_view in) {
 /// Agent replies are newline-separated records, so a byte-count truncation of
 /// the RAW output is wrong in both directions. Too small and it cuts the
 /// operator's recovery instruction mid-sentence; too large and it runs past the
-/// newline and renders the head of the NEXT record as debris -- `tar status`'s
-/// offline reply is `error|...` followed by `storage_state|offline`, and a
-/// 300-byte window ends in a trailing `storage_stat`. Bounding the FIRST LINE is
+/// newline and renders the head of the NEXT record as debris -- `echo status`'s
+/// offline reply is `error|...` followed by `storage_state|offline|rollback_wedged`, and a
+/// byte window long enough to pass the first line ends mid-way through that second record.
+/// Bounding the FIRST LINE is
 /// the property that holds whatever the message length becomes.
 ///
 /// `max_bytes` is a display bound, so it is walked back off a UTF-8
@@ -167,6 +168,124 @@ inline std::string html_escape(const std::string& s) {
     return out;
 }
 
+/// The code point of a bidirectional-control or zero-width character starting at `s[i]`, or 0 when
+/// none does. The list is final and deliberately narrow: U+061C, U+200B-U+200F, U+202A-U+202E,
+/// U+2060-U+2064, U+2066-U+2069 and U+FEFF. Ordinary spaces (U+00A0, U+3000, U+2000-U+200A, U+2028,
+/// U+2029) are legitimate in names and are not on it. Reads at most three bytes and never past the
+/// end, so a truncated or malformed sequence is simply "none".
+[[nodiscard]] inline std::uint32_t invisible_code_point_at(const std::string& s, std::size_t i) {
+    const auto b = [&](std::size_t k) { return static_cast<unsigned char>(s[i + k]); };
+    const std::size_t left = s.size() - i;
+    if (b(0) == 0xD8 && left >= 2 && b(1) == 0x9C)
+        return 0x061C;
+    if (b(0) == 0xE2 && left >= 3) {
+        const unsigned lead = b(1);
+        const unsigned tail = b(2);
+        if (lead == 0x80 && ((tail >= 0x8B && tail <= 0x8F) || (tail >= 0xAA && tail <= 0xAE)))
+            return 0x2000u + (tail & 0x3Fu);
+        if (lead == 0x81 && ((tail >= 0xA0 && tail <= 0xA4) || (tail >= 0xA6 && tail <= 0xA9)))
+            return 0x2040u + (tail & 0x3Fu);
+    }
+    if (b(0) == 0xEF && left >= 3 && b(1) == 0xBB && b(2) == 0xBF)
+        return 0xFEFF;
+    return 0;
+}
+
+/// `html_escape` for a TEXT NODE that prints an agent-reported or stored name: each bidirectional
+/// control or zero-width character (see `invisible_code_point_at`) is printed as the visible text
+/// `<U+XXXX>` (escaped, so it shows as `&lt;U+202E&gt;`). Marked, never stripped: stripping would
+/// make two different names print identically. Never use this inside a tag: an attribute value the
+/// browser sends back (a form value, a search box) must keep its raw bytes.
+[[nodiscard]] inline std::string html_escape_marked(const std::string& s) {
+    // Every listed character starts with 0xD8, 0xE2 or 0xEF; without one there is nothing to mark.
+    if (s.find_first_of("\xD8\xE2\xEF") == std::string::npos)
+        return html_escape(s);
+    std::string work;
+    work.reserve(s.size() + 16);
+    for (std::size_t i = 0; i < s.size();) {
+        const std::uint32_t cp = invisible_code_point_at(s, i);
+        if (cp == 0) {
+            work += s[i++];
+            continue;
+        }
+        work += std::format("<U+{:04X}>", cp);
+        i += cp == 0x061C ? 2 : 3;
+    }
+    return html_escape(work);
+}
+
+/// Percent-encode `s` for use as ONE URL path segment (RFC 3986): everything
+/// outside the unreserved set (`A-Za-z0-9-._~`) becomes `%XX`, so `/`, `?`,
+/// `#`, `%`, `&`, `;` and every non-ASCII byte can never end the segment or
+/// start a new URL component. The result contains only unreserved bytes and
+/// `%`, so it is also safe inside an HTML attribute without `html_escape`.
+///
+/// This is NOT sufficient for ids made only of dots: `.` and `..` are
+/// unreserved, and browsers collapse them as dot segments (`%2e` too), so an
+/// emitter must also gate on `path_segment_ok()` and omit the link or action
+/// for an id that fails it. Distinct from the per-file query-value `url_encode`
+/// copies (kept file-local, see settings_routes.cpp) — the names do not collide.
+[[nodiscard]] inline std::string url_path_segment(std::string_view s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size());
+    for (const char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
+        const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
+                                c == '~';
+        if (unreserved) {
+            out += ch;
+        } else {
+            out += '%';
+            out += kHex[c >> 4];
+            out += kHex[c & 0x0F];
+        }
+    }
+    return out;
+}
+
+/// Percent-encode `s` as a URL query-parameter VALUE. Identical output to
+/// `url_path_segment` (the RFC 3986 unreserved set is the same for both); the
+/// separate name keeps call sites self-describing and, like `url_path_segment`,
+/// cannot collide with the file-local `url_encode` copies.
+[[nodiscard]] inline std::string url_query_value(std::string_view s) {
+    return url_path_segment(s);
+}
+
+/// True when `s`, after percent-decoding (`%2e` in any case), is `.` or `..`:
+/// the segments WHATWG URL parsing collapses. Conservative on purpose — a
+/// literal id of `%2e%2e` is also reported, which only costs that id its
+/// action buttons.
+[[nodiscard]] inline bool is_dot_segment(std::string_view s) {
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F')
+            return c - 'A' + 10;
+        return -1;
+    };
+    std::string decoded;
+    for (std::size_t i = 0; i < s.size() && decoded.size() < 3; ++i) {
+        if (s[i] == '%' && i + 2 < s.size() && hex(s[i + 1]) >= 0 && hex(s[i + 2]) >= 0) {
+            decoded += static_cast<char>(hex(s[i + 1]) * 16 + hex(s[i + 2]));
+            i += 2;
+        } else {
+            decoded += s[i];
+        }
+    }
+    return decoded == "." || decoded == "..";
+}
+
+/// An id an emitter may place in a URL path segment as an actionable link:
+/// non-empty and not a dot segment. Emitters that fail this omit the action
+/// (and say so) rather than render a URL the browser would collapse.
+[[nodiscard]] inline bool path_segment_ok(std::string_view s) {
+    return !s.empty() && !is_dot_segment(s);
+}
+
 /// Sanitize an operator-supplied value (definition id, approval id) before it
 /// goes into a server log line: control characters — CR/LF especially —
 /// would otherwise let a caller forge additional log lines (Gate 8 LOW).
@@ -200,9 +319,25 @@ inline std::string html_escape(const std::string& s) {
 /// html-escaped, json-escaped). The mapping itself is yuzu::log_token in
 /// common/include/yuzu/log_token.hpp, shared with the agent so the rule can't drift; this
 /// name stays as the audit-detail spelling for its call sites (server.cpp CA audits,
-/// tar_tree_routes.cpp).
+/// echo_tree_routes.cpp).
 [[nodiscard]] inline std::string audit_token(std::string_view s) {
     return ::yuzu::log_token(s); // shared mapping: common/include/yuzu/log_token.hpp
+}
+
+/// Put a store or driver error text on ONE line for use inside an audit detail. libpq error
+/// messages end with a newline and often carry a second CONTEXT line, so a suffix appended
+/// after one (`; credentials_revoked=N`) would land on its own physical line and a log reader
+/// would miss it. Each CR or LF becomes a space (a CRLF pair therefore gives two) and trailing
+/// space and tab are dropped; nothing else is changed (use `audit_token` for a caller-supplied
+/// value, which is stricter).
+[[nodiscard]] inline std::string flatten_audit_text(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s)
+        out += (c == '\r' || c == '\n') ? ' ' : c;
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
+        out.pop_back();
+    return out;
 }
 
 /// Percent-decode a URL-encoded string (also handles + as space).
@@ -421,9 +556,28 @@ normalise_trusted_origins(std::span<const std::string> raw) {
 /// caller that forgets it gets exactly the pre-#2537 behaviour — same-host only,
 /// which refuses a proxied browser POST. Forgetting degrades to fail-closed, it
 /// never opens a hole.
+///
+/// `listener_is_tls` says whether the listener that received the request
+/// terminates TLS itself. The Host header carries no scheme, so the scheme of the
+/// listener is the only trustworthy statement of what the public scheme is, and
+/// it has to come from the caller. It defaults to false, which is the legacy loose
+/// comparison, so every per-route defence-in-depth caller is unchanged; the
+/// pre-routing gate passes the web listener's real state.
+///   - true: the same-host branch requires the source (Origin, else Referer) to
+///     carry `https://` (case-insensitive); any other scheme, or none, is not
+///     same-host and can only match a trusted-origin entry. Ports are canonicalised
+///     scheme-aware: `:443` is stripped from both sides and `:80` is NOT, so
+///     Origin `https://h:80` never equals Host `h:443`.
+///   - false: the legacy loose compare, plus declared-scheme pinning: when the
+///     source scheme is `http://` and `trusted_origins` holds an `https://` entry
+///     for the same host[:port], the operator has declared https as the public
+///     scheme, so the plain-http source is not same-host. Residual: a TLS-terminating
+///     proxy in front of a plain listener WITHOUT such a declared entry still has
+///     an `http://` Origin for the same host and port treated as same-site.
 inline bool origin_is_same_site(std::string_view host, std::string_view origin,
                                 std::string_view referer,
-                                std::span<const std::string> trusted_origins = {}) {
+                                std::span<const std::string> trusted_origins = {},
+                                bool listener_is_tls = false) {
     auto strip_default_port = [](std::string h) -> std::string {
         auto colon = h.rfind(':');
         if (colon == std::string::npos)
@@ -450,8 +604,9 @@ inline bool origin_is_same_site(std::string_view host, std::string_view origin,
             return std::nullopt; // userinfo → malformed, fail closed
         return url;
     };
-    // Scheme of the request origin, lowercased, "" when absent. Only consulted
-    // for allowlist entries that themselves carry a scheme.
+    // Scheme of the request origin, lowercased, "" when absent. Consulted by the
+    // TLS-listener same-host rule, the declared-scheme pin, and allowlist entries
+    // that themselves carry a scheme.
     auto extract_scheme = [](std::string_view url) -> std::string {
         const auto sep = url.find("://");
         if (sep == std::string_view::npos)
@@ -467,12 +622,58 @@ inline bool origin_is_same_site(std::string_view host, std::string_view origin,
     auto extracted = extract_host(std::string(source));
     if (!extracted)
         return false; // userinfo → fail closed, before any allowlist consideration
-    // Same-host: the LOOSE strip on both sides, byte-for-byte the pre-#2537
-    // behaviour. The Host header carries no scheme, so there is no default to be
-    // aware of here, and tightening it would change a path this issue never
-    // touched.
-    if (strip_default_port(*extracted) == strip_default_port(std::string(host)))
-        return true;
+    const std::string source_scheme = extract_scheme(source);
+    if (listener_is_tls) {
+        // The listener terminates TLS, so a same-host claim must itself be https. The
+        // port rule is scheme-aware (RFC 6454): only `:443` is the default here, on
+        // both sides, so `https://h:80` is a different origin from Host `h:443`.
+        // A malformed authority with more than one port-like suffix (`h:80:443`) is never
+        // same-host: the single default-port strip below would otherwise equate it with
+        // `h:80`.
+        const auto one_port_at_most = [](std::string_view a) {
+            if (!a.empty() && a.front() == '[') {
+                const auto close = a.find(']');
+                if (close == std::string_view::npos)
+                    return false;
+                a.remove_prefix(close + 1);
+                return a.empty() || (a.front() == ':' && a.find(':', 1) == std::string_view::npos);
+            }
+            return a.find(':') == a.rfind(':');
+        };
+        if (source_scheme == "https://" && one_port_at_most(*extracted) &&
+            one_port_at_most(host) &&
+            strip_scheme_default_port(*extracted, "https://") ==
+                strip_scheme_default_port(std::string(host), "https://"))
+            return true;
+    } else if (strip_default_port(*extracted) == strip_default_port(std::string(host))) {
+        // Plain listener: the LOOSE strip on both sides, byte-for-byte the pre-#2537
+        // behaviour, because the Host header carries no scheme. The one tightening is
+        // declared-scheme pinning: an operator who declared `https://h` as a trusted
+        // origin has said https is the public scheme for h, so an `http://` source
+        // for that host[:port] is refused. The source host is canonicalised under
+        // both schemes' default so `http://h:443` cannot slip past an `https://h`
+        // entry; the entry itself was canonicalised by `normalise_trusted_origins`.
+        bool pinned_to_https = false;
+        if (source_scheme == "http://") {
+            std::string lowered = *extracted;
+            for (auto& c : lowered)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            const std::string as_http = strip_scheme_default_port(lowered, "http://");
+            const std::string as_https = strip_scheme_default_port(lowered, "https://");
+            constexpr std::string_view kHttps = "https://";
+            for (const auto& entry : trusted_origins) {
+                if (entry.size() > kHttps.size() && entry.compare(0, kHttps.size(), kHttps) == 0) {
+                    const std::string_view hp = std::string_view(entry).substr(kHttps.size());
+                    if (hp == as_http || hp == as_https) {
+                        pinned_to_https = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!pinned_to_https)
+            return true;
+    }
 
     // Allowlist. Compare lowercased, since a config value's case is the
     // operator's typing and a silent no-match there is an opaque 403.
@@ -480,7 +681,7 @@ inline bool origin_is_same_site(std::string_view host, std::string_view origin,
     // `normalise_trusted_origins` canonicalised the entries — so `https://h:80`
     // and `https://h` stay distinct on both sides rather than collapsing into
     // one over-broad entry (#2641 review).
-    const std::string want_scheme = extract_scheme(source);
+    const std::string& want_scheme = source_scheme;
     std::string want = strip_scheme_default_port(std::move(*extracted), want_scheme);
     for (auto& c : want)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -490,6 +691,12 @@ inline bool origin_is_same_site(std::string_view host, std::string_view origin,
     // elsewhere, especially now that five call sites supply the span. An empty
     // `want` means a host-less source, which is never a same-site claim.
     if (want.empty() || want.front() == ':')
+        return false;
+    // `null` is the reserved serialisation of an opaque origin (sandboxed iframe,
+    // cross-origin redirect, `file://`). `normalise_trusted_origins` drops a bare
+    // `null` entry, but the gate's safety must not rest on that: refuse it here
+    // even if a raw, un-normalised `null` entry reached the span.
+    if (want == "null")
         return false;
     for (const auto& entry : trusted_origins) {
         if (const auto sep = entry.find("://"); sep != std::string::npos) {
@@ -502,6 +709,26 @@ inline bool origin_is_same_site(std::string_view host, std::string_view origin,
         }
     }
     return false;
+}
+
+/// Same-site gate for a dashboard-called MUTATION. Cookie sessions are ambient credentials a
+/// cross-site page can ride, so a browser write must carry an Origin (or Referer) naming this
+/// site: unlike `origin_is_same_site`, whose empty-header case is "a curl/automation client",
+/// a header-less request authorised by a SESSION COOKIE is refused here, because browsers always
+/// send one on a write and a stripped header must not turn the control off. A request
+/// authenticated by an API/MCP/engine TOKEN is not riding a cookie, so it is not gated.
+/// `auth_source` is the resolved session's source ("local"/"oidc"/"saml" for cookie sessions);
+/// an unresolved one (empty) is treated as a cookie session. Returns true when the write must
+/// be refused.
+[[nodiscard]] inline bool browser_write_is_cross_site(
+    std::string_view auth_source, std::string_view host, std::string_view origin,
+    std::string_view referer, std::span<const std::string> trusted_origins = {},
+    bool listener_is_tls = false) {
+    if (auth_source == "api_token" || auth_source == "mcp_token" || auth_source == "engine_token")
+        return false;
+    if (origin.empty() && referer.empty())
+        return true;
+    return !origin_is_same_site(host, origin, referer, trusted_origins, listener_is_tls);
 }
 
 /// The MCP transport body-cap decision for the server's pre-routing handler
@@ -588,23 +815,28 @@ has_non_identity_content_encoding(std::string_view content_encoding) noexcept {
 /// all-digit value above 2^64-1: `std::from_chars` reports
 /// `std::errc::result_out_of_range` for that input and the old code folded
 /// that to `content_length = 0` ("no header, don't cap"), while httplib's
-/// own `is_numeric()` + `strtoull()` parser (httplib.h:2769-2789) accepts
-/// the same digits and returns `SIZE_MAX` — the value it then ALSO uses to
-/// decide what it buffers (httplib.h:7057-7061). One unauthenticated
+/// own `is_numeric()` + `strtoull()` parser (0.37.1) accepted
+/// the same digits and returned `SIZE_MAX` — the value it then ALSO used to
+/// decide what it buffered. (0.59.0 parses with `std::from_chars`, flags an
+/// out-of-range value as invalid and answers 400, see the end of this comment.) One unauthenticated
 /// `Content-Length: 99999999999999999999999` (or any all-digit value above
 /// 2^64-1) defeated every class's cap, including /mcp/'s and the 256 KiB
 /// ca_import_chain/scim classes (governance Gate 8 CRITICAL). Calling
 /// httplib's accessor from this ONE function — used by both server.cpp's
 /// production gate and this file's own test fixtures
 /// (`test_body_cap_policy.cpp`'s `UnifiedBodyCapTestServer`,
-/// `test_mcp_body_cap.cpp`'s `BodyCapTestServer`) — makes that divergence
-/// structurally impossible rather than something to keep re-verifying by
-/// hand every time either call site is touched. A genuinely malformed
-/// (non-numeric / negative / whitespace-padded) `Content-Length` still
-/// reads as 0 here — that is fine, NOT a re-opened gap: httplib's OWN
-/// reader (the `is_invalid_value` branch, httplib.h:7057-7063) answers 400
-/// and refuses to read the body at all for that case, so no handler is
-/// ever reached regardless of what this gate alone decides.
+/// `test_mcp_body_cap.cpp`'s `BodyCapTestServer`), gives all three the same
+/// Content-Length reading, so a call site that is touched later need not be re-checked
+/// by hand. A genuinely malformed
+/// (non-numeric or negative) `Content-Length` still
+/// reads as 0 here (httplib trims surrounding whitespace, so `Content-Length:  5` reads as 5).
+/// That is fine, NOT a re-opened gap: httplib's OWN
+/// reader answers 400 and refuses to read the body at all for that case,
+/// so no handler is ever reached regardless of what this gate alone
+/// decides. (httplib 0.59.0 also answers 400 to an all-digit value above
+/// 2^64-1 while parsing the request head, before this gate runs; this
+/// function still returns SIZE_MAX for it, which the gate refuses with 413
+/// on an httplib that lets it through.)
 template <typename Req>
 [[nodiscard]] inline std::uint64_t content_length_for_body_cap(const Req& req) noexcept {
     return req.get_header_value_u64("Content-Length", 0);
@@ -623,12 +855,15 @@ template <typename Req>
 /// THE DESIGN RULE, learned the hard way: do NOT re-implement httplib's
 /// header parsing and hope the two agree. The first attempt tested
 /// `Transfer-Encoding` with a case-SENSITIVE `find("chunked")` while httplib
-/// decides with `case_ignore::equal(...)` (httplib.h:6967) — so
+/// decides with `case_ignore::equal(...)` (httplib.h v0.59.0:8469) — so
 /// `Transfer-Encoding: Chunked` passed this check as a measurable body and was
 /// then read as chunked, bounded only by the 100 MB global default. One
 /// capital letter defeated the whole cap. The substring test was also wrong in
-/// the other direction: httplib compares the value for EQUALITY, so
-/// `identity, chunked` is not chunked to httplib while `find` matched it. So
+/// the other direction on httplib 0.37.1, which compared the whole value for
+/// EQUALITY, so `identity, chunked` was not chunked to it while `find` matched
+/// it. From 0.59.0 httplib reads the FINAL coding of the combined list
+/// (httplib.h v0.59.0:8441-8470), so `gzip, chunked` is chunked to it and the two
+/// agree on that case; the rule below does not depend on which it is. So
 /// this refuses ANY non-empty `Transfer-Encoding`, on ANY method — not just
 /// chunked and not just POST/PUT/PATCH, since httplib's `expect_content`
 /// treats chunking independently of the method, so a chunked
@@ -636,7 +871,7 @@ template <typename Req>
 ///
 /// DELETE is DELIBERATELY EXCLUDED from the no-`Content-Length` rule, and the
 /// reasoning is worth keeping because two reviewers disagreed on it.
-/// `expect_content` (httplib.h:8330) is true for DELETE too, so a DELETE
+/// `expect_content` (httplib.h v0.59.0:10058-10064) is true for DELETE too, so a DELETE
 /// carrying an UNDECLARED body is admitted here — today harmlessly, because
 /// with `CPPHTTPLIB_SSL_ENABLED` that path returns without reading, which is
 /// an accidental dependency on a build flag rather than a bound. Closing it
@@ -680,16 +915,16 @@ template <typename Req>
 /// `oversize = !unmeasurable && content_length > cap`, so the BROAD rule
 /// suppressed the size check: `Transfer-Encoding: identity` plus a
 /// `Content-Length` of 8 MiB was admitted on every class whose
-/// `requires_measurable` is false — 24 of 25, including the rate-limit-exempt
+/// `requires_measurable` is false, including the
 /// health probes — because httplib honours an exact `chunked` and NOTHING
 /// else, falling through to `Content-Length` and reading every byte. The gate
 /// discarded a length httplib was about to act on. Verified on a raw socket
 /// against the real vendored httplib.
 ///
-/// `is_chunked` MUST come from httplib's own `is_chunked_transfer_encoding`,
-/// never from a local reading of the header. Third time this change was bitten
-/// by that same root cause — `Content-Encoding` and the `Content-Length`
-/// overflow parse were the first two — and all three were fixed the same way:
+/// `is_chunked` MUST come from httplib's own decision, through `is_chunked_for_body_cap`
+/// (body_cap_httplib.hpp), never from a local reading of the header. Third time this
+/// change was bitten by that same root cause (`Content-Encoding` and the `Content-Length`
+/// overflow parse were the first two), and all three were fixed the same way:
 /// ask httplib instead of re-deciding.
 [[nodiscard]] inline bool content_length_is_authoritative(bool has_content_length,
                                                           bool is_chunked) noexcept {
@@ -718,8 +953,9 @@ template <typename Req>
 /// handler (H1, 2026-07-08 SCIM review) — extracted from `server.cpp`'s
 /// `set_pre_routing_handler` lambda so the login/SSO/health/PKI/SCIM
 /// exemption list has direct unit coverage instead of only being exercised
-/// by booting a real server. Every existing exempt path is unchanged; the
-/// only addition is the `/scim/v2/` prefix (see below).
+/// by booting a real server. Additions since: the `/scim/v2/` prefix (see
+/// below) and `/home`, the landing and sign-in page a signed-out request is
+/// redirected to.
 ///
 /// Caller contract: this MUST be consulted AFTER the rate limiter and
 /// (once it lands) any on-behalf-of/ADR-1005 rejection in the pre-routing
@@ -727,7 +963,11 @@ template <typename Req>
 /// must stay in effect for every path this allows through unauthenticated.
 /// Returns true iff `path` should skip session/bearer resolution entirely.
 inline bool is_login_exempt_path(std::string_view path) {
-    return path == "/login" || path == "/login/mfa" || path == "/login/mfa/enroll" ||
+    // `/home` is the landing and sign-in page: it must render for a visitor with
+    // no session (it IS where the chokepoint below sends them), and it shows the
+    // signed-in panel itself when a session exists.
+    return path == "/home" || path == "/login" || path == "/login/mfa" ||
+           path == "/login/mfa/enroll" ||
            path == "/health" || path == "/api/health" || path == "/auth/oidc/start" ||
            path == "/auth/callback" ||
            // #2057: /api/v1/openapi.json used to be listed here as
@@ -790,17 +1030,8 @@ inline bool form_value_supplied(const std::string& body, const std::string& key)
     return false;
 }
 
-/// Extract plugin name from a command_id string (format: "plugin-timestamp").
-inline std::string extract_plugin(const std::string& command_id) {
-    auto dash = command_id.find('-');
-    if (dash != std::string::npos) {
-        return command_id.substr(0, dash);
-    }
-    return command_id;
-}
-
 // ============================================================================
-// Time formatting and now-epoch — used by the executions surface and the TAR
+// Time formatting and now-epoch — used by the executions surface and the Echo
 // dashboard. Both surfaces standardise on UTC; relative time goes in the cell
 // text, ISO-8601 UTC goes in the title= attribute for forensic copy/paste.
 // Mixing local time anywhere is a known failure mode (BST/UTC drift).
@@ -816,15 +1047,18 @@ inline int64_t now_epoch_seconds() {
 
 /// Format epoch seconds as RFC 3339 / ISO 8601 in UTC: "YYYY-MM-DDTHH:MM:SSZ".
 /// Used in `title=` attributes so operators can copy a precise timestamp.
-/// Returns "—" for non-positive input (sentinel "never").
+/// Returns "—" (sentinel "never") for non-positive input and for a value past year 9999
+/// (253402300799) on every platform, and past year 3000 (32535215999) on Windows, where the
+/// platform conversion fails.
 inline std::string format_iso_utc(int64_t epoch_secs) {
-    if (epoch_secs <= 0) return "—";
+    static_assert(sizeof(std::time_t) >= 8, "the year-9999 bound makes the time_t cast lossless only on a 64-bit time_t");
+    if (epoch_secs <= 0 || epoch_secs > 253402300799LL) return "—";
     std::time_t t = static_cast<std::time_t>(epoch_secs);
     std::tm tm_val{};
 #ifdef _WIN32
-    gmtime_s(&tm_val, &t);
+    if (gmtime_s(&tm_val, &t) != 0) return "—";
 #else
-    gmtime_r(&t, &tm_val);
+    if (gmtime_r(&t, &tm_val) == nullptr) return "—";
 #endif
     return std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
                         tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
@@ -887,7 +1121,7 @@ inline std::string truncate_utf8(std::string_view s, std::size_t max_chars) {
 // scope) the bar renders a single hatched/empty cell so the row doesn't look
 // like a successful zero-agent run.
 //
-// Color tokens: Cisco Momentum success/error/stable/text-tertiary. Theme-
+// Color tokens: Cisco Momentum success/error/info/text-tertiary. Theme-
 // agnostic — light and dark mode both read the same SVG via CSS vars.
 // ============================================================================
 
@@ -936,7 +1170,7 @@ inline std::string render_status_sparkbar(int succeeded, int failed,
     Seg segs[4] = {
         {succeeded, "var(--mds-color-bg-success-emphasis,var(--green))"},
         {failed,    "var(--mds-color-theme-indicator-error,var(--red))"},
-        {running,   "var(--mds-color-theme-indicator-stable,var(--accent))"},
+        {running,   "var(--mds-color-theme-indicator-info,var(--info))"},
         {pending,   "var(--mds-color-theme-text-tertiary,var(--muted))"},
     };
     int widths[4] = {0, 0, 0, 0};
@@ -992,5 +1226,80 @@ inline std::string render_duration_bar_html(int64_t duration_ms,
         "style=\"width:{}%\" role=\"img\" aria-label=\"{} ms\"></div>",
         status_class, pct, duration_ms);
 }
+
+
+/// True when the request carries a `Transfer-Encoding` header line of ANY value, including an
+/// empty one. `get_header_value` reads only the FIRST such line, while httplib decides on the
+/// LAST token of the LAST line (`is_chunked_transfer_encoding`), so a request sent as an empty
+/// `Transfer-Encoding:` line followed by `Transfer-Encoding: chunked` reads as "no
+/// Transfer-Encoding" through `get_header_value` and is still read as chunked by httplib. Ask
+/// this whenever the question is "does this request declare a framed body".
+template <typename Req>
+[[nodiscard]] inline bool transfer_encoding_present(const Req& req) {
+    return req.has_header("Transfer-Encoding");
+}
+
+/// The `transfer_encoding` argument `evaluate_body_cap` is given: the first line's value, or the
+/// non-empty marker "present" when the header exists but its first line is empty (see
+/// `transfer_encoding_present`). `body_unmeasurable` refuses ANY non-empty value, so the marker
+/// keeps the gate's "this body cannot be measured in advance" decision in step with httplib.
+template <typename Req>
+[[nodiscard]] inline std::string transfer_encoding_for_body_cap(const Req& req) {
+    auto value = req.get_header_value("Transfer-Encoding");
+    if (value.empty() && transfer_encoding_present(req))
+        value = "present";
+    return value;
+}
+
+/// True when the request declares a body httplib will read: a non-zero `Content-Length` (an
+/// out-of-range one reads as SIZE_MAX, see `content_length_for_body_cap`) or any
+/// `Transfer-Encoding` line. Deliberately BROAD, like `body_unmeasurable`: it only decides whether
+/// to close, so a false positive costs one keep-alive connection and a false negative leaves a
+/// body unread on a connection that stays open.
+template <typename Req>
+[[nodiscard]] inline bool declares_framed_body(const Req& req) {
+    return content_length_for_body_cap(req) > 0 || transfer_encoding_present(req);
+}
+
+
+/// WP06 F57: the ONE loopback-exemption decision for `GET /metrics`, called from server.cpp's
+/// pre-routing handler (extend, never fork). A loopback TCP peer is NOT proof of a local
+/// caller: a same-host reverse proxy, mesh sidecar or tunnel relays remote requests that the
+/// server sees as 127.0.0.1. So the exemption is an explicit opt-in (`--metrics-trust-loopback`,
+/// default OFF; the caller checks `cfg_.metrics_trust_loopback` first), and even then a request
+/// carrying forwarding evidence is treated as remote (defence in depth: a header-less proxy is
+/// NOT caught, so the operator must also block /metrics on any same-host proxy). Fails closed:
+/// an empty or unparseable peer address is not loopback. `--metrics-no-auth` is a separate,
+/// unchanged branch in the caller.
+[[nodiscard]] inline bool metrics_loopback_peer_exempt(std::string_view remote_addr,
+                                                       bool has_forwarding_header) noexcept {
+    if (has_forwarding_header)
+        return false;
+    return remote_addr == "127.0.0.1" || remote_addr == "::1";
+}
+
+/// The answer an UNAUTHENTICATED request gets from server.cpp's pre-routing handler (one copy;
+/// extend, never fork). Machine clients (`/api`, `/api/*`, `/events`, `/mcp`, `/mcp/*`, and the
+/// Prometheus scrape of `/metrics`) get a 401 JSON body: a scraper that is sent a 302 to the HTML
+/// sign-in page follows it and parses HTML. An htmx panel request gets a 401 with `HX-Redirect`, and
+/// everything else is redirected to the sign-in page. The 401 branch is tested BEFORE the htmx
+/// branch, so a request that carries `HX-Request` to a machine path still reads as a 401 JSON.
+enum class UnauthenticatedAnswer { Json401, HtmxRedirect401, SignInRedirect };
+
+[[nodiscard]] inline UnauthenticatedAnswer
+unauthenticated_answer(std::string_view path, bool has_hx_request) noexcept {
+    // `/api` and `/mcp` are named exactly as well: without the trailing slash they miss the
+    // prefix tests, and a machine caller must not be sent to the HTML sign-in page.
+    if (path.starts_with("/api/") || path == "/api" || path == "/events" ||
+        path.starts_with("/mcp/") || path == "/mcp" || path == "/metrics")
+        return UnauthenticatedAnswer::Json401;
+    if (has_hx_request)
+        return UnauthenticatedAnswer::HtmxRedirect401;
+    return UnauthenticatedAnswer::SignInRedirect;
+}
+
+/// Header names whose presence on a request means it passed through a proxy (WP06 F57).
+inline constexpr std::string_view kForwardingEvidenceHeaders[] = {
+    "X-Forwarded-For", "Forwarded", "X-Real-IP", "Via", "X-Forwarded-Host", "X-Forwarded-Proto"};
 
 } // namespace yuzu::server

@@ -15,6 +15,10 @@
 
 #include "analytics_event_store.hpp"
 #include "api_token_store.hpp"
+#include "audit_store.hpp"
+#include "dashboard_api_routes.hpp"
+#include "test_route_sink.hpp"
+#include "request_credential_pin.hpp"
 #include "test_analytics_pg_helper.hpp" // AnalyticsEventStorePg — ADR-0049 PG port
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
 #include "test_tag_store_pg_helper.hpp" // TagStorePg — ADR-0050 PG port
@@ -25,6 +29,7 @@
 #include "service_scope_policy.hpp"
 #include "tag_store.hpp"
 #include "../test_helpers.hpp" // YUZU_REQUIRE_PG_DB_TPL / PgTestTemplate / TempDbFile
+#include "../test_log_capture.hpp" // yuzu::test::LogCapture / stray_control_bytes
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/server.hpp>
@@ -34,11 +39,13 @@
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <memory>
 #include <shared_mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -253,6 +260,15 @@ TEST_CASE("AuthRoutes::make_audit_event — populates principal from Bearer toke
     CHECK(event.principal == "test_user");
     CHECK(event.principal_role == "admin");
     CHECK(event.principal_class == "agent"); // bearer token (ADR-1005 Phase 3a)
+    CHECK(event.session_id.empty());         // no cookie -> never the digest of ""
+
+    // An unrelated or empty cookie beside the token is still no session cookie.
+    auto unrelated = request_with_header("Authorization", "Bearer " + raw);
+    unrelated.set_header("Cookie", "theme=dark");
+    CHECK(fix.ar->make_audit_event(unrelated, "mcp.list_agents", "success").session_id.empty());
+    auto blank = request_with_header("Authorization", "Bearer " + raw);
+    blank.set_header("Cookie", "yuzu_session=");
+    CHECK(fix.ar->make_audit_event(blank, "mcp.list_agents", "success").session_id.empty());
 }
 
 TEST_CASE("AuthRoutes::make_audit_event — populates principal from X-Yuzu-Token",
@@ -265,6 +281,7 @@ TEST_CASE("AuthRoutes::make_audit_event — populates principal from X-Yuzu-Toke
     CHECK(event.principal == "test_user");
     CHECK(event.principal_role == "admin");
     CHECK(event.principal_class == "agent"); // X-Yuzu-Token (ADR-1005 Phase 3a)
+    CHECK(event.session_id.empty());
 }
 
 TEST_CASE("AuthRoutes::make_audit_event — populates principal from session cookie",
@@ -277,8 +294,61 @@ TEST_CASE("AuthRoutes::make_audit_event — populates principal from session coo
     auto event = fix.ar->make_audit_event(req, "dashboard.action", "success");
     CHECK(event.principal == "test_user");
     CHECK(event.principal_role == "admin");
-    CHECK(event.session_id == *cookie);
+    CHECK(event.session_id == auth::AuthManager::sha256_hex(*cookie));
+    CHECK(event.session_id != *cookie);
     CHECK(event.principal_class == "human"); // session cookie (ADR-1005 Phase 3a)
+
+    // The cookie among unrelated ones: the extractor stops at the next ';'.
+    auto crowded = request_with_header("Cookie", "a=b; yuzu_session=" + *cookie + "; c=d");
+    CHECK(fix.ar->make_audit_event(crowded, "dashboard.action", "success").session_id ==
+          auth::AuthManager::sha256_hex(*cookie));
+}
+
+TEST_CASE("AuthRoutes::make_audit_event — stale cookie beside a valid Bearer token "
+          "records the cookie digest",
+          "[pg][auth_routes][audit]") {
+    AuthRoutesFixture fix;
+    auto req = request_with_header("Authorization", "Bearer " + fix.mint_token());
+    req.set_header("Cookie", "yuzu_session=not-a-live-session");
+
+    auto event = fix.ar->make_audit_event(req, "dashboard.action", "success");
+    CHECK(event.principal == "test_user");
+    CHECK(event.principal_class == "agent"); // the token authenticated (cookie fell through)
+    CHECK(event.session_id == auth::AuthManager::sha256_hex("not-a-live-session"));
+    CHECK(event.session_id != "not-a-live-session");
+}
+
+TEST_CASE("AuthRoutes::make_audit_event — a cookie that resolves no session records "
+          "no session_id",
+          "[pg][auth_routes][audit]") {
+    AuthRoutesFixture fix;
+    auto req = request_with_header("Cookie", "yuzu_session=not-a-live-session");
+
+    auto event = fix.ar->make_audit_event(req, "dashboard.action", "denied");
+    CHECK(event.principal.empty());
+    CHECK(event.session_id.empty());
+}
+
+TEST_CASE("AuthRoutes::make_audit_event_for_principal — session_id is the cookie "
+          "digest and empty without a cookie",
+          "[pg][auth_routes][audit]") {
+    AuthRoutesFixture fix;
+    auto cookie = fix.auth_mgr.authenticate("test_user", "test_password");
+    REQUIRE(cookie.has_value());
+
+    auto with_cookie = request_with_header("Cookie", "yuzu_session=" + *cookie);
+    auto ev = fix.ar->make_audit_event_for_principal(with_cookie, "login.success", "success",
+                                                     "test_user", "admin");
+    CHECK(ev.session_id == auth::AuthManager::sha256_hex(*cookie));
+    CHECK(ev.session_id != *cookie);
+
+    auto bearer = request_with_header("Authorization", "Bearer " + fix.mint_token());
+    CHECK(fix.ar->make_audit_event_for_principal(bearer, "login.success", "success",
+                                                 "test_user", "admin").session_id.empty());
+
+    httplib::Request bare;
+    CHECK(fix.ar->make_audit_event_for_principal(bare, "login.failure", "failure",
+                                                 "test_user", "").session_id.empty());
 }
 
 TEST_CASE("AuthRoutes::make_audit_event — empty principal when no auth present",
@@ -309,6 +379,55 @@ TEST_CASE("AuthRoutes::emit_event — analytics event records principal from "
         if (e.event_type == "test.event") {
             CHECK(e.principal == "test_user");
             CHECK(e.principal_role == "admin");
+            CHECK(e.session_id.empty());
+            found = true;
+            break;
+        }
+    }
+    CHECK(found);
+}
+
+TEST_CASE("AuthRoutes::emit_event names the request's first actor once its credential stops "
+          "resolving",
+          "[pg][auth_routes][analytics][7815]") {
+    AuthRoutesFixture fix;
+    auto cookie = fix.auth_mgr.authenticate("test_user", "test_password");
+    REQUIRE(cookie.has_value());
+    auto req = request_with_header("Cookie", "yuzu_session=" + *cookie);
+
+    const yuzu::server::request_pin::RequestScope scope;
+    REQUIRE(fix.ar->resolve_session(req).has_value());
+    REQUIRE(fix.auth_mgr.invalidate_session(*cookie));
+    REQUIRE_FALSE(fix.ar->resolve_session(req).has_value());
+    fix.ar->emit_event("test.gone.event", req);
+
+    auto events = fix.analytics->query_recent(10);
+    REQUIRE(events.has_value());
+    bool found = false;
+    for (const auto& e : *events)
+        if (e.event_type == "test.gone.event") {
+            CHECK(e.principal == "test_user");
+            found = true;
+        }
+    CHECK(found);
+}
+
+TEST_CASE("AuthRoutes::emit_event — analytics session_id is the cookie digest",
+          "[pg][auth_routes][analytics]") {
+    AuthRoutesFixture fix;
+    auto cookie = fix.auth_mgr.authenticate("test_user", "test_password");
+    REQUIRE(cookie.has_value());
+    auto req = request_with_header("Cookie", "yuzu_session=" + *cookie);
+
+    fix.ar->emit_event("test.cookie.event", req);
+
+    auto events = fix.analytics->query_recent(10);
+    REQUIRE(events.has_value());
+    bool found = false;
+    for (const auto& e : *events) {
+        if (e.event_type == "test.cookie.event") {
+            CHECK(e.session_id == auth::AuthManager::sha256_hex(*cookie));
+            CHECK(e.session_id != *cookie);
             found = true;
             break;
         }
@@ -395,6 +514,22 @@ TEST_CASE("AuthRoutes::resolve_session — a non-scoped token from an admin stil
     CHECK(fix.counter("yuzu_auth_service_token_role_capped_total") == 0.0);
 }
 
+TEST_CASE("AuthRoutes::resolve_session: a token session carries its own token id "
+          "(the token issuance caller identity)",
+          "[pg][auth_routes][token][issuance]") {
+    AuthRoutesFixture fix;
+    auto raw = fix.mint_token();
+    auto row = fix.api_tokens->validate_token(raw);
+    REQUIRE(row.has_value());
+    auto req = request_with_header("Authorization", "Bearer " + raw);
+
+    auto session = fix.ar->resolve_session(req);
+    REQUIRE(session.has_value());
+    CHECK(session->auth_source == "api_token");
+    CHECK(session->api_token_id == row->token_id);
+    CHECK_FALSE(session->api_token_id.empty());
+}
+
 TEST_CASE("AuthRoutes::resolve_session — a service-scoped token from a plain "
           "user-role creator resolves to the user floor (no double-application)",
           "[pg][auth_routes][scope]") {
@@ -464,6 +599,168 @@ TEST_CASE("AuthRoutes::require_admin — unscoped admin token is accepted (regre
     bool ok = fix.ar->require_admin(req, res);
     CHECK(ok);
     CHECK(res.status != 403);
+}
+
+// ---------------------------------------------------------------------------
+// require_admin decision table (#5779): every Session state pinned to its
+// (return, status, A4 message, audit row). The expected values are the
+// pre-refactor behaviour (require_admin before it was rebuilt on
+// authz::admin_gate_verdict), so this table must hold unchanged on both sides.
+// ---------------------------------------------------------------------------
+
+namespace {
+yuzu::test::PgTestTemplate admin_gate_table_audit_tpl{"admingateaudit", [](const std::string& dsn) {
+    pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+    AuditStore store{pool};
+    if (!store.is_open())
+        throw std::runtime_error("admingateaudit template: store failed to migrate");
+}};
+} // namespace
+
+TEST_CASE("AuthRoutes::require_admin — decision table over every session state",
+          "[pg][auth_routes][admin_gate][scope][mcp]") {
+    AuthRoutesFixture fix; // test_user = admin; api_tokens + analytics are PG clones
+    yuzu::test::PostgresTestDb audit_db{admin_gate_table_audit_tpl};
+    REQUIRE(audit_db.available());
+    pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit_store{audit_pool};
+    REQUIRE(audit_store.is_open());
+    AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
+                  &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
+                  fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
+    REQUIRE(fix.auth_mgr.upsert_user("plain_user", "password1234", auth::Role::user));
+
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    auto token = [&](const char* who, const char* scope, const char* tier) {
+        auto raw = fix.api_tokens->create_token("t", who, now + 3600, scope, tier);
+        REQUIRE(raw.has_value());
+        return "Bearer " + *raw;
+    };
+    auto cookie = [&](const std::string& tok) { return "yuzu_session=" + tok; };
+
+    // outcome: 0 admit, 401 unauthenticated, 403 denied.
+    struct Row {
+        const char* name;
+        std::string header; // "" = send no credential
+        std::string value;
+        int status;
+        const char* message;      // A4 error.message ("" when admitted)
+        const char* audit_target; // target_type of the auth.admin_required row ("" = none/blank)
+        const char* audit_detail; // detail of that row ("" for the admin-role denial)
+        bool audit_row;
+    };
+    const std::string admin_cookie = fix.auth_mgr.create_local_session_for_test(
+        "test_user", auth::Role::admin, true);
+    const std::string user_cookie = fix.auth_mgr.create_local_session_for_test(
+        "plain_user", auth::Role::user, true);
+    const std::string elevated_cookie = fix.auth_mgr.create_local_session_for_test(
+        "plain_user", auth::Role::user, true);
+    REQUIRE(fix.auth_mgr.elevate_session(elevated_cookie, std::chrono::seconds(300)).has_value());
+
+    const char* kSvc = "service-scoped tokens cannot perform admin operations";
+    const char* kMcp = "MCP tokens cannot perform admin operations";
+    const char* kRole = "admin role required";
+    const Row rows[] = {
+        {"no credential", "", "", 401, "unauthorized", "", "", false},
+        {"cookie admin", "Cookie", cookie(admin_cookie), 0, "", "", "", false},
+        {"cookie user", "Cookie", cookie(user_cookie), 403, kRole, "endpoint", "", true},
+        {"cookie user, JIT-elevated", "Cookie", cookie(elevated_cookie), 0, "", "", "", false},
+        {"token admin", "Authorization", token("test_user", "", ""), 0, "", "", "", false},
+        {"token user", "Authorization", token("plain_user", "", ""), 403, kRole, "endpoint", "",
+         true},
+        {"token admin + mcp", "Authorization", token("test_user", "", "readonly"), 403, kMcp, "",
+         "MCP token blocked from admin route", true},
+        {"token user + mcp", "Authorization", token("plain_user", "", "supervised"), 403, kMcp, "",
+         "MCP token blocked from admin route", true},
+        {"token admin + service scope", "Authorization", token("test_user", "finance-svc", ""), 403,
+         kSvc, "", "service-scoped token blocked from admin route", true},
+        {"token user + service scope", "Authorization", token("plain_user", "finance-svc", ""), 403,
+         kSvc, "", "service-scoped token blocked from admin route", true},
+        {"token admin + scope AND mcp (scope wins)", "Authorization",
+         token("test_user", "finance-svc", "readonly"), 403, kSvc, "",
+         "service-scoped token blocked from admin route", true},
+    };
+
+    // The /api/me side of the parity pin: the SAME credential through the real
+    // require_auth must report can_access_settings == what require_admin admits.
+    yuzu::server::test::TestRouteSink sink;
+    yuzu::server::dashboard_api::register_dashboard_api_routes(
+        sink, yuzu::server::dashboard_api::Deps{
+                  .auth_fn = [&ar](const httplib::Request& r, httplib::Response& s) {
+                      return ar.require_auth(r, s);
+                  },
+                  .perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                                const std::string&) { return true; },
+                  .visible_agents_json_fn = [](const std::string&) { return nlohmann::json::array(); },
+              });
+
+    for (const auto& row : rows) {
+        INFO(row.name);
+        {
+            std::unordered_map<std::string, std::string> hdrs;
+            if (!row.header.empty())
+                hdrs.emplace(row.header, row.value);
+            const auto audits_before = audit_store.query(AuditQuery{.action = "auth.admin_required"});
+            REQUIRE(audits_before.has_value());
+            auto me = sink.dispatch("GET", "/api/me", "", "application/json", hdrs);
+            REQUIRE(me);
+            if (row.status == 401) {
+                CHECK(me->status == 401);
+                CHECK_FALSE(nlohmann::json::parse(me->body).contains("can_access_settings"));
+            } else {
+                CHECK(me->status == 200);
+                CHECK(nlohmann::json::parse(me->body)["can_access_settings"].get<bool>() ==
+                      (row.status == 0));
+                CHECK(me->get_header_value("Cache-Control") == "no-store, private");
+            }
+            // Reporting never consults the gate: no audit row from /api/me.
+            const auto audits_after = audit_store.query(AuditQuery{.action = "auth.admin_required"});
+            REQUIRE(audits_after.has_value());
+            CHECK(audits_after->size() == audits_before->size());
+        }
+        httplib::Request req;
+        req.path = "/settings";
+        if (!row.header.empty())
+            req.headers.emplace(row.header, row.value);
+        httplib::Response res;
+        auto before = audit_store.query(AuditQuery{.action = "auth.admin_required"});
+        REQUIRE(before.has_value());
+
+        const bool ok = ar.require_admin(req, res);
+        CHECK(ok == (row.status == 0));
+        if (row.status == 0) {
+            CHECK(res.status != 403);
+            CHECK(res.status != 401);
+        } else {
+            CHECK(res.status == row.status);
+            auto j = nlohmann::json::parse(res.body);
+            CHECK(j["error"]["code"].get<int>() == row.status);
+            CHECK(j["error"]["message"].get<std::string>() == row.message);
+            CHECK_FALSE(j["error"].contains("permission"));
+        }
+        auto after = audit_store.query(AuditQuery{.action = "auth.admin_required"});
+        REQUIRE(after.has_value());
+        const auto added = after->size() - before->size();
+        CHECK(added == (row.audit_row ? 1u : 0u));
+        if (row.audit_row && added == 1u) {
+            // The row this call wrote: the one id past everything seen before.
+            int64_t max_before = 0;
+            for (const auto& b : *before)
+                max_before = std::max(max_before, b.id);
+            const AuditEvent* found = nullptr;
+            for (const auto& a : *after)
+                if (a.id > max_before)
+                    found = &a;
+            REQUIRE(found != nullptr);
+            const auto& e = *found;
+            CHECK(e.result == "denied");
+            CHECK(e.target_type == row.audit_target);
+            CHECK(e.target_id == (std::string(row.audit_target) == "endpoint" ? "/settings" : ""));
+            CHECK(e.detail == row.audit_detail);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -590,6 +887,291 @@ TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from ap
     CHECK_FALSE(ok);
     CHECK(res.status == 403);
     CHECK(res.body.find("approval") != std::string::npos);
+}
+
+// Workflow:Execute joined the supervised-tier requires_approval() list (owner ruling 2026-10-30).
+// The legacy POST /api/workflows/{id}/execute route gates on require_permission, which mirrors
+// that rule on every non-MCP transport, so a supervised token is refused pending a ticket. The ticket
+// path is the MCP execute_workflow tool, which the 403 remediation names; the gap this closes is a
+// supervised token running a workflow with no human in the loop.
+TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from approval-gated "
+          "Workflow:Execute on the legacy REST route",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-wfx-sup", "test_user",
+                                            now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    auto req = request_with_header("Authorization", "Bearer " + *raw);
+    req.path = "/api/workflows/wf-1/execute";
+    httplib::Response res;
+
+    bool ok = fix.ar->require_permission(req, res, "Workflow", "Execute");
+    CHECK_FALSE(ok);
+    CHECK(res.status == 403);
+    CHECK(res.body.find("approval") != std::string::npos);
+    auto j = nlohmann::json::parse(res.body);
+    CHECK(j["error"]["code"].get<int>() == 403);
+    CHECK(j["error"]["permission"].get<std::string>() == "Workflow:Execute");
+    // The remediation names the real entry point and what it needs; the generic text does not.
+    const auto remediation = j["error"]["remediation"].get<std::string>();
+    CHECK(remediation.find("execute_workflow") != std::string::npos);
+    CHECK(remediation.find("idempotency_key") != std::string::npos);
+    CHECK(remediation.find("approval_id") != std::string::npos);
+}
+
+// InstructionDefinition:Write joined the supervised-tier requires_approval() list (#2146 batch C,
+// owner ruling): an unticketed update can flip approval_mode to `auto` or repoint plugin/action,
+// after which a schedule or an operator-tier run needs no human. require_permission mirrors the rule
+// on every non-MCP transport, so a supervised token is refused on the legacy PUT (and the v1 twins);
+// the ticket flow is the MCP update_definition tool. InstructionSet:Write is deliberately not gated.
+TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from approval-gated "
+          "InstructionDefinition:Write on the legacy REST route; InstructionSet:Write unaffected",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-instr-sup", "test_user",
+                                            now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    auto req = request_with_header("Authorization", "Bearer " + *raw);
+    req.path = "/api/instructions/def-1";
+    httplib::Response res;
+
+    CHECK_FALSE(fix.ar->require_permission(req, res, "InstructionDefinition", "Write"));
+    CHECK(res.status == 403);
+    auto j = nlohmann::json::parse(res.body);
+    CHECK(j["error"]["permission"].get<std::string>() == "InstructionDefinition:Write");
+    CHECK(res.body.find("approval") != std::string::npos);
+
+    // Read stays open, and a set carries no authorization consumer so its write is not gated.
+    httplib::Response read_res;
+    CHECK(fix.ar->require_permission(req, read_res, "InstructionDefinition", "Read"));
+    httplib::Response set_res;
+    CHECK(fix.ar->require_permission(req, set_res, "InstructionSet", "Write"));
+}
+
+// ProductPack:Write (POST /api/product-packs) joined the supervised-tier requires_approval() list
+// (owner ruling, batch C fix round): a pack install creates definitions with a pack-supplied
+// approval_mode, so unticketed it bypassed the InstructionDefinition:Write gate. The route has NO
+// MCP tool, so the 403 must not send the caller to a ticket flow that does not exist for it.
+// Turns red if the ProductPack row leaves mcp_policy.hpp (the install then passes) or the
+// remediation goes back to the generic ticket-then-recall text.
+TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from ProductPack:Write on "
+          "the install route; and the hint names no MCP tool",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-pack-sup", "test_user",
+                                            now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    auto req = request_with_header("Authorization", "Bearer " + *raw);
+    req.path = "/api/product-packs";
+    httplib::Response res;
+
+    CHECK_FALSE(fix.ar->require_permission(req, res, "ProductPack", "Write"));
+    CHECK(res.status == 403);
+    auto j = nlohmann::json::parse(res.body);
+    CHECK(j["error"]["code"].get<int>() == 403);
+    CHECK(j["error"]["permission"].get<std::string>() == "ProductPack:Write");
+    CHECK(res.body.find("approval") != std::string::npos);
+    const auto remediation = j["error"]["remediation"].get<std::string>();
+    CHECK(remediation.find("no MCP tool") != std::string::npos);
+    CHECK(remediation.find("without an MCP tier") != std::string::npos);
+    CHECK(remediation.find("ticket-then-recall") == std::string::npos);
+    CHECK(remediation.find("_definition") == std::string::npos);
+
+    // Uninstall is the same story (ProductPack:Delete was already gated; its hint was wrong).
+    httplib::Response del_res;
+    req.path = "/api/product-packs/pack-1";
+    CHECK_FALSE(fix.ar->require_permission(req, del_res, "ProductPack", "Delete"));
+    CHECK(nlohmann::json::parse(del_res.body)["error"]["remediation"].get<std::string>().find(
+              "no MCP tool") != std::string::npos);
+
+    // Read stays open.
+    httplib::Response read_res;
+    CHECK(fix.ar->require_permission(req, read_res, "ProductPack", "Read"));
+}
+
+// Gate 8 F10: who else meets the ProductPack:Write approval row, with the real AuthRoutes. The row
+// is keyed on the MCP tier, so a session or token with NO tier (the cookie session, a plain API
+// token) is not touched by it; an engine session is hard-locked to `readonly` and is refused by the
+// tier ladder before the approval row is reached; a service-scoped token is decided by the
+// service-scope branch (RBAC not enforced here: a hard 403), not by the approval row. Turns red if
+// the row starts applying to an untiered caller (a cookie install would 403) or the engine /
+// service-scoped decisions move.
+TEST_CASE("AuthRoutes - ProductPack:Write approval row: untiered and cookie callers pass it; an "
+          "engine session and a service-scoped token are decided by their own branches",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+
+    // A plain (untiered) API token: not approval-gated, passes.
+    {
+        auto raw = fix.api_tokens->create_token("pack-plain", "test_user");
+        REQUIRE(raw.has_value());
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.path = "/api/product-packs";
+        httplib::Response res;
+        CHECK(fix.ar->require_permission(req, res, "ProductPack", "Write"));
+    }
+    // A cookie session carries no MCP tier at all: the tier policy has nothing to apply.
+    {
+        auth::Session cookie;
+        cookie.username = "test_user";
+        httplib::Request req;
+        req.path = "/api/product-packs";
+        httplib::Response res;
+        CHECK(fix.ar->require_tier_policy(req, res, cookie, "ProductPack", "Write",
+                                          /*actionable_permission=*/true));
+    }
+    // An engine session (hard-locked to readonly): refused by the tier ladder, 403.
+    {
+        auth::Session engine;
+        engine.username = "engine:svc-1";
+        engine.principal_kind = "engine";
+        engine.mcp_tier = "readonly";
+        httplib::Request req;
+        req.path = "/api/product-packs";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_tier_policy(req, res, engine, "ProductPack", "Write",
+                                                /*actionable_permission=*/true));
+        CHECK(res.status == 403);
+    }
+    // A service-scoped token: the service-scope branch decides (no RBAC in this fixture), a 403.
+    {
+        auto raw = fix.api_tokens->create_token("pack-svc", "test_user", now + 3600, "finance-svc", "");
+        REQUIRE(raw.has_value());
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.path = "/api/product-packs";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "ProductPack", "Write"));
+        CHECK(res.status == 403);
+    }
+}
+
+// The remediation of an InstructionDefinition:Write 403 depends on the ROUTE: the definition
+// routes have MCP twins and the hint names them; the response-templates routes share the pair and
+// have none, so the hint must not. Turns red if approval_gated_remediation stops reading the path.
+TEST_CASE("AuthRoutes::require_permission - InstructionDefinition 403 hint names the MCP tools only "
+          "where a tool exists",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-instr-hint", "test_user",
+                                            now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    const auto hint = [&](const char* path, const char* securable, const char* op) {
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.path = path;
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, securable, op));
+        CHECK(res.status == 403);
+        return nlohmann::json::parse(res.body)["error"]["remediation"].get<std::string>();
+    };
+
+    const auto def_write = hint("/api/v1/instructions", "InstructionDefinition", "Write");
+    CHECK(def_write.find("create_definition") != std::string::npos);
+    CHECK(def_write.find("update_definition") != std::string::npos);
+    CHECK(def_write.find("import_definition") != std::string::npos);
+    CHECK(def_write.find("save_definition_yaml") != std::string::npos);
+    CHECK(def_write.find("approval_id") != std::string::npos);
+    CHECK(def_write.find("expected_updated_at") != std::string::npos);
+
+    const auto def_delete = hint("/api/instructions/def-1", "InstructionDefinition", "Delete");
+    CHECK(def_delete.find("delete_definition") != std::string::npos);
+
+    for (const char* path : {"/api/v1/definitions/def-1/response-templates",
+                             "/api/v1/definitions/def-1/response-templates/t1"}) {
+        INFO(path);
+        const auto rt = hint(path, "InstructionDefinition", "Write");
+        CHECK(rt.find("no MCP tool") != std::string::npos);
+        CHECK(rt.find("without an MCP tier") != std::string::npos);
+        CHECK(rt.find("_definition") == std::string::npos);
+    }
+}
+
+// The "unaffected" side of the rule above: the approval gate is the supervised branch only. An
+// untiered token passes the tier belt for Workflow:Execute (require_tier_policy returns early on an
+// empty tier, so this section guards that early return, not the position of the policy rule; the
+// policy case in test_mcp_server.cpp guards that), and an operator-tier token is refused by the
+// TIER check, not the approval gate (its body names the tier, never an approval).
+TEST_CASE("AuthRoutes::require_permission - Workflow:Execute: untiered token passes the tier belt, "
+          "operator tier is refused by tier_allows not the approval gate",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+
+    SECTION("untiered API token") {
+        auto raw = fix.api_tokens->create_token("wfx-untiered", "test_user", now + 3600, "", "");
+        REQUIRE(raw.has_value());
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.path = "/api/workflows/wf-1/execute";
+        httplib::Response res;
+        CHECK(fix.ar->require_permission(req, res, "Workflow", "Execute"));
+        CHECK(res.status != 403);
+    }
+    SECTION("operator-tier token") {
+        auto raw = fix.api_tokens->create_token("wfx-operator", "test_user", now + 3600, "",
+                                                "operator");
+        REQUIRE(raw.has_value());
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.path = "/api/workflows/wf-1/execute";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "Workflow", "Execute"));
+        CHECK(res.status == 403);
+        CHECK(res.body.find("does not allow") != std::string::npos);
+        CHECK(res.body.find("requires approval") == std::string::npos);
+    }
+}
+
+// ADR-0070 R1 (slice 2b-1a): RevocationSource:Write joined the supervised-tier requires_approval()
+// list. Registration, replace, removal and the anti-rollback reset are ALL a `Write` (never a
+// `Delete`), so without the entry a supervised MCP token held by an administrator would register an
+// egress target, remove a source or reopen the CRL replay window with no ticket on MCP. On a REST
+// transport require_permission applies the same predicate to an MCP token and answers 403 for the
+// four mutation routes (an MCP-tier token can never complete a REST call here: there is no ticket
+// flow on REST, and the administrator predicate with kRest refuses it too), which this test pins.
+// The Read pair is untouched.
+TEST_CASE("AuthRoutes::require_permission - supervised MCP token gets approval_required for every "
+          "RevocationSource mutation on a REST transport, and reads pass",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-rs-sup", "test_user", now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+
+    const std::vector<std::pair<std::string, std::string>> mutations = {
+        {"POST", "/api/v1/crypto/revocation-sources"},
+        {"PUT", "/api/v1/crypto/revocation-sources/1"},
+        {"DELETE", "/api/v1/crypto/revocation-sources/1"},
+        {"POST", "/api/v1/crypto/revocation-sources/1/reset-high-water"},
+    };
+    for (const auto& [method, path] : mutations) {
+        INFO(method << " " << path);
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.method = method;
+        req.path = path; // a REST (non-MCP) transport
+        httplib::Response res;
+        // Every one of the four routes gates on the same (securable, operation) pair.
+        CHECK_FALSE(fix.ar->require_permission(req, res, "RevocationSource", "Write"));
+        CHECK(res.status == 403);
+        CHECK(res.body.find("approval") != std::string::npos);
+    }
+    {
+        // The reads are not approval-gated by the policy table.
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.path = "/api/v1/crypto/revocation-sources";
+        httplib::Response res;
+        CHECK(fix.ar->require_permission(req, res, "RevocationSource", "Read"));
+        CHECK(res.body.find("approval") == std::string::npos);
+    }
 }
 
 // Complement of the above: on the MCP JSON-RPC transport the C8 gate in
@@ -801,6 +1383,40 @@ TEST_CASE("AuthRoutes::require_permission — no MCP tier (incl. readonly, admin
     }
 }
 
+// #5771: AuditLog:Read is in the topology floor. The audit surfaces are reached by
+// ordinary API tokens as well as cookie sessions; a token session carries its creator's
+// live legacy role, so with RBAC off a non-admin creator's token is refused and an
+// admin creator's is admitted. Real bearer -> require_permission path (no mocks).
+TEST_CASE("AuthRoutes::require_permission — AuditLog:Read floor: RBAC-off ordinary API token "
+          "of a non-admin is refused, an admin-owned token is admitted (#5771)",
+          "[pg][auth_routes][security][floor]") {
+    AuthRoutesFixture fix;
+    REQUIRE(fix.auth_mgr.upsert_user("plain_user", "plain_password1", auth::Role::user));
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+
+    auto user_raw = fix.api_tokens->create_token("audit-user", "plain_user", now + 3600);
+    REQUIRE(user_raw.has_value());
+    auto admin_raw = fix.api_tokens->create_token("audit-admin", "test_user", now + 3600);
+    REQUIRE(admin_raw.has_value());
+
+    {
+        auto req = request_with_header("Authorization", "Bearer " + *user_raw);
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "AuditLog", "Read"));
+        CHECK(res.status == 403);
+        CHECK(fix.counter("yuzu_auth_topology_floor_denied_total",
+                          {{"permission", "AuditLog:Read"}}) == 1.0);
+    }
+    {
+        auto req = request_with_header("Authorization", "Bearer " + *admin_raw);
+        httplib::Response res;
+        CHECK(fix.ar->require_permission(req, res, "AuditLog", "Read"));
+        CHECK(fix.counter("yuzu_auth_topology_floor_denied_total",
+                          {{"permission", "AuditLog:Read"}}) == 1.0);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // require_scoped_permission MCP-tier enforcement tests (#520)
 // ---------------------------------------------------------------------------
@@ -879,6 +1495,9 @@ TEST_CASE("AuthRoutes::require_permission — supervised MCP token blocked from 
     CHECK_FALSE(ok);
     CHECK(res.status == 403);
     CHECK(res.body.find("approval") != std::string::npos);
+    // A pair with no named MCP tool keeps the generic remediation.
+    CHECK(res.body.find("ticket-then-recall") != std::string::npos);
+    CHECK(res.body.find("execute_workflow") == std::string::npos);
 }
 
 // Complement of the above: on the MCP JSON-RPC transport (`/mcp/v1/`) the C8 gate
@@ -1628,7 +2247,7 @@ TEST_CASE("revalidate_stream: a live token for the stream's principal is valid",
     AuthRoutesFixture f;
     const auto token = f.mint_token();
     auto req = request_with_header("Authorization", "Bearer " + token);
-    CHECK(f.ar->revalidate_stream(req, "test_user") == auth::CredentialCheck::kValid);
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kCached) == auth::CredentialCheck::kValid);
 }
 
 TEST_CASE("revalidate_stream: a revoked token DEFINITIVELY ends the stream",
@@ -1642,7 +2261,7 @@ TEST_CASE("revalidate_stream: a revoked token DEFINITIVELY ends the stream",
     auto req = request_with_header("Authorization", "Bearer " + token);
     // kRevoked, NOT kIndeterminate: an indeterminate answer would buy the revoked
     // credential a full grace window of extra life on a live stream.
-    CHECK(f.ar->revalidate_stream(req, "test_user") == auth::CredentialCheck::kRevoked);
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kCached) == auth::CredentialCheck::kRevoked);
 }
 
 TEST_CASE("revalidate_stream: a valid token for ANOTHER principal is not authority",
@@ -1652,13 +2271,13 @@ TEST_CASE("revalidate_stream: a valid token for ANOTHER principal is not authori
     auto req = request_with_header("Authorization", "Bearer " + token);
     // The stream carries test_user's messages. A credential that authenticates as
     // somebody else does not entitle the holder to keep reading them.
-    CHECK(f.ar->revalidate_stream(req, "someone_else") == auth::CredentialCheck::kRevoked);
+    CHECK(f.ar->revalidate_stream(req, "someone_else", auth::CredentialReadMode::kCached) == auth::CredentialCheck::kRevoked);
 }
 
 TEST_CASE("revalidate_stream: no credential at all is a definitive no", "[pg][auth][stream][ch4]") {
     AuthRoutesFixture f;
     httplib::Request bare;
-    CHECK(f.ar->revalidate_stream(bare, "test_user") == auth::CredentialCheck::kRevoked);
+    CHECK(f.ar->revalidate_stream(bare, "test_user", auth::CredentialReadMode::kCached) == auth::CredentialCheck::kRevoked);
 }
 
 TEST_CASE("revalidate_stream: a dead cookie FALLS THROUGH to a live token",
@@ -1674,7 +2293,7 @@ TEST_CASE("revalidate_stream: a dead cookie FALLS THROUGH to a live token",
     httplib::Request req;
     req.set_header("Cookie", "yuzu_session=dead-and-gone");
     req.set_header("Authorization", "Bearer " + token);
-    CHECK(f.ar->revalidate_stream(req, "test_user") == auth::CredentialCheck::kValid);
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kCached) == auth::CredentialCheck::kValid);
 }
 
 TEST_CASE("revalidate_stream: X-Yuzu-Token is honoured alongside a dead Bearer",
@@ -1684,7 +2303,7 @@ TEST_CASE("revalidate_stream: X-Yuzu-Token is honoured alongside a dead Bearer",
     httplib::Request req;
     req.set_header("Authorization", "Bearer yuzu_not_a_real_token_000000000000");
     req.set_header("X-Yuzu-Token", token);
-    CHECK(f.ar->revalidate_stream(req, "test_user") == auth::CredentialCheck::kValid);
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kCached) == auth::CredentialCheck::kValid);
 }
 
 TEST_CASE("revalidate_stream: an unreachable token store is INDETERMINATE, not revoked",
@@ -1711,7 +2330,89 @@ TEST_CASE("revalidate_stream: an unreachable token store is INDETERMINATE, not r
         REQUIRE(r.ok());
     }
 
-    CHECK(f.ar->revalidate_stream(req, "test_user") == auth::CredentialCheck::kIndeterminate);
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kCached) == auth::CredentialCheck::kIndeterminate);
+}
+
+// ── revalidate_stream, kAuthoritative: the workflow run's per-step question ───
+//
+// The per-step credential re-check of a workflow run must see a revoke committed by ANOTHER
+// replica, whose in-process cache invalidation never ran here. These tests revoke by a direct
+// write from a second connection (the shape another replica's `revoke_token` has from this
+// process's point of view): `revoke_token` itself would bump the local generation and erase the
+// entry, which is exactly what a remote revoke does not do.
+
+namespace {
+void revoke_behind_the_cache(const std::string& dsn, const std::string& token_id) {
+    yuzu::server::pg::PgConn saboteur{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(saboteur.get()) == CONNECTION_OK);
+    const char* params[1] = {token_id.c_str()};
+    yuzu::server::pg::PgResult r{PQexecParams(
+        saboteur.get(),
+        "UPDATE api_token_store.api_tokens SET revoked = true WHERE token_id = $1", 1, nullptr,
+        params, nullptr, nullptr, 0)};
+    REQUIRE(r.status() == PGRES_COMMAND_OK);
+    REQUIRE(std::string(PQcmdTuples(r.get())) == "1");
+}
+} // namespace
+
+TEST_CASE("revalidate_stream: a revoke made behind the token cache is seen by the authoritative "
+          "read and not by the cached one",
+          "[pg][auth][stream][ch4][authoritative]") {
+    AuthRoutesFixture f;
+    const auto token = f.mint_token();
+    auto req = request_with_header("Authorization", "Bearer " + token);
+    const auto live = f.api_tokens->validate_token(token); // warms the 60 s cache
+    REQUIRE(live.has_value());
+
+    revoke_behind_the_cache(f.api_tokens.dsn(), live->token_id);
+
+    // The cache lies, and that is the baseline this feature exists to step around.
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kCached) ==
+          auth::CredentialCheck::kValid);
+    // The authoritative read goes to the row.
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kAuthoritative) ==
+          auth::CredentialCheck::kRevoked);
+    // ...and it touched the cache neither way: the cached read still answers as before.
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kCached) ==
+          auth::CredentialCheck::kValid);
+}
+
+TEST_CASE("revalidate_stream: the authoritative read answers kValid for a live token and does "
+          "not stamp it",
+          "[pg][auth][stream][ch4][authoritative]") {
+    AuthRoutesFixture f;
+    const auto token = f.mint_token();
+    auto req = request_with_header("Authorization", "Bearer " + token);
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kAuthoritative) ==
+          auth::CredentialCheck::kValid);
+    CHECK(f.api_tokens->cache_size() == 0); // read through, inserted nothing
+    // Another principal's token is not authority, in this mode either.
+    CHECK(f.ar->revalidate_stream(req, "someone_else", auth::CredentialReadMode::kAuthoritative) ==
+          auth::CredentialCheck::kRevoked);
+}
+
+TEST_CASE("revalidate_stream: an unreachable token store is INDETERMINATE for the authoritative "
+          "read even when the cache is warm",
+          "[pg][auth][stream][ch4][authoritative]") {
+    AuthRoutesFixture f;
+    const auto token = f.mint_token();
+    auto req = request_with_header("Authorization", "Bearer " + token);
+    REQUIRE(f.api_tokens->validate_token(token).has_value()); // WARM: the cached read will not ask
+
+    {
+        yuzu::server::pg::PgConn saboteur{PQconnectdb(f.api_tokens.dsn().c_str())};
+        REQUIRE(PQstatus(saboteur.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{
+            PQexec(saboteur.get(), "DROP TABLE api_token_store.api_tokens")};
+        REQUIRE(r.ok());
+    }
+
+    // The cache still vouches for the token; the authoritative read could not ask, and "could not
+    // ask" is neither valid nor revoked.
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kCached) ==
+          auth::CredentialCheck::kValid);
+    CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kAuthoritative) ==
+          auth::CredentialCheck::kIndeterminate);
 }
 
 // ---------------------------------------------------------------------------
@@ -2007,4 +2708,230 @@ TEST_CASE("AuthRoutes::gateless_tier_policy_fn — the REAL production "
         CHECK(real_production_fn(req, res, session, "Infrastructure", "Write"));
         CHECK(res.status == -1); // nothing written — a genuine pass-through
     }
+}
+
+// ---------------------------------------------------------------------------
+// #6065 PR-Q (rest-audit-principal-reresolution): AuthRoutes::audit_log_for_session is the ONE
+// writer POST and DELETE /api/v1/quarantine stamp their rows through (server.cpp binds it as
+// RestApiV1::AuditAsSessionFn). Every route test substitutes its own writer, so this is the
+// only place the real fields are pinned: the principal, the role the caller captured, the
+// engine class, and the neutralised failure log (CWE-117).
+// ---------------------------------------------------------------------------
+TEST_CASE("AuthRoutes::audit_as_session_fn stamps the session it is handed, the captured role "
+          "and the engine class; a failed write logs neutralised fields",
+          "[pg][auth_routes][audit]") {
+    AuthRoutesFixture fix;
+    yuzu::test::PostgresTestDb audit_db{admin_gate_table_audit_tpl};
+    REQUIRE(audit_db.available());
+    pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit_store{audit_pool};
+    REQUIRE(audit_store.is_open());
+    AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
+                  &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
+                  fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
+    // THE production writer: server.cpp hands exactly this closure to RestApiV1, so a
+    // transposed argument anywhere on the path shows up in the row asserted below.
+    const auto write = ar.audit_as_session_fn();
+    httplib::Request req;
+    req.remote_addr = "10.1.2.3";
+    req.set_header("User-Agent", "audit-session-test/1");
+
+    auto one_row = [&](const std::string& action) {
+        AuditQuery q;
+        q.action = action;
+        auto rows = audit_store.query(q);
+        REQUIRE(rows.has_value());
+        REQUIRE(rows->size() == 1);
+        return rows->front();
+    };
+
+    SECTION("a human session: the principal, the role passed in rather than the base role, and "
+            "each target field in its own column") {
+        auth::Session s;
+        s.username = "alice";
+        s.role = auth::Role::user; // the base role; the caller passes the effective one
+        REQUIRE(write(req, s, "admin", "quarantine.enable", "attempt", "Security", "agent-1",
+                      "why"));
+        const auto e = one_row("quarantine.enable");
+        CHECK(e.principal == "alice");
+        CHECK(e.principal_role == "admin");
+        CHECK(e.result == "attempt");
+        CHECK(e.target_type == "Security");
+        CHECK(e.target_id == "agent-1");
+        CHECK(e.detail == "why");
+        CHECK(e.source_ip == "10.1.2.3");
+        CHECK(e.user_agent == "audit-session-test/1");
+        CHECK(e.principal_class != "engine");
+    }
+
+    SECTION("an engine session audits as the engine class, not the class its bearer implies") {
+        auth::Session s;
+        s.username = "engine:ci";
+        s.role = auth::Role::user;
+        s.principal_kind = "engine";
+        REQUIRE(write(req, s, "user", "quarantine.disable", "success", "Security", "agent-1", ""));
+        const auto e = one_row("quarantine.disable");
+        CHECK(e.principal == "engine:ci");
+        CHECK(e.principal_class == "engine");
+    }
+
+    SECTION("a session the engine token authenticated audits as the engine class even when its "
+            "stored kind says human (#2343: the classification the server applies, not the field)") {
+        auth::Session s;
+        s.username = "engine:ci";
+        s.role = auth::Role::user;
+        s.auth_source = "engine_token";
+        s.principal_kind = "human";
+        REQUIRE(write(req, s, "user", "quarantine.disable", "success", "Security", "agent-1", ""));
+        const auto e = one_row("quarantine.disable");
+        CHECK(e.principal_class == "engine");
+    }
+
+    SECTION("a failed write logs the principal and target id neutralised, one record, no "
+            "forged line (the persisted row keeps the raw value; here the store is broken)") {
+        {
+            pg::PgConn conn{PQconnectdb(audit_db.dsn().c_str())};
+            REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+            pg::PgResult r{PQexec(conn.get(),
+                                  "ALTER TABLE audit_store.audit_events RENAME TO audit_events_gone")};
+            REQUIRE(r.ok());
+        }
+        yuzu::test::LogCapture capture{spdlog::level::warn};
+
+        auth::Session s;
+        s.username = "ali\nFORGED-PRINCIPAL";
+        const bool ok = write(req, s, "user", "quarantine.enable", "failure", "Security",
+                              "agent\nFORGED-TARGET", "");
+        capture.stop(); // restore and quiesce before reading the text
+
+        CHECK_FALSE(ok);
+        const std::string text = capture.text();
+        REQUIRE(text.find("AuditStore::log failed") != std::string::npos);
+        // The record for this write stays ONE line: both hostile fields appear on it
+        // (neutralised in place), and no line of the captured output starts with a hostile
+        // marker, which a raw newline in either field would have produced. (The store logs
+        // its own multi-line error text first, so the whole output is not one line.)
+        std::istringstream lines(text);
+        std::string line;
+        std::string record;
+        while (std::getline(lines, line)) {
+            CHECK(line.rfind("FORGED", 0) == std::string::npos);
+            if (line.find("audit_log_for_principal: AuditStore::log failed") != std::string::npos)
+                record = line;
+        }
+        REQUIRE_FALSE(record.empty());
+        CHECK(record.find("FORGED-PRINCIPAL") != std::string::npos);
+        CHECK(record.find("FORGED-TARGET") != std::string::npos);
+        CHECK(yuzu::test::stray_control_bytes(text) == 0);
+    }
+}
+
+// #6079 PR 2c: AuthRoutes::audit_event_for_session_fn builds the identity half of a session-bound
+// audit row WITHOUT writing it, for the owner that persists the row inside its own transaction.
+// The same fields audit_as_session_fn stamps: pinned here, since every route test substitutes its own.
+TEST_CASE("AuthRoutes::audit_event_for_session_fn builds the session-bound row without writing it",
+          "[pg][auth_routes][audit]") {
+    AuthRoutesFixture fix;
+    yuzu::test::PostgresTestDb audit_db{admin_gate_table_audit_tpl};
+    REQUIRE(audit_db.available());
+    pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit_store{audit_pool};
+    REQUIRE(audit_store.is_open());
+    AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
+                  &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
+                  fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
+    const auto build = ar.audit_event_for_session_fn();
+    httplib::Request req;
+    req.remote_addr = "10.1.2.3";
+    req.set_header("User-Agent", "audit-template-test/1");
+
+    SECTION("a human session: principal, the role passed in, target fields, request fields; the "
+            "detail is left for the caller") {
+        auth::Session s;
+        s.username = "alice";
+        s.role = auth::Role::user;
+        const auto e = build(req, s, "admin", "mfa.disabled", "ok", "User", "alice");
+        CHECK(e.principal == "alice");
+        CHECK(e.principal_role == "admin");
+        CHECK(e.action == "mfa.disabled");
+        CHECK(e.result == "ok");
+        CHECK(e.target_type == "User");
+        CHECK(e.target_id == "alice");
+        CHECK(e.detail.empty());
+        CHECK(e.source_ip == "10.1.2.3");
+        CHECK(e.user_agent == "audit-template-test/1");
+        CHECK(e.principal_class != "engine");
+    }
+    SECTION("an engine session carries the engine class") {
+        auth::Session s;
+        s.username = "engine:ci";
+        s.role = auth::Role::user;
+        s.principal_kind = "engine";
+        CHECK(build(req, s, "user", "x.y", "ok", "User", "u").principal_class == "engine");
+    }
+    SECTION("a session the engine token authenticated carries the engine class even when its "
+            "stored kind says human (the classification the server applies, not the field)") {
+        auth::Session s;
+        s.username = "engine:ci";
+        s.role = auth::Role::user;
+        s.auth_source = "engine_token";
+        s.principal_kind = "human";
+        CHECK(build(req, s, "user", "x.y", "ok", "User", "u").principal_class == "engine");
+    }
+    SECTION("a request carrying a session cookie records the digest of that cookie, not the "
+            "cookie, as the session id") {
+        auth::Session s;
+        s.username = "alice";
+        s.role = auth::Role::user;
+        const auto with_cookie = request_with_header("Cookie", "yuzu_session=audit-template-cookie");
+        const auto e = build(with_cookie, s, "admin", "mfa.disabled", "ok", "User", "alice");
+        // The same correlator `make_audit_event` stamps (the value the session store keys on).
+        CHECK_FALSE(e.session_id.empty());
+        CHECK(e.session_id == auth::AuthManager::sha256_hex("audit-template-cookie"));
+        CHECK(e.session_id != "audit-template-cookie");
+    }
+    SECTION("a request with no session cookie records no session id (never the digest of \"\")") {
+        auth::Session s;
+        s.username = "alice";
+        s.role = auth::Role::user;
+        CHECK(build(req, s, "admin", "mfa.disabled", "ok", "User", "alice").session_id.empty());
+    }
+    SECTION("nothing is written: building a template does not touch the store") {
+        auth::Session s;
+        s.username = "alice";
+        (void)build(req, s, "admin", "mfa.disabled", "ok", "User", "alice");
+        AuditQuery q;
+        q.action = "mfa.disabled";
+        auto rows = audit_store.query(q);
+        REQUIRE(rows.has_value());
+        CHECK(rows->empty());
+    }
+}
+
+// The shared capture helper nests: stopping an inner capture restores the OUTER one as the default
+// logger (not null), and neither leaves its registry entry behind (a registered capture logger's
+// sink references a stream that dies with the capture).
+TEST_CASE("LogCapture nested captures restore the outer logger and leave no registry entry",
+          "[log_capture]") {
+    auto before = spdlog::default_logger();
+    {
+        yuzu::test::LogCapture outer{spdlog::level::warn};
+        spdlog::warn("outer-before");
+        {
+            yuzu::test::LogCapture inner{spdlog::level::warn};
+            spdlog::warn("inner-line");
+            inner.stop();
+            REQUIRE(spdlog::default_logger() != nullptr);
+            CHECK(inner.text().find("inner-line") != std::string::npos);
+            CHECK(inner.text().find("outer-before") == std::string::npos);
+        }
+        REQUIRE(spdlog::default_logger() != nullptr);
+        spdlog::warn("outer-after");
+        outer.stop();
+        CHECK(outer.text().find("outer-before") != std::string::npos);
+        CHECK(outer.text().find("outer-after") != std::string::npos);
+        CHECK(outer.text().find("inner-line") == std::string::npos);
+    }
+    CHECK(spdlog::default_logger() == before);
+    CHECK(spdlog::get("test_log_capture") == nullptr);
 }

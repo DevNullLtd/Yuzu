@@ -3,12 +3,14 @@
 #include "agent_registry.hpp"            // AgentRegistry, ClassifiedCommand, DispatchDenial(Reason)
 #include "authz_model.hpp"                // yuzu::server::authz::to_string(Operation)
 #include "command_capability.hpp"         // CommandCapabilityRegistry (full definition — classify())
+#include "dispatch_denial_text.hpp"       // describe_dispatch_denial: the wording of a secret denial (ADR-3011)
 #include "dispatch_destructive_gate.hpp"  // evaluate_destructive_targeting / confine_destructive_targets
 #include "dispatch_scope_ladder.hpp"      // ScopeLadderAudit / resolve_scope_targets
 #include "dispatch_target_shape.hpp"      // check_targeting_shape / targeting_supplied / classify_dispatch_arm
 #include "json_extract.hpp"               // extract_json_string / _array / _map / _int
 #include "mcp_jsonrpc.hpp"                 // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 #include "on_behalf_guard.hpp"            // onbehalf::sanitize_for_log
+#include "query_int_parse.hpp"           // read_json_int_strict (#4644)
 #include "rest_audit.hpp"                 // yuzu::server::detail::emit_behavioral_audit
 
 #include <spdlog/spdlog.h>
@@ -16,7 +18,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -371,9 +375,9 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
         // base-gates only Execution:Execute and applies NO per-device visibility to
         // explicit agent_ids — a systemic property of this escape hatch tracked
         // separately (Tr3kkR/Yuzu#1788). An irreversible action (e.g.
-        // tar.purge_source) must NOT inherit that: require its real securable AND
+        // echo.purge_source) must NOT inherit that: require its real securable AND
         // confine the targets to the operator's visible agents, refusing untargeted
-        // broadcast/scope fan-out. The dedicated POST /api/v1/tar/retention-paused/
+        // broadcast/scope fan-out. The dedicated POST /api/v1/echo/retention-paused/
         // purge is the first-class structured surface; this keeps the generic path
         // from being a weaker one on AUTHZ.
         //
@@ -521,6 +525,58 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             }
         }
 
+        // Stagger/delay (#4644): strict, validated BEFORE anything is minted or sent. The old
+        // `extract_json_int` read 4294967297 as 1 and read a float, string or null as 0, so a
+        // held command dispatched immediately. ABSENT keeps the documented 0 (no stagger / no
+        // delay); a PRESENT key must be one JSON integer in 0..300: the agent caps both at 300 s
+        // (agents/core/src/agent.cpp execute_command_task), so a larger value would run after five
+        // minutes while the caller believed it was held longer. Refuse it instead of lying.
+        // Placed after the destructive block so its 403-before-400 ordering is unchanged.
+        constexpr std::int64_t kMaxWaitSeconds = 300; // mirrors the agent-side cap
+        const auto read_wait = [&](const char* key) -> std::optional<std::int32_t> {
+            const auto v = yuzu::server::read_json_int_strict(body, key, 0);
+            if (v && *v >= 0 && *v <= kMaxWaitSeconds)
+                return static_cast<std::int32_t>(*v);
+            res.status = 400;
+            nlohmann::json err{
+                {"error",
+                 {{"code", 400},
+                  {"message", std::string(key) + " must be a JSON integer between 0 and 300 (the agent caps it at 300 seconds)"}}},
+                {"meta", {{"api_version", "v1"}}}};
+            res.set_content(err.dump(), "application/json");
+            return std::nullopt;
+        };
+        const auto stagger_opt = read_wait("stagger");
+        if (!stagger_opt)
+            return;
+        const auto delay_opt = read_wait("delay");
+        if (!delay_opt)
+            return;
+        const std::int32_t stagger = *stagger_opt;
+        const std::int32_t delay = *delay_opt;
+
+        // sg10 / UP-1: a parameter key the agent would truncate (control byte, NUL, invalid UTF-8)
+        // or a NUL value is a 400 BEFORE anything is minted or sent, not a misleading chokepoint
+        // "permission denied" later.
+        if (body.contains("params")) {
+            if (const auto bad = yuzu::server::check_params_key_shape(body["params"])) {
+                yuzu::server::count_param_key_invalid(deps.metrics, "command");
+                const bool audit_ok = yuzu::server::detail::emit_behavioral_audit(
+                    audit_fn, req, res, "command.dispatch", "denied", "command", "",
+                    std::string("reason=") + std::string(yuzu::server::kReasonParamKeyInvalid) + " " +
+                        onbehalf::sanitize_for_log(plugin, 128) + ":" +
+                        onbehalf::sanitize_for_log(action, 128));
+                res.status = 400;
+                nlohmann::json err{{"error",
+                                    {{"code", 400}, {"reason", bad->reason}, {"message", bad->message}}},
+                                   {"meta", {{"api_version", "v1"}}}};
+                if (deps.audit_store_configured_fn())
+                    err["audit_emitted"] = audit_ok;
+                res.set_content(err.dump(), "application/json");
+                return;
+            }
+        }
+
         // ── #1788: per-device visibility on EVERY dispatch arm ──────────────
         // Everything above gates a possibly-GLOBAL Execution:Execute (or the
         // destructive-action securable) and, for the destructive list only,
@@ -564,10 +620,6 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
         // Parameters: pass-through key-value pairs to the agent plugin.
         auto parameters = extract_json_string_map(body, "params");
 
-        // Stagger/delay: prevent thundering herd on large-fleet dispatch.
-        auto stagger = extract_json_int(body, "stagger", 0);
-        auto delay = extract_json_int(body, "delay", 0);
-
         // Check for scope-based targeting. Reuses the parsed body like the
         // other post-auth reads. Computed here because PR1.9c's builder
         // needs `arm` for its plan-hash `target_arm` before any dispatch
@@ -597,9 +649,27 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             // deny+redirect, no new ticket-mint surface on this route).
             const bool is_approval_required =
                 denial.reason == yuzu::server::detail::DispatchDenialReason::ApprovalRequired;
-            const int status = is_classification_error ? 400 : 403;
+            // ADR-3011: the secret refusals are not authorization verdicts. Every other
+            // reason that reaches the generic arm below is worded `permission denied: ...` with
+            // 403, which would tell an operator whose secret reference is unknown that they
+            // lack a grant. These take class, message and remediation from the one shared
+            // wording and carry their machine-readable `reason`.
+            const bool is_secret_denial =
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecretNotConfigured ||
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable ||
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecretNotUtf8;
+            const auto secret_text =
+                is_secret_denial
+                    ? yuzu::server::describe_dispatch_denial(denial.reason, plugin, action, denial,
+                                                             yuzu::server::DenialSurface::kRest)
+                    : yuzu::server::DispatchDenialText{};
+            const int status = is_secret_denial
+                                   ? yuzu::server::denial_http_status(secret_text.cls)
+                                   : (is_classification_error ? 400 : 403);
             const std::string message =
-                is_classification_error
+                is_secret_denial
+                    ? secret_text.message
+                : is_classification_error
                     ? std::string{"unknown or ambiguous plugin.action"}
                     : is_approval_required
                           ? "approval required for " + plugin + "." + action +
@@ -623,6 +693,10 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             res.status = status;
             nlohmann::json err{{"error", {{"code", status}, {"message", message}}},
                                {"meta", {{"api_version", "v1"}}}};
+            if (is_secret_denial) {
+                err["error"]["reason"] = std::string(yuzu::server::detail::to_string(denial.reason));
+                err["error"]["remediation"] = secret_text.remediation;
+            }
             if (deps.audit_store_configured_fn())
                 err["audit_emitted"] = audit_ok;
             res.set_content(err.dump(), "application/json");
@@ -694,7 +768,7 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
         // local — `classify()` is case-insensitive and
         // `finalize_classified_command` builds the wire command from the
         // catalogue-resolved spelling, so a caller who dispatches with
-        // valid-but-non-canonical casing (e.g. "TAR") must be checked
+        // valid-but-non-canonical casing (e.g. "Echo") must be checked
         // against the SAME spelling every agent's self-reported inventory
         // uses, or every agent that genuinely has the plugin is spuriously
         // flagged absent.
@@ -745,6 +819,10 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
         // has no aggregation of its own (each arm branch below runs the walk
         // once), so this is simply whatever the arm that ran reported.
         bool route_unreadable = false;
+        // #2673: how many targets the arm that ran resolved (unset: nothing was resolved), and
+        // whether the list itself could not be read.
+        std::optional<std::size_t> intended_count;
+        bool resolution_failed = false;
         // `__all__` is the PUBLISHED ground scope kind, handled here as "no
         // scope expression" so the ordering matches the shared closure and
         // the MCP one exactly: an explicit agent_ids list still wins.
@@ -768,9 +846,14 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             // mechanism, not an authz exemption from it.
             auto group_id = scope_expr.substr(6);
             std::vector<std::string> members;
-            if (deps.mgmt_group_store)
-                for (const auto& m : deps.mgmt_group_store->get_members(group_id))
+            if (auto read = deps.mgmt_group_store
+                                ? deps.mgmt_group_store->get_members_checked(group_id)
+                                : std::nullopt) {
+                for (const auto& m : *read)
                     members.push_back(m.agent_id);
+            } else {
+                resolution_failed = true; // reach nobody, and say why
+            }
             yuzu::server::ConfinedDispatchTargets t;
             t.group_members = &members;
             const auto result = yuzu::server::dispatch_confined_arms(
@@ -782,6 +865,11 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             unknown_plugin_count = result.unknown_plugin_count;
             kill_switched_os_count = result.kill_switched_os_count;
             route_unreadable = result.route_unreadable;
+            if (!resolution_failed)
+                intended_count = result.intended_count;
+            // #2673: a partial device list with nobody on it is a failed read.
+            if (result.membership_partial && result.sent == 0 && !result.intended_count)
+                resolution_failed = true;
         } else if (arm == yuzu::server::DispatchArm::Scope) {
             // Scope expression dispatch.
             //
@@ -849,6 +937,15 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
                 unknown_plugin_count = result.unknown_plugin_count;
                 kill_switched_os_count = result.kill_switched_os_count;
                 route_unreadable = result.route_unreadable;
+                if (!resolution_failed)
+                    intended_count = result.intended_count;
+                // #2673: a partial device list with nobody on it is a failed read.
+                if (result.membership_partial && result.sent == 0 && !result.intended_count)
+                    resolution_failed = true;
+            } else {
+                resolution_failed =
+                    ladder.abort_reason == yuzu::server::ScopeAbortReason::DbDegraded ||
+                    ladder.abort_reason == yuzu::server::ScopeAbortReason::PresenceDegraded;
             }
             // else: the ladder already audited the abort (db_degraded /
             // owner_check_failed / principal_unresolved / presence_degraded /
@@ -869,6 +966,11 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             unknown_plugin_count = result.unknown_plugin_count;
             kill_switched_os_count = result.kill_switched_os_count;
             route_unreadable = result.route_unreadable;
+            if (!resolution_failed)
+                intended_count = result.intended_count;
+            // #2673: a partial device list with nobody on it is a failed read.
+            if (result.membership_partial && result.sent == 0 && !result.intended_count)
+                resolution_failed = true;
         } else if (arm == yuzu::server::DispatchArm::Broadcast) {
             // Explicitly asked for the fleet by its published name — #1788
             // still narrows delivery to the operator's visible set; the
@@ -881,6 +983,11 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             unknown_plugin_count = result.unknown_plugin_count;
             kill_switched_os_count = result.kill_switched_os_count;
             route_unreadable = result.route_unreadable;
+            if (!resolution_failed)
+                intended_count = result.intended_count;
+            // #2673: a partial device list with nobody on it is a failed read.
+            if (result.membership_partial && result.sent == 0 && !result.intended_count)
+                resolution_failed = true;
         } else {
             // Broadcast ONLY when the caller named no target at all (#2500).
             // The shape check above already refuses a supplied-but-empty
@@ -950,6 +1057,11 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             unknown_plugin_count = result.unknown_plugin_count;
             kill_switched_os_count = result.kill_switched_os_count;
             route_unreadable = result.route_unreadable;
+            if (!resolution_failed)
+                intended_count = result.intended_count;
+            // #2673: a partial device list with nobody on it is a failed read.
+            if (result.membership_partial && result.sent == 0 && !result.intended_count)
+                resolution_failed = true;
         }
 
         // #881: emitted BEFORE the sent==0 -> 503 branch below, so a
@@ -984,6 +1096,16 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
                                                     caller.principal_role, command_id, plugin,
                                                     kill_switched_os_count);
         });
+        // ADR-3011 D4: a secret the send path refused (a gateway-routed or unbound target) is
+        // counted and logged where it is refused; this is the audit row the repo requires of a
+        // denied operation, ONE aggregate per dispatch, only when something was refused.
+        if (classified->secret_refusals() > 0) {
+            guarded(command_id, "audit_secret_route_refused", deps.metrics, [&] {
+                deps.audit_secret_route_refused_fn("command", caller.principal,
+                                                   caller.principal_role, command_id, plugin,
+                                                   classified->secret_refusals());
+            });
+        }
 
         // Forward commands queued for gateway agents
         guarded(command_id, "forward_gateway_pending", deps.metrics,
@@ -1000,7 +1122,11 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             // shape — a silent deny-all reported as an empty fleet —
             // as a gate violation.
             res.status = 503;
-            if (containment_gate.fail_closed) {
+            if (resolution_failed) {
+                res.set_content(
+                    R"({"error":{"code":503,"message":"the target list could not be read, so nobody was resolved","reason":"target_resolution_failed","retry_after_ms":5000},"meta":{"api_version":"v1"}})",
+                    "application/json");
+            } else if (containment_gate.fail_closed) {
                 res.set_content(
                     R"({"error":{"code":503,"message":"containment state is unreadable — dispatch is failing closed and reaching no agent; check the quarantine store","reason":"containment_unreadable","retry_after_ms":5000},"meta":{"api_version":"v1"}})",
                     "application/json");
@@ -1030,6 +1156,12 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
                 // switch is OFF -- withheld, not an empty fleet.
                 res.set_content(
                     R"({"error":{"code":503,"message":"every target runs an OS for which this plugin action is switched off — dispatch was withheld, not attempted","reason":"kill_switched_os","retry_after_ms":null},"meta":{"api_version":"v1"}})",
+                    "application/json");
+            } else if (intended_count && *intended_count == 0) {
+                // #2673/#2650: an empty target is the caller's request, not an outage.
+                res.status = 422;
+                res.set_content(
+                    R"({"error":{"code":422,"message":"no targets: nothing you can dispatch to matched this request. Scope and broadcast targeting consider only connected agents.","reason":"no_targets","retry_after_ms":null},"meta":{"api_version":"v1"}})",
                     "application/json");
             } else {
                 res.set_content(

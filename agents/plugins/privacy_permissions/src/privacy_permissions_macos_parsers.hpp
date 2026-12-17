@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include <macos_user_home_entry.hpp> // yuzu::shared::is_user_home_entry (agents/shared)
 #include <network_fstype.hpp> // yuzu::shared::is_network_fstype (agents/shared)
 
 #include "privacy_permissions_parsers.hpp"
@@ -144,52 +145,18 @@ inline constexpr std::int64_t kMaxDbBytes = 4LL << 20;
 inline constexpr std::chrono::milliseconds kRunBudget{10'000};
 inline constexpr std::chrono::milliseconds kSourceBudget{500};
 
-/// One mounted filesystem, from a single non-blocking mount-table snapshot taken at the start of
-/// the run (getmntinfo_r_np(MNT_NOWAIT): the kernel's cached table into a caller-owned array,
-/// never a call into a wedged server).
-struct MountEntry {
-    std::string mount_point;
-    std::string fstype;
-};
-
-/// The shared deny-list plus the macOS client names it lacks: `webdav`, `afpfs` and the macFUSE
-/// FUSE-over-anything family (`macfuse`, `osxfuse`) -- a user-run FUSE daemon serving a home can
-/// hang exactly like a dead server.
-[[nodiscard]] inline bool is_network_mount_fstype(std::string_view fstype) noexcept {
-    return yuzu::shared::is_network_fstype(fstype) || fstype == "webdav" || fstype == "afpfs" ||
-           fstype == "macfuse" || fstype == "osxfuse";
-}
-
-/// A mount under the firmlinked read-write volume that the system creates itself (autofs's `/home`)
-/// is listed with this prefix (`/System/Volumes/Data/home`); a mount a user makes is listed under
-/// the path it was made at. Both spellings are matched.
-inline constexpr std::string_view kDataVolume = "/System/Volumes/Data";
-
-/// True when `path`, or any directory on the way to it, is a network-backed mount point: an
-/// lstat/open/read under one pins a worker of the agent's shared command pool until the server
-/// answers, and no deadline here can interrupt it. Segment-boundary match (`/Users/al` is not under
-/// `/Users/alice`); `/` is every path's ancestor. A stacked filesystem reports its own local type
-/// and is not seen -- the disclosed limit shared with runtimes and filesystem_posture.
-[[nodiscard]] inline bool path_under_network_mount(std::string_view path,
-                                                   std::span<const MountEntry> mounts) {
-    const auto covers = [&](std::string_view mp) {
-        return mp == "/" || path == mp ||
-               (path.size() > mp.size() && path.starts_with(mp) && path[mp.size()] == '/');
-    };
-    return std::any_of(mounts.begin(), mounts.end(), [&](const MountEntry& m) {
-        if (!is_network_mount_fstype(m.fstype)) return false;
-        const std::string_view mp = m.mount_point;
-        if (covers(mp)) return true;
-        return mp.size() > kDataVolume.size() && mp.starts_with(kDataVolume) &&
-               mp[kDataVolume.size()] == '/' && covers(mp.substr(kDataVolume.size()));
-    });
-}
+/// The shared deny-list plus the macOS client names it lacks (webdav, afpfs, macfuse, osxfuse),
+/// defined in agents/shared/network_fstype.hpp and re-exported here so call sites keep the name.
+using yuzu::shared::is_network_mount_fstype;
 
 struct ReadBounds {
     std::chrono::steady_clock::time_point run_end = std::chrono::steady_clock::now() + kRunBudget;
     std::chrono::steady_clock::duration source_budget = kSourceBudget;
     std::size_t row_cap = kMaxRowsPerService;
-    std::vector<MountEntry> mounts; // empty = no mount-table guard (tests); production fills it
+    /// The network mount points of one non-blocking snapshot taken at the start of the run, each in both Data-volume
+    /// spellings (yuzu::shared::macos_network_mount_points); judged by yuzu::shared::under_network_mount. Empty = no
+    /// mount-table guard (tests); production fills it.
+    std::vector<std::string> mounts;
 };
 
 // Why a category's read stopped short: the token suffix after `<source>:<category>:`.
@@ -273,24 +240,12 @@ struct FileStamp {
 
 // ── /Users home enumeration ─────────────────────────────────────────────
 
-/// The autoruns collect_user_launchagents rule: a real home is uid 500 or above (below is a
-/// system account's directory).
-inline constexpr std::uint32_t kMinUserHomeUid = 500;
-
-/// A /Users entry name worth an fstatat at all: not empty, not a dotfile (`.`, `..`,
-/// `.localized`, ...).
-[[nodiscard]] constexpr bool home_name_eligible(std::string_view name) noexcept {
-    return !name.empty() && name.front() != '.';
-}
-
-/// Whether one /Users entry is a real per-user home: an eligible name, a directory as seen
-/// WITHOUT following a symlink (`is_directory` from an AT_SYMLINK_NOFOLLOW fstatat, so a
-/// symlink is never a home), owned by uid >= kMinUserHomeUid (`Shared` and system entries are
-/// skipped).
-[[nodiscard]] constexpr bool is_user_home_entry(std::string_view name, bool is_directory,
-                                                std::uint32_t uid) noexcept {
-    return home_name_eligible(name) && is_directory && uid >= kMinUserHomeUid;
-}
+/// The /Users home rule (kMinUserHomeUid, home_name_eligible, is_user_home_entry) lives in
+/// agents/shared/macos_user_home_entry.hpp, shared with pkg_inventory, and is re-exported here so
+/// call sites and tests keep their names.
+using yuzu::shared::home_name_eligible;
+using yuzu::shared::is_user_home_entry;
+using yuzu::shared::kMinUserHomeUid;
 
 /// A name that reaches a provenance token (comma-joined, logged) must not carry a delimiter or a
 /// control character: `|`, `\` and `,` fold to `/`, controls and the U+2028/2029 line separators to

@@ -95,7 +95,7 @@ const GROUPS = [
     ['firewall rules', 1],
     ['bitlocker state', 1],
     ['certificates list', 1],
-    ['quarantine status', 1],
+    ['firewall quarantine_status', 1],
   ]],
   ['Windows Updates', [
     ['windows_updates installed', 0],  // may be 0
@@ -148,10 +148,10 @@ const GROUPS = [
   ['Content Distribution', [
     ['content_dist list_staged', 0],
   ]],
-  ['TAR (Telemetry & Response)', [
-    ['tar status', 1],
-    ['tar query limit=5', 0],
-    ['tar export type=all limit=5', 0],
+  ['Echo (Telemetry & Response)', [
+    ['echo status', 1],
+    ['echo query limit=5', 0],
+    ['echo export type=all limit=5', 0],
   ]],
   ['Vulnerability Scanning', [
     ['vuln_scan summary', 1],
@@ -248,6 +248,8 @@ async function main() {
   await page.type('input[name="password"]', PASSWORD);
   await page.click('button[type="submit"]');
   await page.waitForNavigation({ waitUntil: 'networkidle2' });
+  // Sign-in now ends on the landing page (/home); the console is the Dashboard at /.
+  await page.goto(`${BASE_URL}/`, { waitUntil: 'networkidle2' });
   await sleep(2000);
   console.log('Login OK\n');
 

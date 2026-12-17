@@ -4,6 +4,7 @@
 #include "bundle_service.hpp" // BundleStepSpec, DispatchedStep, BundleAggregate
 #include "dispatch_caller.hpp" // PR1.9c: DispatchCaller — DispatchFn's caller param
 #include "dispatch_confined_arms.hpp" // #3424/#3511: ConfinedDispatchOutcome — DispatchFn's return type
+#include "response_tier_filter.hpp" // #4990: collate() takes the caller's tier filter
 
 #include <cstddef>
 #include <cstdint>
@@ -139,11 +140,19 @@ public:
     /// `derive_dispatch_caller`/`caller_fn` every other surface uses) before
     /// calling this method; they must pass them through rather than let this
     /// method drop them on the floor.
+    ///
+    /// #9162: `service_scoped` is the same kind of pass-through, for a caller that is a
+    /// SERVICE-SCOPED API token. The chokepoint's permission binders hold a step to the
+    /// ITServiceOwner ceiling when `DispatchCaller::service_scoped` is set (the chokepoint decides
+    /// the pair on the minter's grant and cannot see the token). The default is `false` only so
+    /// tests and a session-less caller need not spell it; BOTH production wrappers (REST and MCP
+    /// `execute_bundle`) pass the real value, and a new wrapper that omits it re-opens the gap.
     DispatchResult dispatch(const std::string& agent_id, const std::vector<BundleStepSpec>& steps,
                             const std::string& principal, const AuditSink& audit,
                             const yuzu::server::authz::VisibleSet& exec_visible = {},
                             bool principal_is_admin = false,
-                            ApprovalProvenance approval_provenance = ApprovalProvenance::None);
+                            ApprovalProvenance approval_provenance = ApprovalProvenance::None,
+                            bool service_scoped = false);
 
     /// Collate the bundle's responses. Returns `unexpected(kNotFoundOrDenied)`
     /// when the correlation id is unknown/expired OR not owned by `principal`
@@ -152,8 +161,16 @@ public:
     /// Returns `unexpected(kDegraded)` when the manifest was found and owned
     /// but the underlying ResponseStore read failed — the caller maps THIS to
     /// a retryable 503/kInternalError, distinct from the terminal 404 above.
+    ///
+    /// #4990: `tier` is the CALLER's Forensics-tier decision (`tier_filter_for(...)` on the
+    /// request), with no default, exactly like the other `ResponseStore` reads. Owning a bundle
+    /// (or holding the approval that let a Forensics step dispatch) does not imply reading its
+    /// Forensics output: a step whose rows the filter excludes collates as if it had no row.
+    /// A caller that cannot resolve the caller's visibility passes `refuse_unwired()` or
+    /// `exclude(set, authz::deny_all())`, never an unrestricted filter.
     [[nodiscard]] std::expected<BundleAggregate, CollateError>
-    collate(const std::string& correlation_id, const std::string& principal, bool is_admin);
+    collate(const std::string& correlation_id, const std::string& principal, bool is_admin,
+            const ResponseTierFilter& tier);
 
     /// Correlation-id prefix. `notify_exec_tracker` skips ids with this prefix
     /// (mirroring the `polchk-` guard) because a bundle is NOT a tracker

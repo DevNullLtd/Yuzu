@@ -18,9 +18,17 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <limits>
+#include <string>
+
 #include <yuzu/server/server.hpp>
 
 using namespace yuzu::server;
+
+namespace yuzu::server {
+extern const std::string kYuzuCss; // server/core/static/yuzu.css (build-time embed)
+} // namespace yuzu::server
 namespace sm = yuzu::server::settings_model;
 
 // ── sanitize_url_userinfo ────────────────────────────────────────────────
@@ -143,7 +151,7 @@ TEST_CASE("sanitize_url_userinfo over-strips when a '?' precedes the real userin
     CHECK(sm::sanitize_url_userinfo("clickhouse://admin:p?ss@host:9000/yuzu") == "clickhouse://");
 }
 
-// #4028 round 3 (adversarial-review hardening, /home/dgr/advrev-4028) --
+// #4028 round 3 (adversarial-review hardening, /home/<user>/advrev-4028) --
 // regression coverage for the two governance-ledger BLOCKING findings that
 // round 2 shipped with (governance.d/4028-settings-read-twins.BAbeot.jsonl:
 // g8b-sanitizer-scheme-boundary, g8b-sanitizer-query-at-ordering). Both were
@@ -208,7 +216,7 @@ TEST_CASE("sanitize_url_userinfo strips a query-string credential form entirely"
           "http://host:8123/");
 }
 
-// #4028 round-3 adversarial-review finding CDX-01 (/home/dgr/advrev-4028) —
+// #4028 round-3 adversarial-review finding CDX-01 (/home/<user>/advrev-4028) —
 // regression coverage for the digit-/symbol-leading pseudo-scheme bypass.
 // RFC 3986 §3.1 requires a scheme to start with ALPHA; a scan that instead
 // accepts DIGIT/'+'/'-'/'.' as the first byte wrongly treats a schemeless
@@ -399,6 +407,290 @@ TEST_CASE("build_data_retention_settings reflects Config verbatim", "[settings][
     CHECK(j.at("audit_retention_days").get<int>() == 365);
 }
 
+TEST_CASE("build_data_retention_settings carries Guardian events and the enforced block",
+          "[settings][settings_model][retention]") {
+    Config cfg;
+    cfg.response_retention_days = 400; // stored, not in force
+    cfg.audit_retention_days = 365;
+    cfg.guardian_event_retention_days = 30;
+
+    sm::RetentionEnforced e;
+    e.response_retention_days = 90;
+    e.audit_retention_days = 365;
+    // guardian left unset: store absent or not open
+
+    auto j = sm::build_data_retention_settings(cfg, e);
+
+    CHECK(j.at("response_retention_days").get<int>() == 400);
+    CHECK(j.at("guardian_event_retention_days").get<int>() == 30);
+    CHECK(j.at("enforced").at("response_retention_days").get<int>() == 90);
+    CHECK(j.at("enforced").at("audit_retention_days").get<int>() == 365);
+    CHECK(j.at("enforced").at("guardian_event_retention_days").is_null());
+
+    // Default argument: nothing verified -> every window null, never a number.
+    auto none = sm::build_data_retention_settings(cfg);
+    CHECK(none.at("enforced").at("audit_retention_days").is_null());
+}
+
+TEST_CASE("build_data_retention_settings publishes the Echo retention tiers",
+          "[settings][settings_model][retention][echo]") {
+    Config cfg;
+    auto j = sm::build_data_retention_settings(cfg);
+
+    REQUIRE(j.at("echo").is_object());
+    CHECK(j.at("echo").at("tick_seconds").get<int>() == 900);
+    const auto& tiers = j.at("echo").at("tiers");
+    REQUIRE(tiers.is_array());
+    for (const auto& t : tiers) {
+        CHECK(t.size() == 7);
+        REQUIRE(t.at("budget_dependent").is_boolean());
+        CHECK(t.at("budget_dependent").get<bool>() == (t.at("tier") == "hourly"));
+    }
+    CHECK(j.at("echo").at("db_budget_bytes").get<long long>() == 262144000);
+
+    const auto find = [&](const char* src, const char* tier) -> const nlohmann::json* {
+        for (const auto& t : tiers)
+            if (t.at("source") == src && t.at("tier") == tier)
+                return &t;
+        return nullptr;
+    };
+    const auto* hourly = find("process", "hourly");
+    REQUIRE(hourly);
+    CHECK(hourly->at("limit_kind") == "seconds");
+    CHECK(hourly->at("limit").get<long long>() == 7776000);
+    CHECK(hourly->at("bucket_seconds").get<long long>() == 3600);
+    CHECK(hourly->at("guaranteed_depth_seconds").get<long long>() ==
+          hourly->at("limit").get<long long>() - 3600);
+    CHECK(hourly->at("budget_dependent").get<bool>());
+    const auto* daily = find("process", "daily");
+    REQUIRE(daily);
+    CHECK(daily->at("guaranteed_depth_seconds").get<long long>() == 15465600);
+    CHECK(find("process", "live") == nullptr); // the raw tier is gone
+}
+
+TEST_CASE("build_data_retention_settings emits echo:null when no table is available",
+          "[settings][settings_model][retention][echo]") {
+    Config cfg;
+    auto j = sm::build_data_retention_settings(cfg, {}, nullptr);
+    REQUIRE(j.contains("echo"));
+    CHECK(j.at("echo").is_null());
+}
+
+namespace {
+bool has(const std::string& h, const std::string& n) {
+    return h.find(n) != std::string::npos;
+}
+std::size_t count_sub(const std::string& h, const std::string& n) {
+    std::size_t c = 0;
+    for (auto p = h.find(n); p != std::string::npos; p = h.find(n, p + n.size()))
+        ++c;
+    return c;
+}
+nlohmann::json tier(const char* src, const char* t, const char* kind, long long limit,
+                    nlohmann::json depth = nullptr) {
+    return {{"source", src}, {"tier", t}, {"limit_kind", kind},
+            {"limit", limit}, {"bucket_seconds", 0}, {"guaranteed_depth_seconds", depth}};
+}
+nlohmann::json retention_with_echo(nlohmann::json tiers, nlohmann::json tick = 900) {
+    Config cfg;
+    auto j = sm::build_data_retention_settings(cfg, {}, nullptr);
+    j["echo"] = {{"tiers", std::move(tiers)}};
+    if (!tick.is_null())
+        j["echo"]["tick_seconds"] = tick;
+    return j;
+}
+} // namespace
+
+TEST_CASE("render_retention_table appends the Echo tier table after the three windows",
+          "[settings][settings_model][retention][echo]") {
+    Config cfg;
+    auto with = sm::build_data_retention_settings(cfg);
+    auto without = with;
+    without.erase("echo");
+    const auto w = sm::render_retention_table(with);
+    const auto wo = sm::render_retention_table(without);
+    CHECK(w.compare(0, wo.size(), wo) == 0);
+    CHECK_FALSE(has(wo, "Echo capture sources"));
+    for (const char* n : {"<caption>Echo capture sources</caption>", "<th>Hourly</th>", "<th>Boot</th>",
+                          "<th>Look again after</th>", ">process<", "every 900 s", "never pruned",
+                          "not per-device"})
+        CHECK(has(w, n));
+    CHECK_FALSE(has(w, "<th>Exact</th>"));
+    const auto cap = w.find("<caption");
+    REQUIRE(cap != std::string::npos);
+    // The only pill the table draws is the budget-dependent one on a budget-dependent hourly
+    // cell; the retired exact/capped pills are gone.
+    auto table = w.substr(cap);
+    const std::string budget_pill = "<span class=\"pill info\">budget-dependent</span>";
+    for (auto at = table.find(budget_pill); at != std::string::npos; at = table.find(budget_pill))
+        table.erase(at, budget_pill.size());
+    CHECK_FALSE(has(table, "class=\"pill"));
+}
+
+TEST_CASE("render_retention_table with echo:null renders only the three windows",
+          "[settings][settings_model][retention][echo]") {
+    Config cfg;
+    auto j = sm::build_data_retention_settings(cfg, {}, nullptr);
+    auto absent = j;
+    absent.erase("echo");
+    const auto html = sm::render_retention_table(j);
+    CHECK(html == sm::render_retention_table(absent));
+    CHECK_FALSE(has(html, "echo-tiers"));
+    CHECK_FALSE(has(html, "<caption"));
+}
+
+TEST_CASE("echo_duration_text worked examples", "[settings][settings_model][retention][echo]") {
+    constexpr long long d = 86400;
+    CHECK(sm::echo_duration_text(3 * d) == "3 days");
+    CHECK(sm::echo_duration_text(42 * d) == "6 weeks");
+    CHECK(sm::echo_duration_text(300 * d) == "10 months");
+    CHECK(sm::echo_duration_text(420 * d) == "14 months");
+    CHECK(sm::echo_duration_text(d) == "1 day");
+    CHECK(sm::echo_duration_text(31 * d) == "31 days");
+    CHECK(sm::echo_duration_text(82800) == "23 hours");
+    CHECK(sm::echo_duration_text(3600) == "1 hour");
+    CHECK(sm::echo_duration_text(59) == "Under an hour");
+    CHECK(sm::echo_duration_text(60 * d) == "2 months");
+    CHECK(sm::echo_duration_text(14 * d) == "2 weeks");
+    CHECK(sm::echo_duration_text(13 * d) == "13 days");
+}
+
+TEST_CASE("Echo row counts group thousands including the most negative value",
+          "[settings][settings_model][retention][echo]") {
+    // Negating INT64_MIN as a signed value is undefined; the magnitude is formatted unsigned.
+    const auto html = sm::render_retention_table(retention_with_echo(nlohmann::json::array({
+        tier("A", "hourly", "rows", std::numeric_limits<long long>::min()),
+        tier("B", "hourly", "rows", 1234567),
+    })));
+    CHECK(has(html, "<td>-9,223,372,036,854,775,808 rows</td>"));
+    CHECK(has(html, "<td>1,234,567 rows</td>"));
+}
+
+TEST_CASE("Echo tier table escapes the source name", "[settings][settings_model][retention][echo]") {
+    const auto html = sm::render_retention_table(retention_with_echo(
+        nlohmann::json::array({tier("<img src=x onerror=alert(1)>&\"'", "hourly", "seconds", 86400, 82800)}),
+        nullptr));
+    CHECK(has(html, "&lt;img src=x onerror=alert(1)&gt;&amp;&quot;"));
+    CHECK_FALSE(has(html, "<img"));
+    CHECK_FALSE(has(html, "every "));
+}
+
+TEST_CASE("Echo tier table tolerates unknown and malformed tiers",
+          "[settings][settings_model][retention][echo]") {
+    auto tiers = nlohmann::json::array({
+        tier("X", "live", "rows", 10),
+        tier("Y", "weekly", "seconds", 86400),
+        tier("X", "daily", "bytes", 5),
+        {{"source", "Z"}, {"tier", "live"}, {"limit_kind", "rows"}},
+        {{"source", 7}, {"tier", "live"}, {"limit_kind", "rows"}, {"limit", 1}},
+        tier("Y", "boot", "rows", 1),
+    });
+    std::string html;
+    REQUIRE_NOTHROW(html = sm::render_retention_table(retention_with_echo(tiers)));
+    // header row + X + Y in the Echo table, after the three-row table's own four
+    const auto tbody = html.substr(html.find("<caption"));
+    CHECK(count_sub(tbody, "<tr>") == 3);
+    CHECK_FALSE(has(tbody, ">Z<"));
+    CHECK(has(tbody, "1 row<"));
+    CHECK(count_sub(tbody, "<td class=\"mono\">") == 2);
+}
+
+TEST_CASE("Echo look-again reads guaranteed depth not the limit",
+          "[settings][settings_model][retention][echo]") {
+    const auto html = sm::render_retention_table(retention_with_echo(nlohmann::json::array({
+        tier("A", "monthly", "seconds", 31536000, 28857600),
+        tier("B", "live", "rows", 100),
+        tier("C", "live", "rows", 100),
+        tier("C", "daily", "seconds", 2592000, 2592000),
+        // larger guaranteed depth listed first: the cell must be the max, not the last value
+        tier("D", "monthly", "seconds", 31536000, 28857600),
+        tier("D", "daily", "seconds", 2592000, 2592000),
+    })));
+    const auto t = html.substr(html.find("<caption"));
+    CHECK(has(t, "<td class=\"look\">11 months</td>"));
+    CHECK(has(t, "<td>12 months</td>"));
+    CHECK(count_sub(t, "No guarantee: budget-dependent") == 1);
+    CHECK(has(t, "<td class=\"look\">30 days</td>"));
+    const auto d = t.find(">D<");
+    REQUIRE(d != std::string::npos);
+    const auto row = t.substr(d, t.find("</tr>", d) - d);
+    CHECK(has(row, "<td class=\"look\">11 months</td>"));
+    CHECK_FALSE(has(row, "<td class=\"look\">30 days</td>"));
+}
+
+TEST_CASE("Echo hint copy renders the supplied tick and each fixed clause",
+          "[settings][settings_model][retention][echo]") {
+    const auto html = sm::render_retention_table(retention_with_echo(
+        nlohmann::json::array({tier("A", "hourly", "seconds", 86400, 82800)}), 123));
+    const auto t = html.substr(html.find("<caption"));
+    CHECK(has(t, "pruned every 123 s"));
+    CHECK_FALSE(has(t, "every 900 s"));
+    for (const char* n : {"agent's clock", "deepest guaranteed tier", "not a deeper tier", "never pruned",
+                          "not per-device", "48 hours", "5 days for per-process performance",
+                          "kept for the time shown in the Daily column"})
+        CHECK(has(t, n));
+    // The Daily limit differs per source in the payload, so no fixed number of days is promised.
+    CHECK_FALSE(has(t, "kept 180 days"));
+}
+
+TEST_CASE("Echo tier css block is tokens only", "[settings][settings_model][retention][echo][css]") {
+    const std::string& css = kYuzuCss;
+    const std::string marker = "/* -- Settings > Data: Echo retention tiers";
+    const auto start = css.find(marker);
+    REQUIRE(start != std::string::npos);
+    CHECK(count_sub(css, marker) == 1);
+    const auto end = css.find("/* -- ", start + marker.size());
+    const std::string block = css.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    for (const char* banned : {"#", "gradient", "url(", "@import"})
+        CHECK_FALSE(has(block.substr(block.find('\n')), banned));
+    CHECK(has(block, ".echo-tiers caption"));
+    CHECK(has(block, "var(--ink)"));
+}
+
+TEST_CASE("render_retention_table: days, no expiry, unknown, and stored-not-in-force",
+          "[settings][settings_model][retention]") {
+    Config cfg;
+    cfg.response_retention_days = 400;
+    cfg.audit_retention_days = 0;
+    cfg.guardian_event_retention_days = 1;
+
+    sm::RetentionEnforced e;
+    e.response_retention_days = 90; // differs from the stored 400
+    e.audit_retention_days = 0;     // never expires
+    // guardian unknown
+
+    const auto html = sm::render_retention_table(sm::build_data_retention_settings(cfg, e));
+
+    CHECK(html.find("Instruction responses") != std::string::npos);
+    CHECK(html.find("90 days") != std::string::npos);
+    CHECK(html.find("Stored value 400 days is not in force") != std::string::npos);
+    CHECK(html.find("Restarting does not apply it.") != std::string::npos);
+    CHECK(html.find("Set the startup option to 400 and restart, or set the stored value back to 90.") !=
+          std::string::npos);
+    CHECK(html.find("No expiry") != std::string::npos);
+    CHECK(html.find("Unknown") != std::string::npos);
+    // An unknown window is never printed as a number.
+    CHECK(html.find(">0 days") == std::string::npos);
+    CHECK(html.find("--guardian-event-retention-days") != std::string::npos);
+    CHECK(html.find("25,000 per cleanup pass") != std::string::npos);
+}
+
+TEST_CASE("render_retention_table: a matching stored value adds no warning and 1 is singular",
+          "[settings][settings_model][retention]") {
+    Config cfg;
+    cfg.response_retention_days = 1;
+    cfg.audit_retention_days = 365;
+    cfg.guardian_event_retention_days = 30;
+    sm::RetentionEnforced e{1, 365, 30};
+
+    const auto html = sm::render_retention_table(sm::build_data_retention_settings(cfg, e));
+
+    CHECK(html.find("1 day<") != std::string::npos);
+    CHECK(html.find("365 days") != std::string::npos);
+    CHECK(html.find("not in force") == std::string::npos);
+    CHECK(html.find("Unknown") == std::string::npos);
+}
+
 TEST_CASE("build_server_config_settings reflects Config verbatim", "[settings][settings_model]") {
     Config cfg;
     cfg.listen_address = "0.0.0.0:50051";
@@ -407,8 +699,10 @@ TEST_CASE("build_server_config_settings reflects Config verbatim", "[settings][s
     cfg.web_port = 8080;
     cfg.max_agents = 12345;
     cfg.rate_limit = 100;
+    cfg.session_timeout = std::chrono::seconds(45);
+    cfg.session_inactivity_secs = 900;
 
-    auto j = sm::build_server_config_settings(cfg);
+    auto j = sm::build_server_config_settings(cfg, 28800);
 
     CHECK(j.at("agent_grpc_address").get<std::string>() == "0.0.0.0:50051");
     CHECK(j.at("management_grpc_address").get<std::string>() == "0.0.0.0:50052");
@@ -416,6 +710,11 @@ TEST_CASE("build_server_config_settings reflects Config verbatim", "[settings][s
     CHECK(j.at("web_port").get<int>() == 8080);
     CHECK(j.at("max_agents").get<std::int64_t>() == 12345);
     CHECK(j.at("rate_limit_per_ip").get<int>() == 100);
+    // The agent heartbeat window keeps its frozen key; the sign-in limits are separate fields.
+    CHECK(j.at("session_timeout_seconds").get<std::int64_t>() == 45);
+    CHECK(j.at("session_inactivity_seconds").get<std::int64_t>() == 900);
+    // A caller input, not a Config field (the builder has no auth dependency).
+    CHECK(j.at("session_absolute_lifetime_seconds").get<std::int64_t>() == 28800);
 }
 
 // ── build_plugin_signing_settings ─────────────────────────────────────────
@@ -477,4 +776,62 @@ TEST_CASE("build_plugin_signing_settings emits trust_bundle_pem only when explic
     auto j_with = sm::build_plugin_signing_settings(false, std::nullopt, "-----BEGIN...-----");
     REQUIRE(j_with.contains("trust_bundle_pem"));
     CHECK(j_with.at("trust_bundle_pem").get<std::string>() == "-----BEGIN...-----");
+}
+
+namespace {
+nlohmann::json echo_tier_fixture(bool with_budget, std::int64_t budget = 262144000) {
+    nlohmann::json echo = {
+        {"tick_seconds", 900},
+        {"tiers",
+         nlohmann::json::array(
+             {{{"source", "process"}, {"tier", "hourly"}, {"limit_kind", "seconds"},
+               {"limit", 172800}, {"budget_dependent", true}},
+              {{"source", "process"}, {"tier", "daily"}, {"limit_kind", "seconds"},
+               {"limit", 15552000}, {"guaranteed_depth_seconds", 15552000}},
+              {{"source", "arp"}, {"tier", "hourly"}, {"limit_kind", "seconds"},
+               {"limit", 172800}, {"budget_dependent", false}}})}};
+    if (with_budget)
+        echo["db_budget_bytes"] = budget;
+    return nlohmann::json{{"echo", echo}};
+}
+} // namespace
+
+TEST_CASE("render_retention_table Echo tiers: budget line and budget-dependent pill only with db_budget_bytes",
+          "[settings][settings_model][retention][echo]") {
+    const auto with = sm::render_retention_table(echo_tier_fixture(true));
+    CHECK(has(with, "Byte budget per device: 262,144,000 bytes (250 MiB); hourly history "
+                    "is kept while the device is within it"));
+    CHECK_FALSE(has(with, "250 MiB default"));
+    CHECK(has(with, "<td>2 days <span class=\"pill info\">budget-dependent</span></td>"));
+    // arp is not budget-dependent in the fixture: plain hourly cell
+    CHECK(has(with, "<td>2 days</td>"));
+    CHECK(has(with, "<span class=\"hint\">No guarantee: budget-dependent</span>"));
+    CHECK_FALSE(has(with, "Exact"));
+
+    const auto without = sm::render_retention_table(echo_tier_fixture(false));
+    CHECK_FALSE(has(without, "Byte budget per device"));
+    CHECK_FALSE(has(without, "Exact"));
+    CHECK(has(without, "<th>Source</th><th>Hourly</th><th>Daily</th><th>Monthly</th><th>Boot</th>"));
+}
+
+TEST_CASE("render_retention_table Echo tiers: the budget in MiB follows the payload and not a default",
+          "[settings][settings_model][retention][echo]") {
+    // 32 MiB exactly, then a value that rounds up and one that rounds down.
+    CHECK(has(sm::render_retention_table(echo_tier_fixture(true, 33554432)),
+              "33,554,432 bytes (32 MiB)"));
+    CHECK(has(sm::render_retention_table(echo_tier_fixture(true, 33554432 + 524288)),
+              "bytes (33 MiB)"));
+    CHECK(has(sm::render_retention_table(echo_tier_fixture(true, 33554432 + 524287)),
+              "bytes (32 MiB)"));
+    // The largest budget does not overflow the rounding.
+    CHECK(has(sm::render_retention_table(
+                  echo_tier_fixture(true, std::numeric_limits<std::int64_t>::max())),
+              "9,223,372,036,854,775,807 bytes (8,796,093,022,208 MiB)"));
+}
+
+TEST_CASE("render_retention_table Echo tiers: INT64_MIN budget does not overflow",
+          "[settings][settings_model][retention][echo]") {
+    const auto html = sm::render_retention_table(
+        echo_tier_fixture(true, std::numeric_limits<std::int64_t>::min()));
+    CHECK(has(html, "-9,223,372,036,854,775,808 bytes"));
 }

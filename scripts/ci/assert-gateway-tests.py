@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Fail a CI leg whose Meson configure did not register the gateway tests.
 
-meson.build builds the Erlang gateway and registers `gateway eunit` /
-`gateway ct` only when `find_program('rebar3', required: false)` succeeds.
-Otherwise it skips them silently and the leg stays green with no gateway
-built or tested: the macOS leg ran that way from the start (#4841), and a
-runner that loses Erlang would do the same.
+meson.build builds the Erlang gateway and registers the `gateway eunit
+shard <X>` tests and `gateway ct` only when rebar3 is found AND an Erlang/OTP passing the pin
+(scripts/erlang_toolchain.py, 28.4 or any later 28.x) is resolved. Otherwise
+it skips them and the leg stays green with no gateway built or tested: the
+macOS leg ran that way from the start (#4841), and a runner that loses Erlang
+- or moves to an OTP outside the pin - would do the same.
 
 This check runs right after `meson setup` and reads the test list Meson just
 wrote (`<builddir>/meson-info/intro-tests.json`). It deliberately does NOT
@@ -16,13 +17,17 @@ meson.options predates it ("Unknown options"). The option stays available for
 local fresh setups. Pinned by tests/test_gateway_test_summary.py.
 
 Usage: assert-gateway-tests.py BUILDDIR
-Exit: 0 both tests registered; 1 missing (a ::error:: line is printed); 2 usage.
+Exit: 0 every test registered; 1 missing (a ::error:: line is printed); 2 usage.
 """
 import json
 import os
 import sys
 
-REQUIRED = ("gateway eunit", "gateway ct")
+# The eunit shard names track root meson.build's `_gw_eunit_shards`; adding a
+# shard there means adding its name here (tests/test_gateway_eunit_shards.py
+# fails until the two agree).
+REQUIRED = ("gateway eunit shard A", "gateway eunit shard B", "gateway eunit shard C",
+            "gateway ct")
 
 
 def missing_tests(intro_tests):
@@ -45,9 +50,11 @@ def main(argv):
     missing = missing_tests(tests)
     if missing:
         print("::error::Meson did not register " + ", ".join(repr(n) for n in missing)
-              + " -- rebar3 (Erlang/OTP 28) was not found at configure time, so the "
-              "gateway would be silently skipped on this leg (#4841). Provision "
-              "Erlang on this runner (CI: see this leg's Erlang install step in ci.yml).")
+              + " -- at configure time either rebar3 was not found or no Erlang/OTP "
+              "passed the pin (28.4 or any later 28.x), so the gateway would be skipped "
+              "on this leg (#4841). The configure log's 'Erlang gateway: SKIPPED' "
+              "warning lists every install inspected. Provision a matching Erlang on "
+              "this runner (CI: see this leg's Erlang install step in ci.yml).")
         return 1
     print(f"assert-gateway-tests: {', '.join(REQUIRED)} registered.")
     return 0

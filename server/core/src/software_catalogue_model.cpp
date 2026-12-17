@@ -3,13 +3,13 @@
 #include "data_export.hpp"
 #include "device_api.hpp"
 #include "list_keyset.hpp"
+#include "model_param_helpers.hpp" // shared param/cursor helpers (one copy, both models)
 #include "software_catalog_rules.hpp"
 #include "utf8_sanitize.hpp"
 
 #include <yuzu/log_token.hpp>
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <expected>
@@ -26,154 +26,27 @@ namespace sc = software_catalog;
 
 namespace {
 
-constexpr char kSep = '\x1f';
-
-// True for text Postgres can bind: strict UTF-8 and no NUL. Anything else would surface as a
-// store error (SQLSTATE 22021) and be reported as a retryable 503 instead of a caller 400.
-bool valid_text(std::string_view v) {
-    return v.find('\0') == std::string_view::npos && ::yuzu::server::sanitize_utf8_strict(v) == v;
-}
+// The parameter and cursor-payload helpers are shared with crypto_library_model.cpp.
+using model_detail::find_param;
+using model_detail::fnv1a_hex16;
+using model_detail::is_lower_hex16;
+using model_detail::kSep;
+using model_detail::length_prefixed;
+using model_detail::parse_i64;
+using model_detail::parse_nonneg;
+using model_detail::read_length_prefixed;
+using model_detail::valid_text;
 
 // ── Parameter helpers ────────────────────────────────────────────────────────
 
-// Value of `key`, or nullptr when absent. A repeated key sets `err` (and yields nullptr).
-const std::string* find_param(const Params& p, const std::string& key,
-                              std::optional<std::string>& err) {
-    const auto [lo, hi] = p.equal_range(key);
-    if (lo == hi)
-        return nullptr;
-    if (std::next(lo) != hi) {
-        err = "repeated query parameter " + key;
-        return nullptr;
-    }
-    return &lo->second;
-}
-
-// The raw route's legacy rule: a repeated key keeps the FIRST value. lower_bound is the first equal
-// element (multimap::find may return any of them).
-const std::string* first_param(const Params& p, const std::string& key) {
-    const auto it = p.lower_bound(key);
-    return it != p.end() && it->first == key ? &it->second : nullptr;
-}
-
-using Fields = std::initializer_list<const std::string*>;
-
-// The shared hygiene block of the three parsers: strict UTF-8 / no NUL over every text field, the
-// short-field bound, then the name-length bound. nullopt = clean; else the 400 message.
-std::optional<std::string> text_error(Fields text, Fields short_fields, Fields long_fields = {}) {
-    for (const std::string* f : text)
-        if (!valid_text(*f))
-            return "invalid parameter encoding";
-    for (const std::string* f : short_fields)
-        if (f->size() > kSourceMaxBytes)
-            return "parameter too long";
-    for (const std::string* f : long_fields)
-        if (f->size() > kNameMaxBytes)
-            return "parameter too long";
-    return std::nullopt;
-}
-
-// Length-prefixed so no byte content (incl. the separator) can shift a field boundary.
-std::string length_prefixed(Fields fields) {
-    std::string s;
-    for (const std::string* f : fields) {
-        s += std::to_string(f->size());
-        s += ':';
-        s += *f;
-        s += kSep;
-    }
-    return s;
-}
-
-// Full-consume signed decimal; nullopt on any defect (empty, sign-only, trailing bytes, range).
-std::optional<std::int64_t> parse_i64(std::string_view s) {
-    std::int64_t v = 0;
-    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (ec != std::errc{} || ptr != s.data() + s.size())
-        return std::nullopt;
-    return v;
-}
-
-// Shared by the two parsers: reads `limit` (empty == absent) into [1, max].
-std::expected<std::int64_t, std::string> read_limit(const std::string& v, std::int64_t def,
-                                                    std::int64_t max) {
-    if (v.empty())
-        return def;
-    const auto n = parse_i64(v);
-    if (!n)
-        return std::unexpected("invalid limit (expected integer)");
-    return std::clamp<std::int64_t>(*n, 1, max);
-}
+using model_detail::first_param;
+using model_detail::split;
 
 // ── base64url (RFC 4648 §5, no padding) ──────────────────────────────────────
 
 // The strict codec is shared with every other cursor in the server (list_keyset.hpp).
 using ::yuzu::server::keyset::b64url_decode;
 using ::yuzu::server::keyset::b64url_encode;
-
-// ── Fingerprints and tokens ──────────────────────────────────────────────────
-
-std::string fnv1a_hex16(std::string_view s) {
-    std::uint64_t h = 1469598103934665603ULL;
-    for (const char c : s) {
-        h ^= static_cast<std::uint8_t>(c);
-        h *= 1099511628211ULL;
-    }
-    return std::format("{:016x}", h);
-}
-
-bool is_lower_hex16(std::string_view s) {
-    return s.size() == 16 && std::ranges::all_of(s, [](char c) {
-               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-           });
-}
-
-std::vector<std::string_view> split(std::string_view s, char d) {
-    std::vector<std::string_view> out;
-    std::size_t start = 0;
-    for (;;) {
-        const auto pos = s.find(d, start);
-        if (pos == std::string_view::npos) {
-            out.push_back(s.substr(start));
-            return out;
-        }
-        out.push_back(s.substr(start, pos - start));
-        start = pos + 1;
-    }
-}
-
-std::optional<std::int64_t> parse_nonneg(std::string_view s) {
-    if (s.empty() || !std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; }))
-        return std::nullopt;
-    return parse_i64(s);
-}
-
-// Inverse of length_prefixed(): exactly `n` `<len>:<bytes>` + kSep fields, nothing before or
-// after. The length is a full-consume decimal and is checked against what remains before any
-// span is taken, so no field content (the separator included) can move a boundary.
-std::optional<std::vector<std::string_view>> read_length_prefixed(std::string_view in,
-                                                                  std::size_t n) {
-    std::vector<std::string_view> out;
-    std::size_t pos = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        const auto colon = in.find(':', pos);
-        if (colon == std::string_view::npos)
-            return std::nullopt;
-        const auto len = parse_nonneg(in.substr(pos, colon - pos));
-        const std::size_t remaining = in.size() - (colon + 1);
-        // the field plus its trailing separator must fit
-        if (!len || static_cast<std::uint64_t>(*len) >= remaining)
-            return std::nullopt;
-        const auto end = colon + 1 + static_cast<std::size_t>(*len);
-        if (in[end] != kSep)
-            return std::nullopt;
-        out.push_back(in.substr(colon + 1, static_cast<std::size_t>(*len)));
-        pos = end + 1;
-    }
-    if (pos != in.size())
-        return std::nullopt;
-    return out;
-}
 
 // ── JSON/CSV helpers ─────────────────────────────────────────────────────────
 
@@ -219,6 +92,31 @@ void tail(std::string& out, std::string_view key, const std::string& v) {
 }
 
 } // namespace
+
+// ── Parameter hygiene (shared with the SAM-17 list model) ────────────────────
+
+std::optional<std::string> text_error(Fields text, Fields short_fields, Fields long_fields) {
+    for (const std::string* f : text)
+        if (!valid_text(*f))
+            return "invalid parameter encoding";
+    for (const std::string* f : short_fields)
+        if (f->size() > kSourceMaxBytes)
+            return "parameter too long";
+    for (const std::string* f : long_fields)
+        if (f->size() > kNameMaxBytes)
+            return "parameter too long";
+    return std::nullopt;
+}
+
+std::expected<std::int64_t, std::string> read_limit(const std::string& v, std::int64_t def,
+                                                    std::int64_t max) {
+    if (v.empty())
+        return def;
+    const auto n = parse_i64(v);
+    if (!n)
+        return std::unexpected("invalid limit (expected integer)");
+    return std::clamp<std::int64_t>(*n, 1, max);
+}
 
 // ── Parsers ──────────────────────────────────────────────────────────────────
 
@@ -344,7 +242,6 @@ std::expected<DevicesRequest, std::string> parse_devices_params(const Params& p)
 }
 
 std::optional<std::string> strict_args_error(const nlohmann::json& args) {
-    constexpr std::string_view kKinds[] = {"package", "app", "pkg", "feat"};
     if (!args.is_object())
         return std::nullopt;
     struct StrKey {
@@ -362,8 +259,9 @@ std::optional<std::string> strict_args_error(const nlohmann::json& args) {
         if (args[k.key].get_ref<const std::string&>().size() > k.max)
             return std::string(k.key) + " is too long";
     }
-    if (args.contains("kind") &&
-        std::ranges::find(kKinds, args["kind"].get<std::string>()) == std::end(kKinds))
+    if (args.contains("kind") && std::ranges::none_of(sc::kSoftwareKinds, [&](const auto& k) {
+            return k.value == args["kind"].get<std::string>();
+        }))
         return "kind is not one of the published kinds";
     if (args.contains("ecosystem") &&
         std::ranges::none_of(sc::kEcosystemFamilies, [&](const auto& e) {
@@ -392,7 +290,8 @@ std::optional<std::string> strict_args_error(const nlohmann::json& args) {
 std::optional<std::string> installed_software_args_error(const nlohmann::json& args) {
     if (!args.is_object())
         return std::nullopt;
-    for (const char* key : {"agent_id", "name", "version", "cursor"})
+    for (const char* key : {"agent_id", "name", "version", "cursor", "q", "kind", "ecosystem",
+                            "source", "match", "version_min", "version_max", "status"})
         if (args.contains(key) && !args[key].is_string())
             return std::string(key) + " must be a JSON string";
     if (args.contains("limit")) {
@@ -447,12 +346,20 @@ std::string audit_target(const SoftwareFleetQuery& q) {
 
 // ── Cursors ──────────────────────────────────────────────────────────────────
 
+// The kScanLimit text below quotes both numbers.
+static_assert(kWideScopeMaxSkip == 100000 && kScopePushdownMaxIds == 10000,
+              "update the kScanLimit message when either bound changes");
+
 std::string_view cursor_error_message(CursorError e) {
     switch (e) {
     case CursorError::kMalformed:
         return "invalid cursor";
     case CursorError::kFilterMismatch:
         return "cursor was issued for a different filter set";
+    case CursorError::kScanLimit:
+        return "cursor refused: more than 100000 rows outside the caller's scope were passed since "
+               "the last row served; narrow the filter (name, version or agent_id) and restart "
+               "from the first page, or page with a scope of at most 10000 devices";
     case CursorError::kStale:
         break;
     }
@@ -467,10 +374,23 @@ std::string filter_fingerprint(const SoftwareCatalogQuery& q) {
 std::string devices_fingerprint(const SoftwareFleetQuery& q) {
     static const std::string kNoVersion;
     // A present-empty version (the exact empty-version bucket) is not an absent one.
-    return fnv1a_hex16(
+    std::string key =
         std::string(1, q.version ? '1' : '0') +
         length_prefixed({&q.agent_id, &q.name, q.version ? &*q.version : &kNoVersion, &q.q, &q.kind,
-                         &q.ecosystem, &q.source}));
+                         &q.ecosystem, &q.source});
+    // The SAM-17 filters join the key ONLY when set, so a default-filter request keeps the exact
+    // fingerprint it had before they existed (an in-flight cursor must not flip to a mismatch).
+    // The resolved `versions` set is deliberately NOT in it: it is derived from the request's
+    // version_min/version_max (bound by the list model) and is a live distinct-version read that
+    // changes as devices report.
+    if (q.match != NameMatch::kExact || !q.status.empty()) {
+        const std::string match = q.match == NameMatch::kExact    ? "exact"
+                                  : q.match == NameMatch::kPrefix ? "prefix"
+                                                                  : "contains";
+        key += '\x1e';
+        key += length_prefixed({&match, &q.status});
+    }
+    return fnv1a_hex16(key);
 }
 
 std::string encode_catalogue_cursor(const SoftwareCatalogRow& last, std::string_view fp,
@@ -535,6 +455,8 @@ std::expected<DevicesCursor, CursorError> decode_devices_cursor(std::string_view
         return std::unexpected(CursorError::kMalformed);
     if (parts[1] != fp)
         return std::unexpected(CursorError::kFilterMismatch);
+    if (*skip > kWideScopeMaxSkip)
+        return std::unexpected(CursorError::kScanLimit);
     return DevicesCursor{SoftwareCursor{std::string((*fields)[0]), std::string((*fields)[1]), *id},
                          *skip};
 }
@@ -676,6 +598,7 @@ nlohmann::json device_row_json(const SoftwareFleetRow& r) {
         {"distro_id", e.distro_id},
         {"distro_version", e.distro_version},
         {"source", e.source},
+        {"package_id", e.package_id},
     };
 }
 
@@ -710,7 +633,7 @@ std::string installs_csv(const std::vector<SoftwareFleetRow>& rows) {
         const auto& e = r.entry;
         append_row(out, {r.agent_id, e.name, e.version, e.publisher, e.install_date, e.kind,
                          e.ecosystem, e.epoch, e.release, e.arch, e.signature_status, e.distro_id,
-                         e.distro_version, e.source});
+                         e.distro_version, e.source, e.package_id});
     }
     return out;
 }
@@ -828,7 +751,7 @@ CatalogueReads catalogue_reads(SoftwareInventoryStore& store, const DeviceApi* d
                       [&store](std::int64_t cutoff) { return store.count_stale_agents(cutoff); }};
     if (device_api)
         io.connected = [device_api] {
-            return static_cast<std::int64_t>(device_api->list_devices().size());
+            return static_cast<std::int64_t>(device_api->connected_count());
         };
     return io;
 }
@@ -887,103 +810,11 @@ read_versions(const VersionsReads& io, const SoftwareVersionsQuery& q) {
     return std::move(*rows);
 }
 
-std::string denied_detail(const DevicesPage& page) {
-    if (page.devices_omitted > 0)
-        return "scope: filtered " + std::to_string(page.devices_omitted) +
-               " out-of-scope device(s) (management-group and/or service-tag axis)";
-    return page.target_denied ? "scope: agent_id outside the caller's scope" : std::string{};
-}
-
 std::expected<DevicesPage, std::optional<CursorError>>
 read_devices_page(const DevicesReader& read, const DevicesRequest& rq,
                   const authz::VisibleSet& scope) {
-    auto q = rq.query;
-    // The cursor is bound to the filter set (never to the scope: the scope only narrows what the
-    // same keyset position yields).
-    const std::string fp = devices_fingerprint(q);
-    DevicesCursor incoming; // the head: nothing served yet
-    if (!rq.cursor.empty()) {
-        auto cur = decode_devices_cursor(rq.cursor, fp);
-        if (!cur)
-            return std::unexpected(cur.error());
-        incoming = std::move(*cur);
-    }
-    const auto key_of = [](const SoftwareFleetRow& r) {
-        return SoftwareCursor{r.entry.name, r.agent_id, r.install_id};
-    };
-    // The head anchor is "from the start", whatever install_id the store hands out.
-    const auto& a = incoming.after;
-    if (!(a.name.empty() && a.agent_id.empty() && a.install_id == 0))
-        q.after = a;
-    DevicesPage out;
-    out.target_denied = !q.agent_id.empty() && !authz::in_scope(scope, q.agent_id);
-    // TOP leaves the query alone; engaged-empty is agent_ids = {} (the store returns empty without
-    // SQL); a bounded set is pushed into SQL; a wider one is post-filtered below.
-    const bool filter = scope && scope->size() > kScopePushdownMaxIds;
-    if (scope && !filter)
-        q.agent_ids.emplace(scope->begin(), scope->end());
-    if (!filter) {
-        // Every returned row is in scope, so the last one is a safe cursor. A skip is only ever
-        // minted by the wide path below; it has no meaning here and is ignored.
-        auto rows = read(q);
-        if (!rows)
-            return std::unexpected(std::nullopt);
-        out.hit_cap = !rows->empty() && rows->size() == static_cast<std::size_t>(q.limit);
-        if (out.hit_cap)
-            out.next_cursor = encode_devices_cursor({key_of(rows->back()), 0}, fp);
-        out.rows = std::move(*rows);
-        return out;
-    }
-
-    // Wide scope: post-filter, refilling the page with at most kWideScopeMaxReads bounded reads.
-    // The cursor must never carry a dropped row's key, so it is the last IN-SCOPE row served
-    // (the incoming anchor if there is none) plus the number of rows scanned after it, which the
-    // next request passes over in SQL. Each refill read continues after the last row SCANNED,
-    // kept in-process only.
-    const auto limit = static_cast<std::size_t>(q.limit);
-    q.skip = incoming.skip;
-    std::int64_t since_anchor = incoming.skip;
-    std::unordered_set<std::string> dropped;
-    bool more = false;
-    out.rows.reserve(limit);
-    for (int reads = 1;; ++reads) {
-        auto rows = read(q);
-        if (!rows)
-            return std::unexpected(std::nullopt);
-        const bool full = !rows->empty() && rows->size() == limit;
-        SoftwareCursor last_scanned;
-        if (full && reads < kWideScopeMaxReads)
-            last_scanned = key_of(rows->back());
-        std::size_t i = 0;
-        for (; i < rows->size() && out.rows.size() < limit; ++i) {
-            auto& r = (*rows)[i];
-            if (authz::in_scope(scope, r.agent_id)) {
-                out.rows.push_back(std::move(r));
-                since_anchor = 0;
-            } else {
-                dropped.insert(r.agent_id); // each DISTINCT device counts once
-                ++since_anchor;
-            }
-        }
-        if (out.rows.size() >= limit) { // page filled: rows may remain here or beyond
-            more = i < rows->size() || full;
-            break;
-        }
-        if (!full) // a short read is the end of the data
-            break;
-        if (reads >= kWideScopeMaxReads) { // bound reached: say there may be more
-            more = true;
-            break;
-        }
-        q.after = std::move(last_scanned);
-        q.skip = 0;
-    }
-    out.devices_omitted = static_cast<std::int64_t>(dropped.size());
-    out.hit_cap = more;
-    if (more)
-        out.next_cursor = encode_devices_cursor(
-            {out.rows.empty() ? incoming.after : key_of(out.rows.back()), since_anchor}, fp);
-    return out;
+    return read_scoped_page<DevicesOps>(read, rq.query, rq.cursor, devices_fingerprint(rq.query),
+                                        scope);
 }
 
 } // namespace yuzu::server::software_catalogue

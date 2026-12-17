@@ -8,11 +8,13 @@
 
 #include "hardware_routes.hpp"
 
+#include "mcp_jsonrpc.hpp"    // json_exceeds_depth, kMcpMaxJsonDepth
 #include "result_parsing.hpp" // columns_for_plugin, split_fields
 #include "web_utils.hpp"      // html_escape, agent_error_display
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -49,11 +51,11 @@ const char* class_label(DispatchClass c) {
 
 const char* class_css(DispatchClass c) {
     switch (c) {
-        case DispatchClass::ReadOnly: return "hw-badge ro";
-        case DispatchClass::Mutating: return "hw-badge mut";
-        case DispatchClass::Destructive: return "hw-badge dst";
+        case DispatchClass::ReadOnly: return "pill ok";
+        case DispatchClass::Mutating: return "pill warn";
+        case DispatchClass::Destructive: return "pill bad";
     }
-    return "hw-badge";
+    return "pill";
 }
 
 std::string field_html(const ActionFormField& f) {
@@ -61,20 +63,36 @@ std::string field_html(const ActionFormField& f) {
     std::string h = "<div class=\"hw-fld\"><label>" + esc(f.name) + esc(req) + "</label>";
     const std::string input_name = "p_" + f.name;
     if (f.kind == ActionFormField::Kind::Enum) {
-        h += "<select name=\"" + esc(input_name) + "\">";
-        if (!f.required) h += "<option value=\"\"></option>";
+        // hwRunAction refuses a blank choice on a required dropdown, unless "" is one of its
+        // values.
+        const bool refuse_blank =
+            f.required &&
+            std::find(f.enum_values.begin(), f.enum_values.end(), "") == f.enum_values.end();
+        h += "<select name=\"" + esc(input_name) + "\"" + (refuse_blank ? " data-required" : "") +
+             ">";
+        // A select with no blank choice submits its first value, so only a required field whose
+        // default is one of the values goes without one.
+        const bool blank = !f.required || std::find(f.enum_values.begin(), f.enum_values.end(),
+                                                    f.default_value) == f.enum_values.end();
+        if (blank)
+            h += "<option value=\"\"></option>";
         for (const auto& v : f.enum_values) {
+            if (blank && v.empty())
+                continue;
             const bool sel = v == f.default_value;
             h += "<option value=\"" + esc(v) + "\"" + (sel ? " selected" : "") + ">" + esc(v) +
                  "</option>";
         }
         h += "</select>";
     } else if (f.kind == ActionFormField::Kind::Boolean) {
-        h += "<select name=\"" + esc(input_name) + "\">"
+        h += "<select name=\"" + esc(input_name) + "\"" + (f.required ? " data-required" : "") +
+             ">"
              "<option value=\"\"></option>"
-             "<option value=\"true\"" + std::string(f.default_value == "true" ? " selected" : "") +
+             "<option value=\"true\"" +
+             std::string(f.default_value == "true" ? " selected" : "") +
              ">true</option>"
-             "<option value=\"false\"" + std::string(f.default_value == "false" ? " selected" : "") +
+             "<option value=\"false\"" +
+             std::string(f.default_value == "false" ? " selected" : "") +
              ">false</option></select>";
     } else {
         const char* type = f.sensitive ? "password"
@@ -83,7 +101,9 @@ std::string field_html(const ActionFormField& f) {
                           : "text";
         h += "<input type=\"" + std::string(type) + "\" name=\"" + esc(input_name) +
              "\" value=\"" + esc(f.default_value) + "\" placeholder=\"" + esc(f.description) +
-             "\" autocomplete=\"off\">";
+             "\" autocomplete=\"off\"" +
+             (f.kind == ActionFormField::Kind::Integer ? " data-integer" : "") +
+             (f.required ? " data-required" : "") + ">";
     }
     if (!f.description.empty())
         h += "<div class=\"hw-hint\">" + esc(f.description) + "</div>";
@@ -126,7 +146,8 @@ std::string syntax_block(const ActionFormSpec& form) {
 } // namespace
 
 std::string render_hardware_actions_lens(const std::string& agent_id, const std::string& hostname,
-                                         const std::vector<HwActionRow>& rows, HwActionsState state) {
+                                         const std::vector<HwActionRow>& rows, HwActionsState state,
+                                         bool definitions_refused) {
     std::string extra_css = R"css(<style>
   .hw-actctrl{margin:0 0 12px}
   details.hw-plugin{margin-bottom:12px;border:1px solid var(--line);border-radius:var(--rad-panel);background:var(--surface)}
@@ -135,10 +156,6 @@ std::string render_hardware_actions_lens(const std::string& agent_id, const std:
   .hw-act-hdr{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
   .hw-act-name{font-family:var(--mds-font-family-mono);font-size:12.5px;color:var(--ink)}
   .hw-act-desc{flex:1;color:var(--mut);font-size:13px}
-  .hw-badge{padding:1px 8px;border-radius:3px;font-size:12.5px;font-weight:500;white-space:nowrap}
-  .hw-badge.ro{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok)}
-  .hw-badge.mut,.hw-badge.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}
-  .hw-badge.dst{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad)}
   .hw-fld{margin:10px 0}
   .hw-fld label{display:block;margin-bottom:5px;color:var(--ink2);font-size:13px;font-weight:500}
   .hw-fld input,.hw-fld select,.hw-fld textarea{min-width:220px;height:var(--ctl);padding:0 10px;border:1px solid var(--line2);border-radius:var(--rad-ctl);background:var(--bg);color:var(--ink);font-size:14px}
@@ -150,11 +167,15 @@ std::string render_hardware_actions_lens(const std::string& agent_id, const std:
   .hw-result table{width:100%;border-collapse:collapse}
   .hw-result th,.hw-result td{padding:6px 10px;border-bottom:1px solid var(--line);font-size:12.5px;text-align:left}
   .hw-result th{background:var(--surface2);color:var(--mut);font-weight:500}
-  .hw-syntax{margin:8px 0;padding-left:10px;border-left:2px solid var(--line2);color:var(--mut);font-size:12.5px}
+  .hw-syntax{margin:8px 0;padding-left:10px;border-left:2px solid var(--line2);color:var(--mut);font-size:12.5px;overflow-x:auto}
   .hw-syntax table{margin-top:4px;border-collapse:collapse}
   .hw-syntax th,.hw-syntax td{padding:2px 12px 2px 0;border:0;text-align:left;vertical-align:top}
   .hw-syntax th{color:var(--mut);font-size:12px;font-weight:500}
   .hw-syntax code{color:var(--ink);font-family:var(--mds-font-family-mono)}
+  .hw-syntax td:nth-child(n+4),.hw-syntax>div{overflow-wrap:anywhere}
+  .hw-syntax td:nth-child(4){min-width:min(80px,9vw)}
+  .hw-syntax td:nth-child(5){min-width:min(200px,18vw)}
+  .hw-syntax td:nth-child(6){min-width:min(180px,20vw)}
   .hw-rtool{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:8px 0}
   .hw-rtool input[type=text]{height:28px;min-width:200px;padding:0 10px;border:1px solid var(--line2);border-radius:var(--rad-ctl);background:var(--bg);color:var(--ink);font-size:13px}
   .hw-rtool input.bad{border-color:var(--bad)}
@@ -178,6 +199,10 @@ std::string render_hardware_actions_lens(const std::string& agent_id, const std:
     std::string h = extra_css;
     h += "<div class=\"hw-actctrl\"><input class=\"hw-search\" placeholder=\"Filter actions&hellip;\" "
          "oninput=\"gpSearch(this)\" data-gpf=\"hwact\"></div>";
+    if (definitions_refused)
+        h += "<div class=\"hw-hint\">Parameter details from instruction definitions are not shown. "
+             "They need a fleet-wide <b>InstructionDefinition:Read</b> permission (a "
+             "management-group role does not count).</div>";
 
     std::string current_plugin;
     for (const auto& row : rows) {
@@ -195,12 +220,12 @@ std::string render_hardware_actions_lens(const std::string& agent_id, const std:
             h += "<span class=\"" + std::string(class_css(row.cap->dispatch_class)) + "\">" +
                  class_label(row.cap->dispatch_class) + "</span>";
             if (row.cap->mutability == Mutability::Irreversible)
-                h += "<span class=\"hw-badge warn\">Irreversible</span>";
+                h += "<span class=\"pill warn\">Irreversible</span>";
             if (row.cap->execute_gate != ExecuteGate::None &&
                 row.cap->execute_gate != ExecuteGate::Unspecified)
-                h += "<span class=\"hw-badge warn\">Approval-gated</span>";
+                h += "<span class=\"pill warn\">Approval-gated</span>";
         } else {
-            h += "<span class=\"hw-badge warn\">" +
+            h += "<span class=\"pill warn\">" +
                  std::string(row.ambiguous ? "Ambiguous" : "Unclassified") + "</span>";
         }
         h += "<span class=\"hw-act-desc\">" + esc(row.description) + "</span></div>";
@@ -268,7 +293,9 @@ std::string render_output_table_from_json_array(const nlohmann::json& arr) {
         for (const auto& k : keys) {
             std::string v;
             if (row.is_object() && row.contains(k) && !row.at(k).is_null())
-                v = row.at(k).is_string() ? row.at(k).get<std::string>() : row.at(k).dump();
+                v = row.at(k).is_string() ? row.at(k).get<std::string>()
+                                           : row.at(k).dump(-1, ' ', false,
+                                                            nlohmann::json::error_handler_t::replace);
             h += "<td>" + html_escape(v) + "</td>";
         }
         h += "</tr>";
@@ -280,14 +307,20 @@ std::string render_output_table_from_json_array(const nlohmann::json& arr) {
 std::string render_action_output(const std::string& plugin, const std::string& output) {
     if (output.empty())
         return "<div class=\"gp-mute\">(no output)</div>";
-    auto parsed = nlohmann::json::parse(output, nullptr, false);
+    // F7: `output` is agent-supplied. dump() recurses once per nesting level and a
+    // sub-1-MiB `[[[[...` overflows the stack, so deep input never reaches the
+    // parser; it falls through to the plain-text rendering below.
+    const bool too_deep = yuzu::server::mcp::json_exceeds_depth(
+        output, yuzu::server::mcp::kMcpMaxJsonDepth);
+    auto parsed = too_deep ? nlohmann::json(nlohmann::json::value_t::discarded)
+                           : nlohmann::json::parse(output, nullptr, false);
     if (!parsed.is_discarded()) {
         if (parsed.is_array()) {
             std::string tbl = render_output_table_from_json_array(parsed);
             if (!tbl.empty())
                 return tbl;
         }
-        return "<pre>" + html_escape(parsed.dump(2)) + "</pre>";
+        return "<pre>" + html_escape(parsed.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)) + "</pre>";
     }
     // Not JSON — try the pipe-delimited plugin-output convention.
     const auto& cols = columns_for_plugin(plugin);
@@ -374,7 +407,19 @@ std::string render_hardware_action_result(const std::string& plugin, const std::
                  "</div>";
             break;
         case HwActionResultView::Phase::TimedOut:
-            h += "<span class=\"gp-mute\">Timed out waiting for a response.</span>";
+            h += "<span class=\"gp-mute\">No result is shown for this command. The action may have "
+                 "run: check Executions before running it again.</span>";
+            break;
+        case HwActionResultView::Phase::NeedsForensicsRead:
+            // A permission notice, not a timeout: polling ends here and no reply is shown.
+            h += "<div class=\"gp-placeholder\" data-forensics-read-required=\"true\">"
+                 "Showing this result needs the <b>Forensics:Read</b> permission.</div>";
+            break;
+        case HwActionResultView::Phase::PermissionUnconfirmed:
+            h += "<div class=\"gp-placeholder\" data-permission-unconfirmed=\"true\">"
+                 "The permission check for this result could not be completed. Open the "
+                 "execution results to see it; running the action again starts a new "
+                 "collection.</div>";
             break;
     }
     h += "</div>";

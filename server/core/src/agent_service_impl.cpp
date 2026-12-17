@@ -1,5 +1,7 @@
 #include "agent_service_impl.hpp"
 
+#include "agent_reregistration_apply.hpp"
+
 #include "ota_signature_sidecar.hpp"
 
 #include "ota_audit_key.hpp"
@@ -18,7 +20,9 @@
 #include "analytics_event_store.hpp"
 #include "audit_store.hpp"
 #include "cidr_match.hpp"
+#include "dispatch_record_policy.hpp"
 #include "enrollment_token_rejection.hpp"
+#include "gateway_delivery_failure.hpp"
 #include "execution_tracker.hpp"
 #include "fleet_topology_store.hpp"
 #include "grpc_audit_signal.hpp"
@@ -39,11 +43,17 @@
 #include "software_licensing_store.hpp"
 #include "app_usage_ingestion.hpp"
 #include "app_usage_store.hpp"
+#include "certificate_inventory_ingestion.hpp"
+#include "certificate_inventory_store.hpp"
 #include "management_group_store.hpp"
 #include "notification_store.hpp"
 #include "offload_target_store.hpp"
 #include "peer_ip.hpp"
+#include "plugin_result_audit.hpp"
+#include "refusal_log_throttle.hpp"
 #include "response_store.hpp"
+#include "forensics_error_detail.hpp" // #4990: sanitize_forensics_error_detail
+#include "response_tier_filter.hpp"  // #4990: ForensicsPluginSet::contains
 #include "result_parsing.hpp"
 #include "tag_store.hpp"
 #include "update_registry.hpp"
@@ -53,10 +63,180 @@
 // compare_versions is declared in nvd_db.hpp
 #include "nvd_db.hpp"
 
+#include <yuzu/log_token.hpp>
+
 namespace yuzu::server::detail {
 
 // Bring html_escape into scope for the HTML rendering methods.
 using yuzu::server::html_escape;
+
+namespace {
+// The `__timing__|` intercept runs before the Forensics tier and the provenance label, and the
+// agent core emits the sentinel itself with a millisecond count. The stat bar is shared by every
+// dashboard session, so only a plain count (1 to 12 ASCII digits) is relayed; any other text a
+// frame puts after the sentinel is swallowed without being published (#4990).
+[[nodiscard]] bool is_timing_millis(std::string_view v) noexcept {
+    if (v.empty() || v.size() > 12)
+        return false;
+    return std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+} // namespace
+
+// The registry audit budget keys on a whole agent id (the budget treats keys that share its key
+// bound as one agent, plugin_result_audit.hpp).
+static_assert(kRegistryAuditBudgetKeyBytes >= auth::kMaxAgentIdLength,
+              "the registry audit budget must key on a whole agent id");
+// The unverified-frame registry keeps exact agent ids up to the enrolment bound (a longer one is
+// never stored and fails closed).
+static_assert(UnverifiedFrameRegistry::kMaxAgentIdBytes == auth::kMaxAgentIdLength,
+              "the unverified-frame registry must keep every enrolled agent id whole");
+
+// Persists the `registry.write` audit rows one stored output frame owes (see
+// plugin_result_audit.hpp for the binding: a minted registry command id AND an agent-stamped
+// mutating action, any of the kRegistryMutatingActions: the hook is action-generic). Called at every
+// site that stores an output-carrying frame, immediately before `notify_exec_tracker` so the row
+// exists before the execution advances (tests/
+// test_audit_action_stamp_wiring_lexical.py pins the four sites and their order). The agent flushes
+// plugin output in RUNNING frames and its terminal frame carries none, so the terminal sites are
+// defence in depth for an agent that returns output there.
+//
+// The PURE verdict runs first and the store is touched only when the frame owes rows or a flag, so
+// no other frame ever reaches it. process_gateway_response runs on the detached forwarder threads
+// of #3279, which outlive the gRPC drain and are never joined, so two things keep this reach safe.
+// The store is held weakly and locked here: a forwarder that locks it keeps the OBJECT alive for
+// exactly this call (set_registry_audit_store). The POOL it borrows is the other half: every
+// `store->log()` leases it and the strong reference spans up to kMaxRegistryAuditLinesPerFrame of
+// them, so a forwarder BETWEEN two rows would lease a pool that stop() is destroying. The hook
+// therefore runs inside a rundown gate (rundown_gate.hpp): it enters before it locks the store
+// (`in_flight` is declared first, so it dies last), checks the gate before every row, and
+// stop() closes the gate and waits for the hooks inside before it resets the store and the pool.
+// What stays #3279's is the detached thread itself, `this` and `metrics_`. Only the weak member is
+// read here (the lexical gate pins it): the raw `audit_store_` of the other sites is unwired
+// earlier in stop().
+//
+// Every row is charged to a per-agent budget (kRegistryAuditBudget*): a bound per frame is not a
+// bound on frames, and one enrolled agent looping 300-line frames would otherwise write
+// unbounded 365-day evidence. A refused row is counted, never queued; the first failure to persist
+// ends the frame. The hook must not throw into a stream handler or a detached thread: everything
+// below, the verdict and the store lock included, runs inside one try, and an exception is
+// reported as a failed write: logged, returned as false, and counted as `persist_failed` for the
+// rows already known to be owed. That is every row of the frame once the verdict is taken, so a
+// throw out of the gate entry or the store lock books them all; an exception out of the verdict
+// itself (an allocation failure) leaves none known, and only the error line says so. An
+// allocation failure while REPORTING one is not caught; no other code around the hook guards
+// that either.
+bool AgentServiceImpl::audit_registry_frame(const std::string& agent_id,
+                                            const pb::CommandResponse& resp,
+                                            const std::string& plugin) {
+    if (resp.output().empty() || resp.action().empty())
+        return true;
+    // Once the verdict is taken, every row the frame owes ends up written, refused by the budget
+    // (`refused`) or lost (the row at `done` and the rows after it), even when something throws.
+    std::size_t owed = 0;
+    std::size_t done = 0;
+    std::size_t refused = 0;
+    // The metric counts what the server sees go unrecorded; the log lines below are for a human.
+    // Rows for `suppressed` and `persist_failed`, frames for `unmintable_id` and `truncated`.
+    const auto dropped = [this](const char* reason, std::size_t n) {
+        metrics_.counter("yuzu_server_registry_audit_dropped_total", {{"reason", reason}})
+            .increment(static_cast<double>(n));
+    };
+    // Idempotent: a throw after a booking (the next statement may allocate) must not book the same
+    // rows again from a catch arm.
+    const auto book_rows = [&] {
+        if (refused != 0) {
+            dropped("suppressed", refused); // a refusal of the ROWS, never a failure of the write
+            refused = 0;
+        }
+        if (done != owed) {
+            dropped("persist_failed", owed - done);
+            owed = done;
+        }
+    };
+    try {
+        const auto frame = registry_audit_events_for_frame(
+            agent_id, resp.command_id(), plugin, resp.action(),
+            resp.output(), yuzu::server::now_epoch_seconds());
+        if (frame.events.empty() && !frame.truncated && !frame.unmintable_id)
+            return true;
+        owed = frame.events.size(); // known before anything below can throw (see the catch arms)
+        // Declared BEFORE `store`: locals die in reverse order, so the strong reference is
+        // released first and the count falls after it, on every exit including a throw.
+        const auto in_flight = registry_audit_gate_.try_enter();
+        if (!in_flight)
+            return true; // shutdown has closed the hook: silent, like a store its owner released
+        const auto store = registry_audit_store_.lock();
+        if (!store || !store->is_open())
+            return true; // no store (released at shutdown): silent, like the other audit sites
+        if (frame.unmintable_id) {
+            dropped("unmintable_id", 1);
+            spdlog::warn("[audit] registry.write frame ignored: command_id is not a server-minted "
+                         "shape (agent={}, {} bytes)",
+                         yuzu::log_id_token(agent_id), resp.command_id().size());
+        }
+        if (frame.truncated) {
+            dropped("truncated", 1);
+            // The id is a minted shape here, so it is safe to log.
+            spdlog::warn("[audit] registry.write frame exceeded the audit bounds (more than {} "
+                         "lines, or a line over {} bytes); the excess was not recorded "
+                         "(agent={}, command={})",
+                         kMaxRegistryAuditLinesPerFrame, kMaxRegistryAuditLineBytes,
+                         yuzu::log_id_token(agent_id), yuzu::log_id_token(resp.command_id()));
+        }
+        // Every row is charged, so the budget's window report counts refused ROWS exactly. Once an
+        // agent is over budget every later row of the window is refused too, and none is queued.
+        const std::string overflow = registry_audit_overflow_key(agent_id);
+        for (; done < owed; ++done) {
+            const auto admit = registry_audit_budget_->try_admit(agent_id, overflow);
+            if (admit.closed_window_suppressed != 0)
+                spdlog::warn("[audit] registry.write rows refused by the per-agent budget in the "
+                             "last window: {}",
+                             admit.closed_window_suppressed);
+            if (!admit.admitted) {
+                ++refused;
+                continue;
+            }
+            // Immediately before the only call that leases the pool. A row that passed this
+            // check may still start its lease after stop() closes the gate; that is safe because
+            // this call's entry is still counted and stop() waits for it before it resets the
+            // store and the pool. What the close does guarantee is that no row that has not yet
+            // passed this check starts a lease, so the drain is bounded by one row per hook
+            // inside the gate. The rows from this one on are lost, and counted as such. A row
+            // the budget refused above never gets here: it never leases, so the close changes
+            // nothing for it (it stays `suppressed`).
+            if (registry_audit_gate_.closed()) {
+                const std::size_t not_attempted = owed - done;
+                book_rows();
+                spdlog::warn("[audit] registry.write frame cut short by shutdown (agent={}, "
+                             "command={}); {} row(s) not recorded",
+                             yuzu::log_id_token(agent_id), yuzu::log_id_token(resp.command_id()),
+                             not_attempted);
+                return false;
+            }
+            if (!store->log(frame.events[done])) {
+                const std::size_t not_attempted = owed - done - 1;
+                book_rows();
+                spdlog::error("[audit] registry.write row failed to persist (agent={}, "
+                              "command={}); {} further row(s) of this frame not attempted",
+                              yuzu::log_id_token(agent_id), yuzu::log_id_token(resp.command_id()),
+                              not_attempted);
+                return false;
+            }
+        }
+        book_rows();
+        return true;
+    } catch (const std::exception& e) {
+        book_rows();
+        spdlog::error("[audit] registry.write hook threw: {} (agent={}, command={})", e.what(),
+                      yuzu::log_id_token(agent_id), yuzu::log_id_token(resp.command_id()));
+        return false;
+    } catch (...) {
+        book_rows();
+        spdlog::error("[audit] registry.write hook threw (agent={}, command={})",
+                      yuzu::log_id_token(agent_id), yuzu::log_id_token(resp.command_id()));
+        return false;
+    }
+}
 
 
 // -- Constructor --------------------------------------------------------------
@@ -73,6 +253,10 @@ AgentServiceImpl::AgentServiceImpl(AgentRegistry& registry, EventBus& bus,
     // bounded even when no operator config is applied and in every test that
     // constructs this service directly. set_ota_bound_config() replaces it.
     set_ota_bound_config(ota_cfg_);
+    registry_audit_budget_ = make_registry_audit_budget();
+    if (unverified_frames_.salt_fell_back())
+        spdlog::warn("[ingest] no random salt could be drawn for the unverified-frame record: its "
+                     "command-id digest runs unsalted in this process");
 }
 
 // -- Register -----------------------------------------------------------------
@@ -102,18 +286,39 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
     // a distinct metric name from token rejections so SRE alerts on
     // input-shape attacks don't bucket into credential-failure noise.
     if (info.agent_id().empty() || info.agent_id().size() > auth::kMaxAgentIdLength) {
-        spdlog::warn("Register rejected: agent_id length {} (max {}, empty disallowed)",
-                     info.agent_id().size(), auth::kMaxAgentIdLength);
+        // The id is neutralised and capped at 256 bytes by log_id_token, so an over-length id
+        // cannot inflate the line; `size` carries the real length.
+        spdlog::warn("Register rejected: agent_id length {} (max {}, empty disallowed) for agent {}",
+                     info.agent_id().size(), auth::kMaxAgentIdLength,
+                     ::yuzu::log_id_token(info.agent_id()));
         metrics_.counter("yuzu_register_invalid_agent_id_total", {{"reason", "length"}})
             .increment();
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                             "agent_id length exceeds 256 chars or empty");
     }
+    // Defence in depth: libpq text binds take agent_id as a NUL-terminated string, so an id
+    // containing a NUL byte is refused here as well, instead of relying on the AuthDB agent-id
+    // check alone. No legitimate agent produces one. Distinct `reason` label from the length
+    // check. The refusal line prints the id neutralised (client-supplied).
+    if (info.agent_id().find('\0') != std::string::npos) {
+        spdlog::warn("Register rejected: agent_id contains an embedded NUL for agent {}",
+                     ::yuzu::log_id_token(info.agent_id()));
+        metrics_.counter("yuzu_register_invalid_agent_id_total", {{"reason", "nul"}}).increment();
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            "agent_id contains an embedded NUL");
+    }
+    // The enrollment store only validates the id later (get_pending_status), so until then it is
+    // unvalidated and every log line below prints it neutralised.
+    const std::string safe_agent_id = ::yuzu::log_id_token(info.agent_id());
 
     // PR3: Register is bootstrap-exempt. A first-enrollment agent presents NO
     // client cert (it obtains one via this very call), so a no-cert Register is
     // permitted even when mTLS identity is required. But a PRESENTED cert (re-auth
     // after enrollment) MUST match the claimed agent_id and must not be revoked.
+    // WP01: set only when the presented certificate is a Yuzu-issued, CN-matching, unrevoked
+    // leaf for THIS agent id (the end of the block below, after every refusal). The re-registration
+    // gate treats nothing else as proof of the existing identity.
+    bool cert_proves_identity = false;
     if (require_client_identity_ && context) {
         const auto idents = extract_peer_identities(*context);
         if (!idents.empty()) {
@@ -130,23 +335,74 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                 !peer_cert_recognizer_ || peer_cert_recognizer_(peer_pem);
             if (treat_as_identity) {
                 if (!peer_identity_matches_agent_id(*context, info.agent_id())) {
-                    spdlog::warn("mTLS identity mismatch: claimed agent_id={}", info.agent_id());
+                    spdlog::warn("mTLS identity mismatch: claimed agent_id={}", safe_agent_id);
                     return grpc::Status(grpc::StatusCode::UNAUTHENTICATED,
                                         "agent_id must match client certificate identity (CN/SAN)");
                 }
                 if (revocation_checker_ && !peer_pem.empty() && revocation_checker_(peer_pem)) {
                     spdlog::warn("Register rejected: revoked client cert for agent {}",
-                                 info.agent_id());
+                                 safe_agent_id);
                     return grpc::Status(grpc::StatusCode::UNAUTHENTICATED,
                                         "client certificate is revoked");
                 }
+                // With a recognizer wired (our own CA is active) reaching here means the leaf
+                // chains to OUR CA, names this agent and is unrevoked. Without one this is the
+                // legacy operator-CA posture, which has no ca_issued leaf and so no gate (the
+                // hooks are only wired together with the recognizer).
+                cert_proves_identity = peer_cert_recognizer_ != nullptr;
             }
         }
     }
 
+    if (cert_proof_override_for_test_)
+        cert_proves_identity = cert_proof_override_for_test_(info.agent_id());
+
     // -- Tiered enrollment -------------------------------------------------------
 
     bool is_reauth = false; // Track whether this is a reconnection vs first enrollment
+
+    // The refusal of a NEW agent_id outside the charset, shared by the early gate below and
+    // by the row-creating writes (which re-check at creation, see the notes there).
+    const auto reject_new_agent_id_charset = [&]() {
+        spdlog::warn("Register rejected: agent_id has characters outside [A-Za-z0-9._:-] "
+                     "(or is only dots) for agent {}",
+                     safe_agent_id);
+        metrics_.counter("yuzu_register_invalid_agent_id_total", {{"reason", "charset"}})
+            .increment();
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            "agent_id may only contain letters, digits, '.', '_', ':' and '-'");
+    };
+
+    // WP01: an already-enrolled id whose live leaf is not proven re-enrols through the token
+    // block below, as a re-enrolment (single-use token required, older leaf superseded).
+    bool reenrol_via_token = false;
+    bool reenrolled_with_token = false; // the token block accepted a re-enrolment
+    // The refusal of an unusable re-enrolment token: a gRPC status, NEVER accepted=false (a
+    // permanent rejection to the agent), so the agent keeps retrying until it holds a good token.
+    const auto reenrol_token_refusal = [&](std::string_view reason) {
+        metrics_.counter("yuzu_register_reenrol_token_refused_total", {{"reason", std::string(reason)}})
+            .increment();
+        spdlog::warn("Register: re-enrolment token refused for agent {} ({})", safe_agent_id,
+                     reason);
+        return grpc::Status(grpc::StatusCode::UNAUTHENTICATED,
+                            std::string(yuzu::server::kReregistrationRefusalPublicMessage));
+    };
+
+    const auto run_reregistration_gate = [&]() {
+        return yuzu::server::apply_reregistration_gate(
+            reregistration_mode_, require_client_identity_ ? agent_identity_hooks_.get() : nullptr,
+            "direct", info.agent_id(), safe_agent_id,
+            yuzu::server::ReregistrationEvidence{
+                .cert_proves_identity = cert_proves_identity,
+                .token_presented = !request->enrollment_token().empty(),
+                .transport_can_prove = true},
+            &metrics_,
+            yuzu::server::make_reregistration_audit_sink(
+                audit_store_, "direct", info.agent_id(),
+                context ? extract_peer_ip(context->peer()) : std::string{}, nullptr,
+                [&] { signal_grpc_audit_failed(context); }, &metrics_),
+            context ? extract_peer_ip(context->peer()) : std::string{});
+    };
 
     // Fast path: agent already enrolled from a prior connection — skip enrollment
     {
@@ -157,14 +413,50 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
         // rejection to the agent, agent.cpp:1649-1657 — #3401).
         auto prior_result = auth_mgr_.get_pending_status(info.agent_id());
         if (!prior_result) {
-            spdlog::error("Register: enrollment status read failed for agent {}", info.agent_id());
+            if (prior_result.error() == StoreError::InvalidInput) {
+                // The enrollment store refused the id itself (a control byte other than NUL, or
+                // ','): caller input, not a store outage. Warn and count it like the door
+                // rejections above; the wire status is unchanged (INVALID_ARGUMENT).
+                spdlog::warn("Register rejected: agent_id refused by the enrollment store "
+                             "(control byte or ',') for agent {}",
+                             safe_agent_id);
+                metrics_.counter("yuzu_register_invalid_agent_id_total", {{"reason", "control"}})
+                    .increment();
+                return enrollment_store_status(prior_result.error());
+            }
+            spdlog::error("Register: enrollment status read failed for agent {}", safe_agent_id);
             return enrollment_store_status(prior_result.error());
         }
         const auto& prior = *prior_result;
         if (prior && *prior == auth::PendingStatus::approved) {
-            spdlog::info("Agent {} re-registering (already enrolled)", info.agent_id());
+            spdlog::info("Agent {} re-registering (already enrolled)", safe_agent_id);
             is_reauth = true;
-            goto enrolled;
+            // WP01: the approved row is not proof of WHO is calling. Decide it here, before
+            // registry_.register_agent (which would replace the live session and revoke device
+            // tokens), so a refused caller cannot displace the real agent. Plain-TLS and
+            // --no-tls listeners (no client identity required) have no proof to offer: inert.
+            const auto verdict = run_reregistration_gate();
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Refuse)
+                return *verdict.refusal;
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::TokenReenrol)
+                reenrol_via_token = true; // fall through to the token block
+            else
+                goto enrolled;
+        }
+        // WP01 / UP-2: the gate keys on the LEAF STATE, not on the pending row. An operator who
+        // deleted the enrollment row of an id that still holds a live leaf must not make that id
+        // enrol afresh (auto-approve or a token) and be issued a second live leaf without proof:
+        // an absent row runs the same decision, and so does a PENDING one (a leftover or
+        // attacker-provoked pending row, or one created while still in audit mode, must not let a
+        // token or auto-approve issue a second live leaf: a pending row with NO leaf is the
+        // normal first-enrolment path and falls through as NoLeafOnRecord, unchanged). The result only matters when it refuses or asks
+        // for a single-use token; a proven/no-leaf verdict continues the ordinary flow below.
+        if (!prior || *prior == auth::PendingStatus::pending) {
+            const auto verdict = run_reregistration_gate();
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Refuse)
+                return *verdict.refusal;
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::TokenReenrol)
+                reenrol_via_token = true;
         }
         // #1067: reject an admin-DENIED agent BEFORE consuming any enrollment
         // token. Previously the consume happened first and the admin-deny check
@@ -191,12 +483,22 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                          {{"source", "direct"}, {"event", "security"}})
                 .increment();
             spdlog::warn("Register rejected: agent {} is admin-denied (no token consumed)",
-                         info.agent_id());
+                         safe_agent_id);
             response->set_accepted(false);
             response->set_reject_reason("enrollment denied by administrator");
             response->set_enrollment_status("denied");
             return grpc::Status::OK;
         }
+        // A NEW agent_id (no enrollment row at all) must use the agent's own
+        // identifier charset (`auth::is_valid_new_agent_id`). Existing rows —
+        // pending, approved or denied — are untouched above/below, so an
+        // already-enrolled agent with an unusual id is never locked out.
+        // Checked before any token is consumed or any row is written. This is the fast path
+        // only: it rests on the single status read above, so each row-creating write below
+        // also passes enforce_new_id_charset and refuses to CREATE a row for such an id (a
+        // legacy row removed after this read would otherwise be re-created).
+        if (!prior && !auth::is_valid_new_agent_id(info.agent_id()))
+            return reject_new_agent_id_charset();
     }
 
     {
@@ -212,7 +514,7 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
             // shape, wrong/expired/race-lost".
             if (enrollment_token.size() > auth::kMaxEnrollmentTokenLength) {
                 spdlog::warn("Agent {} presented oversize enrollment token ({} chars > {})",
-                             info.agent_id(), enrollment_token.size(),
+                             safe_agent_id, enrollment_token.size(),
                              auth::kMaxEnrollmentTokenLength);
                 metrics_
                     .counter("yuzu_enrollment_token_rejected_total",
@@ -230,6 +532,8 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                                      {"token_length", enrollment_token.size()}};
                     analytics_store->emit(std::move(ae));
                 }
+                if (reenrol_via_token)
+                    return reenrol_token_refusal("invalid_input_length");
                 response->set_accepted(false);
                 response->set_reject_reason(
                     std::string(yuzu::server::kEnrollmentTokenRejectionPublicMessage));
@@ -259,14 +563,16 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                           yuzu::server::sanitize_enrollment_text(info.hostname()),
                           yuzu::server::sanitize_enrollment_text(info.platform().os()),
                           yuzu::server::sanitize_enrollment_text(info.platform().arch()),
-                          yuzu::server::sanitize_enrollment_text(info.agent_version()))
+                          yuzu::server::sanitize_enrollment_text(info.agent_version()),
+                          /*enforce_new_id_charset=*/true,
+                          /*require_single_use=*/reenrol_via_token)
                     : std::expected<auth::ConsumeEnrollResult, StoreError>{
                           auth::ConsumeEnrollResult{
                               .kind = auth::ConsumeEnrollResult::Kind::token_rejected,
                               .token_error = auth::EnrollmentTokenError::not_found,
                               .already_consumed_by = {}}};
             if (!consumed) {
-                spdlog::error("Register: enrollment consume failed for agent {}", info.agent_id());
+                spdlog::error("Register: enrollment consume failed for agent {}", safe_agent_id);
                 return enrollment_store_status(consumed.error());
             }
             if (consumed->kind == auth::ConsumeEnrollResult::Kind::admin_denied) {
@@ -280,12 +586,16 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                 response->set_enrollment_status("denied");
                 return grpc::Status::OK;
             }
+            if (consumed->kind == auth::ConsumeEnrollResult::Kind::charset_refused) {
+                // The store rolled the token use back and created no row.
+                return reject_new_agent_id_charset();
+            }
             if (consumed->kind == auth::ConsumeEnrollResult::Kind::token_rejected) {
                 auto err = consumed->token_error;
                 auto variant = yuzu::server::enrollment_rejection_variant_name(err);
                 auto metric_name = yuzu::server::enrollment_rejection_metric_name(err);
                 spdlog::warn("Agent {} enrollment-token consume rejected: variant={}",
-                             info.agent_id(), variant);
+                             safe_agent_id, variant);
                 // High-signal counter for race-lost; low-signal bucket for
                 // everything else. enrollment_rejection_metric_name does
                 // the variant→metric mapping in one place.
@@ -371,6 +681,9 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                     analytics_store->emit(std::move(ae));
                 }
 
+                if (reenrol_via_token)
+                    return reenrol_token_refusal(consumed->not_single_use ? std::string_view{"multi_use_token"}
+                                                                      : std::string_view{variant});
                 response->set_accepted(false);
                 response->set_reject_reason(
                     std::string(yuzu::server::kEnrollmentTokenRejectionPublicMessage));
@@ -382,8 +695,18 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
             // ONE store transaction (consume_and_enroll), so the success audit row
             // below only ever describes a completed enrollment.
             const auto& claim = consumed->claim;
-            spdlog::info("Agent {} auto-enrolled via enrollment token id={} ({}/{})",
-                         info.agent_id(), claim.token_id, claim.use_count_after,
+            if (reenrol_via_token) {
+                // WP01 / owner decision D5: a MULTI-USE (fleet) token is not proof of an existing
+                // identity - it is shared by every holder - so only a single-use token (max_uses ==
+                // 1) re-enrols an id that already holds a live leaf. That is decided INSIDE the
+                // consume UPDATE (require_single_use), so a multi-use token is never consumed and
+                // never reaches here; this is a defence-in-depth backstop only.
+                if (claim.max_uses != 1)
+                    return reenrol_token_refusal("multi_use_token");
+                reenrolled_with_token = true;
+            }
+            spdlog::info("Agent {} auto-enrolled via enrollment token id={} ({}/{})", safe_agent_id,
+                         claim.token_id, claim.use_count_after,
                          claim.max_uses == 0 ? -1 : claim.max_uses);
 
             // Success audit row — same action/target as the failure path so
@@ -408,6 +731,20 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                     ev.source_ip = extract_peer_ip(context->peer());
                 ev.result = "success";
                 enroll_audit_ok = audit_store_->log(ev);
+                if (reenrolled_with_token) {
+                    // WP01: the re-enrolment of an id that holds a live leaf is its own,
+                    // countable event (the token authorised it, not the old credential).
+                    AuditEvent re = ev;
+                    re.action = "agent.reenrolled_with_token";
+                    re.target_type = "Agent";
+                    re.target_id = info.agent_id();
+                    re.detail = "token_id=" + claim.token_id + " via=direct";
+                    enroll_audit_ok = audit_store_->log(re) && enroll_audit_ok;
+                }
+            } else if (audit_store_) {
+                // A wired but closed store cannot record the enrolment (nor the re-enrolment row):
+                // that is the same dropped-evidence degradation as a failed write, never silence.
+                enroll_audit_ok = false;
             }
             // #1065 / #1063: a dropped SUCCESS audit row is the same
             // evidence-chain degradation as a dropped failure row — was
@@ -447,7 +784,7 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
 
             auto matched_rule = auto_approve_.evaluate(approval_ctx);
             if (!matched_rule.empty()) {
-                spdlog::info("Agent {} auto-approved by policy: {}", info.agent_id(), matched_rule);
+                spdlog::info("Agent {} auto-approved by policy: {}", safe_agent_id, matched_rule);
                 // Persist enrollment so reconnections skip enrollment entirely.
                 // Returns false if admin-denied — admin denials outrank auto-approve.
                 auto enrolled_auto = auth_mgr_.ensure_enrolled(
@@ -455,10 +792,13 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                     yuzu::server::sanitize_enrollment_text(info.platform().os()),
                     yuzu::server::sanitize_enrollment_text(info.platform().arch()),
                     yuzu::server::sanitize_enrollment_text(info.agent_version()),
-                    yuzu::server::sanitize_enrollment_text("auto-approve:" + matched_rule));
+                    yuzu::server::sanitize_enrollment_text("auto-approve:" + matched_rule),
+                    /*enforce_new_id_charset=*/true);
+                if (!enrolled_auto && enrolled_auto.error() == StoreError::CharsetRefused)
+                    return reject_new_agent_id_charset();
                 if (!enrolled_auto) {
                     spdlog::error("Register: auto-approve enroll failed for agent {}",
-                                  info.agent_id());
+                                  safe_agent_id);
                     return enrollment_store_status(enrolled_auto.error());
                 }
                 if (!*enrolled_auto) {
@@ -473,7 +813,7 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                 auto pending_result = auth_mgr_.get_pending_status(info.agent_id());
                 if (!pending_result) {
                     spdlog::error("Register: pending-status read failed for agent {}",
-                                  info.agent_id());
+                                  safe_agent_id);
                     return enrollment_store_status(pending_result.error());
                 }
                 const auto& pending_status = *pending_result;
@@ -484,9 +824,12 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                         info.agent_id(), yuzu::server::sanitize_enrollment_text(info.hostname()),
                         yuzu::server::sanitize_enrollment_text(info.platform().os()),
                         yuzu::server::sanitize_enrollment_text(info.platform().arch()),
-                        yuzu::server::sanitize_enrollment_text(info.agent_version()));
+                        yuzu::server::sanitize_enrollment_text(info.agent_version()),
+                        /*enforce_new_id_charset=*/true);
+                    if (!added && added.error() == StoreError::CharsetRefused)
+                        return reject_new_agent_id_charset();
                     if (!added) {
-                        spdlog::error("Register: add_pending failed for agent {}", info.agent_id());
+                        spdlog::error("Register: add_pending failed for agent {}", safe_agent_id);
                         return enrollment_store_status(added.error());
                     }
 
@@ -500,7 +843,7 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                         return grpc::Status::OK;
                     }
                     bus_.publish("pending-agent", info.agent_id());
-                    spdlog::info("Agent {} placed in pending approval queue", info.agent_id());
+                    spdlog::info("Agent {} placed in pending approval queue", safe_agent_id);
                     if (auto analytics_store = analytics_store_.lock()) {
                         AnalyticsEvent ae;
                         ae.event_type = "agent.enrollment_pending";
@@ -538,7 +881,7 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                     return grpc::Status::OK;
 
                 case auth::PendingStatus::approved:
-                    spdlog::info("Agent {} enrolled (admin-approved)", info.agent_id());
+                    spdlog::info("Agent {} enrolled (admin-approved)", safe_agent_id);
                     // Fall through to normal registration
                     break;
                 }
@@ -555,8 +898,8 @@ enrolled:
     // agent treats as a PERMANENT rejection, agent.cpp:1649-1657) so the agent retries with its
     // normal reconnect backoff. The PG failure detail stays server-side (spdlog only).
     if (auto reg_result = registry_.register_agent(info); !reg_result) {
-        spdlog::error("Register: register_agent failed for '{}': {}", info.agent_id(),
-                      reg_result.error());
+        spdlog::error("Register: register_agent failed for '{}': {}", safe_agent_id,
+                      ::yuzu::log_key_token(reg_result.error()));
         return grpc::Status(grpc::StatusCode::UNAVAILABLE,
                             "registration temporarily unavailable");
     }
@@ -645,7 +988,7 @@ enrolled:
         if (auto sync = tag_store_->sync_agent_tags(info.agent_id(), tags); !sync) {
             spdlog::warn("Register({}): tag sync failed ({}) — prior tag set retained, agent "
                          "re-syncs on next Register",
-                         info.agent_id(), sync.error());
+                         safe_agent_id, sync.error());
         }
     }
 
@@ -659,6 +1002,11 @@ enrolled:
     // a per-agent client leaf bound to agent_id and return it; the agent persists
     // it and reconnects with mutual TLS. Signing failure is non-fatal — the agent
     // stays on the bootstrap (request-but-don't-require) posture and can retry.
+    std::string_view no_leaf_reason; // set only when NO new leaf is issued below
+    if (request->csr_pem().empty())
+        no_leaf_reason = yuzu::server::kReenrolNoLeafNoCsr;
+    else if (!agent_cert_signer_)
+        no_leaf_reason = yuzu::server::kReenrolNoLeafNoSigner;
     if (!request->csr_pem().empty() && agent_cert_signer_) {
         // #1273 B-2: contain any exception out of the signer — it runs in this sync
         // handler; a throw would terminate the server. Degrade to no-cert (the
@@ -669,18 +1017,46 @@ enrolled:
             issued = agent_cert_signer_(request->csr_pem(), info.agent_id(),
                                         CertIssuanceSource::Direct);
         } catch (const std::exception& e) {
-            spdlog::error("Register: signer threw for agent {}: {}", info.agent_id(), e.what());
+            no_leaf_reason = yuzu::server::kReenrolNoLeafSignerThrew;
+            spdlog::error("Register: signer threw for agent {}: {}", safe_agent_id, e.what());
         } catch (...) {
-            spdlog::error("Register: signer threw a non-std exception for agent {}",
-                          info.agent_id());
+            no_leaf_reason = yuzu::server::kReenrolNoLeafSignerThrew;
+            spdlog::error("Register: signer threw a non-std exception for agent {}", safe_agent_id);
         }
         if (issued) {
             response->set_issued_certificate(issued->first);
             response->set_issued_ca_chain(issued->second);
-            spdlog::info("Issued per-agent client cert for {}", info.agent_id());
+            spdlog::info("Issued per-agent client cert for {}", safe_agent_id);
+            // WP01 / D4: the old leaf must not stay valid beside its replacement - the key was
+            // lost, and a lost key may be a stolen key. Only AFTER the new leaf exists (revoking
+            // first would trip sign_agent_csr's revoked-identity guard) and never without one
+            // (that would strand the agent).
+            if (reenrolled_with_token && agent_identity_hooks_ &&
+                agent_identity_hooks_->supersede_older_leaves) {
+                try {
+                    if (!agent_identity_hooks_->supersede_older_leaves(info.agent_id(),
+                                                                       issued->first))
+                        spdlog::warn("agent {}: older leaves not superseded (see "
+                                     "ca.cert.supersede_failed)",
+                                     safe_agent_id);
+                } catch (...) {
+                    spdlog::error("Register: superseding older leaves threw for agent {}",
+                                  safe_agent_id);
+                    metrics_.counter("yuzu_server_ca_supersede_failed_total").increment();
+                }
+            }
         } else {
-            spdlog::warn("Register: client-cert signing failed for agent {}", info.agent_id());
+            spdlog::warn("Register: client-cert signing failed for agent {}", safe_agent_id);
+            if (no_leaf_reason.empty())
+                no_leaf_reason = yuzu::server::kReenrolNoLeafSignerFailed;
         }
+    }
+    // WP01: a single-use token was consumed to re-enrol a live-leaf id but NO leaf was issued: the
+    // token is spent and the old leaf stays. Count it (alert YuzuAgentReenrolTokenNoLeaf).
+    if (reenrolled_with_token && !no_leaf_reason.empty()) {
+        yuzu::server::count_reenrol_token_no_leaf(&metrics_, no_leaf_reason);
+        spdlog::warn("agent {}: re-enrolment token consumed but no leaf issued ({})", safe_agent_id,
+                     no_leaf_reason);
     }
 
     PendingRegistration pending;
@@ -898,6 +1274,24 @@ grpc::Status AgentServiceImpl::ReportInventory(grpc::ServerContext* context,
                          agent_id);
         }
     }
+    // Typed fleet certificate inventory (slice-2 PR 2a-2a) via its shared seam. A throw nacks, so
+    // the agent resends in full rather than going hash-only over nothing persisted.
+    if (certificate_inventory_store_ && certificate_inventory_store_->is_open()) {
+        try {
+            ingest_certificate_inventory_report(*certificate_inventory_store_, agent_id, *request,
+                                                *response, &metrics_);
+        } catch (const std::exception& ex) {
+            cert_ingest_metric::handle_exception(*request, *response, &metrics_);
+            spdlog::warn("ReportInventory: certificate_inventory ingest threw for agent {} — "
+                         "nacked: {}",
+                         agent_id, ex.what());
+        } catch (...) {
+            cert_ingest_metric::handle_exception(*request, *response, &metrics_);
+            spdlog::warn("ReportInventory: certificate_inventory ingest threw unknown exception "
+                         "for agent {} — nacked",
+                         agent_id);
+        }
+    }
     spdlog::debug("ReportInventory from agent={} (session={})", agent_id, session_id);
     return grpc::Status::OK;
 }
@@ -939,7 +1333,7 @@ grpc::Status AgentServiceImpl::Subscribe(
             const auto ids = extract_peer_identities(*context);
             const std::string cert_id = ids.empty() ? std::string{} : ids.front();
             spdlog::warn("Subscribe rejected: revoked client cert (session={}, cert_id={})",
-                         session_id, cert_id);
+                         ::yuzu::log_id_token(session_id), ::yuzu::log_id_token(cert_id));
             if (audit_store_ && audit_store_->is_open()) {
                 AuditEvent ev;
                 ev.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
@@ -1261,9 +1655,31 @@ grpc::Status AgentServiceImpl::Subscribe(
     // can tear this long-lived stream down if the cert is later revoked (the gate
     // above only runs once, at establishment). Only captured when a revocation
     // checker is wired (CA active) so a non-PKI deployment stores nothing.
-    registry_.set_stream(agent_id, stream, context,
-                         revocation_checker_ ? extract_peer_cert_pem(*context) : std::string{});
-    registry_.map_session(session_id, agent_id);
+    // ADR-3011: whether THIS call's peer proves the agent, computed from this call's own context
+    // and stored with the stream, never derived from the revocation argument below.
+    const auto stream_identities = extract_peer_identities(*context);
+    const bool identity_bound = stream_identity_bound(
+        stream_identities, agent_id, peer_cert_recognizer_ != nullptr,
+        peer_cert_recognizer_ && !stream_identities.empty() &&
+            peer_cert_recognizer_(extract_peer_cert_pem(*context)));
+    const auto attached = registry_.set_stream(
+        agent_id, stream, context,
+        revocation_checker_ ? extract_peer_cert_pem(*context) : std::string{}, session_id,
+        identity_bound);
+    // Every way out of this frame, unwinding included, detaches this stream: detach_stream clears
+    // it by identity and returns only once no send is still using it. The call after the read loop
+    // makes this one a repeat, which is safe.
+    struct DetachOnExit {
+        AgentRegistry& registry;
+        const std::shared_ptr<AgentSession>& session;
+        const AgentCommandStream* stream;
+        ~DetachOnExit() { registry.detach_stream(session, stream); }
+    } const detach_on_exit{registry_, attached, stream};
+    // HA WS-5 #5685 follow-up: the arrival mirror of the departure mirror below. Hygiene only (it
+    // drops a previous session's plugin list); the verdict is confirmed against the directory row.
+    mirror_arrival_to_presence(
+        heartbeat_ingestion_ ? heartbeat_ingestion_->offline_endpoint_store() : nullptr, agent_id,
+        session_id);
 
     auto subscribe_start = std::chrono::steady_clock::now();
     if (auto analytics_store = analytics_store_.lock()) {
@@ -1277,6 +1693,9 @@ grpc::Status AgentServiceImpl::Subscribe(
 
     // Read loop -- process responses from the agent
     pb::CommandResponse resp;
+    // The audit-failed trailer is added once per stream: AddTrailingMetadata appends to a multimap
+    // for the life of the call, and the trailer is delivered only when the stream closes.
+    bool audit_failed_signalled = false;
     while (stream->Read(&resp)) {
         registry_.touch_activity(agent_id);
 
@@ -1319,8 +1738,9 @@ grpc::Status AgentServiceImpl::Subscribe(
                 auto payload = resp.output().substr(11);
                 auto eq = payload.find('=');
                 auto ms = (eq != std::string::npos) ? payload.substr(eq + 1) : payload;
-                bus_.publish("timing", "<strong id=\"stat-agent\" hx-swap-oob=\"true\">" +
-                                           html_escape(ms) + " ms</strong>");
+                if (is_timing_millis(ms)) // #4990: never relay arbitrary frame text to the shared bus
+                    bus_.publish("timing", "<strong id=\"stat-agent\" hx-swap-oob=\"true\">" +
+                                               html_escape(ms) + " ms</strong>");
                 continue;
             }
             // CHAOS-TTL-1 (PR #3784 fix round, ADR-1007): the agent's
@@ -1332,10 +1752,21 @@ grpc::Status AgentServiceImpl::Subscribe(
             // output for the executions drawer/SSE to show) and must not be
             // stored, published as output, or counted as an analytics event,
             // same reasoning as the __timing__ intercept above.
+            // #4990: provenance is decided ONCE for this frame, from the server's dispatch
+            // record. It is resolved before the keepalive branch because the keepalive needs
+            // the recorded execution id to renew its claim.
+            const ResponseProvenance prov =
+                resolve_response_provenance(resp.command_id(), resp.output() == "__keepalive__");
             if (resp.output() == "__keepalive__") {
-                notify_exec_tracker(resp.command_id(), agent_id, resp);
+                notify_exec_tracker(resp.command_id(), agent_id, resp, prov,
+                                    /*response_dropped=*/false);
                 continue;
             }
+            // A failed provenance lookup: stored under the unverified label, which the result-set
+            // fill never reads, and reaching no tracker row, so the pair's terminal frame reports
+            // it (unverified_frame_seen). An unrecorded id can never reach a tracker row: not noted.
+            if (prov.outcome == ProvenanceOutcome::kLookupDegraded)
+                note_unverified_frame(resp.command_id(), agent_id);
 
             // Track first response for server-side latency
             {
@@ -1353,13 +1784,19 @@ grpc::Status AgentServiceImpl::Subscribe(
                 }
             }
 
-            // Determine the plugin from command_id prefix (format: plugin-timestamp)
-            std::string plugin = extract_plugin(resp.command_id());
+            // The plugin is the one the SERVER recorded at dispatch (or the unverified label),
+            // never one parsed from the command id the agent echoes (#4990).
+            const std::string& plugin = prov.plugin;
 
             // Publish each row as its own SSE event
             publish_output_rows(agent_id, plugin, resp.output());
 
-            // Store streaming response
+            // Store streaming response. A frame the store did not keep (a failed write, or a cap
+            // refusal) carries output no stored-response read will return: `response_dropped`
+            // records it beside the agent's status (same tracker upsert), and the tracker keeps
+            // it for the rest of the execution, so a result-set fill cannot read the agent as
+            // having fully answered.
+            bool response_dropped = false;
             if (response_store_) {
                 StoredResponse sr;
                 sr.instruction_id = resp.command_id();
@@ -1369,17 +1806,22 @@ grpc::Status AgentServiceImpl::Subscribe(
                 sr.output = resp.output();
                 sr.plugin = plugin;
                 // PR 2 / HA WS-1(1b): stamp execution_id from the PG-backed
-                // command_execution table so the executions detail drawer
+                // command_execution record so the executions detail drawer
                 // can correlate exactly, on any replica.
-                if (auto eid = resolve_execution_id(resp.command_id()))
-                    sr.execution_id = *eid;
-                response_store_->store(sr);
+                sr.execution_id = prov.execution_id;
+                response_dropped = !store_outcome_durable(response_store_->store(sr));
+            }
+
+            // registry.write audit rows (RUNNING frames carry the plugin output).
+            if (!audit_registry_frame(agent_id, resp, plugin) && !audit_failed_signalled) {
+                signal_grpc_audit_failed(context);
+                audit_failed_signalled = true;
             }
 
             // UAT 2026-05-06 #8: notify the executions tracker so the
             // drawer's per-agent KPI table populates and the SSE
             // `agent-transition` event fires for live updates.
-            notify_exec_tracker(resp.command_id(), agent_id, resp);
+            notify_exec_tracker(resp.command_id(), agent_id, resp, prov, response_dropped);
 
             if (auto analytics_store = analytics_store_.lock()) {
                 AnalyticsEvent ae;
@@ -1392,26 +1834,36 @@ grpc::Status AgentServiceImpl::Subscribe(
             }
 
         } else {
-            spdlog::info("Command {} completed: status={}, exit_code={}", resp.command_id(),
-                         static_cast<int>(resp.status()), resp.exit_code());
+            spdlog::info("Command {} completed: status={}, exit_code={}",
+                         ::yuzu::log_id_token(resp.command_id()), static_cast<int>(resp.status()),
+                         resp.exit_code());
 
-            // Store completion response
+            // #4990: the failure text every derived sink below (analytics event, notification,
+            // webhook / offload payload) may carry; computed once. The stored response row keeps
+            // the raw message: it is a row of the plugin itself and is read through the tier filter.
+            // #4990: the frame's provenance is decided once, here, from the server's dispatch record
+            // (see the RUNNING branch above); everything below takes it from `prov`.
+            const ResponseProvenance prov = resolve_response_provenance(resp.command_id());
+            const std::string sink_error = failure_text_for_sinks(prov.plugin, resp);
+
+            // Store completion response. `response_dropped` records that this terminal answer was
+            // NOT persisted (a failed store or finalize); the tracker keeps it beside the agent's
+            // status so a result-set fill does not count the agent as having answered.
+            bool response_dropped = false;
             if (response_store_) {
-                auto plugin_name = extract_plugin(resp.command_id());
+                const std::string& plugin_name = prov.plugin;
                 std::string err_detail;
                 if (resp.has_error()) {
                     err_detail = resp.error().message();
                 }
-                // PR 2 / HA WS-1(1b): resolve execution_id from the
-                // PG-backed command_execution table. Do NOT delete on
+                // PR 2 / HA WS-1(1b): the execution_id comes from the
+                // PG-backed command_execution record. Do NOT delete on
                 // terminal status — a single command_id can produce N
                 // terminal responses (one per agent in fan-out); deleting on
                 // the first agent's terminal would leave agents 2..N with no
                 // execution_id to stamp (HF-1). The row ages out via
                 // ExecutionTracker::reap_command_execution_mappings instead.
-                std::string current_exec;
-                if (auto eid = resolve_execution_id(resp.command_id()))
-                    current_exec = *eid;
+                const std::string& current_exec = prov.execution_id;
                 // Terminal frame with no output: update the existing
                 // RUNNING rows in place — the data is already there.
                 // Persisting an empty-output row whose status enum reads
@@ -1441,17 +1893,33 @@ grpc::Status AgentServiceImpl::Subscribe(
                     sr.plugin = plugin_name;
                     sr.error_detail = err_detail;
                     sr.execution_id = current_exec;
-                    response_store_->store(sr);
+                    response_dropped = !store_outcome_durable(response_store_->store(sr));
+                } else if (finalize_result == FR::Error) {
+                    // Already logged inside the store; do NOT insert (would re-create the
+                    // sentinel). The terminal answer is not durable, so say so.
+                    response_dropped = true;
                 }
                 // FR::Updated → row already updated in place, no insert.
-                // FR::Error → already logged inside the store; do NOT
-                //             insert — would re-create the sentinel.
+            }
+            // An earlier RUNNING frame of this agent whose provenance lookup failed is absent from
+            // the result-set fill's read: the answer is not fully stored. Checked, not consumed:
+            // notify_exec_tracker below forgets the record only once a tracker row carries the
+            // flag, so a terminal frame it cannot record leaves the record for a replay.
+            if (unverified_frame_seen(resp.command_id(), agent_id))
+                response_dropped = true;
+
+            // A terminal frame that carries output AND the agent-stamped action owes its audit
+            // rows too (defence in depth: this agent's terminal frame carries no output); a frame
+            // without the stamp owes none.
+            if (!audit_registry_frame(agent_id, resp, prov.plugin) && !audit_failed_signalled) {
+                signal_grpc_audit_failed(context);
+                audit_failed_signalled = true;
             }
 
             // UAT 2026-05-06 #8: notify the executions tracker on terminal
             // status so the drawer's per-agent KPI flips to its terminal
             // state and the SSE `agent-transition` event fires.
-            notify_exec_tracker(resp.command_id(), agent_id, resp);
+            notify_exec_tracker(resp.command_id(), agent_id, resp, prov, response_dropped);
 
             std::string status_str =
                 (resp.status() == pb::CommandResponse::SUCCESS) ? "done" : "error";
@@ -1468,13 +1936,13 @@ grpc::Status AgentServiceImpl::Subscribe(
                 AnalyticsEvent ae;
                 ae.event_type = "command.completed";
                 ae.agent_id = agent_id;
-                ae.plugin = extract_plugin(resp.command_id());
+                ae.plugin = prov.plugin;
                 ae.correlation_id = resp.command_id();
                 ae.severity = (resp.status() == pb::CommandResponse::SUCCESS) ? Severity::kInfo
                                                                               : Severity::kError;
                 ae.payload = {{"status", status_str}, {"exit_code", resp.exit_code()}};
                 if (resp.has_error()) {
-                    ae.payload["error_message"] = resp.error().message();
+                    ae.payload["error_message"] = sink_error;
                 }
                 analytics_store->emit(std::move(ae));
             }
@@ -1482,7 +1950,7 @@ grpc::Status AgentServiceImpl::Subscribe(
             // Create notification on execution failure
             if (resp.status() != pb::CommandResponse::SUCCESS && notification_store_ &&
                 notification_store_->is_open()) {
-                std::string err_msg = resp.has_error() ? resp.error().message() : "unknown";
+                std::string err_msg = resp.has_error() ? sink_error : "unknown";
                 notification_store_->create("error", "Execution Failed",
                                             "Command " + resp.command_id() + " on agent " +
                                                 agent_id + " failed: " + err_msg);
@@ -1499,7 +1967,7 @@ grpc::Status AgentServiceImpl::Subscribe(
                                              {"status", status_str},
                                              {"exit_code", resp.exit_code()}};
                 if (resp.has_error()) {
-                    wh_payload["error"] = resp.error().message();
+                    wh_payload["error"] = sink_error;
                 }
                 const auto body = wh_payload.dump();
                 if (webhook_store_ && webhook_store_->is_open()) {
@@ -1529,9 +1997,10 @@ grpc::Status AgentServiceImpl::Subscribe(
         }
     }
 
-    // Agent disconnected — use session-aware cleanup so a stale Subscribe
-    // handler doesn't clobber a newer connection from the same agent_id.
-    registry_.clear_stream_if_session(agent_id, session_id);
+    // Agent disconnected — detach this handler's own stream (waiting for a write still using it),
+    // then use session-aware removal so a stale Subscribe handler doesn't clobber a newer
+    // connection from the same agent_id.
+    registry_.detach_stream(attached, stream);
     const bool removed_current_session = registry_.remove_agent_if_session(agent_id, session_id);
     // HA WS-5 (ADR-2002 §7a): mirror the departure into durable presence
     // (session clear, row kept for the roster, #5678) via the helper both
@@ -1595,72 +2064,180 @@ bool AgentServiceImpl::discard_send_time(const std::string& command_id) {
     return true;
 }
 
-// -- resolve_execution_id (HA WS-1(1b), ADR-2002 section 5) ------------------
+// -- resolve_response_provenance (#4990 UP-7; HA WS-1(1b), ADR-2002 section 5) ---
 
-std::optional<std::string>
-AgentServiceImpl::resolve_execution_id(const std::string& command_id) const {
+ResponseProvenance AgentServiceImpl::resolve_response_provenance(const std::string& command_id,
+                                                                 bool keepalive) const {
     // Atomic snapshot — see notify_exec_tracker's identical load for the
     // detached gateway-forward-thread rationale (governance UAT 2026-05-06
     // Gate 7 re-review HIGH).
     auto* tracker = execution_tracker_.load(std::memory_order_acquire);
-    if (!tracker)
-        return std::nullopt;
-    // Distinguish a STORE DEGRADE from an ordinary miss (adversarial
-    // review Should-fix, PR #3780): this is the hot path, hit on every
-    // CommandResponse, and a nullopt here was previously indistinguishable
-    // from the common "out-of-band dispatch" case. A sustained degrade now
-    // counts, mirroring the write path's yuzu_exec_correlation_write_degrade_total.
-    std::string degrade_reason;
-    auto result = tracker->lookup_execution_id(command_id, &degrade_reason);
-    if (!degrade_reason.empty())
-        metrics_.counter("yuzu_exec_correlation_read_degrade_total", {{"reason", degrade_reason}})
+    CommandRecordLookupFn tracker_lookup;
+    if (!command_record_lookup_override_ && tracker) {
+        tracker_lookup = [tracker](const std::string& id, std::string* degrade) {
+            return tracker->lookup_command_record(id, degrade);
+        };
+    }
+    const CommandRecordLookupFn& lookup =
+        command_record_lookup_override_ ? command_record_lookup_override_ : tracker_lookup;
+
+    // THE decision, shared by both ingest paths (response_provenance.hpp). Everything below is
+    // observability about it.
+    ResponseProvenance prov = ::yuzu::server::resolve_response_provenance(command_id, lookup);
+
+    // Distinguish a STORE DEGRADE from an ordinary miss (adversarial review Should-fix, PR #3780):
+    // this is the hot path, hit on every CommandResponse. A sustained degrade now counts,
+    // mirroring the write path's yuzu_exec_correlation_write_degrade_total.
+    for (const auto& reason : prov.degrade_reasons)
+        metrics_.counter("yuzu_exec_correlation_read_degrade_total", {{"reason", reason}})
             .increment();
-    return result;
+    // A `__keepalive__` frame is a claim-renewal heartbeat the agent repeats on a fixed interval
+    // for a long-running command: it is never stored, published or audited, so it labels no
+    // response. It still needs the recorded execution id (resolved above, and any store degrade it
+    // hit is counted above), but it must not move the per-response outcome counter or raise the
+    // "response stored as unverified" line, or a heartbeat rate would swamp both.
+    if (keepalive)
+        return prov;
+    const char* outcome = prov.outcome == ProvenanceOutcome::kVerified     ? "verified"
+                          : prov.outcome == ProvenanceOutcome::kUnrecorded ? "unrecorded"
+                                                                           : "lookup_degraded";
+    metrics_.counter("yuzu_server_response_provenance_total", {{"outcome", outcome}}).increment();
+    if (!prov.verified()) {
+        // One line a minute per outcome: the counter above is the evidence, the line is for a
+        // human. A frame whose id the server never issued is expected to be rare; a sustained
+        // rate means failed dispatch-record writes or a misbehaving endpoint.
+        static RefusalLogThrottle throttle;
+        if (throttle.should_warn(outcome))
+            spdlog::warn("response provenance unresolved (outcome={}, command {}): the response is "
+                         "stored and treated as unverified, i.e. Forensics-tier (at most one log "
+                         "per 60 s per outcome)",
+                         outcome, ::yuzu::log_id_token(command_id));
+    }
+    return prov;
 }
 
-// -- record_execution_id (PR 2; HA WS-1(1b) — PG-backed, ADR-2002 section 5) --
+// -- record_command_dispatch (#4990 UP-7; PR 2; HA WS-1(1b) — PG-backed, ADR-2002 section 5) --
 
-void AgentServiceImpl::record_execution_id(const std::string& command_id,
-                                           const std::string& execution_id) {
+namespace {
+/// #2673: marks this thread as applying a frame that came through the gateway ingress, the only
+/// path on which a made-up delivery failure can arrive (see gateway_delivery_failure.hpp). A
+/// scope rather than a parameter: the ingest calls to `notify_exec_tracker` are pinned in one
+/// shape by the wiring gates.
+class GatewayFrameScope {
+public:
+    GatewayFrameScope() noexcept : previous_(flag()) { flag() = true; }
+    ~GatewayFrameScope() { flag() = previous_; }
+    GatewayFrameScope(const GatewayFrameScope&) = delete;
+    GatewayFrameScope& operator=(const GatewayFrameScope&) = delete;
+    [[nodiscard]] static bool active() noexcept { return flag(); }
+
+private:
+    static bool& flag() noexcept {
+        thread_local bool value = false;
+        return value;
+    }
+    bool previous_;
+};
+} // namespace
+
+void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
+                                               const std::string& plugin,
+                                               const std::string& action,
+                                               const std::string& execution_id,
+                                               DispatchRecordLatch* latch,
+                                               const std::string& owner_key) {
     // Atomic snapshot — see notify_exec_tracker's identical load for the
     // detached gateway-forward-thread rationale (governance UAT 2026-05-06
-    // Gate 7 re-review HIGH). A null tracker (not wired, or mid-shutdown)
-    // means the correlation is simply not recorded — same no-op posture the
-    // former in-process map had before this dispatch's first write.
+    // Gate 7 re-review HIGH). A null tracker (not wired, or mid-shutdown) records nothing, which
+    // the response side reads as unverified: counted below like any other failed record.
+    //
+    // Best-effort: a false return from a failed write degrades this one command (its responses
+    // are labelled unverified and carry no execution id; see record_command_dispatch's doc
+    // comment; an owner conflict is the exception, below) and is deliberately not propagated to
+    // the dispatch caller; it is counted here so a sustained write-side degrade is visible in
+    // Prometheus (governance Gate 4/6 finding: previously log-only, asymmetric with the reap
+    // path's yuzu_exec_correlation_store_degrade_total).
+    //
+    // `latch` (dispatch_record_policy.hpp) is non-null only for a loop that writes one record per
+    // target. Such a write uses the short fan-out lease budget, and once one write in the loop
+    // has failed the rest are SKIPPED: counted as a degrade exactly like a failed write (the
+    // command is still dispatched; its responses are labelled unverified), so an outage costs the
+    // loop one short wait, not N. A null latch is every other caller: the ordinary budget, no skip.
     auto* tracker = execution_tracker_.load(std::memory_order_acquire);
-    if (!tracker)
-        return;
-    // Best-effort: a false return degrades observability for this one
-    // command (see record_command_execution's doc comment) and is
-    // deliberately not propagated to the dispatch caller — it is counted
-    // here so a sustained write-side degrade is visible in Prometheus
-    // (governance Gate 4/6 finding: previously log-only, asymmetric with
-    // the reap path's yuzu_exec_correlation_store_degrade_total).
-    if (!tracker->record_command_execution(command_id, execution_id))
+    // #2673: a skipped or failed record means this command's replies cannot be matched to the
+    // run, so its silent targets must read `unknown`.
+    if (tracker && latch && latch->tripped())
+        tracker->mark_correlation_lost(execution_id);
+    if (latch && latch->tripped()) {
+        latch->note_skipped();
         metrics_.counter("yuzu_exec_correlation_write_degrade_total").increment();
+        // #3678: the command is still sent and may consume an agent dedup-ring slot, so the
+        // outbox redelivery horizon must count it even though its record was not written.
+        if (tracker)
+            tracker->note_unrecorded_dispatch();
+        return;
+    }
+    // #9163: an owner-conflict refusal (the id is already recorded for a different non-empty
+    // owner) is NOT a store outage. It must not trip the fan-out latch (the next target's write
+    // is unrelated and must still be attempted) and is not counted in
+    // `yuzu_exec_correlation_write_degrade_total` (that series means "check PostgreSQL health",
+    // which does not apply). The tracker logs it (throttled, command id only). The FIRST record
+    // still exists and is left unchanged, so replies to the id are NOT stored `~unverified`: they
+    // attach to the first record's plugin and execution id. For THIS execution id the dispatch is
+    // unrecorded, so the safe direction applies: its silent targets read `unknown`
+    // (`mark_correlation_lost`) and the unrecorded count widens the outbox redelivery horizon.
+    bool owner_conflict = false;
+    const bool recorded =
+        tracker && (latch ? tracker->record_command_dispatch(command_id, plugin, action,
+                                                             execution_id, latch->lease_timeout(),
+                                                             owner_key, &owner_conflict)
+                          : tracker->record_command_dispatch(command_id, plugin, action,
+                                                             execution_id, std::nullopt, owner_key,
+                                                             &owner_conflict));
+    if (!recorded) {
+        if (!owner_conflict) {
+            if (latch)
+                latch->trip();
+            metrics_.counter("yuzu_exec_correlation_write_degrade_total").increment();
+        }
+        // #3678: see the skipped branch above. A null tracker has no sequence to advance (the
+        // outbox's reader is then unreadable and holds), so there is nothing to count.
+        if (tracker)
+            tracker->note_unrecorded_dispatch();
+    }
+    if (!recorded && tracker)
+        tracker->mark_correlation_lost(execution_id); // #2673
 }
 
 // -- process_gateway_response -------------------------------------------------
 
 void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
                                                 const pb::CommandResponse& resp) {
+    const GatewayFrameScope from_gateway; // #2673: read by notify_exec_tracker
     if (resp.status() == pb::CommandResponse::RUNNING) {
         // Intercept __timing__ metadata
         if (resp.output().starts_with("__timing__|")) {
             auto payload = resp.output().substr(11);
             auto eq = payload.find('=');
             auto ms = (eq != std::string::npos) ? payload.substr(eq + 1) : payload;
-            bus_.publish("timing", "<strong id=\"stat-agent\" hx-swap-oob=\"true\">" +
-                                       html_escape(ms) + " ms</strong>");
+            if (is_timing_millis(ms)) // #4990: never relay arbitrary frame text to the shared bus
+                bus_.publish("timing", "<strong id=\"stat-agent\" hx-swap-oob=\"true\">" +
+                                           html_escape(ms) + " ms</strong>");
             return;
         }
         // CHAOS-TTL-1 — see the direct-Subscribe twin of this intercept above
         // (this function's own doc comment names it "the gateway-streamed
         // RUNNING" path); same sentinel, same reasoning.
+        // #4990: provenance is decided ONCE for this frame (see the direct-Subscribe twin).
+        const ResponseProvenance prov =
+            resolve_response_provenance(resp.command_id(), resp.output() == "__keepalive__");
         if (resp.output() == "__keepalive__") {
-            notify_exec_tracker(resp.command_id(), agent_id, resp);
+            notify_exec_tracker(resp.command_id(), agent_id, resp, prov,
+                                /*response_dropped=*/false);
             return;
         }
+        if (prov.outcome == ProvenanceOutcome::kLookupDegraded) // see the Subscribe twin
+            note_unverified_frame(resp.command_id(), agent_id);
 
         // Track first response for server-side latency
         {
@@ -1678,9 +2255,10 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
             }
         }
 
-        std::string plugin = extract_plugin(resp.command_id());
+        const std::string& plugin = prov.plugin;
         publish_output_rows(agent_id, plugin, resp.output());
 
+        bool response_dropped = false; // a frame the store did not keep; see the Subscribe twin
         if (response_store_) {
             StoredResponse sr;
             sr.instruction_id = resp.command_id();
@@ -1691,13 +2269,17 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
             sr.plugin = plugin;
             // PR 2 / HA WS-1(1b): streaming response — keep the mapping
             // until completion (PG-backed, shared across replicas).
-            if (auto eid = resolve_execution_id(resp.command_id()))
-                sr.execution_id = *eid;
-            response_store_->store(sr);
+            sr.execution_id = prov.execution_id;
+            response_dropped = !store_outcome_durable(response_store_->store(sr));
         }
 
+        // registry.write audit rows. No gRPC context on the gateway path to carry an
+        // audit-failed trailer: the hook has logged any failure (and counted the rows it
+        // knows) itself.
+        (void)audit_registry_frame(agent_id, resp, plugin);
+
         // UAT 2026-05-06 #8: gateway-streamed RUNNING — notify tracker.
-        notify_exec_tracker(resp.command_id(), agent_id, resp);
+        notify_exec_tracker(resp.command_id(), agent_id, resp, prov, response_dropped);
 
         if (auto analytics_store = analytics_store_.lock()) {
             AnalyticsEvent ae;
@@ -1709,23 +2291,27 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
             analytics_store->emit(std::move(ae));
         }
     } else {
-        spdlog::info("[gateway] Command {} completed: status={}, exit_code={}", resp.command_id(),
-                     static_cast<int>(resp.status()), resp.exit_code());
+        spdlog::info("[gateway] Command {} completed: status={}, exit_code={}",
+                     ::yuzu::log_id_token(resp.command_id()), static_cast<int>(resp.status()),
+                     resp.exit_code());
 
+        // #4990: see the Subscribe twin; one value for every derived sink below.
+        const ResponseProvenance prov = resolve_response_provenance(resp.command_id());
+        const std::string sink_error = failure_text_for_sinks(prov.plugin, resp);
+
+        bool response_dropped = false; // see the Subscribe twin
         if (response_store_) {
-            auto gw_plugin = extract_plugin(resp.command_id());
+            const std::string& gw_plugin = prov.plugin;
             std::string err_detail;
             if (resp.has_error()) {
                 err_detail = resp.error().message();
             }
-            // PR 2 / HA WS-1(1b): resolve execution_id from the
-            // PG-backed command_execution table. Do NOT delete on
+            // PR 2 / HA WS-1(1b): the execution_id comes from the
+            // PG-backed command_execution record. Do NOT delete on
             // terminal status (HF-1) — multi-agent fan-out produces N
             // terminal responses; the row ages out via
             // ExecutionTracker::reap_command_execution_mappings instead.
-            std::string current_exec;
-            if (auto eid = resolve_execution_id(resp.command_id()))
-                current_exec = *eid;
+            const std::string& current_exec = prov.execution_id;
             // Terminal frame with no output: update existing RUNNING row(s)
             // instead of inserting a separate empty-output sentinel that
             // operators misread as a failure (UAT 2026-05-06). Tri-state
@@ -1747,13 +2333,21 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
                 sr.plugin = gw_plugin;
                 sr.error_detail = err_detail;
                 sr.execution_id = current_exec;
-                response_store_->store(sr);
+                response_dropped = !store_outcome_durable(response_store_->store(sr));
+            } else if (finalize_result == FR::Error) {
+                response_dropped = true;
             }
             // FR::Updated → in-place; FR::Error → already logged, do NOT insert.
         }
+        if (unverified_frame_seen(resp.command_id(), agent_id)) // see the Subscribe twin
+            response_dropped = true;
+
+        // A terminal frame that carries output owes its audit rows too (see the Subscribe twin;
+        // the hook has logged any failure (and counted the rows it knows) itself).
+        (void)audit_registry_frame(agent_id, resp, prov.plugin);
 
         // UAT 2026-05-06 #8: gateway-streamed terminal — notify tracker.
-        notify_exec_tracker(resp.command_id(), agent_id, resp);
+        notify_exec_tracker(resp.command_id(), agent_id, resp, prov, response_dropped);
 
         std::string status_str = (resp.status() == pb::CommandResponse::SUCCESS) ? "done" : "error";
         metrics_.counter("yuzu_commands_completed_total", {{"status", status_str}}).increment();
@@ -1769,20 +2363,20 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
             AnalyticsEvent ae;
             ae.event_type = "command.completed";
             ae.agent_id = agent_id;
-            ae.plugin = extract_plugin(resp.command_id());
+            ae.plugin = prov.plugin;
             ae.correlation_id = resp.command_id();
             ae.severity = (resp.status() == pb::CommandResponse::SUCCESS) ? Severity::kInfo
                                                                           : Severity::kError;
             ae.payload = {{"status", status_str}, {"exit_code", resp.exit_code()}};
             if (resp.has_error()) {
-                ae.payload["error_message"] = resp.error().message();
+                ae.payload["error_message"] = sink_error;
             }
             analytics_store->emit(std::move(ae));
         }
 
         if (resp.status() != pb::CommandResponse::SUCCESS && notification_store_ &&
             notification_store_->is_open()) {
-            std::string err_msg = resp.has_error() ? resp.error().message() : "unknown";
+            std::string err_msg = resp.has_error() ? sink_error : "unknown";
             notification_store_->create("error", "Execution Failed",
                                         "Command " + resp.command_id() + " on agent " + agent_id +
                                             " failed: " + err_msg);
@@ -1796,7 +2390,7 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
                                          {"status", status_str},
                                          {"exit_code", resp.exit_code()}};
             if (resp.has_error()) {
-                wh_payload["error"] = resp.error().message();
+                wh_payload["error"] = sink_error;
             }
             const auto body = wh_payload.dump();
             if (webhook_store_ && webhook_store_->is_open()) {
@@ -1879,9 +2473,71 @@ std::string AgentServiceImpl::render_row(const std::string& agent_name, const st
     return html;
 }
 
+std::string AgentServiceImpl::failure_text_for_sinks(const std::string& plugin,
+                                                     const pb::CommandResponse& resp) const {
+    if (!resp.has_error())
+        return {};
+    std::string text = resp.error().message();
+    if (!forensics_plugins_ || forensics_plugins_->contains(plugin))
+        return sanitize_forensics_error_detail(text);
+    // Every sink of this text (tracker row, outbox, bus, notification, analytics, webhook) binds
+    // or embeds it as text, and a NUL byte cannot be stored in a text column. Replace it with
+    // U+FFFD so the status is always recorded; the rest of the message is kept as sent.
+    if (text.find('\0') != std::string::npos) {
+        std::string cleaned;
+        cleaned.reserve(text.size() + 8);
+        for (const char c : text) {
+            if (c == '\0')
+                cleaned += "\xEF\xBF\xBD";
+            else
+                cleaned += c;
+        }
+        text = std::move(cleaned);
+    }
+    return text;
+}
+
+namespace {
+int64_t steady_seconds_now() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+} // namespace
+
+void AgentServiceImpl::note_unverified_frame(const std::string& command_id,
+                                             const std::string& agent_id) {
+    const auto noted = unverified_frames_.note(command_id, agent_id, steady_seconds_now());
+    if (noted.evicted > 0)
+        metrics_
+            .counter("yuzu_server_response_ingest_dropped_total",
+                     {{"reason", "unverified_registry_overflow"}})
+            .increment(static_cast<double>(noted.evicted));
+    // The counter is the evidence for every eviction; these lines name the agent only when a
+    // marker or the latch is first set (at most one line per 10 min per agent for a marker).
+    if (noted.marked) {
+        static RefusalLogThrottle marker_log(std::chrono::seconds(600));
+        if (marker_log.should_warn(agent_id))
+            spdlog::warn("[ingest] the unverified-frame record is full for agent={}: for the "
+                         "next {} s every answer of that agent is reported as not fully stored",
+                         yuzu::log_id_token(agent_id),
+                         UnverifiedFrameRegistry::kDefaultMaxAgeSeconds);
+    }
+    if (noted.latched)
+        spdlog::warn("[ingest] the unverified-frame record cannot keep an entry: for the next "
+                     "{} s every agent answer is reported as not fully stored (agent={})",
+                     UnverifiedFrameRegistry::kDefaultMaxAgeSeconds, yuzu::log_id_token(agent_id));
+}
+
+bool AgentServiceImpl::unverified_frame_seen(const std::string& command_id,
+                                             const std::string& agent_id) {
+    return unverified_frames_.contains(command_id, agent_id, steady_seconds_now());
+}
+
 void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
                                            const std::string& agent_id,
-                                           const pb::CommandResponse& resp) {
+                                           const pb::CommandResponse& resp,
+                                           const ResponseProvenance& prov, bool response_dropped) {
     // Atomic snapshot — detached gateway-forward worker threads spawned
     // by ServerImpl::forward_gateway_pending outlive gRPC's Shutdown
     // drain (those threads are *clients* of the gateway, not server-side
@@ -1897,12 +2553,11 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
     auto* tracker = execution_tracker_.load(std::memory_order_acquire);
     if (!tracker)
         return;
-    // HA WS-1(1b): resolved from the PG-backed command_execution table
-    // (shared across replicas), not an in-process map — a response landing
-    // on a different server instance than the one that dispatched it now
-    // still resolves.
-    auto execution_id_opt = resolve_execution_id(command_id);
-    if (!execution_id_opt || execution_id_opt->empty()) {
+    // HA WS-1(1b): the execution id was resolved ONCE for this frame from the PG-backed
+    // command_execution record (shared across replicas), not an in-process map — a response
+    // landing on a different server instance than the one that dispatched it still resolves. An
+    // untracked dispatch (and an unverified frame) carries the empty string.
+    if (prov.execution_id.empty()) {
         // ADR-1007 by-command concurrency-claim fallback (originally UP-1,
         // unhappy-path Gate 4 finding, PR #3784 fix round — reconciled onto
         // HA WS-1(1b) above; the fallback's ORIGINAL trigger, a server
@@ -1911,8 +2566,8 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
         // this fallback's help). What still reaches here, genuinely: (1)
         // every workflow-step dispatch (`workflow_routes.cpp`), which
         // always passes an empty `execution_id` (CONSIST-2/sec-M2), so
-        // `record_execution_id` never records a mapping for it and
-        // `resolve_execution_id` correctly returns nullopt — this is the
+        // the dispatch record carries an empty execution id for it and
+        // `resolve_response_provenance` correctly returns an empty one — this is the
         // ONLY release path a workflow-step per-device claim ever reaches;
         // (2) a genuine degrade on `command_execution`'s own write or
         // read side (pool exhaustion, a query failure), which this fallback
@@ -1942,9 +2597,9 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
         // definition-less dispatch). Skipping it here avoids a wasted
         // write-pool lease + UPDATE on every guard push/reconcile response
         // (routine, high-frequency) for a claim that can structurally never
-        // exist. Deliberately NOT extended to `tar-` (Fable's other
-        // candidate): `tar` is also a REAL agent plugin name
-        // (agents/plugins/tar) that a per-device-gated definition could in
+        // exist. Deliberately NOT extended to `echo-` (Fable's other
+        // candidate): `echo` is also a REAL agent plugin name
+        // (agents/plugins/echo) that a per-device-gated definition could in
         // principle target — a string-prefix skip there would risk
         // silently skipping a legitimate release if that ever happens, and
         // nothing in the code (only today's content library) guarantees it
@@ -1966,7 +2621,7 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
         }
         return; // out-of-band dispatch, nothing to publish
     }
-    const std::string& execution_id = *execution_id_opt;
+    const std::string& execution_id = prov.execution_id;
 
     // Compliance-check correlation ids ("polchk-…", minted by PolicyEvaluator)
     // are NOT operator executions: the evaluator tags responses with this id only
@@ -1999,6 +2654,12 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
     if (execution_id.starts_with("preflight-"))
         return;
 
+    // File search job slice ids ("fsjob-<job>-<agent>-<slice>", minted by FileSearchJobRunner)
+    // are the same case: the runner reads each slice's rows back via query_by_execution, there is
+    // no ExecutionTracker row, and the FileSearchJobStore is the job's completion authority. Skip.
+    if (execution_id.starts_with("fsjob-"))
+        return;
+
     // Deployment correlation ids ("deployment-<id>-stage" / "-exec", minted by the
     // deployment engine) are the same case: the deployment re-reads stage/execute
     // responses via query_by_execution; the DeploymentRunStore is the completion
@@ -2020,9 +2681,10 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
     // sdk/include/yuzu/plugin.h's YuzuResultStatus), so no separate mapping
     // table is needed to avoid drift; 0 in both is PLUGIN_RESULT_UNDECLARED.
     s.plugin_result_status = static_cast<int>(resp.plugin_result_status());
-    if (resp.has_error()) {
-        s.error_detail = resp.error().message();
-    }
+    // #4990: shown at the Execution:Read tier (drawer, execution status, event stream and outbox),
+    // below the Forensics tier of the plugin's own rows; see failure_text_for_sinks.
+    s.error_detail = failure_text_for_sinks(prov.plugin, resp);
+    s.response_dropped = response_dropped;
     switch (resp.status()) {
     case pb::CommandResponse::RUNNING:
         s.status = "running";
@@ -2052,28 +2714,50 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
     default:
         return;
     }
-    tracker->update_agent_status(execution_id, s);
+    // The row now carries the dropped-answer flag (sticky), so the record of an earlier unverified
+    // frame of this pair has done its job; a failed upsert keeps it for a replayed terminal frame.
+    // A lost answer whose row could not be written is recorded instead, so a later terminal or
+    // replayed frame of the pair still reports it. Noted even when a marker, a remembered command
+    // or the latch already reports the pair: those may expire first (note keeps an existing entry).
+    // #2673: a failure the server or gateway made up is "not delivered", not the device's answer.
+    if (GatewayFrameScope::active())
+        s.server_outcome = std::string(gateway_delivery_outcome(resp));
+    const bool recorded = tracker->update_agent_status(execution_id, s);
+    if (response_dropped) {
+        if (recorded)
+            unverified_frames_.forget(command_id, agent_id);
+        else
+            note_unverified_frame(command_id, agent_id);
+    }
 }
 
 void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const std::string& plugin,
                                            const std::string& raw_output) {
     if (raw_output.empty())
         return;
+    // #4990: the "output" stream is shared by every dashboard session, with no per-subscriber
+    // read tier. A Forensics-tier plugin's frame therefore publishes NOTHING to it: no row, and no
+    // notice either (a notice would be an event the stream's subscribers could see even though
+    // they hold no Forensics read). Its rows are served only by the tier-filtered stored-response
+    // reads. An unwired set publishes nothing for the same reason: without it a Forensics row
+    // cannot be told apart from an ordinary one.
+    if (!forensics_plugins_ || forensics_plugins_->contains(plugin))
+        return;
     auto agent_name = registry_.display_name(agent_id);
     auto& col_names = yuzu::server::columns_for_plugin(plugin);
     auto lines = yuzu::server::split_output_lines(raw_output);
     for (const auto& line : lines) {
-        // TAR warehouse protocol lines: __schema__ and __total__
-        if (plugin == "tar" && yuzu::server::is_tar_protocol_line(line)) {
+        // Echo warehouse protocol lines: __schema__ and __total__
+        if (plugin == "echo" && yuzu::server::is_echo_protocol_line(line)) {
             if (line.starts_with("__schema__|")) {
-                auto cols = yuzu::server::parse_tar_schema_line(line);
+                auto cols = yuzu::server::parse_echo_schema_line(line);
                 // M16: Validate schema line has non-empty columns
                 if (cols.empty())
                     continue;
                 // H14: Thread-safe per-instance cache with mutex
                 {
                     std::lock_guard lock(cmd_times_mu_);
-                    tar_dynamic_columns_ = cols;
+                    echo_dynamic_columns_ = cols;
                 }
                 // C1: HTML-escape column names to prevent XSS via AS aliases
                 std::string thead = "<thead id=\"results-thead\" hx-swap-oob=\"true\"><tr>"
@@ -2111,14 +2795,14 @@ void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const st
             continue;
         }
 
-        // Use dynamic columns for TAR SQL results if available (H14: lock)
-        std::vector<std::string> tar_cols_copy;
+        // Use dynamic columns for Echo SQL results if available (H14: lock)
+        std::vector<std::string> echo_cols_copy;
         {
             std::lock_guard lock(cmd_times_mu_);
-            tar_cols_copy = tar_dynamic_columns_;
+            echo_cols_copy = echo_dynamic_columns_;
         }
         auto& effective_cols =
-            (!tar_cols_copy.empty() && plugin == "tar") ? tar_cols_copy : col_names;
+            (!echo_cols_copy.empty() && plugin == "echo") ? echo_cols_copy : col_names;
 
         auto count = output_row_count_.fetch_add(1, std::memory_order_relaxed) + 1;
         auto row_html = render_row(agent_name, plugin, line, effective_cols);
@@ -2235,8 +2919,12 @@ grpc::Status AgentServiceImpl::CheckForUpdate(grpc::ServerContext* context,
         }
     }
 
+    // The agent id is caller-chosen and unvalidated here (require_positive_ota_identity is
+    // inert unless the listener requires a client certificate), so it is neutralised for the
+    // log line; so is current_version, which the caller also chooses.
     spdlog::info("CheckForUpdate: agent {} v{} -> v{} (eligible={}, mandatory={})",
-                 request->agent_id(), request->current_version(), latest->version, eligible,
+                 ::yuzu::log_id_token(request->agent_id()),
+                 ::yuzu::log_id_token(request->current_version()), latest->version, eligible,
                  latest->mandatory);
     return grpc::Status::OK;
 }
@@ -2467,7 +3155,7 @@ grpc::Status AgentServiceImpl::DownloadUpdate(grpc::ServerContext* context,
     }
 
     spdlog::info("DownloadUpdate: sent {} bytes of v{} to agent {}", offset, pkg->version,
-                 request->agent_id());
+                 ::yuzu::log_id_token(request->agent_id()));
     return grpc::Status::OK;
 }
 
@@ -2819,6 +3507,19 @@ AgentServiceImpl::PeerBindingOutcome AgentServiceImpl::evaluate_peer_binding(
     return PeerBindingOutcome::reject;
 }
 
+bool AgentServiceImpl::stream_identity_bound(const std::vector<std::string>& identities,
+                                             std::string_view agent_id, bool recognizer_wired,
+                                             bool recognised) {
+    if (agent_id.empty())
+        return false;
+    // No identities: a plaintext listener, or a TLS peer that presented no client certificate
+    // (extract_peer_identities answers nothing unless the peer is authenticated).
+    if (std::find(identities.begin(), identities.end(), agent_id) == identities.end())
+        return false;
+    // Hermes CRITICAL-1 (as in Register): a foreign-CA leaf carrying a spoofed CN is not ours.
+    return !recognizer_wired || recognised;
+}
+
 bool AgentServiceImpl::has_identity_overlap(const std::vector<std::string>& lhs,
                                             const std::vector<std::string>& rhs) {
     for (const auto& left : lhs) {
@@ -2839,14 +3540,6 @@ void AgentServiceImpl::prune_expired_pending_locked() {
             ++it;
         }
     }
-}
-
-std::string AgentServiceImpl::extract_plugin(const std::string& command_id) {
-    auto dash = command_id.find('-');
-    if (dash != std::string::npos) {
-        return command_id.substr(0, dash);
-    }
-    return command_id;
 }
 
 } // namespace yuzu::server::detail

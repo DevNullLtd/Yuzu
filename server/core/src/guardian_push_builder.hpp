@@ -4,9 +4,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -16,6 +18,9 @@
 
 #include "guaranteed_state.pb.h"
 #include "guaranteed_state_store.hpp"  // GuaranteedStateRuleRow
+#include "guardian_spark_pairs.hpp"   // kKnownGuardSparkTypes / kKnownGuardAssertionTypes / kKnownGuardPairs (split out)
+#include "guardian_push_intent.hpp"     // PushIntentFn, mint_push_id, push_targets_digest (#5718)
+#include "guardian_rule_bundle.hpp"     // Bundle, BundleLoadError, make_bundle
 
 namespace yuzu {
 class MetricsRegistry;
@@ -80,29 +85,6 @@ bool os_target_matches(std::string_view target, std::string_view agent_os);
 bool guardian_guard_supported_on_platform(std::string_view agent_os,
                                           std::string_view spark_type);
 
-// The 3 guard-type ("spark.type") tokens this matrix explicitly distinguishes.
-// Single source shared with guardian_routes.cpp's platform-matrix-stale
-// detectability counter's closed Prometheus label set (that counter now
-// aliases this array directly — no third copy), and cross-checked against the
-// published schema catalog's "spark"-kind entries by
-// test_guardian_resilience_schema.cpp's CROSS-CHECK test (governance Gate 4
-// finding, #4252 consolidated round) — so the schema catalog and this array
-// can no longer drift out of sync silently.
-//
-// What that cross-check does NOT bind (governance Gate 8 re-review,
-// architect + consistency-auditor): guardian_guard_supported_on_platform's
-// if-chain above is a set of STRING LITERALS, not a lookup over this array —
-// adding a 4th entry here and to the schema catalog, with no corresponding
-// branch in that function, leaves the cross-check green while the actual
-// platform-support decision silently falls through to the Windows-only
-// default. test_guardian_push_builder.cpp's platform test pins this array's
-// entries against that function's literal branches directly (an
-// unrecognised entry there fails loudly); update BOTH tests, and this
-// function's branch, when adding a spark type — the schema-registry side is
-// guardian_schema_registry.cpp's build_catalog().
-inline constexpr std::array<std::string_view, 3> kKnownGuardSparkTypes = {
-    "registry-change", "file-change", "service-status-change"};
-
 // Human-facing label for a raw agent platform token, for dashboard copy:
 // "darwin" -> "macOS", "windows" -> "Windows", "linux" -> "Linux"; an
 // unknown/empty token -> "unknown". (The canonical wire/author token stays
@@ -119,6 +101,93 @@ std::string platform_display_name(std::string_view agent_os);
 std::vector<GuaranteedStateRuleRow>
 filter_deployed_members(const std::vector<GuaranteedStateRuleRow>& rules,
                         const std::unordered_set<std::string>& deployed_rule_ids);
+
+// Source of the full rule rows (`GuaranteedStateStore::list_rules`) and of the deployed
+// member rule ids (`ServerImpl::deployed_member_rule_ids`); injected so the loader below
+// is testable without a store.
+using RuleRowsSource = std::function<std::expected<std::vector<GuaranteedStateRuleRow>, std::string>()>;
+using DeployedIdsSource = std::function<std::expected<std::unordered_set<std::string>, std::string>()>;
+
+// The heartbeat reconcile's bundle loader: reads the rule rows, then the deployed set, applies
+// the Baseline gate (`filter_deployed_members`) and builds the bundle. A failed rule read is
+// `Source::rules` and the deployed read is then NOT attempted; a failed deployed read is
+// `Source::deployed`. Both are catastrophic reads (ADR-0038, ADR-0055): the caller aborts, it
+// never substitutes an empty set. Lives here (not inline in the server's reconcile wiring) so the
+// evaluation order is unit-tested: `make_bundle` takes both arguments by value and the
+// filtered rows must be computed BEFORE the deployed set is moved from, or the gate sees an
+// empty set and the bundle converges every agent to zero guards.
+[[nodiscard]] std::expected<Bundle, BundleLoadError>
+load_reconcile_bundle(const RuleRowsSource& list_rules, const DeployedIdsSource& deployed_ids);
+
+// The ROW-GLOBAL decision of `build_agent_push`: would this row be handed to ANY agent, before the
+// per-agent OS-target and scope filters. True when the row is ENABLED, its `rule_id` passes
+// `is_valid_rule_id` (the #4665 charset and 256-byte bound) and its `spec_json` is not nested past
+// `mcp::kMcpMaxJsonDepth`. Nothing else is tested: a member with an empty or non-object `spec_json`
+// is still sent, as a header-only rule, so it is deliverable. Pure: no logging, no metrics, no OS or
+// scope test. `build_agent_push` takes its enabled / rule_id / depth decision from this function
+// (keeping its own logging and counters for the excluded rows) and `read_push_effective_set`
+// counts with it, so the two share this one definition.
+[[nodiscard]] bool push_row_is_deliverable(const GuaranteedStateRuleRow& row);
+
+// True when the row carries a structured spec an agent can arm. CHECKED: `spec_json` is non-empty,
+// within the depth cap (this function makes that check itself, so it is safe to call on its own)
+// and parses to a JSON object whose `spark` and `assertion` members are objects with a non-empty
+// string `type`; the spark `type` is one of `kKnownGuardSparkTypes`, the assertion `type` one of
+// `kKnownGuardAssertionTypes`, and the two are a pair in `kKnownGuardPairs` (exact match for
+// all, so a typo, a different case or a stray space fails, and so does a spark with an assertion
+// that belongs to another one, such as file-change with service-running). NOT checked: the
+// assertion's params, the agent's OS support, the per-agent OS-target and scope filters, and the
+// separate read the fan-out takes. A row without a structured spec (an empty or non-object
+// `spec_json`, a metadata-only rule), with an unrecognised spark or assertion type, or with a
+// spark and assertion that do not fit is still SENT (the builder's output is unchanged), but the
+// agent arms nothing from it. The route-level guard counts only rows that pass both this and
+// `push_row_is_deliverable`, so a full_sync whose only enabled members are such rows is refused like
+// an empty one. Pure: no logging or metrics.
+[[nodiscard]] bool push_row_has_armable_spec(const GuaranteedStateRuleRow& row);
+
+// What an operator full_sync push would hand to the fleet, read once for the route-level guard
+// that refuses a push converging every agent to zero guards (#5718, UP-10). `rules` is every
+// rule row the store holds. `effective_rules` is the number of those that are members of a
+// deployed Baseline and pass `push_row_is_deliverable` (enabled, a valid rule_id, a spec_json
+// within the depth cap) AND `push_row_has_armable_spec` (a structured spark and assertion, each of
+// a recognised type and the two a fitting pair; the assertion's params are not checked): the
+// rows `build_agent_push` would send to an agent that can arm, before its per-agent OS-target and
+// scope filters, which this count does not apply. It is zero when nothing is deployed, when a
+// deployed Baseline's snapshot is empty or malformed, when no rule is a member of one, when every
+// member is disabled, when every enabled member is one the builder drops for its rule_id or its
+// nesting depth, and when every enabled member is header-only (no structured spec, a spark or
+// assertion type the server does not publish, or a spark and assertion that do not fit).
+// `members` is the number of rows that are members of a deployed Baseline and pass
+// `push_row_is_deliverable`, counted BEFORE the armable-spec test, so `effective_rules <= members`.
+// It exists for the denied detail: `members > 0 && effective_rules == 0` tells an operator the
+// deployed rules are sent but carry no structured spec, an unrecognised spark or assertion type,
+// or a spark and assertion that do not fit (a typo'd assertion type, or file-change with
+// service-running, is `members` above 0 with `effective_rules` 0), where `members == 0` means
+// nothing deployable is deployed.
+struct PushEffectiveSet {
+    std::size_t rules = 0;
+    std::size_t members = 0;
+    std::size_t effective_rules = 0;
+};
+
+// The route-level guard's read: the same two catastrophic reads the fan-out and the heartbeat
+// reconcile take (the rule rows, then the deployed member ids), filtered by the same
+// `filter_deployed_members` and counted with `push_row_is_deliverable` plus
+// `push_row_has_armable_spec`. What is shared is the member filter and the builder's row-global
+// exclusions; the armable-spec test is the guard's own, because the builder still sends a header-only
+// rule. What is NOT shared is the per-agent
+// OS-target and scope filters (a rule can pass here and still reach no agent in scope) and the
+// reads themselves: this is a separate read from the fan-out's, so a store change between the two
+// can still make them differ. A failed rule read is `Source::rules` (the deployed read is then NOT
+// attempted), a failed deployed read is `Source::deployed`, and unset sources are `Source::other`;
+// the caller refuses the push on any of them and never reads an unreadable set as empty.
+[[nodiscard]] std::expected<PushEffectiveSet, BundleLoadError>
+read_push_effective_set(const RuleRowsSource& list_rules, const DeployedIdsSource& deployed_ids);
+
+// True when a full_sync push would converge every agent in scope to zero guards.
+[[nodiscard]] inline bool push_effective_set_is_empty(const PushEffectiveSet& set) {
+    return set.effective_rules == 0;
+}
 
 // Per-rule, LRU-bounded, time-based log-rate sampler for the depth-guard
 // exclusion path (#4497/#4499 - replaces the single shared count+episode
@@ -271,5 +340,70 @@ build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_v
                  const std::function<bool(const std::string& scope_expr)>& in_scope,
                  bool full_sync, std::uint64_t generation,
                  ::yuzu::MetricsRegistry* metrics = nullptr);
+
+// The operator push twins' builder (#5718): build_agent_push plus the `emit_verdicts` wire
+// field (GuaranteedStatePush field 4), which asks the agent for a fresh verdict from every
+// healthy, unchanged rule this push would otherwise leave untouched.
+//
+// Why a wrapper and not a parameter on build_agent_push: build_agent_push never writes field
+// 4, so the heartbeat reconcile (guardian_reconcile_flow.hpp), which calls it, cannot set the
+// flag by construction. A Baseline deploy or delete reaches this builder through the
+// guardian_push_fn_ fan-out in server.cpp, and cannot set the flag because its wrapper passes
+// the literal false. Here every parameter is REQUIRED (no default), so a call site that forgets
+// the flag does not compile. tests/test_guardian_reconcile_wiring_lexical.py pins the one
+// production call site and that literal.
+::yuzu::guardian::v1::GuaranteedStatePush
+build_operator_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_view agent_os,
+                    const std::function<bool(const std::string& scope_expr)>& in_scope,
+                    bool full_sync, std::uint64_t generation, bool emit_verdicts,
+                    ::yuzu::MetricsRegistry* metrics);
+
+/// Bucket bounds of `yuzu_guardian_push_bytes` (16 KiB to the 4 MiB transport edge, with the
+/// 3.5 MiB send limit and its 3 MiB approach in between). One definition: the serializer observes
+/// into it and `server.cpp` creates the family with it at boot, so the series exists from the
+/// first scrape.
+inline const std::vector<double>& push_bytes_buckets() {
+    static const std::vector<double> kBuckets{16384,   65536,   262144,  524288,  1048576,
+                                              2097152, 3145728, 3670016, 4194304};
+    return kBuckets;
+}
+
+// Serialize a built push for the wire, or refuse to: nullopt when the serialized message is larger
+// than `max_bytes` (production: `kGuardianPushMaxBytes`, guardian_types.hpp), in which case NOTHING
+// is sent. Never truncates: a full_sync push means "a rule not listed is removed", so a narrowed
+// one would disarm the rules it dropped; the agent instead keeps the rules it already has until the
+// rule set fits again (docs/user-manual/guaranteed-state.md, "Push size"). Every call observes the
+// real size in `yuzu_guardian_push_bytes`; a refusal also counts
+// `yuzu_guardian_push_refused_total{reason="too_large"}`. Every production send of a
+// `GuaranteedStatePush` goes through this one function, so no writer can skip the check. Pinned
+// (best effort, lexical) by the two tripwire cases in
+// tests/unit/server/test_guaranteed_state_store.cpp: both send sites call it, and no other source
+// file that handles a push serializes one directly.
+[[nodiscard]] std::optional<std::string>
+serialize_push_bounded(const ::yuzu::guardian::v1::GuaranteedStatePush& push,
+                       std::size_t max_bytes, ::yuzu::MetricsRegistry* metrics);
+
+// The closed value set of the `reason` label on yuzu_server_guardian_pushes_dispatched_total.
+// A new value is added here (and so pre-seeded to 0 at boot), never as an ad-hoc literal.
+// "reconcile" is emitted by the heartbeat reconcile flow, the other two by the operator push
+// lambda in server.cpp.
+inline constexpr std::array<const char*, 3> kGuardianPushDispatchReasons{
+    "policy_change", "reconcile", "census_resync"};
+
+// The label for an operator push: a flagged push counts ONLY as "census_resync", never also
+// as "policy_change".
+constexpr const char* push_dispatch_reason(bool emit_verdicts) noexcept {
+    return emit_verdicts ? "census_resync" : "policy_change";
+}
+
+// The additive `note` an operator push answer carries when, and only when, emit_verdicts was
+// true (#5718): the REST 202 `data` object and the MCP structured payload. It exists because
+// `agents` counts dispatches, not honoured requests: an agent that does not run the Spark
+// detection path ignores the flag, and today that is every released agent. One definition so
+// the two twins cannot word it differently; the tests compare against the literal text.
+inline constexpr const char* kPushEmitVerdictsNote =
+    "agents counts dispatches, not honoured requests: an agent that does not run the Spark "
+    "detection path (every released agent today) ignores emit_verdicts. Verify per rule with the "
+    "rule-status route.";
 
 } // namespace yuzu::server::guardian

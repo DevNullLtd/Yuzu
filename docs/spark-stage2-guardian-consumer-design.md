@@ -50,7 +50,7 @@ history:
     `guardian_arm_heartbeat.hpp`, `guardian_io_executor.hpp`,
     `guardian_spark_runtime.hpp`), resolving the collision with Guardian's real
     operator-facing network-isolation quarantine (v1.1 §11.7), the shipped
-    `quarantine` plugin/`QuarantineStore`/`quarantine_device` MCP tool, and the
+    firewall containment actions/`QuarantineStore`/`quarantine_device` MCP tool, and the
     `mech_quarantined_total` SparkEngine fault counter - all three left unchanged.
     Earlier entries above now read "wedged" for this state; they said "quarantined"
     when written. Full `/governance` pass (commit 9256f6189): security-guardian,
@@ -79,6 +79,182 @@ history:
     File worker or Registry sweeper" bullet is corrected the same way; `docs/spark-flip-gate.md`
     gains a closed-by-fix #4704 entry in section 5 and section 7's #4704 precondition is marked
     fixed. PR #5004, merged `063885c9e`, full `/governance` (Spark row).
+  - 2026-11-14 - #5719 item 5, R5.7 (c) - the File mechanism is now run against a rename of
+    the watched directory (it was only inferred before; Windows rig, local NTFS, see
+    `docs/spark-flip-gate.md` precondition (e) for what was run and what was only the author's
+    report). Result: the handle follows the rename and the old read stays quiet, as measured in
+    the 2026-09-21 probe, so the mechanism now re-opens the path every `path_verify_interval`
+    (5 s in production) on a detached worker and compares the directory identity (volume serial
+    plus `FileIdInfo` file id) with the identity its handle was opened on; a different identity or
+    a path that names nothing reports the watch faulted, cancels the stale read and hands the
+    watch to the ordinary retry (on the ordinary drain route the first backend retry, 30 s in production, doubling on repeated failure to a 300 s cap; if a pass throws while the lost path drains, recovery uses the 50 ms admission backoff instead, still bounded by the 30 s admission cap).
+    Sampled, Windows only, verified on local NTFS only.
+    **#4676 is NOT resolved by this change** (it is partly addressed: File, local NTFS, sampled);
+    still open there: filesystems that give no file id (reported on one FAT32 volume, author-reported,
+    to go undetected), SMB and ReFS (untested), an ancestor shelter whose own parent is renamed,
+    a rename away and back between two samples, and, for the Registry twin (#7836), a rename followed by a re-creation of the path before the next sample (detected from #7877 item 31 R1 when the opt-in check is on and the held name is readable; residuals in docs/spark-flip-gate.md). The
+    statement below that a rename of the PARENT is refused while the handle is open rests on the
+    2026-09-21 probe (three runs); the File code comment that a handle follows its directory when
+    "an ancestor" is renamed is NOT backed by any run and has been reworded.
+  - 2026-11-28 - #2084 status notes (no design change): the Windows File and Registry
+    mechanism alerts ship (R5.7 (g)(5), with how they fall short of the recorded requirement);
+    the deferral notes record that `mech_unsupported_total` is a gauge and not an arm-rejection
+    counter, and that liveness is partial; (g)(2) says what a failing Registry sweeper can still
+    report. Owner ruling the same day: the shipped alerts satisfy the flip precondition for the
+    per-mechanism alert, and the Service worker-death liveness and arm-rejection counter
+    remainders moved to follow-up issues (#8985, #8986).
+  - 2026-11-29 - #2084 (no design change): R5.7 (g)(4)'s blocked-sink limit corrected to the
+    asynchronous log hand-off (#4666 PR-2). Owner ruling (Dave, 2026-11-29): the liveness
+    remainder, a dead or wedged Spark worker that is not reported, still blocks the
+    `prefer_spark` flip until it is resolved or explicitly accepted (R5.7 (g)(5)). A second
+    ruling: that the fleet series cannot tell an unsupported mechanism from a failed or
+    runtime-degraded one does not block the flip and is tracked separately
+    (#8987). A third ruling: the untuned alert threshold, window and hold and
+    the missing Service, Linux and macOS alerts go to one ordinary, non-blocking follow-up issue
+    (#8988).
+  - 2026-11-30 - #7877 F2, R5.7 (c) and #4676 (Windows only; the File mechanism is not enabled
+    in production, `prefer_spark_` is false) - the File mechanism also watches the parent of each
+    watched directory, and of an ancestor shelter while the watched directory does not exist: one
+    shared directory-name-only read per distinct parent, whose records owe the named directory an
+    identity check, spaced at least 5 s apart per directory. This addresses two of the #4676
+    residuals listed in the 2026-11-14 entry (an ancestor shelter whose own parent is renamed, and
+    a rename away and back between two samples) where the parent watch is armed. It is not armed
+    where the agent may not list the parent, on a network share, for a volume root, where there is
+    no usable file id, and for other causes; a watched directory there rests on the periodic check,
+    which does not run at interval 0 and needs a file id for the directory itself, and a shelter
+    there has only a re-confirmation about every 300 s. The parent watch has no setting, opens each watched directory's parent at any interval
+    including 0 (Security-log audit cost not measured), and only `--spark-disable` removes it.
+    Not covered: a junction or mount point retargeted, non-NTFS and remote filesystems, files over
+    `max_bytes`, drift made and undone before evaluation. Also not covered, because unmeasured:
+    end-to-end latency, SMB, ReFS, FAT32, RDP or logoff, a standard user, a UAC-filtered token, the service identities, the
+    kernel cost of the parent watches, repeat runs. **#4676 is NOT closed by this change.**
+  - 2026-12-02 - #8985 (Linux and Windows Service mechanisms; no design change): the Service
+    mechanisms now report a dead worker thread (the Linux poll thread; the Windows SCM thread, after an
+    exception or a failed wait), a worker pass that has run past a 180 s stall deadline and, on
+    Linux only, a lost system bus through `inert` (three new fields on `SparkMechanismStats`,
+    `worker_dead`, `backend_down` and `stalled`; Windows has no bus concept, so its `backend_down`
+    stays false), so `service` leaves `yuzu.spark_mechs` while any holds. None of them
+    sets `boot_inert`, so Guardian's capability filter is unchanged. A dead thread also refuses new
+    watches and stays inert until the agent restarts. Accepted limits (owner rulings, 2026-12-02): a worker that
+    dies or wedges while parked in its idle wait is not detected; the wire carries no cause
+    (#8987); a dead Service worker is log-only for Guardian, and the rule stays supported; on Windows and macOS
+    a pass in flight across a long suspend can read stalled on wake; forced native thread termination is
+    not proven covered. No Service alert (#8988). This change does not resolve the liveness remainder
+    for any other mechanism (R5.7 (g)(5)).
+  - 2026-12-03 - #8985 (governance round; no design change): the Linux bus-lost cause clears only when
+    the reopen connected, the bus answered a bus-level probe (a `GetId` call in that round; replaced the
+    same day, see the next entries), and the re-arm pass saw no transport failure. A failed open, a
+    failed probe or a re-arm pass that finds the bus dead again now waits for the next retry (30 s in
+    production) instead of retrying at once. Limits added: a flaky bus can flap `service` in and out of
+    the fleet series with no hysteresis (no Service alert, #8988); a pause longer than the stall deadline
+    that is not a suspend (`SIGSTOP`, a container freeze, a virtual machine snapshot) can read as a
+    stalled pass on Linux too; after a worker dies the refusal of new watches starts a moment after the
+    inert reading; that window is exact only for the exception exits, where a watch queued in it is never
+    served and gets no fault either, whereas on the Linux poll() failure exit the queued additions are
+    faulted ("mechanism thread terminating") under the same lock that clears started_; stop() waits for
+    the worker, and a bus daemon that accepts a connection but never authenticates can hold the worker
+    (the reopen probe, and the subscribe() after the swap) and so stop()'s join for about 90 s (the sd-bus
+    connect and authentication timeout, measured, ENOTCONN; below the 180 s stall deadline); an agent
+    not yet upgraded still advertises a dead Service worker. Found by reading, not run: at the
+    `prefer_spark` flip Guardian withdraws the legacy guard before attaching the Spark rule, so a dead
+    worker's refused arm would leave a rule with neither (a flip-gate item; `prefer_spark` is never true
+    in production today).
+  - 2026-12-03 - #8985 (owner ruling, behaviour change): a system bus with no `org.freedesktop.systemd1`
+    owner is not capable of serving Service sparks. That round had left it as a stated residual (such a
+    bus counted as healthy, every unit read Stopped, and `service` stayed advertised); the residual is
+    gone. One bus-level probe, `org.freedesktop.DBus.NameHasOwner("org.freedesktop.systemd1")` sent to
+    the bus daemon (HasOwner, NoOwner or NoAnswer), replaces `GetId`. As first built, `start()` ran the
+    probe and made NoOwner or NoAnswer boot-inert. That design was REPLACED the same day after review, in
+    the next entry; it is recorded here only so the history stays honest. The reopen runs the same probe:
+    a reopened bus with no owner is handled like a failed open and stays down, retried every
+    `absent_retry`, with a reason that says which in the once-per-outage info line. Runtime absence of
+    one unit on a bus that has an owner (`NoSuchUnit`, `UnknownObject`, `FileNotFound`) is unchanged: it
+    reads Stopped by design. Windows has no bus concept and is untouched.
+  - 2026-12-04 - #8985 (review round on the owner ruling; the start-time boot-inert design is replaced):
+    one negative answer at `start()` (systemd not yet registered at agent boot, a daemon-reexec, a
+    transient error) made the mechanism boot-inert until an agent restart, while the same answer at a
+    reopen was retried; and `start()` made a synchronous bus call (up to about 90 s against a daemon that
+    never authenticates) while holding `teardown_mu_`, `mu_` and the engine's lifecycle lock on the agent's
+    boot path. Now `start()` makes no bus call, as before the ruling, and `boot_inert` has one reason
+    again (the mechanism could not start: the bus did not open or the eventfd failed). The worker makes
+    the owner check as the first act of `run()`, with no lock held, and after every bus loss: no owner or
+    no answer is a bus fault (`backend_down`, so `inert`, never `boot_inert`), logged once per outage and
+    retried every `absent_retry` (30 s in production), so a boot race or a systemd that starts late heals
+    within one retry. A watch queued before the first check resolves is faulted from the moment it arms.
+    A systemd1 owner that disappears on a live connection answers `ServiceUnknown` to the next unit
+    lookup; that is now a bus fault too, not the unit's absence (the legacy `guard_systemd.cpp` reads it the
+    same way: a transient fault that reopens the bus, never Absent). The 90 s bound on a daemon that
+    never authenticates applies to the worker's first check, below the 180 s stall deadline, and not
+    to `start()`. Consequence for R5.7 (g)(5) and the `prefer_spark` flip: a host with a system bus but no systemd never advertises
+    `service`, and Guardian does NOT reclassify its rules Unsupported (the mechanism is not boot-inert, so
+    the rule stays supported); the watch is ACCEPTED, not refused, and reads faulted (`system bus lost`)
+    until a systemd1 owner appears (a refusal happens only after the worker has died). At the flip
+    such a rule arms and stays faulted instead of being classified Unsupported (the UP-3 class); that is
+    dormant while `prefer_spark` is false.
+    Three readers treat `ServiceUnknown` (the bus daemon's answer for a destination with no owner)
+    in the same spirit, never as the unit's absence: `guardian_state_reader.cpp` reads it as Unknown, the
+    Spark Service mechanism reads it as a bus fault, and the legacy `guard_systemd.cpp` reads it as a
+    transient fault and reopens the bus (`systemd_unit_error_is_absence`, #8985; it used to read Absent,
+    a false drift for a `service-running` rule on a reachable bus with no systemd). The shared
+    `systemd_error_name_is_absence` still lists `ServiceUnknown`; only a call addressed to
+    `org.freedesktop.systemd1` is carved out.
+  - 2026-12-04 - #8985 Stage 2 (the File mechanism on Windows; no design change): the File worker now
+    reports a stalled pass through `inert`, using the same `stalled` field and the same 180 s stall
+    deadline as the Service mechanisms. The worker's thread is marked active from its wake from the
+    completion-port wait until it next waits on it, so the interval covers the pass, the pass's tail
+    after it releases the lock, and any wait of that thread for the mechanism's lock. A worker that stays
+    in that interval past the deadline reads inert, so `file` leaves `yuzu.spark_mechs` and the shipped
+    `YuzuSparkFileMechanismInert` rule (a deficit rule that names no cause) can fire after its 10 minute
+    hold. It clears by itself when the pass ends, and the worker then logs one warning-level line
+    (unless the agent is stopping: the loop exits first and nothing is logged),
+    `spark_file: worker ran one pass for N ms (stall deadline M ms): the file mechanism read inert from
+    the deadline until the pass ended`. Nothing is logged when the stall begins, because a stuck thread
+    cannot log. `boot_inert` is untouched: Guardian still treats the mechanism as armable (a rule is not
+    reclassified Unsupported). If the mechanism's lock is held across the stalled interval, either by
+    the worker's own pass or by a caller thread the worker is waiting on, `watch()` waits for the lock
+    rather than failing and is neither refused nor completed until the lock is released. The File worker has no death path to report (it leaves its loop only
+    when stopped), so `worker_dead` stays false. Accepted limits (owner rulings): a worker parked in its idle
+    wait that dies or wedges is not detected, nor is a hung operating system call on the detached probe,
+    verify or re-arm lanes; the wire carries no cause (#8987); on Windows a pass in flight across a long
+    suspend can read stalled on wake; forced native thread termination is not proven covered. Also not
+    covered, and not an owner ruling: a worker whose passes keep completing but starve an obligation (the
+    pulse measures an interval, not progress), so a listed `file` is not proof the worker is serving. The
+    Registry sweeper still has no hang detection (a later stage).
+  - 2026-12-05 - #7877 R3 PR-A and #8848 (Windows only; the Registry mechanism is not enabled in
+    production, `prefer_spark_` is false, and the factory path-verification interval is 0) - the
+    Registry mechanism can also hold a name-only change notification on each ancestor of a watched
+    key that it can open and register (the ancestor event chain), armed only by a positive
+    path-verification interval. A signal stages one event verification per watch per 5 s on the
+    verification lane, and a decided answer settles the chain debt (only when the install ran:
+    otherwise the snapshot is voided and the debt stays owed) and, for a Target watch, sends the
+    watch's synthetic fire (an Ancestor watch has no key to have changed and stages none): that is
+    how a parent renamed away and back inside one interval is noticed, through an ancestor the chain
+    holds. Two rules go beyond the original plan. The repair pull: when a re-arm replaces a
+    complete chain with a partial one for a transient cause, the periodic check can be pulled
+    forward to about one floor (5 s) after the install, once per partial episode. The unnamed-watch
+    strike: an event verification of a watch that recorded no key name cannot
+    decide, so a decided answer is counted as a strike and three strikes fault the watch; any
+    signal counts, so unrelated sibling churn can fault an unnamed watch after about three floors
+    (15 s), once per unnamed episode (a residual in the flip-gate register). A parent renamed away and back
+    is not noticed through a level a partial chain does not watch, while the one-shot wait is spent
+    (up to about 15 s after a signal when the verification lane has room, and longer while launches are refused; derived), for a re-pointed registry link, for the ancestors of
+    an `HKCR` watch, or for a root-sheltered watch after a hive reload (no notification is promised to
+    recover that one, only the sampled check does; with the check off it stays deaf until the next change among the names under the HKU root, with it on the deaf window is bounded by the interval (at least 5 s) plus the sweep wake, probe latency and back-off; a bounded post-reload recheck for root-sheltered watches is a recorded follow-up, #9650). The chain has no switch of its own, and no rate bound is enforced on commits or
+    confirming opens. The per-watch Registry warnings (seven kinds: the last two, a partial chain and owed chain work that stayed unlaunched for three floors while the watch was Idle, are new here) gain a one-hour hold-off per watch and kind. The seventh, the starvation warn, prints a threshold ("for at least N s", 15 at the 5 s floor), gives the cause as "the verification lane had no room, or the sweeper did not reach the watch in time", is not repeated within a starvation episode and is logged at most once an hour per watch; a line the hold-off held off waits until the hour is over, and a line that was never emitted (a failed staging, or a log call that threw and was given back whole) is staged again on the next Idle visit. A launch the lane declines parks the watch Deferred, and that ends the episode, so a persistent launch refusal does not produce the line and is seen only in the test-only counters `chain_verify_refused` and `verify_admission_rejected` (residual (5) in the flip-gate register).
+    The chain's cost (handles, thread-pool waits, Security-log events) is not measured. Handles and
+    kernel registrations grow with the number of watches times (K-1) ancestors (K path components);
+    the pool waits are two per watch and the waiter threads about one per 64 waits, and neither
+    depends on the path depth. The ADR-0021 amendment is owed (#9658): the opt-in cost is no longer
+    O(mechanisms) threads. (#7877 was closed 2026-12-05; the live tracker is #9604.)
+  - 2026-12-14 - #8988 (status note; no design change): the Service mechanism alerts ship,
+    `YuzuSparkServiceMechanismInertWindows` and `YuzuSparkServiceMechanismInertLinux` (the File and
+    Registry query shape with `mechanism="service"`, one rule per OS, warning, 10 m hold, untuned).
+    The "No Service alert (#8988)" limits recorded in the 2026-12-03 entries above are superseded.
+    The Linux rule also counts every agent that never lists `service` (no systemd system bus, a bus
+    without systemd, or a build without libsystemd), so it stays firing where such agents report. A
+    flapping worker or bus restarts the hold on each healthy sample and may never fire (no
+    hysteresis, #9508); a worker that wedges in its idle wait is still not detected.
+
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -222,7 +398,28 @@ Verified safe to change now:
   restart (R5.7 (g)(1)). **FIXED (#4685):** Guardian's capability filter now keys off the
   additive `boot_inert` field rather than the union `inert`, so a rule reconciled during a
   transient runtime-degraded episode stays Arm/Committed instead - the delta this bullet used to
-  document no longer exists for that case.
+  document no longer exists for that case. The same holds for the runtime states the Service
+  mechanisms gained in #8985 (worker thread dead, system bus lost on Linux, pass stalled) and for a File worker
+  stalled inside a pass (#8985 Stage 2): they fold into `inert`
+  and never into `boot_inert`, so its rules stay supported rather than `Unsupported`; a dead
+  Service thread then refuses new watches (a failed arm, not an unsupported rule), while a stalled worker is
+  never refused as unsupported (if the mechanism lock is held across a File stall, by the worker's own pass or
+  by a caller thread the worker is waiting on, `watch()` waits for the lock rather than failing, and
+  is neither refused nor completed until the lock is released).
+  Where Guardian records such a refused arm, and whether a later reconcile retries it, has not
+  been verified: a check for the flip.
+  At the Guardian layer (dormant while `prefer_spark_` is false) a lock-held stall is not seen as
+  a refused arm. The engine's arm is the non-waiting attach (`attach_rule(NonWaiting{}, ...)`,
+  `guardian_engine.cpp`), so the backend call runs on a detached runtime worker. A claim still
+  unresolved after `backend_op_deadline` (5 s by default, `guardian_spark_runtime.hpp`) is
+  abandoned as Wedged by the maintenance pass on the next heartbeat tick: it is counted as a failed
+  resolution in the arm-acknowledgment ledger, the policy generation is held and not acknowledged,
+  an identical re-push is Suppressed for up to `kWedgeSuppressMaxDecisions` (10) decisions and only while the Application is
+  younger than `kWedgeSuppressMaxAge` (270 s), and a forced Reapply after that does not unstick the wedged claim (`guardian_arm_ack.hpp`). The claim
+  is released only when the blocked worker returns: a late success is adopted, a late failure lets
+  the next push re-arm the rule. The blocked worker also holds the engine's per-type
+  mechanism-operations mutex (`spark_engine.cpp`), so other File arms and disarms queue behind it.
+  This is read from the code and comments and was not measured with a stalled worker.
 - **Nothing server-side breaks.** The Guardian status surface is still mock/placeholder
   (§Health/status surface), so no server code validates status tokens yet. This is the
   cheapest moment to introduce one; rung 4 owns its wiring.
@@ -492,7 +689,7 @@ runtime cannot tell which. Only (3) is bounded by a deadline and marks the key
 attempt until the original worker's call completes (if ever) and clears the marker.
 The two stuck states, side by side so they are never conflated: **wedged** =
 dispatched, timed out, holds its generation and has identical re-pushes suppressed
-while it is outstanding (R5.3, #5459 option D), recoverable when its late result
+while it is outstanding (R5.3, #5459 option D; a push that carries `emit_verdicts` is never suppressed, see the 2026-11-24 update below), recoverable when its late result
 arrives (ruling 14(b) below); **congestion-expired** = outcome (2), never dispatched,
 never suppressed (ruling 14(a) below), recovers only on the next successful re-apply.
 This
@@ -589,7 +786,7 @@ post-flip package. **Consequence under ruling 14(a), stated explicitly:** a same
 stall can no longer cause healthy sibling keys to be treated as wedges, because
 admission congestion is not a suppressible wedge (ruling 14(a), as amended by #5459);
 the consequence is instead that the affected generation's acknowledgment
-is HELD, with the server's 25 s `full_sync` retry re-applying the whole push until the
+is HELD, with the server's `full_sync` retry (25 s, backing off to 300 s since #5612) re-applying the whole push until the
 contention clears. `yuzu.guardian_arm_failed` is therefore intended to carry a reason/phase
 (admission-expiry / admission-rejection / dispatched-timeout, R5.3; since #5168 a
 congestion refusal that is parked and never admitted is logged as
@@ -675,7 +872,7 @@ only once every rule accepted under it has armed - a wedged rule HOLDS the
 generation (see "A wedged key HOLDS", below) - never on acceptance alone. An **episode**, here, is one accepted
 rule's not-yet-resolved arm attempt under a given generation — a rule that has already
 armed has no episode left to be pending, so it does not count against the condition
-below. A same-generation re-push (the server's 25 s `full_sync=true` heartbeat retry)
+below. A same-generation re-push (the server's `full_sync=true` heartbeat retry, 25 s backing off to 300 s since #5612)
 is a no-op while every *outstanding* episode for that generation is still genuinely
 pending and within its deadline, or is an outstanding wedge (#5459) — including the ordinary case where SOME rules in the
 push have already armed and the rest are still resolving, the common shape of a
@@ -700,16 +897,16 @@ true) or from a fresh successful application. When the wedged claim pops without
 recovery (a late refusal, a throw, a failed adoption, or a completed compensating
 teardown) the live re-read in `decide_retry()` no longer finds an outstanding wedge,
 the next identical push is a Reapply, and the rule re-arms through the normal path.
-**Safety valve:** `decide_retry()` suppresses on a wedge at most
-`kWedgeSuppressMaxDecisions` (10) times per Application, then returns one forced
-Reapply; the counter is reset only by `begin_application()` and `retire()`. It is a
-decision-count bound, not a wall-clock one: `decide_retry()` has one production caller
-(`apply_rules()`), so it counts pushes. The push interval is
-`ceil(25 s / heartbeat) x heartbeat` (the server's 25 s minimum rounded up to a whole
-number of heartbeats), so at the 30 s default heartbeat the forced Reapply is about 330 s
-(eleven pushes) after the hold starts, about 275 s at a 25 s heartbeat (later if jitter
-delays a push to the next heartbeat), and other
-heartbeat intervals scale. The forced Reapply re-arms every
+**Safety valve:** `decide_retry()` returns a forced Reapply once it has suppressed on a
+wedge `kWedgeSuppressMaxDecisions` (10) times in an Application, or once the Application is
+`kWedgeSuppressMaxAge` (270 s) old, whichever comes first (#10432). Both are reset by
+`begin_full_application()`, `begin_delta_application()` and `retire()` (#5547: a delta
+replacement restarts them, so alternating deltas and full pushes give no per-wedge
+elapsed-time bound). `decide_retry()` has one production caller (`apply_rules()`), so
+neither acts without a push. The server backs off an agent that stays behind (25 s doubling
+to 300 s, #5612): at the 30 s heartbeat the first forced Reapply of a continuous hold is
+about 7 minutes in and later ones about 5 minutes apart (arithmetic).
+The forced Reapply re-arms every
 rule in the push that is not healthy and unchanged (#4415, flip gate AC-18; every rule before
 it) but does NOT unstick the wedged claim (an identical re-observation
 returns the existing claim); it bounds the dependence on the suppress classification
@@ -724,8 +921,24 @@ sibling is skipped (flip gate AC-18), so this applies only to a sibling the push
 that is not skip-eligible. Before #4415 the valve only delayed the onset for a healthy
 sibling: the first forced Reapply withdrew it, its expired re-arm was a counted non-wedge
 failure, and the `resolved_failed != failed_receipts.size()` check below answered Reapply on
-every later push (about one per heartbeat) for as long as the hang lasted. `[5459fu10]`
+every later push (one per heartbeat at first, one per 300 s once backed off, #5612) for as long as the hang lasted. `[5459fu10]`
 now pins the skip, not the old cascade.
+
+**Update 2026-11-24 (#5718): a flagged push (`emit_verdicts`, the census resync) is never
+Suppressed.** The paragraphs above describe `decide_retry()` suppressing an identical re-push
+while a wedge is outstanding. `GuardianEngine::apply_rules` now skips that check for a push
+that carries `emit_verdicts`, which only the operator push routes set (never the heartbeat
+reconcile re-push, a Baseline deploy or a Baseline delete). The flag is not part of the push
+content id, so without the bypass an identical flagged push could not be told from the
+heartbeat retry and would be swallowed while a wedge is outstanding. A flagged push is always a
+Reapply: it starts a new Application, and `wedge_suppress_count` restarts at 0, the same effect
+as the safety valve's own forced Reapply, with no new state. **The hold is NOT waived.** An
+identical arm of the wedged key is re-observed (the existing claim is returned, no second arm
+is started), the generation is not acknowledged, and `can_advance()` still has no wedge
+escape. A healthy unchanged rule is left alone and a rule that is not healthy is rebuilt, as in
+any Reapply. The storm cases S1 to S7 in
+`tests/unit/test_guardian_spark_reapply_skip_engine.cpp` pin this for three flagged pushes in a
+row.
 A wedged key stays wedged until its own worker returns or the agent restarts
 (**restart is a
 remediation only for a *transient* wedge — for a *permanently* wedged target, restart
@@ -748,7 +961,7 @@ service name, or registry hive and key) so it is no longer matched to the hung c
 the rule out of the push has an ordering rule: the push is built from the deployed snapshot
 and then filtered on the live rule row, so disabling the rule or narrowing its scope or OS
 target flows with the next automatic re-push, whereas removing a member from the Baseline is
-staged until a Re-deploy (a fleet-wide full push that also publishes every other staged member
+staged until a Re-deploy (a full push, to the agents connected to the server that handles it, that also publishes every other staged member
 edit on that Baseline). Neither the full-push exit nor the re-key exit is unconditional: the
 hung call keeps the call lock of its mechanism type while it is inside a mechanism call (the
 holder can be any hung same-type watch, unwatch or compensating teardown, including one the
@@ -762,8 +975,10 @@ success is torn down, whereas re-adding the same rule and spec re-observes the c
 at once and lets a late success be adopted; a different rule id on that key is refused
 (`kSparkKeyWedged`) and becomes an ordinary failure. The operator-facing statement is in the
 user manual's wedged-rule hold note and flip-gate AC-1. An omitting delta push is a
-different case: it ends the hold in the ledger without a full push but drops the retry
-obligation (known limit below; flip-gate AC-1 and AC-11). A genuine refusal
+different case: since #5547 it does not end the hold. The ledger carries the omitted
+rule's unresolved outcome into the new application, so the generation stays held until a
+full push, or a push naming the rule, replaces it (known limit below; flip-gate AC-1 and
+AC-11). A genuine refusal
 (a DISPATCHED call that returned a failure - backend refused or worker threw - or an
 admission rejection that is TERMINAL - `AlreadyRunning`, `LaunchFailed` or
 `Stopped` - where no call was attempted; a congestion rejection is parked and redriven
@@ -779,7 +994,7 @@ and those held rules force Reapplies while the wedge itself stays outstanding; n
 generation is promised to acknowledge within any number of re-applies.
 **Zero-accepted push:** a push whose every rule is refused at
 admission has nothing pending and nothing armed; its generation does NOT advance
-vacuously - it stays behind and the 25 s retry re-applies it, because an
+vacuously - it stays behind and the server's retry (25 s, backing off to 300 s since #5612) re-applies it, because an
 admission-rejected rule counts as accepted-and-unresolved for the predicate.
 **Completion ownership and recovery under the hold:** a held wedge's dispatched
 operation has an owner (its retained per-key claim, R5.2), and its eventual result is
@@ -787,7 +1002,7 @@ applied under ruling 14(b); holding the generation never discards or orphans tha
 completion. A late success on a still-wanted rule is adopted and the recovery drain
 acknowledges the generation; a late failure, or a late result that is not adopted,
 pops the claim and the next push re-arms the rule (above). Because the generation is
-never acknowledged in between, the server's `full_sync` re-push (25 s minimum
+never acknowledged in between, the server's `full_sync` re-push (25 s, backing off to 300 s since #5612; minimum
 interval, `server.cpp`) keeps arriving and is the retry owner: an unadopted late
 failure can no longer leave an acknowledged-but-unarmed rule. **The costs, stated
 plainly:** (1) the hold is UNBOUNDED, a never-returning arm holds the generation
@@ -798,35 +1013,63 @@ apply failure also holds the generation (`can_advance()` needs `resolved_failed 
 `resolved_failed != failed_receipts.size()` check; `check_boot_inert_false_but_watch_refused_stays_failed` in
 `test_guardian_engine_spark_reconcile.cpp` holds `policy_generation() == 0` across
 retries), so corroborate with `yuzu.guardian_arm_failed`/`arm_pending`, the
-compensation age/deadline tags and the agent log before concluding wedge); (2) the server applies no back-off (none is added by #5459; FU-13 in the flip gate, tracked on #5504), so a held agent
+compensation age/deadline tags and the agent log before concluding wedge); (2) #5459 added no server back-off (FU-13 in the flip gate, tracked on #5504) and #5612 adds one, so a held agent
 costs one `guaranteed_state.reconcile` audit row per push, about one per 30 s
-heartbeat at the default (the push interval is `ceil(25 s / heartbeat) x heartbeat`, so other intervals scale), plus a forced Reapply
-about every 330 s from the safety valve (before #4415 a full teardown and re-arm of every rule;
+heartbeat at first and one per 300 s once backed off (the push interval is `ceil(25 s / heartbeat) x heartbeat`, so other intervals scale), plus a forced Reapply
+after every 10 suppressed pushes from the safety valve, or once the Application is 270 s old (about 7 minutes in, then about every 5, at the 30 s heartbeat) (before #4415 a full teardown and re-arm of every rule;
 since then only of a rule that is not healthy and unchanged, AC-18, and a healthy same-type
 sibling no longer turns every later push into a Reapply, AC-16) (re-arm recaptures only
 a Spark-first-captured `FileHashEquals` baseline that was lost, never written or overwritten, #4045: the
 remaining cases are enumerated in the flip gate's AC-10; `apply_rules` persists staged
 captures within its pass budget first (the remainder is handed to the new arm from memory)
 and persisted baselines are re-seeded on every arm); (3) an operator delta push (`full_sync=false`)
-during a hold flips the push identity twice and resets the suppression budget;
+during a hold flips the push identity twice and resets the suppression budget (#5547: the
+budget restarts on every replacement, delta or full, so alternating deltas and full pushes
+give no per-wedge elapsed-time bound);
 (4) recovery needs a live connection (the maintenance tick runs on the per-connection
 heartbeat thread). Known limits NOT fixed here: a delta push (`full_sync=false`) that
-OMITS a still-desired unresolved rule replaces the sole application wholesale
-(`GuardianArmAckLedger::begin_application`) and so
-drops that rule's retry obligation: the fresh application can then satisfy
-`can_advance()` and acknowledge, after which the omitted wedged claim has no owning
-application (pre-existing, since the old waiver code replaced the application the same
-way; the Spark path is dormant; no current production route emits an omitting delta,
-because the REST and MCP operator pushes default to `full_sync=false` but carry the
-full OS/scope-filtered deployed inventory, the REST `POST /api/v1/guaranteed-state/push`
-handler in `rest_api_v1.cpp`, the MCP `push_guardian_rules` tool in `mcp_server.cpp` and the
-`guardian_push_fn_` fan-out in `server.cpp`; so the default flag is not itself the hazard,
-a push that omits a still-desired rule is; follow-up FU-12 in the flip gate, #5547); an
+OMITS a still-desired unresolved rule no longer drops that rule's retry obligation
+(#5547; before it, `GuardianArmAckLedger::begin_application` replaced the sole
+application wholesale, so the fresh application could satisfy `can_advance()` and
+acknowledge while the omitted wedged claim had no owning application).
+`begin_delta_application()` now carries every unresolved per-rule outcome of a rule the
+delta does not name: pending receipts, retained wedges, drained failures
+(`failed_ids`) and synchronous failures (`sync_failed_ids`), each with its boot-origin tag.
+A rule the delta names is not carried, and a full push carries none of them. What the
+carry guarantees and what it does not: it holds the generation; a carried pending arm stays
+counted in `arm_pending`, and a carried wedge or drained failure in `arm_failed` (Spark path
+only), whereas a carried synchronous failure and the application-wide latch hold the
+generation without being counted in either (`arm_stats()` reads `pending.size()` and
+`resolved_failed` only), and `prefer_spark_=false` emits no arm
+pair; it does not re-attempt the omitted rule, because a repeat of the delta
+processes only the rules it names, and the server's heartbeat reconcile re-pushes a full
+push only while the agent reports a generation behind the server's. The REST and MCP
+pushes do not bump the generation (`server.cpp`, the comments in the push lambda that read,
+never bump, the generation), so a delta applied at the generation the agent already holds
+is not followed by an automatic full push: the hold lasts until a full push or a later
+generation (baseline deploy does bump it and sends a full push to the agents connected to the server that handles it, which retries the hold, except that a wedged rule stays held until its hung call returns, or another exit in flip gate AC-1 applies (a full push that drops it, an edit that changes its watch target, or an agent restart, each with AC-1's conditions); deleting a deployed Baseline does too, but withdraws every Guard that no other deployed
+Baseline delivers, so it is not a repair; `guardian_routes.cpp`). The suppress budget restarts on every replacement (flip gate AC-11 (4); as before #5547).
+The unattributed legacy debt (the application-wide latch from a full push's rule-key
+sweep, key delete or teardown failure, or a put_rule failure) is carried as
+`inherited_latch` and discharged only at the tail of a full push whose synchronous phases
+all succeeded (a clean synchronous tail shows that withdrawals were issued and queued, not
+that, for a Spark-attached rule, its backend disarm completed; the ledger does not track Disarm claims); this is live at
+`prefer_spark_=false`, where before the next operator delta forgot it. Known costs: the carried set is bounded by the distinct rule ids pushed since
+the last full push (a cardinality bound, not a work or memory cap; each replacement copies
+it under the engine lock); the carried AC-15 shape (a wedge adopted or settled before the
+agent retained it) is counted as an ordinary failure and persists until a full push or a
+push naming the rule, where before it cost one avoidable Reapply (flip-gate AC-15, FU-14).
+The omitting-delta exposure is not claimed to be impossible on any production route; the
+REST and MCP operator pushes and the `guardian_push_fn_` fan-out build each push from the
+deployed set, so the default flag alone is not proven to omit a rule (follow-up FU-12 in
+the flip gate, #5547); an
 agent restart gap (the boot
 Application opens at the loaded acknowledged generation with an empty `content_id`;
 a failed boot re-arm, formerly never retried, is resolved by #5513: the agent reports
 generation 0 (intermittently, with an agent-side back-off between failed catch-ups) with the
-`yuzu.guardian_boot_rearm_unresolved` tag until a push applies cleanly; a legacy guard that returns false at arm is the boot-path analogue of #2797's
+`yuzu.guardian_boot_rearm_unresolved` tag until a push applies cleanly (an unrelated delta
+does not clear it since #5547, except when the boot application could not be opened, the
+known residual in flip gate AC-13); a legacy guard that returns false at arm is the boot-path analogue of #2797's
 `apply_rules` defect and stays uncovered); a content-identity gap (before #4415 an
 identical re-observation matched `rule_id` and spec only, #5512; since then it also requires
 identical content, and changed content over a wedge queues a follower, flip gate AC-14); a wedge that is adopted or
@@ -857,8 +1100,10 @@ heartbeat-thread stall.
 
 **R5.3 as implemented (rung 9c PR-2 Unit 5/6).** `GuardianArmAckLedger` is the
 concrete per-application tracker this section's "apply_rules() tracks, per accepted
-rule, whether its arm has resolved" describes. `begin_application(generation,
-content_id, full_sync, applied)` opens ONE current application, never a history -
+rule, whether its arm has resolved" describes. `begin_full_application(generation,
+content_id, applied)` and `begin_delta_application(generation, content_id, applied,
+named_rules)` (#5547; they replaced the single `begin_application(generation, content_id,
+full_sync, applied)`) open ONE current application, never a history -
 a receipt from a superseded application resolving later is simply no longer in any
 ledger's pending set, safe by construction since an `ArmReceipt` is an OBSERVATION
 handle, never an owning one. `add_pending()` registers each `Accepted` rule's
@@ -1036,7 +1281,7 @@ to the RETRY gate. The bullets below describe what is built now; where the earli
 design is mentioned it is named as the earlier design.
 
 - **What was removed.** `kReapplyWaiverThreshold`, `Application::reapply_count` and its
-  test accessor, the identical-content carry-forward in `begin_application()`, and the
+  test accessor, the identical-content carry-forward in the former `begin_application()`, and the
   waiver branch of `can_advance()`. With them went the cross-rule funding consequence
   the waiver had (a sibling's ordinary, now-cleared failure could prime the shared
   counter so that a different rule's wedge was waived on its first observation, and a
@@ -1064,8 +1309,8 @@ design is mentioned it is named as the earlier design.
   outstanding wedge was found the old result stands (empty `pending` is Reapply, which
   preserves the failed-generation-persist retry, sec-1/arch-1; non-empty all-pending is
   Suppress). Otherwise the safety valve applies: after
-  `kWedgeSuppressMaxDecisions` (10) wedge suppressions one forced Reapply, and the
-  counter resets only in `begin_application()`/`retire()`; else Suppress. A popped,
+  `kWedgeSuppressMaxDecisions` (10) wedge suppressions, or once the Application is
+  `kWedgeSuppressMaxAge` (270 s) old, one forced Reapply, and both reset in `begin_full_application()`, `begin_delta_application()` and `retire()`; else Suppress. A popped,
   late-failed claim therefore never suppresses, even before the next drain (its sticky
   `Wedged` status may remain, but it is no longer the Dispatched FIFO front).
 - **The "outstanding wedge" classification (formerly the "K-eligibility gap").**
@@ -1098,13 +1343,14 @@ design is mentioned it is named as the earlier design.
   have made every held push pay a full teardown). **Suppression may include
   compensation; acknowledgment never does.**
 - **Acknowledgment is the conservative branch only.** `can_advance()` is `current_ &&
-  pending.empty() && !latched_failure && resolved_failed == 0`. An outstanding wedge, a
+  pending.empty() && !latched_failure && !inherited_latch && resolved_failed == 0 &&
+  sync_failed_ids.empty()` (`guardian_arm_ack.cpp`). An outstanding wedge, a
   compensation-pending wedge and every ordinary failure keep `resolved_failed > 0`,
   so the generation stays held until a genuine recovery (the recovery drain
   decrements it for an adopted late success) or a fresh successful application
   replaces the Application.
 - **Suppression never touches the runtime.** A Suppress returns before
-  `begin_application()` and before any teardown: no failed receipt is erased, no
+  `begin_*_application()` and before any teardown: no failed receipt is erased, no
   failure telemetry decremented, no application retired, no rule withdrawn, no claim
   or compensation permit released, no failed rule represented as armed - matching
   "Completion ownership and recovery under the hold" and "Three separate transitions,
@@ -1112,7 +1358,9 @@ design is mentioned it is named as the earlier design.
   hold and clears on a genuine recovery (PR-5d's existing mechanism, unchanged). Note
   the claim-scoped #5403/#5404 age and deadline gauges do NOT dip on a forced
   Reapply (they are scoped to the claim/runtime); only `yuzu.guardian_arm_pending` and
-  `yuzu.guardian_arm_failed` are Application-scoped and reset on one.
+  `yuzu.guardian_arm_failed` are Application-scoped and reset on one. Since #5547 a forced
+  Reapply that is a delta no longer resets the entries of the rules it omits (they are carried);
+  a full push resets them.
 - **The drain-time linearization gap is removed, not relocated.** Under the waiver an
   eligibility read taken at the heartbeat drain authorized an acknowledgment, so a
   completion landing between that read and `persist_generation_locked()` (a late
@@ -1183,12 +1431,13 @@ design is mentioned it is named as the earlier design.
   generation forever (intended). A push whose unresolved set mixes a wedge with a
   congestion or ordinary failure forces a Reapply every time. A delta push
   (`full_sync=false`) during a hold flips identity twice and resets the suppression
-  budget. A delta push that OMITS a still-desired unresolved rule replaces the sole
-  application (`GuardianArmAckLedger::begin_application`) and drops that
-  rule's retry obligation, so the fresh application can acknowledge while the omitted
-  wedged claim has no owning application; pre-existing (the old waiver code did the
-  same), dormant, and no current production route emits an omitting delta (see the
-  known-limits list above); follow-up FU-12 in the flip gate (#5547). Recovery needs a
+  budget (and, since #5547, restarts it on every replacement, delta or full). A delta push that OMITS a
+  still-desired unresolved rule no longer drops that rule's retry obligation (#5547):
+  `GuardianArmAckLedger::begin_delta_application` carries the omitted rule's unresolved
+  outcome into the new application, so the generation stays held; this is live at
+  `prefer_spark_=false` for the application-wide latch (see the known-limits list above for
+  what the carry does and does not guarantee, including the same-generation case the
+  server's reconcile does not retry); follow-up FU-12 in the flip gate (#5547). Recovery needs a
   live connection (the maintenance tick runs on the per-connection heartbeat thread).
   Content identity (#5512, closed by the #4415 PR): an identical re-observation now requires
   identical content as well as `rule_id` and spec, so an edit that leaves the watch target the
@@ -1303,7 +1552,7 @@ settled via Astra (codex opine) + Fable (advisor) review, both checked against
    The corrected gate is `!prefer_spark_ || stopped_ || spark_availability_ !=
    Available`, layered on `GuardianArmAckLedger::arm_stats()`'s own `nullopt` when
    there is no current application at all - PR-2's `apply_rules()` calls
-   `begin_application()` unconditionally regardless of `prefer_spark_`, so a legacy
+   `begin_*_application()` unconditionally regardless of `prefer_spark_`, so a legacy
    (non-spark) agent has a live, empty Application on every push - gating on the
    Application's existence alone would make every non-spark agent in the fleet emit
    `arm_pending=0`/`arm_failed=0`, read by a fleet consumer as "spark arming, healthy"
@@ -1625,7 +1874,10 @@ unflagged until it flips `inert` after `kSweeperInertAfterFailures` / `kFileWork
 sweeper-failure and File worker-failure cases, and only once the flag has flipped for either; it
 does not cover a dropped report. `subscription_establishment()` itself reports
 `coverage = None` while the type's mechanism `stats().inert` is true; `established_at` is left
-untouched. That overlay is a conservative snapshot, not a coherent one: `inert` is read beside the
+untouched. Since #8985 the same overlay applies to the Service mechanisms while they read inert for a
+dead worker thread, a lost system bus (Linux) or a stalled pass, and to the File mechanism while its worker
+reads stalled, so `None` there can also sit over a watch that
+is still established (a stall is a measured interval, not proof of a deadlock). That overlay is a conservative snapshot, not a coherent one: `inert` is read beside the
 cached value, so `None` can coexist with a newer staged `Notification`, and a stale `Notification`
 can be read once `inert` has cleared. It leaves two windows open. Before the flip, at the default
 50 ms sweep cadence, Registry retries back off 50 ms then 100 ms and `inert` flips on the third
@@ -1659,12 +1911,18 @@ silent-drop case was not measured), a hung server fails the read after about 64 
 (`STATUS_CONNECTION_DISCONNECTED`, one run). A server-side rename of the watched directory gives
 no completion in 30 s, and a server-side delete gives only the child's REMOVED record, no failed
 completion in 30 s. After a failed completion the old handle stays dead until reopened. The real
-File mechanism was not run against a rename: its outcome is inferred from these results and
-`process_completion_locked`. So a local rename or move, and a rename or delete on a share, leave
-coverage at `Notification` while the target path is unwatched; #4676 tracks the resolution. Until
-it lands, a reader must treat File `Notification` as unconfirmed for a target that could be
-renamed, and a post-establishment write to the original path is only a point-in-time liveness
-check. Raw transcripts: `docs/spark-rebuild-baselines/raw/4659-file-rename-probe.txt`. (d)
+File mechanism was not run against a rename when that probe was written: its outcome was
+inferred from these results and `process_completion_locked`. Since #5719 item 5 (2026-11-14) it
+has been run on local NTFS, and it now detects a rename or move of the watched directory by
+sampling (see the 2026-11-14 entry in the history above), and since #7877 F2 also through a
+watch on the watched directory's parent (and on the parent of an ancestor shelter), where that
+parent can be watched; that does not cover a share, a filesystem that gives no file id, an
+ancestor shelter whose parent cannot be watched (only re-confirmed about every 300 s) or, at
+interval 0, a directory whose parent cannot be watched, where a rename or delete can still leave coverage at
+`Notification` while the target path is unwatched. #4676 tracks the resolution and
+is NOT closed by this change. Until it is, a reader must treat File `Notification` as
+unconfirmed for a target that could be renamed on those filesystems, and a post-establishment
+write to the original path is only a point-in-time liveness check. Raw transcripts: `docs/spark-rebuild-baselines/raw/4659-file-rename-probe.txt`. (d)
 `coverage == None` with `established_at` unset
 means never confirmed (an absent target, a pending arm or a failed arm; NOT necessarily deaf).
 With `established_at` set it means one of: the Registry one-shot flap (brief, on the order of
@@ -1715,11 +1973,20 @@ consumer of `inert` needs and two further recorded limits.
    nothing announces a flip or a clear, and a heartbeat only sees an episode it happens to sample.
    `SparkMechanismStats` now DOES tell a boot-time inert (`start()` could not bind its OS facility,
    so every `watch()` is refused) apart from a runtime one (watches are accepted but cannot be
-   served until a pass succeeds) - told apart via the additive `boot_inert` field (#4685), which is
+   served properly until a pass succeeds; while the Registry sweeper is failing, each already armed
+   watch can report at most one further change until a sweep pass re-arms it) - told apart via the
+   additive `boot_inert` field (#4685), which is
    TRUE only for the boot-time case. `inert` itself is unchanged: still the polled union both
    `emit_spark_heartbeat_tags` (the CSV) and `subscription_establishment()`'s coverage overlay read,
    since either kind of gap means "not currently serviceable" for their purposes; only Guardian's
    own capability filter narrows to `!boot_inert`.
+   Since #8985 the Service mechanisms add runtime causes to that union, each with its
+   own field (`worker_dead`, `backend_down` on Linux only, `stalled`); none sets `boot_inert`. `stalled` is an
+   active-interval measurement (one pass of the poll or SCM thread past 180 s), not proof of a deadlock.
+   Since #8985 Stage 2 the File worker adds `stalled` too (one pass of its thread, its tail, or a wait of
+   that thread for the mechanism's lock, past the same 180 s); it is the third, derived cause beside
+   `boot_inert_` and `degraded_` and has no writer in the pass-outcome code, so a recovery pass neither sets
+   nor clears it. `worker_dead` and `backend_down` stay false for File.
 3. File and Registry differ:
    - Retry wake. File's wake IS its retry: an open episode always has a retry scheduled, at the
      backoff deadline or at once if that deadline has already passed, so an otherwise idle worker
@@ -1757,34 +2024,33 @@ consumer of `inert` needs and two further recorded limits.
      failures. An alternating failure/success pattern therefore never flips `inert`. Movement of
      `pass_failed`, not `inert`, is the complete failure detector, and the #4606 harness must
      read it.
-   - Known limit: a blocked or slow log sink stalls the mechanism's own worker thread while it
-     runs, for as long as the sink blocks; only agent shutdown is bounded (the 20 s
-     `ShutdownDeadlineGuard`, `kShutdownDeadlineGrace`, armed in `AgentImpl::stop()` and in
-     `run()`'s teardown, ends in `hard_exit(4)` rather than an indefinite hang). Since #4704 the
-     two mechanisms share one shape for their pass-outcome lines (`pass failed`, `failing
-     persistently`, `pass recovered`): each is written OFF `mu_`, after the pass's bookkeeping
-     has released the lock. File: `log_pass_outcome()` (`spark_file.cpp:2941-2956`), called
-     after `lk.unlock()` at `:3316-3317` and `:3371-3372`. Registry: its own `PassOutcome` /
-     `log_pass_outcome()` (`spark_registry.cpp:1883-1912`), called after the `lk.unlock()` on
-     each of `sweeper_main()`'s two branches (recovery, and failure with the inert transition).
-     Before #4704 those three Registry lines ran while `mu_` was held, so a stalled sink there
-     also stalled every other `mu_` caller (`arm()`, `disarm()`, `apply_test_controls()`), a
-     strictly worse consequence than File's; the fix mirrored File's shape, not a shared async
-     primitive (ruled 2026-09-24). What a stalled sink still stalls, on either mechanism, is
-     that worker's own loop (File: IOCP draining; Registry: the next sweeper pass and any
-     re-arm or establishment report it owes) and the worker join in `stop()`;
-     `arm()`/`disarm()`/`stats()` keep working for a stall on one of the three pass-outcome
-     lines above. Registry's per-key `warn` lines (`fail_backend_locked()`,
-     `resolve_probe_locked()`, `park_lost_locked()`) are still written under `mu_`; they were
-     outside #4704's ruled scope and are tracked as #4999 (amended post-filing to correct a
-     stale citation and add `publish_locked()`'s own two sites, 5 total). File has its own
-     analogous per-key sites still under its own lock (e.g.
-     `defer_backend_retry_locked()`/`fail_backend_locked()` reached from `watch_incarnation()`),
-     tracked separately as #5002. Both issues are currently E6-capped by the same
-     `prefer_spark_=false` compensating control and are likely superseded once #4666's async log
-     hand-off is wired in as the process's default logger (#4666's own PR-2, already a blocking
-     F14 precondition here for unrelated reasons) - re-check whether either issue's fix is still
-     needed once that lands, rather than assuming per-site surgery is still required.
+   - Known limit: a blocked or slow log sink delays the agent's log lines and, past the queue
+     bound, loses them; it does not stall the mechanism's own worker thread (read from the code,
+     not measured on the File worker or the Registry sweeper). Since #4666 PR-2 the
+     agent's default spdlog logger is an asynchronous hand-off (`LogHandoff`,
+     `agents/core/src/log_handoff.cpp`: one `spdlog::async_logger` with `overrun_oldest`, a queue
+     of `kLogQueueCapacity` = 8192 messages and one writer thread; `main.cpp` installs it before
+     the agent is run). The spark translation units are compiled into the agent core library and
+     log through that default logger, so a `spdlog::` call there formats the line, queues it and
+     returns without waiting for sink I/O or for queue space (`flush_on(warn)` flushes on the
+     writer thread). What a blocked sink does stall is the writer thread, and so the agent's log
+     output, and the log teardown at shutdown, which is bounded by `kLogTeardownGrace` (2 s) and
+     ends in `hard_exit(5)`. Nothing in the shipped agent reads the stall or discard counters
+     (`StallObservableSink`, `overrun_total()`). Since #4704 the two mechanisms share one shape
+     for their pass-outcome lines (`pass failed`, `failing persistently`, `pass recovered`): each
+     is written OFF `mu_`, after the pass's bookkeeping has released the lock (File:
+     `log_pass_outcome()` in `spark_file.cpp`; Registry: its own `PassOutcome` /
+     `log_pass_outcome()` in `spark_registry.cpp`). Before #4704 those three Registry lines ran
+     while `mu_` was held, so with a synchronous logger a stalled sink there would also have
+     stalled every other `mu_` caller (`arm()`, `disarm()`, `apply_test_controls()`); the fix
+     mirrored File's shape, not a shared async primitive (ruled 2026-09-24). Registry's per-key
+     `warn` lines (`fail_backend_locked()`, `resolve_probe_locked()`, `park_lost_locked()`) are
+     still written under `mu_` and are tracked as #4999 (amended post-filing to correct a stale
+     citation and add `publish_locked()`'s own two sites, 5 total); File's analogous per-key sites
+     (e.g. `defer_backend_retry_locked()`/`fail_backend_locked()` reached from
+     `watch_incarnation()`) are tracked as #5002. With the hand-off in place those lines cost
+     formatting and a queue push under the lock, not sink I/O. Both issues were still open on
+     2026-11-29; whether their per-site change is still wanted is to be re-checked on them.
 5. The `pass_failed`, `pass_failures_consecutive` and `pass_backoff_ms` counters are readable only
    through the test seam (`file_debug_counters_for_test`, Windows only). The operator-visible
    signals are the log lines `spark_file: worker pass failed (consecutive #N) - retrying in M ms`,
@@ -1793,12 +2059,91 @@ consumer of `inert` needs and two further recorded limits.
    `yuzu.spark_mechs`. The fleet series STILL cannot tell a boot-time inert from a runtime one even
    after #4685: `boot_inert` is agent-local only (Guardian's own in-process capability filter),
    never serialised onto the wire or into the heartbeat - this fix does not give fleet telemetry a
-   way to distinguish startup refusal from runtime degradation - and no alert on
-   `yuzu_fleet_spark_mechanisms` ships today. A per-OS, per-mechanism alert is an F14
-   precondition: it needs a `for:` hold of at least two heartbeats so a self-clearing episode does
-   not fire it, a paging alert wants at least 10 minutes, tuned on fleet data, and it compares
-   `_reporting` with the one mechanism's series, not the sum over mechanisms (see
-   `docs/user-manual/metrics.md`).
+   way to distinguish startup refusal from runtime degradation (#8987; see the
+   #2084 status note under Inert-mechanism distinguishability). A per-OS, per-mechanism alert is
+   an F14 precondition: it needs a `for:` hold of at least two heartbeats so a self-clearing
+   episode does not fire it, a paging alert wants at least 10 minutes, tuned on fleet data, and it
+   compares `_reporting` with the one mechanism's series, not the sum over mechanisms (see
+   `docs/user-manual/metrics.md`). **Shipped for Windows File and Registry (#2084):**
+   `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert` (group
+   `yuzu-fleet-spark-mechanism`), each against its one series with `for: 10m`. Against the
+   requirement above: they are severity warning, not paging; their threshold and hold are not
+   tuned on fleet data; and they cover neither Service nor another operating system (the Service
+   mechanism gained its own Windows and Linux rules on 2026-12-14, #8988, see the entry at the top;
+   macOS has no mechanism). Owner
+   ruling (Dave, 2026-11-29): the untuned threshold, window and hold and the missing Service,
+   Linux and macOS alerts are tracked in one ordinary follow-up issue (#8988),
+   which does not block the flip. Their
+   limits are in `docs/user-manual/guaranteed-state.md` ("Diagnosing an inert File worker or
+   Registry sweeper (Windows)"). Issue #2084 also asked for the comparison to apply only while
+   `yuzu_fleet_spark_unsupported{os,mechanism}` is above zero. That condition is not
+   implemented: rules are classified unsupported only when an agent has `prefer_spark` enabled,
+   which no production agent does, so a rule carrying the condition could not fire; and a
+   runtime-degraded File worker or Registry sweeper lands no rule there (#4685), so the
+   condition would hide those episodes. **Owner ruling (Dave, 2026-11-28):** the warning severity
+   and leaving that condition out are accepted as satisfying this flip precondition for the
+   per-mechanism alert. The ruling was conditional on a live firing, run the same day: it
+   succeeded for the File alert, and the Registry alert reached pending only (what it covered is
+   in the runbook section named above). The ruling covers this alert precondition only.
+   **Owner ruling (Dave, 2026-11-29):** the liveness remainder of #2084, a dead or wedged Spark
+   worker that is not reported (#8985), still blocks the `prefer_spark` flip:
+   it must be resolved or explicitly accepted before the flip.
+   **Status (2026-12-02, #8985, Service mechanisms on Linux and Windows).** The Service mechanism now leaves
+   `yuzu.spark_mechs` while its worker thread is dead (the Linux poll thread, the Windows SCM thread;
+   until the agent restarts), its system bus is lost and no reconnect has yet passed (Linux only: the
+   reopen connected, the bus answered the bus-level owner probe with an owner for systemd1 and the re-arm
+   pass saw no transport failure), or one pass has run past 180 s. A bus with no systemd1 owner, at the
+   worker's first check or later, is the same bus-lost cause (the ruling of 2026-12-03 as revised on
+   2026-12-04, see the entries at the top): the mechanism is not boot-inert, so Guardian does not
+   reclassify its rules Unsupported. `YuzuSparkServiceMechanismInertWindows` and
+   `YuzuSparkServiceMechanismInertLinux` read the Service series (#8988); the Linux rule also counts
+   every agent with no systemd system bus. A brief single-agent episode can be missed by one-minute
+   sampling, a flapping worker or bus restarts the hold on each healthy sample, and the alert hold
+   applies to the fleet deficit, not to one endpoint.
+   Accepted limits: a worker that wedges while parked in its idle wait is not detected;
+   the wire carries no cause, so the fleet series cannot tell dead from stalled from bus-lost
+   (#8987); a dead Service worker is log-only for Guardian (the rule stays supported while `watch()`
+   refuses, and where a refused arm lands is a flip-time check); on Windows (and, unverified, macOS) a
+   pass in flight across a long suspend can read stalled on wake, because the steady clock is taken to count
+   sleep there (an owner premise, not measured), and on Linux a non-suspend pause past the deadline can do the same; forced native thread termination is not proven covered. This change does not resolve the
+   remainder for any other mechanism.
+   **Status (2026-12-04, #8985 Stage 2, the File mechanism on Windows).** The File mechanism now leaves
+   `yuzu.spark_mechs` while one pass of its worker thread, the pass's tail after it releases the lock, or a
+   wait of that thread for the mechanism's lock has lasted longer than 180 s. A stalled worker is inert but
+   not boot-inert, so Guardian still treats it as armable (a rule is not reclassified Unsupported); if the
+   mechanism's lock is held across the stalled interval, by the worker's own pass or by a caller thread
+   the worker is waiting on, `watch()` waits for the lock rather than failing, neither refused nor
+   completed until the lock is released.
+   At the Guardian layer (dormant while `prefer_spark_` is false) a lock-held stall is not seen as a
+   refused arm: the engine's arm is the non-waiting attach, so the backend call runs on a detached
+   runtime worker, and a claim unresolved after `backend_op_deadline` (5 s by default) is abandoned
+   as Wedged on the next heartbeat maintenance tick (counted as a failed resolution, the generation
+   held and not acknowledged, identical re-pushes Suppressed for a bounded number of decisions; a
+   forced Reapply does not unstick it). The claim is released only when the blocked worker returns,
+   a late success being adopted and a late failure re-armed on the next push, and the blocked worker
+   holds the engine's per-type mechanism-operations mutex (`spark_engine.cpp`), so other File arms
+   and disarms queue behind it. This is read from the code and comments and was not measured with a
+   stalled worker.
+   The state clears by itself when the pass ends, and the worker then logs one warning-level line, unless the agent is stopping (`spark_file: worker ran
+   one pass for N ms (stall deadline M ms): the file mechanism read inert from the deadline until the pass
+   ended`). Nothing is logged at onset, so a stall that never ends shows only as `file` missing with no
+   start error and no `worker pass failed` lines; only an agent restart clears it, and a stop waits for the
+   stuck worker with no bound of its own, so that stop is ended by the 20 s `ShutdownDeadlineGuard` (exit
+   code 4), not completed cleanly. `YuzuSparkFileMechanismInert`
+   reads the deficit of the `file` series whatever the cause, so it can fire for a stall after its 10
+   minute hold with no rule change. The File worker has no death path to report: it leaves its loop only
+   when stopped. A listed `file` means the mechanism registered, bound its OS facility at start and is not
+   in a failed-pass episode, and its worker has not been seen inside one pass longer than 180 s; it is not
+   proof the worker is serving. Two known cases read as listed although the worker is not making progress:
+   a worker deaf in its idle wait (owner ruling 67) and a worker whose passes keep completing but starve
+   an obligation (the pulse measures an interval, not progress, so repeated passes just under the deadline,
+   or a storm of short passes, never read stalled; spark_worker_pulse.hpp states this). Accepted limits
+   (owner rulings): a worker that dies or wedges while parked in its idle wait
+   is not detected, nor is a hung operating system call on the detached probe, verify or re-arm lanes; the
+   wire carries no cause (#8987); on Windows a pass in flight across a long suspend can read stalled on
+   wake, because the steady clock is taken to count sleep there; forced native thread termination is not
+   proven covered. The Registry sweeper still has no hang detection, so the liveness remainder is not
+   resolved for it.
 
 **R5.7 as implemented (rung 9c PR-6 item 2, 2026-09-19)**: the re-measurement this section
 calls for is built and run. T2 is a new runtime-side log line at the LAST statement of
@@ -1917,6 +2262,19 @@ the demoted rule keeps converging (and keeps re-arming errored_refresh_ms) at th
 cadence, so (a) backstops (b)'s resulting wire staleness. Both land in
 `guardian_spark_runtime.{hpp,cpp}` only - zero scheduler code change (the scheduler's
 existing type-lane sweeps already re-drive a demoted key's `evaluate_key`).
+
+**Update 2026-11-24 (#5718): the 5 s priority lane also serves keys owed a forced verdict.**
+The statements above that the lane serves pending-initial rules only describe the lane before
+this change. `ConvergenceScheduler::sweep_pending_initial` now works the union of
+`keys_with_pending_initial()` and `keys_with_forced_verdict()` (keys holding a rule that a
+census resync marked and whose verdict has not been sent yet), each key once, so a key that is
+in both is evaluated once. A forced pass that the outbox rejects defers its request and the key
+leaves the forced list, so a full outbox costs one read per request, not one per sweep. Each key
+has its own firewall: one key whose pass throws is counted in `yuzu.guardian_sweep_exceptions`
+and skipped for that sweep, and the keys behind it are still served (before, one throwing key
+ended the whole sweep). The forced keys are read one after another before the lane's other
+checks (subscription revalidation, retained-disarm and parked-arm redrives), so a large resync
+delays those checks by the total time of the reads (read from the code, not measured).
 
 Still OPEN and still gating the `prefer_spark` flip (folded into #2298 gate 6):
 (c) **DONE (F6).** The **server-side rollup/consumer** for the suppression/refresh/demotion
@@ -2132,6 +2490,17 @@ never a whole-startup abort (UP-4). `start_local()` re-arms sparks from the same
 rung-2 parity assertion — not assumed from the mechanism's edge behavior.
 
 ## Enforce path (ADR-0021 Decision 3 amendment)
+
+**Update 2026-12-13: the built design differs from the text below.** Enforce does not
+run on the queued-consumer thread and there is no enforce lane. Each evaluation of an
+enforce Registry or Service rule hands a signal to `GuardianFixCoordinator`, which
+holds the retry policy and writes on its own detached fixer threads (one per watched
+key, 64, plus one shared overflow thread for the keys beyond that), with no class
+quota and no executor deadline, so a blocking write does not block detection or the
+consumer thread; it holds its own fixer thread. A signal is derived
+from a live re-read, not from the queued edge: a dropped edge is picked up by the next
+convergence sweep. See `guardian_fix_coordinator.hpp` and delta registry B1. The text
+below is kept as the decision history.
 
 **Once the rung-3 enforce cutover lands, all Guardian enforce runs on the queued-consumer thread, not inline** (rung 2 is observe-only — see §Kill-switch for what enforces during the rung-2 window).
 
@@ -2553,15 +2922,34 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > every `watch()` would be refused: "looks healthy, can detect nothing".
 >
 > Rung 1 therefore ships an `inert` bit on `SparkMechanismStats`, set at `start()` by
-> each mechanism (File and Registry can also raise it at runtime, R5.7 (b)), and
+> each mechanism (File and Registry can also raise it at runtime, R5.7 (b), and the Service mechanisms and, for a stalled pass, the File worker for their runtime causes, #8985), and
 > **excludes inert mechanisms from the `yuzu.spark_mechs` capability
 > CSV** — so `yuzu_fleet_spark_mechanisms{os,mechanism}` now counts only mechanisms that
-> are registered **and functional**. Inert mechanisms still report their counters;
+> are registered and not reported inert (listed is not proof the worker is serving, see the 2026-12-04 Stage 2 status above). Inert mechanisms still report their counters;
 > inertness suppresses the capability *claim*, not the telemetry.
 >
-> Still genuinely deferred to rung 2 (#2084): the **armed-but-deaf** liveness signal (a
+> Deferred to rung 2 under #2084 when this note was written (current status below): the
+> **armed-but-deaf** liveness signal (a
 > watcher that died after arming) and `mech_unsupported_total` (an arm-rejection counter
 > — nothing arms at rung 1, so it is structurally 0). Those really do need arming.
+>
+> **Status (#2084).** `mech_unsupported_total` shipped in F7 as a live gauge of rules
+> currently classified unsupported (`yuzu_fleet_spark_unsupported`), not as a counter of arm
+> rejections, so #2084's requirement for a counter at the arm-rejection path is NOT met; that
+> remainder moved to a follow-up issue (#8986). The
+> `yuzu_fleet_spark_armed_faulted` gauge ships; its alert is still commented out. Liveness is
+> partial: Service worker death was not reported through `inert`; that remainder moved to a
+> follow-up issue (#8985), and for the Service mechanisms a dead worker thread, a lost system bus
+> (Linux) and a pass past 180 s are now reported through `inert` (R5.7 (g)(5)), and so is a File worker
+> stalled inside a pass past 180 s (#8985 Stage 2, `spark_file.cpp`); a File worker parked in its idle wait,
+> the detached File lanes, a File worker whose passes keep completing but starve an obligation (the pulse
+> measures an interval, not progress) and the whole Registry sweeper are not covered by that. Owner ruling (Dave, 2026-11-29): this liveness remainder, a
+> dead or wedged Spark worker that is not reported, still blocks the `prefer_spark` flip and
+> must be resolved or explicitly accepted before it. The fleet series also cannot tell an
+> unsupported mechanism from one that failed to register, failed at start or is degraded at
+> runtime: all are left off `yuzu.spark_mechs`. Owner ruling (Dave, 2026-11-29): that gap does
+> NOT block the flip and is tracked as its own issue (#8987). For the File
+> and Registry fleet alerts see R5.7 (g)(5).
 
 ### Not-running distinguishability (rung 1)
 A spark-capable agent reports exactly one of four postures, and each is distinguishable
@@ -2611,6 +2999,11 @@ paragraph above it) predate the implementation ladder's later resequencing: "run
 there is impl-rung-7 (the `prefer_spark` flip, rung 7.7); "rung 3"/"rung 5" are the
 P3 enforce cutover / P5 legacy deletion in the post-flip programme. Current gate
 state: `docs/spark-flip-gate.md`.*
+
+**Update 2026-12-13:** the built Spark path writes for Windows Registry and Service
+enforce rules (see §Enforce path), so the detect-only window described below does not
+apply to them. `--spark-fix-disable` stops those writes without selecting the legacy
+path. The paragraph below is kept as the decision history.
 
 `--spark-disable` default posture: **observe rung (2)** defaults to the spark path
 (safe, detection-only); the **enforce and deletion rungs (3, 5)** default to the
@@ -2716,7 +3109,11 @@ Gates, applied at the marked rungs:
   equivalence on scripted scenarios uses tolerance bands **only for observe/debounce
   noise**; enforce-class and dangerous-drift `event_type`s require **zero-tolerance
   exact match** — a tolerance band would let a real enforce divergence pass (UP-10).
-- **Resource:** detection threads drop O(rules) → O(mechanisms); idle CPU,
+- **Resource:** detection threads drop O(rules) → O(mechanisms) (the Windows File mechanism
+  additionally does O(watched directories) periodic identity-verification work since #5719 item 5,
+  one short-lived thread per directory per interval, so its steady-state cost is not O(mechanisms); the
+  Windows Registry mechanism does the same per watched key every interval when ENABLED, which is off by default,
+  floor 5 s, one short-lived detached worker per verification); idle CPU,
   wakeups/sec, **real OS thread count** (not the `watcher_units` gauge, which is a
   pool count, not `ps -T`, architect N1), and RSS old-vs-new via `/test` perf. This
   headline win is established at **rung 2** (Guardian becomes the consumer,
@@ -2761,9 +3158,11 @@ Each rung is an independently-governed PR on `dev`, run through the full
      boot failure was invisible — a failed agent emitted nothing, identical to a
      deliberate opt-out.
 
-   **Genuinely still deferred to rung 2** (#2084): the ARMED-BUT-DEAF liveness signal (a
+   **Deferred to rung 2 under #2084 at the time:** the ARMED-BUT-DEAF liveness signal (a
    watcher that dies after arming) and `mech_unsupported_total{os,mechanism}` — both need
-   arming to carry signal. The alert group is enabled at rung 2 (#2083), and NOT by
+   arming to carry signal. Current status is in the #2084 note under §Inert-mechanism
+   distinguishability: the Service worker-death liveness remainder and the arm-rejection counter
+   moved to follow-up issues (#8985, #8986). The alert group is enabled at rung 2 (#2083), and NOT by
    "counter-typing the fleet sums" — see §Fleet metrics for why that does not work.
 2. **Guardian detection consumer** — the queued consumer + arm-per-rule (with the
    `spark_key→rule` index, refcounted shared watchers, and the re-arm/initial-eval
@@ -2964,7 +3363,8 @@ Each rung is an independently-governed PR on `dev`, run through the full
      current-gauge vs cumulative-counter split per §7.7b split.
      **Landed (F7, #2298),** together with R2's terminal-state code and the
      `yuzu.guardian_backend` heartbeat tag (#2240 item 1 - the server-side flap/dark-
-     device detector, #2240 item 2, remains open).
+     device detector, #2240 item 2, remains open); the server-side reader of the tag (the fleet gauge
+     and the per-device field) has since landed under #2240.
    - **10.** Parity + durability + integration matrix. Semantic ports land **before**
      7.7b where possible; live/equivalence after. Carries the **intentional-delta
      registry** (R2 consequence 2, **shipped ahead of schedule, F12/#3386:
@@ -3084,7 +3484,10 @@ Each rung is an independently-governed PR on `dev`, run through the full
   re-arm/initial-eval contract is a rung-2 parity assertion (offline-drift-caught,
   no restart re-enforce storm).
 - Resource: `/test` perf shows the O(rules)→O(mechanisms) real-OS-thread drop at
-  rung 2.
+  rung 2 (resident watch threads; the Windows File mechanism's periodic per-directory
+  verification threads since #5719 item 5 are extra and are not O(mechanisms); the Windows Registry
+  mechanism's per-key verification workers are extra in the same way, but only when the operator
+  enables it: off by default, floor 5 s).
 - Health surface: `yuzu_fleet_spark_*` os-labelled gauges visible in UAT
   `recompute_metrics`; REST `/guaranteed-state/status[/{agent_id}]` and the
   `get_guardian_status` MCP tool return real per-rule health; a

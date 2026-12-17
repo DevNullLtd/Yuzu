@@ -1,9 +1,13 @@
 #include "dex_routes.hpp"
+#include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "app_shell.hpp"
+#include "dex_apps_ui.hpp"
+#include "dex_pane.hpp"
 #include "dex_read_builders.hpp" // dex_device_score -- dex_routes.hpp no longer re-exports it (WS-A4 PR-1 F1 fix)
 #include "guaranteed_state_store.hpp"
 #include "http_route_sink.hpp"
+#include "mgmt_group_limits.hpp" // mgmt_group_id_ok -- the usage fragment's group-id rule (as REST)
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial (deny_service_scoped_) — mints/reuses
                                      // X-Correlation-Id so header and body always agree
 #include "rest_audit.hpp" // detail::emit_behavioral_audit (Sec-Audit-Failed, #1647)
@@ -12,14 +16,13 @@
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
-#include <cmath>
 #include <ctime>
 #include <format>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <spdlog/spdlog.h>
 #include <yuzu/version_string.hpp> // canon_version — the perf trend's `version` filter
                                    // must match the SAME canonical key the store filters on
 
@@ -53,6 +56,11 @@ std::string esc(const std::string& s) {
     }
     return out;
 }
+
+// Text-node twin of `esc` for an agent-reported or stored name: bidirectional-control and zero-width
+// characters print as visible `<U+XXXX>` markers. Used ONLY where the value is printed as text; every
+// attribute value keeps `esc`, because the browser sends such values back (#7535).
+std::string esc_text(const std::string& s) { return html_escape_marked(s); }
 
 std::string num(int64_t n) { return std::to_string(n); }
 
@@ -231,8 +239,7 @@ bool valid_tag_key(const std::string& key) {
 // page mount. htmx core attrs only (CSP-safe; no hx-on). `disp` is already
 // html-escaped; `qs` is the already-encoded query string.
 std::string drill_link(const std::string& path, const std::string& qs, const std::string& disp) {
-    return "<a hx-get=\"" + path + "?" + qs + "\" hx-target=\"#guardian-detail\" "
-           "hx-swap=\"innerHTML\" style=\"cursor:pointer;\">" + disp + "</a>";
+    return dex_pane_link(path + "?" + qs, disp);
 }
 
 // A stat tile. `n`/`sx` callers pass already-escaped content.
@@ -250,9 +257,7 @@ std::string mk_tile(const char* cls, const std::string& n, const std::string& la
 // from (drill-downs are window-scoped; governance C-S1/UP-11).
 std::string back_to_overview(const std::string& window) {
     const std::string qs = window.empty() ? std::string{} : "?window=" + window;
-    return "<a class=\"gp-back\" hx-get=\"/fragments/dex/overview" + qs +
-           "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\" "
-           "style=\"cursor:pointer;\">&larr; Reliability overview</a>";
+    return dex_pane_link("/fragments/dex/overview" + qs, "&larr; Reliability overview", "gp-back");
 }
 
 // ISO-8601 UTC cutoff for "N days ago" / the window→day-count map — the REAL
@@ -366,10 +371,10 @@ std::string history_detail(const GuardianObservationRow& r) {
     if (r.obs_type == "os.boot" && r.metric > 0)
         return esc(fmt_ms(r.metric));
     if (!r.symbolic.empty() && !r.reason.empty() && r.symbolic != r.reason)
-        return esc(r.symbolic + " " + r.reason);
+        return esc_text(r.symbolic + " " + r.reason);
     if (!r.symbolic.empty())
-        return esc(r.symbolic);
-    return esc(r.reason);
+        return esc_text(r.symbolic);
+    return esc_text(r.reason);
 }
 
 } // namespace
@@ -396,23 +401,31 @@ const char* const kDexCss = R"CSS(
 .dx-ctl:hover{border-color:var(--mut)}
 .dx-ctl::placeholder{color:var(--faint)}
 input.dx-ctl{min-width:220px}
-.dx-mono{font-family:var(--mds-font-family-mono);font-size:12.5px}
 .dx-code{color:var(--mut);font-family:var(--mds-font-family-mono);font-size:14px;font-weight:400}
 .dx-sub{color:var(--mut);font-size:14px;font-weight:400}
 .dx-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:22px;align-items:start}
 .dx-in{margin:12px -16px -14px;border-width:1px 0 0;border-radius:0}
 .dx-sechl{display:flex;align-items:baseline;gap:10px}
-.dx-sechl a{margin-left:auto;color:var(--primary);font-size:13px;font-weight:500;cursor:pointer}
-.dx-sechl a:hover{text-decoration:underline}
+.dx-sechl :is(a,.dx-lk){margin-left:auto;color:var(--primary);font-size:13px;font-weight:500;cursor:pointer}
+.dx-sechl :is(a,.dx-lk):hover{text-decoration:underline}
+:where(button.dx-lk,.gp-subnav button){all:unset}
+:where(.dx-lk){cursor:pointer;color:var(--primary)}
+.gp-subnav button{padding:8px 14px;font-weight:500;color:var(--mut);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
+.gp-subnav button:hover{color:var(--ink)}
+.gp-subnav button.on{color:var(--ink);font-weight:600;border-bottom-color:var(--hl)}
+.gp-table .dx-lk:not(.gp-mute){color:var(--ink);font-weight:600}
+.gp-table .dx-lk:not(.gp-mute):hover{color:var(--primary-h)}
+button.gp-chip{line-height:inherit;font-variant-numeric:inherit}
+.gp-chip:focus-visible,.dx-lk:focus-visible,.gp-subnav button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .gp-stack>span{background:var(--c4)}
 .gp-stack>.health{background:var(--line2);color:var(--ink)}
 .gp-ded .bar.zero{background:var(--line2)}
-.gp-heat i{background:var(--surface2)}
-.gp-heat i.h1{background:color-mix(in srgb,var(--c1) 20%,var(--surface2))}
-.gp-heat i.h2{background:color-mix(in srgb,var(--c1) 40%,var(--surface2))}
-.gp-heat i.h3{background:color-mix(in srgb,var(--c1) 60%,var(--surface2))}
-.gp-heat i.h4{background:color-mix(in srgb,var(--c1) 80%,var(--surface2))}
-.gp-heat i.h5{background:var(--c1)}
+:is(.gp-heat,.gp-hleg) i{background:var(--surface2)}
+:is(.gp-heat,.gp-hleg) i.h1{background:color-mix(in srgb,var(--c1) 20%,var(--surface2))}
+:is(.gp-heat,.gp-hleg) i.h2{background:color-mix(in srgb,var(--c1) 40%,var(--surface2))}
+:is(.gp-heat,.gp-hleg) i.h3{background:color-mix(in srgb,var(--c1) 60%,var(--surface2))}
+:is(.gp-heat,.gp-hleg) i.h4{background:color-mix(in srgb,var(--c1) 80%,var(--surface2))}
+:is(.gp-heat,.gp-hleg) i.h5{background:var(--c1)}
 .dx-days{display:flex;align-items:flex-end;gap:6px}
 .dx-day{display:flex;flex:1;flex-direction:column;align-items:center;gap:4px}
 .dx-day i{display:block;width:60%;max-width:48px;border-radius:2px 2px 0 0;background:var(--c1)}
@@ -439,7 +452,13 @@ input.dx-ctl{min-width:220px}
 .dx-apphead td:first-child{color:var(--ink);font-weight:600}
 .gp-table td.dx-indent{padding-left:32px}
 .dx-off td{color:var(--faint)}
-.gp-sm svg{display:block;width:100%;height:auto;margin-top:6px}
+.gp-sm .spark{display:block;width:100%;height:40px;margin-top:10px;overflow:visible;color:var(--c1)}
+.gp-sm .spark.off{color:var(--faint)}
+.spark *{vector-effect:non-scaling-stroke}
+.spark .sp-base{stroke:var(--line);stroke-width:1}
+.spark .sp-line{fill:none;stroke:currentColor;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.spark .sp-halo{fill:none;stroke:var(--surface);stroke-width:10;stroke-linecap:round}
+.spark .sp-dot{fill:none;stroke:currentColor;stroke-width:6;stroke-linecap:round}
 )CSS";
 
 std::string dex_fragment_style() {
@@ -452,7 +471,7 @@ std::string dex_fragment_style() {
 }
 
 // Shared DEX sub-nav (Overview · Apps · Catalogue · Health score · Trends ·
-// Performance · App Performance · Network). htmx core attrs into the page mount —
+// Performance · App Performance · Network · Scoring · Alerts). htmx core attrs into the page mount —
 // CSP-safe (no hx-on). The Network tab loads the /fragments/network/* renderers
 // (network_ui.cpp), which render this same sub-nav with "network" active — so
 // Network sits UNDER DEX rather than as its own top-level nav item. The network
@@ -464,9 +483,7 @@ std::string dex_fragment_style() {
 std::string dex_subnav(const std::string& active, int window_days) {
     const std::string w = dex_window_token(window_days);
     auto tab = [&](const char* id, const char* label, const char* frag) {
-        const std::string on = (active == id) ? " class=\"on\"" : "";
-        return "<a" + on + " hx-get=\"" + frag + "?window=" + w +
-               "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">" + label + "</a>";
+        return dex_pane_tab(std::string(frag) + "?window=" + w, label, active == id);
     };
     return dex_fragment_style() + "<div class=\"gp-subnav\">" +
            tab("overview", "Overview", "/fragments/dex/overview") +
@@ -476,16 +493,19 @@ std::string dex_subnav(const std::string& active, int window_days) {
            tab("trends", "Trends", "/fragments/dex/trends") +
            tab("perf", "Performance", "/fragments/dex/perf") +
            tab("app_perf", "App Performance", "/fragments/dex/perf/apps") +
-           tab("network", "Network", "/fragments/network/overview") + "</div>";
+           tab("network", "Network", "/fragments/network/overview") +
+           // Rendered statically for every viewer: no capability probe here (each
+           // failed probe would write a denied audit row per sub-nav render). The
+           // Scoring and Alerts fragments themselves show their own permission note.
+           tab("scoring", "Scoring", "/fragments/dex/scoring") +
+           tab("alerts", "Alerts", "/fragments/dex/alerts") + "</div>";
 }
 
 // Window chips for a given fragment path (reuses the overview pattern).
 std::string dex_window_chips(const char* frag, int window_days) {
     const std::string cur = dex_window_token(window_days);
     auto chip = [&](const char* w, const char* label) {
-        const std::string on = (cur == w) ? " on" : "";
-        return "<a class=\"gp-chip" + on + "\" hx-get=\"" + frag + "?window=" + w +
-               "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">" + label + "</a>";
+        return dex_pane_chip(std::string(frag) + "?window=" + w, label, cur == w);
     };
     return "<div class=\"gp-filters\">" + chip("24h", "24h") + chip("7d", "7d") +
            chip("30d", "30d") + chip("all", "All") + "</div>";
@@ -565,7 +585,7 @@ std::string render_dex_catalogue_fragment(const GuaranteedStateStore* store,
                 ++mon_types;
 
     std::string h;
-    h += "<a class=\"gp-back\" href=\"/\">&larr; Dashboard</a>";
+    h += "<a class=\"gp-back\" href=\"/\">&larr; Console</a>";
     h += dex_subnav("catalogue", window_days);
     h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>Signal catalogue</h1></div>"
          "<div class=\"gp-sub\"><b>" +
@@ -578,10 +598,7 @@ std::string render_dex_catalogue_fragment(const GuaranteedStateStore* store,
     // OS filter (Catalogue-style, shared with the device/overview surfaces).
     {
         auto chip = [&](const char* val, const char* label) {
-            const std::string on = (osf == val) ? " on" : "";
-            return "<a class=\"gp-chip" + on + "\" hx-get=\"/fragments/dex/catalogue?window=" + w +
-                   "&os=" + val + "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">" +
-                   label + "</a>";
+            return dex_pane_chip("/fragments/dex/catalogue?window=" + w + "&os=" + val, label, osf == val);
         };
         h += "<div class=\"gp-filters\"><span class=\"dx-lbl\">OS</span>" +
              chip("all", "All connected") + chip("windows", "Windows") + chip("linux", "Linux") +
@@ -605,8 +622,7 @@ std::string render_dex_catalogue_fragment(const GuaranteedStateStore* store,
             score < 0 ? "" : (score >= 90 ? "ok" : (score >= 75 ? "warn" : "bad"));
         h += "<a class=\"gp-fcard" + std::string(dark ? " quiet" : "") +
              "\" hx-get=\"/fragments/dex/catalogue/group?name=" + url_encode(g.name) +
-             "&window=" + w + "&os=" + osf +
-             "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">";
+             "&window=" + w + "&os=" + osf + "\"" + std::string(kDexPaneSwapAttrs) + ">";
         h += "<div class=\"fn\">" + esc(g.name) + "<span class=\"cnt\">" + num(mon) + " of " +
              num(static_cast<int64_t>(g.types.size())) + " monitored</span></div>";
         // UP-8: three distinct states, not two. `dark` = the family is not
@@ -785,8 +801,8 @@ std::string render_dex_catalogue_group_fragment(const GuaranteedStateStore* stor
 
     std::string h;
     // Back-link carries the OS lens so the grid restores it (filter persists on drill).
-    h += "<a class=\"gp-back\" hx-get=\"/fragments/dex/catalogue?window=" + w + "&os=" + osf +
-         "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">&larr; All families</a>";
+    h += dex_pane_link("/fragments/dex/catalogue?window=" + w + "&os=" + osf, "&larr; All families",
+                       "gp-back");
     h += dex_subnav("catalogue", window_days);
     h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + esc(group_name) +
          "</h1></div><div class=\"gp-sub\"><b>" + num(mon) + "</b> of " +
@@ -800,10 +816,9 @@ std::string render_dex_catalogue_group_fragment(const GuaranteedStateStore* stor
     // filter both persists AND is changeable in place.
     {
         auto chip = [&](const char* val, const char* label) {
-            const std::string on = (osf == val) ? " on" : "";
-            return "<a class=\"gp-chip" + on + "\" hx-get=\"/fragments/dex/catalogue/group?name=" +
-                   url_encode(group_name) + "&window=" + w + "&os=" + val +
-                   "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">" + label + "</a>";
+            return dex_pane_chip("/fragments/dex/catalogue/group?name=" + url_encode(group_name) +
+                                     "&window=" + w + "&os=" + val,
+                                 label, osf == val);
         };
         h += "<div class=\"gp-filters\"><span class=\"dx-lbl\">OS</span>" +
              chip("all", "All connected") + chip("windows", "Windows") + chip("linux", "Linux") +
@@ -847,8 +862,8 @@ std::string render_dex_catalogue_group_fragment(const GuaranteedStateStore* stor
         // Every row drills into the per-signal-type view (View 3), carrying the OS
         // lens so View3's back-link restores the filtered family.
         const std::string drill = " hx-get=\"/fragments/dex/catalogue/signal?type=" +
-                                  url_encode(t) + "&window=" + w + "&os=" + osf +
-                                  "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\"";
+                                  url_encode(t) + "&window=" + w + "&os=" + osf + "\"" +
+                                  std::string(kDexPaneSwapAttrs);
         const std::string cov =
             mon_t ? "<span class=\"gp-pill dep\">monitored</span> <span class=\"gp-mute\">" +
                         esc(coverage_label(t)) + "</span>"
@@ -964,13 +979,12 @@ std::string render_dex_catalogue_signal_fragment(const GuaranteedStateStore* sto
 
     std::string h;
     if (family)
-        h += "<a class=\"gp-back\" hx-get=\"/fragments/dex/catalogue/group?name=" +
-             url_encode(family) + "&window=" + w + "&os=" + osf +
-             "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">&larr; " + esc(family) +
-             "</a>";
+        h += dex_pane_link("/fragments/dex/catalogue/group?name=" + url_encode(family) +
+                               "&window=" + w + "&os=" + osf,
+                           "&larr; " + esc(family), "gp-back");
     else
-        h += "<a class=\"gp-back\" hx-get=\"/fragments/dex/catalogue?window=" + w + "&os=" + osf +
-             "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">&larr; Catalogue</a>";
+        h += dex_pane_link("/fragments/dex/catalogue?window=" + w + "&os=" + osf, "&larr; Catalogue",
+                           "gp-back");
     h += dex_subnav("catalogue", window_days);
     h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + dex_signal_label(obs_type) +
          " <span class=\"dx-code\">" +
@@ -1008,7 +1022,7 @@ std::string render_dex_catalogue_signal_fragment(const GuaranteedStateStore* sto
         h += "<table class=\"gp-table\"><thead><tr><th>Subject</th><th class=\"gp-num\">Events</th>"
              "<th class=\"gp-num\">Devices</th><th>Last seen</th></tr></thead><tbody>";
         for (const auto& s : subjects)
-            h += "<tr><td>" + esc(s.subject) + "</td><td class=\"gp-num\">" + num(s.count) +
+            h += "<tr><td>" + esc_text(s.subject) + "</td><td class=\"gp-num\">" + num(s.count) +
                  "</td><td class=\"gp-num\">" + num(s.distinct_devices) + "</td><td class=\"gp-mute\">" +
                  esc(s.last_seen) + "</td></tr>";
         h += "</tbody></table>";
@@ -1039,7 +1053,7 @@ std::string render_dex_catalogue_signal_fragment(const GuaranteedStateStore* sto
         for (const auto& d : devices) {
             if (visible && !visible->count(d.agent_id))
                 continue; // out-of-scope device — don't enumerate its id to this operator
-            h += "<tr><td>" + esc(d.agent_id) + "</td><td class=\"gp-num\">" + num(d.crashes) +
+            h += "<tr><td>" + esc_text(d.agent_id) + "</td><td class=\"gp-num\">" + num(d.crashes) +
                  "</td><td class=\"gp-mute\">" + esc(d.last_seen) + "</td></tr>";
         }
         h += "</tbody></table>";
@@ -1083,7 +1097,7 @@ std::string render_dex_health_fragment(const GuaranteedStateStore* store, const 
     const int64_t N = fleet.windows_online; // scored over reporting Windows agents
 
     std::string h;
-    h += "<a class=\"gp-back\" href=\"/\">&larr; Dashboard</a>";
+    h += "<a class=\"gp-back\" href=\"/\">&larr; Console</a>";
     h += dex_subnav("health", window_days);
     h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>DEX health</h1></div>"
          "<div class=\"gp-sub\">A single roll-up of the measured signal rates &mdash; it "
@@ -1140,10 +1154,7 @@ std::string render_dex_health_fragment(const GuaranteedStateStore* store, const 
          num(N) + "</b> reporting agents. Disarmed + offline are excluded, not scored healthy "
          "&mdash; unknown, not 100.</div>";
     auto pchip = [&](const char* p, const char* label) {
-        const std::string on = (preset == p) ? " on" : "";
-        return "<a class=\"gp-chip" + on + "\" hx-get=\"/fragments/dex/health?window=" + w +
-               "&weighting=" + p + "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">" +
-               label + "</a>";
+        return dex_pane_chip("/fragments/dex/health?window=" + w + "&weighting=" + p, label, preset == p);
     };
     h += "<div class=\"gp-filters\"><span class=\"dx-lbl\">weighting:"
          "</span>" + pchip("default", "Default") + pchip("stability", "Stability") +
@@ -1204,38 +1215,51 @@ std::string render_dex_health_fragment(const GuaranteedStateStore* store, const 
 // above `dex_signal_groups`) — the Trends renderer below calls the exact same
 // declaration.
 
-// Inline-SVG sparkline from a daily series.
-std::string dex_sparkline(const std::vector<int64_t>& series, const char* color) {
+// Inline-SVG sparkline from a daily series: 2 px line over a gradient area, faint
+// baseline, end-point dot. Colour and strokes live in `.gp-sm .spark` (kDexCss), so the
+// markup carries geometry only; the SVG stretches to the card width, hence the `sp-`
+// non-scaling strokes and a zero-length round-capped path for the (circular) dot.
+// `n` keeps the gradient id unique within the fragment; `active` false greys a flat series.
+std::string dex_sparkline(const std::vector<int64_t>& series, bool active, std::size_t n) {
     if (series.empty())
         return {};
-    const double wpx = 130, hpx = 28;
+    const double wpx = 130, hpx = 40, pad = 4;
     int64_t mx = 1;
     for (auto v : series)
         if (v > mx)
             mx = v;
     std::string pts;
+    double lx = 0, ly = hpx - pad;
     for (std::size_t i = 0; i < series.size(); ++i) {
-        const double x = series.size() > 1 ? static_cast<double>(i) / (series.size() - 1) * wpx : 0;
-        const double y = hpx - static_cast<double>(series[i]) / mx * (hpx - 3) - 1;
+        lx = series.size() > 1 ? static_cast<double>(i) / (series.size() - 1) * wpx : 0;
+        ly = hpx - pad - static_cast<double>(series[i]) / mx * (hpx - 2 * pad);
         if (!pts.empty())
             pts += " ";
-        pts += std::format("{:.1f},{:.1f}", x, y);
+        pts += std::format("{:.1f},{:.1f}", lx, ly);
     }
-    return "<svg width=\"130\" height=\"28\" viewBox=\"0 0 130 28\"><polyline points=\"" + pts +
-           "\" fill=\"none\" stroke=\"" + color + "\" stroke-width=\"1.5\"/></svg>";
+    const std::string id = "sg-" + std::to_string(n);
+    const std::string dot = std::format("d=\"M{:.1f},{:.1f}h0\"/>", lx, ly);
+    return "<svg class=\"spark" + std::string(active ? "" : " off") +
+           "\" viewBox=\"0 0 130 40\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Daily trend\">"
+           "<defs><linearGradient id=\"" + id + "\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">"
+           "<stop offset=\"0\" stop-color=\"currentColor\" stop-opacity=\".22\"/>"
+           "<stop offset=\"1\" stop-color=\"currentColor\" stop-opacity=\"0\"/></linearGradient></defs>"
+           "<line class=\"sp-base\" x1=\"0\" y1=\"39.5\" x2=\"130\" y2=\"39.5\"/><polygon points=\"0,40 " +
+           pts + std::format(" {:.1f},40", lx) + "\" fill=\"url(#" + id + ")\"/><polyline class=\"sp-line\" "
+           "points=\"" + pts + "\"/><path class=\"sp-halo\" " + dot + "<path class=\"sp-dot\" " + dot + "</svg>";
 }
-const char* dex_heat_class(double t) { // t in 0..1, within-row scaled -> `.gp-heat i.hN` step
+const char* dex_heat_class(double t) { // t in 0..1, within-row scaled -> `.gp-heat i.hN` step token
     if (t <= 0.0)
         return "";
     if (t < 0.2)
-        return " class=\"h1\"";
+        return "h1";
     if (t < 0.4)
-        return " class=\"h2\"";
+        return "h2";
     if (t < 0.6)
-        return " class=\"h3\"";
+        return "h3";
     if (t < 0.8)
-        return " class=\"h4\"";
-    return " class=\"h5\"";
+        return "h4";
+    return "h5";
 }
 
 // DEX Trends — cross-OS comparison + per-family small-multiples + activity heatmap
@@ -1260,7 +1284,7 @@ std::string render_dex_trends_fragment(const GuaranteedStateStore* store, const 
     };
 
     std::string h;
-    h += "<a class=\"gp-back\" href=\"/\">&larr; Dashboard</a>";
+    h += "<a class=\"gp-back\" href=\"/\">&larr; Console</a>";
     h += dex_subnav("trends", window_days);
     h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>Cross-OS &amp; signal trends"
          "</h1></div><div class=\"gp-sub\">Coverage-honest by design: each OS collects a different "
@@ -1339,7 +1363,7 @@ std::string render_dex_trends_fragment(const GuaranteedStateStore* store, const 
             total += v;
         h += "<div class=\"gp-sm\"><div class=\"smh\"><span class=\"smn\">" + esc(g.name) +
              "</span><span class=\"smv\">" + num(total) + "</span></div>" +
-             dex_sparkline(cell[fi], total > 0 ? "var(--c1)" : "var(--faint)") + "</div>";
+             dex_sparkline(cell[fi], total > 0, static_cast<std::size_t>(fi)) + "</div>";
         ++fi;
     }
     h += "</div>";
@@ -1358,13 +1382,16 @@ std::string render_dex_trends_fragment(const GuaranteedStateStore* store, const 
         h += "<div class=\"hrow\"><span class=\"hlbl\">" + esc(g.name) + "</span>";
         for (int d = day0; d < static_cast<int>(days.size()); ++d) {
             const double t = static_cast<double>(cell[fi][d]) / static_cast<double>(rowmax);
-            h += "<i" + std::string(dex_heat_class(cell[fi][d] > 0 ? t : 0.0)) + " title=\"" +
+            const std::string step = dex_heat_class(cell[fi][d] > 0 ? t : 0.0);
+            h += "<i" + (step.empty() ? std::string() : " class=\"" + step + "\"") + " title=\"" +
                  esc(days[d]) + ": " + num(cell[fi][d]) + "\"></i>";
         }
         h += "</div>";
         ++fi;
     }
-    h += "</div>";
+    h += "</div><div class=\"gp-hleg\" aria-label=\"Legend\"><span>none</span><i></i><span>less</span>"
+         "<i class=\"h1\"></i><i class=\"h2\"></i><i class=\"h3\"></i><i class=\"h4\"></i><i class=\"h5\"></i>"
+         "<span>more</span></div>";
     h += "<div class=\"gp-note\">Rows are scaled <b>independently</b> (within-family) so a small "
          "family and a busy one both show their shape. Read a row left-to-right for a family's "
          "trend.</div>";
@@ -1386,18 +1413,15 @@ std::string render_dex_overview_fragment(const GuaranteedStateStore* store,
                             : window_days == 0  ? "all"
                                                 : "7d";
     auto chip = [&](const char* w, const char* label) {
-        const std::string on = (cur == w) ? " on" : "";
-        return "<a class=\"gp-chip" + on + "\" hx-get=\"/fragments/dex/overview?window=" + w +
-               "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">" + label + "</a>";
+        return dex_pane_chip(std::string("/fragments/dex/overview?window=") + w, label, cur == w);
     };
     std::string head;
-    head += "<a class=\"gp-back\" href=\"/\">&larr; Dashboard</a>";
+    head += "<a class=\"gp-back\" href=\"/\">&larr; Console</a>";
     head += dex_subnav("overview", window_days);
     head += "<div class=\"gp-head\"><div>"
-            "<div class=\"gp-titleline\"><h1>Digital Employee Experience</h1></div>"
-            "<div class=\"gp-sub\">Fleet experience from device signals &mdash; the per-device "
-            "score distribution, the Device/App/Network breakdown, and the measured reliability "
-            "rates below. The score is a <b>derived roll-up of measured facts</b>.</div></div></div>";
+            "<div class=\"gp-titleline\"><h1>DEX</h1></div>"
+            "<div class=\"gp-sub\">Digital Employee Experience: how the fleet feels to the people "
+            "using it: crashes, slow starts and noisy apps.</div></div></div>";
     head += "<div class=\"gp-filters\">" + chip("24h", "24h") + chip("7d", "7d") +
             chip("30d", "30d") + chip("all", "All") + "</div>";
 
@@ -1540,9 +1564,9 @@ std::string render_dex_overview_fragment(const GuaranteedStateStore* store,
             h += "<div class=\"gp-note\">" + num(unscored) +
                  " device(s) could not be scored (DEX store read degraded).</div>";
         if (!ds.empty()) {
-            auto seg = [](int n, const char* tone) {
+            auto seg = [](int n, const char* cls) {
                 return n <= 0 ? std::string()
-                              : "<span class=\"" + std::string(tone) + "\" style=\"flex:" +
+                              : "<span class=\"" + std::string(cls) + "\" style=\"flex:" +
                                     std::to_string(n) + "\">" + std::to_string(n) + "</span>";
             };
             h += "<div class=\"dx-seg\">" + seg(great, "ok") + seg(fair, "warn") +
@@ -1582,8 +1606,7 @@ std::string render_dex_overview_fragment(const GuaranteedStateStore* store,
                                            : seg_os[i] == "macos"   ? "macos"
                                                                     : "all";
                 h += "<a class=\"gp-fcard\" hx-get=\"/fragments/hardware/list?os=" +
-                     url_encode(hw_os) +
-                     "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">";
+                     url_encode(hw_os) + "\"" + std::string(kDexPaneSwapAttrs) + ">";
                 h += "<div class=\"fn\">" + oslbl(seg_os[i]) + "<span class=\"cnt\">" +
                      num(seg_n[i]) + " device(s)</span></div>";
                 h += "<div class=\"fev " + std::string(ft) + "\">" +
@@ -1657,7 +1680,7 @@ std::string render_dex_overview_fragment(const GuaranteedStateStore* store,
         auto xcard = [&](const char* frag, const std::string& title, const std::string& big,
                          const char* bigcls, const std::string& desc) {
             return "<a class=\"gp-fcard\" hx-get=\"" + std::string(frag) + "?window=" + cur +
-                   "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\"><div class=\"fn\">" +
+                   "\"" + std::string(kDexPaneSwapAttrs) + "><div class=\"fn\">" +
                    title + "<span class=\"cnt\">open &rarr;</span></div><div class=\"fev " +
                    std::string(bigcls) + "\">" + big + "</div><div class=\"ftop\">" + desc +
                    "</div></a>";
@@ -1698,8 +1721,7 @@ std::string render_dex_overview_fragment(const GuaranteedStateStore* store,
     // 16KB page-shell literal untouched.
     auto sech_link = [&](const std::string& title, const std::string& url,
                          const std::string& cta) {
-        return "<div class=\"gp-sech dx-sechl\">" + title + " <a hx-get=\"" + url + "\" hx-target=\"#guardian-detail\" hx-swap=\"innerHTML\">" + cta +
-               "</a></div>";
+        return "<div class=\"gp-sech dx-sechl\">" + title + " " + dex_pane_link(url, cta) + "</div>";
     };
 
     // ── Crashes per day (compact trend) — inline bars, no extra shell CSS. ──
@@ -1745,7 +1767,7 @@ std::string render_dex_overview_fragment(const GuaranteedStateStore* store,
                     ? std::string("&lt;unknown&gt;")
                     : drill_link("/fragments/dex/app",
                                  "name=" + url_encode(a.subject) + "&window=" + cur,
-                                 esc(a.subject));
+                                 esc_text(a.subject));
             h += "<tr><td>" + label + "</td><td class=\"gp-num\">" + num(a.crashes) +
                  "</td><td class=\"gp-num\">" + num(a.hangs) + "</td><td class=\"gp-num\">" +
                  num(a.distinct_devices) + "</td><td class=\"gp-mute\">" + esc(a.last_seen) +
@@ -1773,7 +1795,7 @@ std::string render_dex_overview_fragment(const GuaranteedStateStore* store,
                 continue; // out-of-scope device — don't enumerate its id to this operator
             const std::string label = drill_link("/fragments/dex/device",
                                                  "id=" + url_encode(d.agent_id) + "&window=" + cur,
-                                                 esc(d.agent_id));
+                                                 esc_text(d.agent_id));
             h += "<tr><td>" + label + "</td><td class=\"gp-num\">" + num(d.crashes) +
                  "</td><td class=\"gp-mute\">" + esc(d.last_seen) + "</td></tr>";
         }
@@ -1794,7 +1816,7 @@ std::string render_dex_overview_fragment(const GuaranteedStateStore* store,
             return "macOS";
         if (p == "linux")
             return "Linux";
-        return p.empty() ? std::string("&lt;unknown&gt;") : esc(p);
+        return p.empty() ? std::string("&lt;unknown&gt;") : esc_text(p);
     };
     h += sech_link("By operating system", "/fragments/dex/trends?window=" + cur,
                    "full cross-OS &amp; trends &rarr;");
@@ -1844,13 +1866,15 @@ std::string render_dex_app_fragment(const GuaranteedStateStore* store,
     // Window-scoped to match the overview row that linked here (C-S1/UP-11): the
     // token (e.g. "7d") resolves to the same `since` cutoff the overview used.
     const std::string since = iso_days_ago(window_to_days(window));
+    // The back and drill links are text-link buttons: the shared style block rides in this
+    // fragment (a pane swap drops the previous one), on every return path.
+    const std::string head = dex_fragment_style() + back_to_overview(window);
     if (!store)
-        return back_to_overview(window) +
-               placeholder("Reliability data unavailable", "The signal store is not open.");
+        return head + placeholder("Reliability data unavailable", "The signal store is not open.");
 
     const auto s = store->dex_app_summary(process_name, since);
-    std::string h = back_to_overview(window);
-    h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + esc(process_name) +
+    std::string h = head;
+    h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + esc_text(process_name) +
          "</h1></div><div class=\"gp-sub\">Crash &amp; hang blast radius across the "
          "fleet.</div></div></div>";
     // Cross-link to the per-version performance trend — same process-image key
@@ -1858,13 +1882,14 @@ std::string render_dex_app_fragment(const GuaranteedStateStore* store,
     // already the same canonicalized key at the agent (dex_signal_catalog.cpp),
     // so this is an exact-key join, never a display-name/fuzzy match. Shown
     // regardless of crash history — a quiet app can still have perf history.
+    // macOS has no procperf collector yet — "where a collector exists" avoids
+    // implying one.
     h += "<div class=\"gp-note\">" +
          drill_link("/fragments/dex/perf/app",
                     "app=" + url_encode(process_name) + "&window=" + window,
                     "Performance by version &rarr;") +
-         " &mdash; same process image, retained daily summaries. Per-app sampling is "
-         "opt-in where available.</div>"; // macOS has no procperf collector (or toggle)
-                                           // yet — "where available" avoids implying one
+         " &mdash; same process image, retained daily summaries. Per-app sampling "
+         "(procperf_enabled) is on by default where a collector exists.</div>";
     if (s.signals == 0)
         return h + placeholder("No crashes", "No crashes or hangs recorded for this application.");
 
@@ -1888,7 +1913,7 @@ std::string render_dex_app_fragment(const GuaranteedStateStore* store,
              "<th class=\"gp-num\">Crashes</th></tr></thead><tbody>";
         for (const auto& m : modules) {
             const std::string label =
-                m.component.empty() ? std::string("&lt;unknown&gt;") : esc(m.component);
+                m.component.empty() ? std::string("&lt;unknown&gt;") : esc_text(m.component);
             h += "<tr><td>" + label + "</td><td class=\"gp-num\">" + num(m.crashes) + "</td></tr>";
         }
         h += "</tbody></table>";
@@ -1901,7 +1926,7 @@ std::string render_dex_app_fragment(const GuaranteedStateStore* store,
         h += "<table class=\"gp-table\"><thead><tr><th>Code</th><th>Name</th>"
              "<th class=\"gp-num\">Crashes</th></tr></thead><tbody>";
         for (const auto& e : exceptions) {
-            h += "<tr><td>" + esc(e.reason) + "</td><td>" + esc(e.symbolic) +
+            h += "<tr><td>" + esc_text(e.reason) + "</td><td>" + esc_text(e.symbolic) +
                  "</td><td class=\"gp-num\">" + num(e.crashes) + "</td></tr>";
         }
         h += "</tbody></table>";
@@ -1918,7 +1943,7 @@ std::string render_dex_app_fragment(const GuaranteedStateStore* store,
                 continue; // out-of-scope device — don't enumerate its id to this operator
             const std::string label =
                 drill_link("/fragments/dex/device",
-                           "id=" + url_encode(d.agent_id) + "&window=" + window, esc(d.agent_id));
+                           "id=" + url_encode(d.agent_id) + "&window=" + window, esc_text(d.agent_id));
             h += "<tr><td>" + label + "</td><td class=\"gp-num\">" + num(d.crashes) +
                  "</td><td class=\"gp-mute\">" + esc(d.last_seen) + "</td></tr>";
         }
@@ -1935,12 +1960,15 @@ std::string render_dex_device_fragment(const GuaranteedStateStore* store,
     // open audit-logged (dex.device.view) — without an on-page banner.
     // Window-scoped to match the linking overview row (C-S1/UP-11).
     const std::string since = iso_days_ago(window_to_days(window));
+    // The back link is a text-link button: the shared style block rides in this fragment (a pane
+    // swap drops the previous one), on every return path. The page also hosts the click-to-load
+    // perf panels (dx-perfrow / dx-strips).
+    const std::string head = dex_fragment_style() + back_to_overview(window);
     if (!store)
-        return back_to_overview(window) +
-               placeholder("Reliability data unavailable", "The signal store is not open.");
+        return head + placeholder("Reliability data unavailable", "The signal store is not open.");
 
     // A4: click-to-load device perf panel. Deliberately NOT auto-loaded: the
-    // route behind the hx-get dispatches a real tar.sql to the device AND
+    // route behind the hx-get dispatches a real echo.sql to the device AND
     // probes Execution:Execute (which audit-logs a denial) — auto-loading
     // would fire a command + possible denied-audit row on every page view by
     // every operator (grill finding 1). A click is an attempted action, so
@@ -1990,9 +2018,8 @@ std::string render_dex_device_fragment(const GuaranteedStateStore* store,
         "usage-class, audited</span></div>";
 
     const auto s = store->dex_device_summary(agent_id, since);
-    // The device page hosts the click-to-load perf panels (dx-perfrow / dx-strips).
-    std::string h = dex_fragment_style() + back_to_overview(window);
-    h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + esc(agent_id) +
+    std::string h = head;
+    h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + esc_text(agent_id) +
          "</h1></div><div class=\"gp-sub\">Device signal history.</div></div></div>";
     if (s.signals == 0)
         return h + placeholder("No signals", "No reliability signals recorded for this device.") +
@@ -2020,8 +2047,8 @@ std::string render_dex_device_fragment(const GuaranteedStateStore* store,
              url_encode(agent_id) + "&amp;event_id=" + url_encode(r.event_id) +
              "\" hx-target=\"#dex-obs-detail\" hx-swap=\"innerHTML\">"
              "<td class=\"gp-mute\">" + esc(r.observed_at) + "</td><td>" +
-             dex_signal_label(r.obs_type) + "</td><td>" + esc(r.subject) +
-             "</td><td class=\"gp-drift\">" + history_detail(r) + "</td><td>" + esc(r.component) +
+             dex_signal_label(r.obs_type) + "</td><td>" + esc_text(r.subject) +
+             "</td><td class=\"gp-drift\">" + history_detail(r) + "</td><td>" + esc_text(r.component) +
              "</td></tr>";
     }
     h += "</tbody></table>";
@@ -2038,11 +2065,11 @@ std::string render_dex_observation_fragment(const GuardianObservationRow& r) {
     // facts we hold (Option-D enrichment later adds the event's own ErrorCode /
     // operation / app into the same panel).
     std::string h = "<div class=\"gp-sech\">" + dex_signal_label(r.obs_type) +
-                    " <span class=\"gp-mute dx-mono\">" + esc(r.obs_type) + "</span></div>";
+                    " <span class=\"gp-mute mono\">" + esc(r.obs_type) + "</span></div>";
     h += "<div class=\"gp-spec\">";
     auto row = [&](const char* k, const std::string& v) {
         h += "<span class=\"k\">" + std::string(k) + "</span><code>" +
-             (v.empty() ? std::string("&mdash;") : esc(v)) + "</code>";
+             (v.empty() ? std::string("&mdash;") : esc_text(v)) + "</code>";
     };
     row("When", r.observed_at);
     row("Subject", r.subject);
@@ -2057,123 +2084,9 @@ std::string render_dex_observation_fragment(const GuardianObservationRow& r) {
     return h;
 }
 
-std::string render_dex_apps_fragment(const GuaranteedStateStore* store, const std::string& since,
-                                     int window_days) {
-    std::string h = "<a class=\"gp-back\" href=\"/\">&larr; Dashboard</a>";
-    h += dex_subnav("apps", window_days);
-    h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>Applications</h1></div>"
-         "<div class=\"gp-sub\">Stability per application across the fleet &mdash; crashes &amp; "
-         "hangs, keyed on the process image.</div></div></div>";
-    h += dex_window_chips("/fragments/dex/apps", window_days);
-    if (!store)
-        return h + placeholder("Apps unavailable", "The signal store is not open.");
-    const auto apps = store->dex_top_apps(since, 100);
-    if (apps.empty())
-        return h + placeholder("No data", "No app crashes or hangs recorded in this window.");
-    const std::string w = dex_window_token(window_days);
-    h += "<table class=\"gp-table\"><thead><tr><th>Application</th>"
-         "<th class=\"gp-num\">Crashes</th><th class=\"gp-num\">Hangs</th>"
-         "<th class=\"gp-num\">Devices</th><th>Last seen</th></tr></thead><tbody>";
-    for (const auto& a : apps) {
-        const std::string label =
-            a.subject.empty()
-                ? std::string("&lt;unknown&gt;")
-                : drill_link("/fragments/dex/app", "name=" + url_encode(a.subject) + "&window=" + w,
-                             esc(a.subject));
-        h += "<tr><td>" + label + "</td><td class=\"gp-num\">" + num(a.crashes) +
-             "</td><td class=\"gp-num\">" + num(a.hangs) + "</td><td class=\"gp-num\">" +
-             num(a.distinct_devices) + "</td><td class=\"gp-mute\">" + esc(a.last_seen) +
-             "</td></tr>";
-    }
-    h += "</tbody></table>";
-    h += "<div class=\"gp-note\">Stability by application (crashes + hangs). Devices = blast radius "
-         "(distinct devices); row &rarr; app detail, which cross-links to per-version CPU &amp; "
-         "memory performance. Repository / install / other reliability signals attribute to an app "
-         "once per-event app capture lands (Option&nbsp;D); per-version crash/hang counts on the "
-         "performance page remain a follow-on slice.</div>";
-    return h;
-}
-
-// ── A4: device perf sparklines (federated TAR query) ────────────────────────
+// ── A4: device perf sparklines (federated Echo query) ────────────────────────
 
 namespace {
-
-// The canned per-device warehouse query — last 48 hourly rollups, reversed to
-// chronological at parse. `$Perf_Hourly` is the operator-SQL dollar name; the
-// agent translates it and runs it through TarDatabase::execute_user_query (the
-// read-only authorizer chokepoint, #760/#631), exactly like operator SQL from
-// the TAR page. The raw samples never leave the device until this on-demand,
-// per-device, permission-gated query (ADR-0004 federated model).
-constexpr const char* kDexPerfSql =
-    "SELECT hour_ts, cpu_avg, mem_avg, read_lat_us_avg, write_lat_us_avg "
-    "FROM $Perf_Hourly ORDER BY hour_ts DESC LIMIT 48";
-
-// PR2: the canned per-app query (A2 `$ProcPerf_Hourly` tier) — last 24 h
-// aggregated per application, top 25 by sample-weighted CPU. Runs through the
-// same read-only authorizer chokepoint (aggregate functions are permitted;
-// #760/#631). The epoch cutoff is computed server-side and embedded as a
-// literal — no SQL date functions, no user input. AS aliases pin the schema
-// line names the parser locates columns by.
-std::string dex_procperf_sql() {
-    const auto cutoff = std::chrono::duration_cast<std::chrono::seconds>(
-                            std::chrono::system_clock::now().time_since_epoch())
-                            .count() -
-                        86400;
-    return std::format(
-        // COUNT(DISTINCT hour_ts), not COUNT(*): the rollup now keys on
-        // (hour, name, version), so one app can have >1 row per hour during an
-        // in-place version change. "Hours seen" must count distinct hourly windows,
-        // not (hour x version) tuples, or it over-counts across a version flip.
-        "SELECT name, SUM(samples) AS samples, MAX(instances_max) AS instances_max, "
-        "SUM(cpu_avg*samples)/SUM(samples) AS cpu_avg, MAX(cpu_max) AS cpu_max, "
-        "CAST(SUM(ws_avg_bytes*samples)/SUM(samples) AS INTEGER) AS ws_avg, "
-        "MAX(ws_max_bytes) AS ws_max, COUNT(DISTINCT hour_ts) AS hours "
-        "FROM $ProcPerf_Hourly WHERE hour_ts >= {} "
-        "GROUP BY name ORDER BY cpu_avg DESC LIMIT 25",
-        cutoff);
-}
-
-std::vector<std::string> split_pipe(const std::string& line) {
-    std::vector<std::string> out;
-    std::size_t pos = 0;
-    while (true) {
-        const auto bar = line.find('|', pos);
-        if (bar == std::string::npos) {
-            out.push_back(line.substr(pos));
-            return out;
-        }
-        out.push_back(line.substr(pos, bar - pos));
-        pos = bar + 1;
-    }
-}
-
-// One finite, non-negative double out of an agent-supplied cell; nullopt on
-// garbage so the whole row is skipped (a forged cell must not render).
-//
-// Bounded above by kMaxSaneCell (1e15): every consumer either renders the
-// value or casts it to int64_t, and a finite-but-huge double (1e30) makes the
-// float→int conversion UNDEFINED BEHAVIOR per [conv.fpint] — remote-agent-
-// controlled UB (governance G3 BLOCKING, cpp-safety + cpp-expert consensus).
-// 1e15 comfortably covers every legitimate cell (epoch seconds, sample
-// counts, working-set bytes up to ~1 PB) and is exactly representable.
-//
-// Full-token parse: stod("42.5xyz") returns 42.5 and stod is LC_NUMERIC-
-// sensitive; requiring pos == size() rejects trailing garbage AND turns a
-// comma-decimal-locale mis-parse of "42.5" into a rejection instead of a
-// silent value distortion (G3 cpp-expert). libc++ on Apple Clang has no FP
-// from_chars, so stod+pos is the portable form.
-std::optional<double> cell_double(const std::string& s) {
-    constexpr double kMaxSaneCell = 1.0e15;
-    if (s.empty() || s.size() > 32)
-        return std::nullopt;
-    try {
-        std::size_t pos = 0;
-        const double v = std::stod(s, &pos);
-        if (pos == s.size() && std::isfinite(v) && v >= 0.0 && v <= kMaxSaneCell)
-            return v;
-    } catch (...) {}
-    return std::nullopt;
-}
 
 // Inline sparkline SVG (server-rendered, CSP-safe, no JS). Y auto-scales to the
 // series range; a flat series draws a midline. Emits only formatted numbers —
@@ -2208,150 +2121,10 @@ std::string sparkline_svg(const std::vector<double>& in_vals, const char* stroke
 
 } // namespace
 
-std::vector<DexPerfPoint> parse_dex_perf_output(const std::string& output) {
-    std::vector<DexPerfPoint> out;
-    // Column indices into DATA rows, located by name from the __schema__ line
-    // (schema cell i names data cell i-1 — the "__schema__" marker is cell 0).
-    int col_ts = -1, col_cpu = -1, col_mem = -1, col_rlat = -1, col_wlat = -1;
-    bool have_schema = false;
-    std::size_t pos = 0;
-    int rows = 0;
-    while (pos < output.size() && rows < 200) {
-        const auto nl = output.find('\n', pos);
-        std::string line =
-            output.substr(pos, (nl == std::string::npos ? output.size() : nl) - pos);
-        pos = (nl == std::string::npos) ? output.size() : nl + 1;
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        if (line.empty())
-            continue;
-        if (!have_schema) {
-            if (line.starts_with("error|"))
-                return out; // agent-side error payload — nothing to parse
-            if (!line.starts_with("__schema__|"))
-                continue;
-            const auto cols = split_pipe(line);
-            for (int i = 1; i < static_cast<int>(cols.size()); ++i) {
-                if (cols[i] == "hour_ts") col_ts = i - 1;
-                else if (cols[i] == "cpu_avg") col_cpu = i - 1;
-                else if (cols[i] == "mem_avg") col_mem = i - 1;
-                else if (cols[i] == "read_lat_us_avg") col_rlat = i - 1;
-                else if (cols[i] == "write_lat_us_avg") col_wlat = i - 1;
-            }
-            if (col_ts < 0 || col_cpu < 0 || col_mem < 0 || col_rlat < 0 || col_wlat < 0)
-                return out; // wrong shape — refuse rather than guess
-            have_schema = true;
-            continue;
-        }
-        const auto cells = split_pipe(line);
-        const int need = (std::max)({col_ts, col_cpu, col_mem, col_rlat, col_wlat});
-        if (static_cast<int>(cells.size()) <= need)
-            continue; // trailer ("total|N") or a torn row
-        const auto ts = cell_double(cells[static_cast<std::size_t>(col_ts)]);
-        const auto cpu = cell_double(cells[static_cast<std::size_t>(col_cpu)]);
-        const auto mem = cell_double(cells[static_cast<std::size_t>(col_mem)]);
-        const auto rl = cell_double(cells[static_cast<std::size_t>(col_rlat)]);
-        const auto wl = cell_double(cells[static_cast<std::size_t>(col_wlat)]);
-        if (!ts || !cpu || !mem || !rl || !wl)
-            continue;
-        ++rows;
-        DexPerfPoint p;
-        p.hour_ts = static_cast<std::int64_t>(*ts);
-        p.cpu_avg = std::clamp(*cpu, 0.0, 100.0);
-        p.mem_avg = std::clamp(*mem, 0.0, 100.0);
-        // Worse of read/write avg per-IO service time, µs → ms. Clamped to a
-        // sane ceiling (1000 ms/IO is already pathological): the SVG y-axis
-        // auto-scales to the series range, so a single forged agent row of
-        // 1e9 µs would otherwise crush every real point to an invisible flat
-        // line (gov quality-engineer B1).
-        p.disk_lat_ms = std::clamp((std::max)(*rl, *wl) / 1000.0, 0.0, 1000.0);
-        out.push_back(p);
-    }
-    std::sort(out.begin(), out.end(),
-              [](const DexPerfPoint& a, const DexPerfPoint& b) { return a.hour_ts < b.hour_ts; });
-    return out;
-}
-
-std::vector<DexProcPerfRow> parse_dex_procperf_output(const std::string& output) {
-    std::vector<DexProcPerfRow> out;
-    // Same defensive contract as parse_dex_perf_output: columns by NAME from
-    // the __schema__ line (schema cell i names data cell i-1), per-field
-    // validation, malformed rows skipped, bounded row count.
-    int col_name = -1, col_samples = -1, col_inst = -1, col_cpu_avg = -1, col_cpu_max = -1,
-        col_ws_avg = -1, col_ws_max = -1, col_hours = -1;
-    bool have_schema = false;
-    std::size_t pos = 0;
-    int rows = 0;
-    constexpr double kMaxSaneWsBytes = 1.125899906842624e15; // 1 PiB — beyond absurd
-    while (pos < output.size() && rows < 100) {
-        const auto nl = output.find('\n', pos);
-        std::string line =
-            output.substr(pos, (nl == std::string::npos ? output.size() : nl) - pos);
-        pos = (nl == std::string::npos) ? output.size() : nl + 1;
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        if (line.empty())
-            continue;
-        if (!have_schema) {
-            if (line.starts_with("error|"))
-                return out; // agent-side error payload — nothing to parse
-            if (!line.starts_with("__schema__|"))
-                continue;
-            const auto cols = split_pipe(line);
-            for (int i = 1; i < static_cast<int>(cols.size()); ++i) {
-                if (cols[i] == "name") col_name = i - 1;
-                else if (cols[i] == "samples") col_samples = i - 1;
-                else if (cols[i] == "instances_max") col_inst = i - 1;
-                else if (cols[i] == "cpu_avg") col_cpu_avg = i - 1;
-                else if (cols[i] == "cpu_max") col_cpu_max = i - 1;
-                else if (cols[i] == "ws_avg") col_ws_avg = i - 1;
-                else if (cols[i] == "ws_max") col_ws_max = i - 1;
-                else if (cols[i] == "hours") col_hours = i - 1;
-            }
-            if (col_name < 0 || col_samples < 0 || col_inst < 0 || col_cpu_avg < 0 ||
-                col_cpu_max < 0 || col_ws_avg < 0 || col_ws_max < 0 || col_hours < 0)
-                return out; // wrong shape — refuse rather than guess
-            have_schema = true;
-            continue;
-        }
-        const auto cells = split_pipe(line);
-        const int need = (std::max)({col_name, col_samples, col_inst, col_cpu_avg, col_cpu_max,
-                                     col_ws_avg, col_ws_max, col_hours});
-        if (static_cast<int>(cells.size()) <= need)
-            continue; // trailer ("total|N") or a torn row
-        const auto& name = cells[static_cast<std::size_t>(col_name)];
-        if (name.empty() || name.size() > 256)
-            continue; // a forged/torn name cell must not render
-        const auto samples = cell_double(cells[static_cast<std::size_t>(col_samples)]);
-        const auto inst = cell_double(cells[static_cast<std::size_t>(col_inst)]);
-        const auto cpu_avg = cell_double(cells[static_cast<std::size_t>(col_cpu_avg)]);
-        const auto cpu_max = cell_double(cells[static_cast<std::size_t>(col_cpu_max)]);
-        const auto ws_avg = cell_double(cells[static_cast<std::size_t>(col_ws_avg)]);
-        const auto ws_max = cell_double(cells[static_cast<std::size_t>(col_ws_max)]);
-        const auto hours = cell_double(cells[static_cast<std::size_t>(col_hours)]);
-        if (!samples || !inst || !cpu_avg || !cpu_max || !ws_avg || !ws_max || !hours)
-            continue;
-        if (*ws_avg > kMaxSaneWsBytes || *ws_max > kMaxSaneWsBytes)
-            continue; // forged working-set claim — reject the row
-        ++rows;
-        DexProcPerfRow r;
-        r.name = name;
-        r.samples = static_cast<std::int64_t>(*samples);
-        r.instances_max = static_cast<std::int64_t>(*inst);
-        r.cpu_avg = std::clamp(*cpu_avg, 0.0, 100.0); // a >100% share is a lie
-        r.cpu_max = std::clamp(*cpu_max, 0.0, 100.0);
-        r.ws_avg_bytes = *ws_avg;
-        r.ws_max_bytes = *ws_max;
-        r.hours = static_cast<std::int64_t>(*hours);
-        out.push_back(std::move(r));
-    }
-    return out;
-}
-
 std::string render_dex_perf_panel(const std::vector<DexPerfPoint>& points) {
     if (points.empty())
         return "<div class=\"gp-note\">No performance history on this device yet &mdash; the "
-               "TAR perf sampler may be disabled, or this platform has no collector.</div>";
+               "Echo perf sampler may be disabled, or this platform has no collector.</div>";
 
     struct Row {
         const char* label;
@@ -2388,6 +2161,37 @@ std::string render_dex_perf_panel(const std::vector<DexPerfPoint>& points) {
                      points.size());
     h += "</div>";
     return h;
+}
+
+namespace {
+
+// A service-scoped token (`token_scope_service` non-empty) owns nothing the result polls bind
+// (`execution_owner_key` is empty for it), so a perf or procperf query it dispatched could never be
+// read back. The two run arms refuse it BEFORE dispatching, with this operator-visible note (#9163,
+// Decision A: a service-scoped session owns nothing, so its result can never render, and refusing
+// before the dispatch avoids work nobody can read), the same text as the Echo run arms.
+constexpr const char* kServiceScopedRunRefusal =
+    "Service-scoped API tokens cannot run this tool, because its results can only be read by the "
+    "operator who ran it and a service-scoped token has no such identity. Use an operator "
+    "session.";
+
+} // namespace
+
+bool DexRoutes::poll_binds_(const auth::Session& session, const std::string& command_id) const {
+    // The helper refuses an empty or malformed id, an unwired lookup and an unwired owner closure
+    // (an EMPTY RequireOwner::fn fails closed), all with no lookup and no count.
+    RecordOwnerAdmitsFn admits;
+    if (record_owner_admits_fn_)
+        admits = [this, &session](const CommandRecord& rec) {
+            return record_owner_admits_fn_(session, rec);
+        };
+    const auto verdict = decide_poll_record_bind(command_record_fn_, command_id, "echo", "sql",
+                                                 RequireOwner{std::move(admits)});
+    // Only a real lookup degrade is counted: a miss, a mismatch or an owner refusal would signal
+    // which command ids exist.
+    if (!verdict.degrade_reason.empty() && poll_record_degrade_fn_)
+        poll_record_degrade_fn_("dex_perf", verdict.degrade_reason);
+    return verdict.bound;
 }
 
 bool DexRoutes::deny_service_scoped_(const httplib::Request& req, httplib::Response& res,
@@ -2512,14 +2316,208 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
     });
 
     // -- Applications: the app-centric DEX lens (stability by app) --
-    sink.Get("/fragments/dex/apps", [this](const httplib::Request& req, httplib::Response& res) {
+    //
+    // The Apps page body, shared by the Stability route and by the usage route for a caller who may
+    // not read usage (that caller gets this page plus one line of words). Nothing escapes it: a
+    // throwing DexApi or renderer still answers a visible panel (htmx drops a 5xx body, which would
+    // leave the pane blank), and the cause is logged once per interval, never once per request.
+    // `entry` is what the page offers for the Usage view.
+    const auto apps_page = [this](int window_days, const std::string& scope,
+                                  DexAppsUsageEntry entry) -> std::string {
+        const auto fail = [&](const char* reason, const std::string& what) {
+            if (apps_error_log_.should_warn(reason))
+                spdlog::error("GET /fragments/dex/apps: {} ({})", ::yuzu::log_key_token(what), reason);
+            DexAppsModel m;
+            m.degraded = true;
+            m.degraded_reason = reason;
+            return render_dex_apps_fragment(m, window_days, scope, entry);
+        };
+        std::string html;
+        try {
+            if (!scope.empty() && !dex_api_) {
+                html = fail("not_wired", "no DexApi is wired for the Apps page");
+            } else {
+                DexAppsModel model;
+                if (scope.empty()) {
+                    model.degraded = true;
+                    model.degraded_reason = "invalid_scope";
+                } else {
+                    model = dex_api_->apps(dex_window_token(window_days), scope);
+                }
+                html = render_dex_apps_fragment(model, window_days, scope, entry);
+            }
+        } catch (const std::exception& e) {
+            html = fail("internal_error", e.what());
+        } catch (...) {
+            html = fail("internal_error", "unknown exception");
+        }
+        return html;
+    };
+
+    sink.Get("/fragments/dex/apps", [this, apps_page](const httplib::Request& req, httplib::Response& res) {
+        if (!perm_fn_(req, res, "GuaranteedState", "Read"))
+            return;
+        // Canonical window and platform only: the raw params never reach the API or the markup.
+        // A model-level failure is a 200 with an error panel (htmx drops a non-2xx body); a denied
+        // permission keeps perm_fn_'s status.
+        const int window_days =
+            window_to_days(req.has_param("window") ? req.get_param_value("window") : "7d");
+        const std::string scope = dex_normalize_apps_scope(
+            req.has_param("platform") ? req.get_param_value("platform") : kDexAppsScopeAll);
+        res.set_content(apps_page(window_days, scope, DexAppsUsageEntry::Offered),
+                        "text/html; charset=utf-8");
+    });
+
+    // -- Applications, Usage view: fleet application usage and the exposure rate --
+    //
+    // The second view of the Apps tab, over the SAME DexAppsUsageModel that GET
+    // /api/v1/dex/apps/usage serializes, read in-process through DexApi::apps_usage (no HTTP call),
+    // so the page and the payload cannot disagree. The seam supplies the 30-second answer cache and
+    // the read budget; the read is stateless and idempotent, and a refusal is never cached.
+    //
+    // Gates, in the REST route's order:
+    //  1. GuaranteedState:Read through perm_fn_ with the real response, as the Apps tab does.
+    //  2. Forensics:Read through fleet_read_fn_ against a THROWAWAY response: htmx drops a 4xx/5xx
+    //     body, so the gate's own answer is never forwarded and this route stays at 200. A refused
+    //     caller (403) gets the Stability page plus one line of words, any other failure or an
+    //     unwired gate the same page plus "the permission check could not be completed". The gate
+    //     still writes its own denial row, as it does for REST. gate.scope is the caller's visible
+    //     devices and is passed to apps_usage, which reads only those for the usage figures; the
+    //     application list (the Apps row set) is built from the unfiltered fleet snapshot, as
+    //     docs/dex/app-usage.md states.
+    //
+    // Audit: one dex.apps.usage.view row (the verb REST writes; target type Forensics, detail
+    // starting "dashboard") per view that passes its parameter checks, written BEFORE the read and
+    // FAIL CLOSED: when the row is known not to have persisted nothing is read and a words panel is
+    // drawn, still at status 200 so htmx swaps it. This is stricter than the other DEX fragments in
+    // this file, which set the audit and proceed on a failure ((void) emit_behavioral_audit); the
+    // fail-closed precedents are device_data_routes.cpp and app_usage_routes.cpp, because this one
+    // serves Forensics-tier data. The row records the admitted request, not the outcome: a refusal
+    // by the API still leaves it, as for REST. A bad parameter writes no row and reads nothing.
+    //
+    // Parameters follow REST (rest_api_v1.cpp, /api/v1/dex/apps/usage): platform, slice, group and
+    // tag_key are checked as REST checks them, including that `group` is refused outside slice=group
+    // and `tag_key` outside slice=tag. Two page conventions differ on purpose: an unknown `window`
+    // reads as 7d, as on every DEX tab (the lit chip and the audit row show the window in force;
+    // REST answers 400), and `floor` is not read (the page always reads at the default floor and
+    // prints it; REST accepts it). A stray value is never copied into the controls, the audit row
+    // or the markup.
+    sink.Get("/fragments/dex/apps/usage", [this, apps_page](const httplib::Request& req,
+                                                            httplib::Response& res) {
         if (!perm_fn_(req, res, "GuaranteedState", "Read"))
             return;
         const int window_days =
             window_to_days(req.has_param("window") ? req.get_param_value("window") : "7d");
-        const std::string since = iso_days_ago(window_days);
-        res.set_content(render_dex_apps_fragment(store_, since, window_days),
-                        "text/html; charset=utf-8");
+        const std::string window = dex_window_token(window_days);
+        const std::string scope = dex_normalize_apps_scope(
+            req.has_param("platform") ? req.get_param_value("platform") : kDexAppsScopeAll);
+
+        if (!fleet_read_fn_) {
+            res.set_content(apps_page(window_days, scope, DexAppsUsageEntry::GateUnavailable),
+                            "text/html; charset=utf-8");
+            return;
+        }
+        httplib::Response probe; // throwaway: never forwarded (htmx drops a 4xx/5xx body)
+        const authz::FleetReadGate gate = fleet_read_fn_(req, probe, "Forensics", "Read");
+        if (!gate.admitted) {
+            res.set_content(apps_page(window_days, scope,
+                                      probe.status == 403 ? DexAppsUsageEntry::Refused
+                                                          : DexAppsUsageEntry::GateUnavailable),
+                            "text/html; charset=utf-8");
+            return;
+        }
+
+        DexAppsUsageControls controls;
+        controls.window_days = window_days;
+        controls.platform = scope;
+        const auto answer = [&res](const std::string& html) {
+            res.set_content(html, "text/html; charset=utf-8");
+        };
+        const auto refuse = [&](std::string_view reason, std::string_view detail) {
+            answer(render_dex_apps_usage_refusal(controls, reason, detail));
+        };
+        try {
+            if (group_list_fn_) {
+                if (auto listed = group_list_fn_())
+                    controls.groups = std::move(*listed);
+                else
+                    controls.groups_unreadable = true;
+            }
+
+            // Parameter checks, in REST's order. Each is a words panel with no audit row and no read.
+            if (scope.empty()) {
+                refuse("invalid_scope", "");
+                return;
+            }
+            const std::string slice_text =
+                req.has_param("slice") ? req.get_param_value("slice") : std::string("fleet");
+            const auto parsed_kind = dex_usage_slice_kind_from_token(slice_text);
+            if (!parsed_kind) {
+                refuse("invalid_slice", ""); // the controls fall back to the whole fleet
+                return;
+            }
+            // The controls hold the slice from here on: the kind now (so a refusal below draws the
+            // right chip), the key only once it validates (a rejected value is never placed in them).
+            controls.slice.kind = *parsed_kind;
+            if (req.has_param("group") && controls.slice.kind != DexUsageSliceKind::Group) {
+                refuse("invalid_slice", "group_outside_slice");
+                return;
+            }
+            if (req.has_param("tag_key") && controls.slice.kind != DexUsageSliceKind::Tag) {
+                refuse("invalid_slice", "tag_key_outside_slice");
+                return;
+            }
+            if (controls.slice.kind == DexUsageSliceKind::Group) {
+                const std::string id = req.has_param("group") ? req.get_param_value("group") : std::string();
+                if (id.empty() || !mgmt_group_id_ok(id)) {
+                    refuse("invalid_slice", "no_group");
+                    return;
+                }
+                controls.slice.key = id;
+            } else if (controls.slice.kind == DexUsageSliceKind::Tag) {
+                const std::string key =
+                    req.has_param("tag_key") ? req.get_param_value("tag_key") : std::string(kDexDefaultCohortKey);
+                if (!valid_tag_key(key)) {
+                    refuse("invalid_slice", "invalid_tag_key"); // the controls keep the default key
+                    return;
+                }
+                controls.slice.key = key;
+            }
+
+            if (!dex_api_) {
+                if (apps_error_log_.should_warn("usage_not_wired"))
+                    spdlog::error("GET /fragments/dex/apps/usage: no DexApi is wired for the Usage view");
+                refuse("usage_unavailable", "not_wired");
+                return;
+            }
+
+            const auto cid = detail::make_correlation_id();
+            if (!detail::emit_behavioral_audit(audit_fn_, req, res, "dex.apps.usage.view", "success", "Forensics",
+                                               "",
+                                               "dashboard DEX fleet application usage read cid=" + cid +
+                                                   " window=" + window + " platform=" + scope +
+                                                   " slice=" + dex_usage_slice_token(controls.slice.kind) +
+                                                   " key=" + audit_token(controls.slice.key) +
+                                                   " floor=" + std::to_string(kDexCohortFloor))) {
+                spdlog::warn("dex.apps.usage.view audit fail-closed (usage not read) cid={}", cid);
+                refuse("audit_unavailable", "");
+                return;
+            }
+
+            const auto r = dex_api_->apps_usage(window, scope, controls.slice, kDexCohortFloor, gate.scope);
+            if (r)
+                answer(render_dex_apps_usage_fragment(controls, *r));
+            else
+                refuse(r.error().reason, r.error().detail);
+        } catch (const std::exception& e) {
+            if (apps_error_log_.should_warn("usage_internal_error"))
+                spdlog::error("GET /fragments/dex/apps/usage: {} (internal_error)", ::yuzu::log_key_token(e.what()));
+            refuse("internal_error", "");
+        } catch (...) {
+            if (apps_error_log_.should_warn("usage_internal_error"))
+                spdlog::error("GET /fragments/dex/apps/usage: unknown exception (internal_error)");
+            refuse("internal_error", "");
+        }
     });
 
     // -- Catalogue: family-card grid (View 1) + a family's signals (View 2) --
@@ -2654,6 +2652,8 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
     // -- Per-device drill-down (signal history; behavioral PII → audit each open). ?id=<agent_id> --
     sink.Get("/fragments/dex/device", [this](const httplib::Request& req, httplib::Response& res) {
         const std::string id = req.has_param("id") ? req.get_param_value("id") : "";
+        if (detail::refuse_unsafe_device_id(res, id)) // before the scoped check and any audit row
+            return;
         // Per-device scope (tier + management group), not just global Read — an
         // operator can only drill a device inside their scope (mirrors /device; a
         // cross-tenant read of another team's per-device DEX history was the gap).
@@ -2692,6 +2692,8 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                      req.has_param("agent_id") ? req.get_param_value("agent_id") : "";
                  const std::string event_id =
                      req.has_param("event_id") ? req.get_param_value("event_id") : "";
+                 if (detail::refuse_unsafe_device_id(res, id)) // before the scoped check and any audit row
+                     return;
                  // Same per-device scope as /fragments/dex/device: an operator can
                  // only drill an event on a device inside their scope.
                  if (scoped_perm_fn_ ? !scoped_perm_fn_(req, res, "GuaranteedState", "Read", id)
@@ -2836,9 +2838,14 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             cohort_filter = req.get_param_value("cohort_value");
         int limit = 50;
         if (req.has_param("limit")) {
-            try {
-                limit = std::clamp(std::stoi(req.get_param_value("limit")), 1, 500);
-            } catch (...) {}
+            const auto parsed = yuzu::server::parse_query_int<int>(req.get_param_value("limit"));
+            if (!parsed) {
+                res.status = 400;
+                res.set_content(detail::a4_error(res, "invalid numeric query parameter: limit"),
+                                "application/json");
+                return;
+            }
+            limit = std::clamp(*parsed, 1, 500);
         }
         const auto vis = resolve_visible(req); // scope the per-device perf list
         // Behavioral-PII access audit — same verb/target as the REST and MCP
@@ -2946,8 +2953,14 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
         // filter correctly while the banner/drill-links echoed the un-normalized
         // input instead of the "1.2.0.0" the store actually matched on.
         const std::string version = yuzu::util::canon_version(raw_version);
-        const std::vector<DexGroupOption> groups =
-            group_list_fn_ ? group_list_fn_() : std::vector<DexGroupOption>{};
+        std::vector<DexGroupOption> groups;
+        bool groups_unreadable = false;
+        if (group_list_fn_) {
+            if (auto listed = group_list_fn_())
+                groups = std::move(*listed);
+            else
+                groups_unreadable = true;
+        }
 
         // group set → the named-group on-the-fly B1 aggregate (DexPerfApi::
         // group_trend, sub-floor suppression at the SAME kDexCohortFloor the
@@ -2967,6 +2980,8 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
         // honest wording per scope, not the old two-message "not wired" vs
         // "degraded" split.
         std::optional<std::vector<AppPerfTrendPoint>> trend;
+        std::optional<AppPerfFleetReport> report; // whole-fleet scope only
+        DexVersionFailureView failure_view;       // NotShown for a group / model cohort
         std::vector<AppPerfVersionSummary> versions;
         if (!group.empty()) {
             trend = dex_perf_api_ ? dex_perf_api_->group_trend(group, app, version) : std::nullopt;
@@ -2993,15 +3008,27 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             }
             versions = app_perf_version_summaries(*trend);
         } else {
-            trend = dex_perf_api_ ? dex_perf_api_->app_fleet_trend(app, version) : std::nullopt;
-            if (!trend) {
-                res.set_content(placeholder("Application performance unavailable",
-                                            "App performance data unavailable (not configured "
-                                            "or degraded) — retry shortly."),
-                                "text/html; charset=utf-8");
-                return;
+            // Whole fleet: app_fleet_report is the REST/MCP projection of the same
+            // resource, the SAME B2 points plus the per-version crash and hang join,
+            // so the table below the trend cannot disagree with GET /dex/perf/app.
+            // The join degrading must not blank the performance table: fall back to
+            // the points alone and render the failure section as a failed read.
+            report = dex_perf_api_ ? dex_perf_api_->app_fleet_report(app, version) : std::nullopt;
+            if (report) {
+                failure_view = {DexVersionFailureView::State::Ready, &*report};
+                versions = app_perf_version_summaries(report->points);
+            } else {
+                failure_view.state = DexVersionFailureView::State::ReadFailed;
+                trend = dex_perf_api_ ? dex_perf_api_->app_fleet_trend(app, version) : std::nullopt;
+                if (!trend) {
+                    res.set_content(placeholder("Application performance unavailable",
+                                                "App performance data unavailable (not configured "
+                                                "or degraded) — retry shortly."),
+                                    "text/html; charset=utf-8");
+                    return;
+                }
+                versions = app_perf_version_summaries(*trend);
             }
-            versions = app_perf_version_summaries(*trend);
         }
         // GAP-1 CLOSED (#4857, architect D1 ruling): model-selector values now
         // come from THIS seam's own `fleet_snapshot(kDexDefaultCohortKey)`,
@@ -3024,7 +3051,8 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             if (!c.cohort.empty())
                 model_values.push_back(c.cohort);
         res.set_content(render_dex_app_perf_trend(app, versions, group, groups, kDexCohortFloor,
-                                                  window_days, version, model_values, model),
+                                                  window_days, version, model_values, model,
+                                                  failure_view, groups_unreadable),
                         "text/html; charset=utf-8");
     });
 
@@ -3077,7 +3105,7 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
         // `version` is REQUIRED-PRESENT here (unlike the trend route's "" =
         // all-versions convention): this drill is always scoped to ONE exact
         // version, and Linux's procperf emits "" for EVERY app
-        // (tar_proc_perf.cpp) — treating a missing `version` as "all versions"
+        // (echo_proc_perf.cpp) — treating a missing `version` as "all versions"
         // would silently collapse to the single Linux bucket instead of
         // surfacing a genuine parameter error.
         if (!req.has_param("version") || app.empty() || !app_perf_param_valid(app) ||
@@ -3139,11 +3167,11 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                         "text/html; charset=utf-8");
     });
 
-    // -- A4: device perf panel — live federated TAR query + result poll --------
+    // -- A4: device perf panel — live federated Echo query + result poll --------
     //
-    // The panel mechanically EXECUTES a (canned, server-authored) tar.sql on the
+    // The panel mechanically EXECUTES a (canned, server-authored) echo.sql on the
     // device, so beyond GuaranteedState:Read it requires the same securable the
-    // TAR SQL page does (Execution:Execute). The Execute check is PROBED against
+    // Echo SQL page does (Execution:Execute). The Execute check is PROBED against
     // a throwaway response so a read-only operator gets an honest in-panel note
     // instead of a swallowed 403 (htmx leaves the target untouched on 4xx).
     auto note = [](httplib::Response& res, const std::string& text) {
@@ -3167,13 +3195,15 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                                             pending_div](const httplib::Request& req,
                                                          httplib::Response& res) {
         const std::string id = req.has_param("agent_id") ? req.get_param_value("agent_id") : "";
+        if (detail::refuse_unsafe_device_id(res, id)) // before the scoped check and any audit row
+            return;
         // Per-device scoped Read floor + Execute probe (mirrors /device live).
         if (scoped_perm_fn_ ? !scoped_perm_fn_(req, res, "GuaranteedState", "Read", id)
                             : !perm_fn_(req, res, "GuaranteedState", "Read"))
             return;
         if (!can_execute(req, id)) {
             note(res, "Live device performance needs the <b>Execute</b> permission &mdash; "
-                      "this panel runs a read-only TAR query on the device.");
+                      "this panel runs a read-only Echo query on the device.");
             return;
         }
         if (!dispatch_fn_ || !responses_fn_) {
@@ -3185,7 +3215,19 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             return;
         }
         std::unordered_map<std::string, std::string> params{{"sql", kDexPerfSql}};
-        const auto dispatch_outcome = dispatch_fn_("tar", "sql", {id}, "", params);
+        // #9703: the dispatch carries the operator so the record can name its owner.
+        const auto session = auth_fn_(req, res);
+        if (!session)
+            return; // auth_fn_ already wrote the response
+        // #9163: a service-scoped token owns no result poll (see kServiceScopedRunRefusal), so it
+        // is refused BEFORE the dispatch rather than dispatching work nobody can read.
+        if (!session->token_scope_service.empty()) {
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res, "dex.device.perf.query",
+                                                "failure", "Agent", id, "service_scoped_refused");
+            note(res, kServiceScopedRunRefusal);
+            return;
+        }
+        const auto dispatch_outcome = dispatch_fn_(*session, "echo", "sql", {id}, "", params);
         const auto& command_id = dispatch_outcome.command_id;
         const auto sent = dispatch_outcome.sent;
         // Surface a dropped evidence row on this usage-class dispatch via
@@ -3194,7 +3236,7 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
         (void)detail::emit_behavioral_audit(
             audit_fn_, req, res, "dex.device.perf.query", sent > 0 ? "success" : "no_agents",
             "Agent", id,
-            "canned tar.sql $Perf_Hourly -> " + std::to_string(sent) +
+            "canned echo.sql $Perf_Hourly -> " + std::to_string(sent) +
                 " agent(s) command_id=" + command_id);
         if (sent == 0) {
             note(res, "Device offline &mdash; the live performance query needs a connected "
@@ -3210,6 +3252,8 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
         const std::string command_id =
             req.has_param("command_id") ? req.get_param_value("command_id") : "";
         const std::string id = req.has_param("agent_id") ? req.get_param_value("agent_id") : "";
+        if (detail::refuse_unsafe_device_id(res, id)) // before the scoped check and any audit row
+            return;
         // Per-device scoped Read floor + Execute probe (same scope as the dispatch;
         // stops a principal polling another team's command_id through this route).
         if (scoped_perm_fn_ ? !scoped_perm_fn_(req, res, "GuaranteedState", "Read", id)
@@ -3223,9 +3267,12 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             note(res, "Live device query unavailable on this server.");
             return;
         }
-        // Only tar dispatches are pollable here, only for the named agent —
+        // Only echo dispatches are pollable here, only for the named agent —
         // narrows what a guessed/stolen command_id can read via this route.
-        if (id.empty() || command_id.size() > 64 || !command_id.starts_with("tar-")) {
+        // The id's characters are checked here, before any record lookup (#9163), so a malformed id
+        // can neither reach the record read nor manufacture a false degrade signal.
+        if (id.empty() || command_id.size() > 64 || !command_id.starts_with("echo-") ||
+            !command_id_chars_ok(command_id)) {
             res.status = 400;
             return;
         }
@@ -3235,10 +3282,22 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                 attempt = std::clamp(std::stoi(req.get_param_value("n")), 1, 30);
             } catch (...) {}
         }
+        // #9163: stored rows are read only for a command id whose server dispatch record names
+        // echo/sql and is owned by THIS session; any other outcome (a miss, a mismatch, another
+        // operator's id, a degrade) reads nothing and renders as pending below. The poll's own
+        // authentication runs on a throwaway response: the gates above already authenticated this
+        // request, so a session that expired in between must not write a 401 onto the real one (it
+        // simply binds nothing).
+        bool bound = false;
+        {
+            httplib::Response unused;
+            if (const auto poll_session = auth_fn_(req, unused))
+                bound = poll_binds_(*poll_session, command_id);
+        }
         const DexAgentResponse* with_output = nullptr;
         const DexAgentResponse* failed = nullptr;
         // #1634: scope at the store seam (q.agent_id), not only the post-filter below.
-        const auto rows = responses_fn_(command_id, id);
+        const auto rows = bound ? responses_fn_(command_id, id) : std::vector<DexAgentResponse>{};
         for (const auto& r : rows) {
             if (r.agent_id != id)
                 continue; // another agent's rows are never rendered here
@@ -3255,6 +3314,14 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                               esc(with_output->output.substr(6, 200)));
                 return;
             }
+            // An `error|` line further into the output (a wide line that is not a full
+            // row) is the same device error, not "no history": show it, audit nothing.
+            auto parsed = parse_dex_perf_output_ex(with_output->output);
+            if (parsed.info.state == DexEchoParseState::kDeviceError) {
+                note(res, "The device reported an error: " +
+                              esc(dex_clean_device_text(parsed.info.device_error, 200)));
+                return;
+            }
             // #4035: the poll route is where the parsed perf history actually
             // reaches the operator — the /perf dispatch above audits the
             // REQUEST, but only THIS route renders the output, so the access
@@ -3269,8 +3336,7 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             (void)detail::emit_behavioral_audit(
                 audit_fn_, req, res, "dex.device.perf.query", "rendered", "Agent", id,
                 "poll result rendered for command_id=" + command_id);
-            res.set_content(render_dex_perf_panel(parse_dex_perf_output(with_output->output)),
-                            "text/html; charset=utf-8");
+            res.set_content(render_dex_perf_panel(parsed.rows), "text/html; charset=utf-8");
             return;
         }
         if (failed) {
@@ -3278,8 +3344,8 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             return;
         }
         if (attempt >= 20) {
-            note(res, "No response from the device (timed out) &mdash; it may have gone "
-                      "offline. Reload the page to retry.");
+            note(res, "No result is shown for this command. It may belong to another operator, "
+                      "or the device may not have answered. Reload to retry.");
             return;
         }
         res.set_content(pending_div(command_id, id, attempt + 1), "text/html; charset=utf-8");
@@ -3306,13 +3372,15 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                                                          httplib::Response& res) {
                  const std::string id =
                      req.has_param("agent_id") ? req.get_param_value("agent_id") : "";
+                 if (detail::refuse_unsafe_device_id(res, id)) // before the scoped check and any audit row
+                     return;
                  // Per-device scoped Read floor + Execute probe (mirrors /device live).
                  if (scoped_perm_fn_ ? !scoped_perm_fn_(req, res, "GuaranteedState", "Read", id)
                                      : !perm_fn_(req, res, "GuaranteedState", "Read"))
                      return;
                  if (!can_execute(req, id)) {
                      note(res, "Per-application data needs the <b>Execute</b> permission "
-                               "&mdash; this panel runs a read-only TAR query on the device.");
+                               "&mdash; this panel runs a read-only Echo query on the device.");
                      return;
                  }
                  if (!dispatch_fn_ || !responses_fn_) {
@@ -3327,7 +3395,20 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                  const std::string w = window_token(window_to_days(
                      req.has_param("window") ? req.get_param_value("window") : "7d"));
                  std::unordered_map<std::string, std::string> params{{"sql", dex_procperf_sql()}};
-                 const auto dispatch_outcome = dispatch_fn_("tar", "sql", {id}, "", params);
+                 // #9703: the dispatch carries the operator so the record can name its owner.
+                 const auto session = auth_fn_(req, res);
+                 if (!session)
+                     return; // auth_fn_ already wrote the response
+                 // #9163: see the perf run arm: refused before the dispatch.
+                 if (!session->token_scope_service.empty()) {
+                     (void)detail::emit_behavioral_audit(
+                         audit_fn_, req, res, "dex.device.procperf.query", "failure", "Agent", id,
+                         "service_scoped_refused");
+                     note(res, kServiceScopedRunRefusal);
+                     return;
+                 }
+                 const auto dispatch_outcome =
+                     dispatch_fn_(*session, "echo", "sql", {id}, "", params);
                  const auto& command_id = dispatch_outcome.command_id;
                  const auto sent = dispatch_outcome.sent;
                  // The procperf probe is usage-class (works-council-relevant); surface a
@@ -3336,7 +3417,7 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                  (void)detail::emit_behavioral_audit(
                      audit_fn_, req, res, "dex.device.procperf.query",
                      sent > 0 ? "success" : "no_agents", "Agent", id,
-                     "canned tar.sql $ProcPerf_Hourly (usage-class) -> " + std::to_string(sent) +
+                     "canned echo.sql $ProcPerf_Hourly (usage-class) -> " + std::to_string(sent) +
                          " agent(s) command_id=" + command_id);
                  if (sent == 0) {
                      note(res, "Device offline &mdash; the live per-app query needs a connected "
@@ -3354,6 +3435,8 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                      req.has_param("command_id") ? req.get_param_value("command_id") : "";
                  const std::string id =
                      req.has_param("agent_id") ? req.get_param_value("agent_id") : "";
+                 if (detail::refuse_unsafe_device_id(res, id)) // before the scoped check and any audit row
+                     return;
                  // Per-device scoped Read floor + Execute probe (same scope as the
                  // dispatch; stops polling another team's command_id through this route).
                  if (scoped_perm_fn_ ? !scoped_perm_fn_(req, res, "GuaranteedState", "Read", id)
@@ -3367,7 +3450,9 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                      note(res, "Live device query unavailable on this server.");
                      return;
                  }
-                 if (id.empty() || command_id.size() > 64 || !command_id.starts_with("tar-")) {
+                 // Characters checked before any record lookup (#9163), as on the perf poll.
+                 if (id.empty() || command_id.size() > 64 || !command_id.starts_with("echo-") ||
+                     !command_id_chars_ok(command_id)) {
                      res.status = 400;
                      return;
                  }
@@ -3379,10 +3464,20 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                          attempt = std::clamp(std::stoi(req.get_param_value("n")), 1, 30);
                      } catch (...) {}
                  }
+                 // #9163: stored rows only for a command id whose dispatch record names echo/sql
+                 // and is owned by THIS session, authenticated on a throwaway response (see the
+                 // perf poll); else pending.
+                 bool bound = false;
+                 {
+                     httplib::Response unused;
+                     if (const auto poll_session = auth_fn_(req, unused))
+                         bound = poll_binds_(*poll_session, command_id);
+                 }
                  const DexAgentResponse* with_output = nullptr;
                  const DexAgentResponse* failed = nullptr;
                  // #1634: scope at the store seam (q.agent_id), not only the post-filter.
-                 const auto rows = responses_fn_(command_id, id);
+                 const auto rows =
+                     bound ? responses_fn_(command_id, id) : std::vector<DexAgentResponse>{};
                  for (const auto& r : rows) {
                      if (r.agent_id != id)
                          continue; // another agent's rows are never rendered here
@@ -3397,6 +3492,15 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                                        esc(with_output->output.substr(6, 200)));
                          return;
                      }
+                     // An `error|` line further into the output (a wide line that is not a
+                     // full row) is the same device error, not "no history": show it, audit
+                     // nothing.
+                     auto parsed = parse_dex_procperf_output_ex(with_output->output);
+                     if (parsed.info.state == DexEchoParseState::kDeviceError) {
+                         note(res, "The device reported an error: " +
+                                       esc(dex_clean_device_text(parsed.info.device_error, 200)));
+                         return;
+                     }
                      // #4035: same audit-gap fix as the sibling /device/perf/result
                      // route — the poll is where the per-app output actually
                      // reaches the operator, so it needs its own audit row
@@ -3406,8 +3510,7 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                      (void)detail::emit_behavioral_audit(
                          audit_fn_, req, res, "dex.device.procperf.query", "rendered", "Agent", id,
                          "poll result rendered for command_id=" + command_id);
-                     res.set_content(render_dex_procperf_panel(
-                                         parse_dex_procperf_output(with_output->output), w),
+                     res.set_content(render_dex_procperf_panel(parsed.rows, w),
                                      "text/html; charset=utf-8");
                      return;
                  }
@@ -3417,8 +3520,9 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                      return;
                  }
                  if (attempt >= 20) {
-                     note(res, "No response from the device (timed out) &mdash; it may have "
-                               "gone offline. Reload the page to retry.");
+                     note(res, "No result is shown for this command. It may belong to another "
+                               "operator, or the device may not have answered. Reload to "
+                               "retry.");
                      return;
                  }
                  res.set_content(procperf_pending(command_id, id, attempt + 1, w),
@@ -3436,6 +3540,8 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
              [this](const httplib::Request& req, httplib::Response& res) {
                  const std::string id =
                      req.has_param("agent_id") ? req.get_param_value("agent_id") : "";
+                 if (detail::refuse_unsafe_device_id(res, id)) // before the scoped check and any audit row
+                     return;
                  // Per-device scoped Read floor (tier + management group). Mirrors the
                  // sibling fallback so a deployment without scoped_perm_fn still gates.
                  if (scoped_perm_fn_ ? !scoped_perm_fn_(req, res, "GuaranteedState", "Read", id)

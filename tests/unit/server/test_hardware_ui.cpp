@@ -26,16 +26,28 @@
 ///    honest permission note when false, the real bare=1 fragment hx-get
 ///    when true.
 ///  - the Overview "General" identity block's agent id/OS/version/arch.
+///  - the Overview record page: the Identity grid, one table per stored section, a status word
+///    for every served status, reason words, withheld rows, the sections-read-failed banner,
+///    and the stored-data entry point staying last (goldens under golden/hardware/).
 
+#include "device_ci_kinds.hpp"
+#include "device_estate_render.hpp"
+#include "device_routes.hpp" // device_column_label
 #include "hardware_routes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -203,6 +215,19 @@ TEST_CASE("hardware results region: sortable th / filter chip / pager always hx-
     const auto pagers = all_opening_tags(html, "<button class=\"gp-btn\" hx-get=\"");
     REQUIRE(pagers.size() == 2); // both Prev and Next are showing
     assert_controls(pagers, 2);
+
+    // Newest-wins: every sort header and pager button syncs on the search box with `replace`.
+    // `this:abort` DROPS a request issued while another is in flight, so the operator's latest
+    // click was lost. The search box keeps its own `this:replace`: same xhr slot, same policy.
+    CHECK(html.find("this:abort") == std::string::npos);
+    for (const auto& tag : all_opening_tags(html, "<th class=\"sortable\""))
+        CHECK(tag.find("hx-sync=\"#hw-q:replace\"") != std::string::npos);
+    for (const auto& tag : pagers)
+        CHECK(tag.find("hx-sync=\"#hw-q:replace\"") != std::string::npos);
+    const auto full = render_hardware_list_fragment(page, false, false, /*results_only=*/false);
+    const auto search = all_opening_tags(full, "<input id=\"hw-q\"");
+    REQUIRE(search.size() == 1);
+    CHECK(search[0].find("hx-sync=\"this:replace\"") != std::string::npos);
 }
 
 // ── Checkbox column + sticky bulk-tag bar ─────────────────────────────────────
@@ -258,11 +283,18 @@ TEST_CASE("hardware row: DEX badge tone — ok from 90 and warn from 75 and bad 
         row.hostname = "WS-1";
         row.dex_score = score;
         CHECK(nth_td(first_row(render_row(row)), 5) ==
-              std::string("<span class=\"hw-pill ") + tone + "\">" + std::to_string(score) + "</span>");
+              std::string("<span class=\"pill ") + tone + "\">" + std::to_string(score) + "</span>");
     }
 }
 
 // ── Status pill ────────────────────────────────────────────────────────────────
+
+// The Status cell is the pill followed by the row's Containment link (es-1); these pins are
+// about the pill, so compare only what precedes the link.
+std::string status_pill_only(const std::string& cell) {
+    const auto link = cell.find(" <a class=\"hw-lab\" data-act=\"row-containment\"");
+    return link == std::string::npos ? cell : cell.substr(0, link);
+}
 
 // Kills: dropping or swapping the status pill tone, or collapsing the stale branch into offline.
 // Online wins over stale; offline (not stale) is the neutral pill with no tone class.
@@ -273,19 +305,19 @@ TEST_CASE("hardware row: status pill — online ok and stale warn and offline ne
     row.hostname = "WS-1";
 
     row.online = true;
-    CHECK(nth_td(first_row(render_row(row)), 4) == "<span class=\"hw-pill ok\">online</span>");
+    CHECK(status_pill_only(nth_td(first_row(render_row(row)), 4)) == "<span class=\"pill ok\">online</span>");
 
     row.online = true;
     row.stale = true; // a live stream outranks a stale heartbeat
-    CHECK(nth_td(first_row(render_row(row)), 4) == "<span class=\"hw-pill ok\">online</span>");
+    CHECK(status_pill_only(nth_td(first_row(render_row(row)), 4)) == "<span class=\"pill ok\">online</span>");
 
     row.online = false;
     row.stale = true;
-    CHECK(nth_td(first_row(render_row(row)), 4) == "<span class=\"hw-pill warn\">stale</span>");
+    CHECK(status_pill_only(nth_td(first_row(render_row(row)), 4)) == "<span class=\"pill warn\">stale</span>");
 
     row.online = false;
     row.stale = false;
-    CHECK(nth_td(first_row(render_row(row)), 4) == "<span class=\"hw-pill\">offline</span>");
+    CHECK(status_pill_only(nth_td(first_row(render_row(row)), 4)) == "<span class=\"pill idle\">offline</span>");
 }
 
 // ── IP cell ────────────────────────────────────────────────────────────────────
@@ -423,6 +455,11 @@ TEST_CASE("hardware CI record: store degrade, not-yet-synced and found render di
     CHECK(deg.find("CI record unavailable") != std::string::npos);
     CHECK(deg.find("hw-degrade") != std::string::npos);
     CHECK(deg.find("No CI record synced") == std::string::npos);
+    // The degrade has two causes (a failed store read, or the collation gate not being Trusted):
+    // the banner names both and points at the collation section, never only "pool degraded".
+    CHECK(deg.find("collation check has not verified") != std::string::npos);
+    CHECK(deg.find("PostgreSQL collation version") != std::string::npos);
+    CHECK(deg.find("Postgres pool or query degraded") != std::string::npos);
 
     HardwareCiDetail absent;
     absent.ci = std::optional<DeviceCiRecord>{}; // read fine, device has not synced yet
@@ -455,7 +492,7 @@ TEST_CASE("hardware lens bar: id, fixed 7-tab order, active class, oob gated on 
     CHECK(html.find("hx-swap-oob") == std::string::npos);
 
     // Fixed order + exact labels.
-    const std::vector<std::string> labels = {"Overview", "Installed software", "Tags",
+    const std::vector<std::string> labels = {"Overview", "Installed software", "Tags and properties",
                                               "DEX",      "Guardian",           "Live",
                                               "Actions"};
     std::size_t pos = 0;
@@ -524,6 +561,24 @@ TEST_CASE("hardware lens body (overview): General block renders agent identity f
     CHECK(html.find("Architecture</span>x86_64") != std::string::npos);
 }
 
+// Kills: dropping the stored_data_placeholder() call from the Overview lens (the feature's
+// only entry point) or rendering it on a non-Overview lens.
+TEST_CASE("hardware lens body: Stored data placeholder is on Overview only, click-triggered",
+          "[hardware][ui][estate]") {
+    InventoryDeviceRow identity;
+    identity.os = "linux";
+    HardwareCiDetail detail;
+    detail.identity = identity;
+    HwCiAffordances aff;
+
+    const auto overview = render_hardware_lens_body("agent-42", detail, "", 0, aff);
+    CHECK(overview.find("hx-get=\"/fragments/hardware/ci/stored-data?id=agent-42\"") !=
+          std::string::npos);
+    CHECK(overview.find("hx-trigger=\"click\"") != std::string::npos);
+    CHECK(render_hardware_lens_body("agent-42", detail, "tags", 0, aff).find("hw-stored-data") ==
+          std::string::npos);
+}
+
 // ── #5531: failed roster read is never an empty fleet / "not found" ───────────
 
 // Kills: collapsing the CI fragment's not-found arms without the identity_degraded split.
@@ -570,14 +625,14 @@ TEST_CASE("hardware CI fragment: header status pill — online ok and otherwise 
     identity.online = true;
     d.identity = identity;
     const auto on = render_hardware_ci_fragment("agent-x", d, "", 0, aff);
-    CHECK(on.find("<span class=\"hw-pill ok\">online</span>") != std::string::npos);
-    CHECK(on.find("<span class=\"hw-pill\">offline</span>") == std::string::npos);
+    CHECK(on.find("<span class=\"pill ok\">online</span>") != std::string::npos);
+    CHECK(on.find("<span class=\"pill idle\">offline</span>") == std::string::npos);
 
     identity.online = false;
     d.identity = identity;
     const auto off = render_hardware_ci_fragment("agent-x", d, "", 0, aff);
-    CHECK(off.find("<span class=\"hw-pill\">offline</span>") != std::string::npos);
-    CHECK(off.find("<span class=\"hw-pill ok\">online</span>") == std::string::npos);
+    CHECK(off.find("<span class=\"pill idle\">offline</span>") != std::string::npos);
+    CHECK(off.find("<span class=\"pill ok\">online</span>") == std::string::npos);
 }
 
 // Kills: rendering the KPI strip (all zeros) above the roster-unavailable banner. The marker is
@@ -613,6 +668,10 @@ TEST_CASE("hardware list fragment: degrade banners live inside #hw-results, once
         CHECK(count_occurrences(html, tags_banner) == 1);
         CHECK(html.find(ci_banner) > open);
         CHECK(html.find(tags_banner) > open);
+        // The CI degrade has two causes (a failed store read, or the collation gate not being
+        // Trusted): the banner names both and points at the collation section.
+        CHECK(html.find("collation check has not verified") != std::string::npos);
+        CHECK(html.find("PostgreSQL collation version") != std::string::npos);
     }
     SECTION("results_only: Tags banner survives the refresh") {
         const auto html = render_hardware_list_fragment(HardwareListPage{}, false, false,
@@ -637,4 +696,714 @@ TEST_CASE("hardware list fragment: degrade banners live inside #hw-results, once
             CHECK(html.find(tags_banner) == std::string::npos);
         }
     }
+}
+
+TEST_CASE("software lens links into the Software host view", "[hardware][ui]") {
+    HwSyncAffordance sync;
+    const std::string id = "a b&c#1";
+    const std::string link = "href=\"/software#host=a%20b%26c%231\">Open in Software</a>";
+    const std::vector<SoftwareEntry> one{SoftwareEntry{}};
+    SECTION("populated") {
+        CHECK(render_hardware_software_lens(id, one, false, true, sync, 1700000000).find(link) !=
+              std::string::npos);
+    }
+    SECTION("offline, never synced") {
+        CHECK(render_hardware_software_lens(id, std::vector<SoftwareEntry>{}, false, false, sync, 0)
+                  .find(link) != std::string::npos);
+    }
+    SECTION("online, synced but empty") {
+        CHECK(render_hardware_software_lens(id, std::vector<SoftwareEntry>{}, false, true, sync, 0)
+                  .find(link) != std::string::npos);
+    }
+    SECTION("degraded read has no link") {
+        CHECK(render_hardware_software_lens(id, std::nullopt, false, true, sync, std::nullopt)
+                  .find("/software#host=") == std::string::npos);
+    }
+}
+
+// F7: the stored output is agent bytes. A deeply nested array must never reach
+// the recursive dump() (SIGSEGV on stack exhaustion); it renders as plain text.
+TEST_CASE("hardware action result: deeply nested agent JSON is rendered as text, not dumped (F7)",
+          "[hardware][ui]") {
+    HwActionResultView v;
+    v.phase = HwActionResultView::Phase::Rendered;
+    v.output = std::string(200000, '[') + std::string(200000, ']');
+    std::string html;
+    REQUIRE_NOTHROW(html = render_hardware_action_result("filesystem", "list_dir", v));
+    CHECK(html.find("<pre>") != std::string::npos);
+    CHECK(html.find("<table>") == std::string::npos);
+
+    // Shallow JSON still gets the table / pretty-print path.
+    v.output = R"([{"a":"1","b":[1,2]}])";
+    CHECK(render_hardware_action_result("filesystem", "list_dir", v).find("<table>") !=
+          std::string::npos);
+}
+
+// F7 boundary: json_exceeds_depth(kMcpMaxJsonDepth = 32) lets depth 31 and 32 through to the
+// parser (pretty-printed <pre>, no per-line spans) and refuses 33 (plain-text line spans).
+TEST_CASE("hardware action result: depth guard boundary at 31/32/33 (F7)", "[hardware][ui]") {
+    const auto render = [](int depth) {
+        HwActionResultView v;
+        v.phase = HwActionResultView::Phase::Rendered;
+        v.output = std::string(static_cast<std::size_t>(depth), '[') +
+                   std::string(static_cast<std::size_t>(depth), ']');
+        return render_hardware_action_result("filesystem", "list_dir", v);
+    };
+    const std::string span = "<span class=\"hw-line\">";
+    CHECK(render(31).find(span) == std::string::npos);
+    CHECK(render(32).find(span) == std::string::npos);
+    CHECK(render(33).find(span) != std::string::npos);
+}
+
+// ── Overview record page: Identity and stored sections ────────────────────────────────────────
+// Synthetic values only. The page renders the same model REST serves (hardware_ci_sections_json).
+
+namespace {
+
+using SectionsRead = std::expected<std::vector<DeviceCiSection>, CiReadError>;
+
+DeviceCiSection ci_sec(std::string kind, std::string level, std::string reason = {},
+                       std::vector<std::vector<std::string>> rows = {}) {
+    DeviceCiSection s;
+    s.kind = std::move(kind);
+    s.level = std::move(level);
+    s.reason = std::move(reason);
+    s.rows = std::move(rows);
+    return s;
+}
+
+DeviceCiRecord sample_record() {
+    DeviceCiRecord r;
+    r.blob_version = 2;
+    r.manufacturer = "Synthetic Systems";
+    r.model = "SYN-MODEL-1";
+    r.chassis_type = "Laptop";
+    r.chassis_serial = "SYN-CH-001";
+    r.chassis_asset_tag = "TAG-77";
+    r.chassis_source = "smbios";
+    r.board_vendor = "Synthetic Boards";
+    r.board_product = "SB-9";
+    r.board_serial = "SYN-BD-002";
+    r.board_source = "smbios";
+    r.machine_id_hash = "0123456789abcdef";
+    r.machine_id_algorithm = "hmac-sha256";
+    r.machine_id_source = "registry";
+    r.first_seen = 1000;
+    r.last_seen = 2000;
+    return r;
+}
+
+HardwareCiDetail record_detail(DeviceCiRecord r, std::optional<SectionsRead> sections) {
+    HardwareCiDetail d;
+    InventoryDeviceRow id;
+    id.agent_id = "agent-42";
+    id.hostname = "SYN-HOST-01";
+    id.os = "windows";
+    id.online = true;
+    id.last_seen = "now";
+    d.identity = id;
+    d.ci = std::expected<std::optional<DeviceCiRecord>, CiReadError>(std::optional<DeviceCiRecord>(std::move(r)));
+    d.ci_sections = std::move(sections);
+    return d;
+}
+
+HardwareCiDetail sections_detail(std::vector<DeviceCiSection> secs) {
+    return record_detail(sample_record(), SectionsRead(std::move(secs)));
+}
+
+std::string overview_of(const HardwareCiDetail& d, DigestFn digest = nullptr) {
+    return render_hardware_lens_body("agent-42", d, "", 0, HwCiAffordances{}, digest);
+}
+
+// A digest provider that fails, as an OpenSSL fault would: the server cannot check the stored rows.
+std::optional<std::string> failing_digest(std::string_view) { return std::nullopt; }
+
+bool has(const std::string& html, const std::string& needle) { return html.find(needle) != std::string::npos; }
+
+/// The part of the overview that this renderer adds: from the Identity grid to the stored-data
+/// entry point (which carries its own inline style).
+std::string identity_to_stored(const std::string& html) {
+    const auto a = html.find("<h4>Identity</h4>");
+    const auto b = html.find("id=\"hw-stored-data\"");
+    REQUIRE(a != std::string::npos);
+    REQUIRE(b != std::string::npos);
+    return html.substr(a, b - a);
+}
+
+/// One section's `<div class="ci-sec" data-hw-section="kind">...</div>` slice, up to the next one.
+std::string section_slice(const std::string& html, const std::string& kind) {
+    const auto a = html.find("<div class=\"ci-sec\" data-hw-section=\"" + kind + "\">");
+    REQUIRE(a != std::string::npos);
+    const auto b = html.find("<div class=\"ci-sec\"", a + 1);
+    return html.substr(a, b == std::string::npos ? std::string::npos : b - a);
+}
+
+/// One Identity group row (`chassis`, `baseboard`, `machine_id`), through its closing `</div>`.
+std::string group_row(const std::string& html, const std::string& kind) {
+    const auto a = html.find("<div class=\"ci-row\" data-hw-section=\"" + kind + "\">");
+    REQUIRE(a != std::string::npos);
+    return html.substr(a, html.find("</div>", a) - a);
+}
+
+std::filesystem::path hardware_golden_dir() {
+    return std::filesystem::path(YUZU_TEST_GOLDEN_DIR) / "hardware";
+}
+
+void check_golden(const std::string& cell, const std::string& actual) {
+    const auto path = hardware_golden_dir() / (cell + ".html");
+    if (std::getenv("YUZU_UPDATE_GOLDEN") != nullptr) {
+        std::error_code ec;
+        std::filesystem::create_directories(hardware_golden_dir(), ec);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out << actual;
+        out.close();
+        REQUIRE(out.good());
+        FAIL_CHECK("YUZU_UPDATE_GOLDEN=1: (re)wrote " << path.string()
+                   << " -- re-run WITHOUT YUZU_UPDATE_GOLDEN to verify it matches.");
+        return;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in.good()) {
+        FAIL_CHECK("golden file missing: " << path.string()
+                   << " -- run with YUZU_UPDATE_GOLDEN=1 to create it, then re-run to verify.");
+        return;
+    }
+    const std::string expected((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    INFO("golden mismatch for '" << cell << "' (" << path.string() << ")");
+    CHECK(expected == actual);
+}
+
+const char* kHeadings[][2] = {{"cpu", "Processors"},       {"dimm", "Memory"},       {"disk", "Disks"},
+                              {"swap", "Swap"},            {"volume", "Volumes"},    {"partition", "Partitions"},
+                              {"topology", "Storage topology"}, {"fc_hba", "Fibre Channel adapters"},
+                              {"iscsi", "iSCSI sessions"}};
+
+} // namespace
+
+TEST_CASE("hardware overview: Identity grid shows chassis, board and machine id with their source",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail({ci_sec("chassis", "ok"), ci_sec("baseboard", "ok"),
+                                                  ci_sec("machine_id", "ok")}));
+    CHECK(has(html, "<h4>Identity</h4>"));
+    CHECK(has(html, "Chassis type</span>Laptop"));
+    CHECK(has(html, "Chassis serial</span>SYN-CH-001"));
+    CHECK(has(html, "Asset tag</span>TAG-77"));
+    CHECK(has(html, "Board vendor</span>Synthetic Boards"));
+    CHECK(has(html, "Board product</span>SB-9"));
+    CHECK(has(html, "Board serial</span>SYN-BD-002"));
+    CHECK(has(html, "Machine ID hash</span>0123456789abcdef"));
+    CHECK(has(html, "Machine ID algorithm</span>hmac-sha256"));
+    CHECK(has(group_row(html, "chassis"), "OK</span> source smbios"));
+    CHECK(has(group_row(html, "baseboard"), "OK</span> source smbios"));
+    CHECK(has(group_row(html, "machine_id"), "OK</span> source registry"));
+}
+
+TEST_CASE("hardware overview: every registered table kind renders heading, status word and rows in "
+          "registry column order",
+          "[hardware][ui]") {
+    std::vector<DeviceCiSection> secs;
+    for (const auto& def : kDeviceCiSections) {
+        if (def.table == nullptr)
+            continue;
+        std::vector<std::string> row;
+        std::string cols = def.columns;
+        for (std::size_t pos = 0; pos <= cols.size();) {
+            const auto comma = std::min(cols.find(',', pos), cols.size());
+            row.push_back(std::string(def.section) + "." + cols.substr(pos, comma - pos));
+            pos = comma + 1;
+        }
+        secs.push_back(ci_sec(def.section, "ok", {}, {row}));
+    }
+    REQUIRE(secs.size() == std::size(kHeadings));
+    const auto html = overview_of(sections_detail(secs));
+
+    std::size_t last = 0;
+    for (const auto& [kind, heading] : kHeadings) {
+        const auto at = html.find(std::string("<h4>") + heading + "<span class=\"hw-pill ok\">OK</span></h4>");
+        INFO(kind);
+        REQUIRE(at != std::string::npos);
+        CHECK(at > last); // registry order
+        last = at;
+    }
+    // Cells follow the declared columns: first and last column of the cpu row, in order.
+    const auto cpu = section_slice(html, "cpu");
+    const auto first = cpu.find("<td>cpu.idx</td>");
+    const auto lastc = cpu.find("<td>cpu.stepping</td>");
+    CHECK(first != std::string::npos);
+    CHECK(lastc != std::string::npos);
+    CHECK(first < lastc);
+    CHECK(has(cpu, "<th>Socket</th>"));
+}
+
+// A section the ingest path capped: the registry's `row_cap` rows, served constrained. Swap has the
+// smallest cap (16), so it is the cheapest section to fill.
+DeviceCiSection capped_swap(std::string reason, std::string level = "constrained") {
+    const int cap = kDeviceCiSections[*device_ci_section_index("swap")].row_cap;
+    std::vector<std::vector<std::string>> rows;
+    for (int i = 0; i < cap; ++i)
+        rows.push_back({"swap" + std::to_string(i), "1024", "registry"});
+    return ci_sec("swap", std::move(level), std::move(reason), std::move(rows));
+}
+
+// One column, one header: the section tables take their headers from the map the Device page's
+// generic tables use. Kills: a second label map that words a column differently, and a registry
+// column no label names (it would print its raw name).
+TEST_CASE("hardware overview: section table headers are the shared column labels", "[hardware][ui]") {
+    for (const auto& def : kDeviceCiSections)
+        for (const auto col : ci_columns(def)) {
+            INFO(def.section << "." << col);
+            CHECK(device_column_label(std::string(col)) != col);
+        }
+    const auto html = overview_of(sections_detail(
+        {ci_sec("volume", "ok", {}, {{"C:", "C:\\", "disk0", "ntfs", "549755813888", "-"}})}));
+    const auto volume = section_slice(html, "volume");
+    CHECK(has(volume, "<th>FS type</th>"));
+    CHECK(has(volume, "<th>Size</th>"));
+    CHECK(has(volume, "<th>Mount points</th>"));
+}
+
+TEST_CASE("hardware overview: constrained section shows the word, the reason in words and its rows",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail({capped_swap("server_cap:16")}));
+    const auto swap = section_slice(html, "swap");
+    CHECK(has(swap, "Constrained"));
+    CHECK(has(swap, "The server stored at most 16 rows"));
+    CHECK(has(swap, "<td>swap0</td>"));
+    CHECK(has(swap, "<td>swap15</td>"));
+    CHECK_FALSE(has(swap, "<code>"));
+    CHECK_FALSE(has(swap, "No rows reported"));
+}
+
+// `server_cap:<n>` rides in the agent's reason text, so the page words it only for the shape a real
+// ingest cap leaves: a table-backed kind served constrained with exactly its registry cap shown.
+// Every other shape is the agent's text and is shown as written.
+TEST_CASE("hardware overview: a server_cap token no ingest cap could have left is shown as written",
+          "[hardware][ui][security]") {
+    const auto few = ci_sec("swap", "constrained", "server_cap:16", {{"swap0", "1", "registry"}});
+    const auto wrong_n = capped_swap("server_cap:128");
+    const auto unpadded = capped_swap("server_cap:016");
+    const auto not_constrained = capped_swap("server_cap:16", "ok");
+    const auto other_kind = ci_sec("disk", "constrained", "server_cap:16", {{"0", "SYN-DISK", "512", "ssd", "nvme"}});
+    for (const auto& sec : {few, wrong_n, unpadded, not_constrained, other_kind}) {
+        INFO(sec.kind << " " << sec.reason << " " << sec.level << " rows=" << sec.rows.size());
+        const auto slice = section_slice(overview_of(sections_detail({sec})), sec.kind);
+        CHECK(has(slice, "<code>" + sec.reason + "</code>"));
+        CHECK_FALSE(has(slice, "The server stored at most"));
+    }
+    // A status-only group has no rows to cap.
+    const auto html = overview_of(sections_detail({ci_sec("chassis", "constrained", "server_cap:16")}));
+    CHECK(has(group_row(html, "chassis"), "<code>server_cap:16</code>"));
+    // The same text does not change what the page serves: REST gives the same rows.
+    CHECK(hardware_ci_sections_json(sample_record(), {few})[0]["rows"].size() == 1);
+}
+
+TEST_CASE("hardware overview: unavailable sections name the OS in words and print no table",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail(
+        {ci_sec("chassis", "unavailable", "linux:planned"), ci_sec("swap", "unavailable", "linux:planned"),
+         ci_sec("volume", "unavailable", "macos:planned"), ci_sec("partition", "unavailable", "windows:planned")}));
+    const auto swap = section_slice(html, "swap");
+    CHECK(has(swap, "Unavailable"));
+    CHECK(has(swap, "Collection on Linux is planned and not implemented in this build"));
+    CHECK(has(section_slice(html, "volume"), "Collection on macOS is planned"));
+    CHECK(has(section_slice(html, "partition"), "Collection on Windows is planned"));
+    CHECK(has(group_row(html, "chassis"), "Unavailable"));
+    CHECK(has(group_row(html, "chassis"), "Collection on Linux is planned"));
+    for (const char* kind : {"swap", "volume", "partition"}) {
+        CHECK_FALSE(has(section_slice(html, kind), "<table"));
+        CHECK_FALSE(has(section_slice(html, kind), "No rows reported"));
+    }
+}
+
+TEST_CASE("hardware overview: permission_denied is worded and never reads as no rows", "[hardware][ui]") {
+    const auto html = overview_of(sections_detail({ci_sec("dimm", "permission_denied", "agent:action_absent",
+                                                          {{"1", "8192", "DDR4", "3200", "m", "p", "s"}})}));
+    const auto dimm = section_slice(html, "dimm");
+    CHECK(has(dimm, "Permission denied"));
+    CHECK(has(dimm, "The agent does not provide this collection action"));
+    CHECK_FALSE(has(dimm, "<table"));
+    CHECK_FALSE(has(dimm, "No rows reported"));
+    CHECK_FALSE(has(dimm, "<td>8192</td>")); // rows stored under a denied section are never shown
+}
+
+TEST_CASE("hardware overview: a blank or unrecognised status prints its own label and no table",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail({ci_sec("cpu", ""), ci_sec("dimm", "   "),
+                                                  ci_sec("disk", "<b>odd"), ci_sec("swap", "OK")}));
+    CHECK(has(section_slice(html, "cpu"), "Status not reported"));
+    CHECK(has(section_slice(html, "dimm"), "Status not reported"));
+    const auto disk = section_slice(html, "disk");
+    CHECK(has(disk, "Unrecognised status"));
+    CHECK(has(disk, "<code>&lt;b&gt;odd</code>"));
+    CHECK(has(section_slice(html, "swap"), "<code>OK</code>")); // the model compares the level exactly
+    for (const char* kind : {"cpu", "dimm", "disk", "swap"}) {
+        CHECK_FALSE(has(section_slice(html, kind), "<table"));
+        CHECK_FALSE(has(section_slice(html, kind), "No rows reported"));
+    }
+}
+
+TEST_CASE("hardware overview: 'No rows reported' only for ok or constrained with an empty rows array",
+          "[hardware][ui]") {
+    for (const char* level : {"ok", "constrained"}) {
+        const auto html = overview_of(sections_detail({ci_sec("cpu", level)}));
+        INFO(level);
+        CHECK(has(section_slice(html, "cpu"), "No rows reported"));
+    }
+    for (const char* level : {"unavailable", "permission_denied", "", "weird"}) {
+        const auto html = overview_of(sections_detail({ci_sec("cpu", level)}));
+        INFO(level);
+        CHECK_FALSE(has(html, "No rows reported"));
+    }
+    const auto with_rows = overview_of(sections_detail({ci_sec("cpu", "ok", {}, {{"0", "m", "1", "2", "3", "s", "x"}})}));
+    CHECK_FALSE(has(with_rows, "No rows reported"));
+}
+
+TEST_CASE("hardware overview: row-count and content-digest mismatches withhold the rows", "[hardware][ui]") {
+    auto count = ci_sec("cpu", "ok", {}, {{"0", "WITHHELD-COUNT", "1", "2", "3", "s", "x"}});
+    count.row_count = 5;
+    auto digest = ci_sec("disk", "ok", {}, {{"0", "WITHHELD-DIGEST", "512", "ssd", "nvme"}});
+    digest.content_digest = "v1:" + std::string(64, '0');
+    const auto html = overview_of(sections_detail({count, digest}));
+    for (const char* kind : {"cpu", "disk"}) {
+        const auto sec = section_slice(html, kind);
+        CHECK(has(sec, "Rows withheld"));
+        CHECK_FALSE(has(sec, "<table"));
+        CHECK_FALSE(has(sec, "No rows reported"));
+    }
+    CHECK(has(section_slice(html, "cpu"), "do not match the row count"));
+    CHECK(has(section_slice(html, "disk"), "do not match the content digest"));
+    CHECK_FALSE(has(html, "WITHHELD-COUNT"));
+    CHECK_FALSE(has(html, "WITHHELD-DIGEST"));
+}
+
+// The server could not compute the digest (a fault of this server, not of the rows): the model's
+// typed fault is Unverifiable, the rows are served and the page says integrity is not verified.
+TEST_CASE("hardware overview: a digest the server could not check keeps the rows and says so",
+          "[hardware][ui]") {
+    auto disk = ci_sec("disk", "ok", "", {{"0", "SYN-DISK", "512", "ssd", "nvme"}});
+    disk.content_digest = "v1:" + std::string(64, '0');
+    const auto html = overview_of(sections_detail({disk}), &failing_digest);
+    const auto sec = section_slice(html, "disk");
+    CHECK(has(sec, "Integrity not verified"));
+    CHECK(has(sec, "Constrained</span>"));
+    CHECK(has(sec, "The server could not compute the digest needed to verify the stored rows"));
+    CHECK(has(sec, "<td>SYN-DISK</td>"));
+    CHECK_FALSE(has(sec, "Rows withheld"));
+    CHECK_FALSE(has(sec, "No rows reported"));
+}
+
+// A section's rows are withheld, and its digest called unchecked, only on the model's typed fault.
+// The reason is text an agent can write: a `server:` token on rows whose count and digest agree
+// changes nothing. The rows are served (REST serves the same rows) and the token reads as the
+// unrecognised text it is, inside that section's own slice.
+TEST_CASE("hardware overview: a forged server integrity token neither withholds rows nor flags them",
+          "[hardware][ui][security]") {
+    for (const char* token : {"server:row_count_mismatch", "server:content_digest_mismatch",
+                              "server:content_digest_unverifiable"}) {
+        INFO(token);
+        const auto cpu = ci_sec("cpu", "ok", token, {{"0", "FORGED-ROW", "1", "2", "3", "s", "x"}});
+        const auto html = overview_of(sections_detail({ci_sec("chassis", "ok", token), cpu}));
+        const auto sec = section_slice(html, "cpu");
+        CHECK(has(sec, "OK</span>"));
+        CHECK(has(sec, "<td>FORGED-ROW</td>"));
+        CHECK(has(sec, std::string("<code>") + token + "</code>"));
+        CHECK_FALSE(has(sec, "Rows withheld"));
+        CHECK_FALSE(has(sec, "Integrity not verified"));
+        CHECK_FALSE(has(sec, "do not match"));
+        const auto group = group_row(html, "chassis"); // a status-only group is judged the same way
+        CHECK(has(group, "OK</span>"));
+        CHECK(has(group, std::string("<code>") + token + "</code>"));
+        CHECK_FALSE(has(group, "Rows withheld"));
+        CHECK_FALSE(has(group, "Integrity not verified"));
+        const auto rest = hardware_ci_sections_json(sample_record(), {cpu});
+        REQUIRE(rest.size() == 1);
+        CHECK(rest[0]["rows"].size() == 1); // REST serves the same rows
+    }
+}
+
+// A real count fault and a forged unverifiable token on one section: the verdict says rows
+// withheld (once), the real token is worded and the forged one is shown as it was written.
+TEST_CASE("hardware overview: a real row-count fault beside a forged token words only the real one",
+          "[hardware][ui][security]") {
+    auto cpu = ci_sec("cpu", "ok", "server:content_digest_unverifiable", {{"0", "WITHHELD-ROW", "1", "2", "3", "s", "x"}});
+    cpu.row_count = 5;
+    const auto html = overview_of(sections_detail({cpu}));
+    const auto sec = section_slice(html, "cpu");
+    CHECK(has(sec, "Rows withheld"));
+    CHECK(sec.find("Rows withheld") == sec.rfind("Rows withheld"));
+    CHECK(has(sec, "do not match the row count"));
+    CHECK(has(sec, "<code>server:content_digest_unverifiable</code>"));
+    CHECK_FALSE(has(sec, "Integrity not verified"));
+    CHECK_FALSE(has(sec, "<table"));
+    CHECK_FALSE(has(html, "WITHHELD-ROW"));
+}
+
+TEST_CASE("hardware overview: a failed sections read prints one banner and keeps the identity scalars",
+          "[hardware][ui]") {
+    const auto html = overview_of(record_detail(
+        sample_record(), SectionsRead(std::unexpected(CiReadError::kDegraded))));
+    CHECK(has(html, "Stored sections could not be read"));
+    CHECK(html.find("Stored sections could not be read") == html.rfind("Stored sections could not be read"));
+    CHECK(has(html, "Chassis serial</span>SYN-CH-001"));
+    CHECK_FALSE(has(html, "data-hw-section"));
+    CHECK_FALSE(has(html, "No rows reported"));
+}
+
+TEST_CASE("hardware overview: a record-only detail has no section block and no banner", "[hardware][ui]") {
+    const auto html = overview_of(record_detail(sample_record(), std::nullopt));
+    CHECK(has(html, "<h4>Identity</h4>"));
+    CHECK_FALSE(has(html, "Stored sections"));
+    CHECK_FALSE(has(html, "data-hw-section"));
+    CHECK_FALSE(has(html, "SAN:"));
+}
+
+TEST_CASE("hardware overview: a record with no stored section says so", "[hardware][ui]") {
+    const auto html = overview_of(sections_detail({}));
+    CHECK(has(html, "No stored sections for this device."));
+    CHECK_FALSE(has(html, "data-hw-section"));
+}
+
+TEST_CASE("hardware overview: reason tokens are worded, split on ; and unknown ones kept verbatim",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail(
+        {ci_sec("cpu", "unavailable", "agent:rc=3;agent:truncated; odd:<x> "),
+         ci_sec("dimm", "unavailable", "agent:plugin_not_loaded"),
+         ci_sec("disk", "unavailable", "agent:rc=abc;agent:mount_points_redacted")}));
+    const auto cpu = section_slice(html, "cpu");
+    CHECK(has(cpu, "The agent's collector exited with code 3"));
+    CHECK(has(cpu, "The collector's output exceeded the agent's capture limit"));
+    CHECK(has(cpu, "<code>odd:&lt;x&gt;</code>")); // surrounding spaces are trimmed
+    CHECK(has(section_slice(overview_of(sections_detail({ci_sec("swap", "unavailable", "odd:a,b")})), "swap"),
+              "<code>odd:a,b</code>")); // a comma is part of a token
+    CHECK(has(section_slice(html, "dimm"), "The hardware plugin is not loaded on the agent"));
+    const auto disk = section_slice(html, "disk");
+    CHECK(has(disk, "<code>agent:rc=abc</code>"));
+    CHECK(has(disk, "Mount points under protected locations are redacted by the agent"));
+}
+
+// agent:truncated is a section with NO rows (the collector's output overran the capture buffer);
+// agent_cap:<kept>/<total> is a section that kept the first rows and says how many there were.
+TEST_CASE("hardware overview: agent:truncated and agent_cap are worded as what the agent did",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail(
+        {ci_sec("cpu", "unavailable", "agent:truncated"),
+         ci_sec("dimm", "constrained", "agent_cap:1/9", {{"DIMM 0", "8192", "DDR4", "3200", "m", "p", "s"}}),
+         ci_sec("disk", "constrained", "agent_cap:x/9;agent_cap:3/"),
+         ci_sec("swap", "unavailable", "agent:plugin_not_loaded;agent:truncated")}));
+    const auto cpu = section_slice(html, "cpu");
+    CHECK(has(cpu, "The collector's output exceeded the agent's capture limit, so the agent read none of it"));
+    CHECK_FALSE(has(cpu, "row limit"));
+    CHECK_FALSE(has(cpu, "<table"));
+    const auto dimm = section_slice(html, "dimm");
+    CHECK(has(dimm, "The agent kept the first 1 of 9 rows"));
+    CHECK(has(dimm, "<td>DIMM 0</td>"));
+    const auto disk = section_slice(html, "disk");
+    CHECK(has(disk, "<code>agent_cap:x/9</code>"));
+    CHECK(has(disk, "<code>agent_cap:3/</code>"));
+    CHECK_FALSE(has(disk, "The agent kept"));
+    const auto swap = section_slice(html, "swap");
+    CHECK(has(swap, "The hardware plugin is not loaded on the agent; The collector's output exceeded"));
+}
+
+TEST_CASE("hardware overview: markup in a cell is escaped", "[hardware][ui]") {
+    auto rec = sample_record();
+    rec.chassis_type = "<img src=x>";
+    const auto html = overview_of(record_detail(
+        rec, SectionsRead(std::vector<DeviceCiSection>{
+                 ci_sec("cpu", "ok", {}, {{"0", "<script>alert(1)</script>", "1", "2", "3", "s", "x"}})})));
+    CHECK(has(html, "<td>&lt;script&gt;alert(1)&lt;/script&gt;</td>"));
+    CHECK_FALSE(has(html, "<script"));
+    CHECK(has(html, "Chassis type</span>&lt;img src=x&gt;"));
+    CHECK_FALSE(has(html, "<img"));
+}
+
+TEST_CASE("hardware overview: a reported unknown row cell is text, a null cell and a null scalar are the dash",
+          "[hardware][ui]") {
+    auto rec = sample_record();
+    rec.chassis_serial = "-";       // the agent's "no value": null in the model
+    rec.chassis_asset_tag = "unknown"; // the scalars treat unknown as not reported, as REST does
+    const auto html = overview_of(record_detail(
+        rec, SectionsRead(std::vector<DeviceCiSection>{
+                 ci_sec("dimm", "ok", {}, {{"0", "8192", "unknown", "3200", "m", "-", "s"}})})));
+    const auto dimm = section_slice(html, "dimm");
+    CHECK(has(dimm, "<td>unknown</td>"));
+    CHECK(has(dimm, "<td><span class=\"inv-grey\">&mdash;</span></td>"));
+    CHECK(has(html, "Chassis serial</span><span class=\"inv-grey\">&mdash;</span>"));
+    CHECK(has(html, "Asset tag</span><span class=\"inv-grey\">&mdash;</span>"));
+}
+
+TEST_CASE("hardware overview: the new markup carries no style attribute, script or event handler, "
+          "and the SAN gap line is present",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail(
+        {ci_sec("chassis", "ok"), ci_sec("cpu", "ok", {}, {{"0", "m", "1", "2", "3", "s", "x"}}),
+         ci_sec("disk", "unavailable", "linux:planned"), ci_sec("swap", "weird", "x")}));
+    const auto added = identity_to_stored(html);
+    CHECK_FALSE(has(added, "style="));
+    CHECK_FALSE(has(added, "<script"));
+    for (const char* attr : {" onclick=", " onload=", " onerror=", " onmouseover=", " onchange=", "hx-on"})
+        CHECK_FALSE(has(added, attr));
+    CHECK(has(html, "SAN: not part of the device record in this build"));
+}
+
+TEST_CASE("hardware overview: the stored-data entry point is last in every sections state and only on Overview",
+          "[hardware][ui][estate]") {
+    const std::string entry = stored_data_placeholder("agent-42");
+    const auto not_read = overview_of(record_detail(sample_record(), std::nullopt));
+    const auto read = overview_of(sections_detail({ci_sec("cpu", "ok")}));
+    const auto failed = overview_of(record_detail(sample_record(), SectionsRead(std::unexpected(CiReadError::kDegraded))));
+    for (const auto* html : {&not_read, &read, &failed}) {
+        CHECK(html->ends_with(entry));
+        CHECK(has(*html, "hx-get=\"/fragments/hardware/ci/stored-data?id=agent-42\""));
+        CHECK(has(*html, "hx-trigger=\"click\""));
+        CHECK(html->find("Operating system") < html->find("id=\"hw-stored-data\""));
+    }
+    CHECK(read.find("SAN:") < read.find("id=\"hw-stored-data\""));
+    const auto detail = sections_detail({ci_sec("cpu", "ok")});
+    HwCiAffordances aff;
+    aff.can_read_guaranteed_state = true;
+    for (const char* lens : {"software", "tags", "actions", "dex", "guardian", "live"})
+        CHECK_FALSE(has(render_hardware_lens_body("agent-42", detail, lens, 0, aff), "hw-stored-data"));
+}
+
+// Fixtures with obviously synthetic values; the whole CI fragment (shell, header, lens bar, body).
+TEST_CASE("hardware overview: goldens", "[hardware][ui][golden]") {
+    const auto render = [](const HardwareCiDetail& d) {
+        return render_hardware_ci_fragment("agent-42", d, "", 3000, HwCiAffordances{});
+    };
+    auto win = sample_record();
+    // A real machine-ID hash is 64 hex characters with no break point: the golden carries one so the
+    // smoke scenario's overflow check sees the width the page really gets.
+    win.machine_id_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    win.domain = "syn.example";
+    win.cpu_model = "Synthetic CPU";
+    win.cpu_cores = "8";
+    win.cpu_threads = "16";
+    win.ram_bytes = "17179869184";
+    win.primary_mac = "00:00:5e:00:53:01";
+    win.macs_summary = "00:00:5e:00:53:01, 00:00:5e:00:53:02";
+    win.nic_count = "2";
+    win.os_name = "Synthetic OS";
+    win.os_version = "1.0";
+    win.os_build = "100";
+    win.arch = "x86_64";
+    check_golden("record_overview__windows_full",
+                 render(record_detail(
+                     win, SectionsRead(std::vector<DeviceCiSection>{
+                              ci_sec("chassis", "ok"), ci_sec("baseboard", "ok"), ci_sec("machine_id", "ok"),
+                              ci_sec("cpu", "ok", {}, {{"0", "Synthetic CPU", "8", "16", "3000", "SOCKET 0", "1"}}),
+                              ci_sec("dimm", "constrained", "agent_cap:1/2",
+                                     {{"DIMM 0", "8192", "DDR4", "3200", "Synthetic Memory", "PN-1", "SN-1"}}),
+                              ci_sec("disk", "ok", {}, {{"0", "Synthetic Disk", "512", "ssd", "nvme"}}),
+                              ci_sec("swap", "ok", {}, {{"pagefile", "4096", "registry"}}),
+                              ci_sec("volume", "ok", {}, {{"C:", "C:\\", "disk0", "ntfs", "549755813888", "-"}}),
+                              ci_sec("partition", "ok", {}, {{"0", "1", "549755813888", "basic", "C:\\", "-"}}),
+                              ci_sec("topology", "ok")}))));
+    auto lin = sample_record();
+    lin.os_name = "Synthetic Linux";
+    lin.chassis_type = "";
+    lin.chassis_source = "";
+    lin.board_vendor = "";
+    lin.board_source = "";
+    lin.machine_id_source = "";
+    auto lin_detail = record_detail(
+        lin, SectionsRead(std::vector<DeviceCiSection>{
+                 ci_sec("chassis", "unavailable", "linux:planned"), ci_sec("baseboard", "unavailable", "linux:planned"),
+                 ci_sec("machine_id", "unavailable", "linux:planned"),
+                 ci_sec("cpu", "ok", {}, {{"0", "Synthetic CPU", "4", "8", "2800", "-", "-"}}),
+                 ci_sec("swap", "unavailable", "linux:planned"), ci_sec("volume", "permission_denied", "agent:rc=13"),
+                 ci_sec("partition", "unavailable", "linux:planned"), ci_sec("topology", "unavailable", "linux:planned")}));
+    lin_detail.identity->os = "linux";
+    check_golden("record_overview__linux_unavailable", render(lin_detail));
+}
+
+// Run refuses a blank `data-required` field, so every required typed input carries the mark and no
+// optional one does.
+TEST_CASE("hardware actions lens: required typed inputs are marked for Run", "[hardware][ui]") {
+    HwActionRow row;
+    row.plugin = "p";
+    row.action = "a";
+    row.cap = CommandCapability{.plugin = "p", .action = "a"};
+    row.form.schema_usable = true;
+
+    using Kind = ActionFormField::Kind;
+    struct Widget {
+        Kind kind;
+        bool sensitive;
+        const char* type;
+    };
+    for (const Widget w : {Widget{Kind::Text, false, "text"}, Widget{Kind::Integer, false, "number"},
+                           Widget{Kind::Number, false, "number"},
+                           Widget{Kind::Text, true, "password"}}) {
+        for (const bool required : {true, false}) {
+            ActionFormField f;
+            f.name = "v";
+            f.kind = w.kind;
+            f.sensitive = w.sensitive;
+            f.required = required;
+            row.form.fields = {f};
+            const auto html =
+                render_hardware_actions_lens("agent-1", "host", {row}, HwActionsState::Ready);
+            const std::string tag = std::string("<input type=\"") + w.type +
+                                    "\" name=\"p_v\" value=\"\" placeholder=\"\" "
+                                    "autocomplete=\"off\"" +
+                                    (w.kind == Kind::Integer ? " data-integer" : "") +
+                                    (required ? " data-required>" : ">");
+            INFO(tag);
+            CHECK(html.find(tag) != std::string::npos);
+        }
+    }
+}
+
+// A select with no blank choice submits its first value, so a required enum without a usable
+// default starts blank (the Run helper leaves an empty value out of the request).
+TEST_CASE("hardware actions lens: a dropdown never preselects a value nobody declared",
+          "[hardware][ui]") {
+    HwActionRow row;
+    row.plugin = "p";
+    row.action = "a";
+    row.cap = CommandCapability{.plugin = "p", .action = "a"};
+    ActionFormField f;
+    f.name = "mode";
+    f.kind = ActionFormField::Kind::Enum;
+    f.enum_values = {"x", "y"};
+    row.form.schema_usable = true;
+
+    const std::string open = "<select name=\"p_mode\" data-required>";
+    const std::string optional_open = "<select name=\"p_mode\">";
+    const std::string blank = "<option value=\"\"></option>";
+    const auto render = [&](const ActionFormField& field) {
+        row.form.fields = {field};
+        return render_hardware_actions_lens("agent-1", "host", {row}, HwActionsState::Ready);
+    };
+
+    f.required = true;
+    CHECK(render(f).find(open + blank) != std::string::npos);
+    f.default_value = "z"; // not one of the values
+    CHECK(render(f).find(open + blank) != std::string::npos);
+    f.default_value = "y";
+    CHECK(render(f).find(open + "<option value=\"x\">") != std::string::npos);
+    CHECK(render(f).find("<option value=\"y\" selected>") != std::string::npos);
+
+    f.required = false; // an optional dropdown is never refused by Run
+    f.default_value.clear();
+    const std::string optional = render(f);
+    CHECK(optional.find(optional_open + blank) != std::string::npos);
+    CHECK(optional.find("data-required") == std::string::npos);
+
+    f.enum_values = {"x", ""}; // an empty member is the blank choice, not a second one
+    const std::string html = render(f);
+    CHECK(html.find(optional_open + blank + "<option value=\"x\">x</option></select>") !=
+          std::string::npos);
+
+    f.required = true; // "" is one of the values, so a blank choice is a valid answer
+    CHECK(render(f).find(optional_open) != std::string::npos);
+    CHECK(render(f).find("<option value=\"\" selected></option>") != std::string::npos);
+
+    f.kind = ActionFormField::Kind::Boolean;
+    f.enum_values.clear();
+    CHECK(render(f).find(open + blank) != std::string::npos);
+    f.required = false;
+    CHECK(render(f).find(optional_open + blank) != std::string::npos);
 }

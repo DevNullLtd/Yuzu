@@ -2,6 +2,7 @@
 
 #include "guardian_schema_registry.hpp"
 
+#include "content_etag.hpp"
 #include "guardian_resilience_schema.hpp"
 
 #include <yuzu/guardian_file_hash_limits.hpp> // kMaxFileHashBytes (#2233 item 6)
@@ -74,7 +75,8 @@ json registry_value_equals_params() {
         {"hive",
          {{"type", "string"},
           {"enum", string_view_enum(std::begin(kRegistryHives), std::end(kRegistryHives))},
-          {"description", "Registry hive."}}},
+          {"description", "Registry hive. `HKCU` is the agent service account's own hive "
+                          "(LocalSystem's `HKU\\.DEFAULT`), not a signed-in user's."}}},
         {"key", {{"type", "string"}, {"description", "Key path under the hive, e.g. SOFTWARE\\\\YuzuTest."}}},
         {"value_name",
          {{"type", "string"}, {"description", "Value name; \"\" means the key's default value."}}},
@@ -85,8 +87,10 @@ json registry_value_equals_params() {
           {"description", "Registry value type; the comparison is type-aware (a type mismatch is drift)."}}},
         {"expected",
          {{"type", "string"},
-          {"description", "Desired value, string-encoded per value_type: DWORD/QWORD decimal "
-                          "(0x… accepted, canonical decimal); SZ/EXPAND_SZ literal."}}},
+          {"description", "Desired value, string-encoded per value_type: DWORD/QWORD plain "
+                          "decimal (no 0x prefix, no sign, no leading zeros), at most "
+                          "4294967295 for DWORD and 18446744073709551615 for QWORD; "
+                          "SZ/EXPAND_SZ literal."}}},
     };
     // Discriminated subschemas keyed on value_type (decision 3). Built explicitly
     // (not via nested brace-init) so the object/array shape is unambiguous.
@@ -104,7 +108,7 @@ json registry_value_equals_params() {
     {
         json enum_match = json::object();
         enum_match["enum"] = json::array({"REG_DWORD", "REG_QWORD"});
-        discriminators.push_back(discriminator(std::move(enum_match), "^(0x[0-9a-fA-F]+|[0-9]+)$"));
+        discriminators.push_back(discriminator(std::move(enum_match), "^(0|[1-9][0-9]*)$"));
     }
     return json{
         {"type", "object"},
@@ -293,19 +297,6 @@ json build_catalog() {
          "master gate; remediation.type is the authored action."},
         {"schemas", std::move(schemas)},
     };
-}
-
-// FNV-1a 64-bit over the serialised catalog → a strong, content-derived ETag so a
-// schema edit invalidates caches automatically (no manual version bump needed).
-std::string content_etag(const std::string& body) {
-    std::uint64_t h = 1469598103934665603ull;
-    for (unsigned char c : body) {
-        h ^= c;
-        h *= 1099511628211ull;
-    }
-    char buf[19];
-    int n = std::snprintf(buf, sizeof(buf), "\"%016llx\"", static_cast<unsigned long long>(h));
-    return std::string(buf, static_cast<std::size_t>(n));
 }
 
 } // namespace

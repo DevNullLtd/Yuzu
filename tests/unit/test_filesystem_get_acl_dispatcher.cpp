@@ -15,10 +15,13 @@
 #include <yuzu/plugin.hpp>
 
 #include "filesystem_acl_parsers.hpp"
+#include "filesystem_dispatcher_test_support.hpp"
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
 
+#include <atomic>
 #include <cctype>
+#include <thread>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -39,85 +42,14 @@
 
 namespace fs = std::filesystem;
 
-namespace {
+using yuzu::test::filesystem_dispatcher_support::captured_rows;
+using yuzu::test::filesystem_dispatcher_support::load_or_fail;
+using yuzu::test::filesystem_dispatcher_support::LoadedPlugin;
 
-std::vector<std::string> captured_rows(const std::string& captured) {
-    std::vector<std::string> out;
-    std::istringstream ss(captured);
-    std::string line;
-    while (std::getline(ss, line)) {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        if (!line.empty())
-            out.push_back(line);
-    }
-    return out;
-}
+namespace {
 
 bool starts_with(const std::string& s, const std::string& p) { return s.rfind(p, 0) == 0; }
 
-
-#if defined(_WIN32)
-constexpr const char* kPluginExt = ".dll";
-#elif defined(__APPLE__)
-constexpr const char* kPluginExt = ".dylib";
-#else
-constexpr const char* kPluginExt = ".so";
-#endif
-
-fs::path find_plugin() {
-    const std::string lib_name = std::string{"filesystem"} + kPluginExt;
-    std::vector<fs::path> candidates;
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    auto* build_root = std::getenv("MESON_BUILD_ROOT");
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    if (build_root)
-        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "filesystem" /
-                                lib_name);
-    candidates.emplace_back(fs::path{"agents"} / "plugins" / "filesystem" / lib_name);
-    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "filesystem" / lib_name);
-    for (const char* b : {"build-macos", "build-linux", "build-windows"})
-        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "filesystem" / lib_name);
-    for (const auto& c : candidates)
-        if (std::error_code ec; fs::exists(c, ec))
-            return c;
-    return {};
-}
-
-struct LoadedPlugin {
-    yuzu::agent::PluginHandle handle;
-    const YuzuPluginDescriptor* descriptor{nullptr};
-};
-
-/// Under `meson test` (MESON_BUILD_ROOT always set) a missing plugin is a broken build and
-/// must not report "All tests passed".
-std::optional<LoadedPlugin> load_or_fail() {
-    auto path = find_plugin();
-    if (!path.empty()) {
-        if (auto loaded = yuzu::agent::PluginHandle::load(path)) {
-            if (const auto* d = loaded->descriptor())
-                return LoadedPlugin{std::move(*loaded), d};
-        }
-    }
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const bool under_meson = std::getenv("MESON_BUILD_ROOT") != nullptr;
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    if (under_meson)
-        FAIL("filesystem plugin library not found under meson test -- it did not build, or "
-             "link_depends is not forcing it to build before this test runs");
-    WARN("filesystem plugin library not found -- skipping the LocalDispatcher round-trip");
-    return std::nullopt;
-}
 
 yuzu::agent::LocalDispatcher::Result get_acl(const LoadedPlugin& p, const std::string& path) {
     const YuzuParam params[] = {{"path", path.c_str()}};
@@ -369,5 +301,49 @@ TEST_CASE("filesystem get_acl: a file with an extended ACL reports its allow ent
     }
     CHECK(extended);
     CHECK(allow_rows == 1);
+}
+#endif
+
+#ifndef _WIN32
+// F63: owner/group resolve through the reentrant lookups, so concurrent get_acl calls on
+// different pool threads never see each other's (or a torn) name. Two paths with different owners
+// are interleaved; every call must report ITS path's owner. Under TSan the old getpwuid()/getgrgid()
+// statics are reported as a race.
+TEST_CASE("filesystem get_acl: concurrent owner/group lookups stay coherent",
+          "[filesystem][acl][dispatcher][tsan]") {
+    auto plugin = load_or_fail();
+    if (!plugin)
+        return;
+    yuzu::test::TempDir dir{"yuzu_test_acl_conc_"};
+    const auto mine = make_file(dir).string();
+    const std::string root_path = "/etc/passwd"; // owned by uid 0 on every supported Linux/macOS
+    std::error_code ec;
+    if (!fs::exists(root_path, ec))
+        return;
+
+    const auto owner_of = [&](const std::string& path) {
+        for (const auto& r : captured_rows(get_acl(*plugin, path).captured))
+            if (starts_with(r, "owner|"))
+                return r;
+        return std::string{};
+    };
+    const std::string expect_mine = owner_of(mine);
+    const std::string expect_root = owner_of(root_path);
+    REQUIRE_FALSE(expect_mine.empty());
+    REQUIRE_FALSE(expect_root.empty());
+
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < 200; ++i) {
+                const bool use_root = ((t + i) % 2) == 0;
+                if (owner_of(use_root ? root_path : mine) != (use_root ? expect_root : expect_mine))
+                    ++wrong;
+            }
+        });
+    for (auto& th : threads)
+        th.join();
+    CHECK(wrong.load() == 0);
 }
 #endif

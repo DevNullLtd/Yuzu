@@ -41,9 +41,11 @@
 #include "../test_helpers.hpp"
 
 #include <chrono>
+#include <cstring>
 #include <ctime>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server;
@@ -78,6 +80,9 @@ struct RestTokenRotationHarness {
     auth::Role session_role{auth::Role::user};
     std::string session_principal_kind; // "" (human) by default
     std::string session_auth_source{"local"};
+    // Token issuance hardening: the calling token's own id on a token-authenticated session
+    // (auth::Session::api_token_id, set by synthesize_token_session). Empty for a cookie session.
+    std::string session_api_token_id;
     // Authority-inheritance guard threading (governance Gate 7): the
     // session's OWN mcp_tier/token_scope_service, mirroring the real
     // server-synthesized session (auth_routes.cpp's
@@ -90,6 +95,8 @@ struct RestTokenRotationHarness {
     bool step_up_allow{true};
 
     std::vector<AuditRecord> audit_log;
+    // False makes audit_fn report a row that did not persist (the routes flag it on the response).
+    bool audit_persists{true};
     // Round-3 review fix: records every (securable, action) pair perm_fn was
     // actually invoked with, so a test can pin ApiToken:Write vs
     // Security:Write rather than the mock silently accepting anything.
@@ -107,6 +114,7 @@ struct RestTokenRotationHarness {
             s.role = session_role;
             s.principal_kind = session_principal_kind;
             s.auth_source = session_auth_source;
+            s.api_token_id = session_api_token_id;
             s.mcp_tier = session_mcp_tier;
             s.token_scope_service = session_scope_service;
             return s;
@@ -126,7 +134,7 @@ struct RestTokenRotationHarness {
                                const std::string& result, const std::string& target_type,
                                const std::string& target_id, const std::string& detail) -> bool {
             audit_log.push_back({action, result, target_type, target_id, detail});
-            return true;
+            return audit_persists;
         };
 
         auto step_up_fn = [this](const httplib::Request&, httplib::Response& res,
@@ -149,7 +157,6 @@ struct RestTokenRotationHarness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,
@@ -269,6 +276,242 @@ TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: 401 without step-up",
     auto res = h.rotate(token_id);
     REQUIRE(res);
     CHECK(res->status == 401);
+}
+
+// ── Token issuance hardening: the caller identity reaches the store ──────
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a revoked bearer cannot rotate a sibling (403)",
+          "[pg][rest][token][rotation][issuance]") {
+    RestTokenRotationHarness h;
+    auto bearer_id = h.create_token_for("alice", "alice-bearer", now_epoch() + 30 * 86400);
+    auto sibling_id = h.create_token_for("alice", "alice-sibling", now_epoch() + 30 * 86400);
+    h.session_auth_source = "api_token";
+    h.session_api_token_id = bearer_id;
+    REQUIRE(h.token_store->revoke_token(bearer_id).has_value());
+
+    auto res = h.rotate(sibling_id);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("token issuance refused") != std::string::npos);
+    // The refusal audits like create's: denied, with the bare issuance_refused detail.
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == "api_token.rotate");
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].target_id == sibling_id);
+    CHECK(h.audit_log[0].detail == "issuance_refused");
+    CHECK(h.token_store->issuance_caller_invalid() == 1);
+    // Nothing was minted: the sibling still has no rotation linkage.
+    auto sib = h.token_store->get_token(sibling_id).value();
+    REQUIRE(sib.has_value());
+    CHECK(sib->rotation_group.empty());
+}
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a gate refusal is a 403 with the fixed message; "
+          "a lost audit row is flagged",
+          "[pg][rest][token][rotation][issuance][audit]") {
+    RestTokenRotationHarness h;
+    auto token_id = h.create_token_for("alice", "alice-key", now_epoch() + 30 * 86400);
+    h.token_store->set_issuance_gate([](const std::string&) { return IssuanceVerdict::kRefused; });
+
+    SECTION("audit persists") {
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        CHECK(res->get_header_value("Retry-After").empty());
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK(body["error"]["message"] == kIssuanceRefusedMsg);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail == "issuance_refused");
+        CHECK(h.token_store->issuance_gate_refused() == 1);
+        CHECK(h.token_store->get_token(token_id).value()->rotation_group.empty());
+    }
+    SECTION("the audit row does not persist") {
+        h.audit_persists = false;
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+}
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a transient issuance fault is a retryable 503 with "
+          "Retry-After, retry_after_ms, a fixed message and a fixed audit detail",
+          "[pg][rest][token][rotation][issuance][audit]") {
+    RestTokenRotationHarness h;
+    auto token_id = h.create_token_for("alice", "alice-key", now_epoch() + 30 * 86400);
+    h.token_store->set_issuance_gate(
+        [](const std::string&) { return IssuanceVerdict::kUnavailable; });
+
+    SECTION("audit persists") {
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK(body["error"]["retry_after_ms"] == 2000);
+        CHECK(body["error"]["message"] == kIssuanceGateUnavailableMsg);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == "api_token.rotate");
+        CHECK(h.audit_log[0].result == "failure");
+        CHECK(h.audit_log[0].detail == "store_unavailable");
+        CHECK(h.token_store->issuance_gate_unavailable() == 1);
+        CHECK(h.token_store->get_token(token_id).value()->rotation_group.empty());
+    }
+    SECTION("the audit row does not persist") {
+        h.audit_persists = false;
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+}
+
+namespace {
+
+// A CHECK constraint, added NOT VALID so the existing row survives, that the successor INSERT of a
+// token named `bad_name` violates (SQLSTATE 23514, integrity constraint violation: permanent).
+// Dropped on destruction, including when a REQUIRE unwinds. It is the shared token database, so
+// the constraint must never outlive the test.
+class RejectNameConstraint {
+public:
+    RejectNameConstraint(std::string dsn, const std::string& bad_name) : dsn_(std::move(dsn)) {
+        REQUIRE(run("ALTER TABLE api_token_store.api_tokens ADD CONSTRAINT yuzu_test_reject_name "
+                    "CHECK (name <> '" + bad_name + "') NOT VALID"));
+        armed_ = true;
+    }
+    ~RejectNameConstraint() {
+        if (armed_ &&
+            !run("ALTER TABLE api_token_store.api_tokens DROP CONSTRAINT IF EXISTS "
+                 "yuzu_test_reject_name"))
+            WARN("RejectNameConstraint: could not drop yuzu_test_reject_name from the shared "
+                 "token database");
+    }
+    RejectNameConstraint(const RejectNameConstraint&) = delete;
+    RejectNameConstraint& operator=(const RejectNameConstraint&) = delete;
+
+private:
+    [[nodiscard]] bool run(const std::string& sql) const {
+        pg::PgConn conn{PQconnectdb(dsn_.c_str())};
+        if (PQstatus(conn.get()) != CONNECTION_OK)
+            return false;
+        pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+        return r.ok();
+    }
+    std::string dsn_;
+    bool armed_{false};
+};
+
+} // namespace
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a permanent database rejection of the successor "
+          "INSERT is a non-retryable 500 with a fixed message and a fixed audit detail (UP-7)",
+          "[pg][rest][token][rotation][issuance][audit]") {
+    RestTokenRotationHarness h;
+    auto token_id = h.create_token_for("alice", "alice-reject", now_epoch() + 30 * 86400);
+
+    SECTION("audit persists") {
+        RejectNameConstraint constraint{h.token_store.dsn(), "alice-reject"};
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK(res->get_header_value("Retry-After").empty());
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK_FALSE(body["error"].value("retry_after_ms", nlohmann::json{}).is_number());
+        CHECK(body["error"]["message"] == kIssuanceStoreRejectedMsg);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == "api_token.rotate");
+        CHECK(h.audit_log[0].result == "failure");
+        CHECK(h.audit_log[0].detail == "store_rejected");
+    }
+    SECTION("the audit row does not persist") {
+        h.audit_persists = false;
+        RejectNameConstraint constraint{h.token_store.dsn(), "alice-reject"};
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    // The constraint is dropped: the same rotation now succeeds, so the 500 above was the
+    // constraint's doing and not a broken fixture.
+    h.audit_persists = true;
+    h.audit_log.clear();
+    auto again = h.rotate(token_id);
+    REQUIRE(again);
+    CHECK(again->status == 200);
+}
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a token-authenticated session with no token id "
+          "fails closed (403)",
+          "[pg][rest][token][rotation][issuance]") {
+    RestTokenRotationHarness h;
+    auto sibling_id = h.create_token_for("alice", "alice-sibling", now_epoch() + 30 * 86400);
+    h.session_auth_source = "api_token";
+    h.session_api_token_id = "";
+
+    auto res = h.rotate(sibling_id);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+}
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: bearer lifetime rule over REST",
+          "[pg][rest][token][rotation][issuance][lifetime]") {
+    RestTokenRotationHarness h;
+    auto perpetual_id = h.create_token_for("alice", "alice-perpetual", 0);
+    auto short_id = h.create_token_for("alice", "alice-short", now_epoch() + 30 * 86400);
+    h.session_auth_source = "api_token";
+
+    SECTION("a perpetual bearer cannot rotate a 30-day sibling: 400, folded wording, and its "
+            "own audit detail token (COMP-2)") {
+        h.session_api_token_id = perpetual_id;
+        auto res = h.rotate(short_id);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("no such token to rotate") != std::string::npos);
+        // The client text stays folded (no oracle); the audit row names the cause.
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == "api_token.rotate");
+        CHECK(h.audit_log[0].result == "failure");
+        CHECK(h.audit_log[0].target_id == short_id);
+        CHECK(h.audit_log[0].detail == "refused=bearer_lifetime");
+        CHECK(h.token_store->issuance_bearer_lifetime_refused() == 1);
+    }
+    SECTION("another 400 from the same route keeps its own detail, not the lifetime token") {
+        h.session_api_token_id = short_id;
+        // An overlap window longer than the predecessor's own lifetime: a different refusal.
+        auto res = h.rotate(short_id, 40 * 86400);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "failure");
+        CHECK(h.audit_log[0].detail != "refused=bearer_lifetime");
+        CHECK(h.audit_log[0].detail.find("overlap window") != std::string::npos);
+        CHECK(h.token_store->issuance_bearer_lifetime_refused() == 0);
+    }
+    SECTION("a 30-day bearer rotates itself") {
+        h.session_api_token_id = short_id;
+        auto res = h.rotate(short_id);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
+    SECTION("a 30-day bearer rotates a perpetual sibling") {
+        h.session_api_token_id = short_id;
+        auto res = h.rotate(perpetual_id);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
+    SECTION("a cookie session is not subject to the rule") {
+        h.session_auth_source = "local";
+        auto res = h.rotate(short_id);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
 }
 
 TEST_CASE("REST POST /api/v1/tokens/{id}/confirm: gate belt mirrors rotate — "
@@ -570,6 +813,51 @@ TEST_CASE("REST POST /api/v1/tokens/{id}/confirm: a non-owner presenting the COR
     CHECK(ok->status == 200);
 }
 
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: overlap_secs is strict and a malformed or "
+          "non-object body rotates nothing, a blank body keeps the default (#4644)",
+          "[pg][rest][token][rotation][numeric_params]") {
+    RestTokenRotationHarness h;
+    int n = 0;
+    // The key itself was already an integer check, but 18446744073709551615 wrapped to -1 and a
+    // truncated or non-object body silently rotated with the 7-day default. Each probe is a 400
+    // and the owner keeps exactly one active token (a rotation adds a successor).
+    for (const char* bad : {R"({"overlap_secs":"86400"})", R"({"overlap_secs":86400.5})",
+                            R"({"overlap_secs":1e5})", R"({"overlap_secs":true})",
+                            R"({"overlap_secs":null})", R"({"overlap_secs":[]})",
+                            R"({"overlap_secs":4294967297})",
+                            R"({"overlap_secs":9223372036854775808})",
+                            R"({"overlap_secs":18446744073709551615})", R"({"overlap_secs":-1})",
+                            R"({"overlap_secs":0})", R"({"overlap_secs":86400)", "[]", "5", R"("x")",
+                            "null", "not json"}) {
+        INFO(bad);
+        const auto name = "strict-" + std::to_string(n++);
+        h.create_token_for("alice", name);
+        const auto before = h.token_store->list_active_for_principal("alice").size();
+        auto tokens = h.token_store->list_tokens("alice").value();
+        std::string token_id;
+        for (const auto& t : tokens)
+            if (t.name == name)
+                token_id = t.token_id;
+        REQUIRE_FALSE(token_id.empty());
+        auto res = h.sink.Post("/api/v1/tokens/" + token_id + "/rotate", bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(h.token_store->list_active_for_principal("alice").size() == before);
+    }
+
+    // A blank body and an object without the key keep the 7-day default and rotate.
+    for (const char* ok : {"", "  \r\n\t ", "{}"}) {
+        INFO("body size " << std::strlen(ok));
+        const auto name = "default-" + std::to_string(n++);
+        const auto token_id = h.create_token_for("alice", name);
+        const auto before = h.token_store->list_active_for_principal("alice").size();
+        auto res = h.sink.Post("/api/v1/tokens/" + token_id + "/rotate", ok);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h.token_store->list_active_for_principal("alice").size() == before + 1);
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Happy path: rotate -> reveal audit -> successor shape -> confirm ->
 // predecessor revoked. successor_expires_at is never accepted from the
@@ -829,7 +1117,6 @@ TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a committed mint whose successo
                         /*approval_manager=*/nullptr,
                         /*tag_store=*/nullptr,
                         /*audit_store=*/nullptr,
-                        /*service_group_fn=*/{},
                         /*tag_push_fn=*/{},
                         /*inventory_store=*/nullptr,
                         /*product_pack_store=*/nullptr,
@@ -1117,7 +1404,6 @@ TEST_CASE("REST tokens: unopened token DB returns 503 on rotate/confirm, never 4
                         /*approval_manager=*/nullptr,
                         /*tag_store=*/nullptr,
                         /*audit_store=*/nullptr,
-                        /*service_group_fn=*/{},
                         /*tag_push_fn=*/{},
                         /*inventory_store=*/nullptr,
                         /*product_pack_store=*/nullptr,
@@ -1202,4 +1488,54 @@ TEST_CASE("REST GET /api/v1/tokens: an in-flight rotation is visible on BOTH "
     }
     CHECK(found_predecessor);
     CHECK(found_successor);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Create and revoke carry the same step-up as rotate and confirm. The Tokens and principals
+// page calls these two routes (not the dashboard twins, which have no step-up), so a refused
+// step-up must change nothing and write nothing.
+// ═══════════════════════════════════════════════════════════════════════════
+
+TEST_CASE("REST POST /api/v1/tokens: a refused step-up creates nothing and writes no audit row",
+          "[pg][rest][token][gate][stepup]") {
+    RestTokenRotationHarness h;
+    h.session_user = "alice";
+
+    h.step_up_allow = false;
+    auto res = h.sink.Post("/api/v1/tokens", R"({"name":"stepup-key","expires_at":0})");
+    REQUIRE(res);
+    CHECK(res->status == 401);
+    CHECK(h.token_store->list_tokens("alice").value().empty());
+    CHECK(h.audit_log.empty());
+    // No secret-bearing headers or body on a refusal.
+    CHECK(res->body.find("\"token\"") == std::string::npos);
+
+    // The same call with step-up satisfied mints.
+    h.step_up_allow = true;
+    res = h.sink.Post("/api/v1/tokens", R"({"name":"stepup-key","expires_at":0})");
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    CHECK(h.token_store->list_tokens("alice").value().size() == 1);
+}
+
+TEST_CASE("REST DELETE /api/v1/tokens/{id}: a refused step-up revokes nothing and writes no audit row",
+          "[pg][rest][token][gate][stepup]") {
+    RestTokenRotationHarness h;
+    h.session_user = "alice";
+    const auto id = h.create_token_for("alice", "revoke-key");
+
+    h.step_up_allow = false;
+    auto res = h.sink.Delete("/api/v1/tokens/" + id);
+    REQUIRE(res);
+    CHECK(res->status == 401);
+    const auto still = h.token_store->get_token(id).value();
+    REQUIRE(still.has_value());
+    CHECK_FALSE(still->revoked);
+    CHECK(h.audit_log.empty());
+
+    h.step_up_allow = true;
+    res = h.sink.Delete("/api/v1/tokens/" + id);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(h.token_store->get_token(id).value()->revoked);
 }

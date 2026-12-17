@@ -11,7 +11,7 @@
 /// inventory/system plugins group B declares ABI4 descriptors for
 /// (agents/plugins/hardware, users, status, os_info, storage,
 /// installed_apps, processes, procfetch, disk_space, device_identity,
-/// agent_logging, diagnostics, example, chargen) — 55 rows, one per action
+/// agent_logging, diagnostics, example, chargen) — 60 rows, one per action
 /// in each plugin's `actions()` table. Every other `capability_decls/*.hpp`
 /// fragment belongs to a different package and is composed alongside this
 /// one only at the `CommandCapabilityRegistry` construction site — never
@@ -53,10 +53,13 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 55> kPluginActionCatalogueB{{
+inline constexpr std::array<CommandCapability, 61> kPluginActionCatalogueB{{
     // ── hardware (agents/plugins/hardware/src/hardware_plugin.cpp) ────────
-    // 8 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
-    // memory/disks/drivers/serial+UUID) — no host-state write anywhere.
+    // 13 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
+    // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id:
+    // Windows and Linux read all four, macOS reads swap and answers the other three unsupported
+    // (no source))
+    // — no host-state write anywhere.
     {
         .plugin = "hardware",
         .action = "manufacturer",
@@ -136,7 +139,62 @@ inline constexpr std::array<CommandCapability, 55> kPluginActionCatalogueB{{
     },
     {
         .plugin = "hardware",
+        .action = "drivers_inventory",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "hardware",
         .action = "system",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "hardware",
+        .action = "chassis",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "hardware",
+        .action = "baseboard",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "hardware",
+        .action = "swap",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "hardware",
+        .action = "machine_id",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Inventory",
@@ -625,9 +683,9 @@ inline constexpr std::array<CommandCapability, 55> kPluginActionCatalogueB{{
     //
     // `get_log` tails the agent's own log file (do_get_log,
     // agent_logging_plugin.cpp:271-311, tail_file() call at :304), which is
-    // the same file agent.cpp:1754 writes the "Registered with server
-    // (session={}, ...)" line to — so its output can carry the live agent
-    // session credential. Classified under `PluginSecret` rather than plain
+    // the same file agent.cpp writes the "Registered with server
+    // (session_fp={}, ...)" line to. That line carries a fingerprint, not the
+    // session id. Classified under `PluginSecret` rather than plain
     // `Inventory` for the same reason as `status.switch` above, not
     // disclosed at Low risk.
     {
@@ -698,8 +756,11 @@ inline constexpr std::array<CommandCapability, 55> kPluginActionCatalogueB{{
     },
 
     // ── example (agents/plugins/example/src/example_plugin.cpp) ───────────
-    // 2 actions: "ping"/"echo" — trivial in-process responders, no host
-    // interaction at all.
+    // 3 actions: "ping"/"echo" — trivial in-process responders, no host
+    // interaction at all — and "secret_check", the reference consumer of per-command secret
+    // delivery (ADR-3011): it reads the secret a `secret_ref` parameter names and reports only
+    // whether it arrived and its length. Its secrets are scoped to the `example` plugin, so no
+    // real secret is reachable through it.
     {
         .plugin = "example",
         .action = "ping",
@@ -721,6 +782,24 @@ inline constexpr std::array<CommandCapability, 55> kPluginActionCatalogueB{{
         .risk_tier = authz::RiskTier::Low,
         .system_reserved = false,
         .execute_gate = ExecuteGate::None,
+    },
+    {
+        // ADR-3011: a row that takes a delivered secret declares `secret_param`, the approval
+        // gate and the PluginSecret escalation on that same parameter (`secret_row_well_formed`,
+        // swept by `all_gates_specified` below). A dispatch that names a secret is judged under
+        // PluginSecret:Read; one that does not is an ordinary Inventory:Read.
+        .plugin = "example",
+        .action = "secret_check",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Medium,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::AdminOrApproval,
+        .param_escalation_key = "secret_ref",
+        .param_escalation_securable = "PluginSecret",
+        .secret_param = "secret_ref",
     },
 
     // ── chargen (agents/plugins/chargen/src/chargen_plugin.cpp) ───────────

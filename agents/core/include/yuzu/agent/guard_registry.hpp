@@ -16,12 +16,14 @@
  */
 
 #include <yuzu/plugin.h>  // YUZU_EXPORT
+#include <yuzu/guardian_registry_value_parse.hpp> // parse_registry_dword / qword
 #include <yuzu/agent/guard.hpp>                 // IGuard, GuardDrift, GuardSink
 #include <yuzu/agent/resilience_strategy.hpp>  // ResilienceConfig (C3 retry policy)
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -29,8 +31,8 @@
 namespace yuzu::agent {
 
 /// The registry hives and value types the RegistryGuard actually decodes —
-/// `parse_hive()` maps these hives, and `read_value()`/`write_value()` encode
-/// these value types (guard_registry.cpp). THIS is the agent-side source of
+/// `parse_hive()` maps these hives, `read_value()` (guard_registry.cpp) decodes and
+/// `fix_actions::write_registry_value()` encodes these value types. THIS is the agent-side source of
 /// truth: the C3b server JSON-Schema enums and the dashboard form MUST publish
 /// exactly these sets, and the `derive_rule_spec` validator MUST reject anything
 /// outside them — otherwise a guard authored against an unhandled hive/type reads
@@ -43,6 +45,23 @@ namespace registry_support {
 inline constexpr std::string_view kHives[] = {"HKLM", "HKCU", "HKCR", "HKU"};
 inline constexpr std::string_view kValueTypes[] = {"REG_DWORD", "REG_QWORD", "REG_SZ",
                                                    "REG_EXPAND_SZ"};
+
+// The numeric parse is shared with the server's authoring check (#10159).
+using yuzu::guardian::parse_registry_dword;
+using yuzu::guardian::parse_registry_qword;
+
+/// True when write_registry_value() can encode `expected` for `value_type`: a numeric
+/// type needs a plain unsigned decimal in range (the strict parse above), REG_SZ and
+/// REG_EXPAND_SZ take any text, and any other type string is not writable. This is the
+/// exact predicate of write_registry_value(), so the remediation path calls it BEFORE
+/// creating an absent key and an unwritable value never leaves an empty key behind.
+inline bool expected_is_writable(std::string_view value_type, std::string_view expected) {
+    if (value_type == "REG_DWORD")
+        return parse_registry_dword(expected).has_value();
+    if (value_type == "REG_QWORD")
+        return parse_registry_qword(expected).has_value();
+    return value_type == "REG_SZ" || value_type == "REG_EXPAND_SZ";
+}
 } // namespace registry_support
 
 /// Registry drift report alias — the common GuardDrift, kept as a name for the

@@ -3,6 +3,7 @@
 /// @file agent_service_impl.hpp
 /// gRPC AgentService implementation: Register, Heartbeat, Subscribe, OTA updates.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -27,16 +28,46 @@
 #include <yuzu/server/auto_approve.hpp>
 #include "agent.grpc.pb.h"
 #include "agent_registry.hpp"
+#include "agent_reregistration_gate.hpp"
+#include "bounded_audit_budget.hpp"
 #include "cert_issuance_source.hpp"
 #include "event_bus.hpp"
 #include "ota_transfer_watchdog.hpp"
 #include "ota_total_admission.hpp"
 #include "principal_quota.hpp"
 #include "rate_limiter.hpp"
+#include "response_provenance.hpp"
+#include "rundown_gate.hpp"
+#include "unverified_frame_registry.hpp"
+
+namespace yuzu::server {
+
+/// The closed `reason` label set of `yuzu_register_invalid_agent_id_total`. Register and
+/// ProxyRegister emit exactly these four (the latter with an extra `source="gateway_proxy"`
+/// label); ServerImpl pre-seeds every combination to 0 from this one list.
+inline constexpr std::array<const char*, 4> kRegisterInvalidAgentIdReasons = {
+    "length", "nul", "control", "charset"};
+
+/// Describe `yuzu_register_invalid_agent_id_total` and create every closed-set series at 0
+/// (the direct Register series carries only `reason`; the gateway path adds
+/// source="gateway_proxy"), per docs/observability-conventions.md so absent() alerts stay
+/// meaningful. ServerImpl calls this once at construction; the unit test calls the same function.
+inline void seed_register_invalid_agent_id_series(yuzu::MetricsRegistry& metrics) {
+    metrics.describe("yuzu_register_invalid_agent_id_total",
+                     "Register/ProxyRegister requests refused because of the shape of "
+                     "the agent id (reason: length/nul/control/charset; source "
+                     "gateway_proxy for the gateway path)",
+                     "counter");
+    for (auto reason : kRegisterInvalidAgentIdReasons) {
+        metrics.counter("yuzu_register_invalid_agent_id_total", {{"reason", reason}});
+        metrics.counter("yuzu_register_invalid_agent_id_total",
+                        {{"reason", reason}, {"source", "gateway_proxy"}});
+    }
+}
 
 // Forward declarations to avoid pulling in full store headers
-namespace yuzu::server {
 class ResponseStore;
+class ForensicsPluginSet; // #4990 (response_tier_filter.hpp)
 class TagStore;
 class AnalyticsEventStore;
 class AuditStore;
@@ -50,8 +81,10 @@ class AppPerfDailyStore;
 class DeviceInventoryStore;
 class SoftwareLicensingStore;
 class AppUsageStore;
+class CertificateInventoryStore;
 class UpdateRegistry;
 class ExecutionTracker;
+class DispatchRecordLatch; // dispatch_record_policy.hpp (#4990)
 class FleetTopologyStore;
 class HeartbeatIngestion;
 class GuaranteedStateStore;
@@ -168,6 +201,13 @@ public:
     /// false; only safe with per-agent client certs (see Config doc).
     void set_nat_trust_mtls_identity(bool enabled) { nat_trust_mtls_identity_ = enabled; }
     void set_response_store(ResponseStore* store) { response_store_ = store; }
+    /// #4990: the Forensics plugin set. The live `/events` `output` stream is shared by every
+    /// dashboard session, so rows of a Forensics-tier plugin are never published to it. Borrowed;
+    /// set before the listener starts. Unset (nullptr) FAILS CLOSED: no output row is published,
+    /// because without the set a Forensics row cannot be told apart from an ordinary one.
+    void set_forensics_plugin_set(const ForensicsPluginSet* plugins) {
+        forensics_plugins_ = plugins;
+    }
     void set_tag_store(TagStore* store) { tag_store_ = store; }
     void set_analytics_store(std::weak_ptr<AnalyticsEventStore> store) {
         analytics_store_ = std::move(store);
@@ -182,6 +222,41 @@ public:
     /// dropped audit row surfaces as a counter increment plus an
     /// analytics-event severity escalation, never a silent loss.
     void set_audit_store(AuditStore* store) { audit_store_ = store; }
+    /// The store the `registry.write` audit hook writes to (plugin_result_audit.hpp). Held WEAKLY
+    /// and locked per frame, unlike the raw `audit_store_` above, because the gateway-ingress hook
+    /// runs inside `process_gateway_response`, which is called from detached
+    /// `forward_gateway_pending` threads that outlive the gRPC drain (#3279). A forwarder that
+    /// locks the store keeps the OBJECT alive for exactly its own call, whatever `stop()` does,
+    /// the way `analytics_store_` closed it in #3350. That does NOT cover the `pg::PgPool&` the
+    /// store borrows: the hook holds the store across up to 300 writes, each of which leases the
+    /// pool, so a forwarder between two rows would lease a pool `stop()` is destroying. The hook
+    /// therefore runs inside the rundown gate below, and the gate (not this weak_ptr) is what holds
+    /// `stop()` back until the hook has left; the weak_ptr stays because it costs nothing and
+    /// keeps the object lifetime correct on its own if the gate goes when #3279 joins the
+    /// forwarders. This member is written ONCE, before any
+    /// concurrent reader exists, and is never cleared: clearing a weak_ptr concurrently with
+    /// `lock()` is a data race.
+    void set_registry_audit_store(std::weak_ptr<AuditStore> store) {
+        registry_audit_store_ = std::move(store);
+    }
+    /// Shutdown, step 1 (ServerImpl::stop(), immediately before it resets the audit store): refuse
+    /// every later `registry.write` hook, and make one already running stop before its next row.
+    /// Never waits, so it is safe to call from inside the hook (the tests do, from the budget's
+    /// clock). Idempotent. A frame that arrives afterwards records and counts nothing, like a
+    /// frame that arrives after the store is released.
+    void close_registry_audit() noexcept { registry_audit_gate_.close(); }
+    /// Shutdown, step 2: wait up to `bound` for the hooks that are inside to finish their current
+    /// row and leave. True when none is left; false at the deadline, in which case the caller must
+    /// NOT reset the store or the pool (stop() force-exits). See rundown_gate.hpp.
+    [[nodiscard]] bool wait_registry_audit_idle(std::chrono::milliseconds bound) noexcept {
+        return registry_audit_gate_.wait_idle(bound);
+    }
+    /// Replaces the per-agent `registry.write` row budget (tests inject a small one with a fake
+    /// clock). Call before the service is shared; the default is make_registry_audit_budget() in
+    /// plugin_result_audit.hpp.
+    void set_registry_audit_budget(std::unique_ptr<DenialAuditBudget> budget) {
+        registry_audit_budget_ = std::move(budget);
+    }
     void set_health_store(AgentHealthStore* store) { health_store_ = store; }
     void set_mgmt_group_store(ManagementGroupStore* store) { mgmt_group_store_ = store; }
     void set_notification_store(NotificationStore* store) { notification_store_ = store; }
@@ -200,7 +275,7 @@ public:
     void set_device_inventory_store(DeviceInventoryStore* store) {
         device_inventory_store_ = store;
     }
-    /// Typed detected-licence projection (ADR-0024) — receives the
+    /// Typed detected-licence projection (ADR-3018) — receives the
     /// software_licensing daily-sync source via ReportInventory.
     void set_software_licensing_store(SoftwareLicensingStore* store) {
         software_licensing_store_ = store;
@@ -208,6 +283,11 @@ public:
     /// Typed per-agent last-used app-usage projection (Wave 7 PR7.2, ADR-0016
     /// §5) — receives the app_usage daily-sync source via ReportInventory.
     void set_app_usage_store(AppUsageStore* store) { app_usage_store_ = store; }
+    /// Typed fleet certificate inventory (slice-2 PR 2a-2a, ADR-0016 §5, ADR-0070 D12) —
+    /// receives the certificate_inventory daily-sync source via ReportInventory.
+    void set_certificate_inventory_store(CertificateInventoryStore* store) {
+        certificate_inventory_store_ = store;
+    }
     /// Guardian (Guaranteed State) store — receives drift/remediation events
     /// ingested from the agent `__guard__` side-channel on the Subscribe stream
     /// (contract G2/step 5). nullptr disables ingest — used by tests that don't
@@ -293,6 +373,22 @@ public:
     }
     void set_require_client_identity(bool v) { require_client_identity_ = v; }
 
+    /// WP01: proof of identity when an already-enrolled agent id re-registers (see
+    /// agent_reregistration_gate.hpp). `hooks` is wired by ServerImpl only when this install has
+    /// its own issuing CA (null = the gate is inert); `mode` is `--agent-reregistration-proof`.
+    /// Both are set once during bring-up, before the dispatcher accepts traffic, and cleared at
+    /// shutdown, exactly like `set_agent_cert_signer`.
+    void set_agent_identity_hooks(std::shared_ptr<const AgentIdentityHooks> hooks) {
+        agent_identity_hooks_ = std::move(hooks);
+    }
+    void set_reregistration_proof_mode(ReregistrationProofMode m) { reregistration_mode_ = m; }
+    /// TEST SEAM (empty in production, like `override_command_record_lookup`): a unit test cannot
+    /// build a gRPC auth context carrying a peer certificate, so it supplies the verdict "the
+    /// presented client certificate proves this agent id" directly.
+    void override_cert_proof_for_test(std::function<bool(const std::string& agent_id)> fn) {
+        cert_proof_override_for_test_ = std::move(fn);
+    }
+
     grpc::Status Register(grpc::ServerContext* context, const pb::RegisterRequest* request,
                           pb::RegisterResponse* response) override;
 
@@ -323,13 +419,51 @@ public:
     /// @return true if an entry was actually removed.
     bool discard_send_time(const std::string& command_id);
 
-    /// Register the executions-tracker row id that this command_id belongs
-    /// to (PR 2). Called by the dispatch path after `create_execution`
-    /// returns the new id. The mapping is consumed by the response-receipt
-    /// handlers and stamped onto every StoredResponse so the executions
-    /// detail drawer can correlate exactly via `query_by_execution`. Empty
-    /// `execution_id` removes any existing mapping for this command_id.
-    void record_execution_id(const std::string& command_id, const std::string& execution_id);
+    /// #4990 (UP-7): records the SERVER's dispatch record for one command id: the plugin and the
+    /// action (#9219; may be empty, meaning unknown) it was dispatched as, and the tracked
+    /// execution (if any) its responses belong to. Called at the one dispatch chokepoint
+    /// (`ServerImpl::build_classified_command`), after the command is classified and authorized
+    /// and BEFORE any frame is sent. Both ingest paths resolve it
+    /// (`resolve_response_provenance`): the stored `plugin`, the read tier and every derived sink
+    /// take the RECORDED plugin, never one parsed from the id the agent echoes, and every
+    /// StoredResponse is stamped with the recorded execution id so the executions detail drawer can
+    /// correlate exactly via `query_by_execution`. Best-effort: a failed write is counted
+    /// (`yuzu_exec_correlation_write_degrade_total`), never propagated, and means this command's
+    /// responses are labelled unverified. A null tracker records nothing (the same unverified
+    /// outcome). An empty `execution_id` records "no execution" and never clears one already
+    /// recorded for the same command id. The dashboard live result polls are readers of the
+    /// record: the Echo, hardware, DEX perf and device card polls bind the record, its plugin
+    /// and action, and (for an owner-bound poll) the dispatching operator.
+    ///
+    /// `latch` is for a loop that writes ONE record PER TARGET (see dispatch_record_policy.hpp):
+    /// with it the write uses the short fan-out lease budget and, after the loop's first failed
+    /// write, the remaining writes are skipped and counted as degrades (the commands are still
+    /// dispatched). Null for every other caller: the ordinary budget, never skipped.
+    ///
+    /// `owner_key` (#9163) is the owner recorded with the dispatch; empty (the default) records no
+    /// owner. A write refused because the id is already recorded for a different non-empty owner
+    /// (an owner conflict) is NOT a store degrade: it does not trip `latch`, is not counted in
+    /// `yuzu_exec_correlation_write_degrade_total`, and is logged by the tracker at ERROR
+    /// (throttled, command id only). The FIRST record still exists unchanged, so replies to the id
+    /// are not stored `~unverified`: they attach to the first record's plugin and execution id.
+    /// Only this execution id's silent targets read `unknown` (`mark_correlation_lost`), and the
+    /// unrecorded count widens the outbox redelivery horizon.
+    void record_command_dispatch(const std::string& command_id, const std::string& plugin,
+                                 const std::string& action, const std::string& execution_id,
+                                 DispatchRecordLatch* latch = nullptr,
+                                 const std::string& owner_key = {});
+
+    /// Replaces the production command-record lookup (the execution tracker's) with `fn`. FOR UNIT
+    /// HARNESSES THAT HAVE NO POSTGRES ONLY: a service without a tracker and without this override
+    /// resolves every response as unverified (the safe production default), so a harness that wants
+    /// ordinary-plugin behaviour installs a fake record source here. `ServerImpl` MUST NEVER call
+    /// this (tests/test_forensics_tier_wiring_lexical.py pins its absence from server.cpp): it
+    /// would let a non-server record source decide the read tier. Not thread-safe against
+    /// in-flight frames; set before the first response is processed. Passing an empty function
+    /// restores the tracker-backed lookup.
+    void override_command_record_lookup(CommandRecordLookupFn fn) {
+        command_record_lookup_override_ = std::move(fn);
+    }
 
     // Process a CommandResponse forwarded from the gateway.
     void process_gateway_response(const std::string& agent_id, const pb::CommandResponse& resp);
@@ -369,6 +503,18 @@ public:
                                                     std::string_view subscribe_ip,
                                                     bool client_identity_matches,
                                                     const std::vector<std::string>& trusted_nat_cidrs);
+
+    /// ADR-3011 D3 — does THIS Subscribe call's TLS peer prove the agent (pure)? True only when the
+    /// peer is authenticated and presented a client certificate (`identities`, from
+    /// `extract_peer_identities`, is empty for a plaintext listener and for a TLS peer with no
+    /// certificate), one of its identities equals the session's `agent_id`, and, where a certificate
+    /// authority recognizer is wired (`recognizer_wired`), it accepted the leaf (`recognised`). An
+    /// empty `agent_id` is never bound. A direct route is not proof of identity: Subscribe keeps
+    /// certificate-less and legacy sessions on purpose, so the secret-delivery gate computes this
+    /// fact itself, from the call that opens the stream. Pure + static for unit testability.
+    static bool stream_identity_bound(const std::vector<std::string>& identities,
+                                      std::string_view agent_id, bool recognizer_wired,
+                                      bool recognised);
 
     /// The metadata key carrying the session id on the direct Subscribe path
     /// (see Subscribe's own use below). Public — HA WS-4 4.1's
@@ -437,10 +583,24 @@ private:
     /// Publishes the current `cmd_send_times_.size()` to the pending-count
     /// gauge. Caller holds `cmd_times_mu_`.
     void publish_send_times_gauge_locked();
+
+    /// Answers that may be missing from the response store (a non-terminal frame whose provenance
+    /// lookup failed, or a frame the store did not keep whose tracker row could not be written),
+    /// per (command id, agent id), until a tracker row of the same pair records them as a lost
+    /// answer (`response_dropped`). Bounded, fails closed, self-locking
+    /// (unverified_frame_registry.hpp); lives and dies with this service.
+    UnverifiedFrameRegistry unverified_frames_;
+    /// Records such a pair; counts an eviction as
+    /// `yuzu_server_response_ingest_dropped_total{reason="unverified_registry_overflow"}`.
+    void note_unverified_frame(const std::string& command_id, const std::string& agent_id);
+    /// True when the pair's answer must be reported as not fully stored. Erases nothing:
+    /// `notify_exec_tracker` forgets the pair once a tracker row has recorded the flag.
+    [[nodiscard]] bool unverified_frame_seen(const std::string& command_id,
+                                             const std::string& agent_id);
     // The former in-process `cmd_execution_ids_` map (command_id ->
     // execution_id) moved to Postgres (HA WS-1(1b), ADR-2002 section 5) —
-    // see ExecutionTracker::record_command_execution /
-    // ::lookup_execution_id. It was replica-local: a response landing on a
+    // see ExecutionTracker::record_command_dispatch /
+    // ::lookup_command_record. It was replica-local: a response landing on a
     // DIFFERENT gateway-fronted replica than the one that dispatched found
     // no mapping and silently dropped the correlation. The PG-backed
     // version is shared across replicas and carries its own clock-guarded
@@ -448,7 +608,7 @@ private:
     // mappings), closing the unbounded-growth risk the map's doc comment
     // used to flag here (sec-M1 / perf-S1).
     std::atomic<size_t> output_row_count_{0};
-    std::vector<std::string> tar_dynamic_columns_; // TAR SQL dynamic schema cache
+    std::vector<std::string> echo_dynamic_columns_; // Echo SQL dynamic schema cache
     bool require_client_identity_{false};
     bool gateway_mode_{false};
     // #1128: operator-declared multi-egress NAT/proxy ranges (see Config). Empty
@@ -537,9 +697,17 @@ private:
     grpc::Status require_positive_ota_identity(grpc::ServerContext* context, std::string_view rpc,
                                                const std::string& claimed_agent_id);
     ResponseStore* response_store_{nullptr};
+    const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990, borrowed
     TagStore* tag_store_{nullptr};
     std::weak_ptr<AnalyticsEventStore> analytics_store_;
     AuditStore* audit_store_{nullptr};
+    /// See set_registry_audit_store: weak, locked per frame, write-once, never cleared.
+    std::weak_ptr<AuditStore> registry_audit_store_;
+    /// The hook enters before it locks the store and leaves after it releases it; stop() closes
+    /// the gate and waits for the hooks inside before it resets the store and the pool.
+    RundownGate registry_audit_gate_;
+    /// Per-agent row budget for the `registry.write` hook; built in the constructor.
+    std::unique_ptr<DenialAuditBudget> registry_audit_budget_;
     AgentHealthStore* health_store_{nullptr};
     ManagementGroupStore* mgmt_group_store_{nullptr};
     NotificationStore* notification_store_{nullptr};
@@ -550,6 +718,7 @@ private:
     DeviceInventoryStore* device_inventory_store_{nullptr};
     SoftwareLicensingStore* software_licensing_store_{nullptr};
     AppUsageStore* app_usage_store_{nullptr};
+    CertificateInventoryStore* certificate_inventory_store_{nullptr};
     GuaranteedStateStore* guaranteed_state_store_{nullptr};
     BlastRadiusDetector* blast_radius_detector_{nullptr};
     DexAlertRouter* dex_alert_router_{nullptr};
@@ -559,9 +728,15 @@ private:
     /// gateway-forward threads require the lock-free release/acquire
     /// pair instead of a plain raw pointer.
     std::atomic<ExecutionTracker*> execution_tracker_{nullptr};
+    /// Unit-harness-only replacement for the tracker-backed command-record lookup; see
+    /// `override_command_record_lookup`. Empty in production.
+    CommandRecordLookupFn command_record_lookup_override_;
 
     // PR3 per-agent mTLS (set post-bootstrap; empty = disabled / legacy path).
     AgentCertSigner agent_cert_signer_;
+    std::shared_ptr<const AgentIdentityHooks> agent_identity_hooks_;
+    ReregistrationProofMode reregistration_mode_{ReregistrationProofMode::Audit};
+    std::function<bool(const std::string&)> cert_proof_override_for_test_;
     std::function<bool(const std::string&)> revocation_checker_;
     std::function<bool(const std::string&)> peer_cert_recognizer_;
 
@@ -575,7 +750,6 @@ private:
                                      const std::vector<std::string>& rhs);
 
     void prune_expired_pending_locked();
-    static std::string extract_plugin(const std::string& command_id);
 
     /// PR3: if a Yuzu-issued client leaf is presented and revoked, return a
     /// non-OK status to send back; otherwise grpc::Status::OK. Lets the
@@ -586,17 +760,17 @@ private:
     grpc::Status reject_revoked_peer(grpc::ServerContext* context, std::string_view rpc);
 
     /// UAT 2026-05-06 #8: notify the executions tracker of a per-agent
-    /// state change for the given command_id. Resolves command_id →
-    /// execution_id via `ExecutionTracker::lookup_execution_id` (HA
-    /// WS-1(1b): PG-backed, shared across replicas — no longer an
-    /// in-process map) and calls `ExecutionTracker::update_agent_status`
+    /// state change for the given command_id. The execution id comes from
+    /// the frame's already-resolved `prov` (`resolve_response_provenance`:
+    /// the server's PG-backed dispatch record, shared across replicas; this
+    /// function does no lookup of its own) and calls `ExecutionTracker::update_agent_status`
     /// with a synthesised
     /// `AgentExecStatus` (status, exit_code, error_detail, timestamps).
     /// Each call publishes an `agent-transition` SSE event the drawer's
     /// client listens to for live-updates without a page reload.
     ///
     /// No-op on the executions-drawer/SSE side if the tracker isn't wired
-    /// or `lookup_execution_id` finds no mapping — ordinary out-of-band
+    /// or the dispatch record carries no execution id — ordinary out-of-band
     /// dispatch, a workflow-step dispatch (CONSIST-2/sec-M2, which never
     /// records one), a genuine degrade on the correlation table's own
     /// write/read side, or the correlation table's own bounded (24h)
@@ -611,18 +785,65 @@ private:
     /// `renew_concurrency_claim_by_command`, keyed on `command_id` alone
     /// (rides the wire response independent of the correlation table). See
     /// those methods' doc comments.
+    ///
+    /// `response_dropped` is true when the frame the response store was given for this response
+    /// was not kept (a failed write, a lost terminal answer, or a cap-refused non-terminal frame);
+    /// the tracker records it with the agent's status (same upsert) and never clears it, so the
+    /// fill of a result set can count that agent as unanswered. A terminal frame also reports an
+    /// earlier non-terminal frame of the same agent whose provenance lookup failed (stored under
+    /// the unverified label, so absent from the fill's read); once the tracker row has recorded a
+    /// true flag, the record of that frame is forgotten (never earlier, and never on an early
+    /// return or a failed upsert). Keepalive callers pass false.
     void notify_exec_tracker(const std::string& command_id, const std::string& agent_id,
-                             const pb::CommandResponse& resp);
+                             const pb::CommandResponse& resp, const ResponseProvenance& prov,
+                             bool response_dropped);
 
-    /// HA WS-1(1b), ADR-2002 section 5: the single chokepoint every
-    /// command_id -> execution_id read goes through (response-stamping in
-    /// process_gateway_response's four branches, plus notify_exec_tracker) —
-    /// resolves via `ExecutionTracker::lookup_execution_id`, or nullopt if
-    /// the tracker isn't wired / the read degrades / there is no mapping. A
-    /// second hand-rolled load-and-lookup at a new call site is the drift
-    /// this helper exists to prevent (mirrors this codebase's other single-
-    /// chokepoint conventions, e.g. `dispatch_confined_arms`).
-    std::optional<std::string> resolve_execution_id(const std::string& command_id) const;
+    /// #4990: the failure text of a terminal frame in the form the server's own derived sinks may
+    /// carry: the execution tracker (and through it the drawer, the event stream and the outbox),
+    /// the notification store, the analytics event, and the webhook / offload payload. Those sinks
+    /// are read below the Forensics tier of the plugin's own rows, so a Forensics-tier plugin keeps
+    /// only a bounded failure token (`sanitize_forensics_error_detail`); an unwired plugin set
+    /// cannot tell the plugins apart and sanitizes every plugin's message. Any other plugin keeps
+    /// its full text. Empty when the frame carries no error. Each ingest branch computes it once
+    /// per terminal response and feeds that value to the notification, the analytics event and the
+    /// webhook / offload payload; `notify_exec_tracker` applies this same function for the tracker.
+    /// A new sink of the failure text takes it from here, never from `resp.error().message()`.
+    /// `plugin` is the frame's RESOLVED plugin label (`ResponseProvenance::plugin`), never one
+    /// parsed from the command id; an unverified frame carries `kUnverifiedProvenanceLabel`, which
+    /// is in the Forensics set, so its text is reduced too.
+    [[nodiscard]] std::string failure_text_for_sinks(const std::string& plugin,
+                                                     const pb::CommandResponse& resp) const;
+
+    /// Persists the `registry.write` audit rows one stored output frame owes (see
+    /// plugin_result_audit.hpp for the binding). Called at every site that stores an
+    /// output-carrying frame, immediately before `notify_exec_tracker`, so the row exists before the
+    /// execution advances. Returns false when a row failed to persist (or the hook threw, or
+    /// shutdown closed it mid-frame); true when nothing was owed, shutdown had already closed the
+    /// hook, no store is wired, or the rows were written or refused by the budget. The hook logs
+    /// every failure itself and counts every failure whose rows it knows, so a caller only needs
+    /// the signal: the Subscribe sites add the audit-failed trailer once per stream, and the
+    /// gateway sites, which have none, ignore it.
+    /// `plugin` is the frame's resolved plugin label: only a frame whose recorded plugin is the
+    /// registry plugin owes rows, so an unrecorded `registry-<hex>` id mints none.
+    [[nodiscard]] bool audit_registry_frame(const std::string& agent_id,
+                                            const pb::CommandResponse& resp,
+                                            const std::string& plugin);
+
+    /// #4990 (UP-7), on top of HA WS-1(1b) / ADR-2002 section 5: the ONE chokepoint every
+    /// response frame's provenance is decided at. Called exactly once per frame on each ingest
+    /// path (direct Subscribe and gateway proxy), and its result is passed to every consumer of
+    /// the frame (stored row, live output, failure text, analytics, tracker, registry audit). It
+    /// reads the server's dispatch record (`ExecutionTracker::lookup_command_record`, or the
+    /// harness override), applies `resolve_response_provenance` (response_provenance.hpp: one
+    /// bounded retry on a degraded read, then unverified) and counts the outcome
+    /// (`yuzu_server_response_provenance_total`) and any read degrade
+    /// (`yuzu_exec_correlation_read_degrade_total`). A second hand-rolled lookup, or a plugin
+    /// parsed from the command id, at a new call site is the defect this function exists to
+    /// prevent (the wiring gate pins both). `keepalive` is true only for a `__keepalive__`
+    /// heartbeat frame: it is resolved (the claim renewal needs the recorded execution id) but
+    /// labels no response, so it is not counted in the outcome metric and raises no unverified line.
+    [[nodiscard]] ResponseProvenance resolve_response_provenance(const std::string& command_id,
+                                                                 bool keepalive = false) const;
 };
 
 } // namespace yuzu::server::detail

@@ -33,6 +33,9 @@
  */
 
 #include "directory_sync.hpp"
+#include "discovery_routes.hpp"
+#include "integrations_sync_routes.hpp"
+#include "test_route_sink.hpp"
 
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
@@ -51,8 +54,11 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <map>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using namespace yuzu::server;
@@ -68,13 +74,13 @@ struct DirectorySyncTestAccess {
 
     using EntraSyncData = DirectorySync::EntraSyncData;
 
-    std::expected<void, std::string> apply_entra_sync(const EntraSyncData& data) {
+    auto apply_entra_sync(const EntraSyncData& data) {
         return store.apply_entra_sync(data);
     }
-    void update_status(const std::string& provider, const std::string& status,
+    bool update_status(const std::string& provider, const std::string& status,
                        int user_count = 0, int group_count = 0,
                        const std::string& error = {}) {
-        store.update_status(provider, status, user_count, group_count, error);
+        return store.update_status(provider, status, user_count, group_count, error);
     }
     std::expected<void, std::string> fetch_paginated(
         const std::string& initial_url, const std::string& bearer_token,
@@ -390,6 +396,48 @@ TEST_CASE("DirectorySync[pg]: update_status is reflected by get_status", "[direc
     CHECK(failed.last_error == "graph unreachable");
 }
 
+TEST_CASE("DirectorySync[pg]: checked reads succeed on an open store and never-synced is a value",
+          "[directory_sync][pg]") {
+    DirectorySyncPg store;
+    DirectorySyncTestAccess acc{*store};
+
+    // No status row yet: a legitimate answer, not an error.
+    auto never = store->get_status_checked();
+    REQUIRE(never.has_value());
+    CHECK(never->status == "idle");
+    CHECK(never->last_sync_at == 0);
+    REQUIRE(store->get_synced_users_checked().has_value());
+    CHECK(store->get_synced_users_checked()->empty());
+    REQUIRE(store->get_synced_user_count_checked().has_value());
+    CHECK(*store->get_synced_user_count_checked() == 0);
+
+    DirectorySyncTestAccess::EntraSyncData data;
+    data.users.push_back(make_user("u1", "Alice"));
+    data.users.push_back(make_user("u2", "Bob"));
+    data.groups.push_back(make_group("g1", "Engineering"));
+    data.memberships["g1"] = {"u1"};
+    REQUIRE(acc.apply_entra_sync(data).has_value());
+
+    CHECK(*store->get_synced_user_count_checked() == 2);
+    REQUIRE(store->get_synced_groups_checked().has_value());
+    CHECK(store->get_synced_groups_checked()->size() == 1);
+    CHECK(store->get_synced_users_checked()->size() == 2);
+    // `limit` caps the rows read (the Integrations users fragment asks for a page).
+    auto one = store->get_synced_users_checked({}, 1);
+    REQUIRE(one.has_value());
+    CHECK(one->size() == 1);
+    auto g1 = store->get_synced_users_checked("g1", 5);
+    REQUIRE(g1.has_value());
+    REQUIRE(g1->size() == 1);
+    CHECK(g1->front().groups.size() == 1);
+
+    // A failed sync's status row carries counts of a snapshot that was never
+    // stored; the snapshot count must not follow it.
+    acc.update_status("entra", "failed", 9999, 9999, "graph unreachable");
+    CHECK(store->get_status_checked()->user_count == 9999);
+    CHECK(*store->get_synced_user_count_checked() == 2);
+}
+
 // ── sync_entra / sync_ldap: pure-logic branches (no HTTP reached) ──────────
 
 TEST_CASE("DirectorySync[pg]: sync_entra rejects an incomplete Entra config",
@@ -399,6 +447,29 @@ TEST_CASE("DirectorySync[pg]: sync_entra rejects an incomplete Entra config",
     auto result = store->sync_entra(cfg);
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().find("tenant_id") != std::string::npos);
+}
+
+TEST_CASE("DirectorySync[pg]: sync_entra refuses a malformed tenant id before any work (#8277)",
+          "[directory_sync][pg]") {
+    DirectorySyncPg store;
+    bool token_hook_called = false;
+    store->test_hook_acquire_token_ = [&](const EntraConfig&) -> std::expected<std::string, std::string> {
+        token_hook_called = true;
+        return std::string("token");
+    };
+    EntraConfig cfg;
+    cfg.client_id = "c";
+    cfg.client_secret = "s3";
+    for (const char* tenant : {"a/b", "a?b", "a#b", "..", "a b", "a\r\nHost: x", "a%2fb"}) {
+        cfg.tenant_id = tenant;
+        auto result = store->sync_entra(cfg);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().find("tenant_id") != std::string::npos);
+        CHECK(result.error().find(tenant) == std::string::npos);
+    }
+    CHECK_FALSE(token_hook_called); // not even the hook that bypasses acquire_token is reached
+    // No status row was written for the refused attempt.
+    CHECK(store->get_status_checked()->status != "running");
 }
 
 TEST_CASE("DirectorySync[pg]: sync_entra refuses a concurrent call while one is in progress",
@@ -680,6 +751,14 @@ TEST_CASE("DirectorySync[pg]: a closed store degrades to empty/default, never cr
     CHECK(status.provider == "entra");
     CHECK(status.status == "idle");
     CHECK(store.get_group_role_mappings().empty());
+    CHECK(store.get_group_role_mappings_checked().error() == DirectoryReadError::store_unavailable);
+
+    // The checked reads report the failure instead of the default value, so a
+    // page can tell "could not read" from "never synced" / "no users".
+    CHECK(store.get_status_checked().error() == DirectoryReadError::store_unavailable);
+    CHECK(store.get_synced_users_checked().error() == DirectoryReadError::store_unavailable);
+    CHECK(store.get_synced_groups_checked().error() == DirectoryReadError::store_unavailable);
+    CHECK(store.get_synced_user_count_checked().error() == DirectoryReadError::store_unavailable);
 
     // Void mutators must not crash on a closed store.
     store.configure_group_role_mapping("g1", "Operator");
@@ -690,4 +769,979 @@ TEST_CASE("DirectorySync[pg]: a closed store degrades to empty/default, never cr
     data.users.push_back(make_user("u1", "Alice"));
     auto apply_result = acc.apply_entra_sync(data);
     REQUIRE_FALSE(apply_result.has_value());
+}
+
+TEST_CASE("DirectorySync[pg]: a failed membership lookup fails the checked read and not the legacy one",
+          "[directory_sync][pg]") {
+    DirectorySyncPg store;
+    DirectorySyncTestAccess acc{*store};
+    DirectorySyncTestAccess::EntraSyncData data;
+    data.users.push_back(make_user("u1", "Alice"));
+    data.users.push_back(make_user("u2", "Bob"));
+    data.groups.push_back(make_group("g1", "Engineering"));
+    data.memberships["g1"] = {"u1"};
+    REQUIRE(acc.apply_entra_sync(data).has_value());
+
+    {
+        auto lease = store.pool().acquire();
+        REQUIRE(lease);
+        REQUIRE(pg::exec_params(lease.get(), "DROP TABLE directory_sync.directory_memberships",
+                                std::vector<std::string>{}).ok());
+    }
+    // Without the groups the users would read as members of nothing.
+    auto strict = store->get_synced_users_checked({}, 5);
+    REQUIRE_FALSE(strict.has_value());
+    CHECK(strict.error() == DirectoryReadError::query_failed);
+    // Callers that never asked for the strict contract keep the best-effort read.
+    auto loose = store->get_synced_users_checked({}, 5, /*require_groups=*/false);
+    REQUIRE(loose.has_value());
+    CHECK(loose->size() == 2);
+    CHECK(store->get_synced_users().size() == 2);
+
+    // The Integrations adapter passes the limit through and maps the failure.
+    auto deps = integrations::bind_stores(nullptr, nullptr, store.get(), nullptr);
+    auto page = deps.directory_users(1);
+    REQUIRE_FALSE(page.has_value());
+    CHECK(page.error() == integrations::ReadError::failed);
+}
+
+namespace {
+/// DiscoveryRoutes over a real DirectorySync with a capturing audit sink.
+struct DirectoryRouteHarness {
+    struct Row {
+        std::string action, result, target_id, detail;
+    };
+    std::vector<Row> audits;   // outcome rows
+    std::vector<Row> attempts; // the audit-first `attempted` rows, written before any change
+    bool audit_persists{true}; // false: the audit sink reports a failed write
+    std::string fail_result;   // non-empty: only rows with this result report a failed write
+    DiscoveryRoutes routes;
+    yuzu::server::test::TestRouteSink sink; // declared after what its handlers capture
+
+    explicit DirectoryRouteHarness(DirectorySync* store) {
+        auto auth_fn = [](const httplib::Request&,
+                          httplib::Response&) -> std::optional<auth::Session> {
+            auth::Session s;
+            s.username = "dir-admin";
+            return s;
+        };
+        auto perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                          const std::string&) { return true; };
+        auto audit_fn = [this](const httplib::Request&, const std::string& action,
+                               const std::string& result, const std::string&,
+                               const std::string& target_id, const std::string& detail) -> bool {
+            (result == "attempted" ? attempts : audits).push_back({action, result, target_id, detail});
+            if (!fail_result.empty() && result == fail_result)
+                return false;
+            return audit_persists;
+        };
+        auto resolve_fn = [](const httplib::Request&) -> std::optional<auth::Session> {
+            auth::Session s;
+            s.username = "dir-admin";
+            s.auth_source = "local"; // a cookie session, so the same-site gate applies
+            return s;
+        };
+        sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://yuzu.test"}};
+        routes.register_routes(sink, auth_fn, perm_fn, audit_fn, store, nullptr, nullptr, nullptr,
+                               WriteGate{resolve_fn, {}});
+    }
+    auto put_mappings(const std::string& body) {
+        return sink.Put("/api/directory/group-mappings", body, "application/json");
+    }
+};
+} // namespace
+
+TEST_CASE("DiscoveryRoutes[pg]: directory sync failures are audited with fixed non-secret details",
+          "[directory_sync][pg][routes]") {
+    DirectorySyncPg store;
+    DirectoryRouteHarness h{store.get()};
+
+    auto bad = h.sink.Post("/api/directory/sync", "{", "application/json");
+    REQUIRE(bad);
+    CHECK(bad->status == 400);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "directory.sync");
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].detail == "invalid_json");
+
+    auto missing = h.sink.Post("/api/directory/sync",
+                               R"({"provider":"entra","tenant_id":"t","client_id":"c"})",
+                               "application/json");
+    REQUIRE(missing);
+    CHECK(missing->status == 400);
+    REQUIRE(h.audits.size() == 2);
+    CHECK(h.audits[1].result == "failure");
+    CHECK(h.audits[1].target_id == "entra");
+    CHECK(h.audits[1].detail == "missing_credentials");
+
+    // A tenant id that is not an Entra tenant id shape is refused before the attempt row, with a
+    // fixed detail and without echoing the value (#8277).
+    auto bad_tenant = h.sink.Post(
+        "/api/directory/sync",
+        R"({"provider":"entra","tenant_id":"a/b?c","client_id":"c","client_secret":"s3"})",
+        "application/json");
+    REQUIRE(bad_tenant);
+    CHECK(bad_tenant->status == 400);
+    CHECK(bad_tenant->body.find("a/b") == std::string::npos);
+    REQUIRE(h.audits.size() == 3);
+    CHECK(h.audits[2].result == "failure");
+    CHECK(h.audits[2].target_id == "entra");
+    CHECK(h.audits[2].detail == "invalid_tenant_id");
+    CHECK(h.attempts.empty());
+}
+
+TEST_CASE("DiscoveryRoutes[pg]: group mapping audit records what is stored and not what was asked",
+          "[directory_sync][pg][routes]") {
+    DirectorySyncPg store;
+    DirectoryRouteHarness h{store.get()};
+
+    // Stored as asked: one success row naming the pair.
+    auto ok = h.put_mappings(R"({"mappings":[{"group_id":"g1","role_name":"Operator"}]})");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "directory.group_mapping.update");
+    CHECK(h.audits[0].result == "success");
+    CHECK(h.audits[0].detail == "1 mappings updated: g1=Operator");
+    REQUIRE(h.attempts.size() == 1); // audit-first: written before the change, names the pairs
+    CHECK(h.attempts[0].action == "directory.group_mapping.update");
+    CHECK(h.attempts[0].detail == "1 mappings requested: g1=Operator");
+
+    // A group named twice ends with its last entry: audited once, as stored.
+    h.audits.clear();
+    auto dup = h.put_mappings(R"({"mappings":[{"group_id":"g2","role_name":"bogus"},)"
+                              R"({"group_id":"g2","role_name":"Administrator"}]})");
+    REQUIRE(dup);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "success");
+    CHECK(h.audits[0].detail == "1 mappings updated: g2=Administrator");
+
+    // A removal that took effect is a success.
+    h.audits.clear();
+    REQUIRE(h.put_mappings(R"({"mappings":[{"group_id":"g1","role_name":""}]})"));
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "success");
+    CHECK(h.audits[0].detail == "1 mappings updated: g1=(removed)");
+
+    // Break the table: the writes are swallowed and the read-back fails too.
+    {
+        auto lease = store.pool().acquire();
+        REQUIRE(lease);
+        REQUIRE(pg::exec_params(lease.get(),
+                                "DROP TABLE directory_sync.directory_group_role_mappings",
+                                std::vector<std::string>{}).ok());
+    }
+    h.audits.clear();
+    REQUIRE(h.put_mappings(R"({"mappings":[{"group_id":"g2","role_name":"Operator"}]})"));
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].detail == "1 mappings not confirmed by read-back: g2=Operator");
+
+    // A removal must not read as confirmed just because nothing could be read.
+    h.audits.clear();
+    REQUIRE(h.put_mappings(R"({"mappings":[{"group_id":"g2","role_name":""}]})"));
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].detail == "1 mappings not confirmed by read-back: g2=(removed)");
+}
+
+TEST_CASE("DiscoveryRoutes[pg]: a large mapping request is audited in full and over several rows",
+          "[directory_sync][pg][routes]") {
+    DirectorySyncPg store;
+    DirectoryRouteHarness h{store.get()};
+
+    // Decoys ahead of the pair that matters must not push it out of the trail.
+    nlohmann::json body = {{"mappings", nlohmann::json::array()}};
+    for (int i = 0; i < 120; ++i)
+        body["mappings"].push_back({{"group_id", "decoy-group-" + std::to_string(i)},
+                                    {"role_name", "Operator"}});
+    body["mappings"].push_back({{"group_id", "the-real-group"}, {"role_name", "Administrator"}});
+    REQUIRE(h.put_mappings(body.dump()));
+
+    REQUIRE(h.audits.size() > 1);
+    bool found = false;
+    std::size_t pairs = 0;
+    for (const auto& a : h.audits) {
+        CHECK(a.action == "directory.group_mapping.update");
+        CHECK(a.result == "success");
+        CHECK(a.detail.size() <= 1000);
+        found = found || a.detail.find("the-real-group=Administrator") != std::string::npos;
+        for (std::size_t at = 0; (at = a.detail.find('=', at)) != std::string::npos; ++at)
+            ++pairs;
+    }
+    CHECK(found);
+    CHECK(pairs == 121);
+    // The audit-first row states the TOTAL asked for, not the size of its first chunk.
+    REQUIRE(h.attempts.size() == 1);
+    CHECK(h.attempts[0].detail.starts_with("121 mappings requested (first listed): decoy-group-0="));
+}
+
+TEST_CASE("DiscoveryRoutes[pg]: a malformed mapping entry refuses the whole batch and stores nothing",
+          "[directory_sync][pg][routes][security]") {
+    DirectorySyncPg store;
+    DirectoryRouteHarness h{store.get()};
+
+    // The bad entry comes LAST: a loop that wrote as it read would store g1 first.
+    for (const char* body : {R"({"mappings":[{"group_id":"g1","role_name":"Operator"},"oops"]})",
+                             R"({"mappings":[{"group_id":"g1","role_name":"Operator"},)"
+                             R"({"group_id":7,"role_name":"Operator"}]})",
+                             R"({"mappings":[{"group_id":"g1","role_name":"Operator"},)"
+                             R"({"group_id":"g2","role_name":["x"]}]})"}) {
+        INFO(body);
+        auto res = h.put_mappings(body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->get_header_value("X-Correlation-Id") != "");
+        CHECK(h.attempts.empty()); // validated before the audit-first row
+        CHECK(h.audits.empty());
+        auto stored = store.get()->get_group_role_mappings_checked();
+        REQUIRE(stored);
+        CHECK(stored->empty());
+    }
+}
+
+TEST_CASE("DiscoveryRoutes[pg]: mapping save and sync fail closed when the attempted row cannot be "
+          "written (mutation: mutate before auditing)",
+          "[directory_sync][pg][routes][security]") {
+    DirectorySyncPg store;
+    DirectoryRouteHarness h{store.get()};
+    h.audit_persists = false;
+
+    auto save = h.put_mappings(R"({"mappings":[{"group_id":"g1","role_name":"Operator"}]})");
+    REQUIRE(save);
+    CHECK(save->status == 503);
+    CHECK(save->get_header_value("Sec-Audit-Failed") == "true");
+    auto sync = h.sink.Post("/api/directory/sync",
+                            R"({"provider":"entra","tenant_id":"t","client_id":"c","client_secret":"s"})",
+                            "application/json");
+    REQUIRE(sync);
+    CHECK(sync->status == 503);
+    CHECK(sync->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(h.audits.empty()); // nothing followed the attempted rows
+    REQUIRE(h.attempts.size() == 2);
+    CHECK(h.attempts[1].action == "directory.sync");
+    CHECK(h.attempts[1].detail.empty()); // the credentials never reach the row
+    auto stored = store.get()->get_group_role_mappings_checked();
+    REQUIRE(stored);
+    CHECK(stored->empty());
+}
+
+TEST_CASE("DiscoveryRoutes[pg]: a cross-site or header-less cookie write is refused 403",
+          "[directory_sync][pg][routes][security]") {
+    DirectorySyncPg store;
+    DirectoryRouteHarness h{store.get()};
+    using Hdrs = std::unordered_map<std::string, std::string>;
+    for (const auto& headers : {Hdrs{{"Host", "yuzu.test"}, {"Origin", "https://evil.test"}},
+                                Hdrs{{"Host", "yuzu.test"}}}) {
+        h.sink.default_headers = headers;
+        auto save = h.put_mappings(R"({"mappings":[{"group_id":"g1","role_name":"Operator"}]})");
+        REQUIRE(save);
+        CHECK(save->status == 403);
+        auto sync = h.sink.Post("/api/directory/sync", R"({"provider":"entra"})", "application/json");
+        REQUIRE(sync);
+        CHECK(sync->status == 403);
+    }
+    CHECK(h.attempts.empty());
+    auto stored = store.get()->get_group_role_mappings_checked();
+    REQUIRE(stored);
+    CHECK(stored->empty());
+}
+
+TEST_CASE("DiscoveryRoutes[pg]: a lost outcome row keeps the 2xx and marks Sec-Audit-Failed",
+          "[directory_sync][pg][routes][security]") {
+    DirectorySyncPg store;
+    DirectoryRouteHarness h{store.get()};
+    h.fail_result = "success";
+    auto save = h.put_mappings(R"({"mappings":[{"group_id":"g1","role_name":"Operator"}]})");
+    REQUIRE(save);
+    CHECK(save->status == 200);
+    CHECK(save->get_header_value("Sec-Audit-Failed") == "true");
+    auto stored = store.get()->get_group_role_mappings_checked();
+    REQUIRE(stored);
+    CHECK(stored->size() == 1); // the change was made
+}
+
+TEST_CASE("DiscoveryRoutes[pg]: a lost failure row still marks Sec-Audit-Failed on a refused sync",
+          "[directory_sync][pg][routes][security]") {
+    DirectorySyncPg store;
+    DirectoryRouteHarness h{store.get()};
+    h.fail_result = "failure";
+    auto missing = h.sink.Post("/api/directory/sync",
+                               R"({"provider":"entra","tenant_id":"t","client_id":"c"})",
+                               "application/json");
+    REQUIRE(missing);
+    CHECK(missing->status == 400);
+    CHECK(missing->get_header_value("Sec-Audit-Failed") == "true");
+}
+
+// ── NUL handling: key fields skip the record, display fields are sanitized ──
+//
+// Identity-provider text can carry a NUL (a JSON \u0000 escape decodes to one) and Postgres text
+// cannot hold it. One such record must not abort the whole snapshot: a frozen sync keeps users
+// that were removed upstream in the roster, which delays deprovisioning. A NUL in a KEY field
+// (user id/upn/email, group id, member id) skips the record and counts it; a NUL in a
+// display-only field (user display name, group display name, group description) is replaced
+// with U+FFFD and the record is kept. Everything else is applied, and a skipped record's earlier
+// row (if any) goes the way of any user absent from the snapshot.
+
+TEST_CASE("DirectorySync[pg]: a key-field NUL skips the record, a display-field NUL is "
+          "sanitized and kept, the rest of the snapshot applies and removals still happen",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    DirectorySyncTestAccess acc{*store};
+
+    DirectorySyncTestAccess::EntraSyncData first;
+    first.users.push_back(make_user("u1", "Alice"));
+    first.users.push_back(make_user("u2", "Bob"));
+    first.users.push_back(make_user("u3", "Carol"));
+    first.users.push_back(make_user("u_gone", "Removed Upstream"));
+    first.groups.push_back(make_group("g1", "Engineering"));
+    first.memberships["g1"] = {"u1", "u2", "u_gone"};
+    REQUIRE(acc.apply_entra_sync(first).has_value());
+    REQUIRE(store->get_user("u_gone").has_value());
+    REQUIRE(store->get_user("u3").has_value());
+    REQUIRE(store->skipped_records() == 0);
+    REQUIRE(store->sanitized_fields() == 0);
+
+    const std::string nul("\0", 1);
+    const std::string fffd("\xEF\xBF\xBD");
+    DirectorySyncTestAccess::EntraSyncData second;
+    second.users.push_back(make_user("u1", "Alice"));
+    second.users.push_back(make_user("u2", "Bob" + nul + "Poisoned"));                 // display
+    second.users.push_back(make_user("u3", "Carol", "carol" + nul + "@example.com"));  // email
+    second.users.push_back(make_user("u4" + nul + "x", "Dana"));                        // id
+    second.users.push_back(make_user("u5", "Erin"));
+    auto bad_group = make_group("g_bad", "Poisoned");
+    bad_group.description = "d" + nul + "x"; // description
+    second.groups.push_back(make_group("g1", "Engineering"));
+    second.groups.push_back(bad_group);
+    second.groups.push_back(make_group("g_bad2" + nul, "Poisoned id")); // id
+    second.memberships["g1"] = {"u1", "u2", "u3", "u5"};
+    second.memberships["g_bad"] = {"u1"};
+    second.memberships["g_bad2" + nul] = {"u1"};
+
+    auto result = acc.apply_entra_sync(second);
+    REQUIRE(result.has_value());
+
+    // Skipped: user u3 (email), user u4 (id), group g_bad2 (id). Sanitized: u2's display name and
+    // g_bad's description.
+    CHECK(store->skipped_records() == 3);
+    CHECK(store->sanitized_fields() == 2);
+    CHECK(store->last_sync_skipped_records() == 3);
+    // The counts returned are what was stored: u1, u2, u5 and g1, g_bad.
+    CHECK(result->users == 3);
+    CHECK(result->groups == 2);
+    CHECK(result->skipped == 3);
+    CHECK(result->sanitized == 2);
+
+    // A display-field NUL is replaced and the record kept, still a member of its group.
+    auto bob = store->get_user("u2");
+    REQUIRE(bob.has_value());
+    CHECK(bob->display_name == "Bob" + fffd + "Poisoned");
+    REQUIRE(bob->groups.size() == 1);
+    CHECK(bob->groups[0] == "Engineering");
+
+    // The good records applied, with their memberships.
+    CHECK(store->get_user("u5").has_value());
+    auto alice = store->get_user("u1");
+    REQUIRE(alice.has_value());
+    REQUIRE(alice->groups.size() == 2);
+    CHECK(std::ranges::find(alice->groups, "Engineering") != alice->groups.end());
+    CHECK(std::ranges::find(alice->groups, "Poisoned") != alice->groups.end());
+
+    // A user removed upstream is gone: the sync was not frozen by the poisoned records.
+    CHECK_FALSE(store->get_user("u_gone").has_value());
+    // A key-field skip stores nothing; a row it had before goes like any absent user.
+    CHECK_FALSE(store->get_user("u3").has_value());
+
+    auto groups = store->get_synced_groups();
+    REQUIRE(groups.size() == 2);
+    std::vector<std::string> group_ids;
+    for (const auto& g : groups)
+        group_ids.push_back(g.id);
+    std::ranges::sort(group_ids);
+    CHECK(group_ids == std::vector<std::string>{"g1", "g_bad"});
+    for (const auto& g : groups) {
+        if (g.id == "g_bad")
+            CHECK(g.description == "d" + fffd + "x");
+    }
+}
+
+TEST_CASE("DirectorySync[pg]: a snapshot whose every user was skipped is refused and the roster "
+          "is left untouched",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    DirectorySyncTestAccess acc{*store};
+
+    DirectorySyncTestAccess::EntraSyncData seed;
+    seed.users.push_back(make_user("u1", "Alice"));
+    seed.users.push_back(make_user("u2", "Bob"));
+    seed.groups.push_back(make_group("g1", "Engineering"));
+    seed.memberships["g1"] = {"u1", "u2"};
+    REQUIRE(acc.apply_entra_sync(seed).has_value());
+
+    const std::string nul("\0", 1);
+    DirectorySyncTestAccess::EntraSyncData poisoned;
+    poisoned.users.push_back(make_user("u1" + nul, "Alice"));
+    poisoned.users.push_back(make_user("u2" + nul, "Bob"));
+    poisoned.groups.push_back(make_group("g1", "Engineering"));
+    poisoned.memberships["g1"] = {"u1" + nul};
+
+    auto result = acc.apply_entra_sync(poisoned);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() ==
+          "refusing to apply a snapshot in which every user record was skipped");
+    // Two users, plus the one member id that carried a NUL.
+    CHECK(store->skipped_records() == 3);
+
+    // Nothing was deleted or rewritten.
+    auto u1 = store->get_user("u1");
+    auto u2 = store->get_user("u2");
+    REQUIRE(u1.has_value());
+    REQUIRE(u2.has_value());
+    CHECK(u1->groups.size() == 1);
+    CHECK(u2->groups.size() == 1);
+    CHECK(store->get_synced_groups().size() == 1);
+    auto count = store->get_synced_user_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 2);
+}
+
+TEST_CASE("DirectorySync[pg]: a snapshot whose every group was skipped is refused and the groups "
+          "are left untouched",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    DirectorySyncTestAccess acc{*store};
+
+    DirectorySyncTestAccess::EntraSyncData seed;
+    seed.users.push_back(make_user("u1", "Alice"));
+    seed.groups.push_back(make_group("g1", "Engineering"));
+    seed.memberships["g1"] = {"u1"};
+    REQUIRE(acc.apply_entra_sync(seed).has_value());
+
+    const std::string nul("\0", 1);
+    DirectorySyncTestAccess::EntraSyncData poisoned;
+    poisoned.users.push_back(make_user("u1", "Alice"));
+    poisoned.groups.push_back(make_group("g1" + nul, "Engineering"));
+
+    auto result = acc.apply_entra_sync(poisoned);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() ==
+          "refusing to apply a snapshot in which every group record was skipped");
+
+    auto groups = store->get_synced_groups();
+    REQUIRE(groups.size() == 1);
+    CHECK(groups[0].id == "g1");
+    auto alice = store->get_user("u1");
+    REQUIRE(alice.has_value());
+    CHECK(alice->groups.size() == 1);
+}
+
+TEST_CASE("DirectorySync[pg]: a NUL in a membership member id drops that member and is counted",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    DirectorySyncTestAccess acc{*store};
+
+    const std::string nul("\0", 1);
+    DirectorySyncTestAccess::EntraSyncData data;
+    data.users.push_back(make_user("u1", "Alice"));
+    data.users.push_back(make_user("u2", "Bob"));
+    data.groups.push_back(make_group("g1", "Engineering"));
+    data.memberships["g1"] = {"u1", "u2" + nul + "x", "u2"};
+
+    auto result = acc.apply_entra_sync(data);
+    REQUIRE(result.has_value());
+    CHECK(result->users == 2);
+    CHECK(result->groups == 1);
+    // The member id is the only skipped item; no record was removed and no field sanitized.
+    CHECK(result->skipped == 1);
+    CHECK(result->sanitized == 0);
+    CHECK(store->skipped_records() == 1);
+    CHECK(store->sanitized_fields() == 0);
+
+    // The clean members still belong to the group.
+    auto alice = store->get_user("u1");
+    auto bob = store->get_user("u2");
+    REQUIRE(alice.has_value());
+    REQUIRE(bob.has_value());
+    CHECK(alice->groups.size() == 1);
+    CHECK(bob->groups.size() == 1);
+}
+
+TEST_CASE("DirectorySync[pg]: a NUL in a user or group display field keeps the record with U+FFFD "
+          "in place of the NUL",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    DirectorySyncTestAccess acc{*store};
+
+    const std::string nul("\0", 1);
+    const std::string fffd("\xEF\xBF\xBD");
+    DirectorySyncTestAccess::EntraSyncData data;
+    data.users.push_back(make_user("u1", nul + "Alice" + nul));
+    auto group = make_group("g1", "Eng" + nul + "ineering");
+    group.description = "line" + nul + nul + "two";
+    data.groups.push_back(group);
+    data.memberships["g1"] = {"u1"};
+
+    auto result = acc.apply_entra_sync(data);
+    REQUIRE(result.has_value());
+    CHECK(result->skipped == 0);
+    CHECK(result->sanitized == 3); // user display, group display, group description
+    CHECK(store->skipped_records() == 0);
+    CHECK(store->sanitized_fields() == 3);
+
+    auto alice = store->get_user("u1");
+    REQUIRE(alice.has_value());
+    CHECK(alice->display_name == fffd + "Alice" + fffd);
+    REQUIRE(alice->groups.size() == 1);
+    CHECK(alice->groups[0] == "Eng" + fffd + "ineering");
+
+    auto groups = store->get_synced_groups();
+    REQUIRE(groups.size() == 1);
+    CHECK(groups[0].display_name == "Eng" + fffd + "ineering");
+    CHECK(groups[0].description == "line" + fffd + fffd + "two");
+}
+
+TEST_CASE("DirectorySync[pg]: the status row after a sync with skips reports the stored counts "
+          "and a note",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    DirectorySyncTestAccess acc{*store};
+
+    // sync_entra reports from the apply result; this drives the same update_status call it makes
+    // with the counts apply_entra_sync returned for a snapshot with one skipped user.
+    const std::string nul("\0", 1);
+    DirectorySyncTestAccess::EntraSyncData data;
+    data.users.push_back(make_user("u1", "Alice"));
+    data.users.push_back(make_user("u2" + nul, "Bob"));
+    data.users.push_back(make_user("u3", "Car" + nul + "ol"));
+    data.groups.push_back(make_group("g1", "Engineering"));
+    auto result = acc.apply_entra_sync(data);
+    REQUIRE(result.has_value());
+    REQUIRE(result->users == 2);
+    REQUIRE(result->groups == 1);
+    REQUIRE(result->skipped == 1);
+    REQUIRE(result->sanitized == 1);
+
+    acc.update_status("entra", "completed", result->users, result->groups,
+                      "1 record(s) skipped, 1 field(s) sanitized (embedded NUL)");
+    auto status = store->get_status();
+    CHECK(status.status == "completed");
+    CHECK(status.user_count == 2); // applied, not the 3 fetched
+    CHECK(status.group_count == 1);
+    CHECK(status.last_error == "1 record(s) skipped, 1 field(s) sanitized (embedded NUL)");
+}
+
+TEST_CASE("DirectorySync[pg]: a status error text with an embedded NUL is still written, with "
+          "U+FFFD in place of the NUL",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    DirectorySyncTestAccess acc{*store};
+
+    const std::string nul("\0", 1);
+    const std::string fffd("\xEF\xBF\xBD");
+    acc.update_status("entra", "failed", 4, 2,
+                      "fetching members for group Eng" + nul + "ineering failed: boom");
+    auto status = store->get_status();
+    CHECK(status.status == "failed");
+    CHECK(status.user_count == 4);
+    CHECK(status.group_count == 2);
+    CHECK(status.last_error == "fetching members for group Eng" + fffd + "ineering failed: boom");
+}
+
+// ── sync_entra end to end against a local Graph stand-in ─────────────────────
+//
+// These drive `sync_entra` itself (token, users, groups, per-group members, apply, status row)
+// through the test-only Graph base URL and token hooks, so the returned counts, the status row
+// and the stored roster are checked together.
+
+namespace {
+
+nlohmann::json graph_user(const std::string& id, const std::string& display,
+                          const std::string& mail = {}) {
+    nlohmann::json u = nlohmann::json::object();
+    u["id"] = id;
+    u["displayName"] = display;
+    if (!mail.empty())
+        u["mail"] = mail;
+    return u;
+}
+
+nlohmann::json graph_group(const std::string& id, const std::string& display) {
+    nlohmann::json g = nlohmann::json::object();
+    g["id"] = id;
+    g["displayName"] = display;
+    return g;
+}
+
+nlohmann::json graph_ids(const std::vector<std::string>& ids) {
+    nlohmann::json a = nlohmann::json::array();
+    for (const auto& id : ids) {
+        nlohmann::json m = nlohmann::json::object();
+        m["id"] = id;
+        a.push_back(m);
+    }
+    return a;
+}
+
+/// A local server answering the three Graph collections `sync_entra` reads, wired into the
+/// store through its test hooks. Set `users`, `groups` and `members` before calling sync_entra.
+struct GraphStandIn {
+    nlohmann::json users = nlohmann::json::array();
+    nlohmann::json groups = nlohmann::json::array();
+    std::map<std::string, nlohmann::json> members; // group id -> array of {"id": ...}
+    std::mutex mu;
+    std::vector<std::string> member_requests; // group ids a members request was made for
+    // Declared last so it is destroyed first: its handlers read the members above, and must
+    // have stopped before any of them is gone.
+    LocalGraphServer graph;
+
+    explicit GraphStandIn(DirectorySync& store) {
+        graph.svr.Get("/users", [this](const httplib::Request&, httplib::Response& res) {
+            nlohmann::json body = nlohmann::json::object();
+            body["value"] = users;
+            res.set_content(body.dump(), "application/json");
+        });
+        graph.svr.Get("/groups", [this](const httplib::Request&, httplib::Response& res) {
+            nlohmann::json body = nlohmann::json::object();
+            body["value"] = groups;
+            res.set_content(body.dump(), "application/json");
+        });
+        graph.svr.Get(R"(/groups/([^/]+)/members)",
+                      [this](const httplib::Request& req, httplib::Response& res) {
+                          const std::string group_id = req.matches[1];
+                          {
+                              std::lock_guard<std::mutex> lock(mu);
+                              member_requests.push_back(group_id);
+                          }
+                          nlohmann::json body = nlohmann::json::object();
+                          auto it = members.find(group_id);
+                          body["value"] =
+                              it == members.end() ? nlohmann::json::array() : it->second;
+                          res.set_content(body.dump(), "application/json");
+                      });
+        graph.start();
+        store.test_hook_graph_base_url_ = graph.url("");
+        store.test_hook_acquire_token_ =
+            [](const EntraConfig&) -> std::expected<std::string, std::string> {
+            return std::string("test-token");
+        };
+    }
+};
+
+EntraConfig test_entra_config() {
+    EntraConfig cfg;
+    cfg.tenant_id = "tenant-test";
+    cfg.client_id = "client-test";
+    cfg.client_secret = "secret-test";
+    return cfg;
+}
+
+} // namespace
+
+TEST_CASE("DirectorySync[pg]: sync_entra returns, stores and records the same applied counts "
+          "when records carry a NUL",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    GraphStandIn graph{*store};
+    const std::string nul("\0", 1);
+    const std::string fffd("\xEF\xBF\xBD");
+
+    // A user removed upstream, so the sync also has a removal to apply.
+    DirectorySyncTestAccess acc{*store};
+    DirectorySyncTestAccess::EntraSyncData seed;
+    seed.users.push_back(make_user("u_gone", "Removed Upstream"));
+    seed.groups.push_back(make_group("g_old", "Old"));
+    REQUIRE(acc.apply_entra_sync(seed).has_value());
+
+    graph.users.push_back(graph_user("u1", "Alice"));
+    graph.users.push_back(graph_user("u2", "Bob" + nul + "Poisoned")); // display field
+    graph.users.push_back(graph_user("u3", "Carol", "carol" + nul + "@example.com")); // key field
+    graph.users.push_back(graph_user("u4", "Dana"));
+    graph.groups.push_back(graph_group("g1", "Engineering"));
+    graph.groups.push_back(graph_group("g2" + nul, "Poisoned id")); // key field
+    graph.members["g1"] = graph_ids({"u1", "u2", "u3", "u9" + nul}); // the last id has a NUL
+
+    auto result = store->sync_entra(test_entra_config());
+    REQUIRE(result.has_value());
+
+    // Skipped: user u3, group "g2<NUL>", the member id "u9<NUL>". Sanitized: u2's display name.
+    CHECK(result->users == 3);
+    CHECK(result->groups == 1);
+    CHECK(result->skipped == 3);
+    CHECK(result->sanitized == 1);
+
+    // The group whose id has a NUL is never asked for its members.
+    {
+        std::lock_guard<std::mutex> lock(graph.mu);
+        CHECK(graph.member_requests == std::vector<std::string>{"g1"});
+    }
+
+    // The status row reports the same counts and says what was left out.
+    auto status = store->get_status();
+    CHECK(status.status == "completed");
+    CHECK(status.user_count == result->users);
+    CHECK(status.group_count == result->groups);
+    CHECK(status.last_error == "3 record(s) skipped, 1 field(s) sanitized (embedded NUL)");
+
+    // The roster holds exactly what was returned.
+    auto count = store->get_synced_user_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == result->users);
+    auto groups = store->get_synced_groups();
+    REQUIRE(groups.size() == 1);
+    CHECK(groups[0].id == "g1");
+    auto bob = store->get_user("u2");
+    REQUIRE(bob.has_value());
+    CHECK(bob->display_name == "Bob" + fffd + "Poisoned");
+    REQUIRE(bob->groups.size() == 1);
+    CHECK(bob->groups[0] == "Engineering");
+    CHECK_FALSE(store->get_user("u3").has_value());
+    CHECK(store->get_user("u4").has_value());
+    CHECK_FALSE(store->get_user("u_gone").has_value());
+
+    CHECK(store->skipped_records() == 3);
+    CHECK(store->sanitized_fields() == 1);
+}
+
+TEST_CASE("DirectorySync[pg]: sync_entra refuses a snapshot in which every record of a kind was "
+          "skipped and leaves the roster unchanged",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    GraphStandIn graph{*store};
+    const std::string nul("\0", 1);
+
+    DirectorySyncTestAccess acc{*store};
+    DirectorySyncTestAccess::EntraSyncData seed;
+    seed.users.push_back(make_user("u1", "Alice"));
+    seed.users.push_back(make_user("u2", "Bob"));
+    seed.groups.push_back(make_group("g1", "Engineering"));
+    seed.memberships["g1"] = {"u1", "u2"};
+    REQUIRE(acc.apply_entra_sync(seed).has_value());
+
+    std::string expected_error;
+    SECTION("every user record") {
+        graph.users.push_back(graph_user("u1" + nul, "Alice"));
+        graph.users.push_back(graph_user("u2" + nul, "Bob"));
+        graph.groups.push_back(graph_group("g1", "Engineering"));
+        expected_error = "refusing to apply a snapshot in which every user record was skipped";
+    }
+    SECTION("every group record") {
+        graph.users.push_back(graph_user("u1", "Alice"));
+        graph.users.push_back(graph_user("u2", "Bob"));
+        graph.groups.push_back(graph_group("g1" + nul, "Engineering"));
+        expected_error = "refusing to apply a snapshot in which every group record was skipped";
+    }
+
+    auto result = store->sync_entra(test_entra_config());
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == expected_error);
+
+    auto status = store->get_status();
+    CHECK(status.status == "failed");
+    CHECK(status.last_error == expected_error);
+
+    // Nothing was deleted or rewritten.
+    auto count = store->get_synced_user_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 2);
+    auto groups = store->get_synced_groups();
+    REQUIRE(groups.size() == 1);
+    CHECK(groups[0].id == "g1");
+    auto alice = store->get_user("u1");
+    REQUIRE(alice.has_value());
+    CHECK(alice->groups.size() == 1);
+}
+
+TEST_CASE("DirectorySync[pg]: sync_entra on a clean snapshot returns the incoming counts and "
+          "records no note",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    GraphStandIn graph{*store};
+
+    graph.users.push_back(graph_user("u1", "Alice", "alice@example.com"));
+    graph.users.push_back(graph_user("u2", "Bob"));
+    graph.groups.push_back(graph_group("g1", "Engineering"));
+    graph.members["g1"] = graph_ids({"u1", "u2"});
+
+    auto result = store->sync_entra(test_entra_config());
+    REQUIRE(result.has_value());
+    CHECK(result->users == 2);
+    CHECK(result->groups == 1);
+    CHECK(result->skipped == 0);
+    CHECK(result->sanitized == 0);
+
+    auto status = store->get_status();
+    CHECK(status.status == "completed");
+    CHECK(status.user_count == 2);
+    CHECK(status.group_count == 1);
+    CHECK(status.last_error.empty());
+    CHECK(store->skipped_records() == 0);
+    CHECK(store->sanitized_fields() == 0);
+    auto alice = store->get_user("u1");
+    REQUIRE(alice.has_value());
+    CHECK(alice->groups.size() == 1);
+}
+
+TEST_CASE("DiscoveryRoutes[pg]: a directory sync audits and answers with the counts that sync "
+          "applied",
+          "[directory_sync][pg][routes][validation]") {
+    DirectorySyncPg store;
+    GraphStandIn graph{*store};
+    DirectoryRouteHarness h{store.get()};
+    const std::string nul("\0", 1);
+
+    graph.users.push_back(graph_user("u1", "Alice"));
+    graph.users.push_back(graph_user("u2", "Bob" + nul + "Poisoned")); // sanitized, kept
+    graph.users.push_back(graph_user("u3" + nul, "Carol"));            // skipped
+    graph.groups.push_back(graph_group("g1", "Engineering"));
+    graph.members["g1"] = graph_ids({"u1", "u2"});
+
+    auto res = h.sink.Post(
+        "/api/directory/sync",
+        R"({"provider":"entra","tenant_id":"t","client_id":"c","client_secret":"s"})",
+        "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    CHECK(body["status"] == "completed");
+    CHECK(body["user_count"] == 2);
+    CHECK(body["group_count"] == 1);
+
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "directory.sync");
+    CHECK(h.audits[0].result == "success");
+    CHECK(h.audits[0].target_id == "entra");
+    CHECK(h.audits[0].detail ==
+          "Entra ID sync completed applied_users=2 applied_groups=1 skipped=1");
+}
+
+TEST_CASE("DiscoveryRoutes[pg]: a refused directory sync answers 500, audits a fixed failure and "
+          "leaves the roster alone",
+          "[directory_sync][pg][routes][validation]") {
+    DirectorySyncPg store;
+    GraphStandIn graph{*store};
+    DirectoryRouteHarness h{store.get()};
+    const std::string nul("\0", 1);
+
+    DirectorySyncTestAccess acc{*store};
+    DirectorySyncTestAccess::EntraSyncData seed;
+    seed.users.push_back(make_user("u1", "Alice"));
+    seed.groups.push_back(make_group("g1", "Engineering"));
+    REQUIRE(acc.apply_entra_sync(seed).has_value());
+
+    graph.users.push_back(graph_user("u1" + nul, "Alice"));
+    graph.groups.push_back(graph_group("g1", "Engineering"));
+
+    auto res = h.sink.Post(
+        "/api/directory/sync",
+        R"({"provider":"entra","tenant_id":"t","client_id":"c","client_secret":"s"})",
+        "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"] ==
+          "refusing to apply a snapshot in which every user record was skipped");
+
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].detail == "sync_failed");
+    auto count = store->get_synced_user_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 1);
+}
+
+TEST_CASE("DirectorySync[pg]: update_status reports whether the status row was written",
+          "[directory_sync][pg][validation]") {
+    DirectorySyncPg store;
+    DirectorySyncTestAccess acc{*store};
+    CHECK(acc.update_status("entra", "completed", 1, 1));
+    CHECK(store->get_status().status == "completed");
+
+    // A closed store cannot write the row, and says so.
+    yuzu::server::pg::PgPool bad_pool{
+        {.conninfo = "this is not a valid postgres conninfo!!!", .size = 1}};
+    REQUIRE_FALSE(bad_pool.valid());
+    DirectorySync closed{bad_pool};
+    DirectorySyncTestAccess closed_acc{closed};
+    CHECK_FALSE(closed_acc.update_status("entra", "completed", 1, 1));
+
+    // An open store whose statement fails also reports false.
+    {
+        auto lease = store.pool().acquire();
+        REQUIRE(lease);
+        pg::PgResult renamed = pg::exec_params(
+            lease.get(), "ALTER TABLE directory_sync.directory_sync_status RENAME TO status_moved",
+            std::vector<std::string>{});
+        REQUIRE(renamed.ok());
+    }
+    CHECK_FALSE(acc.update_status("entra", "failed", 0, 0, "boom"));
+}
+
+TEST_CASE("DiscoveryRoutes[pg]: a directory sync whose status row cannot be written still reports "
+          "the counts it applied",
+          "[directory_sync][pg][routes][validation]") {
+    DirectorySyncPg store;
+    GraphStandIn graph{*store};
+    DirectoryRouteHarness h{store.get()};
+
+    graph.users.push_back(graph_user("u1", "Alice"));
+    graph.users.push_back(graph_user("u2", "Bob"));
+    graph.groups.push_back(graph_group("g1", "Engineering"));
+    graph.members["g1"] = graph_ids({"u1", "u2"});
+
+    // Refuse any write of a 'completed' status row. The 'running' row written at the start of
+    // the sync is unaffected, so after the sync the row still says 'running' with zero counts.
+    {
+        auto lease = store.pool().acquire();
+        REQUIRE(lease);
+        REQUIRE(pg::exec_params(lease.get(),
+                                "CREATE FUNCTION directory_sync.yuzu_test_refuse_completed() "
+                                "RETURNS trigger LANGUAGE plpgsql AS "
+                                "$$ BEGIN RAISE EXCEPTION 'status write refused'; END $$",
+                                std::vector<std::string>{})
+                    .ok());
+        REQUIRE(pg::exec_params(lease.get(),
+                                "CREATE TRIGGER yuzu_test_refuse_completed "
+                                "BEFORE INSERT OR UPDATE ON directory_sync.directory_sync_status "
+                                "FOR EACH ROW WHEN (NEW.status = 'completed') "
+                                "EXECUTE FUNCTION directory_sync.yuzu_test_refuse_completed()",
+                                std::vector<std::string>{})
+                    .ok());
+    }
+
+    auto res = h.sink.Post(
+        "/api/directory/sync",
+        R"({"provider":"entra","tenant_id":"t","client_id":"c","client_secret":"s"})",
+        "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    CHECK(body["status"] == "completed");
+    CHECK(body["user_count"] == 2);
+    CHECK(body["group_count"] == 1);
+
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "directory.sync");
+    CHECK(h.audits[0].result == "success");
+    CHECK(h.audits[0].detail ==
+          "Entra ID sync completed applied_users=2 applied_groups=1 skipped=0");
+
+    // The status write failed, so the stored row is not 'completed' and carries no counts.
+    auto status = store->get_status();
+    CHECK(status.status != "completed");
+    CHECK(status.user_count == 0);
+    CHECK(status.group_count == 0);
+
+    // The roster was applied.
+    auto count = store->get_synced_user_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 2);
+    auto groups = store->get_synced_groups();
+    REQUIRE(groups.size() == 1);
+    CHECK(groups[0].id == "g1");
+    auto alice = store->get_user("u1");
+    REQUIRE(alice.has_value());
+    REQUIRE(alice->groups.size() == 1);
+    CHECK(alice->groups[0] == "Engineering");
 }

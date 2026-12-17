@@ -44,6 +44,7 @@ until `YUZU_PLUGIN_ABI_VERSION_MIN` itself moves past them.
 | 2 | KV-storage host API (persistent per-plugin SQLite) | 1 | No |
 | 3 | `sdk_version` diagnostic descriptor field | 1 | No |
 | 4 | Per-OS `YuzuActionDescriptor` capability-matrix fields (append-only; #2204) | 1 | No — a plugin built against ABI 1-3 still loads unchanged; only plugins that need the new fields must target ABI 4 |
+| 5 | Session bridge: session-action and session-collector tables and a storage-key list (append-only), the `yuzu_stream_*` and `yuzu_ctx_time_left_ms` host calls | 1 | No — the agent loads a plugin built against ABI 1-4 as it is; only plugins that declare session work must target ABI 5 |
 
 `sdk/include/yuzu/plugin.h` is the source of truth for the current
 `YUZU_PLUGIN_ABI_VERSION` / `YUZU_PLUGIN_ABI_VERSION_MIN` values — this
@@ -71,7 +72,15 @@ guide in `docs/plugin-author-guide.md` (if present). In short:
 1. Copy `agents/plugins/example/` as a starting point.
 2. Implement your plugin class using the `YUZU_PLUGIN_EXPORT` macro
    from `plugin.hpp`.
-3. Add a `meson.build` that produces a shared library.
+3. Add a `meson.build` that produces a shared library. A plugin built in
+   this tree also assigns it to a variable and appends it with
+   `yuzu_plugin_libs += <variable>`, so the Windows build waits for it before
+   copying plugin DLLs (#8926). Both lines sit outside any `if` or `foreach`
+   block; a plugin built only on some operating systems puts that condition
+   on its `subdir()` call in the root `meson.build` instead
+   (`docs/user-manual/agent-plugins.md`, step 3). A plugin built outside this
+   tree skips the append, because that list exists only in the root
+   `meson.build`.
 4. Register the plugin directory with `subdir('agents/plugins/<name>')`
    in the root `meson.build` (or distribute your plugin independently and
    drop it into the agent's plugin directory at runtime).

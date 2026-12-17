@@ -2,7 +2,7 @@
 
 // test_mgmt_group_pg_helper.hpp — shared PG-backed ManagementGroupStore
 // construction helper for the fixtures that used to open it against a per-test
-// SQLite temp file (test_list_read_confinement.cpp, test_dashboard_tar_*.cpp,
+// SQLite temp file (test_list_read_confinement.cpp, test_dashboard_echo_*.cpp,
 // test_policy_evaluator.cpp, test_rbac_store.cpp scoped tests).
 //
 // ManagementGroupStore ported to Postgres (ADR-0042, schema
@@ -22,16 +22,20 @@
 // `[pg]` tag.
 
 #include "management_group_store.hpp"
+#include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <libpq-fe.h>
+
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace yuzu::test {
 
@@ -94,5 +98,41 @@ private:
     std::optional<yuzu::server::pg::PgPool> pool_;
     std::unique_ptr<yuzu::server::ManagementGroupStore> store_;
 };
+
+/// TEST-ONLY. Inserts one management_group_roles row by direct SQL, bypassing
+/// ManagementGroupStore::assign_role and every check it makes. Not a production
+/// path: it exists so a test can stand a row up that the store refuses to author
+/// (a state an older build, or a later refusal rule, leaves behind). Takes a DSN
+/// rather than a bundle because several rigs reach the database only through
+/// `dsn()`. A plain INSERT (no ON CONFLICT): a duplicate key or a missing group
+/// fails the test rather than being absorbed.
+inline void plant_group_role_row(const std::string& dsn,
+                                 const yuzu::server::GroupRoleAssignment& a) {
+    yuzu::server::pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(),
+        "INSERT INTO management_group_store.management_group_roles "
+        "(group_id, principal_type, principal_id, role_name) VALUES ($1, $2, $3, $4)",
+        std::vector<std::string>{a.group_id, a.principal_type, a.principal_id, a.role_name});
+    REQUIRE(res.status() == PGRES_COMMAND_OK);
+    REQUIRE(std::string(PQcmdTuples(res.get())) == "1");
+}
+
+/// TEST-ONLY. `plant_group_role_row`, then REQUIREs the row is present through the LISTING read
+/// (`get_group_roles`). Every test that asserts a planted row "confers nothing" calls this, so
+/// the assertion cannot pass because the row was never stored. Not a second seam: the insert is
+/// still `plant_group_role_row`.
+inline void plant_group_role_row_confirmed(const std::string& dsn,
+                                           const yuzu::server::ManagementGroupStore& store,
+                                           const yuzu::server::GroupRoleAssignment& a) {
+    plant_group_role_row(dsn, a);
+    bool present = false;
+    for (const auto& row : store.get_group_roles(a.group_id))
+        present = present || (row.principal_type == a.principal_type &&
+                              row.principal_id == a.principal_id && row.role_name == a.role_name);
+    REQUIRE(present);
+}
 
 } // namespace yuzu::test

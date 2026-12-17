@@ -60,11 +60,21 @@ page: [Limits](../user-manual/audit-log.md#the-retention-clock-guard).
 Not a retention problem, and much louder than one:
 `yuzu_server_audit_emit_failed_total` is rising, so events are not reaching
 PostgreSQL (schema `audit_store`) at all. Behavioural-PII REST routes
-are fail-closed, so they are returning `503` while this persists, and the
-evidence for whatever is happening right now is not being recorded.
+are fail-closed, so they are returning `503` while this persists (as are the audit-first admin
+writes: webhooks, offload targets, directory sync, group mappings, MCP settings, and approval
+approve and reject), and the evidence for whatever is happening right now is not being recorded.
 The response reads (`response.read`, on `/api/responses/*` and `/api/v1/responses/*`) are among them,
 and every served read there adds one audit INSERT, so a polling script on those routes raises audit
 volume; the audit reaper's retention cap is the only backpressure.
+The RBAC enforcement read (`GET /api/v1/rbac/enforcement`, audit action `rbac.enforcement.read`) is
+another such route: each served REST read adds one audit INSERT (each MCP read adds two,
+`rbac.enforcement.read` and `mcp.get_rbac_enforcement`), and on REST it fails closed, so an audit
+outage answers it `503` with `Sec-Audit-Failed: true` and no state (the MCP twin returns the data with
+`audit_persisted: false`). Do not use that read to confirm enforcement state during an audit outage; read the
+`yuzu_server_rbac_enforcement_enabled` gauge or the `rbac_enabled` field of `GET /api/v1/me` instead
+(both are per-replica cached views and neither writes an audit row). Neither the gauge nor
+`GET /api/v1/me` reports the degraded (fail-closed) state of the RBAC store, so during an audit outage
+that is also an RBAC-store outage they can show a stale value.
 
 Check, in order: `/healthz` `stores.audit` (a failed migration or an
 unreachable `--postgres-dsn` closes the store — the log says so explicitly);
@@ -74,6 +84,81 @@ no local audit file to run out of space on post-cutover); and Postgres errors
 in the server log (`PQerrorMessage` text is included in every `AuditStore`
 error line). Retention alerts may be silent throughout - a closed store does
 not run passes.
+
+**Approval approve and reject are only partly fail-closed.** The `attempted` row
+(`approval.approve` / `approval.reject`, `result=attempted`) is written before the decision: if
+it cannot be stored the route returns `503` with `Sec-Audit-Failed: true`, nothing is applied and
+the request stays pending. The outcome row (`result=success` or `result=denied`) is best effort:
+if only it fails, the response carries no `Sec-Audit-Failed` header and the counter above is the alert
+signal (it is not the only trace: on a connection-pool timeout or an INSERT error the server log also
+carries an `AuditStore::log` error line naming the action and saying the event was lost; a closed audit
+store logs nothing there). A lost `success` row means the decision was applied; a lost `denied` row
+means the store refused the decision, so this request applied nothing and the ticket keeps its prior
+state. That is usually still pending, but the store also refuses a ticket that was already reviewed or
+does not exist, and an update failure cannot prove the update did not commit, so read the ticket's
+real status rather than assuming it is pending. After an incident, find every approval ticket that has
+more `attempted` rows than outcome rows and check that approval's status (the Approvals page, or
+`GET /api/v1/approvals/{id}`) before trusting the audit trail. Compare COUNTS per `target_id`, not
+the mere presence of an outcome row: a ticket can carry several `attempted` rows (a refused attempt,
+such as a self-approval, writes `attempted` then `denied`, and the real reviewer's decision then
+writes its own pair), so a surviving `denied` row would hide a lost `success` row from a per-ticket
+"has any outcome row" test. Count `success` rows plus `denied` rows that are not the
+`approver_assurance:` refusal, class or MFA (those refusals are written with no `attempted` row; the MFA store-unavailable row has `result=error` and is not counted). Example
+(timestamps are epoch seconds; set the window to the incident, and leave out the last minute, where a
+request may simply be in flight):
+
+```sql
+SELECT target_id,
+       count(*) FILTER (WHERE result = 'attempted') AS attempted_rows,
+       count(*) FILTER (WHERE result = 'success'
+                           OR (result = 'denied' AND detail NOT LIKE 'approver_assurance:%'))
+                                                    AS outcome_rows
+FROM audit_store.audit_events
+WHERE action IN ('approval.approve', 'approval.reject')
+  AND timestamp >= extract(epoch from now() - interval '24 hours')::bigint
+  AND timestamp <  extract(epoch from now() - interval '1 minute')::bigint
+GROUP BY target_id
+HAVING count(*) FILTER (WHERE result = 'attempted')
+     > count(*) FILTER (WHERE result = 'success'
+                           OR (result = 'denied' AND detail NOT LIKE 'approver_assurance:%'))
+ORDER BY target_id;
+```
+
+Start the window before the first decision on the tickets you care about, and re-run a suspect ticket
+over its whole life: a window that starts inside a ticket's life can cut an early `attempted` row while
+keeping a later outcome row, and that surplus outcome row can offset one lost `success` row. Row
+timestamps are the writing replica's clock, while the window is measured on the database `now()`, so
+widen the window by the observed skew when a clock step or skew is suspected, which is the scenario
+this runbook covers.
+
+A returned ticket is suspect, not proven: an outcome row was lost, or the server stopped between the
+`attempted` row and the decision. Either way the audit trail alone cannot say what happened, so read
+the ticket's real status. See [Audit Log](../user-manual/audit-log.md) (`approval.approve` /
+`approval.reject`).
+
+### Pairing a dashboard `attempted` row with its outcome (correlation id)
+
+The dashboard writes that are audit-first (the console send `command.dispatch`, `group.create_from_results`, and the Echo `echo.source.reenable` and `echo.source.purge` fragments) store an `attempted` row before they act and an outcome row after. They have no id of their own to pair the two by (the `attempted` row has an empty `target_id`, since the command or group does not exist yet), so every `detail` from the `attempted` row on ends in the SAME correlation id, as the last token: ` cid=<id>` on the group and Echo rows, ` correlation_id=<id>` on the console's `command.dispatch`. Rows written before the `attempted` row (a refused request) carry none. To find the attempts that never got an outcome, group by that token instead of matching on principal and time:
+
+```sql
+SELECT a.action, a.principal, a.timestamp, a.detail
+FROM audit_store.audit_events a
+WHERE a.result = 'attempted'
+  AND a.action IN ('command.dispatch', 'echo.source.purge', 'echo.source.reenable', 'group.create_from_results')
+  AND a.timestamp >= extract(epoch from now() - interval '24 hours')::bigint
+  AND a.timestamp <  extract(epoch from now() - interval '1 minute')::bigint
+  AND NOT EXISTS (
+        SELECT 1 FROM audit_store.audit_events o
+        WHERE o.action = a.action AND o.result <> 'attempted'
+          AND substring(o.detail from '[^ ]+$') = substring(a.detail from '[^ ]+$'))
+ORDER BY a.timestamp;
+```
+
+For an Echo purge the outcome row is the dispatch result of the SERVER (`success`, or a `failure` with the reason); what the device then did (rows deleted, `source_not_paused`) is in the command's response record, so confirm a purge on the device itself, not from these rows.
+
+The REST purge (`POST /api/v1/echo/retention-paused/purge`) is audit-first too, but it writes a `requested` row, not `attempted`, so the query above does not list it. When it refuses after that row, its `failure` row ends in the same ` cid=<id>`: `store_unavailable store=<mgmt_group_store|rbac_store> device=<id> source=<src> cid=<id>` when the refusal was a failed authorization read (an outage), `permission_revoked device=<id> source=<src> cid=<id>` when the grant or session was withdrawn, and `scoped_gate_unavailable device=<id> source=<src> cid=<id>` when the per-device gate itself answered 503 at the recheck. A REST purge that dispatched writes no outcome row, so a `requested` row on its own does not mean the purge was refused.
+
+An `attempted` row with no outcome row can mean the outcome row was lost, **or that the mutation itself failed**. They are not independent: the audit store and the management-group store share one connection pool, so pool exhaustion that fails `create_group` is likely to lose its `create_failed` row as well. Check the group (or the device) before concluding either way. An `attempted` row alone is evidence that the action was reached, never that it ran.
 
 **If behavioural-data routes are returning 503 but this counter is FLAT**, look
 for a `bad_alloc`-class throw in the audit pipeline instead. That path fails
@@ -125,8 +210,10 @@ alert's trigger). You have time; do not rush a fix that deletes more.
 
 **Action:** address whichever cause step 3's code identified - a clock fault
 on the PostgreSQL host needs time sync there specifically, not necessarily on
-this app server; a recent `audit_retention_days` reduction needs nothing (it
-can also produce `w`). The next identical-fact-set pass then drains, paced by
+this app server; a recent reduction of `--audit-retention-days` (or
+`YUZU_AUDIT_RETENTION_DAYS`) followed by a restart needs nothing (it can also
+produce `w`); a runtime `PUT /api/config/audit_retention_days` does not change
+the window the guard uses. The next identical-fact-set pass then drains, paced by
 the cap — see [Capacity](../user-manual/audit-log.md#capacity) for how fast.
 If the clock was genuinely wrong, decide before it drains whether the
 already-expired rows should be preserved - page the window out through
@@ -245,10 +332,10 @@ a scrape-configuration problem, not a rule problem: target a stable identity.
   `yuzu_server_uptime_seconds`** can leave this alert **permanently** silent,
   not just delayed — the gauge is written at most once per boot, so
   `resets()` never sees more than a handful of transitions no matter how long
-  the loop runs. There is no dead-man's-switch (`up == 0`) rule for the
-  server process in this file today (tracked: #2956); if the process is
-  unreachable outright, rely on `up{job="yuzu"}` / your scrape-health
-  dashboard, not this alert.
+  the loop runs. The shipped `YuzuServerMetricsScrapeDown` rule
+  (`up{job="yuzu-server"} == 0`) is the dead-man's-switch for the server
+  process; if the process is unreachable outright, that alert and your
+  scrape-health dashboard tell you, not this one.
 
 **This alert and `YuzuAuditRetentionNotRunning` can legitimately disagree.**
 They key on different facts: this one on restart frequency (`> 3` in the
@@ -502,7 +589,7 @@ apart.**
 - **`up` is 1.** The metric itself is missing. Either the server predates it (the
   rules file is a copy you apply yourself, so it routinely runs ahead of the
   servers it points at), or a scrape config is dropping it. Confirm with
-  `curl -s <server>/metrics | grep audit_retention_passes`, then check
+  `curl -sS -H "Authorization: Bearer $YUZU_METRICS_TOKEN" <server>/metrics | grep audit_retention_passes` (`/metrics` needs a bearer token; a bare `curl -s` prints a `401` body that matches nothing, which reads as "the metric is missing". Token recipe: `docs/user-manual/metrics.md`), then check
   `metric_relabel_configs`.
 
 It is **fleet-wide by construction**: `absent()` fires only when NO series exists

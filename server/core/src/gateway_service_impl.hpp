@@ -24,6 +24,7 @@
 #include "gateway.grpc.pb.h"
 #include "management.grpc.pb.h"
 #include "agent_registry.hpp"
+#include "agent_reregistration_gate.hpp"
 #include "cert_issuance_source.hpp"
 #include "event_bus.hpp"
 #include "gateway_route_store.hpp"
@@ -37,6 +38,7 @@ class AppPerfDailyStore;
 class DeviceInventoryStore;
 class SoftwareLicensingStore;
 class AppUsageStore;
+class CertificateInventoryStore;
 class FleetTopologyStore;
 class HeartbeatIngestion;
 class AnalyticsEventStore;
@@ -140,7 +142,7 @@ public:
     void set_device_inventory_store(DeviceInventoryStore* store) {
         device_inventory_store_ = store;
     }
-    /// Typed detected-licence projection (ADR-0024) — receives the
+    /// Typed detected-licence projection (ADR-3018) — receives the
     /// software_licensing daily-sync source via ProxyInventory.
     void set_software_licensing_store(SoftwareLicensingStore* store) {
         software_licensing_store_ = store;
@@ -148,6 +150,11 @@ public:
     /// Typed per-agent last-used app-usage projection (Wave 7 PR7.2, ADR-0016
     /// §5) — receives the app_usage daily-sync source via ProxyInventory.
     void set_app_usage_store(AppUsageStore* store) { app_usage_store_ = store; }
+    /// Typed fleet certificate inventory (slice-2 PR 2a-2a) — receives the
+    /// certificate_inventory daily-sync source via ProxyInventory.
+    void set_certificate_inventory_store(CertificateInventoryStore* store) {
+        certificate_inventory_store_ = store;
+    }
     // PR 10 / UAT 2026-05-12: gateway-proxied heartbeats carry the
     // same fleet_snapshot_json field as direct heartbeats. Wire the
     // topology store so BatchHeartbeat ingests pushes from agents that
@@ -205,6 +212,14 @@ public:
         const std::string& csr_pem, const std::string& agent_id, CertIssuanceSource src)>;
     void set_agent_cert_signer(AgentCertSigner signer) { agent_cert_signer_ = std::move(signer); }
 
+    /// WP01: proof of identity when an already-enrolled agent id re-registers through the gateway
+    /// (agent_reregistration_gate.hpp). The same hooks object and mode as the direct service, set
+    /// once during bring-up and cleared at shutdown like `set_agent_cert_signer`.
+    void set_agent_identity_hooks(std::shared_ptr<const AgentIdentityHooks> hooks) {
+        agent_identity_hooks_ = std::move(hooks);
+    }
+    void set_reregistration_proof_mode(ReregistrationProofMode m) { reregistration_mode_ = m; }
+
     grpc::Status ProxyRegister(grpc::ServerContext* context, const pb::RegisterRequest* request,
                                pb::RegisterResponse* response) override;
 
@@ -249,6 +264,7 @@ private:
     DeviceInventoryStore* device_inventory_store_{nullptr};
     SoftwareLicensingStore* software_licensing_store_{nullptr};
     AppUsageStore* app_usage_store_{nullptr};
+    CertificateInventoryStore* certificate_inventory_store_{nullptr};
     FleetTopologyStore* fleet_topology_store_{nullptr};
     HeartbeatIngestion* heartbeat_ingestion_{nullptr};
     std::weak_ptr<AnalyticsEventStore> analytics_store_;
@@ -257,6 +273,8 @@ private:
     BlastRadiusDetector* blast_radius_detector_{nullptr};
     DexAlertRouter* dex_alert_router_{nullptr};
     AgentCertSigner agent_cert_signer_;
+    std::shared_ptr<const AgentIdentityHooks> agent_identity_hooks_;
+    ReregistrationProofMode reregistration_mode_{ReregistrationProofMode::Audit};
 
     // Map of gateway session_id -> agent_id for validation.
     mutable std::mutex sessions_mu_;
@@ -338,6 +356,11 @@ private:
         /// unique): refused, never guessed at. Neither acted on nor listed
         /// as unknown (listing would trigger a gateway re-register).
         std::unordered_set<std::string> ambiguous;
+        /// #6339: this replica's gateway_sessions_ names a DIFFERENT agent for the id than the
+        /// directory row does: refused (never in `resolved`), already counted by resolve_sessions
+        /// as `agent_mismatch`. Unlike `ambiguous`, callers that list unknown ids DO list these,
+        /// so the gateway replays ProxyRegister and the register path decides who holds the id.
+        std::unordered_set<std::string> agent_mismatch;
         /// The directory read degraded: `resolved` then holds only what the
         /// local gateway_sessions_ hint map knows, and every other id is in
         /// `unresolved_degraded` — "cannot tell", NOT "unknown".

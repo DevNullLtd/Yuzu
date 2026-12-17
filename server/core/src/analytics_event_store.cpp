@@ -1,5 +1,7 @@
 #include "analytics_event_store.hpp"
 
+#include "analytics_event_redaction.hpp" // withhold_approval_review_fields: the read-back strip (#4654)
+
 #include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -80,7 +82,12 @@ bool to_bool(const char* s) { return s != nullptr && s[0] == 't'; }
 std::optional<AnalyticsEvent> parse_event(const char* json_text, std::int64_t id) {
     try {
         auto j = nlohmann::json::parse(json_text);
-        return j.get<AnalyticsEvent>();
+        auto event = j.get<AnalyticsEvent>();
+        // The ONE read-back seam: both query_recent and drain_batch parse through here, so the
+        // approval review comment and approval id never leave the store in an `approval.*` event
+        // (analytics_event_redaction.hpp).
+        withhold_approval_review_fields(event);
+        return event;
     } catch (const std::exception& e) {
         spdlog::error("AnalyticsEventStore: failed to parse event JSON (id={}): {}", id, e.what());
     } catch (...) {
@@ -313,6 +320,14 @@ void AnalyticsEventStore::stop_drain() {
         drain_thread_.join();
     }
 #endif
+}
+
+void AnalyticsEventStore::drain_once_for_test() {
+    drain_batch();
+}
+
+bool AnalyticsEventStore::drain_running_for_test() const {
+    return drain_thread_.joinable();
 }
 
 #ifdef __cpp_lib_jthread

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -31,26 +32,26 @@ inline std::string neutralize_formula(const std::string& field) {
     return field;
 }
 
-// RFC 4180 CSV field escaping: quote fields containing commas, quotes, or newlines.
-// Internal double-quotes are doubled. Formula-injection neutralization (above)
-// runs first, so every caller of this chokepoint is protected without having
-// to know CWE-1236 exists.
-inline std::string csv_escape(const std::string& field) {
-    const std::string neutralized = neutralize_formula(field);
+// RFC 4180 quote-only: wrap in double quotes (doubling any internal quote)
+// when the field contains a comma, quote, CR or LF. No formula neutralisation,
+// so it is the right call for cells that are not free text -- a JSON number
+// `-5` must stay `-5`, and a serialised nested object must keep its commas
+// inside one cell (neutralisation of those would be wrong or a no-op).
+inline std::string csv_quote(const std::string& field) {
     bool needs_quoting = false;
-    for (char c : neutralized) {
+    for (char c : field) {
         if (c == ',' || c == '"' || c == '\n' || c == '\r') {
             needs_quoting = true;
             break;
         }
     }
     if (!needs_quoting)
-        return neutralized;
+        return field;
 
     std::string result;
-    result.reserve(neutralized.size() + 8);
+    result.reserve(field.size() + 8);
     result += '"';
-    for (char c : neutralized) {
+    for (char c : field) {
         if (c == '"')
             result += '"';
         result += c;
@@ -59,8 +60,36 @@ inline std::string csv_escape(const std::string& field) {
     return result;
 }
 
-// Convert a JSON array string to CSV.  Expects a JSON array of objects
-// with uniform keys.  Returns CSV with header row.
+// RFC 4180 CSV field escaping for free-text fields: formula-injection
+// neutralization (above) runs first, then csv_quote, so every caller of this
+// chokepoint is protected without having to know CWE-1236 exists.
+inline std::string csv_escape(const std::string& field) {
+    return csv_quote(neutralize_formula(field));
+}
+
+/// The most bytes of CSV one export may produce. The input is capped (16 MiB, and a value budget),
+/// but the OUTPUT is not bounded by either: a first object with thousands of keys followed by
+/// hundreds of thousands of `{}` rows is a few MiB of JSON and gigabytes of commas (a comma per
+/// column per row). 16 MiB equals the input cap: a real export's CSV is no larger than its JSON (it
+/// drops the keys), so only a sparse or wide-header shape reaches it. Together with the parse tree
+/// and the doubling of the output string, a worst-case request holds roughly 100 to 180 MiB.
+inline constexpr std::size_t kMaxCsvOutputBytes = 16u * 1024 * 1024;
+
+enum class CsvStatus { kOk, kInvalid, kTooLarge };
+struct CsvResult {
+    CsvStatus status{CsvStatus::kInvalid};
+    std::string csv;
+};
+
+/// Convert a JSON array of objects (uniform keys) to CSV with a header row. `kInvalid`: not a
+/// non-empty array whose first element is a non-empty object. `kTooLarge`: the CSV would exceed `max_output_bytes`; the build stops at the
+/// first row that crosses it, so the memory is bounded by the limit plus one row, not by the input's
+/// shape.
+[[nodiscard]] CsvResult
+json_array_to_csv_checked(const std::string& json_str,
+                          std::size_t max_output_bytes = kMaxCsvOutputBytes);
+
+/// The CSV text, empty for an invalid or oversized input (see `json_array_to_csv_checked`).
 std::string json_array_to_csv(const std::string& json_str);
 
 } // namespace yuzu::server::data_export

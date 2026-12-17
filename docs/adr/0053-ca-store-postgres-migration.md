@@ -315,7 +315,7 @@ is replaced by a bounded `std::timed_mutex` taken before the lease, so one proce
 one pool connection on the lock. `record_crl()` became `record_crl_for_test()` (test seeding
 only), and `next_crl_number()` is a read-only peek. The method runs one transaction that sets a
 transaction-scoped `lock_timeout`/`statement_timeout` (so the bound survives a DSN whose
-`options=` suppresses the pool's), takes `LOCK TABLE ca_store.ca_crl_versions IN SHARE ROW
+`options=` names its own), takes `LOCK TABLE ca_store.ca_crl_versions IN SHARE ROW
 EXCLUSIVE MODE`, re-checks `ca_root`'s fingerprint against the one the caller loaded (a
 subordinate import in between returns `RootChanged`; the caller retries once), reads
 `MAX(version)+1` and the revoked set on the same connection, signs, inserts and commits. The lock
@@ -561,3 +561,72 @@ over `ca_root`/`ca_issued`/`ca_crl_versions` instead of the backfill — WARN-on
 refuse-boot) on a real legacy row found, same posture as every other store in this retirement
 batch; the issued-cert/CRL evidence-chain concern the original mandatory backfill protected
 against a real installation never having existed to trigger it.
+
+## Update (2026-10-20) — migration v5: the `/crypto` dashboard indexes, built in the migration
+
+Migration v5 (ADR-0070 D13, PRs #6190/#6184) adds three indexes to `ca_issued` for the
+Yuzu-issued certificate counts and their keyset-paged list:
+`idx_ca_issued_active_not_after (not_after, serial_hex) INCLUDE (issued_at, status) WHERE status = 'active'`,
+`idx_ca_issued_revoked_at (revoked_at, serial_hex) INCLUDE (revocation_reason) WHERE revoked_at > 0`
+and `idx_ca_issued_issued_at_serial (issued_at, serial_hex) INCLUDE (revoked_at, revocation_reason)`.
+No column, constraint or trigger changes; the v4 append-only trigger is untouched.
+
+**ADR-0008 and the transactional build.** ADR-0008's Update (2026-06-22) requires the
+non-transactional migration kind for an index added to an already-large table *during a live rolling
+upgrade*, and that kind is not built (#4432). v5 is a plain `CREATE INDEX IF NOT EXISTS` inside the
+migration transaction instead. This rests on the maintainer's decision recorded for
+`SoftwareInventoryStore` v7 (review 5394641495, 2026-10-02, in `docs/postgres-migration-ladder.md`):
+a rolling upgrade is not supported at this stage, so a new version's first replica migrates before
+the others start, and the rule's condition does not arise. It is also small: `ca_issued` grows by
+about one row per enrolment or renewal, and the three builds measured 1.3 s at 250,000 rows and 8.6
+s at 1,000,000 rows of about 2 KB each (PostgreSQL 18, one development host). The build holds a
+SHARE lock on `ca_issued`, which blocks issuance and revocation writes but not reads: `is_revoked()`
+and CRL construction are unaffected. `statement_timeout` is lifted for the build with `SET LOCAL`
+(the `SoftwareInventoryStore` v7 precedent), because a cancelled boot migration leaves the server
+refusing to start; `lock_timeout` still bounds the wait for the lock at 30 s. A second replica
+started during the build waits on the per-store advisory lock under the pool's 10 s `lock_timeout`,
+refuses to start, and finds v5 applied on restart (`docs/user-manual/upgrading.md`). This exception
+ends at the first of two events: rolling upgrades become supported (the premise above no longer
+holds), or #4432 delivers the non-transactional kind. After either, a new index on `ca_issued` uses
+the non-transactional kind. The no-rolling-upgrade decision is recorded only in a review
+(5394641495) and the migration ladder; it should become a durable ADR statement when it is next
+revisited.
+
+**The count statement's target scale (ADR-0070, "The CaStore count method").** `issuance_stats`
+reads only the rows each count can match: active-status rows not past the widest expired window,
+rows revoked within the widest revoked window, rows issued within the issued window, and the
+52-week series grouped by week. Its cost therefore follows **live and recent certificates, not
+the table's history**, which is never pruned. It is designed for a CA whose live certificates
+(about one per enrolled agent, gateway and server) number up to about one million, within the 5 s
+`statement_timeout` both dashboard reads run under. Measured locally: 0.17 s at 250,000 rows,
+0.64 s at 1,000,000 rows (305,000 active), 0.33 s at 2,000,000 rows spread over ten years
+(183,000 active). With the v5 indexes every group is an index range scan (EXPLAIN, 1,000,000
+rows); the live group is index-only once `status` is included. The statement must stay
+unnamed (`exec_params`): a generic plan turns the live group into a whole-table scan.
+
+## Update (2026-11-17): schema v6, the agent re-registration identity read (WP01)
+
+`ca_store` migration v6 adds `idx_ca_issued_agent_subject` on `ca_issued (subject, not_after) WHERE
+purpose = 'agent'`. It backs `CaStore::agent_leaf_state(agent_id)` (and `revoke_older_agent_leaves`),
+which `Register` and the gateway `ProxyRegister` call before re-admitting an already-enrolled agent id
+(`docs/pki-architecture.md` "Re-registration proof (WP01)"). The read is unauthenticated-hot, and
+`ca_issued` is never pruned, so a table scan was not acceptable (measured on 200,000 rows: 0.057 ms
+with the index, 113.7 ms without). Like v5 the build uses a plain, transactional `CREATE INDEX` that
+blocks `ca_issued` writers while it runs, the same accepted exception, with the same `lock_timeout` and
+`statement_timeout = 0`; the non-transactional kind this ADR names for later indexes is not available
+until #4432 delivers it (still open at this date). In a fresh deployment the table is empty when v6 runs, so nothing blocks; an existing database is outside the Deployment contract (hard cutover).
+
+Two behaviours of the store are part of the contract: a leaf the server revokes as `reenrolled` (the
+older leaf of an agent that re-enrolled with a single-use token) is lifecycle bookkeeping, written only
+by system code (`revoke_older_agent_leaves`, one statement that revokes only leaves OLDER than the new
+one by `(issued_at, serial_hex)`, never a newer one, and only when the new leaf is itself active, so concurrent re-enrolments never revoke each other's fresh leaf), is skipped by `agent_leaf_state` and `sign_agent_csr`'s revoked-identity guard, and is
+counted in the superseded revocation bucket, never in "other". The revoked set stays append-only. A
+return to an earlier build is not a supported path; `reenrolled` revocations are append-only and are
+never undone.
+
+The supersede is best effort (#8254): there is no durable "owed" marker, so a crash between issuance
+and the revoke leaves the older leaf valid until it expires; `issued_at` has one-second resolution,
+so on a same-second tie whose caller serial is the lower one both leaves stay live until the next
+re-enrolment (never zero); and no lock surrounds issuance, only the revoke. Review by 2027-03-01.
+An operator-revoked leaf cannot be cleared (#8255): an old revoked leaf of an id that also holds a
+newer live leaf blocks renewal and token re-enrolment of that id until it expires.

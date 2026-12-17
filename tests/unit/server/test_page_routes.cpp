@@ -2,11 +2,13 @@
 /// HTTP-level coverage for the page-shell/static-asset route module (#2542)
 /// — driven in-process through TestRouteSink (no httplib acceptor, #438),
 /// mirroring test_plugin_config_routes.cpp's Harness shape. None of these
-/// 32 routes touches Postgres (no store), so every case here runs without
+/// 36 routes touches Postgres (no store), so every case here runs without
 /// YUZU_TEST_POSTGRES_DSN.
 
 #include "page_routes.hpp"
+#include "echo_timeline_page_ui.hpp"
 #include "test_route_sink.hpp"
+#include "web_utils.hpp"
 
 #include "agent_registry.hpp"
 #include "event_bus.hpp"
@@ -42,6 +44,7 @@ struct Harness {
 
     std::atomic<bool> viz_disabled{false};
     const yuzu::server::detail::AgentRegistry* registry{nullptr};
+    bool echo_timeline_ui{kEchoTimelineUi};
 
     yuzu::server::test::TestRouteSink sink;
 
@@ -74,13 +77,14 @@ struct Harness {
         };
         deps.viz_disabled = &viz_disabled;
         deps.registry = registry;
+        deps.echo_timeline_ui = echo_timeline_ui;
         page::register_page_routes(sink, deps);
     }
 };
 
 } // namespace
 
-// ── Static assets (16) + / (1): no gate, pure constant-serving ───────────
+// ── Static assets + /: no gate, pure constant-serving ───────────
 
 namespace {
 struct AssetExpectation {
@@ -100,6 +104,12 @@ const std::vector<AssetExpectation> kStaticAssets = {
     {"/static/yuzu-viz.js", "application/javascript; charset=utf-8", "no-cache"},
     {"/static/yuzu-viz-host.js", "application/javascript; charset=utf-8", "no-cache"},
     {"/static/yuzu-operate.js", "application/javascript; charset=utf-8", "no-cache"},
+    {"/static/yuzu-dialog.js", "application/javascript; charset=utf-8", "no-cache"},
+    {"/static/yuzu-operate-extras.js", "application/javascript; charset=utf-8", "no-cache"},
+    {"/static/yuzu-estate.js", "application/javascript; charset=utf-8", "no-cache"},
+    {"/static/yuzu-device-data.js", "application/javascript; charset=utf-8", "no-cache"},
+    {"/static/yuzu-system.js", "application/javascript; charset=utf-8", "no-cache"},
+    {"/static/yuzu-developer.js", "application/javascript; charset=utf-8", "no-cache"},
     {"/static/cytoscape.min.js", "application/javascript; charset=utf-8", "max-age=86400"},
     {"/static/fonts/ibm-plex-sans-latin-400-normal.woff2", "font/woff2", "max-age=2592000"},
     {"/static/fonts/ibm-plex-sans-latin-500-normal.woff2", "font/woff2", "max-age=2592000"},
@@ -332,7 +342,7 @@ TEST_CASE("page_routes: /api/help* serves real registry output when perm allows 
     CHECK(palette->get_header_value("Content-Type") == "text/html");
 }
 
-// ── /help, /tar, /result-sets, /instructions, /approvals, /executions ──
+// ── /help, /echo, /result-sets, /instructions, /approvals, /executions, /workflows ──
 
 TEST_CASE("page_routes: /help serves the help page, ungated", "[server][routes][page_routes]") {
     Harness h;
@@ -345,33 +355,49 @@ TEST_CASE("page_routes: /help serves the help page, ungated", "[server][routes][
     CHECK_FALSE(r->body.empty());
 }
 
-TEST_CASE("page_routes: /tar, /result-sets, /instructions, /approvals, /executions deny without auth "
-          "(redirect to /login)",
-          "[server][routes][page_routes]") {
+TEST_CASE("page_routes: /echo, /result-sets, /instructions, /approvals, /executions, /workflows deny "
+          "without auth "
+          "(redirect to the landing page, carrying the screen key)",
+          "[server][routes][page_routes][login]") {
     Harness h;
     h.session_present = false;
     h.wire();
 
-    for (const std::string path : {"/tar", "/result-sets", "/instructions", "/approvals",
-                                   "/executions"}) {
+    // The landing page reads only this validated key — never the path — to say
+    // "Sign in to open <area>." and label the post-sign-in button. A shell
+    // sub-page (Approvals, Executions, Workflows) opens as its parent item.
+    const std::pair<std::string, std::string> expected[] = {
+        {"/echo", "/home?next=echo"},
+        {"/result-sets", "/home?next=result-sets"},
+        {"/instructions", "/home?next=instructions"},
+        {"/approvals", "/home?next=instructions"},
+        {"/executions", "/home?next=instructions"},
+        {"/workflows", "/home?next=instructions"},
+    };
+    for (const auto& [path, location] : expected) {
         INFO("path: " << path);
         auto r = h.sink.Get(path);
         REQUIRE(r);
         CHECK(r->status == 302);
-        CHECK(r->get_header_value("Location") == "/login");
+        CHECK(r->get_header_value("Location") == location);
     }
 }
 
-TEST_CASE("page_routes: /tar, /result-sets, /instructions, /approvals, /executions serve 200 when authed",
+TEST_CASE("page_routes: /echo, /result-sets, /instructions, /approvals, /executions, /workflows serve "
+          "200 when authed",
           "[server][routes][page_routes]") {
     Harness h;
     h.wire();
 
-    auto tar = h.sink.Get("/tar");
-    REQUIRE(tar);
-    CHECK(tar->status == 200);
-    CHECK(tar->get_header_value("Content-Type") == "text/html; charset=utf-8");
-    CHECK_FALSE(tar->body.empty());
+    auto echo = h.sink.Get("/echo");
+    REQUIRE(echo);
+    CHECK(echo->status == 200);
+    CHECK(echo->get_header_value("Content-Type") == "text/html; charset=utf-8");
+    CHECK_FALSE(echo->body.empty());
+    // Title, heading and breadcrumb all read "Echo"; the long form is the subtitle only.
+    CHECK(echo->body.find("<title>Yuzu \xE2\x80\x94 Echo</title>") != std::string::npos);
+    CHECK(echo->body.find("<h1>Echo</h1>") != std::string::npos);
+    CHECK(echo->body.find("Echo activity record:") != std::string::npos);
 
     auto rs = h.sink.Get("/result-sets");
     REQUIRE(rs);
@@ -396,6 +422,12 @@ TEST_CASE("page_routes: /tar, /result-sets, /instructions, /approvals, /executio
     CHECK(executions->status == 200);
     CHECK(executions->get_header_value("Content-Type") == "text/html; charset=utf-8");
     CHECK(executions->body.find("data-page=\"executions\"") != std::string::npos);
+
+    auto workflows = h.sink.Get("/workflows");
+    REQUIRE(workflows);
+    CHECK(workflows->status == 200);
+    CHECK(workflows->get_header_value("Content-Type") == "text/html; charset=utf-8");
+    CHECK(workflows->body.find("data-page=\"workflows\"") != std::string::npos);
 }
 
 // ── /viz/fleet + /viz/host/:id (auth + kill switch) ───────────────────────
@@ -411,12 +443,14 @@ TEST_CASE("page_routes: /viz/fleet and /viz/host/:id deny without auth before th
     auto fleet = h.sink.Get("/viz/fleet");
     REQUIRE(fleet);
     CHECK(fleet->status == 302);
-    CHECK(fleet->get_header_value("Location") == "/login");
+    CHECK(fleet->get_header_value("Location") == "/home?next=fleet");
 
+    // A per-host page is not one of the landing page's screens: no key, and
+    // never the raw path.
     auto host = h.sink.Get("/viz/host/abc123");
     REQUIRE(host);
     CHECK(host->status == 302);
-    CHECK(host->get_header_value("Location") == "/login");
+    CHECK(host->get_header_value("Location") == "/home");
 }
 
 TEST_CASE("page_routes: /viz/fleet and /viz/host/:id answer 503 when the kill switch is set, "
@@ -507,14 +541,22 @@ TEST_CASE("page_routes: /viz/host/:id rejects a malformed agent id with 400",
 
 // ── Registration order / shape ────────────────────────────────────────────
 
-TEST_CASE("page_routes: registers exactly 32 routes, with /viz/fleet reachable independently "
+// Routes that are not a kStaticAssets row: "/", the pages, /viz/*, the help API, the fragments.
+// A new static asset is one kStaticAssets row and leaves this alone, so two PRs that each add
+// an asset no longer collide on a hand-kept total. Add or remove any other route and this moves.
+constexpr std::size_t kNonAssetRoutes = 17;
+
+TEST_CASE("page_routes: route count is assets + pages, with /viz/fleet reachable independently "
           "of /viz/host/:id (the documented registration order — /viz/fleet before the "
           "per-host regex — never lets one swallow the other)",
           "[server][routes][page_routes]") {
     Harness h;
     h.wire();
 
-    CHECK(h.sink.route_count() == 32);
+    INFO("kStaticAssets has " << kStaticAssets.size() << " rows, kNonAssetRoutes is "
+                              << kNonAssetRoutes << "; a route was added or removed without "
+                              << "updating one of them");
+    CHECK(h.sink.route_count() == kStaticAssets.size() + kNonAssetRoutes);
 
     auto fleet = h.sink.Get("/viz/fleet");
     REQUIRE(fleet);
@@ -526,4 +568,90 @@ TEST_CASE("page_routes: registers exactly 32 routes, with /viz/fleet reachable i
     REQUIRE(host);
     CHECK(host->status == 200);
     CHECK(host->body.find("somehost1") != std::string::npos);
+}
+
+// ── Echo timeline page (hidden behind kEchoTimelineUi) ───────────────────────
+
+namespace yuzu::server {
+extern const std::string kYuzuEchoTimelineJs;
+}
+
+TEST_CASE("page_routes: the Echo timeline page ships hidden; its routes do not exist by default",
+          "[server][routes][page_routes][echo][timeline]") {
+    CHECK_FALSE(kEchoTimelineUi);
+    Harness h;
+    h.wire();
+    // Unregistered, not disabled: nothing matches, so there is no 404 page to tell them apart.
+    CHECK(h.sink.Get("/echo/timeline?id=x") == nullptr);
+    CHECK(h.sink.Get("/echo/timeline") == nullptr);
+    CHECK(h.sink.Get("/static/yuzu-echo-timeline.js") == nullptr);
+    CHECK(h.sink.route_count() == kStaticAssets.size() + kNonAssetRoutes);
+}
+
+TEST_CASE("page_routes: with the flag on the timeline page and its script are registered",
+          "[server][routes][page_routes][echo][timeline]") {
+    Harness h;
+    h.echo_timeline_ui = true;
+    h.wire();
+    CHECK(h.sink.route_count() == kStaticAssets.size() + kNonAssetRoutes + 2);
+    // /echo is unaffected.
+    auto echo = h.sink.Get("/echo");
+    REQUIRE(echo);
+    CHECK(echo->status == 200);
+}
+
+TEST_CASE("page_routes: the timeline page needs a session and an id",
+          "[server][routes][page_routes][echo][timeline]") {
+    Harness h;
+    h.echo_timeline_ui = true;
+    h.session_present = false;
+    h.wire();
+    auto anon = h.sink.Get("/echo/timeline?id=x");
+    REQUIRE(anon);
+    CHECK(anon->status == 302);
+    // /echo/timeline is not in the nav: the redirect names its family screen, so the landing page
+    // says "Sign in to open Echo".
+    CHECK(anon->get_header_value("Location") == "/home?next=echo");
+
+    Harness a;
+    a.echo_timeline_ui = true;
+    a.wire();
+    for (const char* path : {"/echo/timeline", "/echo/timeline?id="}) {
+        INFO(path);
+        auto r = a.sink.Get(path);
+        REQUIRE(r);
+        CHECK(r->status == 400);
+        CHECK(r->body == "missing id");
+        CHECK(r->get_header_value("Cache-Control").find("no-cache") != std::string::npos);
+    }
+}
+
+TEST_CASE("page_routes: the timeline page renders the id only in its encoded form, uncached",
+          "[server][routes][page_routes][echo][timeline]") {
+    Harness h;
+    h.echo_timeline_ui = true;
+    h.wire();
+    // The sink parses the query itself; "%22" and friends reach the handler already decoded.
+    auto r = h.sink.Get("/echo/timeline?id=a%22b%3Cc%3E&at=1792486800");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->get_header_value("Cache-Control").find("no-cache") != std::string::npos);
+    CHECK(r->get_header_value("Content-Type").starts_with("text/html"));
+    const std::string enc = url_query_value("a\"b<c>");
+    CHECK(r->body.find("run?id=" + enc + "&at=1792486800") != std::string::npos);
+    CHECK(r->body.find("a\"b") == std::string::npos);
+    CHECK(r->body.find("<c>") == std::string::npos);
+}
+
+TEST_CASE("page_routes: the timeline script is served as javascript and never cached",
+          "[server][routes][page_routes][echo][timeline]") {
+    Harness h;
+    h.echo_timeline_ui = true;
+    h.wire();
+    auto r = h.sink.Get("/static/yuzu-echo-timeline.js");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->get_header_value("Content-Type") == "application/javascript; charset=utf-8");
+    CHECK(r->get_header_value("Cache-Control").find("no-cache") != std::string::npos);
+    CHECK(r->body == yuzu::server::kYuzuEchoTimelineJs);
 }

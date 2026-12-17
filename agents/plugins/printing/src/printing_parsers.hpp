@@ -11,7 +11,7 @@
 // document name reaches the operator's screen), so it carries the same
 // posture as any other instruction-result field: retained only as part of
 // the server's ordinary instruction-result history, never forwarded to
-// daily-sync, TAR, or DEX. Retaining COMPLETED job history beyond a single
+// daily-sync, Echo, or DEX. Retaining COMPLETED job history beyond a single
 // `jobs` call is explicitly deferred (D4) — this plugin has no history
 // store of its own.
 #pragma once
@@ -325,6 +325,17 @@ inline constexpr uint32_t kJobStatusRestart = 0x00000800;
                         yuzu::util::safe_output_field(r.make_model), yuzu::util::safe_output_field(r.uri),
                         r.queued_jobs);
 }
+
+/// The row a printer read answers when the enumeration itself failed or timed out: never zero rows with
+/// an OK status. Every row of `printers` and `printer_connections` starts with the key `printer`.
+[[nodiscard]] inline std::string format_printer_unavailable_row(std::string_view token) {
+    return std::format("printer|unavailable|{}", yuzu::util::safe_output_field(token));
+}
+
+/// The row `printer_connections` answers on macOS and Linux, where a CUPS queue is a property of the
+/// system and is listed by `printers`.
+inline constexpr std::string_view kPrinterConnectionsUnsupportedRow =
+    "printer|unsupported|windows_only";
 
 [[nodiscard]] inline std::string format_job_row(const JobRow& r) {
     return std::format("job|{}|{}|{}|{}|{}|{}|{}", yuzu::util::safe_output_field(r.printer), r.job_id,

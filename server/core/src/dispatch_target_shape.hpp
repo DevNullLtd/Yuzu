@@ -6,6 +6,9 @@
 #include <string_view>
 
 #include <nlohmann/json.hpp>
+#include <yuzu/metrics.hpp>
+
+#include "command_capability.hpp" // parameter_key_well_formed (sg10 / UP-1)
 
 /// @file dispatch_target_shape.hpp
 /// The ONE home for the rule that decides whether a caller named a device
@@ -59,7 +62,7 @@
 /// CLOSED (this range): the Dashboard form routes DO distinguish an omitted
 /// `scope` from a supplied-but-empty `scope=` and refuse the latter —
 /// `form_value_supplied()` (`web_utils.hpp`) for the urlencoded body,
-/// `req.has_param("scope")` for the TAR sibling. `extract_form_value` alone
+/// `req.has_param("scope")` for the Echo sibling. `extract_form_value` alone
 /// cannot tell them apart, which is the form-encoded twin of the
 /// `extract_json_string_array` erasure this header names as the defect.
 /// They still pass `broadcast_on_none=true` for a different and narrower
@@ -81,6 +84,11 @@ namespace yuzu::server {
 /// reaches NOBODY and still answers 200, which is silent. A literal repeated
 /// across five files is how that lands in production unnoticed.
 inline constexpr std::string_view kBroadcastScope{"__all__"};
+
+/// The prefix that selects a management group in a scope string (`group:<id>`). Named for the
+/// same reason as `kBroadcastScope`: `classify_dispatch_arm` and every resolver that strips
+/// the prefix must agree on it.
+inline constexpr std::string_view kGroupScopePrefix{"group:"};
 
 /// One violated bound. Neither field is ever caller-derived.
 struct BoundViolation {
@@ -269,7 +277,7 @@ inline constexpr std::string_view kReasonParseErrorExcluded{"parse_error_exclude
 /// no longer runs inline on a raw `httplib::Server` inside `Server::start()`,
 /// so the in-process `TestRouteSink` harness can reach it directly. Earlier
 /// revisions of this comment cited #1786 for the prior gap, which was a
-/// different issue entirely — the TAR retention-paused dashboard fragments in
+/// different issue entirely — the Echo retention-paused dashboard fragments in
 /// `dashboard_routes.cpp`, closed by #2534 without touching `/api/command`.
 /// That citation was inherited from a review summary and repeated without
 /// reading the issue.
@@ -341,7 +349,7 @@ enum class DispatchArm {
 /// decision with fleet-wide blast radius is unit-testable.
 ///
 /// It was not testable before: the closures live inside `Server::start()`,
-/// which no harness can reach (#2557 — NOT #1786, which covers the TAR
+/// which no harness can reach (#2557 — NOT #1786, which covers the Echo
 /// dashboard fragments and was closed by #2534), and the route tests assert against STUB
 /// dispatch closures — so reverting the real sink's default broke nothing.
 /// Governance's words: "the highest-blast-radius line in the PR is unverified".
@@ -355,7 +363,7 @@ enum class DispatchArm {
 [[nodiscard]] inline DispatchArm classify_dispatch_arm(bool has_agent_ids,
                                                        std::string_view scope_expr) {
     const bool real_scope = !scope_expr.empty() && scope_expr != kBroadcastScope;
-    if (real_scope && scope_expr.starts_with("group:"))
+    if (real_scope && scope_expr.starts_with(kGroupScopePrefix))
         return DispatchArm::Group;
     if (real_scope)
         return DispatchArm::Scope;
@@ -386,6 +394,46 @@ enum class DispatchArm {
     case DispatchArm::None: return "none";
     }
     return "none";
+}
+
+/// The reason token every `param_key_invalid` refusal uses, spelled once.
+inline constexpr std::string_view kReasonParamKeyInvalid = "param_key_invalid";
+
+/// The ONE ingress check for a request's parameter object (sg10 / UP-1): a key with a control byte,
+/// NUL or invalid UTF-8, or a string value with a NUL, is `param_key_invalid`. Called by REST
+/// `/api/command`, `/api/v1/commands`, `/api/instructions/{id}/execute` (legacy and v1), bundle step
+/// validation, schedule create (via `validate_and_canonicalize_schedule_params`), policy-fragment
+/// create, and MCP `execute_instruction` / `execute_instruction_definition`. Each of those answers
+/// 400 (MCP `-32602`) with an audit row and `count_param_key_invalid` on its route label. Any other
+/// path that reaches a dispatch with such a key is refused at the dispatch chokepoint (a Forbidden
+/// denial), and the agent refuses a NUL parameter on its own (`command_params_have_nul`).
+/// Extend this, never copy the loop. A non-object `params` is the caller's own shape check, not
+/// judged here.
+[[nodiscard]] inline std::optional<BoundViolation> check_params_key_shape(const nlohmann::json& params) {
+    if (!params.is_object())
+        return std::nullopt;
+    for (const auto& [k, v] : params.items()) {
+        if (!parameter_key_well_formed(k) ||
+            (v.is_string() && v.get_ref<const std::string&>().find('\0') != std::string::npos))
+            return BoundViolation{kReasonParamKeyInvalid.data(),
+                                  "a params key holds a control byte or invalid UTF-8, or a value "
+                                  "holds a NUL byte"};
+    }
+    return std::nullopt;
+}
+
+/// The one counter bump every `param_key_invalid` refusal uses
+/// (`yuzu_server_dispatch_target_rejected_total{route,reason}`).
+inline void count_param_key_invalid(yuzu::MetricsRegistry* metrics, std::string_view route) noexcept {
+    if (metrics == nullptr)
+        return;
+    try {
+        metrics
+            ->counter("yuzu_server_dispatch_target_rejected_total",
+                      {{"route", std::string(route)}, {"reason", std::string(kReasonParamKeyInvalid)}})
+            .increment();
+    } catch (...) { // NOLINT(bugprone-empty-catch): a counter fault never changes a correct refusal
+    }
 }
 
 /// Did the caller name a target at all?

@@ -12,7 +12,7 @@ related: >-
   statement of that relationship). The CVE-matching engine that consumes this ADR's output
   is ADR-0023 (vuln correlation engine), `status: accepted` (merged via PR #1914).
   0018/0019 (server-authoritative vulnerability matching / tri-state findings — downstream
-  consumer, language-ecosystem regime). 0024-software-licensing-entitlements (PR 1920, open —
+  consumer, language-ecosystem regime). 3018-software-licensing-entitlements (PR 1920, open —
   downstream consumer for license/entitlement matching). docs/roadmap.md Issue 18.5 ("SBOM
   Ingest" — companion, import-side of the same capability) and Issue 18.7 (this capability,
   generation-side; added to `docs/roadmap.md` Phase 18, status: Proposed, 2026-07-08).
@@ -28,7 +28,7 @@ related: >-
   narrow cross-user file-read grant were considered and rejected against that model). The
   filesystem plugin (agents/plugins/filesystem/ — the better precedent for this plugin's internal
   bounded-synchronous-walk conventions than installed_apps, per Decision 2; corrected from an
-  earlier, false citation to tar's ProcStreamCollector during a fix pass, 2026-07-08 — this
+  earlier, false citation to echo's ProcStreamCollector during a fix pass, 2026-07-08 — this
   frontmatter line was the one place that fix pass missed, caught during governance re-review of
   the fix itself).
   docs/postgres-store-playbook.md and docs/postgres-migration-ladder.md (cited in Decision 8 for
@@ -43,6 +43,13 @@ supersedes: >-
 ---
 
 # 0028 — Agent-Side Component Inventory Collection (Bundled & Filesystem-Resident Dependencies)
+
+> **Update (2026-11-14, against dev @ 2c49b4ea0): Partial.** The banner below is stale. The wire
+> contract and server ingest exist: the v3 `component_inventory` facet and `SwComponent` record
+> (`agents/core/src/installed_software_v3.hpp`), `kComponentInventoryFacet` in
+> `server/core/src/inventory_blob_v3.hpp`, and ingestion in `inventory_ingestion.cpp`. No agent
+> producer exists yet ("No plugin produces component rows yet", `installed_software_v3.hpp`), so
+> no endpoint reports components.
 
 > **Implementation status (2026-09-07 ADR reconciliation):** Accepted — deferred, not started. Zero `sync_source_component*` files in `agents/core/src`. Deferred, not started; agent-side mechanism — stays core under ADR-1005, not use-case-engine scope (#4099).
 
@@ -82,7 +89,7 @@ artifact a future feature could project this data into or out of (Decision 6).
 This was originally scoped as one piece of a larger monolithic CVE-matching ADR (0025, retired —
 see `supersedes`). It is split out into its own ADR because:
 
-1. **It has consumers beyond CVE matching.** License/entitlement tracking (the open ADR-0024
+1. **It has consumers beyond CVE matching.** License/entitlement tracking (the open ADR-3018
    Software Licensing & Entitlements proposal, PR #1920) needs exactly this per-component data;
    supply-chain/attack-surface visibility is a distinct, independently valuable use.
 2. **It is *mechanism*, not *interpretation*, under ADR-1005's own test**
@@ -318,7 +325,7 @@ on Linux; the intended `NT SERVICE\YuzuAgent` on Windows, though currently Local
 a tracked bug, #1442) specifically so a compromised agent or plugin has a small, auditable blast
 radius; macOS currently runs as root, which `docs/agent-privilege-model.md` itself flags as a state
 the team wants to close, not a foundation to build on (that doc cites #1455 for this; verified during
-adversarial review, 2026-07-08, that #1455's own scope is actually the macOS TAR Endpoint-Security
+adversarial review, 2026-07-08, that #1455's own scope is actually the macOS Echo Endpoint-Security
 entitlement/notarization pipeline, not de-rooting the agent — the substantive claim here, that macOS
 runs as root today and shouldn't be built on, holds regardless; `agent-privilege-model.md` is the
 citation to correct, not this ADR's reliance on it). Reaching another logged-in user's home directory
@@ -427,22 +434,22 @@ does the actual filesystem walking, binary parsing, and Electron/buildinfo detec
 
 **Internal-conventions precedent: model this plugin's bounded-walk safety on `filesystem`, not on
 `installed_apps` (corrected following Gate 3 plugin-architecture review, 2026-07-07; the citation
-itself corrected following adversarial review, 2026-07-08, which found the original `tar`
+itself corrected following adversarial review, 2026-07-08, which found the original `echo`
 citation below doesn't actually solve the problem it was cited for).** `installed_apps` is the
 right precedent for the agent-core/plugin *boundary* shape above (thin sync-source glue calling
 into a plugin action), but the wrong precedent for this plugin's *internal* conventions —
 `installed_apps` is a simple buffer-and-return collector, while this plugin's actual engineering
 risk is a `write_output` call that is synchronous with no progress/cancellation hook, so a
-multi-thousand-file walk needs to fit inside whatever command-timeout budget applies. **`tar`'s
-`ProcStreamCollector` (`docs/tar-module-loads.md`) does not solve this**, and is not the right
-precedent for it: checked directly against `tar_proc_stream.hpp`, it is a persistent, event-driven
+multi-thousand-file walk needs to fit inside whatever command-timeout budget applies. **`echo`'s
+`ProcStreamCollector` (`docs/echo-module-loads.md`) does not solve this**, and is not the right
+precedent for it: checked directly against `echo_proc_stream.hpp`, it is a persistent, event-driven
 collector that runs continuously and is drained on a tick, never invoked synchronously inside one
 command dispatch — the synchronous-timeout-budget problem this plugin actually faces doesn't arise
 for it by construction. The right precedent is `filesystem_plugin.cpp`
 (`agents/plugins/filesystem/src/`), which already does exactly this: a bounded, synchronous
 recursive walk returning through `write_output` within depth/size/time budgets (see the
 bound-checking-primitives reuse discussion above) — the shape this plugin's own walk needs, not
-`tar`'s streaming model. Separately, `sync_source_installed_software.cpp`'s existing behavior of
+`echo`'s streaming model. Separately, `sync_source_installed_software.cpp`'s existing behavior of
 dropping the **entire cycle** on capture-cap truncation (line ~306 in that file) is a materially
 bigger risk here given this tier's higher cardinality and heterogeneity — a truncated
 component-inventory cycle should not silently look like a small, complete one (see Decision 4's
@@ -1001,7 +1008,7 @@ of this schema — not designed here, and not the at-rest format.
 - **CycloneDX and SPDX serve different downstream consumers Yuzu already has.** CycloneDX is the
   security/VEX-oriented standard (matches this CVE-matching workstream); SPDX 3.0's
   Security/Licensing profiles are the license-compliance-oriented standard (matches the open
-  ADR-0024 SLE proposal). A future export feature likely wants to support **both**, for different
+  ADR-3018 SLE proposal). A future export feature likely wants to support **both**, for different
   audiences — this is a reason to keep the internal schema format-neutral, not a reason to pick one
   external format to store in.
 
@@ -1016,7 +1023,7 @@ above); it remains unnumbered future work.
 **The component inventory itself is current-state-only, replace-on-change — no row-level history
 kept centrally.** This follows the same precedent every other daily-sync store already
 established: ADR-0016 explicitly rejected full version history for `installed_software` in central
-Postgres ("history is TAR's edge concern," per ADR-0004's current-state-central /
+Postgres ("history is Echo's edge concern," per ADR-0004's current-state-central /
 history-on-edge boundary).
 
 **Correcting an inaccurate precedent claim (found during adversarial review, 2026-07-08): no
@@ -1175,8 +1182,8 @@ requirement on the inventory itself.
 
 **If genuine component-level historical/change-tracking is ever wanted** (a forensic "was this
 component present two weeks ago" question, distinct from vulnerability history) — that remains a
-TAR concern by the same boundary ADR-0016 already drew, plausibly a future `$ComponentInventory`
-TAR source analogous to the existing `$Software` source, not a reason to add history to this ADR's
+Echo concern by the same boundary ADR-0016 already drew, plausibly a future `$ComponentInventory`
+Echo source analogous to the existing `$Software` source, not a reason to add history to this ADR's
 central store.
 
 **Named limitation, not a defect: `first_seen`/`last_seen` alone cannot support a "we knew about
@@ -1286,7 +1293,7 @@ principle, and shared-schema intent. It explicitly **does not** fully specify:
 non-CVE consumers actually materializing (per architect review, cross-referencing ADR-1005's own
 "a store whose sole consumer is an interpretation layer moves out with that layer" principle).**
 This ADR argues the store stays core-side because it names consumers beyond CVE matching (licensing/
-ADR-0024, supply-chain visibility, Context point 1). If those consumers never materialize and
+ADR-3018, supply-chain visibility, Context point 1). If those consumers never materialize and
 CVE-matching ends up the only real reader, the store's core placement is contingent on that fact,
 not permanently settled by this ADR — worth re-checking if and when ADR-1005 is accepted.
 
@@ -1365,7 +1372,7 @@ retirement PR itself.
   on-demand path alongside the passive schedule, not as a replacement for it.
 - **Build this as a private implementation detail of the CVE-matching engine, no shared schema, no
   roadmap linkage.** Rejected — throws away reusable value already anticipated by ADR-0018 and
-  needed by the open ADR-0024 SLE proposal.
+  needed by the open ADR-3018 SLE proposal.
 - **Wait for roadmap Issue 18.5 (import) and skip first-party generation.** Rejected as
   insufficient on its own — many endpoints have no CI-produced SBOM to import; generation is
   needed for those, and the two are complementary, not substitutes.
@@ -1405,11 +1412,11 @@ retirement PR itself.
 | 0016 (agent daily-sync framework) | Mechanism reused (SyncSource/scheduler/hash-skip); a new, separately-governed source (Decision 3) — independent budget/store even though its floor cadence is daily too, plus an event-linked trigger keyed to `installed_software`'s own change detection. **Open dependency (Decision 1):** `installed_apps`/`sync_source_installed_software` needs a small addition (capture `InstallLocation`/`.app` bundle path) to anchor this ADR's walk roots — must land before or alongside implementation (recommended: a dated ADR-0016 amendment section, matching the `device_ci`/blob-v2 precedent), not after. **Update (2026-09-21): PARTIALLY landed — the binding condition stays OPEN.** The operator `list` action now carries `install_location` + `bundle_id` (definition `crossplatform.software.inventory` 1.1.0); the `sync_source_installed_software`/blob-v3 addition Decision 1 names remains open and is deliberately NOT folded in, so a `component_inventory` PR that anchors on the daily-sync blob must either land that amendment first or amend Decision 1 to bless an in-process consumer of `list`. The columns are display-grade, not walk roots: `safe_output_field` is lossy (`\`→`/`, which on POSIX can synthesise `..` from a filename that contains `\`), REG_EXPAND_SZ is unexpanded, a macOS value can be `/Users/<account>/...` (a per-user root Decision 1 forbids), and the value is as reported by system_profiler/the registry — untrusted and non-canonical, and under a user's home controlled by that user (the text parser cannot exclude a line-injected record; tracked). The walker must canonicalise and validate every path before use. See the binding condition at :1458. |
 | 0029 (CVE source catalog & ingestion) | **Sibling, not a dependency in either direction** (corrected during governance review, 2026-07-07 — an earlier draft of 0029 incorrectly claimed this ADR as its consumer). Neither document depends on the other; the actual consumer of both is ADR-0023's matching engine, routed by regime. |
 | `vuln_scan` plugin (existing, not an ADR) | Considered and rejected as the host for this capability (Decision 2) — carries legacy pre-ADR-0018 code pending an unscheduled retirement; a new `component_inventory` plugin is built instead. **The name survives, the plugin doesn't:** the `security.vuln_scan.scan` instruction definition is kept and re-pointed at `component_inventory`'s action, so the operator-facing command an owner already associates with this capability keeps working through the plugin's retirement (Decision 2). |
-| `filesystem` plugin (existing, not an ADR) | The better precedent for this plugin's *internal* bounded-synchronous-walk conventions (Decision 2, citation corrected following adversarial review, 2026-07-08) — `installed_apps` is the right precedent for the agent-core/plugin boundary shape only; `tar`'s `ProcStreamCollector` was incorrectly cited here in an earlier draft, but it is a persistent async collector, never invoked synchronously inside one command dispatch, so it doesn't address the command-timeout-budget/partial-result problem this plugin's walk actually faces. `filesystem_plugin.cpp`'s own bounded, synchronous walk is the real precedent for that. |
+| `filesystem` plugin (existing, not an ADR) | The better precedent for this plugin's *internal* bounded-synchronous-walk conventions (Decision 2, citation corrected following adversarial review, 2026-07-08) — `installed_apps` is the right precedent for the agent-core/plugin boundary shape only; `echo`'s `ProcStreamCollector` was incorrectly cited here in an earlier draft, but it is a persistent async collector, never invoked synchronously inside one command dispatch, so it doesn't address the command-timeout-budget/partial-result problem this plugin's walk actually faces. `filesystem_plugin.cpp`'s own bounded, synchronous walk is the real precedent for that. |
 | 0018 / 0019 (server-authoritative matching / tri-state findings) | Downstream consumer — this ADR's output feeds the language-ecosystem regime of CVE matching. |
 | ADR-0023 (vuln correlation engine, PR #1914, merged 2026-07-07, `status: accepted`) | Downstream consumer of this ADR's schema; that document does not re-specify collection, it assumes this ADR's output as an input. **Open interface contract (Decision 2):** that document still needs an on-demand re-match trigger, keyed off the `component_inventory` action's completion for an agent/scope (not off the `vuln_scan.scan` instruction name specifically) to complete the ad-hoc "refresh a subset, see current vulnerabilities" workflow this ADR's collection half already supports. |
 | 1005 (headless platform / use-case engines, PR #1918/#1926 — merged the proposal text to `dev`; the ADR itself is `status: proposed`, not yet accepted) | This capability is *mechanism* under its Decision-2 test — unaffected by that ADR's outcome. |
-| 0024 (SLE, PR #1920, open) | Downstream consumer — license/entitlement matching needs the same per-endpoint component data. |
+| 3018 (SLE, PR #1920, open) | Downstream consumer — license/entitlement matching needs the same per-endpoint component data. |
 | roadmap Issue 18.1 (Vulnerability Lifecycle) | Named future home (Decision 7) for the *findings*-side history (open→remediated→re-opened, SLA tracking) this ADR deliberately excludes from the component inventory itself. |
 | roadmap Issue 18.5 (SBOM Ingest) | Companion, not duplicate — import-side of the same capability; shares one internal schema across generate/ingest/export (Decisions 5–6). |
 | roadmap Issue 18.7 (`docs/roadmap.md` Phase 18, status: Proposed — entry added following adversarial review, 2026-07-08) | Tracks this ADR's deferred *collection/implementation* items only (Decision 8). Does **not** cover the export/import projection feature — Decision 6 explicitly keeps that as unnumbered future work, not part of Issue 18.7's scope. |
@@ -1485,3 +1492,374 @@ on its own terms.
 
 Route via the normal review / `/governance` path. Record the accepting reviewer(s) + date here on
 acceptance.
+
+## Update (2026-11-14) — first slice shipped: Java archives on Linux and macOS, machine roots only
+
+**What shipped.** A `component_inventory` plugin with one action, `scan` (no parameters), and the
+definition `crossplatform.components.scan`. Kind: `java` — archives ending `.jar`, `.war` or `.ear`,
+plus the libraries nested one level inside them (`BOOT-INF/lib/`, `WEB-INF/lib/`, `lib/`), listed from
+the archive's central directory alone. OSes: Linux and macOS. Roots, machine-wide only, per Decision 1
+(the root list holds no per-user location), walked in this order because one entry budget is shared by
+all roots: Linux `/usr/lib/jvm`, `/usr/share/java`, `/usr/share/maven`, `/usr/local/lib`,
+`/usr/local/share`, `/opt`; macOS `/Library/Java`, `/usr/local`, `/opt/homebrew`, `/Applications`.
+Only the residual generic walk of Decision 1 shipped: the dpkg/rpm file-list anchoring and the
+`InstallLocation` anchoring it describes did not. No link is followed at any path component, and a root on a network mount is dropped.
+This slice follows no link at all, which supersedes Decision 1's "ordinary in-root version symlinks are
+followed and resolved normally" for now: a link inside a tree is not entered and a link to an archive is
+not listed, and the answer says so (`link_skipped`, below) instead of skipping it silently. Following
+in-root links, scoped to escapes of the anchored root as Decision 1 describes, is a later change. The
+action runs on demand; the daily sync does not carry it yet.
+
+The version is the file name's, with pre-release and build qualifiers kept in it
+(`my-app-1.0.0-rc1.jar` reads `1.0.0-rc1`); other trailing words are classifiers. The archive is asked
+when the name gives no version or is ambiguous (a word follows the version that is not a known
+qualifier, such as a classifier, or the name holds more than one version-like part), and its value replaces the name's split only when the
+file name carries it (`<name>-<version>`, or `<name>_<version>` for a `Bundle-Version`). A `pom` version
+is read from the archive's only `pom.properties`, or, when it holds several, from the one whose artifact
+segment equals the archive's name (never by directory order). Known limits: an archive that has no pom
+of its own but bundles exactly one dependency's reads that dependency's version when its name has no
+version, and a renamed archive (`app.jar`) has no pom named for it, so a name match would leave it
+without a version; the sole pom is trusted for that reason, and the row says `pom`. A nested row, and an
+archive with no pom or manifest, take the file name's word, and a qualifier word the parser does not
+know reads as a classifier (nested `guava-31.1-jre.jar` reads `31.1`).
+
+**Bounds as built.** 2,000,000 directory entries and 43 seconds of walking per slice of a scan (one deadline
+covering the walk, the archive reads and the parsing, checked before every listing and before each candidate
+file is opened; a file already open is read to its per-file caps, and `sweep` and `native` also check before
+each read, so one blocked read is not interrupted), 32 directory levels, 50,000 names a page of a directory
+listing, 3,000 rows per application folder, 20,000 rows per scan. Per archive: a 16 MiB central directory, 1,024-byte entry
+names, and the `pom.properties` and `MANIFEST.MF` entries read only up to 64 KiB compressed and 64 KiB
+inflated. ZIP64 archives are not enumerated.
+
+**Completeness rule as built (Decision 4).** The answer is `supported` (typed result OK/FULL) only when
+no bound was reached and every directory and archive it opened was read in full. It is `constrained`
+(CONSTRAINED/PARTIAL), with the first cause as an `<os>:component_inventory:<cause>` token, for: `budget_entries`, `budget_time`, `section_rows`,
+`anchor_rows`, `depth`, `dir_unreadable`, `dir_truncated`, `archive_unenumerated` (an archive that could
+not be opened, read or parsed, ZIP64 included), `archive_changed` (an archive that changed while it was
+read) and `mount_table_unreadable` (nothing is walked, because a network mount could not be told from a
+local one). The rows already read are returned at both levels, but when time runs out archives not yet
+read give no rows, and a walk that used the whole budget returns none (reading candidates after the
+deadline would break the one-deadline bound). Reported but not blocking
+(informational tokens on a `supported` row): `root_link_skipped` (a root dropped for a link),
+`link_skipped` (a link met inside a tree, not entered and not listed), `network_fs_skipped` and
+`version_unreadable` (a row whose version no source gives is listed with `version_source` `unreadable`).
+A missing root is skipped silently (on Linux and macOS; see *Correction, 2026-11-26* under the Windows update). A `constrained` answer names its cause alone; the informational
+tokens ride a `supported` row only.
+
+**Fuzz harness.** `tests/fuzz/fuzz_component_zip.cpp` drives the ZIP central-directory reader
+(`zip_directory.hpp`: the end-record search, the directory walk and the local-header offset) with
+arbitrary bytes. It is registered in `tests/fuzz/meson.build` and `.clusterfuzzlite/build.sh` and runs
+in ClusterFuzzLite on pull requests (`cflite-pr.yml`) and in the batch run (`cflite-batch.yml`), both
+path-filtered to `zip_directory*`. The Java file-name, manifest and `pom.properties` parsers and the
+capped inflate are covered by unit tests only, not by a fuzz target.
+
+**Still open.**
+- The Windows leg (answered `windows:planned` when this slice shipped; it shipped with the 2026-11-21
+  update below). It also brings the name-based exclusion of OS-owned trees (`\WindowsApps`,
+  `\Windows Kits`, `\WinSxS`, `\Windows`, `\System32`, `\SysWOW64`; the 2026-11-21 update records
+  which of these the Windows leg excludes). The Linux and macOS roots above hold no OS-owned tree, so
+  this slice excludes no directory by name.
+- The hard per-cycle time bound (the sync assembler's bounded wait) arrives with the daily-report
+  section. Until then the 45 second budget is checked between directories and between archives, so one
+  blocked read inside a listing or a file read is not interrupted.
+- Python and Node kinds; the daily-report section and the amendment to Decision 3 that goes with it;
+  the permanent customer opt-out (Decision 2 and Decision 8; the per-plugin kill switch
+  `component_inventory/scan` exists today, #7737 tracks the rest); and the
+  `component_inventory.future_dated_rejected` audit event, which belongs to the store that does not
+  exist yet.
+
+## Update (2026-11-17) — second action: native libraries on Linux and macOS, switched off by default
+
+**What shipped.** A second action on the `component_inventory` plugin, `native` (no parameters),
+definition `crossplatform.components.native`, plugin version 1.1.0. Kind: `native`: shared libraries
+(ELF `.so` and `.so.<version>` on Linux, Mach-O `.dylib` on macOS), one row per library, 5,000 rows at
+most. The walk, the one deadline, the one open per file and the completeness rule are `scan`'s; the
+row is `comp|native|name|version|version_source|path|size|mtime|anchor_app`, and the status row names
+`native`. Windows answered `windows:planned` at this point: the plugin had no Windows filesystem leg,
+and a Windows walk (reparse-point safe, network-drive aware) was its own change (the 2026-11-21 update).
+
+**Roots and exclusions (Decision 1, Decision 4).** Linux `/opt` and `/usr/local/lib`; macOS
+`/Applications`, `/usr/local` and `/opt/homebrew`. The package-owned and OS trees are excluded: on
+Linux by not being roots at all (`/usr/lib` and its siblings are never walked), on macOS by name
+(`/usr/local/Cellar` and `/opt/homebrew/Cellar`, which held most of the native libraries a measured
+host listed). An excluded directory is counted and reported on a `supported` status row by the
+informational token `package_tree_skipped`: never a silent skip. This is the answer to the open
+question of whether package-owned trees are excluded: yes.
+
+**Readers.** The ELF SONAME and the Mach-O `LC_ID_DYLIB` are read by the shared, bounded, fuzz-tested
+readers `read_elf` and `read_macho` (`agents/shared/binary_header_elf.hpp`, `binary_header_macho.hpp`,
+over `binary_header_reader.hpp`), not by parsers of the plugin's own (they landed in PR #8284). The plugin keeps a thin adapter
+(`component_native_parsers.hpp`) that turns a file's read function into the shared source and maps the
+result to three outcomes: `not_this_format` is not a library (no row); `io`, `truncated`, `malformed`
+and `limit_exceeded` are unreadable (a row from the file name, `version_source` `unreadable`, an
+item-level gap; the scan stays complete). An ELF is a library only when its type is `ET_DYN`; a Mach-O
+file only through the first slice that has no error and is an `MH_DYLIB`, and a slice that could not be
+read is never an answer (narrowed by *Correction, 2026-11-26* below). The consumer obligations of the shared readers are met here: the file's
+`unchanged()` is checked after every parse (`archive_changed`), each read is wrapped in the scan
+deadline, one `catch(...)` per file read keeps every exception inside the plugin, and every string
+taken from a reader passes the name sanitiser before it reaches a row. A name or version a file
+declares is the file's own claim, with no signature check. The readers carry their own fuzz targets;
+`tests/fuzz/fuzz_component_native.cpp` fuzzes the adapter and the naming rules.
+
+**Default off, at the dispatch gate.** `component_inventory.native` ships switched off through an
+action-level kill-switch row that the server seeds at boot (`seed_action_kill_switch_default_off`,
+`ON CONFLICT DO NOTHING`, a failed seed refuses to start). The decision layers compose, so
+`component_inventory.scan` stays on; an operator enables `native` with
+`PUT /api/v1/plugin-config/component_inventory/kill-switch` and `action=native`. Its capability row is
+ReadOnly, `Inventory:Read`, gate `None`: the off-switch is the kill-switch row, not a second gate.
+
+**Cost data.** `native` publishes no heartbeat keys: `scan` already uses six of the eight keys a plugin
+may publish. The fleet cost evidence wanted before the action is ever on by default is therefore not
+collected by this plugin yet.
+
+**Still open.** The daily-report section and the permanent customer opt-out (above); extension-less
+macOS framework binaries; a hard per-cycle time bound. (The Windows leg of both actions shipped with
+the 2026-11-21 update below.)
+
+## Update (2026-11-21) — Windows leg for `scan` and `native`
+
+**What shipped.** Both actions now run on Windows; neither answers `windows:planned` any more. The leg
+is a Windows binding of the existing filesystem seam and nothing else: the walk, the limits, the
+archive reads and the answer assembly are the portable code the Linux and macOS legs already use. It
+is declared `supported` on the measured scope (one host, Windows 11 build 26200, an elevated
+administrator session, `docs/samples/windows.txt`) and answers `constrained` when a directory is refused
+or a bound is reached; the descriptor says so.
+
+*Capture, 2026-11-24.* The measured scope was captured on 2026-11-24, after this update was first
+written. `scan` answered `constrained` with `dir_unreadable` at a refused system directory; `native`
+returned exactly 5,000 rows, the row limit.
+
+*Capture, 2026-11-26.* On the same host, elevated, with the `IMAGE_FILE_DLL` filter of the correction
+below: `native` answered 4,992 rows (4,159 with a `pe` version), `constrained` with `dir_unreadable`.
+Of 10,138 `.dll` files under the two trees, 14 were not marked as DLLs and none of them was listed.
+The committed Windows sample is the 2026-11-24 capture and predates the filter.
+
+**Roots (Decision 1).** The 64-bit and 32-bit Program Files directories, named by the shell's
+known-folder lookup and never by an environment variable, on fixed local drives only. A root on a UNC
+path, a mapped network drive, removable or optical media or a RAM drive is dropped and counted in
+`network_fs_skipped`. A drive whose type cannot be told, or a known-folder path that names no walkable
+directory (empty, relative or a bare drive root), is dropped and answers `constrained` with
+`mount_table_unreadable`: no candidate is dropped silently, and a tree that was never read never reads as
+an empty one. A lookup that fails walks nothing and answers the same: a failed read is never an empty
+host. The drive type is asked again before every directory and every file is opened, not only when the
+roots are planned, so a drive that stops being a fixed local disk during a scan is refused from then on.
+Per-user locations are not read. Python and Node components on Windows are a later change.
+
+*Correction, 2026-11-26.* The Windows leg skips no root silently: a root it names but cannot list, or
+one that is a reparse point, answers `constrained` with `dir_unreadable`.
+
+**No reparse point is followed (Decision 4).** Every directory and file below a volume root is opened
+relative to it in one kernel name resolution that refuses a reparse point at any path component
+(`NtCreateFile` with `OBJ_DONT_REPARSE`, in `agents/shared/win_no_reparse_open.hpp`, shared with the
+`runtimes` plugin); the shared leg's one other open is a bare root's own checked handle (a directory,
+not a reparse point), which this plugin never requests. An entry that is itself a reparse point (a junction, a symbolic link, a mount
+point, a cloud placeholder) is counted in `link_skipped` and never opened; a file is read through the
+handle that was opened and checked, never by path again.
+
+**Exclusions (Decision 4).** The `WindowsApps` directory directly under each root, matched by exact
+path without regard to case, is not entered by either action. It is counted and reported on a
+`supported` status row by `package_tree_skipped`, as the macOS Cellar trees are for `native`; this is
+the one name-based exclusion of the Windows leg. `\Windows Kits`, which sits under Program Files
+(x86), is not excluded by this change; `\WinSxS`, `\Windows`, `\System32` and `\SysWOW64` are not
+under either root and need no exclusion.
+
+**`native` on Windows.** A candidate is a file whose leaf ends `.dll`, compared without regard to case
+(`.dll.mui` is not one). The version is the fixed file version of the PE's `VS_VERSIONINFO` resource,
+read by the shared bounded PE reader (`agents/shared/binary_header_pe.hpp`) through the same file view;
+`version_source` is `pe`. A DLL with no version resource, or a fixed version of 0.0.0.0, is a row with
+an empty version and `version_source` `unreadable`; a file named `.dll` without the MZ and PE
+signatures gives no row. The 5,000-row cap and the default-off kill switch are unchanged.
+
+*Correction, 2026-11-26.* A candidate whose COFF header is read and does not set `IMAGE_FILE_DLL`
+gives no row (a renamed executable, or a .NET application entry assembly built without the flag, such as `pwsh.dll`), whatever fails after
+that header; it still counts toward the section caps. One cut short before its COFF header is a
+file-name row with `unreadable`. The same rule holds on the other legs: an ELF `e_type` other than
+`ET_DYN`, or a thin Mach-O `filetype` other than `MH_DYLIB`, gives no row once the whole file header has stated
+it; a universal file still gets a file-name row when an unreadable slice is, or may be, a dylib.
+
+**Known limits.** The open, listing and read calls carry no deadline of their own, so the 43 second
+deadline is checked between calls and a dead fixed volume can park one call, as it can for the
+`runtimes` plugin's read of the same primitive.
+
+## Update (2026-11-26) — one shared walk for all component kinds (`sweep`)
+
+**The ruling.** The owner ruled that the 45 second and 400,000-entry limits hold per collection cycle,
+not per component kind. The on-demand actions keep their own per-call limits, and each kind keeps the
+depth the code already had (Java 32, Python 8, Node and native 32).
+
+**What shipped.** A fifth action, `sweep` (plugin version 1.3.0), with an optional `kinds` parameter
+(`java`, `python`, `node`, `native`; default all four). One call is one cycle. The breadth-first walk
+now takes several kinds at once (`walk_shared`, `component_walk.hpp`; `walk()` is its one-kind form):
+each directory is listed once, each entry counts once, and each kind keeps its roots, candidate test,
+pruned trees, depth and per-folder quota. Each candidate is read as it is found, by the same reader as
+the on-demand action of its kind. The answer is a `sweep` status row, one status row per requested
+kind and the component rows. On Windows `java` and `native` are walked and `python` and `node` answer
+`planned`. The server never dispatches `sweep` and refuses an operator who tries (a system-reserved
+capability row); nothing calls it yet, and the daily-report section is to be its caller.
+`component_inventory.sweep` is a switchable unit of the enablement catalogue although operators cannot
+dispatch it, because ADR-3006 D3 requires work the agent starts by itself to obey the same state as
+work an operator requests (enforcement on the endpoint is not delivered).
+
+**How each bound applies to a cycle.**
+
+| Bound | Per cycle | Kind of limit |
+|---|---|---|
+| 43 seconds of walking in a 45 second slice, one deadline taken before the roots are planned | all kinds | Budget: ends the slice, which carries a cursor (`slice_end`) |
+| 2,000,000 directory entries, one counter | all kinds | Budget, never passed: ends the slice, as time does |
+| 50,000 names a page of one listing | the kinds walking that directory | A larger directory is read page by page; where a leg cannot page it, `dir_truncated` and the walk goes on |
+| Depth from the kind's own root | per kind | `depth`; the other kinds go on |
+| 3,000 rows per application folder | per kind, root and folder | `anchor_rows`; the walk goes on |
+| 20,000 rows (`native` 5,000) | per kind | `section_rows`; the kind closes, the others go on |
+| 20,000 rows and 3 MiB of row text, a sixteenth of each kept for every walked kind | all kinds | `section_rows` for the kind whose row did not fit |
+
+A budget that ends the walk is reported on the `sweep` row whatever each kind recorded first, and on
+every kind that still had work; a kind whose roots were all walked stays complete. A kind keeps an
+earlier walk cause; a walk cause, the budget included, outranks a cause from reading a file. No
+listing, file open or file read starts after the deadline, and a candidate still being read when it
+passes gives no row. Chunked reports (Decision 3) are not built: the row and byte caps bound one
+cycle, and a host past them answers `section_rows`, until the daily-report section amends Decision 3.
+
+The on-demand actions (`scan`, `native`, `python` and `node`) are unchanged.
+
+**Hard stops and what is not measured.** The 45 seconds are a budget checked between calls, not a hard
+stop: one blocked listing or read is not interrupted. The hard per-cycle stop is the caller's bounded
+wait, which arrives with the daily-report section. No figure here is a measurement of `sweep` on a
+host: how long a cycle takes, how many entries it examines and how often each bound is reached are not
+measured.
+
+## Update (2026-11-29) — components ride the installed-software report, on by default, with a fleet-wide opt-out
+
+**Decision 3, as built.** The daily-report section is not a separate sync source. Components ride the
+`installed_software` report as one more section, the `component_inventory` facet, produced from one
+dispatch of `sweep` per collection (ADR-0016, entry of the same date). The facet is the only component
+section; there is no second source key. The 45 second and 400,000-entry limits hold per collection
+cycle, as the 2026-11-26 ruling set. Chunked reports (Decision 3) are not built: the row and byte
+caps bound one cycle. This supersedes Decision 3's chunked reports and its no-conflation and
+keep-prior-state sentences: a section that cannot ship whole is cut and read partial, and the unreached
+rows of a partial kind are deleted.
+
+**Decision 7's `first_seen`, as built.** The store does not yet preserve a component's `first_seen`
+across a full section: a full section deletes the device's component rows and inserts them again
+(ADR-0016), and a delta keeps `first_seen` for the rows it does not name. Decision 7 stands; its
+preserving upsert is not built (#9037).
+
+**All kinds are on by default.** `component_inventory.native` is no longer seeded switched off, which
+reverses the 2026-11-17 default-off. No `component_inventory.native` row exists unless an operator
+sets one; a switch an operator set is kept, in either direction.
+
+**The permanent opt-out of Decision 2 is the kill switch, carried to the agents.** The plugin-wide
+switch, or the switch of the `sweep` action, stops the daily collection on every device whatever
+action-level rows exist; the stored rows are kept and read `disabled`. A switch on one kind's action
+(`scan`, `python`, `node`, `native`) stops that kind, and its rows leave the device's list at its next
+report. The four on-demand actions follow the kill-switch precedence, so an action with its own enabled
+row still answers until that action is switched off too. Only all-OS switches are carried: a per-OS
+switch is not, and a per-group switch is a later change.
+
+**Decision 4's truncated flag is the section token.** A kind whose walk stopped at a bound is marked
+`<kind>=part`, and a section cut at its row or byte limit carries `cut=rows` or `cut=bytes`; `lim=1`
+says the shared time or entry budget ended the walk. A device with such a section reads `unconfirmed`
+on every read and is listed by the coverage filter of the hosts read (`component_coverage=incomplete`).
+`=off`, `=na` and `lim=1` are not partial markers. The server never reads a flagged section as
+`current`.
+
+**Unreached rows are removed.** When a walk stops at a limit, the rows it did not reach this time are
+removed from that device's list, and all of a kind's rows when it reached none; they return when a
+later walk reaches them. They are not retained, because the agent holds acknowledged hashes only and
+cannot vouch for a row it did not read. One shared budget for all kinds makes this more frequent on
+large hosts. Absence from a component search is not proof for a flagged device.
+
+**The first collection of a new device sends none.** A newly enrolled device's first collection sends
+the facet `not_collected` with the token `awaiting_settings`, so a device never walks a kind that is
+switched off fleet-wide before its settings arrive; its components arrive at its second collection. A
+restarted agent whose acknowledged sets are stored is not held. The hold relies on one heartbeat
+reaching a healthy server before the second collection; delivering the switches at registration is a
+protocol change, not built (#9054).
+
+**Bounds, per collection cycle, as shipped.**
+
+| Bound | Value |
+|---|---|
+| Time, one deadline for all kinds | 43 seconds of walking in a 45 second slice (`kWalkWall`, `kSliceWall`), checked before every listing, file open and file read; the caller's hard stop is 60 seconds |
+| Directory entries, one counter | 2,000,000 (`SweepLimits::max_entries`), counted from the call |
+| Names read from one directory page | 50,000 (`max_dir_entries`) |
+| Depth from each kind's own root | 32; 8 for Python; at most 8 nested `node_modules` |
+| Rows per application folder | 3,000 |
+| Rows per kind | 20,000; 5,000 for native |
+| Rows and row text of the cycle | 20,000 rows and 3 MiB, a sixteenth of each budget kept for every walked kind (`SharedBudget`), so with four kinds walked one dense kind gets at most 13/16 |
+| One section | 20,000 rows and the report's byte budget, then cut |
+
+An on-demand action is a separate walk of one kind with its own 43 seconds of walking and 2,000,000 entries per slice.
+
+**Not built.** A count of devices with incomplete coverage on the component search, and the MCP and UI
+legs of the coverage filter (the REST filter ships; the MCP twin is a recorded exception).
+
+**What is not measured.** How long a cycle takes on a real host, how many entries it examines and how
+often each bound is reached are not measured, and no pilot figure or percentile is claimed. The cost of
+the last cycle is published per device (`cycle_entries`, `cycle_ms`) and the share of devices at a limit
+is the gauge `yuzu_software_facet_devices_at_limit`, behind the warning alert
+`YuzuInventoryComponentCycleAtLimit`, which is the kill criterion for the daily collection. The
+reference is [The Daily Sync](../user-manual/daily-sync.md).
+
+## Update (2026-12-15) — components: the shared ordered walk, an operator root and a resumable pass
+
+**Names.** The plugin is `components` and its Java action is `java`, beside `native`, `python`, `node` and
+`sweep`. The facet is `components`, its switches are `components` and `components_<java|python|node|native>`,
+its status tokens are `<os>:components:<cause>` and its cost tags are `yuzu.plugin.components.*`. The Updates
+above carry the names they were written under.
+
+**The walk (Decision 4).** Every action walks with the ordered walk of `agents/shared/fs_walk.hpp`
+(ADR-3013): depth first, the names of a directory in byte order, each directory listed at most once per call.
+The plugin keeps its four kinds' rules (roots, candidate names, pruned trees, depth, row quotas) and their
+readers outside the walker, and a candidate is read as the walk finds it. What the walk holds is the listing of
+each directory on the path to where it is, at most 48 MiB, so a listing past that is a `memory_cap` gap; a
+directory over 50,000 names is read page by page, with the deadline asked inside a page; a directory on
+another device than an operator root is an `other_device` gap; a directory replaced during a read is
+`dir_changed`; the text of the rows a kind holds is bounded in bytes (`budget_row_bytes`: 8 MiB for an
+on-demand action, a share of 3 MiB for `sweep`). The completeness rule is unchanged in kind: a gap, a cut or
+a refused read is a cause on the status row of each kind that was searching there, and the places are named
+by `gap` rows (1,000 at most in a slice, then `gaps_dropped`).
+
+**Bounds, per slice.** 2,000,000 directory entries, and 43 seconds of walking inside a 45 second slice (the
+last 2 seconds build the answer), counted from the call, with the clock started before the roots are planned.
+The caller's hard stop is 60 seconds. These bounds end a slice, not a pass: the slice answers with the
+position and `slice_end`, and the next call resumes from it. Per slice: the directory entries, the walking
+time, the rows kept, the row text and the gap rows. Per pass, carried by the cursor: each kind's candidates
+against its cap, and the rows of the application folder the position lies inside (a Java archive's nested rows
+count, so over the slices of one pass a folder keeps the rows it would keep in one). A collection's slices are
+joined by the daily sync, which cuts the section at 20,000 rows (`cut=rows`).
+
+**An operator root (Decision 1).** The four on-demand actions take an optional `root`, one absolute directory
+read in place of their machine roots; `sweep` takes none and the daily collection passes none, so Decision 1's
+machine-scope rule holds for the collection and for every call without a `root`. A root is judged as text
+first, then on disk, and a root that is refused is a `constrained` answer with one cause and no rows:
+`root_invalid`, `root_refused` (a network mount or a path under one, a pseudo-filesystem path, a drive that is
+not fixed), `root_link`, `root_not_found`, `root_not_directory` or `root_unreadable`. The read stays on the
+root's device: a mount below it is refused by path when the run-start mount table names it, and otherwise its
+directory is opened, its device read and compared, and the directory is refused before one name of it is
+listed (`other_device`). Owner ruling 2026-12-14: a root adds no gate and no tier; what it reaches is what the
+action already returns (names, versions, paths, sizes and times, never content), under `Inventory` read. The
+root itself reaches any directory the agent can read, per-user installs included, and the answer names the
+directories it could not read (`gap` rows) and shows whether a path exists, is a directory and is readable
+(`root_not_found`, `root_not_directory`, `root_unreadable`). Putting `root` behind a gate or the rows in the
+Forensics tier is a security decision.
+
+**Continuation (ADR-3013 D4, D5 and D9).** A pass is the slices of one read. The cursor is a `cc1`
+token sealed under a key drawn once per agent process, bound to a hash of the plan (OS, action, kinds, roots or
+operator root, the refused mount lists and the limits that change a verdict), kept out of the execution
+record. Its seal and the request it was issued for (OS, action, kinds, operator root, limits) are checked
+before the slot is tried and before any boundary call; the full plan is checked
+after the targets are planned (the mount table is read, the roots are opened and the Python parents are listed first) and before the walk. A token that is not this process's or this request's, or whose plan the
+disk changed between two slices, answers `bad_cursor`. One walk runs at a time: a second call answers
+`walk_in_progress`, and a busy device (the file search's load signals, read before the slice and during it)
+answers `device_busy`; both are answered before the targets are planned, each with one status row and no rows.
+A slice the device's load ends after it began answers `device_busy` beside its rows, its coverage row and a
+cursor row. A pass is not a snapshot: the `coverage` row says `complete` only of a
+finished pass with no unread place in any slice. The daily sync drives the pass, at most 8 slices and 6 minutes
+for a collection, and an unfinished pass is partial (`<kind>=part`, `lim=1`): a later slice refused for
+`walk_in_progress`, `device_busy` or `bad_cursor`, or ended by the device's load, ends the collection that way
+and keeps the rows already gathered.
+
+**Not built.** A Windows directory call that does not return is not interrupted (#8498); the open and fstat of
+a directory on another device still happen before its enumeration is refused, and a refusal before the open
+is #8442; no bound on walk slices running at once spans plugins (ADR-3013 D5); and a slice keeps nothing
+between two calls, so a pass retraces the path to its position with one listing per level.

@@ -3,7 +3,8 @@
 Status: **PR 1 + PR 2 + PR 3 of 3 shipped (v0.13+), plus the at-rest
 encryption follow-up SHIPPED (2026-07-16)** — self-service
 enrollment, login challenge, recovery codes (PR 1); step-up on 11
-high-risk REST + Settings surfaces (PR 2); OIDC `amr` short-circuit plus
+high-risk REST + Settings surfaces (PR 2; since extended to 46 mutating
+routes, 43 enforced at one chokepoint and three by their own JIT-elevation gate, see "Step-up chokepoint" below); OIDC `amr` short-circuit plus
 enforcement modes (`admin-only` / `required`) with login-time enrollment
 bootstrap (PR 3). The MFA ladder is complete. `mfa_totp_secret` at-rest
 encryption landed as part of the `AuthDB`/`ScimStore` ADR-0006 Postgres
@@ -53,7 +54,7 @@ CC6.6 — privileged access).
 - **Audit chain.** Every state transition emits an audit row through
   `AuthRoutes::audit_log`. The verbs are: `mfa.enroll.initiated`,
   `mfa.enroll.verified`, `mfa.enroll.failed`, `mfa.enroll.race`,
-  `mfa.disabled`, `mfa.login.required`, `mfa.login.verified`,
+  `mfa.enroll.cancelled`, `mfa.disabled`, `mfa.login.required`, `mfa.login.verified`,
   `mfa.login.failed`, `mfa.recovery_codes.generated`,
   `mfa.recovery_code.used` (PR 2 adds `mfa.step_up.*`).
 
@@ -230,15 +231,20 @@ password store: 100 000 iterations).
 Single-use enforcement: `mfa_consume_recovery_code` finds every unconsumed
 row for the user, constant-time-compares the salted hash against each
 candidate (bounded wall time regardless of which row matches — no early
-break, avoids leaking match position via timing), then on a Postgres schema
-`UPDATE auth.mfa_recovery_codes SET consumed_at = now() WHERE id = $1 AND
-consumed_at IS NULL RETURNING id` (originally, on SQLite, a
-`sqlite3_changes()` check served the same role — see the root `CLAUDE.md`
-`sqlite3_changes()` race note, #1033; Postgres's `RETURNING` was adopted
-directly rather than porting that idiom). The `WHERE consumed_at IS NULL`
-guard plus a zero-row `RETURNING` result means a concurrent consume that
-wins the race is treated as no-match by the loser — race-safe without an
-explicit transaction.
+break, avoids leaking match position via timing), then consumes the matched
+row in ONE statement inside a bounded transaction: a CTE locks the owning
+`auth.users` row `FOR UPDATE` (requiring `is_active = TRUE` and a non-NULL
+`mfa_enrolled_at`) and returns its factor generation, and the code row is
+set `consumed_at = now()` only if it is still unconsumed
+(`... WHERE c.id = $1 AND c.username = $2 AND c.consumed_at IS NULL RETURNING u.gen`).
+Lock order is the users row, then the code row, the order regeneration,
+enrolment and disable use. A concurrent consume that wins the race, a
+regeneration that deleted the candidate, or an account deactivated or cleared
+between the scan and the lock returns zero rows, which the loser treats as
+no-match. The candidate `SELECT` is the lock-free half: it also requires the
+owning row to be `is_active = TRUE` (#4058), so a code on a deactivated account
+is refused as no-match and left unconsumed, matching the TOTP path, and the
+user row is not held across the PBKDF2 walk.
 
 `mfa_regenerate_recovery_codes` deletes every row for the user (consumed
 or otherwise) and issues 10 fresh ones. The UI surfaces this when
@@ -362,6 +368,29 @@ has nothing to evaluate. Guardian rule **delete** took its place in the
 high-risk set during PR 2 governance (removing a remediation rule is as
 destructive as updating one), keeping the count at eleven.
 
+### Step-up chokepoint (update)
+
+The eleven-site count above describes PR 2. The gated set has since grown
+(engine-principal, RBAC assignment and enforcement toggle, password reset,
+unlock, Guardian guard update / delete, MFA recovery-code regeneration and
+MFA disable, and others) to 46 mutating routes, 43 enforced by one
+chokepoint and three, the JIT-elevation routes, by their own stricter
+handler gate. Other mutating routes (73 REST rows are still
+`kPendingRuling`) and all MCP tools are not MFA-step-up gated in this
+release. The decision no longer lives only in each handler:
+`step_up_policy.hpp`'s `kStepUpPolicy` classifies every mutating route by its
+exact `(method, registered pattern)`, and the post-read stage
+(`run_post_read_stage` in `step_up_wiring.hpp`, installed by `server.cpp` through
+`PostReadStageRegistry` and run by the route sink)
+evaluates it before any handler runs. The gate's decision tree is unchanged;
+only where it is invoked, the order relative to the handler's authorization
+and its own CSRF copy (step-up first; for a cookie session the server-wide
+same-site gate in pre-routing answers a cross-site write before the step-up
+check), the `403` for an engine principal, and the
+fail-closed `503` for an unwired authentication store (any caller) or an
+unreadable one (local sessions) are new. The full description is in
+`docs/auth-architecture.md` "MFA step-up chokepoint".
+
 ---
 
 ## Enforcement modes (PR 3 — shipped)
@@ -369,8 +398,9 @@ destructive as updating one), keeping the count at eleven.
 `Config::mfa_enforcement` (CLI `--mfa-enforcement`, env
 `YUZU_MFA_ENFORCEMENT`):
 
-- `optional` (default) — users may enrol themselves, but login does not
-  require it. Operators get a self-service security posture.
+- `optional` (default): login does not require MFA. An administrator may
+  enrol its own account in Settings; the Settings enrolment routes are
+  administrator-only, so a non-admin cannot enrol itself in this mode.
 - `admin-only` — an admin without MFA must enrol before login completes.
   Non-admins are unaffected.
 - `required` — same enforcement for every role.
@@ -553,18 +583,28 @@ Every transition writes to `AuditStore` via `AuthRoutes::audit_log`
 |---|---|
 | `mfa.enroll.initiated` | `POST /api/settings/mfa/init` — secret generated |
 | `mfa.enroll.required` | `POST /login` blocked an un-enrolled login under enforcement and issued an enrollment-pending token (PR 3) |
-| `mfa.enroll.verified` | `POST /api/settings/mfa/verify` or `POST /login/mfa/enroll` — first code accepted |
-| `mfa.enroll.failed` | First code rejected (Settings or login bootstrap); or, detail `credential_changed` (#5342 F4), an enrolment write — Settings init/verify, the `POST /login` bootstrap init, or `POST /login/mfa/enroll` — found the account's password changed since its credential anchor was established (nothing revealed, written or enrolled) |
+| `mfa.enroll.verified` | `POST /api/settings/mfa/verify` or `POST /login/mfa/enroll`: first code accepted. A Settings confirm also stamps a step-up proof on the confirming session; the detail is `step_up_proof=stamped`, or `step_up_proof=not_stamped` when the session could not be stamped. With a session store wired a Settings confirm needs a durable session row (a bearer or cookie-less caller is refused `401` `session_not_durable` before the code is checked), so the remaining `not_stamped` causes are a session that ended between that check and the commit, a stamp refusal (`;factor_changed`, `;verification_future_dated`) and a stamp store failure; a no-store wiring (tests and legacy only) skips the check |
+| `mfa.enroll.failed` | First code rejected (Settings or login bootstrap); or, detail `credential_changed` (#5342 F4), an enrolment write — Settings init/verify, the `POST /login` bootstrap init, or `POST /login/mfa/enroll` — found the account's password changed since its credential anchor was established (nothing revealed, written or enrolled); or, on a Settings confirm only (#6079 PR 2c), detail `session_not_durable` (`401`) or `session_store_unavailable` (`503`, `Retry-After: 5`): the confirming session is not a valid stored session, or the session store could not be read, checked just before the enrolment commits (outside the account's row lock), so nothing is enrolled and the provisional secret is untouched. A CSPRNG fault minting a recovery code or its salt is audited with `detail` starting `csprng_unavailable: ` and, at the login bootstrap, event `reason=csprng_unavailable` (earlier builds: `store_unavailable`) (#6995). |
 | `mfa.enroll.race` | Result `ok` — a concurrent verify already resolved enrollment; the benign loser, kept out of the `mfa.enroll.failed` bad-code population (#3777, CC7.2) |
-| `mfa.disabled` | `POST /api/settings/mfa/disable` (`error` + `blocked: mfa_enforcement=<mode>` when the self-target guard fires) |
+| `mfa.enroll.cancelled` | Result `ok` — "benign, nothing enrolled", not "enrollment succeeded". The provisional secret the first code was verified against was no longer the stored one when the enrollment was committed (#3808). The store cannot tell why — a disable, a re-init, the stale-provisional sweep, `--mfa-reset` or an online KEK rewrap all look the same — so the detail states only the fact: `reason=provisional_secret_changed; nothing enrolled`. Not a bad code (`mfa.enroll.failed`) and not a store outage (no 503, no `yuzu_auth_secret_unavailable_total`). `POST /login/mfa/enroll` answers 409 and the pending token is spent (sign in again); Settings shows "Enrollment was cancelled or replaced. Start enrollment again." with the Set-up button |
+| `mfa.disabled` | `POST /api/settings/mfa/disable` (an `attempted` + `MFA clear requested via Settings` intent row first, written before the factor is touched and fail-closed: the route answers `503` and changes nothing if it is not accepted; then the outcome row, which for a successful clear is written in the same transaction as the clear, the recovery-code delete and the session delete (`MfaDisableOwner`, #6079 PR 2c): `ok` + `sessions_ended=<n>`; `ok` + `no verified factor to clear` when an unfinished enrolment was cancelled and no session ended; `denied` + `reason=factor_changed expected_gen=<n>` when the account's factor changed after the step-up check admitted the request (nothing was changed); `error` + `disable failed` when the store failed or the account went away mid-request (`503`, nothing changed); `error` + `blocked: mfa_enforcement=<mode>` when the self-target guard fires. There is no `partial` outcome, and an outcome row the transaction cannot store rolls the whole clear back (`503`, `Sec-Audit-Failed: true`). An `attempted` row with no outcome row means the clear did not commit, except for a connection lost at the instant of COMMIT) |
 | `mfa.login.required` | `POST /login` returned a pending token |
 | `mfa.login.verified` | `POST /login/mfa` TOTP code accepted |
 | `mfa.login.failed` | `POST /login/mfa` rejected (TOTP or recovery) |
-| `mfa.recovery_codes.generated` | Enrollment, regenerate, or login bootstrap |
+| `mfa.recovery_codes.generated` | Enrollment, regenerate, or login bootstrap. A refused regeneration caused by a CSPRNG fault is `result=error`, `detail=csprng_unavailable: mfa_recovery ...` (#6995). |
 | `mfa.recovery_code.used` | `POST /login/mfa` accepted a recovery code |
 
 PR 2 adds `mfa.step_up.required`, `mfa.step_up.passed`,
-`mfa.step_up.failed`. PR 3 adds `mfa.enroll.required` and routes
+`mfa.step_up.failed`. A `mfa.step_up.required` row is always `result=error`;
+one written by the step-up chokepoint has the detail
+`user=<name> age_secs=<n> window_secs=<n> cid=<id> stage=pre_authz` for a
+stale or absent proof (`age_secs=-1` with no proof) and
+`user=<name> reason=<token> cid=<id> stage=pre_authz` for every other refusal
+(an unusable authentication store is `reason=auth_store_unwired`); the gate
+applied inside the JIT-elevation handlers writes the same fields without
+`cid=` or `stage=`. A proof is also granted by a Settings enrolment confirm,
+which writes no `mfa.step_up.passed` row: its evidence is the
+`step_up_proof=stamped` (or `not_stamped`) detail of `mfa.enroll.verified`. PR 3 adds `mfa.enroll.required` and routes
 `mfa.enroll.verified` / `mfa.enroll.failed` through the new
 `POST /login/mfa/enroll` bootstrap endpoint as well as Settings.
 
@@ -658,7 +698,19 @@ regress:
    destructive UPDATE clears both the secret and all recovery codes;
    any concurrent verify either sees the old state (and matches) or the
    new state (and fails). No half-disabled "secret cleared but
-   recovery codes still active" state.
+   recovery codes still active" state. The Settings disable and `--mfa-reset` extend that atomicity to the account's durable sessions and the outcome audit row (`MfaDisableOwner`, #6079 PR 2c): the clear, the recovery-code delete, the session delete and the outcome row commit or roll back as one transaction. An enroll-verify whose loaded provisional secret is no
+   longer the stored one returns `MfaEnrollmentCancelled` (#3808): a benign
+   outcome outside `is_store_unavailable()` that is audited
+   `mfa.enroll.cancelled` and gives no 503. The store cannot tell which of a
+   disable, a re-init, the stale-provisional sweep, `--mfa-reset` or a KEK
+   rewrap did it, so no audit row, message or doc may name a cause. A
+   deactivated or deleted row, a failed classify query and a miss no fact
+   explains still fail closed as `WriteFailed` (503). `CredentialChanged` and
+   `MfaAlreadyEnrolled` outrank it (a password reset also wipes the provisional
+   secret). A CSPRNG failure while minting a TOTP secret, a recovery code or its salt is not
+   `WriteFailed`: it is `EntropyUnavailable` (#6995), still a fail-closed 503 and still inside
+   `is_store_unavailable()`, but counted in `yuzu_secure_random_failure_total` and not as a store
+   outage (`is_entropy_failure()` / `is_store_fault()` split the two).
 4. **`mfa_pending_` token TTL is enforced on every access** via
    `reap_mfa_pending_locked`. A 5-minute window between password
    success and TOTP submission is a credential-stuffing surface — keep
@@ -699,3 +751,70 @@ regress:
    gate. The seeded timestamp is a wall-clock (`system_clock`) instant and must
    keep its future-dated-proof fail-closed handling (#5), and `/login/mfa/stepup`
    must keep rejecting OIDC callers.
+
+9. **There is one step-up table, and it fails closed.** The set of routes that
+   need a fresh MFA proof is `kStepUpPolicy` in `step_up_policy.hpp`, evaluated
+   once per request by the chokepoint in the post-read stage
+   (`run_post_read_stage` in `step_up_wiring.hpp`, installed by `server.cpp` through
+   `PostReadStageRegistry` and run by the route sink).
+   The stage is a handler wrapper, so coverage is per route registered through the
+   sink, and the install must precede the first route.
+   Regressions to guard against: (a) a second list of gated routes, or a new
+   per-handler `step_up_fn` call used as the only enforcement for a route (a
+   handler can forget it; the table cannot be bypassed by omission); (b) a
+   `kRequired` route that passes when the authentication store is unwired
+   (a null `AuthDB`), or that passes a local session whose enrollment read
+   failed with a store/decrypt error, instead of answering `503` (token and
+   OIDC callers never read the store, so only the null-store case reaches
+   them, and it must still be `503`); (c) `render_step_up_refusal` given a
+   default surface (the REST envelope is wrong for a non-REST caller); (d)
+   caching a verdict across requests (the `confirm` routes must re-evaluate on
+   an idempotent re-serve); (e) a mutating route registered with no table row
+   (a build-time self-check fails the build on a malformed table, the
+   compiled and source-scan coverage tests fail the test run on a missing row,
+   and boot refuses to serve an unclassified route registered through
+   `HttplibRouteSink`); (f) an engine principal that reaches a `kRequired`
+   handler or a store read instead of the `403` (`kEngineDenied`, reason
+   `engine_principal_denied`) at the chokepoint, once the engine's credential has
+   resolved (during a database outage pre-routing authentication cannot resolve it, and the
+   request is answered `401` `unauthorized` before the chokepoint runs; the denial itself never
+   reads the MFA store). The order is: after the pre-routing
+   gates, a null auth store answers `503` for every caller class first, then an engine is `403` with no
+   store read, ahead of the window-disabled hatch, which in turn precedes the
+   SAML denial and the store read (so a window of 0 or less lets SAML through the 41 `kRequired` rows). A `kFactorCredential` row takes a different order: after the engine denial its window becomes the approver window, so the hatch is unreachable for it, and any non-local session is refused `403` before the store read;
+   (g) a gated request authorised by a principal other than the one the check passed:
+   the request credential pin removed or bypassed. One credential per request
+   (`request_credential_pin.hpp`, `docs/auth-architecture.md` "One credential per
+   request"): every `AuthRoutes::resolve_session` call for a request yields the credential it
+   was first authenticated with or none, and a pass is honoured only for the principal that
+   earned it. That principal is identified by the principal class exactly, plus a
+   fingerprint of principal kind, auth source and username. The chokepoint holds the request
+   to the credential it decided on, until the end of the request, even after the pass is
+   spent: a resolution that would land on another credential returns no session, so the
+   route answers its ordinary no-session response (usually `401`; approve and reject answer `503` with
+   `retry_after_ms` 5000 when the change falls between the handler's two resolutions). The few direct validators that do not go through
+   `resolve_session` (the elevation routes, the login and SSO callbacks, the MFA enrolment
+   confirm, the SCIM bearer, stream revalidation) do not authorise a gated handler; a source
+   scan pins that list. The stash and the pin are thread-local: a resolution made on
+   another thread is unpinned (admitted, as for any non-gated request), and no `kRequired`
+   route resolves off the worker thread today. The in-handler `step_up_fn` reuses the central
+   verdict only through the per-request pass: a handler session that differs refuses the
+   pass, spends it, and is evaluated afresh, which is the path that answers an engine
+   principal `403` with a wired store. A fingerprint that cannot be computed fails closed:
+   the chokepoint answers `503` (reached only after the decision passes, so an engine or a
+   SAML session still gets its `403`), and consume refuses. The identity
+   omits the role, the proof timestamps, `mcp_tier` and `token_scope_service`; that is
+   sufficient because the pin holds one request to one cookie session, or one token session
+   that the decision exempts (both `api_token` and `mcp_token`) before it reads role, scope
+   or proof. Chokepoint PR 2: the pass and the in-handler calls may be deleted once handlers
+   consume the centrally resolved session or the repeated resolves are removed (#6200); the
+   pin stays until then. (h) a local enrolled proof judged anywhere but `judge_local_mfa_binding` (`mfa_factor_state.hpp`, shared by the central check and the approver gate); a `kFactorCredential` row made hatch-exempt or admitting a non-local session; a binding read that ignores `binding_enforced`; a Settings Disable clear that does not compare the admitted factor generation under the row lock (`MfaDisableOwner::commit`, through `auth_sql::clear_mfa_factor_in_txn`, with the Settings handler passing `admission->factor_gen`).
+   Also: (i) a route served with no stage, or a stage that runs before the body is read: a stage
+   not installed for the server (or installed after the first route, so that route is left
+   unwrapped), a registration that bypasses the sink, or an `ExemptNoStage` beyond the plaintext
+   redirect listener. The sink throws on a stageless server and `install` throws once a route
+   is recorded; a best-effort source scan pins the single production exemption (constructed on
+   the redirect server member), the absence of a literal direct verb call on either server
+   member (`web_server_->`, `redirect_server_->`), and the absence of a literal-path mutating
+   registration on any receiver other than `sink`. It does not see an alias with a variable
+   path, a `ContentReader` overload or a custom-method route.

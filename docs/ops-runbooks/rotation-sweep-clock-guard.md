@@ -32,7 +32,7 @@ against a durable per-database anchor (`api_token_store.rotation_retention_meta`
 key `last_pass_now`), and classifies the tick through the same
 `audit_retention_rules.hpp::classify` pair `audit_store` uses — reused, not
 forked. This page deliberately does not restate that rule, the same way
-`docs/user-manual/audit-log.md` and `docs/user-manual/tar.md` do not for their
+`docs/user-manual/audit-log.md` and `docs/user-manual/echo.md` do not for their
 own clock guards — the canonical, tested definition is `classify()` itself and
 `ApiTokenStore::sweep_expired_rotations` (`api_token_store.cpp`), pinned by
 `tests/unit/server/test_api_token_store.cpp`. What differs from `audit_store`
@@ -40,7 +40,7 @@ worth knowing before you triage:
 
 - **Single-writer by construction, not just by convention.** Before
   classifying anything, the sweep takes a store-wide **session** advisory
-  lock (its own key namespace — never `hashtext(principal_id)`) so only one
+  lock (its own key namespace - never the per-principal key) so only one
   replica classifies and mutates per tick. `audit_store` has no equivalent —
   it is not (yet) a multi-replica-safe pass in the same sense.
 - **A missing anchor DECLINES**, same answer as `audit_store`'s bootstrap

@@ -95,10 +95,25 @@ public:
     [[nodiscard]] std::expected<bool, UpdateError> check_and_apply(void* stub);
 
     /// On startup: delete .old files from successful prior updates.
+    /// No-op when the updater is disabled (UpdateConfig::enabled == false).
     void cleanup_old_binary();
 
     /// On startup: if .old exists and current binary seems broken, roll back.
+    /// No-op returning false when the updater is disabled.
     [[nodiscard]] bool rollback_if_needed();
+
+    /// Write the `.yuzu-update-verified` marker beside the executable: the running build has
+    /// registered with the server, so rollback_if_needed must keep it. Call once after a
+    /// successful Register and before perform_startup_maintenance. No-op when the updater is
+    /// disabled (the no-write mode below); a failed write is logged, never thrown.
+    void mark_update_verified();
+
+    /// Run the startup rollback/cleanup protocol when OTA is enabled.
+    ///
+    /// A disabled updater is a no-write mode: it must not inspect or alter files
+    /// adjacent to the executable. This matters for a sealed macOS app bundle,
+    /// where even the rollback marker would invalidate the code signature.
+    [[nodiscard]] bool perform_startup_maintenance();
 
     /// The interval run_check_loop actually waits: `interval` clamped to [1s, 8760h]. A
     /// non-positive value would spin, and an absurd one overflows wait_for's deadline. Callers

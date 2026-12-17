@@ -58,6 +58,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include "../plugin_pin.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -123,6 +124,7 @@ LoadedPlugin load_plugin(const std::string& plugin_name) {
     if (!handle.has_value()) {
         FAIL("PluginHandle::load() failed for '" << plugin_path.string() << "'");
     }
+    yuzu::test::pin_loaded_plugin(*handle); // #7872: bounded helpers can outlive dlclose
     const auto* descriptor = handle->descriptor();
     if (!descriptor) {
         FAIL("plugin '" << plugin_name << "' loaded but returned a null descriptor");

@@ -32,6 +32,7 @@
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "rbac_store.hpp"
 
 #include "../test_helpers.hpp"
 
@@ -44,6 +45,7 @@
 
 #include <array>
 #include <chrono>
+#include <functional>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -91,7 +93,7 @@ inline constexpr std::array<CommandCapability, 4> kFixture{{
         .execute_gate = ExecuteGate::None,
     },
     {
-        .plugin = "tar",
+        .plugin = "echo",
         .action = "purge_source",
         .dispatch_class = DispatchClass::Destructive,
         .mutability = Mutability::Irreversible,
@@ -112,11 +114,11 @@ inline constexpr std::array<CommandCapability, 4> kFixture{{
         .system_reserved = false,
         .execute_gate = ExecuteGate::AdminOrApproval,
     },
-    // A protective pair (the quarantine plugin's read-only status), so the plugin-presence
+    // A protective pair (the firewall plugin's read-only quarantine_status), so the plugin-presence
     // carve-out can be driven through the route.
     {
-        .plugin = "quarantine",
-        .action = "status",
+        .plugin = "firewall",
+        .action = "quarantine_status",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",
@@ -146,6 +148,9 @@ struct CommandHarness {
     int auth_fn_calls = 0;
     bool auth_fails = false;
     bool perm_allow = true;
+    /// When set, decides each (securable, operation) the route's permission gate asks, instead of
+    /// `perm_allow` (a real RbacStore-backed decision for the role cases). Unset = old behavior.
+    std::function<bool(const std::string&, const std::string&)> perm_probe;
 
     // -- audit --
     std::vector<AuditCall> audit_calls;
@@ -171,12 +176,16 @@ struct CommandHarness {
 
     // -- classification --
     bool classify_deny = false;
+    // ADR-3011: refuse the build with this reason (a secret denial), after classification.
+    std::optional<DispatchDenialReason> build_deny_reason;
 
     // -- containment --
     bool containment_fail_closed = false;
 
     // -- dispatch sink --
     std::vector<std::string> send_to_ids_called;
+    int last_stagger = -1; ///< what the route handed the builder (-1 = never built)
+    int last_delay = -1;
     int send_all_calls = 0;
     bool sink_throws = false;
     bool force_zero_sends = false;
@@ -224,7 +233,14 @@ struct CommandHarness {
             return s;
         };
         deps.perm_fn = [this](const httplib::Request&, httplib::Response& res,
-                              const std::string&, const std::string&) -> bool {
+                              const std::string& securable, const std::string& operation) -> bool {
+            if (perm_probe) {
+                if (!perm_probe(securable, operation)) {
+                    res.status = 403;
+                    return false;
+                }
+                return true;
+            }
             if (!perm_allow) {
                 res.status = 403;
                 return false;
@@ -261,12 +277,17 @@ struct CommandHarness {
         deps.build_classified_command_fn =
             [this](const DispatchCaller&, const std::string& plugin, const std::string& action,
                   const std::string& command_id,
-                  const std::unordered_map<std::string, std::string>&, const std::string&, int,
-                  int, const std::string&,
+                  const std::unordered_map<std::string, std::string>&, const std::string&,
+                  int stagger, int delay, const std::string&,
                   const std::string&) -> std::expected<ClassifiedCommand, DispatchDenial> {
+            last_stagger = stagger;
+            last_delay = delay;
             if (classify_deny)
                 return std::unexpected(
                     DispatchDenial{DispatchDenialReason::Unclassified, "", yuzu::server::authz::Operation::Read});
+            if (build_deny_reason)
+                return std::unexpected(DispatchDenial{*build_deny_reason, "PluginSecret",
+                                                      yuzu::server::authz::Operation::Read});
             agent_pb::CommandRequest cmd;
             cmd.set_command_id(command_id);
             cmd.set_plugin(plugin);
@@ -382,7 +403,7 @@ void grant_visibility(ManagementGroupStore& mg, std::initializer_list<std::strin
     ra.group_id = *gid;
     ra.principal_type = "user";
     ra.principal_id = "tester";
-    ra.role_name = "ITServiceOwner";
+    ra.role_name = "Operator";
     REQUIRE(mg.assign_role(ra).has_value());
 }
 
@@ -564,7 +585,7 @@ TEST_CASE("/api/command: a throwing audit sink on the destructive-untargeted den
     // covers at the unit level.
     CommandHarness h;
     h.audit_throws = true;
-    auto res = h.sink.Post("/api/command", R"({"plugin":"tar","action":"purge_source"})");
+    auto res = h.sink.Post("/api/command", R"({"plugin":"echo","action":"purge_source"})");
     REQUIRE(res);
     CHECK(res->status == 400);
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
@@ -595,6 +616,45 @@ TEST_CASE("/api/command: a throwing audit sink on the classification denial stil
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
 }
 
+// ADR-3011: a build-time secret refusal is worded by the shared describe_dispatch_denial with its
+// machine-readable reason, never as the generic `permission denied: <securable>:<operation>`.
+TEST_CASE("/api/command: a secret that is not configured answers 400 with its reason, never "
+          "'permission denied'",
+          "[command_routes][dispatch_secrets]") {
+    CommandHarness h;
+    h.build_deny_reason = DispatchDenialReason::SecretNotConfigured;
+    auto res = h.sink.Post("/api/command",
+                           R"({"plugin":"example","action":"secret_check","agent_ids":["dev-A"],)"
+                           R"("params":{"secret_ref":"nope"}})");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    auto j = nlohmann::json::parse(res->body);
+    CHECK(j["error"]["reason"] == "secret_not_configured");
+    const std::string msg = j["error"]["message"];
+    CHECK(msg.find("permission denied") == std::string::npos);
+    CHECK(msg.find("example.secret_check") != std::string::npos);
+    CHECK_FALSE(j["error"]["remediation"].get<std::string>().empty());
+    CHECK(res->body.find("permission denied") == std::string::npos);
+    CHECK(h.send_to_ids_called.empty());
+}
+
+TEST_CASE("/api/command: a secret that could not be read answers the internal class with a retry "
+          "remediation and its reason",
+          "[command_routes][dispatch_secrets]") {
+    CommandHarness h;
+    h.build_deny_reason = DispatchDenialReason::SecretUnavailable;
+    auto res = h.sink.Post("/api/command",
+                           R"({"plugin":"example","action":"secret_check","agent_ids":["dev-A"],)"
+                           R"("params":{"secret_ref":"it_a"}})");
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    auto j = nlohmann::json::parse(res->body);
+    CHECK(j["error"]["reason"] == "secret_unavailable");
+    CHECK(j["error"]["remediation"].get<std::string>().find("retry") != std::string::npos);
+    CHECK(res->body.find("permission denied") == std::string::npos);
+    CHECK(h.send_to_ids_called.empty());
+}
+
 // ───────────────────── Fix #6: throwing audit on success path ──────────────
 
 TEST_CASE("/api/command: a throwing audit sink on the SUCCESS path still returns 200 with "
@@ -621,12 +681,12 @@ TEST_CASE("/api/command: a Destructive dispatch whose agent_ids all fall outside
     // `mgmt_group_store` is null in this harness -> `vis` stays nullopt ->
     // `DestructiveVisibleAgents{nullopt}` -> fail-closed-empty ->
     // `confine_destructive_targets` returns empty -> the 404 arm this test
-    // pins. `tar.purge_source` (kFixture) is Destructive; `agent_ids` is
+    // pins. `echo.purge_source` (kFixture) is Destructive; `agent_ids` is
     // explicit and non-empty, so this is NOT the sibling
     // `destructive_untargeted` (400) case above.
     CommandHarness h;
     auto res = h.sink.Post("/api/command",
-                           R"({"plugin":"tar","action":"purge_source","agent_ids":["dev-A"]})");
+                           R"({"plugin":"echo","action":"purge_source","agent_ids":["dev-A"]})");
     REQUIRE(res);
     CHECK(res->status == 404);
     auto j = nlohmann::json::parse(res->body);
@@ -737,11 +797,11 @@ TEST_CASE("/api/command: a protective action reaches an agent whose inventory la
           "[command_routes][protective]") {
     CommandHarness h;
     auto info = make_agent_info("inv-A");
-    info.add_plugins()->set_name("firewall"); // non-empty inventory without quarantine/noop
+    info.add_plugins()->set_name("ioc"); // non-empty inventory without firewall/noop
     (void)h.registry.register_agent(info);
 
     auto protective = h.sink.Post(
-        "/api/command", R"({"plugin":"quarantine","action":"status","agent_ids":["inv-A"]})");
+        "/api/command", R"({"plugin":"firewall","action":"quarantine_status","agent_ids":["inv-A"]})");
     REQUIRE(protective);
     CHECK(protective->status == 200);
     CHECK(h.send_to_ids_called == std::vector<std::string>{"inv-A"});
@@ -749,6 +809,37 @@ TEST_CASE("/api/command: a protective action reaches an agent whose inventory la
     h.send_to_ids_called.clear();
     auto ordinary =
         h.sink.Post("/api/command", R"({"plugin":"noop","action":"run","agent_ids":["inv-A"]})");
+    REQUIRE(ordinary);
+    CHECK(ordinary->status == 503);
+    CHECK(nlohmann::json::parse(ordinary->body)["error"]["reason"] == "plugin_not_found");
+    CHECK(h.send_to_ids_called.empty());
+}
+
+// The firewall plugin's four containment actions are protective too (owner decision 2026-11-12):
+// reached with the plugin missing from the inventory and through a per-OS kill switch, while the
+// plugin's ordinary actions are not. Exhaustive over the closed set.
+TEST_CASE("/api/command: every firewall containment action is protective; an ordinary firewall "
+          "action is withheld",
+          "[command_routes][protective]") {
+    for (const char* action : {"quarantine", "release", "quarantine_status", "quarantine_allow"}) {
+        INFO(action);
+        CommandHarness h;
+        auto info = make_agent_info("inv-A");
+        info.add_plugins()->set_name("noop"); // non-empty inventory without the firewall plugin
+        (void)h.registry.register_agent(info);
+        auto res = h.sink.Post("/api/command",
+                               std::string(R"({"plugin":"firewall","action":")") + action +
+                                   R"(","agent_ids":["inv-A"]})");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h.send_to_ids_called == std::vector<std::string>{"inv-A"});
+    }
+    CommandHarness h;
+    auto info = make_agent_info("inv-A");
+    info.add_plugins()->set_name("noop");
+    (void)h.registry.register_agent(info);
+    auto ordinary = h.sink.Post("/api/command",
+                                R"({"plugin":"firewall","action":"state","agent_ids":["inv-A"]})");
     REQUIRE(ordinary);
     CHECK(ordinary->status == 503);
     CHECK(nlohmann::json::parse(ordinary->body)["error"]["reason"] == "plugin_not_found");
@@ -1047,6 +1138,62 @@ TEST_CASE("/api/command: a Forensics action's single target falling outside the 
     CHECK(h.send_to_ids_called.empty());
 }
 
+// #4990: the delegable ForensicsAnalyst role reads stored Forensics rows; it carries no
+// Execution:Execute, and this route's first gate asks for exactly that, so a holder of only that role
+// is refused before any classification or dispatch work. (This route takes no approval ticket: an
+// approval-gated pair is a denial here, never a ticket redemption; the MCP twin's ticket case is
+// pinned in test_mcp_server.cpp.) The permission decision is a real RbacStore's.
+namespace {
+yuzu::test::PgTestTemplate command_rbac_tpl{"rbacstore", [](const std::string& dsn) {
+    yuzu::server::pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+    yuzu::server::RbacStore store{pool};
+    if (!store.is_open())
+        throw std::runtime_error("rbac template: store failed to migrate/seed");
+}};
+} // namespace
+
+TEST_CASE("/api/command: a caller holding only ForensicsAnalyst is refused 403 at the "
+          "Execution:Execute gate and nothing is classified or dispatched",
+          "[pg][command_routes][security][forensics_analyst]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, command_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::RbacStore rbac{pool};
+    REQUIRE(rbac.is_open());
+    rbac.set_rbac_enabled(true);
+    REQUIRE(rbac.assign_role({"user", "tester", "ForensicsAnalyst"}).has_value());
+    yuzu::test::ManagementGroupStorePg mg_bundle;
+    ManagementGroupStore& mg = *mg_bundle;
+    REQUIRE(mg.is_open());
+    grant_visibility(mg, {"dev-A"});
+
+    CommandHarness h{&mg};
+    h.perm_probe = [&](const std::string& securable, const std::string& op) {
+        return rbac.check_permission("tester", securable, op);
+    };
+    // The role does read Forensics rows ...
+    CHECK(rbac.check_permission("tester", "Forensics", "Read"));
+    // ... and is refused at the route's gate for the Forensics plugin and for an ordinary one alike.
+    for (const char* body : {
+             R"({"plugin":"app_usage","action":"last_used","agent_ids":["dev-A"]})",
+             R"({"plugin":"noop","action":"run","agent_ids":["dev-A"]})"}) {
+        INFO(body);
+        auto res = h.sink.Post("/api/command", body);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+    CHECK(h.send_to_ids_called.empty());
+    CHECK(h.send_all_calls == 0);
+    CHECK(h.last_stagger == -1); // the classification step was never reached
+
+    // Control: the same principal holding Operator as well passes the gate and dispatches.
+    REQUIRE(rbac.assign_role({"user", "tester", "Operator"}).has_value());
+    auto res = h.sink.Post(
+        "/api/command", R"({"plugin":"app_usage","action":"last_used","agent_ids":["dev-A"]})");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(h.send_to_ids_called == std::vector<std::string>{"dev-A"});
+}
+
 // ─────────────── json-dump-depth-guard fix (#2437-class) ────────────────────
 //
 // nlohmann::json::dump() is unboundedly recursive. This body is an
@@ -1073,4 +1220,86 @@ TEST_CASE("/api/command: a body nested past the depth limit is rejected before d
     CHECK(j["error"]["message"].get<std::string>().find("nests too deeply") != std::string::npos);
     CHECK(h.send_to_ids_called.empty());
     CHECK(h.send_all_calls == 0);
+}
+
+// #4644: `stagger` and `delay` were read with `extract_json_int`, which wrapped 4294967297 to 1
+// and read a float, string or null as 0 -- so a command held for a delay dispatched IMMEDIATELY.
+// Both are now strict JSON integers in 0..300 (the agent caps both at 300 s, so a larger value
+// would run after five minutes while the caller believed it was held longer); anything else is a
+// 400 and nothing is built or sent.
+TEST_CASE("/api/command: stagger and delay are strict integers; a bad value dispatches nothing "
+          "(#4644)",
+          "[command_routes][numeric_params]") {
+    CommandHarness h;
+    const std::vector<std::string> bad = {
+        "4294967297", "2147483648", "301",    "9223372036854775808", "18446744073709551615", "-1",
+        "1e3",        "5.5",        "\"7\"",                "\"\"",                 "null",
+        "true",       "[]",         "{}"};
+    for (const char* key : {"stagger", "delay"}) {
+        for (const auto& v : bad) {
+            const std::string body = std::string(R"({"plugin":"noop","action":"run",)") +
+                                     R"("agent_ids":["dev-A"],")" + key + "\":" + v + "}";
+            INFO(body);
+            auto res = h.sink.Post("/api/command", body);
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["message"].get<std::string>().find(key) != std::string::npos);
+        }
+        // A truncated body is refused before the field is ever read.
+        auto res = h.sink.Post("/api/command",
+                               std::string(R"({"plugin":"noop","action":"run","agent_ids":["dev-A"],")") +
+                                   key + "\":5");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+    }
+    CHECK(h.send_to_ids_called.empty());
+    CHECK(h.send_all_calls == 0);
+    CHECK(h.last_stagger == -1); // the builder was never reached
+
+    // Documented values still dispatch and reach the builder unchanged; absent keeps 0.
+    auto ok = h.sink.Post(
+        "/api/command",
+        R"({"plugin":"noop","action":"run","agent_ids":["dev-A"],"stagger":30,"delay":300})");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(h.last_stagger == 30);
+    CHECK(h.last_delay == 300); // the agent-side cap is the ceiling
+    auto zero = h.sink.Post("/api/command",
+                            R"({"plugin":"noop","action":"run","agent_ids":["dev-A"],"delay":0})");
+    REQUIRE(zero);
+    CHECK(zero->status == 200);
+    CHECK(h.last_stagger == 0);
+    CHECK(h.last_delay == 0);
+    CHECK(h.send_to_ids_called.size() == 2);
+}
+
+// sg10 / UP-1: the legacy route refuses a params key the agent would truncate with a 400 before
+// anything is built or sent (not the chokepoint's misleading "permission denied").
+TEST_CASE("/api/command: a params key with a NUL or control byte is refused 400 and dispatches nothing "
+          "(sg10)",
+          "[command_routes][security][sg10]") {
+    CommandHarness h;
+    for (const std::string& key : {std::string("targets\\u0000x"), std::string("a\\u0007b")}) {
+        const std::string body = std::string(R"({"plugin":"noop","action":"run","agent_ids":["dev-A"],)") +
+                                 R"("params":{")" + key + R"(":"10.0.0.1"}})";
+        auto res = h.sink.Post("/api/command", body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        auto j = nlohmann::json::parse(res->body);
+        CHECK(j["error"]["reason"] == "param_key_invalid");
+    }
+    CHECK(h.send_to_ids_called.empty());
+    CHECK(h.last_stagger == -1);
+    // Audited and counted like every sibling targeting refusal (route=command).
+    int denied_rows = 0;
+    for (const auto& a : h.audit_calls)
+        if (a.action == "command.dispatch" && a.result == "denied" &&
+            a.detail.find("reason=param_key_invalid") != std::string::npos)
+            ++denied_rows;
+    CHECK(denied_rows == 2);
+    CHECK(h.metrics
+              .counter("yuzu_server_dispatch_target_rejected_total",
+                       {{"route", "command"}, {"reason", "param_key_invalid"}})
+              .value() == 2.0);
 }

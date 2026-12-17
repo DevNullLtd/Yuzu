@@ -63,12 +63,26 @@ agent_test_() ->
       {"streaming tracks pending commands", fun streaming_tracks_pending/0},
       {"streaming removes pending on terminal response", fun streaming_clears_pending/0},
       {"streaming keeps pending on RUNNING response", fun streaming_keeps_running/0},
+      {"streaming forwards CommandResponse.action unchanged (registry.write audit)",
+       fun streaming_forwards_action/0},
       {"streaming handles orphaned response", fun streaming_orphaned_response/0},
+      {"completed duration carries the dispatched plugin, not the response's",
+       fun completed_carries_dispatched_plugin/0},
+      {"code_change upgrades a pending entry kept without its plugin",
+       fun code_change_upgrades_legacy_pending/0},
       {"agent stops on stream_closed", fun stops_on_close/0},
       {"stream_home_id is identical on CONNECTED and DISCONNECTED (#4324)", fun stream_home_id_identical_on_connect_and_disconnect/0},
       {"agent stops on stream_error", fun stops_on_error/0},
       {"disconnect notifies pending waiters", fun disconnect_notifies_pending/0},
       {"get_info returns state", fun get_info_works/0},
+      {"the owner keeps the hostname, not the whole AgentInfo",
+       fun owner_keeps_hostname_not_agent_info/0},
+      {"code_change reduces an old record's AgentInfo field to its hostname",
+       fun code_change_reduces_agent_info_to_hostname/0},
+      {"the hostname is read from a binary key, an atom key, or defaults to <<>>",
+       fun hostname_key_shapes/0},
+      {"code_change/4 on an old record: no owner_key, whole AgentInfo in the hostname slot",
+       fun code_change_pure_pre_g1_tuple/0},
       {"stream handler death triggers disconnect", fun stream_handler_death/0},
       {"stream handler death in connecting state", fun stream_handler_death_connecting/0},
       {"HA WS-4 4.4: reannounce for the CURRENT session re-sends CONNECTED",
@@ -202,6 +216,94 @@ streaming_keeps_running() ->
     ?assertEqual(1, maps:get(pending_cmds, Info)),
     stop_agent(Pid).
 
+%% A CommandResponse carries `plugin' only on the Guardian side channel; a
+%% reply to a dispatched command decodes it as the proto3 default <<>>. The
+%% duration histogram must be labelled with the plugin the command was
+%% DISPATCHED for (what yuzu_gw_commands_dispatched_total uses), so the two
+%% series join; reading the response's field labelled every reply plugin="".
+completed_carries_dispatched_plugin() ->
+    {Pid, _} = start_agent(<<"ccp-1">>, self()),
+    FanoutRef = make_ref(),
+    meck:reset(telemetry),
+    yuzu_gw_agent:dispatch(Pid, #{command_id => <<"cmd-cp1">>, plugin => <<"svc">>},
+                           {self(), FanoutRef}),
+    receive {send_command, _} -> ok after 1000 -> ok end,
+    Pid ! {stream_data, #{command_id => <<"cmd-cp1">>, status => 'SUCCESS',
+                          plugin => <<>>, action => <<>>}},
+    receive {command_response, FanoutRef, _, _} -> ok
+    after 1000 -> ?assert(false, "Expected command_response")
+    end,
+    _ = sys:get_state(Pid),
+    Events = [{E, Meta} || {_, {telemetry, execute, [E, _, Meta]}, _}
+                               <- meck:history(telemetry),
+                           E =:= [yuzu, gw, command, dispatched]
+                               orelse E =:= [yuzu, gw, command, completed]],
+    ?assertMatch([{[yuzu, gw, command, dispatched], #{plugin := <<"svc">>}},
+                  {[yuzu, gw, command, completed],
+                   #{plugin := <<"svc">>, status := 'SUCCESS'}}], Events),
+    stop_agent(Pid).
+
+%% A pending entry written by a version that did not keep the plugin is a
+%% 3-tuple; after code_change/4 it completes (labelled unknown) instead of
+%% crashing the agent process on the 4-tuple match.
+code_change_upgrades_legacy_pending() ->
+    {Pid, _} = start_agent(<<"ccl-1">>, self()),
+    FanoutRef = make_ref(),
+    yuzu_gw_agent:dispatch(Pid, #{command_id => <<"cmd-l1">>, plugin => <<"svc">>},
+                           {self(), FanoutRef}),
+    receive {send_command, _} -> ok after 1000 -> ok end,
+    %% Rewrite the entry to the old 3-tuple shape: the pending map is the
+    %% only field of the data record holding the key <<"cmd-l1">>.
+    Downgrade = fun(#{<<"cmd-l1">> := {R, F, T, _Plugin}} = M) -> M#{<<"cmd-l1">> := {R, F, T}};
+                   (Other) -> Other
+                end,
+    _ = sys:replace_state(Pid, fun({St, Data}) ->
+                                       Fields = [Downgrade(E) || E <- tuple_to_list(Data)],
+                                       {St, list_to_tuple(Fields)}
+                               end),
+    ok = sys:suspend(Pid),
+    ok = sys:change_code(Pid, yuzu_gw_agent, old_vsn, []),
+    ok = sys:resume(Pid),
+    meck:reset(telemetry),
+    Pid ! {stream_data, #{command_id => <<"cmd-l1">>, status => 'SUCCESS'}},
+    receive {command_response, FanoutRef, _, _} -> ok
+    after 1000 -> ?assert(false, "Expected command_response")
+    end,
+    _ = sys:get_state(Pid),
+    ?assert(is_process_alive(Pid)),
+    ?assertMatch([#{plugin := <<"unknown">>}],
+                 [Meta || {_, {telemetry, execute, [[yuzu, gw, command, completed], _, Meta]}, _}
+                              <- meck:history(telemetry)]),
+    stop_agent(Pid).
+
+%% CommandResponse.action (field 8) is what the server's registry.write audit hook keys on for a
+%% gateway-connected agent, so an ordinary response frame must reach the waiting caller with it
+%% intact, on a RUNNING frame and on the terminal one. The Guardian-shaped wire test does not cover
+%% this hop (unsolicited "__guard__" frames carry no command_id and are intercepted before it).
+streaming_forwards_action() ->
+    {Pid, _} = start_agent(<<"sfa-1">>, self()),
+    FanoutRef = make_ref(),
+    CmdId = <<"registry-0123456789abcdef">>,
+    yuzu_gw_agent:dispatch(Pid, #{command_id => CmdId, plugin => <<"registry">>},
+                           {self(), FanoutRef}),
+    receive {send_command, _} -> ok after 1000 -> ok end,
+    Pid ! {stream_data, #{command_id => CmdId, status => 'RUNNING',
+                          output => <<"audit|op=set_value">>, action => <<"set_value">>}},
+    receive
+        {command_response, FanoutRef, _, Running} ->
+            ?assertEqual(<<"set_value">>, maps:get(action, Running, undefined))
+    after 1000 ->
+        ?assert(false, "Expected the RUNNING command_response")
+    end,
+    Pid ! {stream_data, #{command_id => CmdId, status => 'SUCCESS', action => <<"set_value">>}},
+    receive
+        {command_response, FanoutRef, _, Terminal} ->
+            ?assertEqual(<<"set_value">>, maps:get(action, Terminal, undefined))
+    after 1000 ->
+        ?assert(false, "Expected the terminal command_response")
+    end,
+    stop_agent(Pid).
+
 streaming_orphaned_response() ->
     {Pid, _} = start_agent(<<"sor-1">>, self()),
     %% Send response for a command we never dispatched — should not crash.
@@ -314,6 +416,120 @@ get_info_works() ->
     ?assertEqual(<<"gi-1">>, maps:get(agent_id, Info)),
     ?assertEqual(streaming, maps:get(state, Info)),
     ?assert(is_integer(maps:get(connected_at, Info))),
+    stop_agent(Pid).
+
+%% The owner keeps the hostname alone (measured 2026-10-26): the hostname
+%% field replaces the whole AgentInfo.
+%% An owner started directly (no owner_key) keeps its RegisterRequest in
+%% register_req, and so one copy of the AgentInfo there; the hostname field
+%% must not add a second. A marker in another AgentInfo field therefore occurs
+%% exactly once in the process's state (twice in earlier builds), and get_info/1
+%% still answers hostname and plugins.
+owner_keeps_hostname_not_agent_info() ->
+    Marker = <<"MARKER-g1-description">>,
+    AgentInfo = #{hostname => <<"host-g1">>,
+                  platform => #{os => <<"linux">>},
+                  plugins  => [#{name => <<"svc">>, description => Marker}]},
+    Args = #{agent_id     => <<"g1-1">>,
+             session_id   => <<"sess-g1-1">>,
+             stream_pid   => self(),
+             agent_info   => AgentInfo,
+             register_req => #{info => AgentInfo},
+             peer_addr    => <<"127.0.0.1">>},
+    {ok, Pid} = yuzu_gw_agent:start_link(Args),
+    unlink(Pid),
+    {ok, Info} = yuzu_gw_agent:get_info(Pid),
+    ?assertEqual(<<"host-g1">>, maps:get(hostname, Info)),
+    ?assertEqual([<<"svc">>], maps:get(plugins, Info)),
+    ?assertNot(maps:is_key(agent_info, Info)),
+    {_State, Data} = sys:get_state(Pid),
+    ?assertEqual(1, length(binary:matches(term_to_binary(Data), Marker))),
+    stop_agent(Pid).
+
+%% The hostname is read from a binary key or an atom key of the AgentInfo,
+%% and is <<>> when the AgentInfo has none.
+hostname_key_shapes() ->
+    Cases = [{<<"g1-key-bin">>, #{<<"hostname">> => <<"h">>}, <<"h">>},
+             {<<"g1-key-atom">>, #{hostname => <<"h">>}, <<"h">>},
+             {<<"g1-key-none">>, #{}, <<>>}],
+    lists:foreach(
+      fun({Id, Info, Want}) ->
+              {ok, Pid} = yuzu_gw_agent:start_link(#{agent_id   => Id,
+                                                      session_id => <<Id/binary, "-s">>,
+                                                      stream_pid => self(),
+                                                      agent_info => Info,
+                                                      peer_addr  => <<"127.0.0.1">>}),
+              unlink(Pid),
+              {ok, Got} = yuzu_gw_agent:get_info(Pid),
+              ?assertEqual({Id, Want}, {Id, maps:get(hostname, Got)}),
+              stop_agent(Pid)
+      end, Cases).
+
+%% code_change/4 called directly on a record from before both owner restart
+%% (no owner_key) and the hostname-only owner (one element short, the AgentInfo
+%% map in the hostname slot). The tuple is built from a live owner's state, so the
+%% test does not hard-code the record: the hostname slot is the one element
+%% holding the owner's unique hostname, and the last element is dropped.
+code_change_pure_pre_g1_tuple() ->
+    Id = <<"g1-cc-pure">>,
+    {ok, Pid} = yuzu_gw_agent:start_link(#{agent_id   => Id,
+                                            session_id => <<Id/binary, "-s">>,
+                                            stream_pid => self(),
+                                            agent_info => #{hostname => <<"h-cc-pure-slot">>},
+                                            peer_addr  => <<"127.0.0.1">>}),
+    unlink(Pid),
+    {State, Live} = sys:get_state(Pid),
+    stop_agent(Pid),
+    Elems = tuple_to_list(Live),
+    [Slot] = [I || {I, E} <- lists:zip(lists:seq(1, length(Elems)), Elems),
+                   E =:= <<"h-cc-pure-slot">>],
+    Size = tuple_size(Live),
+    Short = erlang:delete_element(Size, Live),
+    Cases = [{#{<<"hostname">> => <<"h">>, <<"plugins">> => []}, <<"h">>},
+             {#{hostname => <<"h">>, plugins => []}, <<"h">>},
+             {#{plugins => []}, <<>>}],
+    lists:foreach(
+      fun({Info, Want}) ->
+              Old = setelement(Slot, Short, Info),
+              {ok, State, New} = yuzu_gw_agent:code_change(old_vsn, State, Old, []),
+              ?assertEqual(Size, tuple_size(New)),
+              ?assertEqual(Want, element(Slot, New)),
+              ?assertEqual(undefined, element(Size, New))
+      end, Cases).
+
+%% The owner keeps the hostname alone: a #data record from an earlier build
+%% holds the whole AgentInfo map in the hostname position. code_change/4
+%% reduces it to the hostname, and the upgraded owner still answers get_info/1 and dispatches.
+code_change_reduces_agent_info_to_hostname() ->
+    Args = #{agent_id   => <<"g1-cc">>,
+             session_id => <<"sess-g1-cc">>,
+             stream_pid => self(),
+             agent_info => #{hostname => <<"host-g1-cc">>,
+                             plugins  => [#{name => <<"svc">>}]},
+             peer_addr  => <<"127.0.0.1">>},
+    {ok, Pid} = yuzu_gw_agent:start_link(Args),
+    unlink(Pid),
+    OldInfo = #{hostname => <<"host-g1-cc">>, plugins => [#{name => <<"svc">>}]},
+    %% Put the old AgentInfo map where the hostname is: the only field of the
+    %% record that holds the binary <<"host-g1-cc">>.
+    Upgrade = fun(<<"host-g1-cc">>) -> OldInfo; (Other) -> Other end,
+    _ = sys:replace_state(Pid, fun({St, Data}) ->
+                                       {St, list_to_tuple([Upgrade(E) || E <- tuple_to_list(Data)])}
+                               end),
+    {_, Old} = sys:get_state(Pid),
+    ?assert(lists:member(OldInfo, tuple_to_list(Old))),
+    ok = sys:suspend(Pid),
+    ok = sys:change_code(Pid, yuzu_gw_agent, old_vsn, []),
+    ok = sys:resume(Pid),
+    {_, New} = sys:get_state(Pid),
+    ?assertNot(lists:member(OldInfo, tuple_to_list(New))),
+    {ok, Info} = yuzu_gw_agent:get_info(Pid),
+    ?assertEqual(<<"host-g1-cc">>, maps:get(hostname, Info)),
+    yuzu_gw_agent:dispatch(Pid, #{command_id => <<"cmd-g1-cc">>, plugin => <<"svc">>},
+                           {self(), make_ref()}),
+    receive {send_command, _} -> ok
+    after 2000 -> ?assert(false, "Expected {send_command, _} after code_change")
+    end,
     stop_agent(Pid).
 
 stream_handler_death() ->
@@ -429,3 +645,12 @@ wait_for_death(Pid, Timeout) ->
         demonitor(MonRef, [flush]),
         ?assert(false, {process_still_alive, Pid})
     end.
+
+%% hostname_of/1 keeps the record's `hostname :: binary()' type true: a
+%% binary under either key passes through, anything else becomes <<>>.
+hostname_of_is_always_binary_test_() ->
+    [?_assertEqual(<<"h1">>, yuzu_gw_agent:hostname_of(#{hostname => <<"h1">>})),
+     ?_assertEqual(<<"h2">>, yuzu_gw_agent:hostname_of(#{<<"hostname">> => <<"h2">>})),
+     ?_assertEqual(<<>>, yuzu_gw_agent:hostname_of(#{})),
+     ?_assertEqual(<<>>, yuzu_gw_agent:hostname_of(#{hostname => undefined})),
+     ?_assertEqual(<<>>, yuzu_gw_agent:hostname_of(#{hostname => "a-list"}))].

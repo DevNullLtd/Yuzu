@@ -2,7 +2,7 @@
  * test_rest_result_sets_async.cpp — HTTP-level coverage for the async
  * result-set producers added in scope-walking PR-D:
  *
- *   POST /api/v1/result-sets/from-tar-query
+ *   POST /api/v1/result-sets/from-echo-query
  *   POST /api/v1/result-sets/from-instruction-result
  *   POST /api/v1/result-sets/{id}/re-eval
  *
@@ -16,6 +16,9 @@
  * row, the no-agents / no-dispatch error paths, and the re-eval sibling rule.
  */
 
+#include "agent_registry.hpp"
+#include "command_capability.hpp"
+#include "event_bus.hpp"
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
 #include "inventory_store.hpp"
@@ -24,8 +27,12 @@
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "response_store.hpp"
 #include "rest_api_v1.hpp"
+#include "result_set_members.hpp"
 #include "result_set_store.hpp"
+#include "scope_engine.hpp"
+#include "test_forensics_tier_fixture.hpp"
 #include "test_route_sink.hpp"
 
 #include <yuzu/metrics.hpp>
@@ -36,14 +43,19 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <expected>
+#include <format>
+#include <fstream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 using namespace yuzu::server;
 using yuzu::server::pg::PgConn;
@@ -73,6 +85,35 @@ yuzu::test::PgTestTemplate result_set_tpl{
         if (!store.is_open())
             throw std::runtime_error("resultset template: store failed to migrate");
     }};
+
+// A catalogue row with no secret parameter: what the fake dry run answers by default.
+constexpr CommandCapability kPlainRow{
+    .plugin = "filehash",
+    .action = "check",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Infrastructure",
+    .operation = yuzu::server::authz::Operation::Read,
+    .risk_tier = yuzu::server::authz::RiskTier::Low,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::None,
+};
+// A row that takes a delivered secret by reference (ADR-3011), shaped as `secret_row_well_formed`
+// requires.
+constexpr CommandCapability kSecretRefRow{
+    .plugin = "filehash",
+    .action = "check",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Infrastructure",
+    .operation = yuzu::server::authz::Operation::Read,
+    .risk_tier = yuzu::server::authz::RiskTier::Medium,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::AdminOrApproval,
+    .param_escalation_key = "secret_ref",
+    .param_escalation_securable = "PluginSecret",
+    .secret_param = "secret_ref",
+};
 
 struct DispatchCall {
     std::string plugin, action, scope_expr;
@@ -111,7 +152,7 @@ struct AsyncHarness {
     /// Recorded audit events (verb, result, detail) — the unwired-gate refusal
     /// must leave durable evidence, not just a status code.
     struct AuditCall {
-        std::string action, result, detail;
+        std::string action, result, detail, target_id;
     };
     std::vector<AuditCall> audits;
     /// AuditFn return value. false models a lost evidence row, which must
@@ -185,10 +226,19 @@ struct AsyncHarness {
     bool wire_fleet_read_fn{true};
     bool wire_all_agent_ids_fn{true};
 
+    /// The dispatch dry run the producers consult before any record is written (ADR-3011).
+    /// Default: every pair is admitted and carries no secret parameter. A test sets `authorize_row`
+    /// to the catalogue row the dry run answers (static storage: its names are string_views).
+    const CommandCapability* authorize_row{nullptr};
+    int authorize_calls{0};
+    bool wire_authorize{true}; ///< false: left unwired at registration (constructor argument)
+
     explicit AsyncHarness(pg::PgPool& pool, bool with_dispatch = true,
                           InventoryStore* inv = nullptr, bool with_exec_visible = true,
-                          bool with_fleet_read_fn = true, bool with_all_agent_ids_fn = true)
-        : inventory(inv), wire_dispatch(with_dispatch), wire_exec_visible(with_exec_visible),
+                          bool with_fleet_read_fn = true, bool with_all_agent_ids_fn = true,
+                          bool with_forensics_set = false, bool with_instruction_store = true,
+                          bool with_authorize = true)
+        : inventory(inv), wire_authorize(with_authorize), wire_dispatch(with_dispatch), wire_exec_visible(with_exec_visible),
           wire_fleet_read_fn(with_fleet_read_fn), wire_all_agent_ids_fn(with_all_agent_ids_fn) {
         permit_exec = true; // each harness starts permissive
 
@@ -239,9 +289,9 @@ struct AsyncHarness {
             };
         }
         auto audit_fn = [this](const httplib::Request&, const std::string& action,
-                               const std::string& result, const std::string&, const std::string&,
-                               const std::string& detail) -> bool {
-            audits.push_back({action, result, detail});
+                               const std::string& result, const std::string&,
+                               const std::string& target_id, const std::string& detail) -> bool {
+            audits.push_back({action, result, detail, target_id});
             return audit_ok;
         };
 
@@ -264,6 +314,16 @@ struct AsyncHarness {
             };
         }
 
+        RestApiV1::AuthorizeDispatchFn authorize_fn;
+        if (wire_authorize) {
+            authorize_fn = [this](const yuzu::server::DispatchCaller&, std::string_view,
+                                  std::string_view)
+                -> std::expected<CommandCapability, yuzu::server::detail::DispatchDenial> {
+                ++authorize_calls;
+                return authorize_row ? *authorize_row : kPlainRow;
+            };
+        }
+
         RestApiV1::ExecVisibleFn exec_visible_fn;
         if (wire_exec_visible) {
             exec_visible_fn = [this](const auth::Session&) -> yuzu::server::authz::VisibleSet {
@@ -282,12 +342,18 @@ struct AsyncHarness {
                 [this]() -> std::vector<std::string> { return all_agent_ids_override; });
         }
 
+        // The real catalogue-derived Forensics set, as the server wires it before the routes. Off by
+        // default: only the Forensics-source refusal cases need it.
+        if (with_forensics_set)
+            api.set_forensics_plugin_set(&yuzu::server::test::forensics_plugin_set());
+
         api.register_routes(sink, auth_fn, perm_fn, audit_fn,
                             /*rbac_store=*/nullptr, /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
-                            /*quarantine_store=*/nullptr, /*response_store=*/nullptr, instr.get(),
+                            /*quarantine_store=*/nullptr, /*response_store=*/nullptr,
+                            with_instruction_store ? instr.get() : nullptr,
                             tracker.get(), /*schedule_engine=*/nullptr,
                             /*approval_manager=*/nullptr,
-                            /*tag_store=*/nullptr, /*audit_store=*/nullptr, /*service_group_fn=*/{},
+                            /*tag_store=*/nullptr, /*audit_store=*/nullptr,
                             /*tag_push_fn=*/{}, inventory,
                             /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
                             /*device_token_store=*/nullptr, /*license_store=*/nullptr,
@@ -301,7 +367,10 @@ struct AsyncHarness {
                             /*engine_principal_store=*/nullptr, /*access_review_store=*/nullptr,
                             /*auth_db=*/nullptr, /*directory_sync=*/nullptr,
                             /*stream_budget=*/nullptr, exec_visible_fn,
-                            /*list_read_fn=*/{}, fleet_read_fn);
+                            /*list_read_fn=*/{}, fleet_read_fn, /*agents_fn=*/{},
+                            /*response_visible_set_fn=*/{}, /*verify_api=*/nullptr,
+                            /*device_api=*/nullptr, /*dex_api=*/nullptr, /*dex_perf_api=*/nullptr,
+                            /*guardian_api=*/nullptr, /*tier_policy_fn=*/{}, authorize_fn);
     }
 
     /// Header value from the most recent `post`, "" if absent. Kept so a test
@@ -342,11 +411,28 @@ std::optional<ResultSet> get_ok(ResultSetStore& s, const std::string& id) {
     return *r;
 }
 
-std::string make_instruction(InstructionStore& s) {
+// A definition whose result_schema declares plain pipe-row columns. The plugin is one outside the Forensics
+// tier: a Forensics plugin (certificates among them) cannot seed a result set on a real server.
+std::string make_cert_instruction(InstructionStore& s) {
+    InstructionDefinition def;
+    def.name = "OS version";
+    def.version = "1.0";
+    def.plugin = "os_info";
+    def.action = "version";
+    def.type = "question";
+    def.description = "os version rows";
+    def.result_schema =
+        R"([{"name":"subject","type":"string"},{"name":"issuer","type":"string"},{"name":"thumbprint","type":"string"}])";
+    def.enabled = true;
+    auto id = s.create_definition(def);
+    REQUIRE(id.has_value());
+    return *id;
+}
+std::string make_instruction(InstructionStore& s, const char* plugin = "filehash") {
     InstructionDefinition def;
     def.name = "Chrome hash check";
     def.version = "1.0";
-    def.plugin = "filehash";
+    def.plugin = plugin;
     def.action = "check";
     def.type = "action";
     def.description = "hash check";
@@ -371,51 +457,51 @@ std::string nested_array(int depth) {
 
 } // namespace
 
-TEST_CASE("from-tar-query: 202 pending, dispatch to __all__ when no parent",
-          "[pg][result_set][async][tar]") {
+TEST_CASE("from-echo-query: 202 pending, dispatch to __all__ when no parent",
+          "[pg][result_set][async][echo]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     int status = 0;
-    auto j = h.post("/api/v1/result-sets/from-tar-query",
-                    R"({"sql":"SELECT pid FROM process_live","name":"chrome-procs"})", status);
+    auto j = h.post("/api/v1/result-sets/from-echo-query",
+                    R"({"sql":"SELECT name FROM $Process_Hourly","name":"chrome-procs"})", status);
     REQUIRE(status == 202);
     auto data = j["data"];
     REQUIRE(data["status"] == "pending");
-    REQUIRE(data["source_kind"] == "tar_query");
+    REQUIRE(data["source_kind"] == "echo_query");
     REQUIRE_FALSE(data["source_execution_id"].get<std::string>().empty());
 
-    // Dispatch happened with tar/sql, an EXPLICIT `__all__` scope, sql param.
+    // Dispatch happened with echo/sql, an EXPLICIT `__all__` scope, sql param.
     // This case's name always said `__all__`; the assertion used to be
     // `scope_expr.empty()`, because empty was the proxy for broadcast at the
     // dispatch sink. #2500 inverted that default — empty now reaches nobody —
     // so the producer names the broadcast and the assertion finally matches
     // the name it has had all along.
     REQUIRE(h.calls.size() == 1);
-    REQUIRE(h.calls[0].plugin == "tar");
+    REQUIRE(h.calls[0].plugin == "echo");
     REQUIRE(h.calls[0].action == "sql");
     REQUIRE(h.calls[0].scope_expr == "__all__");
-    REQUIRE(h.calls[0].params.at("sql") == "SELECT pid FROM process_live");
+    REQUIRE(h.calls[0].params.at("sql") == "SELECT name FROM $Process_Hourly");
     // execution_id was minted BEFORE dispatch (create-before-dispatch).
     REQUIRE(h.calls[0].execution_id == data["source_execution_id"].get<std::string>());
 
-    // The row landed pending with the default tar matcher.
+    // The row landed pending with the default echo matcher.
     auto row = get_ok(*h.store, data["id"].get<std::string>());
     REQUIRE(row.has_value());
     REQUIRE(row->status == ResultSetStatus::Pending);
-    REQUIRE(row->matcher.find("tar_rows_ge") != std::string::npos);
+    REQUIRE(row->matcher.find("echo_rows_ge") != std::string::npos);
 }
 
-TEST_CASE("from-tar-query: parent_id scopes dispatch via from_result_set:",
-          "[pg][result_set][async][tar]") {
+TEST_CASE("from-echo-query: parent_id scopes dispatch via from_result_set:",
+          "[pg][result_set][async][echo]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     auto parent = h.seed_materialized("win-fleet", {"a1", "a2"});
     int status = 0;
-    auto j = h.post("/api/v1/result-sets/from-tar-query",
+    auto j = h.post("/api/v1/result-sets/from-echo-query",
                     R"({"sql":"SELECT 1","parent_id":")" + parent + R"("})", status);
     REQUIRE(status == 202);
     REQUIRE(h.calls.size() == 1);
@@ -426,8 +512,8 @@ TEST_CASE("from-tar-query: parent_id scopes dispatch via from_result_set:",
     REQUIRE(*row->parent_id == parent);
 }
 
-TEST_CASE("from-tar-query: parent alias is pre-resolved to canonical id",
-          "[pg][result_set][async][tar][alias]") {
+TEST_CASE("from-echo-query: parent alias is pre-resolved to canonical id",
+          "[pg][result_set][async][echo][alias]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
@@ -435,34 +521,34 @@ TEST_CASE("from-tar-query: parent alias is pre-resolved to canonical id",
     auto canonical = h.seed_materialized("my-alias", {"a1"});
     int status = 0;
     // parent_id given as the human alias, not the rs_ id.
-    auto j = h.post("/api/v1/result-sets/from-tar-query",
+    auto j = h.post("/api/v1/result-sets/from-echo-query",
                     R"({"sql":"SELECT 1","parent_id":"my-alias"})", status);
     REQUIRE(status == 202);
     REQUIRE(h.calls[0].scope_expr == "from_result_set:" + canonical);
     REQUIRE(*get_ok(*h.store, j["data"]["id"].get<std::string>())->parent_id == canonical);
 }
 
-TEST_CASE("from-tar-query: unknown parent alias 404s, no dispatch",
-          "[pg][result_set][async][tar][alias]") {
+TEST_CASE("from-echo-query: unknown parent alias 404s, no dispatch",
+          "[pg][result_set][async][echo][alias]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query",
+    h.post("/api/v1/result-sets/from-echo-query",
            R"({"sql":"SELECT 1","parent_id":"nonexistent-alias"})", status);
     REQUIRE(status == 404);
     REQUIRE(h.calls.empty());
 }
 
-TEST_CASE("from-tar-query: include_empty selects the any_response matcher",
-          "[pg][result_set][async][tar]") {
+TEST_CASE("from-echo-query: include_empty selects the any_response matcher",
+          "[pg][result_set][async][echo]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     int status = 0;
-    auto j = h.post("/api/v1/result-sets/from-tar-query",
+    auto j = h.post("/api/v1/result-sets/from-echo-query",
                     R"({"sql":"SELECT 1","include_empty":true})", status);
     REQUIRE(status == 202);
     REQUIRE(get_ok(*h.store, j["data"]["id"].get<std::string>())->matcher.find("any_response") !=
@@ -473,34 +559,34 @@ TEST_CASE("from-tar-query: include_empty selects the any_response matcher",
 // type_error on a type mismatch rather than coercing - a non-boolean
 // include_empty must be a clean 400, never an uncaught exception (matches
 // MCP's identical fix on the same field, same handler shape).
-TEST_CASE("from-tar-query: a non-boolean include_empty is refused with 400, never an "
+TEST_CASE("from-echo-query: a non-boolean include_empty is refused with 400, never an "
           "uncaught nlohmann::json::type_error",
-          "[pg][result_set][async][tar]") {
+          "[pg][result_set][async][echo]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query",
+    h.post("/api/v1/result-sets/from-echo-query",
            R"({"sql":"SELECT 1","include_empty":"yes"})", status);
     CHECK(status == 400);
     CHECK(h.calls.empty());
 }
 
-TEST_CASE("from-tar-query: missing sql is 400, no dispatch", "[pg][result_set][async][tar]") {
+TEST_CASE("from-echo-query: missing sql is 400, no dispatch", "[pg][result_set][async][echo]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query", R"({"name":"x"})", status);
+    h.post("/api/v1/result-sets/from-echo-query", R"({"name":"x"})", status);
     REQUIRE(status == 400);
     REQUIRE(h.calls.empty());
 }
 
-TEST_CASE("from-tar-query: a type-mismatched sql is refused with 400, never an "
+TEST_CASE("from-echo-query: a type-mismatched sql is refused with 400, never an "
           "uncaught nlohmann::json::type_error",
-          "[pg][result_set][async][tar][security][4406]") {
+          "[pg][result_set][async][echo][security][4406]") {
     // #4406 fix: body.value("sql", "") threw on a non-string sql rather than
     // coercing. Same guard shape as the pre-existing include_empty check
     // above, now applied to sql too.
@@ -509,15 +595,15 @@ TEST_CASE("from-tar-query: a type-mismatched sql is refused with 400, never an "
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     int status = 0;
-    auto j = h.post("/api/v1/result-sets/from-tar-query", R"({"sql":12345})", status);
+    auto j = h.post("/api/v1/result-sets/from-echo-query", R"({"sql":12345})", status);
     CHECK(status == 400);
     CHECK(h.calls.empty());
     CHECK(j["error"]["message"].get<std::string>().find("'sql' is required") != std::string::npos);
 }
 
-TEST_CASE("from-tar-query: a type-mismatched name is refused with 400, never an "
+TEST_CASE("from-echo-query: a type-mismatched name is refused with 400, never an "
           "uncaught nlohmann::json::type_error",
-          "[pg][result_set][async][tar][security][4406]") {
+          "[pg][result_set][async][echo][security][4406]") {
     // Adversarial-review finding: body.value("name", "") at the run_async call
     // site threw the same way sql/instruction_id did before #4406's fix -
     // missed in the first pass because name is passed inline as an argument,
@@ -528,15 +614,15 @@ TEST_CASE("from-tar-query: a type-mismatched name is refused with 400, never an 
     AsyncHarness h(pool);
     int status = 0;
     auto j =
-        h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1","name":123})", status);
+        h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1","name":123})", status);
     CHECK(status == 400);
     CHECK(h.calls.empty());
     CHECK(j["error"]["message"].get<std::string>().find("name must be a JSON string") !=
           std::string::npos);
 }
 
-TEST_CASE("from-tar-query: an oversized name is refused with 400, never dispatched",
-          "[pg][result_set][async][tar][security]") {
+TEST_CASE("from-echo-query: an oversized name is refused with 400, never dispatched",
+          "[pg][result_set][async][echo][security]") {
     // PR review finding: same missing kResultSetNameMaxLen length cap as
     // the generic create route's own oversized-name test.
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
@@ -547,7 +633,7 @@ TEST_CASE("from-tar-query: an oversized name is refused with 400, never dispatch
     body["sql"] = "SELECT 1";
     body["name"] = std::string(257, 'n');
     int status = 0;
-    auto j = h.post("/api/v1/result-sets/from-tar-query", body.dump(), status);
+    auto j = h.post("/api/v1/result-sets/from-echo-query", body.dump(), status);
     CHECK(status == 400);
     CHECK(h.calls.empty());
     CHECK(j["error"]["message"].get<std::string>().find("name must be at most 256 bytes") !=
@@ -555,7 +641,7 @@ TEST_CASE("from-tar-query: an oversized name is refused with 400, never dispatch
 }
 
 TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not widened",
-          "[pg][result_set][async][tar][targeting][security]") {
+          "[pg][result_set][async][echo][targeting][security]") {
     // PG-port note (merge of #2500's dev-side case into the ADR-0036 branch):
     // the harness is now Postgres-backed, so the fixture preamble matches the
     // sibling cases and the case carries [pg] (shard-partition invariant —
@@ -577,7 +663,7 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
     SECTION("numeric parent_id") {
         AsyncHarness h(pool);
         int status = 0;
-        h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1","parent_id":123})",
+        h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1","parent_id":123})",
                status);
         REQUIRE(status == 400);
         REQUIRE(h.calls.empty());
@@ -585,7 +671,7 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
     SECTION("empty-string parent_id") {
         AsyncHarness h(pool);
         int status = 0;
-        h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1","parent_id":""})",
+        h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1","parent_id":""})",
                status);
         REQUIRE(status == 400);
         REQUIRE(h.calls.empty());
@@ -596,7 +682,7 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
         // indistinguishable here, and only one of them wants the entire fleet.
         AsyncHarness h(pool);
         int status = 0;
-        h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1","parent_id":null})",
+        h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1","parent_id":null})",
                status);
         REQUIRE(status == 400);
         REQUIRE(h.calls.empty());
@@ -609,7 +695,7 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
         // field the caller never sent into the audit trail.
         AsyncHarness h(pool);
         int status = 0;
-        h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1","parent_id":123})",
+        h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1","parent_id":123})",
                status);
         REQUIRE(status == 400);
         CHECK(h.metrics
@@ -636,16 +722,84 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
                            {{"route", "result_set_parent"}, {"reason", "parent_id_empty"}})
                   .value() == 1.0);
     }
+    SECTION("v1 inventory query: since and until are presence-tracked, until of zero and malformed "
+            "bounds are a 400 (#4644)") {
+        InventoryStore inventory{pool};
+        REQUIRE(inventory.is_open());
+        inventory.upsert("bound-agent-1", "bound_src", R"({"n":1})", 100);
+        inventory.upsert("bound-agent-2", "bound_src", R"({"n":2})", 200);
+        inventory.upsert("bound-agent-3", "bound_src", R"({"n":3})", 300);
+        AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+        int status = 0;
+        const auto rows = [&](const std::string& extra) -> std::size_t {
+            auto j = h.post("/api/v1/inventory/query", R"({"plugin":"bound_src")" + extra + "}",
+                            status);
+            REQUIRE(status == 200);
+            return j["data"].size();
+        };
+        CHECK(rows("") == 3);
+        CHECK(rows(R"(,"since":0)") == 3);
+        CHECK(rows(R"(,"since":200)") == 2);
+        CHECK(rows(R"(,"until":200)") == 2);
+        CHECK(rows(R"(,"since":200,"until":200)") == 1);
+        for (const char* bad : {R"({"until":0})", R"({"until":-5})", R"({"since":-1})",
+                                R"({"since":"1"})", R"({"until":null})", R"({"since":1.5})",
+                                R"({"since":0,"until":0})",
+                                R"({"until":18446744073709551615})"}) {
+            INFO(bad);
+            h.post("/api/v1/inventory/query", bad, status);
+            CHECK(status == 400);
+        }
+        // Valid JSON that is not an object used to reach body.value() and answer a bare 500.
+        for (const char* bad : {"[]", "null", "5", R"("x")", "true"}) {
+            INFO(bad);
+            h.post("/api/v1/inventory/query", bad, status);
+            CHECK(status == 400);
+        }
+    }
+    SECTION("v1 inventory query: limit is read as 64 bits, clamps above 1000 and a zero, negative "
+            "or non-integer value is a 400 (#4644)") {
+        InventoryStore inventory{pool};
+        REQUIRE(inventory.is_open());
+        inventory.upsert("limit-agent-1", "limit_src", R"({"n":1})", 100);
+        inventory.upsert("limit-agent-2", "limit_src", R"({"n":2})", 200);
+        inventory.upsert("limit-agent-3", "limit_src", R"({"n":3})", 300);
+        AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+        int status = 0;
+        const auto rows = [&](const std::string& limit) -> std::size_t {
+            const std::string extra = limit.empty() ? "" : R"(,"limit":)" + limit;
+            auto j = h.post("/api/v1/inventory/query", R"({"plugin":"limit_src")" + extra + "}",
+                            status);
+            REQUIRE(status == 200);
+            return j["data"].size();
+        };
+        CHECK(rows("") == 3); // absent: the default of 100
+        CHECK(rows("2") == 2);
+        CHECK(rows("1") == 1);
+        // 4294967297 wrapped to 1 through the int read and answered one row.
+        CHECK(rows("4294967297") == 3);
+        CHECK(rows("18446744073709551615") == 3);
+        CHECK(rows("1000") == 3);
+        CHECK(rows("1001") == 3); // above the cap clamps, it is not a 400
+        for (const char* bad : {R"({"limit":0})", R"({"limit":-1})", R"({"limit":"5"})",
+                                R"({"limit":5.5})", R"({"limit":null})", R"({"limit":true})"}) {
+            INFO(bad);
+            h.post("/api/v1/inventory/query", bad, status);
+            CHECK(status == 400);
+        }
+    }
     SECTION("from-inventory-query refuses a byte-capped read without creating a set") {
         InventoryStore inventory{pool};
         REQUIRE(inventory.is_open());
         auto lease = pool.acquire();
         REQUIRE(lease);
+        // Nine devices, each under the per-device limit, together over the 8 MiB budget.
         auto seeded = yuzu::server::pg::exec_params(
             lease.get(),
             "INSERT INTO inventory_store.inventory_data "
             "(agent_id, plugin, data_json, collected_at) "
-            "VALUES ('byte-agent', 'custom_large', repeat('x', 8388609), 1)",
+            "SELECT 'byte-' || g, 'custom_large', repeat('x', 1000000), 1 "
+            "FROM generate_series(1, 9) AS g",
             std::vector<std::string>{});
         REQUIRE(seeded.status() == PGRES_COMMAND_OK);
         lease.reset();
@@ -656,13 +810,35 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
         REQUIRE(status == 200);
         CHECK(query["result_truncated_by_cap"] == true);
         REQUIRE(query["data"].is_array());
-        CHECK(query["data"].empty());
+        CHECK(query["data"].size() == 8);
 
-        h.post("/api/v1/result-sets/from-inventory-query", R"({"name":"must-not-exist"})",
-               status);
+        auto refused = h.post("/api/v1/result-sets/from-inventory-query",
+                              R"({"name":"must-not-exist"})", status);
         REQUIRE(status == 503);
+        // UP-9: the refusal names WHICH cap cut the read, and a retry will not change it.
+        const auto message = refused["error"]["message"].get<std::string>();
+        CHECK(message.starts_with("INVENTORY_QUERY_TRUNCATED: byte_cap."));
+        CHECK(message.find("row cap") == std::string::npos);
+        CHECK(refused["error"]["retry_after_ms"].is_null());
+        const auto remediation = refused["error"]["remediation"].get<std::string>();
+        CHECK(remediation.starts_with("no change to this request"));
+        CHECK(remediation.find("POST /api/v1/result-sets (device_ids)") != std::string::npos);
+        REQUIRE_FALSE(h.audits.empty());
+        CHECK(h.audits.back().result == "failure");
+        CHECK(h.audits.back().detail ==
+              "reason=query_truncated source_kind=inventory_query cap=byte_cap");
         std::string next;
         CHECK(h.store->list_by_owner("operator-1", "", 50, next).empty());
+
+        // evaluate over the same read says byte_cap, not row_cap, and is not an empty "all clear".
+        auto evaluated = h.post(
+            "/api/v1/inventory/evaluate",
+            R"({"conditions":[{"plugin":"custom_large","field":"f","op":"exists","value":""}]})",
+            status);
+        REQUIRE(status == 200);
+        CHECK(evaluated["truncated"] == true);
+        CHECK(evaluated["truncated_reason"] == "byte_cap");
+        CHECK(evaluated["result_truncated_by_cap"] == true);
     }
     SECTION("from-inventory-query rejects an oversized conditions[] array before "
             "evaluating it, never creates a set") {
@@ -689,14 +865,14 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
     SECTION("a non-object body is refused, not read as an absent parent_id") {
         AsyncHarness h(pool);
         int status = 0;
-        h.post("/api/v1/result-sets/from-tar-query", R"(["sql"])", status);
+        h.post("/api/v1/result-sets/from-echo-query", R"(["sql"])", status);
         REQUIRE(status == 400);
         CHECK(h.calls.empty());
     }
     SECTION("omitting parent_id still broadcasts — the over-broadness guard") {
         AsyncHarness h(pool);
         int status = 0;
-        h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1"})", status);
+        h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1"})", status);
         REQUIRE(status == 202);
         REQUIRE(h.calls.size() == 1);
         REQUIRE(h.calls[0].scope_expr == "__all__");
@@ -719,19 +895,19 @@ TEST_CASE("#4734 — an oversized parent_id is refused before dispatch, on all t
     const std::string big(65, 'p');
     const std::string exact(yuzu::server::mcp::kResultSetParentIdMaxLen, 'p');
 
-    SECTION("from-tar-query") {
+    SECTION("from-echo-query") {
         AsyncHarness h(pool);
         int status = 0;
         nlohmann::json body;
         body["sql"] = "SELECT 1";
         body["parent_id"] = big;
-        auto j = h.post("/api/v1/result-sets/from-tar-query", body.dump(), status);
+        auto j = h.post("/api/v1/result-sets/from-echo-query", body.dump(), status);
         REQUIRE(status == 400);
         CHECK(j["error"]["message"].get<std::string>().find(
                   "parent_id must be at most 64 bytes") != std::string::npos);
         REQUIRE(h.calls.empty());
     }
-    SECTION("from-tar-query -- exactly 64 bytes clears the length cap (boundary, "
+    SECTION("from-echo-query -- exactly 64 bytes clears the length cap (boundary, "
             "404s on ownership since it's a random unowned id, but never the "
             "length-cap 400)") {
         AsyncHarness h(pool);
@@ -739,7 +915,7 @@ TEST_CASE("#4734 — an oversized parent_id is refused before dispatch, on all t
         nlohmann::json body;
         body["sql"] = "SELECT 1";
         body["parent_id"] = exact;
-        auto j = h.post("/api/v1/result-sets/from-tar-query", body.dump(), status);
+        auto j = h.post("/api/v1/result-sets/from-echo-query", body.dump(), status);
         REQUIRE(status == 404);
         CHECK(j["error"]["message"].get<std::string>().find(
                   "parent_id must be at most 64 bytes") == std::string::npos);
@@ -820,9 +996,9 @@ TEST_CASE("#4734 — an oversized parent_id is refused before dispatch, on all t
 // than resolved. This is the actual behaviour-changing case the fix
 // introduces (see changelog.d and docs/user-manual/server-admin.md's vNEXT
 // entry) -- it had zero test coverage until now.
-TEST_CASE("from-tar-query: a real alias longer than 64 bytes is refused before "
+TEST_CASE("from-echo-query: a real alias longer than 64 bytes is refused before "
           "resolution is attempted (the #4734 alias-length regression)",
-          "[pg][result_set][async][tar][alias][4734]") {
+          "[pg][result_set][async][echo][alias][4734]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
@@ -834,22 +1010,22 @@ TEST_CASE("from-tar-query: a real alias longer than 64 bytes is refused before "
     nlohmann::json body;
     body["sql"] = "SELECT 1";
     body["parent_id"] = long_alias;
-    auto j = h.post("/api/v1/result-sets/from-tar-query", body.dump(), status);
+    auto j = h.post("/api/v1/result-sets/from-echo-query", body.dump(), status);
     REQUIRE(status == 400);
     CHECK(j["error"]["message"].get<std::string>().find("parent_id must be at most 64 bytes") !=
           std::string::npos);
     REQUIRE(h.calls.empty());
 }
 
-TEST_CASE("from-tar-query: zero agents reached is 503, execution cancelled, no pending row",
-          "[pg][result_set][async][tar]") {
+TEST_CASE("from-echo-query: zero agents reached is 503, execution cancelled, no pending row",
+          "[pg][result_set][async][echo]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     h.dispatch_sent = 0; // dispatch reaches nobody
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1"})", status);
+    h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1"})", status);
     REQUIRE(status == 503);
     REQUIRE(h.calls.size() == 1); // dispatch was attempted
     // No pending set persisted (the operator gets a clean failure, not a row
@@ -858,15 +1034,15 @@ TEST_CASE("from-tar-query: zero agents reached is 503, execution cancelled, no p
     REQUIRE(h.store->list_by_owner("operator-1", "", 50, next).empty());
 }
 
-TEST_CASE("from-tar-query: dispatch throw is 500, execution cancelled",
-          "[pg][result_set][async][tar]") {
+TEST_CASE("from-echo-query: dispatch throw is 500, execution cancelled",
+          "[pg][result_set][async][echo]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     h.dispatch_throws = true;
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1"})", status);
+    h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1"})", status);
     REQUIRE(status == 500);
     std::string next;
     REQUIRE(h.store->list_by_owner("operator-1", "", 50, next).empty());
@@ -879,9 +1055,9 @@ TEST_CASE("from-tar-query: dispatch throw is 500, execution cancelled",
 // result_set_store.* locks every other test in this file uses) and assert
 // the new yuzu_exec_tracker_bookkeeping_failed_total{op,surface="rest"}
 // counter.
-TEST_CASE("from-tar-query: zero agents reached AND mark_cancelled itself failing counts "
+TEST_CASE("from-echo-query: zero agents reached AND mark_cancelled itself failing counts "
           "yuzu_exec_tracker_bookkeeping_failed_total{op=mark_cancelled,surface=rest} (#4982)",
-          "[pg][result_set][async][tar][4982]") {
+          "[pg][result_set][async][echo][4982]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4, .lock_timeout_ms = 100}};
     REQUIRE(pool.valid());
@@ -904,7 +1080,7 @@ TEST_CASE("from-tar-query: zero agents reached AND mark_cancelled itself failing
     };
 
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1"})", status);
+    h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1"})", status);
     REQUIRE(status == 503); // unchanged -- mark_cancelled's own failure is silent to the caller
 
     REQUIRE(pg::exec_params(locker.get(), "ROLLBACK", std::vector<std::string>{}).status() ==
@@ -920,10 +1096,10 @@ TEST_CASE("from-tar-query: zero agents reached AND mark_cancelled itself failing
               .value() == 0.0);
 }
 
-TEST_CASE("from-tar-query: set_agents_targeted failing after a real dispatch counts "
+TEST_CASE("from-echo-query: set_agents_targeted failing after a real dispatch counts "
           "yuzu_exec_tracker_bookkeeping_failed_total{op=set_agents_targeted,surface=rest} "
           "(#4982)",
-          "[pg][result_set][async][tar][4982]") {
+          "[pg][result_set][async][echo][4982]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4, .lock_timeout_ms = 100}};
     REQUIRE(pool.valid());
@@ -942,7 +1118,7 @@ TEST_CASE("from-tar-query: set_agents_targeted failing after a real dispatch cou
     };
 
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query",
+    h.post("/api/v1/result-sets/from-echo-query",
           R"({"sql":"SELECT 1","name":"targetedfail"})", status);
     // set_agents_targeted's own failure is swallowed to the caller too -- the
     // row still lands pending (create_pending only touches result_set_store's
@@ -962,13 +1138,13 @@ TEST_CASE("from-tar-query: set_agents_targeted failing after a real dispatch cou
               .value() == 0.0);
 }
 
-TEST_CASE("from-tar-query: 503 when command dispatch is unwired", "[pg][result_set][async][tar]") {
+TEST_CASE("from-echo-query: 503 when command dispatch is unwired", "[pg][result_set][async][echo]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     AsyncHarness h(pool, /*with_dispatch=*/false);
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1"})", status);
+    h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1"})", status);
     REQUIRE(status == 503);
 }
 
@@ -995,6 +1171,187 @@ TEST_CASE("from-instruction-result: 202 pending with operator matcher persisted"
     auto row = get_ok(*h.store, j["data"]["id"].get<std::string>());
     REQUIRE(row->matcher.find("sha256") != std::string::npos);
     REQUIRE(row->matcher.find("value_set") != std::string::npos);
+}
+
+TEST_CASE("from-instruction-result: a Forensics-tier plugin is refused before any execution "
+          "row or dispatch and an ordinary plugin proceeds",
+          "[pg][result_set][async][instruction][forensics]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool, true, nullptr, true, true, true, /*with_forensics_set=*/true);
+    const auto forensics_id = make_instruction(*h.instr, yuzu::server::test::kForensicsPlugin);
+    int status = 0;
+    auto j = h.post("/api/v1/result-sets/from-instruction-result",
+                    R"({"instruction_id":")" + forensics_id + R"("})", status);
+    REQUIRE(status == 400);
+    CHECK(j["error"]["message"].get<std::string>().find(
+              std::string(yuzu::server::kSourceNotSupportedMessage)) != std::string::npos);
+    CHECK(h.calls.empty());                         // nothing was sent
+    CHECK(h.tracker->query_executions({}).empty()); // and no execution row was created
+    REQUIRE_FALSE(h.audits.empty());
+    CHECK(h.audits.back().result == "denied");
+    CHECK(h.audits.back().detail.find("reason=forensics_source") != std::string::npos);
+
+    // The control: an ordinary plugin on the same harness is dispatched.
+    const auto ordinary_id = make_instruction(*h.instr, yuzu::server::test::kOrdinaryPlugin);
+    j = h.post("/api/v1/result-sets/from-instruction-result",
+               R"({"instruction_id":")" + ordinary_id + R"("})", status);
+    REQUIRE(status == 202);
+    CHECK(h.calls.size() == 1);
+}
+
+TEST_CASE("from-instruction-result: a column matcher is bound to the declared columns; "
+          "caller-supplied server-authored keys are refused",
+          "[pg][result_set][async][instruction]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    auto iid = make_cert_instruction(*h.instr);
+    int status = 0;
+    auto j = h.post("/api/v1/result-sets/from-instruction-result",
+                    R"({"instruction_id":")" + iid +
+                        R"(","matcher":{"column":"issuer","op":"contains","value":"eMudhra"}})",
+                    status);
+    REQUIRE(status == 202);
+    auto row = get_ok(*h.store, j["data"]["id"].get<std::string>());
+    auto stored = nlohmann::json::parse(row->matcher);
+    CHECK(stored["declared_columns"] ==
+          nlohmann::json::array({"subject", "issuer", "thumbprint"}));
+    CHECK(stored["plugin"] == "os_info");
+    CHECK(stored["column"] == "issuer");
+
+    // A column the definition does not declare: stored unchanged.
+    j = h.post("/api/v1/result-sets/from-instruction-result",
+               R"({"instruction_id":")" + iid + R"(","matcher":{"column":"nope","op":"exists"}})",
+               status);
+    REQUIRE(status == 202);
+    stored = nlohmann::json::parse(get_ok(*h.store, j["data"]["id"].get<std::string>())->matcher);
+    CHECK_FALSE(stored.contains("declared_columns"));
+    CHECK_FALSE(stored.contains("plugin"));
+
+    const auto calls_before = h.calls.size();
+    for (const char* key : {"declared_columns", "plugin"}) {
+        const std::string val = std::string(key) == "plugin" ? "\"x\"" : "[\"issuer\"]";
+        j = h.post("/api/v1/result-sets/from-instruction-result",
+                   R"({"instruction_id":")" + iid +
+                       R"(","matcher":{"column":"issuer","op":"exists",")" + key + R"(":)" + val +
+                       "}}",
+                   status);
+        CHECK(status == 400);
+        CHECK(j["error"]["message"].get<std::string>().find(key) != std::string::npos);
+    }
+    CHECK(h.calls.size() == calls_before); // nothing dispatched
+}
+
+// #4644: an echo_rows_ge matcher's `n` is stored on the pending row and read by the maintenance
+// tick. A wrong-typed n used to throw out of that tick on every pass; -1 admitted every responder.
+// It is now refused here, before anything is dispatched or stored.
+TEST_CASE("from-instruction-result: a malformed or oversized matcher is refused with 400 and "
+          "dispatches nothing (#4644, #6478)",
+          "[pg][result_set][async][instruction][numeric_params]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    {
+        // The matcher is refused ahead of the instruction store as well: with none wired a field
+        // over its bound is still the permanent 400, and a well-formed request gets the 503.
+        AsyncHarness unwired(pool, true, nullptr, true, true, true, false,
+                             /*with_instruction_store=*/false);
+        const std::string route = "/api/v1/result-sets/from-instruction-result";
+        int status = 0;
+        unwired.post(route,
+                     R"({"instruction_id":"x","matcher":{"op":")" +
+                         std::string(rs_matcher::kMatcherOpMaxBytes + 1, 'x') + R"("}})",
+                     status);
+        CHECK(status == 400);
+        unwired.post(route, R"({"instruction_id":"x","matcher":{"op":"eq"}})", status);
+        CHECK(status == 503);
+    }
+    AsyncHarness h(pool);
+    auto iid = make_instruction(*h.instr);
+    for (const char* n :
+         {"4294967297", "9223372036854775808", "18446744073709551615", "-1", "0", "1e3", "5.5",
+          "\"7\"", "\"\"", "null", "true", "[]", "{}"}) {
+        const std::string body = R"({"instruction_id":")" + iid +
+                                 R"(","matcher":{"kind":"echo_rows_ge","n":)" + n + "}}";
+        INFO(body);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-instruction-result", body, status);
+        CHECK(status == 400);
+        CHECK(j["error"]["message"].get<std::string>().find("matcher.n") != std::string::npos);
+    }
+    // A PRESENT matcher that is not a JSON object, or whose kind is not a string, used to be
+    // dropped silently, i.e. "accept every responder". Both are refused now.
+    for (const char* m : {"\"x\"", "5", "[]", "null", "true", "{\"kind\":1}", "{\"kind\":null}",
+                          "{\"column\":5,\"op\":\"eq\"}", "{\"column\":\"c\",\"op\":[]}",
+                          "{\"column\":\"c\",\"op\":\"eq\",\"value\":5}"}) {
+        const std::string body =
+            R"({"instruction_id":")" + iid + R"(","matcher":)" + m + "}";
+        INFO(body);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-instruction-result", body, status);
+        CHECK(status == 400);
+        CHECK(j["error"]["message"].get<std::string>().find("matcher") != std::string::npos);
+    }
+    // A matcher over the size bound is refused with the one text the MCP twin also sends: a
+    // permanent input error, answered before the definition is looked up (an unknown id too).
+    for (const std::string& id : {iid, std::string("no-such-instruction")}) {
+        INFO(id);
+        const std::string body = R"({"instruction_id":")" + id +
+                                 R"(","matcher":{"column":"c","op":"in","value_set":[")" +
+                                 std::string(rs_matcher::kMatcherMaxBytes, 'v') + R"("]}})";
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-instruction-result", body, status);
+        CHECK(status == 400);
+        CHECK(j["error"]["message"] ==
+              "RESULT_SET_BAD_REQUEST: matcher exceeds 65536 bytes as compact JSON");
+        CHECK_FALSE(j["error"]["correlation_id"].get<std::string>().empty());
+        CHECK(j["error"].at("retry_after_ms").is_null());
+    }
+    // A column, op or value over its byte bound is refused the same way, with the MCP tool's
+    // text behind this route's prefix. Exactly at the bound the matcher is admitted, so the
+    // unknown id is what answers (404).
+    struct Field {
+        const char* key;
+        std::size_t bound;
+    };
+    for (const Field& f : {Field{"column", rs_matcher::kMatcherColumnMaxBytes},
+                           Field{"op", rs_matcher::kMatcherOpMaxBytes},
+                           Field{"value", rs_matcher::kMatcherValueMaxBytes}}) {
+        INFO(f.key);
+        nlohmann::json body{{"instruction_id", "no-such-instruction"},
+                            {"matcher", {{"column", "c"}, {"op", "eq"}, {"value", "v"}}}};
+        body["matcher"][f.key] = std::string(f.bound, 'x');
+        int status = 0;
+        h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+        CHECK(status == 404);
+        body["matcher"][f.key] = std::string(f.bound + 1, 'x');
+        for (const std::string& id : {iid, std::string("no-such-instruction")}) {
+            INFO(id);
+            body["instruction_id"] = id;
+            auto j = h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+            CHECK(status == 400);
+            CHECK(j["error"]["message"] ==
+                  "RESULT_SET_BAD_REQUEST: a matcher field exceeds its bound "
+                  "(column<=128, op<=32, value<=512 bytes)");
+            CHECK_FALSE(j["error"]["correlation_id"].get<std::string>().empty());
+            CHECK(j["error"].at("retry_after_ms").is_null());
+        }
+    }
+    CHECK(h.calls.empty());
+    CHECK(h.store->list_pending().empty());
+
+    // A well-formed threshold still admits and is stored verbatim.
+    int status = 0;
+    auto j = h.post("/api/v1/result-sets/from-instruction-result",
+                    R"({"instruction_id":")" + iid + R"(","matcher":{"kind":"echo_rows_ge","n":2}})",
+                    status);
+    REQUIRE(status == 202);
+    CHECK(h.calls.size() == 1);
+    auto row = get_ok(*h.store, j["data"]["id"].get<std::string>());
+    CHECK(row->matcher.find("\"n\":2") != std::string::npos);
 }
 
 TEST_CASE("from-instruction-result: unknown instruction_id 404s",
@@ -1032,7 +1389,7 @@ TEST_CASE("from-instruction-result: a type-mismatched instruction_id is refused 
 TEST_CASE("from-instruction-result: a type-mismatched name is refused with 400, "
           "never an uncaught nlohmann::json::type_error",
           "[pg][result_set][async][instruction][security][4406]") {
-    // Adversarial-review finding, same as from-tar-query's sibling test above.
+    // Adversarial-review finding, same as from-echo-query's sibling test above.
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
@@ -1237,7 +1594,7 @@ TEST_CASE("from-instruction-result: exact-boundary params are accepted and dispa
     REQUIRE(h.calls.size() == 1);
 }
 
-TEST_CASE("re-eval: tar_query set re-dispatches as a sibling (shares parent)",
+TEST_CASE("re-eval: echo_query set re-dispatches as a sibling (shares parent)",
           "[pg][result_set][async][reeval]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -1245,8 +1602,8 @@ TEST_CASE("re-eval: tar_query set re-dispatches as a sibling (shares parent)",
     AsyncHarness h(pool);
     auto grandparent = h.seed_materialized("ground", {"a1", "a2"});
     int status = 0;
-    // Original tar_query parented at `grandparent`.
-    auto orig = h.post("/api/v1/result-sets/from-tar-query",
+    // Original echo_query parented at `grandparent`.
+    auto orig = h.post("/api/v1/result-sets/from-echo-query",
                        R"({"sql":"SELECT 7","parent_id":")" + grandparent + R"("})", status);
     REQUIRE(status == 202);
     auto orig_id = orig["data"]["id"].get<std::string>();
@@ -1280,7 +1637,7 @@ TEST_CASE("re-eval: a genuinely parentless original still broadcasts (no regress
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     int status = 0;
-    auto orig = h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1"})", status);
+    auto orig = h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1"})", status);
     REQUIRE(status == 202);
     auto orig_id = orig["data"]["id"].get<std::string>();
     REQUIRE_FALSE(get_ok(*h.store, orig_id)->parent_id.has_value());
@@ -1302,7 +1659,7 @@ TEST_CASE("re-eval: refused when the original's live parent was deleted, "
     AsyncHarness h(pool);
     auto parent = h.seed_materialized("narrow-target", {"a1"});
     int status = 0;
-    auto orig = h.post("/api/v1/result-sets/from-tar-query",
+    auto orig = h.post("/api/v1/result-sets/from-echo-query",
                        R"({"sql":"SELECT 1","parent_id":")" + parent + R"("})", status);
     REQUIRE(status == 202);
     auto orig_id = orig["data"]["id"].get<std::string>();
@@ -1345,7 +1702,7 @@ TEST_CASE("re-eval: the parent-gone refusal surfaces a dropped audit row via "
     AsyncHarness h(pool);
     auto parent = h.seed_materialized("narrow-target-2", {"a1"});
     int status = 0;
-    auto orig = h.post("/api/v1/result-sets/from-tar-query",
+    auto orig = h.post("/api/v1/result-sets/from-echo-query",
                        R"({"sql":"SELECT 1","parent_id":")" + parent + R"("})", status);
     REQUIRE(status == 202);
     auto orig_id = orig["data"]["id"].get<std::string>();
@@ -1368,7 +1725,7 @@ TEST_CASE("re-eval: an alias-referenced parent is refused after deletion, never 
     auto parent = h.seed_materialized("my-alias", {"a1"});
     int status = 0;
     // Original parented via the ALIAS, not the canonical rs_ id.
-    auto orig = h.post("/api/v1/result-sets/from-tar-query",
+    auto orig = h.post("/api/v1/result-sets/from-echo-query",
                        R"({"sql":"SELECT 1","parent_id":"my-alias"})", status);
     REQUIRE(status == 202);
     auto orig_id = orig["data"]["id"].get<std::string>();
@@ -1396,10 +1753,10 @@ TEST_CASE("re-eval: refused when a GENERIC-create original's live parent was "
           "[pg][result_set][async][reeval][security][4306]") {
     // Adversarial review (Kimi + Codex) of the #4306 fix found that
     // scope_input_id was ONLY persisted by the two dedicated producer routes
-    // (from-tar-query / from-instruction-result). This route accepts an
+    // (from-echo-query / from-instruction-result). This route accepts an
     // UNRESTRICTED source_kind/source_payload (no allowlist) plus a
     // caller-supplied, owner-checked parent_id -- a row minted here with a
-    // crafted tar_query-shaped payload was indistinguishable at re-eval time
+    // crafted echo_query-shaped payload was indistinguishable at re-eval time
     // from a genuinely parentless original once its parent was deleted, and
     // would have silently broadcast to __all__ (the same #2500 shape #4306
     // itself closed for the producer routes).
@@ -1410,7 +1767,7 @@ TEST_CASE("re-eval: refused when a GENERIC-create original's live parent was "
     auto parent = h.seed_materialized("narrow-target-generic", {"a1"});
     int status = 0;
     auto orig = h.post("/api/v1/result-sets",
-                       R"({"source_kind":"tar_query","source_payload":{"sql":"SELECT 1"},)"
+                       R"({"source_kind":"echo_query","source_payload":{"sql":"SELECT 1"},)"
                        R"("parent_id":")" + parent + R"("})",
                        status);
     REQUIRE(status == 201);
@@ -1459,7 +1816,7 @@ TEST_CASE("re-eval: the parent-gone audit detail neutralises a delimiter-bearing
     AsyncHarness h(pool);
     int status = 0;
     auto orig = h.post("/api/v1/result-sets",
-                       R"({"source_kind":"tar_query",)"
+                       R"({"source_kind":"echo_query",)"
                        R"("source_payload":{"sql":"SELECT 1","scope_input_id":)"
                        R"("evil target_id=rs_other"}})",
                        status);
@@ -1510,7 +1867,7 @@ TEST_CASE("re-eval: a non-object source_payload on a GENERIC-create original wit
     int status = 0;
     // source_payload is a bare JSON STRING, not an object.
     auto orig = h.post("/api/v1/result-sets",
-                       R"({"source_kind":"tar_query","source_payload":"not-an-object",)"
+                       R"({"source_kind":"echo_query","source_payload":"not-an-object",)"
                        R"("parent_id":")" + parent + R"("})",
                        status);
     REQUIRE(status == 201);
@@ -1602,11 +1959,11 @@ TEST_CASE("re-eval: an oversized SQL smuggled onto an existing row is refused, "
           "never re-dispatched",
           "[pg][result_set][async][reeval]") {
     // Gate 8 fix (#2146 Batch B2 follow-up): the re-eval route re-applies the
-    // 100 KiB tar_query cap because the ORIGINAL row may predate the cap (or
+    // 100 KiB echo_query cap because the ORIGINAL row may predate the cap (or
     // was minted through a path that never enforced it) - this test proves
     // that guard actually fires, rather than trusting the comment at the
     // call site. Seeded directly in the store (never through
-    // /from-tar-query, which enforces the cap at creation and would itself
+    // /from-echo-query, which enforces the cap at creation and would itself
     // reject this payload).
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -1615,7 +1972,7 @@ TEST_CASE("re-eval: an oversized SQL smuggled onto an existing row is refused, "
     CreateRequest cr;
     cr.owner_principal = "operator-1";
     cr.name = "legacy-oversized";
-    cr.source_kind = std::string(source_kind::kTarQuery);
+    cr.source_kind = std::string(source_kind::kEchoQuery);
     nlohmann::json payload;
     payload["sql"] = std::string(100001, 'x');
     cr.source_payload = payload.dump();
@@ -1925,7 +2282,7 @@ TEST_CASE("re-eval: params at the exact per-field bounds (32 keys, a "
     REQUIRE(j["data"]["source_kind"] == "instruction_result");
 }
 
-TEST_CASE("re-eval: a type-mismatched sql value on a tar_query row is a clean "
+TEST_CASE("re-eval: a type-mismatched sql value on an echo_query row is a clean "
           "400, never an uncaught type_error",
           "[pg][result_set][async][reeval]") {
     // nlohmann::json::value("sql", "") throws json::type_error on a type
@@ -1942,7 +2299,7 @@ TEST_CASE("re-eval: a type-mismatched sql value on a tar_query row is a clean "
     CreateRequest cr;
     cr.owner_principal = "operator-1";
     cr.name = "legacy-type-mismatched-sql";
-    cr.source_kind = std::string(source_kind::kTarQuery);
+    cr.source_kind = std::string(source_kind::kEchoQuery);
     cr.source_payload = payload.dump();
     auto seeded = h.store->create_materialized(cr, {});
     REQUIRE(seeded.has_value());
@@ -2019,8 +2376,8 @@ TEST_CASE("re-eval: an unparseable source_payload on an instruction_result row "
 // pass if the gate ran after the dispatch.
 // ═══════════════════════════════════════════════════════════════════════════
 
-TEST_CASE("from-tar-query: an authenticated caller WITHOUT Execution:Execute dispatches nothing",
-          "[pg][result_set][async][tar][security]") {
+TEST_CASE("from-echo-query: an authenticated caller WITHOUT Execution:Execute dispatches nothing",
+          "[pg][result_set][async][echo][security]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
@@ -2028,8 +2385,8 @@ TEST_CASE("from-tar-query: an authenticated caller WITHOUT Execution:Execute dis
     AsyncHarness::permit_exec = false; // authenticated, but no Execution grant
 
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query",
-           R"({"sql":"SELECT pid FROM process_live","name":"probe"})", status);
+    h.post("/api/v1/result-sets/from-echo-query",
+           R"({"sql":"SELECT name FROM $Process_Hourly","name":"probe"})", status);
 
     CHECK(status == 403);
     CHECK(h.calls.empty()); // THE assertion: the fleet was never reached
@@ -2064,8 +2421,8 @@ TEST_CASE("re-eval: an authenticated caller WITHOUT Execution:Execute dispatches
     // the grant — proving the gate is on the re-eval route itself, not merely
     // inherited from whoever created the original.
     int status = 0;
-    auto created = h.post("/api/v1/result-sets/from-tar-query",
-                          R"({"sql":"SELECT pid FROM process_live","name":"orig"})", status);
+    auto created = h.post("/api/v1/result-sets/from-echo-query",
+                          R"({"sql":"SELECT name FROM $Process_Hourly","name":"orig"})", status);
     REQUIRE(status == 202);
     const auto rs_id = created["data"]["id"].get<std::string>();
     const auto calls_before = h.calls.size();
@@ -2102,8 +2459,8 @@ TEST_CASE("re-eval: an authenticated caller WITHOUT Execution:Execute dispatches
 // test_mcp_server.cpp's execute_instruction confinement cases.
 // ═══════════════════════════════════════════════════════════════════════════
 
-TEST_CASE("from-tar-query: a confined caller's VisibleSet is derived and threaded into dispatch",
-          "[pg][result_set][async][tar][security][1788]") {
+TEST_CASE("from-echo-query: a confined caller's VisibleSet is derived and threaded into dispatch",
+          "[pg][result_set][async][echo][security][1788]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
@@ -2113,7 +2470,7 @@ TEST_CASE("from-tar-query: a confined caller's VisibleSet is derived and threade
     h.exec_visible_override = std::unordered_set<std::string>{"agent-A"};
 
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1","name":"svc"})", status);
+    h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1","name":"svc"})", status);
     REQUIRE(status == 202);
 
     REQUIRE(h.calls.size() == 1);
@@ -2154,7 +2511,7 @@ TEST_CASE("re-eval: a confined caller's VisibleSet reaches the re-dispatch",
 
     int status = 0;
     auto created =
-        h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 7","name":"o"})", status);
+        h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 7","name":"o"})", status);
     REQUIRE(status == 202);
     const auto rs_id = created["data"]["id"].get<std::string>();
     h.calls.clear();
@@ -2185,7 +2542,7 @@ TEST_CASE("async producers: an UNWIRED exec-visible derivation is an audited 500
     auto iid = make_instruction(*h.instr);
 
     int status = 0;
-    auto j = h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1"})", status);
+    auto j = h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1"})", status);
     CHECK(status == 500);
     CHECK(j.dump().find("RESULT_SET_GATE_UNCONFIGURED") != std::string::npos);
     CHECK(h.calls.empty()); // THE assertion: nothing was dispatched
@@ -2216,7 +2573,7 @@ TEST_CASE("async producers: a LOST evidence row on the unwired-gate refusal is s
     h.audit_ok = false;
 
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1"})", status);
+    h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1"})", status);
     CHECK(status == 500);
     CHECK(h.last_sec_audit_failed == "true");
     CHECK(h.calls.empty()); // still no dispatch
@@ -2229,7 +2586,7 @@ TEST_CASE("async producers: an unfiltered (nullopt) VisibleSet still dispatches 
     REQUIRE(pool.valid());
     AsyncHarness h(pool); // exec_visible_override defaults to nullopt
     int status = 0;
-    h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1"})", status);
+    h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1"})", status);
     REQUIRE(status == 202);
     REQUIRE(h.calls.size() == 1);
     // A genuine global administrator keeps full-fleet reach — that is their
@@ -2316,6 +2673,9 @@ TEST_CASE("from-inventory-query: an oversized name is refused with 400, never "
 // real InventoryStore far enough to exercise the narrowing loop at all.
 // Mirrors the equivalent test already added for preview_scope_targets
 // (test_rest_scope_v1_routes.cpp).
+// Kills: the store call's scope argument replaced by nullopt (applied alone to production: the
+// store then returns both seeded devices and device_count reads 2, not 1). The scope reaching the
+// store is asserted through the produced membership, not a count of rows read.
 TEST_CASE("from-inventory-query: matched membership is confined to the caller's "
           "fleet_read_fn scope, never the whole fleet",
           "[pg][result_set][async][inventory][security]") {
@@ -2354,6 +2714,93 @@ TEST_CASE("from-inventory-query: matched membership is confined to the caller's 
     // device_count would be 2. The fix narrows the candidate records to the
     // gate's scope BEFORE evaluation, so only "agent-visible" can ever match.
     CHECK(body["data"]["device_count"] == 1);
+}
+
+// #4644: a numeric `conditions[].value` used to become "" and, with `>`, the evaluator's
+// lexicographic fallback (`val > ""`) selected EVERY device that had the field.
+TEST_CASE("from-inventory-query: a numeric condition value is compared as a number, and a value "
+          "that cannot be one is a 400 (#4644)",
+          "[pg][result_set][async][inventory][numeric_params]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        for (const auto& [agent, ram] : {std::pair<const char*, const char*>{"agent-big", "32"},
+                                         {"agent-small", "3"}}) {
+            auto seeded = yuzu::server::pg::exec_params(
+                lease.get(),
+                "INSERT INTO inventory_store.inventory_data "
+                "(agent_id, plugin, data_json, collected_at) VALUES ($1, 'custom', $2, 1)",
+                std::vector<std::string>{agent, std::string(R"({"ram":)") + ram + "}"});
+            REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+        }
+    }
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+
+    int status = 0;
+    auto ok = h.post(
+        "/api/v1/result-sets/from-inventory-query",
+        R"({"name":"big","conditions":[{"plugin":"custom","field":"ram","op":">","value":5}]})",
+        status);
+    REQUIRE(status == 201);
+    CHECK(ok["data"]["device_count"] == 1); // was 2: value 5 became "" and `>` matched both
+
+    for (const char* cond :
+         {R"({"plugin":"custom","field":"ram","op":">","value":null})",
+          R"({"plugin":"custom","field":"ram","op":">","value":[5]})",
+          R"({"plugin":"custom","field":"ram","op":">","value":{"n":5}})",
+          R"({"plugin":"custom","field":"ram","op":">","value":true})",
+          R"({"plugin":"custom","field":"ram","op":"contains","value":5})",
+          R"({"plugin":"custom","field":"ram","op":5,"value":"5"})",
+          R"({"plugin":7,"field":"ram","op":">","value":"5"})"}) {
+        const std::string body = std::string(R"({"name":"refused","conditions":[)") + cond + "]}";
+        INFO(body);
+        int st = 0;
+        auto j = h.post("/api/v1/result-sets/from-inventory-query", body, st);
+        CHECK(st == 400);
+        CHECK(j["error"]["message"].get<std::string>().find("conditions[]") != std::string::npos);
+    }
+    // EVERY JSON float is refused (CDX-P1-01): 9007199254740993.0 is already 9007199254740992.0
+    // once parsed, so stored 9007199254740993 `>` it used to match.
+    for (const char* cond :
+         {R"({"plugin":"custom","field":"ram","op":">","value":9007199254740993.0})",
+          R"({"plugin":"custom","field":"ram","op":"==","value":1e300})",
+          // A JSON float with a fraction is refused (its text is gone); a decimal string over 15
+          // significant digits, subnormal or out of the double range is refused too.
+          R"({"plugin":"custom","field":"ram","op":">=","value":0.5})",
+          // even a whole-valued JSON float: 5.0 cannot be told from 5.00000000000000001
+          R"({"plugin":"custom","field":"ram","op":">","value":5.0})",
+          R"({"plugin":"custom","field":"ram","op":"==","value":1e3})",
+          R"({"plugin":"custom","field":"ram","op":"<=","value":"9007199254740993.5"})",
+          R"({"plugin":"custom","field":"ram","op":">","value":"5.00000000000000001"})",
+          R"({"plugin":"custom","field":"ram","op":">","value":"1e-320"})",
+          R"({"plugin":"custom","field":"ram","op":">","value":"1e400"})"}) {
+        const std::string body = std::string(R"({"name":"refused","conditions":[)") + cond + "]}";
+        INFO(body);
+        int st = 0;
+        auto j = h.post("/api/v1/result-sets/from-inventory-query", body, st);
+        CHECK(st == 400);
+        const auto msg = j["error"]["message"].get<std::string>();
+        CHECK((msg.find("15 significant digits") != std::string::npos ||
+               msg.find("JSON string") != std::string::npos));
+    }
+    // The same number as a decimal string is accepted under an ordering operator (32 > "5.0"
+    // selects one).
+    {
+        int st = 0;
+        auto j = h.post("/api/v1/result-sets/from-inventory-query",
+                        R"({"name":"integral","conditions":[{"plugin":"custom","field":"ram","op":">","value":"5.0"}]})",
+                        st);
+        CHECK(st == 201);
+        CHECK(j["data"]["device_count"] == 1);
+    }
+    std::string next;
+    CHECK(h.store->list_by_owner("operator-1", "", 50, next).size() == 2); // "big" and "integral"
 }
 
 TEST_CASE("from-inventory-query: a supplied parent_id is persisted as scope_input_id "
@@ -2463,6 +2910,47 @@ TEST_CASE("from-inventory-query: a poisoned stored data_json refuses the request
             a.detail.find("poison_excluded") != std::string::npos)
             saw_poison_failure = true;
     CHECK(saw_poison_failure);
+}
+
+TEST_CASE("POST /api/v1/inventory/evaluate: a body that is not a JSON object is 400, not an exception",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    for (const char* bad : {"[]", "null", "5", R"("x")", "true"}) {
+        INFO(bad);
+        int status = 0;
+        h.post("/api/v1/inventory/evaluate", bad, status);
+        CHECK(status == 400);
+    }
+}
+
+TEST_CASE("from-inventory-query: a degraded inventory store is a 503 carrying the retry hint",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    // A size-1 inventory pool whose only connection the test holds: the store is open but every
+    // read times out, which is the store's degrade answer.
+    PgPool tiny{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(tiny.valid());
+    InventoryStore degraded{tiny};
+    REQUIRE(degraded.is_open());
+    AsyncHarness h(pool, /*with_dispatch=*/true, &degraded);
+    auto held = tiny.acquire();
+    REQUIRE(held);
+
+    int status = 0;
+    auto j = h.post("/api/v1/result-sets/from-inventory-query", R"({"name":"x"})", status);
+    REQUIRE(status == 503);
+    REQUIRE(j.contains("error"));
+    CHECK(j["error"]["message"].get<std::string>().find("inventory store degraded") !=
+          std::string::npos);
+    REQUIRE(j["error"]["retry_after_ms"].is_number());
+    CHECK(j["error"]["retry_after_ms"].get<std::int64_t>() == mcp::kMcpStoreFaultRetryMs);
 }
 
 // #4496: the healthy-only sibling of the test above - proves the refusal is
@@ -2730,6 +3218,156 @@ TEST_CASE("POST /api/v1/inventory/evaluate: a poisoned record is flagged via "
     CHECK(body["results_excluded_by_poison"] == 1);
 }
 
+// UP-9 / CH-9: an evaluation over a read that hit its 5000-row cap says so. The matches it returns
+// are then those of the newest 5000 records only, and the flag is the only signal that devices
+// beyond them were not read, so a caller must never see a cap-limited answer without it. Every
+// response carries `truncated` and `truncated_reason`, EXACT: a read of exactly 5000 rows is
+// complete (the read asks for one row more than the cap to tell the two apart).
+// Kills: the evaluate route dropping the verdict (or the page info it passes to the store), and the
+// read dropping its +1 probe (limit 5000, so a cut read looks whole): the 5001-row case goes red;
+// raising the flag on a read that was not cut: the 4999 and the exactly-5000 cases go red.
+TEST_CASE("POST /api/v1/inventory/evaluate: truncated and truncated_reason are exact at the "
+          "5000-row cap",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    const auto seed = [&](int first, int last) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "SELECT 'agent-' || g, 'custom', '{\"field1\":\"match\"}', g "
+            "FROM generate_series($1::int, $2::int) AS g",
+            std::vector<std::string>{std::to_string(first), std::to_string(last)});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    };
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    const std::string body =
+        R"({"conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]})";
+
+    seed(1, 4999);
+    int status = 0;
+    auto under = h.post("/api/v1/inventory/evaluate", body, status);
+    REQUIRE(status == 200);
+    CHECK(under["data"].size() == 4999);
+    CHECK(under["truncated"] == false);
+    REQUIRE(under.contains("truncated_reason"));
+    CHECK(under["truncated_reason"].is_null());
+    CHECK_FALSE(under.contains("result_truncated_by_cap"));
+
+    seed(5000, 5000); // exactly 5000 rows: the cap itself, nothing lost
+    auto exact = h.post("/api/v1/inventory/evaluate", body, status);
+    REQUIRE(status == 200);
+    CHECK(exact["data"].size() == 5000);
+    CHECK(exact["truncated"] == false);
+    CHECK(exact["truncated_reason"].is_null());
+    CHECK_FALSE(exact.contains("result_truncated_by_cap"));
+
+    seed(5001, 5001); // 5001 rows now: one more than the cap
+    auto over = h.post("/api/v1/inventory/evaluate", body, status);
+    REQUIRE(status == 200);
+    CHECK(over["data"].size() == 5000); // the newest 5000 only, the probe row is not evaluated
+    CHECK(over["truncated"] == true);
+    CHECK(over["truncated_reason"] == "row_cap");
+    REQUIRE(over.contains("result_truncated_by_cap"));
+    CHECK(over["result_truncated_by_cap"] == true);
+    // The newest 5000 are 2..5001: the oldest row (agent-1) is the one not read.
+    bool saw_oldest = false;
+    for (const auto& r : over["data"])
+        saw_oldest = saw_oldest || r["agent_id"] == "agent-1";
+    CHECK_FALSE(saw_oldest);
+}
+
+// UP-9: from-inventory-query materialises a TARGETING set, so a read cut by either cap is refused
+// (never a partial set), and the refusal names which cap. A read of exactly 5000 rows is whole and
+// is materialised. Kills: the +1 probe being dropped (the 5001-row read is then materialised as if
+// whole) and the refusal text losing its token or cause.
+TEST_CASE("POST /api/v1/result-sets/from-inventory-query: refuses a read cut at the row cap and "
+          "names it, materialises a read of exactly the cap",
+          "[pg][result_set][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    const auto seed = [&](int first, int last, const char* value) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "SELECT 'agent-' || g, 'custom', '{\"field1\":\"' || $3 || '\"}', g "
+            "FROM generate_series($1::int, $2::int) AS g",
+            std::vector<std::string>{std::to_string(first), std::to_string(last), value});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    };
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    // Only the newest rows carry the value the condition selects: the set stays small.
+    const std::string body =
+        R"({"name":"cap-probe","conditions":[{"plugin":"custom","field":"field1","op":"==","value":"hit"}]})";
+
+    seed(1, 4990, "miss");
+    seed(4991, 5000, "hit"); // exactly 5000 rows
+    int status = 0;
+    auto ok = h.post("/api/v1/result-sets/from-inventory-query", body, status);
+    REQUIRE(status == 201);
+    CHECK(ok["data"]["device_count"] == 10);
+
+    seed(5001, 5001, "hit"); // 5001 rows: the cap cut the read
+    auto refused = h.post("/api/v1/result-sets/from-inventory-query", body, status);
+    REQUIRE(status == 503);
+    const auto message = refused["error"]["message"].get<std::string>();
+    CHECK(message.starts_with("INVENTORY_QUERY_TRUNCATED: row_cap."));
+    CHECK(message.find("byte cap") == std::string::npos);
+    CHECK(refused["error"]["retry_after_ms"].is_null()); // a retry reads the same rows again
+    REQUIRE_FALSE(h.audits.empty());
+    CHECK(h.audits.back().detail ==
+          "reason=query_truncated source_kind=inventory_query cap=row_cap");
+    std::string next;
+    CHECK(h.store->list_by_owner("operator-1", "", 50, next).size() == 1); // only the first set
+}
+
+// Kills: the cap verdict preferring row_cap when the read was cut by both caps (the evaluate
+// route and the refusal token would then name the lesser cut: the byte budget returned fewer rows
+// than the row cap alone would have).
+TEST_CASE("POST /api/v1/inventory/evaluate and from-inventory-query: a read cut by both caps says "
+          "byte_cap",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        // 5001 rows of 2000 bytes: over the 5000-row cap and over the 8 MiB budget.
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "SELECT 'agent-' || g, 'custom', '{\"field1\":\"' || repeat('x', 2000) || '\"}', g "
+            "FROM generate_series(1, 5001) AS g",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    int status = 0;
+    auto evaluated = h.post(
+        "/api/v1/inventory/evaluate",
+        R"({"conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]})", status);
+    REQUIRE(status == 200);
+    CHECK(evaluated["truncated"] == true);
+    CHECK(evaluated["truncated_reason"] == "byte_cap");
+    auto refused = h.post("/api/v1/result-sets/from-inventory-query", R"({"name":"both"})", status);
+    REQUIRE(status == 503);
+    CHECK(refused["error"]["message"].get<std::string>().starts_with(
+        "INVENTORY_QUERY_TRUNCATED: byte_cap."));
+}
+
 // #4496: the healthy-only sibling of the test above - proves the field is
 // absent, not merely 0-but-present-as-a-false-positive, when nothing was
 // excluded (same "absent when zero" convention as `result_truncated_by_cap`
@@ -2765,6 +3403,150 @@ TEST_CASE("POST /api/v1/inventory/evaluate: no poisoned record present -- "
     REQUIRE(status == 200);
     REQUIRE(body["data"].size() == 1);
     CHECK_FALSE(body.contains("results_excluded_by_poison"));
+}
+
+// #4644: the same numeric-operand rule on the third caller. Reverting only this route's
+// parse_inventory_condition call must turn this red.
+TEST_CASE("POST /api/v1/inventory/evaluate: a numeric condition value is compared numerically, "
+          "and a value or key of the wrong type is a 400 (#4644)",
+          "[pg][result_set][inventory][inventory_eval][numeric_params]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        for (const auto& [agent, ram] : {std::pair<const char*, const char*>{"agent-big", "32"},
+                                         {"agent-small", "3"},
+                                         {"agent-half", "5.5"},
+                                         {"agent-tiny", "0.1234567"}}) {
+            auto seeded = yuzu::server::pg::exec_params(
+                lease.get(),
+                "INSERT INTO inventory_store.inventory_data "
+                "(agent_id, plugin, data_json, collected_at) VALUES ($1, 'custom', $2, 1)",
+                std::vector<std::string>{agent, std::string(R"({"ram":)") + ram + "}"});
+            REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+        }
+    }
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+
+    auto agents_for = [&](const char* op, const char* value) {
+        int status = 0;
+        auto body = h.post("/api/v1/inventory/evaluate",
+                           std::string(R"({"conditions":[{"plugin":"custom","field":"ram","op":")") +
+                               op + R"(","value":)" + value + "}]}",
+                           status);
+        REQUIRE(status == 200);
+        std::vector<std::string> ids;
+        for (const auto& r : body["data"])
+            ids.push_back(r["agent_id"].get<std::string>());
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    using Ids = std::vector<std::string>;
+    CHECK(agents_for(">", "5") == Ids{"agent-big", "agent-half"}); // was all three: 5 became ""
+    // A decimal travels as a string under an ordering operator (a JSON float's text is lost).
+    CHECK(agents_for(">=", R"("5.5")") == Ids{"agent-big", "agent-half"});
+    CHECK(agents_for("<=", R"("5.5")") == Ids{"agent-half", "agent-small", "agent-tiny"});
+    CHECK(agents_for("==", "32") == Ids{"agent-big"});
+    CHECK(agents_for(">=", R"("32.0")") == Ids{"agent-big"});
+    // The stored number is compared raw: a 7-decimal value is not rounded to 6 decimals first.
+    CHECK(agents_for("<=", R"("0.1234567")") == Ids{"agent-tiny"});
+    CHECK(agents_for(">", R"("0.1234567")") == Ids{"agent-big", "agent-half", "agent-small"});
+    CHECK(agents_for("==", "0") == Ids{});
+
+    for (const char* cond :
+         {R"({"plugin":"custom","field":"ram","op":">","value":null})",
+          R"({"plugin":"custom","field":"ram","op":">","value":[5]})",
+          R"({"plugin":"custom","field":"ram","op":">","value":true})",
+          R"({"plugin":"custom","field":"ram","op":"contains","value":5})",
+          R"({"plugin":"custom","field":"ram","op":5,"value":"5"})",
+          R"({"plugin":7,"field":"ram","op":">","value":"5"})"}) {
+        const std::string body = std::string(R"({"conditions":[)") + cond + "]}";
+        INFO(body);
+        int st = 0;
+        auto j = h.post("/api/v1/inventory/evaluate", body, st);
+        CHECK(st == 400);
+        CHECK(j["error"]["message"].get<std::string>().find("conditions[]") != std::string::npos);
+    }
+    // EVERY JSON float is refused with the string hint (CDX-P1-01), a whole-valued one too;
+    // 2^53 itself, as an integer, is not.
+    for (const char* cond :
+         {R"({"plugin":"custom","field":"ram","op":">","value":9007199254740993.0})",
+          R"({"plugin":"custom","field":"ram","op":"==","value":9007199254740992.0})",
+          R"({"plugin":"custom","field":"ram","op":"<=","value":1e300})",
+          R"({"plugin":"custom","field":"ram","op":"==","value":5.5})",
+          R"({"plugin":"custom","field":"ram","op":"==","value":32.0})",
+          R"({"plugin":"custom","field":"ram","op":">","value":1e3})",
+          R"({"plugin":"custom","field":"ram","op":">=","value":22359.09411})"}) {
+        const std::string body = std::string(R"({"conditions":[)") + cond + "]}";
+        INFO(body);
+        int st = 0;
+        auto j = h.post("/api/v1/inventory/evaluate", body, st);
+        CHECK(st == 400);
+        CHECK(j["error"]["message"].get<std::string>().find("JSON string") != std::string::npos);
+    }
+    // A decimal STRING over 15 significant digits, out of range or subnormal is refused too.
+    for (const char* cond :
+         {R"({"plugin":"custom","field":"ram","op":">=","value":"9007199254740993.5"})",
+          R"({"plugin":"custom","field":"ram","op":">","value":"5.00000000000000001"})",
+          R"({"plugin":"custom","field":"ram","op":">","value":"1e-320"})",
+          R"({"plugin":"custom","field":"ram","op":">","value":"1e400"})"}) {
+        const std::string body = std::string(R"({"conditions":[)") + cond + "]}";
+        INFO(body);
+        int st = 0;
+        auto j = h.post("/api/v1/inventory/evaluate", body, st);
+        CHECK(st == 400);
+        CHECK(j["error"]["message"].get<std::string>().find("15 significant digits") !=
+              std::string::npos);
+    }
+    CHECK(agents_for("==", "9007199254740992") == Ids{});
+    CHECK(agents_for(">=", R"("9007199254740993.0")") == Ids{});
+}
+
+// #4644 round 3 (F1): a stored JSON integer above INT64_MAX is rendered as itself on the REST
+// evaluate route (its string `==` / `!=` / `contains` paths and `matched_value`), never as its
+// int64 wrap "-1". Reverting only json_value_to_string's unsigned-first ordering turns this red.
+TEST_CASE("POST /api/v1/inventory/evaluate: a stored unsigned above INT64_MAX is not read as its "
+          "int64 wrap (#4644)",
+          "[pg][result_set][inventory][inventory_eval][numeric_params]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto seeded = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data "
+            "(agent_id, plugin, data_json, collected_at) VALUES ($1, 'custom', $2, 1)",
+            std::vector<std::string>{"agent-u64", R"({"big":18446744073709551615})"});
+        REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+    }
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+
+    auto rows_for = [&](const char* op, const char* value) {
+        int status = 0;
+        auto body = h.post("/api/v1/inventory/evaluate",
+                           std::string(R"({"conditions":[{"plugin":"custom","field":"big","op":")") +
+                               op + R"(","value":")" + value + R"("}]})",
+                           status);
+        REQUIRE(status == 200);
+        return body["data"];
+    };
+    CHECK(rows_for("==", "-1").empty());
+    CHECK(rows_for("!=", "-1").size() == 1);
+    CHECK(rows_for("contains", "-1").empty());
+    const auto hit = rows_for("==", "18446744073709551615");
+    REQUIRE(hit.size() == 1);
+    CHECK(hit[0]["agent_id"] == "agent-u64");
+    CHECK(hit[0]["matched_value"] == "18446744073709551615");
 }
 
 // #4496 follow-up: the sibling of the two `results_excluded_by_poison` tests
@@ -2974,7 +3756,7 @@ TEST_CASE("POST /api/v1/result-sets: a type-mismatched name is refused with 400,
           "never an uncaught nlohmann::json::type_error",
           "[pg][result_set][security][4406]") {
     // Gate 8 sibling-sweep finding: this generic create route has the same
-    // unguarded body.value("name", "") shape as from-tar-query/
+    // unguarded body.value("name", "") shape as from-echo-query/
     // from-instruction-result did before #4406's fix, but was never part of
     // that sweep since it's a synchronous direct-create path, not one of the
     // three async producers.
@@ -3353,21 +4135,21 @@ TEST_CASE("POST /api/v1/result-sets: a device_ids entry of exactly 256 bytes "
     CHECK(j["data"]["device_count"] == 1);
 }
 
-TEST_CASE("from-tar-query: a body nested past the depth limit is rejected before dispatch",
-          "[pg][result_set][async][tar][security][depth]") {
+TEST_CASE("from-echo-query: a body nested past the depth limit is rejected before dispatch",
+          "[pg][result_set][async][echo][security][depth]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     AsyncHarness h(pool);
     int status = 0;
     const std::string body = R"({"sql":"SELECT 1","junk":)" + nested_array(40) + "}";
-    h.post("/api/v1/result-sets/from-tar-query", body, status);
+    h.post("/api/v1/result-sets/from-echo-query", body, status);
     CHECK(status == 400);
     CHECK(h.calls.empty());
 }
 
-TEST_CASE("from-tar-query: depth guard boundary, 32 levels passes and 33 is rejected",
-          "[pg][result_set][async][tar][security][depth]") {
+TEST_CASE("from-echo-query: depth guard boundary, 32 levels passes and 33 is rejected",
+          "[pg][result_set][async][echo][security][depth]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
@@ -3378,7 +4160,7 @@ TEST_CASE("from-tar-query: depth guard boundary, 32 levels passes and 33 is reje
         AsyncHarness h(pool);
         int status = 0;
         const std::string body = R"({"sql":"SELECT 1","junk":)" + nested_array(31) + "}";
-        h.post("/api/v1/result-sets/from-tar-query", body, status);
+        h.post("/api/v1/result-sets/from-echo-query", body, status);
         CHECK(status == 202);
         CHECK(h.calls.size() == 1);
     }
@@ -3386,7 +4168,7 @@ TEST_CASE("from-tar-query: depth guard boundary, 32 levels passes and 33 is reje
         AsyncHarness h(pool);
         int status = 0;
         const std::string body = R"({"sql":"SELECT 1","junk":)" + nested_array(32) + "}";
-        h.post("/api/v1/result-sets/from-tar-query", body, status);
+        h.post("/api/v1/result-sets/from-echo-query", body, status);
         CHECK(status == 400);
         CHECK(h.calls.empty());
     }
@@ -3445,7 +4227,7 @@ TEST_CASE("re-eval: a stored source_payload nested past the depth limit is refus
     CreateRequest cr;
     cr.owner_principal = "operator-1";
     cr.name = "legacy-poisoned";
-    cr.source_kind = std::string(source_kind::kTarQuery);
+    cr.source_kind = std::string(source_kind::kEchoQuery);
     // A raw string, never materialised as a live nlohmann::json object at
     // this depth.
     cr.source_payload = std::string(R"({"sql":"SELECT 1","junk":)") + nested_array(40) + "}";
@@ -3499,7 +4281,7 @@ TEST_CASE("re-eval: a second re-eval on an already-healed row gets a "
     CreateRequest cr;
     cr.owner_principal = "operator-1";
     cr.name = "poisoned-twice-reevaled";
-    cr.source_kind = std::string(source_kind::kTarQuery);
+    cr.source_kind = std::string(source_kind::kEchoQuery);
     cr.source_payload = std::string(R"({"sql":"SELECT 1","junk":)") + nested_array(40) + "}";
     auto seeded = h.store->create_materialized(cr, {});
     REQUIRE(seeded.has_value());
@@ -3542,7 +4324,7 @@ TEST_CASE("re-eval: a heal that loses the race to a concurrent delete is a "
     CreateRequest cr;
     cr.owner_principal = "operator-1";
     cr.name = "vanishes-mid-heal";
-    cr.source_kind = std::string(source_kind::kTarQuery);
+    cr.source_kind = std::string(source_kind::kEchoQuery);
     cr.source_payload = std::string(R"({"sql":"SELECT 1","junk":)") + nested_array(40) + "}";
     auto seeded = h.store->create_materialized(cr, {});
     REQUIRE(seeded.has_value());
@@ -3592,10 +4374,10 @@ TEST_CASE("re-eval: a heal that loses the race to a concurrent delete is a "
 // quota" on a store the async producers dispatch real commands through.
 // ═══════════════════════════════════════════════════════════════════════════
 
-TEST_CASE("from-tar-query: a degraded quota pre-check fails closed BEFORE any dispatch — "
+TEST_CASE("from-echo-query: a degraded quota pre-check fails closed BEFORE any dispatch — "
           "nothing reaches an agent, the execution is cancelled, audit shows the failure "
           "(#4306 finding 1)",
-          "[pg][result_set][async][tar][security][4306]") {
+          "[pg][result_set][async][echo][security][4306]") {
     // No parent_id: a supplied parent_id would hit resolve_owned_parent's own
     // DB read first and 503 there instead, before ever reaching the quota
     // pre-check under test.
@@ -3614,7 +4396,7 @@ TEST_CASE("from-tar-query: a degraded quota pre-check fails closed BEFORE any di
                 .status() == PGRES_COMMAND_OK);
 
     int status = 0;
-    auto j = h.post("/api/v1/result-sets/from-tar-query", R"({"sql":"SELECT 1"})", status);
+    auto j = h.post("/api/v1/result-sets/from-echo-query", R"({"sql":"SELECT 1"})", status);
     REQUIRE(status == 503);
     REQUIRE(j.contains("error"));
     const std::string msg = j["error"]["message"].get<std::string>();
@@ -3658,10 +4440,10 @@ TEST_CASE("from-tar-query: a degraded quota pre-check fails closed BEFORE any di
     CHECK(h.store->list_by_owner("operator-1", "", 50, next).empty());
 }
 
-TEST_CASE("from-tar-query: a DbError from create_pending AFTER a successful dispatch maps "
+TEST_CASE("from-echo-query: a DbError from create_pending AFTER a successful dispatch maps "
           "to 500, not 400 — a server fault after real agents were already reached is not a "
           "client error (#4306 fold-in B)",
-          "[pg][result_set][async][tar][4306]") {
+          "[pg][result_set][async][echo][4306]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     // Short lock_timeout_ms (established technique) so the deliberately-held
     // lock below fails the blocked query deterministically and fast, rather
@@ -3687,7 +4469,7 @@ TEST_CASE("from-tar-query: a DbError from create_pending AFTER a successful disp
     };
 
     int status = 0;
-    auto j = h.post("/api/v1/result-sets/from-tar-query",
+    auto j = h.post("/api/v1/result-sets/from-echo-query",
                     R"({"sql":"SELECT 1","name":"foldinb"})", status);
     REQUIRE(status == 500);
     REQUIRE(j.contains("error"));
@@ -3812,6 +4594,31 @@ TEST_CASE("GET /api/v1/result-sets: a degraded read refuses (503), never a 200 w
             PGRES_COMMAND_OK);
 }
 
+// from_chars without an end-pointer check read `10abc` as 10 (and `abc` as "default"): a
+// malformed page size silently became a different, valid-looking one (#4644).
+TEST_CASE("GET /api/v1/result-sets and /{id}/members: a malformed limit is a 400 not its prefix",
+          "[pg][result_set][numeric_params]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    const auto id = h.seed_materialized("page-me", {"a", "b"});
+
+    for (const std::string base : {std::string("/api/v1/result-sets"),
+                                   "/api/v1/result-sets/" + id + "/members"}) {
+        for (const char* bad : {"limit=10abc", "limit=1e1", "limit=0x10", "limit=",
+                                "limit=99999999999999999999"}) {
+            INFO(base << "?" << bad);
+            auto res = h.sink.Get(base + "?" + bad);
+            REQUIRE(res);
+            CHECK(res->status == 400);
+        }
+        auto ok = h.sink.Get(base + "?limit=10");
+        REQUIRE(ok);
+        CHECK(ok->status == 200);
+    }
+}
+
 TEST_CASE("GET /api/v1/result-sets/{id}/members: a degraded members-table read refuses "
           "(503), never a 200 with an empty array (#4306 finding 3 / #4307 finding 2)",
           "[pg][result_set][security][4306]") {
@@ -3852,6 +4659,107 @@ TEST_CASE("GET /api/v1/result-sets/{id}/members: a degraded members-table read r
             PGRES_COMMAND_OK);
 }
 
+TEST_CASE("GET /api/v1/result-sets/{id}/members: the caller's CURRENT fleet-read scope reaches "
+          "the SQL before LIMIT, so hidden ids neither appear nor take page slots, at 1/9/10/11 "
+          "visible members and limit=10 (mutation: drop gate.scope and hidden ids lead page 1)",
+          "[pg][result_set][security][members]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+
+    for (const int visible_n : {1, 9, 10, 11}) {
+        INFO("visible members: " << visible_n);
+        // 15 hidden ids sort before every visible one and one hidden id follows each visible
+        // one, so a post-filter would return a page of only hidden ids and an interleaved one
+        // would short every page.
+        std::vector<std::string> all;
+        std::unordered_set<std::string> visible;
+        std::vector<std::string> expected;
+        for (int i = 0; i < 15; ++i)
+            all.push_back(std::format("aaa-{:02d}", i));
+        for (int i = 0; i < visible_n; ++i) {
+            const auto v = std::format("dev-{:02d}", i);
+            all.push_back(v);
+            all.push_back(v + "-h");
+            visible.insert(v);
+            expected.push_back(v);
+        }
+        const auto id = h.seed_materialized(std::format("scoped-{}", visible_n), all);
+        h.fleet_read_scope_override = visible;
+
+        std::vector<std::string> seen;
+        std::vector<std::size_t> page_sizes;
+        std::string cursor;
+        for (int guard = 0; guard < 10; ++guard) {
+            std::string path = "/api/v1/result-sets/" + id + "/members?limit=10";
+            if (!cursor.empty())
+                path += "&cursor=" + cursor;
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            REQUIRE(res->status == 200);
+            auto j = nlohmann::json::parse(res->body);
+            const auto& ids = j["data"]["device_ids"];
+            page_sizes.push_back(ids.size());
+            for (const auto& d : ids)
+                seen.push_back(d.get<std::string>());
+            cursor = j["data"]["next_cursor"].get<std::string>();
+            if (cursor.empty())
+                break;
+        }
+        CHECK(seen == expected);
+        CHECK(page_sizes.front() == static_cast<std::size_t>(std::min(visible_n, 10)));
+        CHECK(page_sizes.size() == (visible_n > 10 ? 2u : 1u));
+    }
+
+    CHECK(h.fleet_read_fn_reached);
+    SECTION("a caller who now sees none of them gets an empty page, not the set") {
+        const auto id = h.seed_materialized("all-hidden", {"d1", "d2"});
+        h.fleet_read_scope_override = yuzu::server::authz::deny_all();
+        auto res = h.sink.Get("/api/v1/result-sets/" + id + "/members");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        auto j = nlohmann::json::parse(res->body);
+        CHECK(j["data"]["device_ids"].empty());
+        CHECK(j["data"]["next_cursor"].get<std::string>().empty());
+    }
+}
+
+TEST_CASE("GET /api/v1/result-sets/{id}/members: a refused fleet-read gate and an unwired one "
+          "disclose no member id",
+          "[pg][result_set][security][members]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+
+    SECTION("the gate refuses (403)") {
+        AsyncHarness h(pool);
+        const auto id = h.seed_materialized("gated", {"dev-1", "dev-2"});
+        AsyncHarness::permit_exec = false;
+        auto res = h.sink.Get("/api/v1/result-sets/" + id + "/members");
+        AsyncHarness::permit_exec = true;
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("dev-1") == std::string::npos);
+        CHECK(h.fleet_read_fn_reached);
+    }
+    SECTION("the gate is unwired: 503 and an audit row, never the unrestricted read") {
+        AsyncHarness h(pool, /*with_dispatch=*/true, /*inv=*/nullptr, /*with_exec_visible=*/true,
+                       /*with_fleet_read_fn=*/false);
+        const auto id = h.seed_materialized("unwired", {"dev-1", "dev-2"});
+        auto res = h.sink.Get("/api/v1/result-sets/" + id + "/members");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->body.find("dev-1") == std::string::npos);
+        auto j = nlohmann::json::parse(res->body);
+        CHECK(j["error"]["message"].get<std::string>().find("RESULT_SET_STORE_UNAVAILABLE") !=
+              std::string::npos);
+        REQUIRE_FALSE(h.audits.empty());
+        CHECK(h.audits.back().action == "result_set.members");
+        CHECK(h.audits.back().detail == "reason=fleet_read_fn_unwired");
+    }
+}
+
 TEST_CASE("GET /api/v1/result-sets/{id}/lineage: a degraded result_sets read refuses (503) "
           "-- NOTE: this exercises load_owned's PRE-EXISTING ownership-check gate (get() also "
           "reads result_sets), not lineage_checked specifically, since both hit the same "
@@ -3888,4 +4796,1732 @@ TEST_CASE("GET /api/v1/result-sets/{id}/lineage: a degraded result_sets read ref
 
     REQUIRE(pg::exec_params(locker.get(), "ROLLBACK", std::vector<std::string>{}).status() ==
             PGRES_COMMAND_OK);
+}
+
+// ── Roll-up only: a set stored over a raw capture table is refused, not re-run to nothing ───────
+
+namespace {
+
+// Seed an echo_query set whose stored SQL is `sql`, bypassing the create-time refusal the way a set
+// stored by an earlier release is.
+std::string seed_echo_query(AsyncHarness& h, const std::string& sql) {
+    CreateRequest cr;
+    cr.owner_principal = "operator-1";
+    cr.name = "stored";
+    cr.source_kind = std::string(source_kind::kEchoQuery);
+    cr.source_payload = nlohmann::json{{"sql", sql}, {"include_empty", false}}.dump();
+    cr.matcher = R"({"kind":"echo_rows_ge","n":1})";
+    auto r = h.store->create_materialized(cr, {"dev-1"});
+    REQUIRE(r.has_value());
+    return r->id;
+}
+
+// A stored echo.sql definition: `sql_default` is what the canned query runs when the set carries
+// no `sql` param of its own.
+std::string make_echo_sql_instruction(InstructionStore& s, const std::string& sql_default) {
+    InstructionDefinition def;
+    def.name = "Canned echo query";
+    def.version = "1.0";
+    def.plugin = "echo";
+    def.action = "sql";
+    def.type = "question";
+    def.description = "canned";
+    def.parameter_schema =
+        nlohmann::json{{"type", "object"},
+                       {"properties", {{"sql", {{"type", "string"}, {"default", sql_default}}}}}}
+            .dump();
+    def.enabled = true;
+    auto id = s.create_definition(def);
+    REQUIRE(id.has_value());
+    return *id;
+}
+
+std::string seed_instruction_result(AsyncHarness& h, const std::string& instruction_id,
+                                    const nlohmann::json& params) {
+    CreateRequest cr;
+    cr.owner_principal = "operator-1";
+    cr.name = "stored-instr";
+    cr.source_kind = std::string(source_kind::kInstructionResult);
+    cr.source_payload =
+        nlohmann::json{{"instruction_id", instruction_id}, {"params", params}}.dump();
+    cr.matcher = R"({"kind":"any_response"})";
+    auto r = h.store->create_materialized(cr, {"dev-1"});
+    REQUIRE(r.has_value());
+    return r->id;
+}
+
+} // namespace
+
+TEST_CASE("re-eval: a stored set whose definition names a Forensics-tier plugin is refused "
+          "and never re-dispatched",
+          "[pg][result_set][async][reeval][forensics]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool, true, nullptr, true, true, true, /*with_forensics_set=*/true);
+    const auto forensics_id = make_instruction(*h.instr, yuzu::server::test::kForensicsPlugin);
+    const auto id = seed_instruction_result(h, forensics_id, nlohmann::json::object());
+    int status = 0;
+    auto j = h.post("/api/v1/result-sets/" + id + "/re-eval", "", status);
+    REQUIRE(status == 400);
+    CHECK(j["error"]["message"].get<std::string>().find(
+              std::string(yuzu::server::kSourceNotSupportedMessage)) != std::string::npos);
+    CHECK(h.calls.empty());
+    CHECK(h.tracker->query_executions({}).empty());
+}
+
+TEST_CASE("re-eval: a set stored over a raw capture table is refused with RESULT_SET_REEVAL_STALE_SOURCE",
+          "[pg][result_set][async][reeval][echo][stale_source]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+
+    SECTION("by dollar name and by real table name") {
+        for (const char* sql :
+             {"SELECT pid FROM $Process_Live", "SELECT pid FROM process_live WHERE name='chrome.exe'"}) {
+            INFO(sql);
+            const auto id = seed_echo_query(h, sql);
+            int status = 0;
+            auto re = h.post("/api/v1/result-sets/" + id + "/re-eval", "", status);
+            REQUIRE(status == 400);
+            CHECK(re["error"]["message"].get<std::string>().find("RESULT_SET_REEVAL_STALE_SOURCE") !=
+                  std::string::npos);
+        }
+        CHECK(h.calls.empty()); // nothing was dispatched
+    }
+    SECTION("a set over the hourly roll-up proceeds") {
+        const auto id = seed_echo_query(h, "SELECT name FROM $Process_Hourly");
+        int status = 0;
+        h.post("/api/v1/result-sets/" + id + "/re-eval", "", status);
+        CHECK(status == 202);
+        REQUIRE(h.calls.size() == 1);
+        CHECK(h.calls[0].params.at("sql") == "SELECT name FROM $Process_Hourly");
+    }
+}
+
+TEST_CASE("re-eval: an instruction_result set is refused on the SQL its definition will run",
+          "[pg][result_set][async][reeval][echo][stale_source]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+
+    SECTION("the definition's own default reads a raw capture table") {
+        const auto iid = make_echo_sql_instruction(*h.instr, "SELECT 1 FROM $TCP_Live");
+        const auto id = seed_instruction_result(h, iid, nlohmann::json::object());
+        int status = 0;
+        auto re = h.post("/api/v1/result-sets/" + id + "/re-eval", "", status);
+        REQUIRE(status == 400);
+        CHECK(re["error"]["message"].get<std::string>().find("RESULT_SET_REEVAL_STALE_SOURCE") !=
+              std::string::npos);
+        CHECK(h.calls.empty());
+    }
+    SECTION("a stored param overrides a clean default") {
+        const auto iid = make_echo_sql_instruction(*h.instr, "SELECT 1 FROM $TCP_Hourly");
+        const auto id =
+            seed_instruction_result(h, iid, nlohmann::json{{"sql", "SELECT 1 FROM tcp_live"}});
+        int status = 0;
+        h.post("/api/v1/result-sets/" + id + "/re-eval", "", status);
+        CHECK(status == 400);
+        CHECK(h.calls.empty());
+    }
+    SECTION("a clean default proceeds") {
+        const auto iid = make_echo_sql_instruction(*h.instr, "SELECT 1 FROM $TCP_Hourly");
+        const auto id = seed_instruction_result(h, iid, nlohmann::json::object());
+        int status = 0;
+        h.post("/api/v1/result-sets/" + id + "/re-eval", "", status);
+        CHECK(status == 202);
+        CHECK(h.calls.size() == 1);
+    }
+    SECTION("a definition of another plugin is not read for SQL") {
+        const auto iid = make_instruction(*h.instr); // filehash.check
+        const auto id = seed_instruction_result(h, iid, nlohmann::json{{"sql", "$Process_Live"}});
+        int status = 0;
+        h.post("/api/v1/result-sets/" + id + "/re-eval", "", status);
+        CHECK(status == 202);
+    }
+}
+
+TEST_CASE("from-echo-query: a query over a raw capture table is refused before dispatch",
+          "[pg][result_set][async][echo][stale_source]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    int status = 0;
+    for (const char* sql : {"SELECT pid FROM $Process_Live", "SELECT pid FROM process_live"}) {
+        INFO(sql);
+        auto j = h.post("/api/v1/result-sets/from-echo-query",
+                        nlohmann::json{{"sql", sql}}.dump(), status);
+        REQUIRE(status == 400);
+        CHECK(j["error"]["message"].get<std::string>().find("RESULT_SET_REEVAL_STALE_SOURCE") !=
+              std::string::npos);
+    }
+    CHECK(h.calls.empty());
+    h.post("/api/v1/result-sets/from-echo-query",
+           nlohmann::json{{"sql", "SELECT name FROM $Process_Hourly"}}.dump(), status);
+    CHECK(status == 202);
+    CHECK(h.calls.size() == 1);
+}
+
+TEST_CASE("from-instruction-result: a definition that reads a raw capture table is refused before dispatch",
+          "[pg][result_set][async][echo][stale_source]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    const auto create = [&](const std::string& iid, const nlohmann::json& params, int& status) {
+        nlohmann::json body{{"instruction_id", iid}};
+        if (!params.is_null())
+            body["params"] = params;
+        return h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+    };
+
+    SECTION("the definition's own default reads a raw capture table") {
+        const auto iid = make_echo_sql_instruction(*h.instr, "SELECT 1 FROM $TCP_Live");
+        int status = 0;
+        auto j = create(iid, nullptr, status);
+        REQUIRE(status == 400);
+        CHECK(j["error"]["message"].get<std::string>().find("RESULT_SET_REEVAL_STALE_SOURCE") !=
+              std::string::npos);
+        CHECK(h.calls.empty());
+    }
+    SECTION("a caller param overrides a clean default") {
+        const auto iid = make_echo_sql_instruction(*h.instr, "SELECT 1 FROM $TCP_Hourly");
+        int status = 0;
+        create(iid, nlohmann::json{{"sql", "SELECT 1 FROM tcp_live"}}, status);
+        CHECK(status == 400);
+        CHECK(h.calls.empty());
+    }
+    SECTION("a clean caller param overrides a stale default") {
+        const auto iid = make_echo_sql_instruction(*h.instr, "SELECT 1 FROM $TCP_Live");
+        int status = 0;
+        create(iid, nlohmann::json{{"sql", "SELECT 1 FROM $TCP_Hourly"}}, status);
+        CHECK(status == 202);
+        REQUIRE(h.calls.size() == 1);
+        CHECK(h.calls[0].params.at("sql") == "SELECT 1 FROM $TCP_Hourly");
+    }
+    SECTION("a clean default proceeds") {
+        const auto iid = make_echo_sql_instruction(*h.instr, "SELECT 1 FROM $TCP_Hourly");
+        int status = 0;
+        create(iid, nullptr, status);
+        CHECK(status == 202);
+        CHECK(h.calls.size() == 1);
+    }
+    SECTION("a definition of another plugin is not read for SQL") {
+        const auto iid = make_instruction(*h.instr); // filehash.check
+        int status = 0;
+        create(iid, nlohmann::json{{"sql", "$Process_Live"}}, status);
+        CHECK(status == 202);
+    }
+}
+
+// ── A query that failed on an agent is counted, not silently dropped from the set ──────────────
+
+namespace {
+
+void put_exec_row(ResponseStore& store, const std::string& execution_id, const std::string& agent,
+                  int status, const std::string& output, int64_t ts, int plugin_status = 0) {
+    StoredResponse r;
+    r.instruction_id = "echo-1";
+    r.execution_id = execution_id;
+    r.agent_id = agent;
+    r.plugin = yuzu::server::test::kOrdinaryPlugin;
+    r.status = status;
+    r.plugin_result_status = plugin_status;
+    r.output = output;
+    r.timestamp = ts;
+    store.store(r);
+}
+
+constexpr const char* kOneRow = "__schema__|pid\n1000\n__total__|1";
+constexpr const char* kNoRows = "__schema__|pid\n__total__|0";
+
+// What the server's maintenance tick does for one pending set, then the REST read of the result.
+struct MaterialisedRead {
+    int64_t device_count{0};
+    int64_t agents_failed{0};
+    bool partial{false};
+    std::vector<std::string> members;
+};
+
+MaterialisedRead materialise_and_read(AsyncHarness& h, ResponseStore& responses,
+                                      const std::string& set_id, const std::string& execution_id) {
+    PendingSet pending;
+    pending.id = set_id;
+    pending.owner_principal = "operator-1";
+    pending.source_kind = std::string(source_kind::kEchoQuery);
+    pending.source_execution_id = execution_id;
+    pending.matcher = R"({"kind":"echo_rows_ge","n":1})"; // NOT the default matcher
+    auto found = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(), pending);
+    REQUIRE(found.has_value());
+    std::vector<std::string> members(found->begin(), found->end());
+    REQUIRE(h.store->materialize(set_id, members, found->agents_failed).has_value());
+
+    auto res = h.sink.dispatch("GET", "/api/v1/result-sets/" + set_id, "");
+    REQUIRE(res != nullptr);
+    REQUIRE(res->status == 200);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    MaterialisedRead out;
+    out.device_count = j["data"]["device_count"].get<int64_t>();
+    out.agents_failed = j["data"]["agents_failed"].get<int64_t>();
+    out.partial = j["data"]["partial"].get<bool>();
+    out.members = std::move(members);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("REST result-set producers store distinct members across insert batches",
+          "[pg][result_set][bulk_insert]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AsyncHarness h(pool);
+    h.all_agent_ids_override.clear();
+    for (int i = 0; i < 1001; ++i)
+        h.all_agent_ids_override.push_back(std::format("agent-{}", i));
+
+    int status = 0;
+    std::string set_id;
+    SECTION("operator list") {
+        auto ids = h.all_agent_ids_override;
+        ids.push_back(ids.front());
+        auto created = h.post("/api/v1/result-sets",
+                              nlohmann::json{{"name", "bulk"}, {"device_ids", ids}}.dump(), status);
+        REQUIRE(status == 201);
+        CHECK(created["data"]["device_count"] == 1001);
+        set_id = created["data"]["id"].get<std::string>();
+    }
+    SECTION("asynchronous echo query") {
+        ResponseStore responses{pool};
+        REQUIRE(responses.is_open());
+        auto created = h.post("/api/v1/result-sets/from-echo-query",
+                              R"({"sql":"SELECT pid FROM $Process_Hourly"})", status);
+        REQUIRE(status == 202);
+        set_id = created["data"]["id"].get<std::string>();
+        const auto pending = get_ok(*h.store, set_id);
+        REQUIRE(pending.has_value());
+        for (const auto& agent : h.all_agent_ids_override)
+            put_exec_row(responses, pending->source_execution_id, agent, 1, kOneRow, 100);
+        put_exec_row(responses, pending->source_execution_id, h.all_agent_ids_override.front(), 1,
+                     kOneRow, 200);
+        const auto read = materialise_and_read(h, responses, set_id, pending->source_execution_id);
+        CHECK(read.device_count == 1001);
+        CHECK_FALSE(read.partial);
+    }
+    const auto stored = h.store->member_set_owned(set_id, "operator-1");
+    REQUIRE(stored.has_value());
+    CHECK(*stored == std::unordered_set<std::string>(h.all_agent_ids_override.begin(),
+                                                      h.all_agent_ids_override.end()));
+}
+
+TEST_CASE("materialise: one agent that answers error|refused is counted and the set is partial",
+          "[pg][result_set][async][echo][agents_failed]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    ResponseStore responses{pool};
+    REQUIRE(responses.is_open());
+
+    int status = 0;
+    auto created = h.post("/api/v1/result-sets/from-echo-query",
+                          R"({"sql":"SELECT pid FROM $Process_Hourly"})", status);
+    REQUIRE(status == 202);
+    const auto set_id = created["data"]["id"].get<std::string>();
+
+    SECTION("a refusing agent is counted (fails without the count)") {
+        const auto exec = get_ok(*h.store, set_id)->source_execution_id;
+        put_exec_row(responses, exec, "agent-ok", 1, kOneRow, 100);
+        put_exec_row(responses, exec, "agent-refused", 1, "error|refused", 100);
+        const auto read = materialise_and_read(h, responses, set_id, exec);
+        CHECK(read.members == std::vector<std::string>{"agent-ok"});
+        CHECK(read.device_count == 1);
+        CHECK(read.agents_failed == 1);
+        CHECK(read.partial);
+    }
+    SECTION("an agent that errored and then answered with a match is a member and not failed") {
+        const auto exec = get_ok(*h.store, set_id)->source_execution_id;
+        put_exec_row(responses, exec, "agent-flaky", 1, "error|busy", 100);
+        put_exec_row(responses, exec, "agent-flaky", 1, kOneRow, 200);
+        put_exec_row(responses, exec, "agent-ok", 1, kOneRow, 100);
+        const auto read = materialise_and_read(h, responses, set_id, exec);
+        CHECK(read.device_count == 2);
+        CHECK(read.agents_failed == 0);
+        CHECK_FALSE(read.partial);
+    }
+    SECTION("a clean no-match is not a failure") {
+        const auto exec = get_ok(*h.store, set_id)->source_execution_id;
+        put_exec_row(responses, exec, "agent-empty", 1, kNoRows, 100);
+        put_exec_row(responses, exec, "agent-ok", 1, kOneRow, 100);
+        const auto read = materialise_and_read(h, responses, set_id, exec);
+        CHECK(read.device_count == 1);
+        CHECK(read.agents_failed == 0);
+        CHECK_FALSE(read.partial);
+    }
+    SECTION("a non-success status is a failure, counted once per agent") {
+        const auto exec = get_ok(*h.store, set_id)->source_execution_id;
+        put_exec_row(responses, exec, "agent-crashed", 2, "", 100);
+        put_exec_row(responses, exec, "agent-crashed", 3, "error|again", 150);
+        put_exec_row(responses, exec, "agent-ok", 1, kOneRow, 100);
+        const auto read = materialise_and_read(h, responses, set_id, exec);
+        CHECK(read.device_count == 1);
+        CHECK(read.agents_failed == 1);
+        CHECK(read.partial);
+    }
+}
+
+TEST_CASE("materialise: the members read pages past the store's default row limit",
+          "[pg][result_set][async][echo][agents_failed]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    ResponseStore responses{pool};
+    REQUIRE(responses.is_open());
+
+    int status = 0;
+    auto created = h.post("/api/v1/result-sets/from-echo-query",
+                          R"({"sql":"SELECT pid FROM $Process_Hourly"})", status);
+    REQUIRE(status == 202);
+    const auto set_id = created["data"]["id"].get<std::string>();
+    const auto exec = get_ok(*h.store, set_id)->source_execution_id;
+
+    SECTION("a failed row at position 101 of a newest-first read is counted") {
+        // 100 newer matching rows, then one older failure: a read capped at the store's default
+        // 100 rows never sees the failure and reports partial=false.
+        for (int i = 0; i < 100; ++i)
+            put_exec_row(responses, exec, "agent-ok-" + std::to_string(i), 1, kOneRow, 200);
+        put_exec_row(responses, exec, "agent-refused", 1, "error|refused", 100);
+        const auto read = materialise_and_read(h, responses, set_id, exec);
+        CHECK(read.device_count == 100);
+        CHECK(read.agents_failed == 1);
+        CHECK(read.partial);
+    }
+    SECTION("a member at position 101 is a member") {
+        for (int i = 0; i < 100; ++i)
+            put_exec_row(responses, exec, "agent-ok-" + std::to_string(i), 1, kOneRow, 200);
+        put_exec_row(responses, exec, "agent-last", 1, kOneRow, 100);
+        const auto read = materialise_and_read(h, responses, set_id, exec);
+        CHECK(read.device_count == 101);
+        CHECK(read.agents_failed == 0);
+        CHECK_FALSE(read.partial);
+        CHECK(read.members.back() == "agent-last");
+    }
+    SECTION("an agent that never answered is neither a member nor counted") {
+        // The dispatch targeted more agents than answered; the read sees stored rows only, so
+        // partial stays false: the documented non-responder exclusion.
+        put_exec_row(responses, exec, "agent-ok", 1, kOneRow, 100);
+        const auto read = materialise_and_read(h, responses, set_id, exec);
+        CHECK(read.device_count == 1);
+        CHECK(read.agents_failed == 0);
+        CHECK_FALSE(read.partial);
+    }
+    SECTION("rows that share one timestamp are each read once across page boundaries") {
+        // Timestamps are epoch seconds, so a fleet's answers tie. Two rows per page over seven
+        // rows at one timestamp: an offset walk over `timestamp DESC` alone has no total order
+        // at the page boundaries; the keyset read has one. Every member and the failed agent
+        // must be seen exactly once.
+        for (int i = 0; i < 6; ++i)
+            put_exec_row(responses, exec, "agent-" + std::to_string(i), 1, kOneRow, 100);
+        put_exec_row(responses, exec, "agent-refused", 1, "error|refused", 100);
+        PendingSet pending;
+        pending.id = set_id;
+        pending.source_execution_id = exec;
+        pending.matcher = R"({"kind":"echo_rows_ge","n":1})";
+        const auto* plugins = &yuzu::server::test::forensics_plugin_set();
+        auto paged = result_set_members(responses, plugins, pending, 2, 100);
+        REQUIRE(paged.has_value());
+        CHECK_FALSE(paged->truncated);
+        CHECK(paged->agents_failed == 1);
+        std::vector<std::string> members(paged->begin(), paged->end());
+        std::sort(members.begin(), members.end());
+        CHECK(members == std::vector<std::string>{"agent-0", "agent-1", "agent-2", "agent-3",
+                                                  "agent-4", "agent-5"});
+    }
+    SECTION("the read reports truncated only when rows lie past its bound") {
+        for (int i = 0; i < 6; ++i)
+            put_exec_row(responses, exec, "agent-" + std::to_string(i), 1, kOneRow, 100 + i);
+        PendingSet pending;
+        pending.id = set_id;
+        pending.source_execution_id = exec;
+        pending.matcher = R"({"kind":"echo_rows_ge","n":1})";
+        const auto* plugins = &yuzu::server::test::forensics_plugin_set();
+        // Two rows per page, four rows allowed, six stored: truncated, with the first four read.
+        auto bounded = result_set_members(responses, plugins, pending, 2, 4);
+        REQUIRE(bounded.has_value());
+        CHECK(bounded->truncated);
+        CHECK(bounded->size() == 4);
+        // Exactly as many rows as allowed: the page past the bound is empty, nothing is lost.
+        auto exact = result_set_members(responses, plugins, pending, 2, 6);
+        REQUIRE(exact.has_value());
+        CHECK_FALSE(exact->truncated);
+        CHECK(exact->size() == 6);
+        auto all = result_set_members(responses, plugins, pending, 2, 7);
+        REQUIRE(all.has_value());
+        CHECK_FALSE(all->truncated);
+        CHECK(all->size() == 6);
+        auto one_page = result_set_members(responses, plugins, pending, 500, 4);
+        REQUIRE(one_page.has_value());
+        CHECK_FALSE(one_page->truncated); // a short page ends the read before the bound is checked
+        CHECK(one_page->size() == 6);
+    }
+}
+
+TEST_CASE("materialise: a success answer whose schema lacks the matcher column is a failed agent",
+          "[pg][result_set][async][echo][agents_failed]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResponseStore responses{pool};
+    REQUIRE(responses.is_open());
+    // A stored matcher over `pid`, which the roll-up tables do not keep.
+    put_exec_row(responses, "exec-col", "agent-no-column", 1, "__schema__|hour_ts|name\n1|a\n__total__|1", 100);
+    put_exec_row(responses, "exec-col", "agent-empty", 1, "__schema__|pid\n__total__|0", 100);
+    put_exec_row(responses, "exec-col", "agent-hit", 1, kOneRow, 100);
+
+    PendingSet pending;
+    pending.id = "rs-col";
+    pending.source_execution_id = "exec-col";
+    pending.matcher = R"({"column":"pid","op":"exists"})";
+    auto found = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(), pending);
+    REQUIRE(found.has_value());
+    CHECK(std::vector<std::string>(found->begin(), found->end()) ==
+          std::vector<std::string>{"agent-hit"});
+    // agent-no-column answered from a table without `pid`: failed. agent-empty answered from a
+    // table with it and zero rows: a legitimate empty answer, not failed.
+    CHECK(found->agents_failed == 1);
+}
+
+TEST_CASE("materialise: a CONSTRAINED answer with no matching row is a failed agent only when the "
+          "definition opted in (#6478)",
+          "[pg][result_set][async][agents_failed]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResponseStore responses{pool};
+    REQUIRE(responses.is_open());
+    // search_dir answers as stored. The status number is the agent's own verdict: 4 (CONSTRAINED)
+    // when part of the tree was not examined, 0 from an agent that reports no typed status.
+    const std::string cut = "truncated|deadline|visited=5|hashed=0|skipped_unreadable=0|"
+                            "skipped_symlink=0|skipped_not_regular=0|skipped_oversize=0|"
+                            "skipped_network_mount=0\n";
+    const int constrained = rs_matcher::kPluginResultConstrained;
+    put_exec_row(responses, "exec-sd", "agent-full-miss", 1, "total_matches|0", 100, 1);
+    put_exec_row(responses, "exec-sd", "agent-old-miss", 1, "total_matches|0", 100);
+    put_exec_row(responses, "exec-sd", "agent-cut-miss", 1, cut + "total_matches|0", 100,
+                 constrained);
+    put_exec_row(responses, "exec-sd", "agent-cut-hit", 1,
+                 "result|/tmp/foo|file\n" + cut + "total_matches|1", 100, constrained);
+
+    nlohmann::json matcher{{"column", "path"}, {"op", "eq"}, {"value", "/tmp/foo"}};
+    rs_matcher::bind_declared_columns(
+        matcher,
+        R"({"partialWhenConstrained":true,"columns":[{"name":"row_kind","type":"string",)"
+        R"("discriminator":true},{"name":"path","type":"string"},)"
+        R"({"name":"entry_type","type":"string"}]})",
+        "filesystem");
+    PendingSet pending;
+    pending.id = "rs-sd";
+    pending.source_execution_id = "exec-sd";
+    pending.matcher = matcher.dump();
+    const auto* plugins = &yuzu::server::test::forensics_plugin_set();
+    auto found = result_set_members(responses, plugins, pending);
+    REQUIRE(found.has_value());
+    // The cut-short search that found the path is a member; the one that found nothing is failed,
+    // not a clean non-member. A full search and an older agent's answer stay clean non-members.
+    CHECK(std::vector<std::string>(found->begin(), found->end()) ==
+          std::vector<std::string>{"agent-cut-hit"});
+    CHECK(found->agents_failed == 1);
+
+    // The same rows under a matcher bound without the key (find_by_hash, a stored 0.4.0
+    // definition): the membership is the same and nobody is failed.
+    matcher.erase("partial_when_constrained");
+    pending.matcher = matcher.dump();
+    auto plain = result_set_members(responses, plugins, pending);
+    REQUIRE(plain.has_value());
+    CHECK(std::vector<std::string>(plain->begin(), plain->end()) ==
+          std::vector<std::string>{"agent-cut-hit"});
+    CHECK(plain->agents_failed == 0);
+}
+
+#ifndef YUZU_SERVER_SRC_DIR
+#error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
+#endif
+
+namespace {
+// The text of a server source with `//` comments removed and every whitespace run collapsed to one
+// space (none after `(` or before `)`), so a pin matches a statement however it is wrapped, and a
+// comment between two pinned statements cannot satisfy or break the pin.
+std::string normalised_source(const std::string& file) {
+    std::ifstream in(std::string(YUZU_SERVER_SRC_DIR) + "/" + file, std::ios::binary);
+    REQUIRE(in.good());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    std::string out;
+    out.reserve(src.size());
+    bool space = false;
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        const char c = src[i];
+        if (c == '/' && i + 1 < src.size() && src[i + 1] == '/') {
+            while (i + 1 < src.size() && src[i + 1] != '\n')
+                ++i;
+            space = true;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            space = true;
+            continue;
+        }
+        if (space && !out.empty() && out.back() != '(' && c != ')')
+            out += ' ';
+        space = false;
+        out += c;
+    }
+    return out;
+}
+
+std::size_t count_in(const std::string& text, const std::string& needle) {
+    std::size_t n = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+        ++n;
+    return n;
+}
+} // namespace
+
+TEST_CASE("materialise: the members read parses the matcher once, before the page loop (#6478)",
+          "[result_set][async][agents_failed]") {
+    // Parsing the matcher again for each row gives the same members, so no result can show it:
+    // this pins the statements. The text is read in one place, ahead of the loop over pages.
+    const auto src = normalised_source("result_set_members.hpp");
+    const auto parsed_at = src.find("const rs_matcher::ParsedMatcher matcher(pending.matcher);");
+    const auto loop_at = src.find("for (int read = 0;;) {");
+    REQUIRE(parsed_at != std::string::npos);
+    REQUIRE(loop_at != std::string::npos);
+    CHECK(parsed_at < loop_at);
+    CHECK(count_in(src, "pending.matcher") == 1);
+    CHECK(count_in(src, "ParsedMatcher") == 1);
+    // The same holds for an `in` matcher's entries: the one loop over `value_set` is the parse's
+    // own, and a cell is looked up in the set it fills.
+    const auto matcher_src = normalised_source("result_set_matcher.cpp");
+    const auto entries_at = matcher_src.find("[\"value_set\"])");
+    CHECK(count_in(matcher_src, "[\"value_set\"])") == 1);
+    CHECK(matcher_src.find("ParsedMatcher::ParsedMatcher(") < entries_at);
+    CHECK(entries_at < matcher_src.find("ParsedMatcher::~ParsedMatcher()"));
+    CHECK(count_in(matcher_src, "in_set.contains(cell)") == 1);
+    // Every helper takes that set by const reference (a copy for each cell gives the same
+    // answers), and it is the ordered set: `in_set_` in the header says why.
+    CHECK(count_in(matcher_src, "const ValueSet& in_set") == 4);
+    CHECK(count_in(matcher_src, "ValueSet in_set") == 0);
+    CHECK(count_in(matcher_src, "using ValueSet = std::set<std::string_view>;") == 1);
+}
+
+TEST_CASE("materialise: the maintenance tick passes agents_failed and fails a truncated read closed",
+          "[result_set][async][agents_failed]") {
+    // The tick has no seam a test can drive (it is a lambda on the server's maintenance thread),
+    // so this pins its statements over whitespace-normalised source: the cheap skip runs first,
+    // the dropped-answer count only after it (an unreadable count retries next tick and never
+    // reads as zero, until fill_count_decision fills the set as incomplete), the members read
+    // after both, and the whole materialize call carries both counters.
+    const auto src = normalised_source("server.cpp");
+    const std::string skip_then_count =
+        "const bool timed_out = now - p.created_at > kPendingTimeoutSeconds; "
+        "if (!terminal && !timed_out) continue; "
+        "if (execution_tracker_) { const auto lost = "
+        "execution_tracker_->count_response_dropped(p.source_execution_id); "
+        "const auto use = rs_matcher::fill_count_decision(lost, now - p.created_at, "
+        "kPendingTimeoutSeconds * 3); "
+        "if (!lost) { static RefusalLogThrottle unreadable_log(std::chrono::seconds(30)); "
+        "if (unreadable_log.should_warn(p.id)) spdlog::warn(";
+    const auto skip_at = src.find(skip_then_count);
+    REQUIRE(skip_at != std::string::npos);
+    CHECK(count_in(src, skip_then_count) == 1);
+    const auto retry_at = src.find("if (!use) continue; count_unreadable = !lost; "
+                                   "dropped = *use; } "
+                                   "const int64_t agents_unanswered = "
+                                   "rs_matcher::unanswered_agent_count(targeted, responded, "
+                                   "execution_tracker_ != nullptr, dropped);",
+                                   skip_at);
+    REQUIRE(retry_at != std::string::npos);
+    CHECK(retry_at - skip_at < 900); // the throttled warn's arguments, nothing else, in between
+    const auto unanswered_at = src.find("const int64_t agents_unanswered", retry_at);
+    const auto members_at = src.find("result_set_members(*response_store_, forensics_plugins(), p)",
+                                     unanswered_at);
+    REQUIRE(members_at != std::string::npos);
+    CHECK(members_at - unanswered_at < 2000);
+    // get_summary no longer carries the count: the tick reads it only for a set about to fill.
+    CHECK(src.find("agents_response_dropped") == std::string::npos);
+    const std::string materialize_call =
+        "if (result_set_store_->materialize(p.id, members, agents_failed, agents_unanswered)) {";
+    CHECK(count_in(src, materialize_call) == 1);
+    CHECK(src.find(materialize_call, members_at) != std::string::npos);
+    // count_unreadable is counted once, only inside the successful fill, never at the decision.
+    const std::string forced_fill_count =
+        "if (count_unreadable) metrics_ .counter(\"yuzu_result_sets_total\", "
+        "{{\"source_kind\", p.source_kind}, {\"result\", \"count_unreadable\"}}) .increment();";
+    CHECK(count_in(src, "{\"result\", \"count_unreadable\"}") == 1);
+    const auto materialized_at = src.find(materialize_call, members_at);
+    const auto forced_at = src.find(forced_fill_count, materialized_at);
+    REQUIRE(forced_at != std::string::npos);
+    CHECK(forced_at - materialized_at < 400); // after the materialized counter, before the else
+    const auto else_at = src.find("} else {", materialized_at);
+    REQUIRE(else_at != std::string::npos);
+    CHECK(else_at > forced_at); // inside the successful fill, not the materialize_failed branch
+    // The parent's completeness is snapshotted onto the pending row at create time
+    // (inherit_completeness); the tick never reads the parent.
+    CHECK(src.find("fold_parent_completeness") == std::string::npos);
+    CHECK(src.find("agents_failed = found->agents_failed;") != std::string::npos);
+    // The truncated branch: between its `if` and the line that adopts the membership, the set
+    // is marked failed and the branch ends in `continue;` with nothing but the closing brace
+    // after it, so a truncated read can never fall through into `materialize`.
+    const auto open = src.find("if (found->truncated) {");
+    REQUIRE(open != std::string::npos);
+    const auto adopt = src.find("agents_failed = found->agents_failed;", open);
+    REQUIRE(adopt != std::string::npos);
+    const std::string branch = src.substr(open, adopt - open);
+    const auto marked = branch.find("result_set_store_->mark_failed(");
+    REQUIRE(marked != std::string::npos);
+    const auto cont = branch.rfind("continue;");
+    REQUIRE(cont != std::string::npos);
+    CHECK(cont > marked);
+    CHECK(branch.substr(cont + std::string("continue;").size()).find_first_not_of(" }") ==
+          std::string::npos);
+    CHECK(marked < 800);
+}
+
+TEST_CASE("ingest: every response-store site records a lost frame beside the agent's status",
+          "[result_set][async][response_dropped]") {
+    // The four ingest sites (Subscribe and gateway, RUNNING and terminal) have no seam a test
+    // can drive; pin them over whitespace-normalised source. Each stores the frame, turns the
+    // outcome into the dropped flag, and hands the flag to the tracker so it lands in the same
+    // upsert as the status; both terminal sites also mark a failed finalize as dropped and report
+    // an earlier unverified streaming frame of the same agent.
+    const auto src = normalised_source("agent_service_impl.cpp");
+    CHECK(count_in(src, "response_dropped = !store_outcome_durable(response_store_->store(sr));") ==
+          4);
+    CHECK(count_in(src, "} else if (finalize_result == FR::Error) { response_dropped = true; }") ==
+          2);
+    CHECK(count_in(src, "else if (finalize_result == FR::Error) {") == 2);
+    CHECK(count_in(src, "resp, prov, response_dropped);") == 4);
+    CHECK(count_in(src, "resp, prov, /*response_dropped=*/false);") == 2);
+}
+
+TEST_CASE("ingest: a failed provenance lookup is carried to the terminal answer in order",
+          "[result_set][async][response_dropped][unverified_frames]") {
+    // The record is written only for a failed lookup, right after the keepalive branch (never for
+    // a keepalive), on both paths; each terminal site checks it before the tracker call, and the
+    // record is forgotten only inside notify_exec_tracker, after a tracker write that carried
+    // the flag.
+    const auto src = normalised_source("agent_service_impl.cpp");
+    const std::string note =
+        "if (prov.outcome == ProvenanceOutcome::kLookupDegraded) "
+        "note_unverified_frame(resp.command_id(), agent_id);";
+    CHECK(count_in(src, note) == 2);
+    CHECK(count_in(src, "note_unverified_frame(resp.command_id(), agent_id);") == 2);
+    CHECK(count_in(src, "/*response_dropped=*/false); continue; } " + note) == 1);
+    CHECK(count_in(src, "/*response_dropped=*/false); return; } " + note) == 1);
+
+    const std::string peek =
+        "if (unverified_frame_seen(resp.command_id(), agent_id)) response_dropped = true;";
+    const std::string notify =
+        "notify_exec_tracker(resp.command_id(), agent_id, resp, prov, response_dropped);";
+    CHECK(count_in(src, peek) == 2);
+    std::size_t sites = 0;
+    const std::string store = "response_dropped = !store_outcome_durable(";
+    for (auto at = src.find(peek); at != std::string::npos; at = src.find(peek, at + 1)) {
+        // The peek runs AFTER the store outcome is assigned (it would otherwise be overwritten):
+        // the nearest preceding assignment is this site's own, a few statements earlier.
+        const auto store_at = src.rfind(store, at);
+        REQUIRE(store_at != std::string::npos);
+        CHECK(at - store_at < 300);
+        const auto notify_at = src.find(notify, at);
+        REQUIRE(notify_at != std::string::npos);
+        CHECK(notify_at - at < 300); // the registry audit hook, nothing else, in between
+        ++sites;
+    }
+    CHECK(sites == 2);
+    // A lost answer whose tracker row could not be written is noted instead, unconditionally (a
+    // marker, remembered command or latch covering the pair may expire before a fresh entry), so a
+    // later terminal or replayed frame still reports it.
+    CHECK(count_in(src, "const bool recorded = tracker->update_agent_status(execution_id, s); "
+                        "if (response_dropped) { if (recorded) "
+                        "unverified_frames_.forget(command_id, agent_id); "
+                        "else note_unverified_frame(command_id, agent_id); }") == 1);
+    CHECK(count_in(src, "unverified_frame_seen(command_id, agent_id)") == 0);
+    CHECK(count_in(src, "unverified_frames_.forget(") == 1);
+    CHECK(count_in(src, "update_agent_status(") == 1);
+    // Three note sites (two failed lookups, one failed tracker write) plus the definition.
+    CHECK(count_in(src, "note_unverified_frame(") == 4);
+    CHECK(count_in(src, "note_unverified_frame(command_id, agent_id);") == 1);
+}
+
+TEST_CASE("create: every async producer snapshots its parent's completeness",
+          "[result_set][async][agents_failed]") {
+    // REST and MCP each have an echo-query and an inventory producer that copy the parent's
+    // counters onto the child at create time.
+    CHECK(count_in(normalised_source("rest_api_v1.cpp"), "inherit_completeness(") +
+              count_in(normalised_source("mcp_server.cpp"), "inherit_completeness(") ==
+          4);
+}
+
+TEST_CASE("materialise: a success-status error| answer under the default matcher is a member "
+          "because matching decides before failing",
+          "[pg][result_set][async][echo][agents_failed]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResponseStore responses{pool};
+    REQUIRE(responses.is_open());
+    put_exec_row(responses, "exec-default", "agent-a", 1, "error|refused", 100);
+    put_exec_row(responses, "exec-default", "agent-b", 2, "", 100);
+
+    PendingSet pending;
+    pending.id = "rs-default";
+    pending.source_execution_id = "exec-default";
+    pending.matcher = ""; // default: every SUCCESS responder
+    auto found = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(), pending);
+    REQUIRE(found.has_value());
+    // agent-a is a member (success status matches the default matcher), agent-b failed.
+    CHECK(std::vector<std::string>(found->begin(), found->end()) ==
+          std::vector<std::string>{"agent-a"});
+    CHECK(found->agents_failed == 1);
+}
+
+// A parent that is not materialized has no membership to seed a child from: every producer that
+// accepts a parent_id refuses it (409) before any dispatch or read, and a materialized parent that
+// is incomplete passes its completeness on to the child.
+TEST_CASE("result-set producers refuse a pending parent and inherit an incomplete parent",
+          "[pg][result_set][async][parent_seed]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+
+    CreateRequest pending_req;
+    pending_req.owner_principal = "operator-1";
+    pending_req.name = "pending-parent";
+    pending_req.source_kind = std::string(source_kind::kEchoQuery);
+    pending_req.source_payload = R"({"sql":"SELECT 1"})";
+    auto pending = h.store->create_pending(pending_req, "exec-pending-parent");
+    REQUIRE(pending.has_value());
+
+    const std::string inv_body =
+        R"({"name":"child","conditions":[{"plugin":"os_info","field":"platform","op":"==","value":"linux"}],"parent_id":")" +
+        pending->id + R"("})";
+
+    SECTION("from-inventory-query refuses a pending parent and creates nothing") {
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-inventory-query", inv_body, status);
+        CHECK(status == 409);
+        CHECK(j["error"]["message"].get<std::string>().find("RESULT_SET_NOT_READY") !=
+              std::string::npos);
+        CHECK(j["error"]["message"].get<std::string>().find("wait until it is materialized") !=
+              std::string::npos);
+        CHECK(j["error"]["retry_after_ms"] == 5000); // pending: transient
+        std::string next;
+        CHECK(h.store->list_by_owner("operator-1", "", 50, next).size() == 1); // the parent only
+    }
+    SECTION("from-echo-query refuses a pending parent and dispatches nothing") {
+        int status = 0;
+        h.post("/api/v1/result-sets/from-echo-query",
+               R"({"sql":"SELECT 1","parent_id":")" + pending->id + R"("})", status);
+        CHECK(status == 409);
+        CHECK(h.calls.empty());
+    }
+    SECTION("from-inventory-query refuses a failed parent and says to re-create it") {
+        h.store->mark_failed(pending->id, "bound exceeded");
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-inventory-query", inv_body, status);
+        CHECK(status == 409);
+        const auto msg = j["error"]["message"].get<std::string>();
+        CHECK(msg.find("RESULT_SET_NOT_READY") != std::string::npos);
+        CHECK(msg.find("re-create it") != std::string::npos);
+        CHECK(msg.find("wait until") == std::string::npos);
+        REQUIRE(j["error"].contains("retry_after_ms"));
+        CHECK(j["error"]["retry_after_ms"].is_null()); // failed: permanent
+    }
+    SECTION("from-inventory-query inherits a partial parent's counters") {
+        REQUIRE(h.store->materialize(pending->id, {}, 2, 3).has_value());
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-inventory-query", inv_body, status);
+        REQUIRE(status == 201);
+        auto child = get_ok(*h.store, j["data"]["id"].get<std::string>());
+        REQUIRE(child.has_value());
+        CHECK(child->agents_failed == 2);
+        CHECK(child->agents_unanswered == 3);
+    }
+    SECTION("from-echo-query snapshots a partial parent's counters onto the pending row") {
+        REQUIRE(h.store->materialize(pending->id, {"dev-1"}, 2, 3).has_value());
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-echo-query",
+                        R"({"sql":"SELECT 1","parent_id":")" + pending->id + R"("})", status);
+        REQUIRE(status == 202);
+        auto child = get_ok(*h.store, j["data"]["id"].get<std::string>());
+        REQUIRE(child.has_value());
+        CHECK(child->status == ResultSetStatus::Pending);
+        CHECK(child->agents_failed == 2);
+        CHECK(child->agents_unanswered == 3);
+    }
+}
+
+// The remaining parent-accepting routes obey the same rule as the inventory and echo producers
+// above: a pending parent is refused (409) before anything is dispatched or created, and a
+// materialized parent is the control that proves the refusal is the parent state, not a body
+// the route would reject anyway.
+TEST_CASE("result-set routes: instruction-result and generic create and re-eval refuse a pending "
+          "parent",
+          "[pg][result_set][async][parent_seed]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+
+    CreateRequest pending_req;
+    pending_req.owner_principal = "operator-1";
+    pending_req.name = "pending-parent";
+    pending_req.source_kind = std::string(source_kind::kEchoQuery);
+    pending_req.source_payload = R"({"sql":"SELECT 1"})";
+    auto pending = h.store->create_pending(pending_req, "exec-pending-parent");
+    REQUIRE(pending.has_value());
+    const auto only_pending_parent_exists = [&h] {
+        std::string next;
+        return h.store->list_by_owner("operator-1", "", 50, next).size() == 1;
+    };
+
+    SECTION("from-instruction-result refuses a pending parent and dispatches nothing") {
+        nlohmann::json body;
+        body["instruction_id"] = make_instruction(*h.instr);
+        body["parent_id"] = pending->id;
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+        CHECK(status == 409);
+        CHECK(j["error"]["message"].get<std::string>().find("RESULT_SET_NOT_READY") !=
+              std::string::npos);
+        CHECK(h.calls.empty());
+        CHECK(only_pending_parent_exists());
+    }
+    SECTION("control: from-instruction-result with a materialized parent dispatches") {
+        nlohmann::json body;
+        body["instruction_id"] = make_instruction(*h.instr);
+        body["parent_id"] = h.seed_materialized("ready-parent", {"dev-1"});
+        int status = 0;
+        h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+        CHECK(status == 202);
+        CHECK(h.calls.size() == 1);
+    }
+    SECTION("generic create refuses a pending parent and creates nothing") {
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets",
+                        R"({"name":"child","parent_id":")" + pending->id + R"("})", status);
+        CHECK(status == 409);
+        CHECK(j["error"]["message"].get<std::string>().find("RESULT_SET_NOT_READY") !=
+              std::string::npos);
+        CHECK(only_pending_parent_exists());
+    }
+    SECTION("generic create refuses a failed parent") {
+        h.store->mark_failed(pending->id, "bound exceeded");
+        int status = 0;
+        h.post("/api/v1/result-sets", R"({"name":"child","parent_id":")" + pending->id + R"("})",
+               status);
+        CHECK(status == 409);
+        CHECK(only_pending_parent_exists());
+    }
+    SECTION("control: generic create with a materialized parent is lineage only") {
+        // Direct creation does not inherit completeness: its members are the supplied device_ids.
+        CreateRequest cr;
+        cr.owner_principal = "operator-1";
+        cr.name = "partial-parent";
+        cr.source_kind = std::string(source_kind::kManualCurate);
+        cr.source_payload = "{}";
+        cr.agents_failed = 2;
+        cr.agents_unanswered = 3;
+        auto parent = h.store->create_materialized(cr, {"dev-1"});
+        REQUIRE(parent.has_value());
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets",
+                        R"({"name":"child","device_ids":["dev-1"],"parent_id":")" + parent->id +
+                            R"("})",
+                        status);
+        REQUIRE(status == 201);
+        auto child = get_ok(*h.store, j["data"]["id"].get<std::string>());
+        REQUIRE(child.has_value());
+        CHECK(child->parent_id == parent->id);
+        CHECK(child->agents_failed == 0);
+        CHECK(child->agents_unanswered == 0);
+    }
+    SECTION("re-eval refuses an original whose parent is still pending") {
+        CreateRequest original_req;
+        original_req.owner_principal = "operator-1";
+        original_req.name = "original";
+        original_req.source_kind = std::string(source_kind::kEchoQuery);
+        original_req.source_payload =
+            R"({"sql":"SELECT 1","scope_input_id":")" + pending->id + R"("})";
+        original_req.parent_id = pending->id;
+        auto original = h.store->create_pending(original_req, "exec-original");
+        REQUIRE(original.has_value());
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/" + original->id + "/re-eval", "", status);
+        CHECK(status == 409);
+        CHECK(j["error"]["message"].get<std::string>().find("RESULT_SET_NOT_READY") !=
+              std::string::npos);
+        CHECK(h.calls.empty());
+        std::string next;
+        CHECK(h.store->list_by_owner("operator-1", "", 50, next).size() == 2); // parent + original
+    }
+}
+
+// A name carrying an embedded NUL cannot be stored faithfully, so it is refused BEFORE dispatch:
+// nothing is sent to an agent and then reported as failed because the row could not be written.
+TEST_CASE("result-set producers: a name with an embedded NUL is refused with 400 before any "
+          "dispatch, on both async producers",
+          "[pg][result_set][async][security][validation]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+
+    SECTION("from-echo-query") {
+        nlohmann::json body;
+        body["sql"] = "SELECT 1";
+        body["name"] = std::string("a\0b", 3);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-echo-query", body.dump(), status);
+        CHECK(status == 400);
+        INFO("dispatches recorded: " << h.calls.size());
+        CHECK(h.calls.empty()); // the dispatch mock recorded zero sends
+    }
+
+    SECTION("control: a clean name does reach the dispatch mock, so the zero counts are not "
+            "vacuous") {
+        nlohmann::json body;
+        body["sql"] = "SELECT 1";
+        body["name"] = "clean-name";
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-echo-query", body.dump(), status);
+        CHECK(status == 202);
+        CHECK(h.calls.size() == 1);
+    }
+
+    SECTION("from-instruction-result") {
+        auto iid = make_instruction(*h.instr);
+        nlohmann::json body;
+        body["instruction_id"] = iid;
+        body["name"] = std::string("a\0b", 3);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+        CHECK(status == 400);
+        INFO("dispatches recorded: " << h.calls.size());
+        CHECK(h.calls.empty()); // the dispatch mock recorded zero sends
+    }
+}
+
+// The refusal covers every value that is dispatched or persisted, not only the name: the echo sql,
+// each instruction parameter key and value, and parent_id. Each refusal answers 400 with the same
+// message, dispatches nothing, and writes one result_set.create row with outcome denied and a
+// fixed detail that does not echo the input.
+TEST_CASE("result-set producers: a NUL in the name, sql, a parameter or parent_id is refused with "
+          "400 and one denied audit row, nothing dispatched",
+          "[pg][result_set][async][security][validation]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+
+    const auto expect_refused = [&h](int status, const nlohmann::json& j,
+                                     const std::string& kind) {
+        CHECK(status == 400);
+        CHECK(j["error"]["message"].get<std::string>() ==
+              "RESULT_SET_BAD_REQUEST: name, parameters and parent_id must not contain a "
+              "NUL byte");
+        CHECK(h.calls.empty()); // the dispatch mock recorded zero sends
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].action == "result_set.create");
+        CHECK(h.audits[0].result == "denied");
+        CHECK(h.audits[0].detail == "reason=field_contains_nul source_kind=" + kind);
+    };
+
+    SECTION("from-echo-query: a NUL in the name") {
+        nlohmann::json body;
+        body["sql"] = "SELECT 1";
+        body["name"] = std::string("a\0b", 3);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-echo-query", body.dump(), status);
+        expect_refused(status, j, "echo_query");
+    }
+
+    SECTION("from-echo-query: a NUL in sql") {
+        nlohmann::json body;
+        body["sql"] = std::string("SELECT 1\0--", 11);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-echo-query", body.dump(), status);
+        expect_refused(status, j, "echo_query");
+    }
+
+    SECTION("from-echo-query: a NUL in parent_id") {
+        nlohmann::json body;
+        body["sql"] = "SELECT 1";
+        body["parent_id"] = std::string("rs_a\0b", 6);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-echo-query", body.dump(), status);
+        expect_refused(status, j, "echo_query");
+    }
+
+    SECTION("from-instruction-result: a NUL in a parameter value") {
+        auto iid = make_instruction(*h.instr);
+        nlohmann::json body;
+        body["instruction_id"] = iid;
+        body["params"] = {{"path", std::string("/x\0y", 4)}};
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+        expect_refused(status, j, "instruction_result");
+    }
+
+    SECTION("from-instruction-result: a NUL in a parameter key") {
+        auto iid = make_instruction(*h.instr);
+        nlohmann::json body;
+        body["instruction_id"] = iid;
+        body["params"] = nlohmann::json::object();
+        body["params"][std::string("pa\0th", 5)] = "/x";
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+        expect_refused(status, j, "instruction_result");
+    }
+
+    SECTION("from-instruction-result: a NUL in parent_id") {
+        auto iid = make_instruction(*h.instr);
+        nlohmann::json body;
+        body["instruction_id"] = iid;
+        body["parent_id"] = std::string("rs_a\0b", 6);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+        expect_refused(status, j, "instruction_result");
+    }
+
+    SECTION("control: the same requests without a NUL reach the dispatch mock and write no "
+            "denied row") {
+        auto iid = make_instruction(*h.instr);
+        int status = 0;
+        nlohmann::json echo;
+        echo["sql"] = "SELECT 1";
+        h.post("/api/v1/result-sets/from-echo-query", echo.dump(), status);
+        CHECK(status == 202);
+        nlohmann::json instr;
+        instr["instruction_id"] = iid;
+        instr["params"] = {{"path", "/x"}};
+        h.post("/api/v1/result-sets/from-instruction-result", instr.dump(), status);
+        CHECK(status == 202);
+        CHECK(h.calls.size() == 2);
+        for (const auto& a : h.audits)
+            CHECK(a.result != "denied");
+    }
+}
+
+// The direct create route refuses a NUL byte in the name, the source kind or parent_id before any
+// store call, with the same denied row and wording as the three producers. Nothing is created.
+TEST_CASE("POST /api/v1/result-sets: a NUL in the name, source_kind or parent_id is refused with "
+          "400 and one denied audit row, nothing created",
+          "[pg][result_set][security][validation]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+
+    const auto expect_refused = [&h](int status, const nlohmann::json& j, const std::string& kind) {
+        CHECK(status == 400);
+        REQUIRE(j.contains("error"));
+        CHECK(j["error"]["message"].get<std::string>() ==
+              "RESULT_SET_BAD_REQUEST: name, source_kind and parent_id must not contain a "
+              "NUL byte");
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].action == "result_set.create");
+        CHECK(h.audits[0].result == "denied");
+        CHECK(h.audits[0].detail == "reason=field_contains_nul source_kind=" + kind);
+        std::string next;
+        CHECK(h.store->list_by_owner("operator-1", "", 50, next).empty());
+    };
+
+    SECTION("a NUL in the name") {
+        nlohmann::json body;
+        body["name"] = std::string("a\0b", 3);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets", body.dump(), status);
+        expect_refused(status, j, "manual_curate");
+    }
+
+    SECTION("a NUL in parent_id") {
+        nlohmann::json body;
+        body["name"] = "child";
+        body["source_kind"] = "echo_query";
+        body["parent_id"] = std::string("rs_a\0b", 6);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets", body.dump(), status);
+        expect_refused(status, j, "echo_query");
+    }
+
+    SECTION("a NUL in source_kind") {
+        nlohmann::json body;
+        body["name"] = "x";
+        body["source_kind"] = std::string("echo\0query", 10);
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets", body.dump(), status);
+        // The audit detail carries the neutralised kind, never the raw byte.
+        CHECK(status == 400);
+        REQUIRE(j.contains("error"));
+        CHECK(j["error"]["message"].get<std::string>() ==
+              "RESULT_SET_BAD_REQUEST: name, source_kind and parent_id must not contain a "
+              "NUL byte");
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].result == "denied");
+        CHECK(h.audits[0].detail.find('\0') == std::string::npos);
+        CHECK(h.audits[0].detail.rfind("reason=field_contains_nul source_kind=", 0) == 0);
+        std::string next;
+        CHECK(h.store->list_by_owner("operator-1", "", 50, next).empty());
+    }
+
+    SECTION("control: a clean name and parent_id still create the set") {
+        auto parent = h.seed_materialized("nul-control-parent", {"a1"});
+        h.audits.clear();
+        nlohmann::json body;
+        body["name"] = "clean";
+        body["source_kind"] = "echo_query";
+        body["source_payload"] = {{"sql", "SELECT 1"}};
+        body["parent_id"] = parent;
+        int status = 0;
+        auto j = h.post("/api/v1/result-sets", body.dump(), status);
+        CHECK(status == 201);
+        for (const auto& a : h.audits)
+            CHECK(a.result != "denied");
+    }
+}
+
+// ── (#1162) A refused echo SQL leaves a `result_set.create` / `denied` row ─────────────────────
+//
+// The three SQL refusals on from-echo-query and re-eval (missing, over the 100 KiB cap, over a raw
+// capture table) are audited with a fixed reason token and source_kind; the SQL text is never part
+// of the detail. A body that is not JSON still writes no row.
+
+namespace {
+
+// The `result_set.create` / `denied` rows an AsyncHarness has recorded.
+std::vector<AsyncHarness::AuditCall> denied_rows(const AsyncHarness& h) {
+    std::vector<AsyncHarness::AuditCall> out;
+    for (const auto& a : h.audits)
+        if (a.action == "result_set.create" && a.result == "denied")
+            out.push_back(a);
+    return out;
+}
+
+// A stored echo_query set whose payload is `payload` verbatim (a shape an earlier release could
+// have written, which the create-time checks would now refuse).
+std::string seed_echo_payload(AsyncHarness& h, const nlohmann::json& payload) {
+    CreateRequest cr;
+    cr.owner_principal = "operator-1";
+    cr.name = "stored";
+    cr.source_kind = std::string(source_kind::kEchoQuery);
+    cr.source_payload = payload.dump();
+    auto r = h.store->create_materialized(cr, {"dev-1"});
+    REQUIRE(r.has_value());
+    return r->id;
+}
+
+} // namespace
+
+TEST_CASE("from-echo-query: each SQL refusal writes one denied row with its reason and no SQL text",
+          "[pg][result_set][async][echo][audit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    int status = 0;
+
+    SECTION("sql missing") {
+        h.post("/api/v1/result-sets/from-echo-query", nlohmann::json::object().dump(), status);
+        CHECK(status == 400);
+        const auto rows = denied_rows(h);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].detail == "reason=sql_missing source_kind=echo_query");
+    }
+    SECTION("sql over 100 KiB") {
+        h.post("/api/v1/result-sets/from-echo-query",
+               nlohmann::json{{"sql", std::string(100001, 'x')}}.dump(), status);
+        CHECK(status == 400);
+        const auto rows = denied_rows(h);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].detail == "reason=sql_too_large source_kind=echo_query");
+        CHECK(rows[0].detail.find("xxxx") == std::string::npos);
+    }
+    SECTION("sql over a raw capture table") {
+        h.post("/api/v1/result-sets/from-echo-query",
+               nlohmann::json{{"sql", "SELECT pid FROM $Process_Live"}}.dump(), status);
+        CHECK(status == 400);
+        const auto rows = denied_rows(h);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].detail == "reason=stale_source source_kind=echo_query");
+        CHECK(rows[0].detail.find("Process_Live") == std::string::npos);
+    }
+    SECTION("a dropped row: the same 400, flagged Sec-Audit-Failed") {
+        h.audit_ok = false;
+        h.post("/api/v1/result-sets/from-echo-query", nlohmann::json::object().dump(), status);
+        CHECK(status == 400);
+        CHECK(h.last_sec_audit_failed == "true");
+        CHECK(denied_rows(h).size() == 1);
+    }
+    SECTION("a body that is not JSON still writes no row") {
+        h.post("/api/v1/result-sets/from-echo-query", "not json", status);
+        CHECK(status == 400);
+        CHECK(h.audits.empty());
+    }
+    CHECK(h.calls.empty()); // nothing is dispatched on any refusal
+}
+
+TEST_CASE("re-eval: each SQL refusal on a stored echo_query set writes one denied row",
+          "[pg][result_set][async][reeval][echo][audit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    int status = 0;
+    std::string id;
+    std::string reason;
+
+    SECTION("no sql stored") {
+        id = seed_echo_payload(h, nlohmann::json::object());
+        reason = "sql_missing";
+    }
+    SECTION("sql over 100 KiB stored") {
+        id = seed_echo_payload(h, nlohmann::json{{"sql", std::string(100001, 'x')}});
+        reason = "sql_too_large";
+    }
+    SECTION("sql over a raw capture table stored") {
+        id = seed_echo_query(h, "SELECT pid FROM $Process_Live");
+        reason = "stale_source";
+    }
+    h.post("/api/v1/result-sets/" + id + "/re-eval", "", status);
+    CHECK(status == 400);
+    const auto rows = denied_rows(h);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].detail == "reason=" + reason + " source_kind=echo_query");
+    CHECK(rows[0].detail.find("xxxx") == std::string::npos);
+    CHECK(rows[0].target_id == id); // re-eval names the original set
+    CHECK(h.calls.empty());
+}
+
+TEST_CASE("re-eval: a dropped denied row keeps the 400 and flags Sec-Audit-Failed",
+          "[pg][result_set][async][reeval][echo][audit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    const auto id = seed_echo_query(h, "SELECT pid FROM $Process_Live");
+    h.audit_ok = false;
+    int status = 0;
+    h.post("/api/v1/result-sets/" + id + "/re-eval", "", status);
+    CHECK(status == 400);
+    CHECK(h.last_sec_audit_failed == "true");
+}
+
+TEST_CASE("instruction-result sets: a stale-source refusal writes one denied row on create and on re-eval",
+          "[pg][result_set][async][echo][audit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    const auto iid = make_echo_sql_instruction(*h.instr, "SELECT 1 FROM $TCP_Live");
+    // Refused twice: with the row stored, and with it dropped (the same 400, flagged).
+    const auto refused = [&h](const std::string& path, const std::string& body,
+                              const std::string& target) {
+        for (const bool stored : {true, false}) {
+            INFO("audit row stored=" << stored);
+            h.audits.clear();
+            h.audit_ok = stored;
+            int status = 0;
+            h.post(path, body, status);
+            CHECK(status == 400);
+            CHECK(h.last_sec_audit_failed == (stored ? "" : "true"));
+            const auto rows = denied_rows(h);
+            REQUIRE(rows.size() == 1);
+            CHECK(rows[0].detail == "reason=stale_source source_kind=instruction_result");
+            CHECK(rows[0].target_id == target);
+        }
+        CHECK(h.calls.empty());
+    };
+    SECTION("from-instruction-result: no set exists yet, so the row has no target") {
+        refused("/api/v1/result-sets/from-instruction-result",
+                nlohmann::json{{"instruction_id", iid}}.dump(), "");
+    }
+    SECTION("re-eval of a stored instruction_result set names the original") {
+        const auto id = seed_instruction_result(h, iid, nlohmann::json::object());
+        refused("/api/v1/result-sets/" + id + "/re-eval", "", id);
+    }
+}
+
+// Kills: either REST bulk read not asking the store for the per-device limit (the heavy device is
+// judged and joins the set), the response not naming it, the list ignoring the caller's scope, or
+// the audit row losing the count. The paged read must keep returning the device.
+TEST_CASE("REST inventory evaluate and from-inventory-query leave out a device over the per-device "
+          "limit and name it",
+          "[pg][result_set][inventory][inventory_bulk_limit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    inventory.upsert("dev-ok", "custom", R"({"field1":"hit"})", 100);
+    // Over the byte limit and, alone, over the 8 MiB budget of the whole read.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto seeded = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) VALUES ('dev-heavy', 'blob', repeat('x', 8388609), 900), "
+            "('dev-heavy', 'custom', '{\"field1\":\"hit\"}', 900)",
+            std::vector<std::string>{});
+        REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+    }
+    const std::string conditions =
+        R"("conditions":[{"plugin":"custom","field":"field1","op":"==","value":"hit"}])";
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    int status = 0;
+    const auto matched = [](const nlohmann::json& j) {
+        std::vector<std::string> out;
+        for (const auto& r : j.at("data"))
+            if (r.at("match").get<bool>())
+                out.push_back(r.at("agent_id").get<std::string>());
+        return out;
+    };
+
+    auto evaluated = h.post("/api/v1/inventory/evaluate", "{" + conditions + "}", status);
+    REQUIRE(status == 200);
+    CHECK(matched(evaluated) == std::vector<std::string>{"dev-ok"});
+    CHECK(evaluated["excluded_agents"] == nlohmann::json::array({"dev-heavy"}));
+    CHECK(evaluated["excluded_agent_count"] == 1);
+    CHECK(evaluated["truncated"] == false);
+
+    auto created = h.post("/api/v1/result-sets/from-inventory-query",
+                          R"({"name":"limited",)" + conditions + "}", status);
+    REQUIRE(status == 201);
+    CHECK(created["data"]["excluded_agents"] == nlohmann::json::array({"dev-heavy"}));
+    CHECK(created["data"]["excluded_agent_count"] == 1);
+    CHECK(created["data"]["device_count"] == 1);
+    std::string next_member;
+    CHECK(h.store->members(created["data"]["id"].get<std::string>(), "", 100, next_member) ==
+          std::vector<std::string>{"dev-ok"});
+    REQUIRE_FALSE(h.audits.empty());
+    CHECK(h.audits.back().result == "success");
+    CHECK(h.audits.back().detail == "inventory_query excluded_agent_count=1");
+    // The stored set counts the device it could not judge, so it is partial.
+    CHECK(created["data"]["agents_unanswered"] == 1);
+    CHECK(created["data"]["agents_failed"] == 0);
+    CHECK(created["data"]["partial"] == true);
+    const auto limited_id = created["data"]["id"].get<std::string>();
+    const auto owner = created["data"]["owner_principal"].get<std::string>();
+
+    // A scope that needs the set to be complete aborts; a plain reference still resolves.
+    {
+        yuzu::server::detail::EventBus bus;
+        yuzu::MetricsRegistry registry_metrics;
+        yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+        for (const char* id : {"dev-ok", "dev-heavy"}) {
+            yuzu::agent::v1::AgentInfo info;
+            info.set_agent_id(id);
+            (void)registry.register_agent(info);
+        }
+        const auto evaluate = [&](const std::string& expression) {
+            auto parsed = yuzu::scope::parse(expression);
+            REQUIRE(parsed.has_value());
+            return registry.evaluate_scope(*parsed, nullptr, nullptr, h.store.get(), owner);
+        };
+        const auto negated = evaluate("NOT from_result_set:" + limited_id);
+        REQUIRE_FALSE(negated.has_value());
+        CHECK(negated.error().kind == ScopeEvalError::Kind::ResultSetUnusablePermanent);
+        const auto plain = evaluate("from_result_set:" + limited_id);
+        REQUIRE(plain.has_value());
+        CHECK(*plain == std::vector<std::string>{"dev-ok"});
+    }
+
+    // The paged read still serves the device (its oversized row is stepped past).
+    auto paged = h.post("/api/v1/inventory/query", R"({"agent_id":"dev-heavy"})", status);
+    REQUIRE(status == 200);
+    auto next = h.post(
+        "/api/v1/inventory/query",
+        nlohmann::json{{"agent_id", "dev-heavy"}, {"cursor", paged["next_cursor"]}}.dump(), status);
+    REQUIRE(status == 200);
+    REQUIRE(next["data"].size() == 1);
+    CHECK(next["data"][0]["plugin"] == "custom");
+
+    // A caller whose scope does not hold the heavy device is not told about it.
+    h.fleet_read_scope_override = std::unordered_set<std::string>{"dev-ok"};
+    evaluated = h.post("/api/v1/inventory/evaluate", "{" + conditions + "}", status);
+    REQUIRE(status == 200);
+    CHECK(matched(evaluated) == std::vector<std::string>{"dev-ok"});
+    CHECK(evaluated["excluded_agents"] == nlohmann::json::array());
+    CHECK(evaluated["excluded_agent_count"] == 0);
+    created = h.post("/api/v1/result-sets/from-inventory-query",
+                     R"({"name":"confined",)" + conditions + "}", status);
+    REQUIRE(status == 201);
+    CHECK(created["data"]["excluded_agents"] == nlohmann::json::array());
+    CHECK(created["data"]["excluded_agent_count"] == 0);
+    CHECK(created["data"]["agents_unanswered"] == 0);
+    CHECK(created["data"]["partial"] == false);
+
+    // With a parent, a device the read left out counts only when the parent holds it. The
+    // response and the audit row still report every device the read left out, and the parent's
+    // counts still add.
+    h.fleet_read_scope_override.reset();
+    const auto parent_of = [&](const std::vector<std::string>& ids, std::int64_t unanswered) {
+        CreateRequest cr;
+        cr.owner_principal = owner;
+        cr.source_kind = std::string(source_kind::kManualCurate);
+        cr.agents_unanswered = unanswered;
+        auto set = h.store->create_materialized(cr, ids);
+        REQUIRE(set.has_value());
+        return set->id;
+    };
+    const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+        auto j = h.post("/api/v1/result-sets/from-inventory-query",
+                        R"({"name":")" + name + R"(","parent_id":")" + parent_id + R"(",)" +
+                            conditions + "}",
+                        status);
+        REQUIRE(status == 201);
+        return j["data"];
+    };
+    const auto outside = child_of(parent_of({"dev-ok"}, 0), "outside");
+    CHECK(outside["excluded_agents"] == nlohmann::json::array({"dev-heavy"}));
+    CHECK(outside["excluded_agent_count"] == 1);
+    CHECK(outside["agents_unanswered"] == 0);
+    CHECK(outside["partial"] == false);
+    CHECK(h.audits.back().detail == "inventory_query excluded_agent_count=1");
+    const auto inside = child_of(parent_of({"dev-ok", "dev-heavy"}, 0), "inside");
+    CHECK(inside["agents_unanswered"] == 1);
+    CHECK(inside["partial"] == true);
+    CHECK(child_of(parent_of({"dev-ok", "dev-heavy"}, 3), "sum")["agents_unanswered"] == 4);
+    CHECK(child_of(parent_of({"dev-ok"}, 3), "inherited")["agents_unanswered"] == 3);
+
+    // More than 100 left out: the id list is cut and cannot be intersected, so the full count
+    // stands even though the parent holds none of them.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto seeded = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) SELECT 'many-' || a, 'p-' || g, '{}', 100 "
+            "FROM generate_series(1, 100) AS a, generate_series(1, 33) AS g",
+            std::vector<std::string>{});
+        REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+    }
+    const auto cut = child_of(parent_of({"dev-ok"}, 0), "cut");
+    CHECK(cut["excluded_agent_count"] == 101);
+    CHECK(cut["agents_unanswered"] == 101);
+    CHECK(cut["partial"] == true);
+}
+
+// Kills: a producer that materialises a set from version_gte without counting a device whose
+// version could not be compared, so the set reads complete and a NOT over it reaches that device.
+TEST_CASE("REST from-inventory-query: a device with a non-comparable version makes the set partial "
+          "and a NOT over it is refused",
+          "[pg][result_set][inventory][version][unjudged]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    inventory.upsert("dev-ok", "software", R"({"version":"1.0.0"})", 100);
+    inventory.upsert("dev-build", "software", R"({"version":"1.0.0+build5"})", 100);
+    inventory.upsert("dev-old", "software", R"({"version":"0.5.0"})", 100);
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    int status = 0;
+    const std::string conditions =
+        R"("conditions":[{"plugin":"software","field":"version","op":"version_gte","value":"1.0.0"}])";
+    auto created = h.post("/api/v1/result-sets/from-inventory-query",
+                          R"({"name":"gte",)" + conditions + "}", status);
+    REQUIRE(status == 201);
+    CHECK(created["data"]["device_count"] == 1);
+    CHECK(created["data"]["agents_unanswered"] == 1);
+    CHECK(created["data"]["agents_failed"] == 0);
+    CHECK(created["data"]["partial"] == true);
+    std::string next_member;
+    CHECK(h.store->members(created["data"]["id"].get<std::string>(), "", 100, next_member) ==
+          std::vector<std::string>{"dev-ok"});
+
+    yuzu::server::detail::EventBus bus;
+    yuzu::MetricsRegistry registry_metrics;
+    yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+    for (const char* id : {"dev-ok", "dev-build", "dev-old"}) {
+        yuzu::agent::v1::AgentInfo info;
+        info.set_agent_id(id);
+        (void)registry.register_agent(info);
+    }
+    const auto owner = created["data"]["owner_principal"].get<std::string>();
+    const auto set_id = created["data"]["id"].get<std::string>();
+    auto parsed = yuzu::scope::parse("NOT from_result_set:" + set_id);
+    REQUIRE(parsed.has_value());
+    const auto negated = registry.evaluate_scope(*parsed, nullptr, nullptr, h.store.get(), owner);
+    REQUIRE_FALSE(negated.has_value());
+    CHECK(negated.error().kind == ScopeEvalError::Kind::ResultSetUnusablePermanent);
+    // Positive control: a plain reference to the same set still resolves.
+    auto plain_parsed = yuzu::scope::parse("from_result_set:" + set_id);
+    REQUIRE(plain_parsed.has_value());
+    const auto plain =
+        registry.evaluate_scope(*plain_parsed, nullptr, nullptr, h.store.get(), owner);
+    REQUIRE(plain.has_value());
+    CHECK(*plain == std::vector<std::string>{"dev-ok"});
+
+    // The read route says the device was not judged.
+    auto evaluated = h.post("/api/v1/inventory/evaluate", "{" + conditions + "}", status);
+    REQUIRE(status == 200);
+    CHECK(evaluated["data"].size() == 1);
+    CHECK(evaluated["results_unjudged_by_version"] == 1);
+
+    // With a parent, the device counts only when the parent holds it.
+    const auto parent_of = [&](const std::vector<std::string>& ids) {
+        CreateRequest cr;
+        cr.owner_principal = owner;
+        cr.source_kind = std::string(source_kind::kManualCurate);
+        auto set = h.store->create_materialized(cr, ids);
+        REQUIRE(set.has_value());
+        return set->id;
+    };
+    const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+        auto j = h.post("/api/v1/result-sets/from-inventory-query",
+                        R"({"name":")" + name + R"(","parent_id":")" + parent_id + R"(",)" +
+                            conditions + "}",
+                        status);
+        REQUIRE(status == 201);
+        return j["data"];
+    };
+    const auto without = child_of(parent_of({"dev-ok", "dev-old"}), "without");
+    CHECK(without["agents_unanswered"] == 0);
+    CHECK(without["partial"] == false);
+    const auto with = child_of(parent_of({"dev-ok", "dev-build"}), "with");
+    CHECK(with["agents_unanswered"] == 1);
+    CHECK(with["partial"] == true);
+
+    SECTION("a definitive match on another condition keeps the set complete") {
+        auto only = h.post("/api/v1/result-sets/from-inventory-query",
+                           R"({"name":"lte",)"
+                           R"("conditions":[{"plugin":"software","field":"version","op":"version_lte","value":"0.9.0"},)"
+                           R"({"plugin":"software","field":"version","op":"==","value":"1.0.0+build5"}],"combine":"any"})",
+                           status);
+        REQUIRE(status == 201);
+        CHECK(only["data"]["agents_unanswered"] == 0);
+        CHECK(only["data"]["partial"] == false);
+    }
+
+    SECTION("version_lte also leaves dev-build unjudged; an == set is complete and usable under NOT") {
+        auto clean = h.post("/api/v1/result-sets/from-inventory-query",
+                            R"({"name":"clean","conditions":[{"plugin":"software","field":"version",)"
+                            R"("op":"version_lte","value":"0.9.0"}]})",
+                            status);
+        // dev-build is non-comparable under version_lte too, so this set is partial as well.
+        REQUIRE(status == 201);
+        CHECK(clean["data"]["agents_unanswered"] == 1);
+        auto exact = h.post("/api/v1/result-sets/from-inventory-query",
+                            R"({"name":"exact","conditions":[{"plugin":"software","field":"version",)"
+                            R"("op":"==","value":"0.5.0"}]})",
+                            status);
+        REQUIRE(status == 201);
+        CHECK(exact["data"]["agents_unanswered"] == 0);
+        CHECK(exact["data"]["partial"] == false);
+        std::string exact_next;
+        CHECK(h.store->members(exact["data"]["id"].get<std::string>(), "", 100, exact_next) ==
+              std::vector<std::string>{"dev-old"});
+        auto exact_parsed =
+            yuzu::scope::parse("NOT from_result_set:" + exact["data"]["id"].get<std::string>());
+        REQUIRE(exact_parsed.has_value());
+        CHECK(registry.evaluate_scope(*exact_parsed, nullptr, nullptr, h.store.get(), owner)
+                  .has_value());
+    }
+}
+
+TEST_CASE("from-instruction-result: a malformed secret reference is refused before the execution row, "
+          "the result-set row and the dispatch, and the literal is stored nowhere",
+          "[pg][result_set][async][security][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    h.authorize_row = &kSecretRefRow;
+    const auto instruction_id = make_instruction(*h.instr);
+    const std::string literal = "Hunter2 Sentinel-LITERAL";
+    const nlohmann::json body = {{"instruction_id", instruction_id},
+                                 {"name", "s"},
+                                 {"params", {{"secret_ref", literal}}}};
+    int status = 0;
+    yuzu::test::LogCapture cap;
+    auto j = h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+    cap.stop();
+    CHECK(status == 400);
+    CHECK(j["error"]["reason"] == "secret_not_configured");
+    // Counted and logged like a chokepoint denial; the line never carries the value.
+    CHECK(h.metrics.counter("yuzu_server_dispatch_denied_total", {{"reason", "secret_not_configured"}})
+              .value() == 1.0);
+    CHECK(cap.text().find("dispatch denied: filehash:check reason=secret_not_configured") !=
+          std::string::npos);
+    CHECK(cap.text().find("Hunter2") == std::string::npos);
+    CHECK(cap.text().find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(h.authorize_calls == 1);
+    CHECK(h.calls.empty());                          // the dispatch closure was never called
+    CHECK(h.tracker->query_executions({}).empty());  // no execution row
+    CHECK(h.store->count_for_owner("operator-1") == 0); // no result-set row
+    CHECK(j.dump().find("Hunter2") == std::string::npos);
+    CHECK(j.dump().find("Sentinel-LITERAL") == std::string::npos);
+    REQUIRE_FALSE(h.audits.empty());
+    for (const auto& a : h.audits) {
+        CHECK(a.detail.find("Hunter2") == std::string::npos);
+        CHECK(a.detail.find("Sentinel-LITERAL") == std::string::npos);
+    }
+    CHECK(h.audits.back().result == "denied");
+    CHECK(h.audits.back().detail == "reason=secret_not_configured source_kind=instruction_result");
+}
+
+TEST_CASE("from-instruction-result: a well-formed secret reference still creates the row before dispatch",
+          "[pg][result_set][async][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    h.authorize_row = &kSecretRefRow;
+    const auto instruction_id = make_instruction(*h.instr);
+    const nlohmann::json body = {{"instruction_id", instruction_id},
+                                 {"name", "s"},
+                                 {"params", {{"secret_ref", "it_ks"}}}};
+    int status = 0;
+    (void)h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+    CHECK(status == 202);
+    CHECK(h.calls.size() == 1);
+    CHECK(h.tracker->query_executions({}).size() == 1);
+}
+
+TEST_CASE("result-set producers: an unwired dispatch authorizer fails closed and writes nothing",
+          "[pg][result_set][async][security][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    // One rule for both producers: the dry run is consulted whatever the request carries, so a
+    // request with parameters and one with none are refused alike when it is unwired.
+    AsyncHarness h(pool, true, nullptr, true, true, true, false, true, /*with_authorize=*/false);
+    const auto instruction_id = make_instruction(*h.instr);
+    const std::vector<std::pair<std::string, nlohmann::json>> requests = {
+        {"/api/v1/result-sets/from-instruction-result",
+         {{"instruction_id", instruction_id}, {"name", "s"}}},
+        {"/api/v1/result-sets/from-instruction-result",
+         {{"instruction_id", instruction_id}, {"name", "s"}, {"params", {{"secret_ref", "it_ks"}}}}},
+        {"/api/v1/result-sets/from-echo-query", {{"name", "s"}, {"sql", "SELECT 1"}}},
+    };
+    for (const auto& [path, body] : requests) {
+        CAPTURE(path, body.dump());
+        int status = 0;
+        (void)h.post(path, body.dump(), status);
+        CHECK(status == 500);
+    }
+    CHECK(h.authorize_calls == 0);
+    CHECK(h.calls.empty());
+    CHECK(h.tracker->query_executions({}).empty());
+    CHECK(h.store->count_for_owner("operator-1") == 0);
 }

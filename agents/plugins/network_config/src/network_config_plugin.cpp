@@ -17,8 +17,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <format>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -26,7 +28,7 @@
 #include "network_config_parsers.hpp"
 #include "network_config_routes_legs.hpp" // `routes` per-OS legs (own TUs)
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 #include <spdlog/spdlog.h>
 #endif
 
@@ -97,14 +99,18 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <win_dns_cache_table.hpp> // DnsCacheTableOwner (F64: frees the DnsGetCacheDataTable list)
 #include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
 #include <iphlpapi.h>
+#include <winnetwk.h> // WNetOpenEnumW / WNetEnumResourceW / WNetCloseEnum (mapped_drives)
 #include <netioapi.h> // GetIpNetTable2 / MIB_IPNET_ROW2 / ConvertInterfaceLuidToAlias (arp)
 #include <winhttp.h>
 #include <vector>
+#include <yuzu/agent/win_adapter_list.hpp> // read_adapters (bounded, in agent-core)
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "mpr.lib")
 #endif
 
 namespace {
@@ -355,29 +361,36 @@ std::vector<std::string> extract_server_addresses(CFDictionaryRef dict) {
 #endif // __APPLE__
 
 #ifdef _WIN32
-// Format a MAC address from a byte array
-std::string format_mac(const BYTE* addr, DWORD len) {
-    if (len < 6)
-        return "-";
-    return std::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", addr[0], addr[1], addr[2],
-                       addr[3], addr[4], addr[5]);
-}
-
 // wide->UTF-8 conversion now via the shared win_str.hpp (#1681); from_wide is
 // behaviour-identical to the old NUL-terminated wide_to_utf8 for valid input.
 using yuzu::win::from_wide;
 
-// Convert a SOCKADDR to a string
-std::string sockaddr_to_string(LPSOCKADDR sa) {
-    char buf[128]{};
-    if (sa->sa_family == AF_INET) {
-        auto* v4 = reinterpret_cast<sockaddr_in*>(sa);
-        inet_ntop(AF_INET, &v4->sin_addr, buf, sizeof(buf));
-    } else if (sa->sa_family == AF_INET6) {
-        auto* v6 = reinterpret_cast<sockaddr_in6*>(sa);
-        inet_ntop(AF_INET6, &v6->sin6_addr, buf, sizeof(buf));
-    }
-    return buf;
+// Owner of a string WinHTTP allocated with GlobalAlloc (the IE proxy config's three strings).
+struct GlobalFreeDeleter {
+    void operator()(wchar_t* p) const noexcept { GlobalFree(p); }
+};
+using GlobalFreeStr = std::unique_ptr<wchar_t, GlobalFreeDeleter>;
+
+// Closer for the WNetOpenEnumW handle that mapped_drives enumerates.
+struct WNetEnumCloser {
+    void operator()(HANDLE h) const noexcept { WNetCloseEnum(h); }
+};
+using WNetEnumHandle = std::unique_ptr<void, WNetEnumCloser>;
+
+static_assert(yuzu::network_config::kIfTypeSoftwareLoopback == IF_TYPE_SOFTWARE_LOOPBACK);
+static_assert(yuzu::network_config::kIfTypeTunnel == IF_TYPE_TUNNEL);
+static_assert(yuzu::network_config::kIfOperStatusUp == static_cast<std::uint32_t>(IfOperStatusUp));
+
+// One bounded adapter-list read in agent-core, written through the pure row builder of the action.
+int write_adapter_list_rows(yuzu::CommandContext& ctx,
+                            yuzu::network_config::WindowsRows (*build)(
+                                const yuzu::agent::win::AdapterList&)) {
+    const auto list = yuzu::agent::win::read_adapters(yuzu::agent::win::kAdapterListDeadline);
+    yuzu::agent::forward_bounded_failure(ctx, list.status, "network_config:adapter_list");
+    const auto out = build(list);
+    for (const auto& row : out.rows)
+        ctx.write_output(row);
+    return out.rc;
 }
 #endif
 
@@ -411,7 +424,7 @@ yuzu::agent::ScopedFd open_rtnetlink_socket() {
     if (fd.get() >= 0) {
         // Bound the recvmsg wait, matching the two existing netlink sites in
         // this tree (agents/core/src/net_quality_sampler.cpp,
-        // agents/plugins/tar/src/tar_network_collector.cpp). Without this a
+        // agents/plugins/echo/src/echo_network_collector.cpp). Without this a
         // dump the kernel never terminates with NLMSG_DONE wedges the agent's
         // command-execution thread forever; the drain loops below treat the
         // resulting EAGAIN as an incomplete dump and report CONSTRAINED.
@@ -734,36 +747,9 @@ RouteDumpResult fetch_default_route_dump() {
 // ── adapters action ───────────────────────────────────────────────────────
 
 int do_adapters(yuzu::CommandContext& ctx) {
+    int rc = 0;
 #ifdef _WIN32
-    ULONG buf_size = 0;
-    GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, nullptr, nullptr, &buf_size);
-    if (buf_size == 0) {
-        ctx.write_output("adapter|No adapters found|-|0|unknown");
-        return 0;
-    }
-
-    std::vector<BYTE> buffer(buf_size);
-    auto* adapters = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
-    if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, nullptr, adapters, &buf_size) !=
-        NO_ERROR) {
-        ctx.write_output("adapter|Error enumerating adapters|-|0|unknown");
-        return 1;
-    }
-
-    for (auto* a = adapters; a; a = a->Next) {
-        // Skip loopback and tunnel adapters
-        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
-            continue;
-        if (a->IfType == IF_TYPE_TUNNEL)
-            continue;
-
-        auto name = from_wide(a->FriendlyName);
-        auto mac = format_mac(a->PhysicalAddress, a->PhysicalAddressLength);
-        auto speed_mbps = a->TransmitLinkSpeed / 1'000'000;
-        const char* status = (a->OperStatus == IfOperStatusUp) ? "up" : "down";
-
-        ctx.write_output(std::format("adapter|{}|{}|{}|{}", name, mac, speed_mbps, status));
-    }
+    rc = write_adapter_list_rows(ctx, yuzu::network_config::windows_adapter_rows);
 
 #elif defined(__linux__)
     auto links = fetch_link_dump();
@@ -864,52 +850,15 @@ int do_adapters(yuzu::CommandContext& ctx) {
                                      up_by_name[name] ? "up" : "down"));
     }
 #endif
-    return 0;
+    return rc;
 }
 
 // ── ip_addresses action ───────────────────────────────────────────────────
 
 int do_ip_addresses(yuzu::CommandContext& ctx) {
+    int rc = 0;
 #ifdef _WIN32
-    ULONG buf_size = 0;
-    GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_GATEWAYS, nullptr, nullptr, &buf_size);
-    if (buf_size == 0)
-        return 0;
-
-    std::vector<BYTE> buffer(buf_size);
-    auto* adapters = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
-    if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_GATEWAYS, nullptr, adapters, &buf_size) !=
-        NO_ERROR) {
-        return 1;
-    }
-
-    for (auto* a = adapters; a; a = a->Next) {
-        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
-            continue;
-        if (a->IfType == IF_TYPE_TUNNEL)
-            continue;
-
-        auto adapter_name = from_wide(a->FriendlyName);
-
-        // Collect first gateway
-        std::string gateway = "-";
-        for (auto* gw = a->FirstGatewayAddress; gw; gw = gw->Next) {
-            auto addr = sockaddr_to_string(gw->Address.lpSockaddr);
-            if (!addr.empty()) {
-                gateway = addr;
-                break;
-            }
-        }
-
-        // List unicast addresses
-        for (auto* ua = a->FirstUnicastAddress; ua; ua = ua->Next) {
-            auto addr = sockaddr_to_string(ua->Address.lpSockaddr);
-            if (addr.empty())
-                continue;
-            ctx.write_output(
-                std::format("ip|{}|{}|{}|{}", adapter_name, addr, ua->OnLinkPrefixLength, gateway));
-        }
-    }
+    rc = write_adapter_list_rows(ctx, yuzu::network_config::windows_ip_rows);
 
 #elif defined(__linux__)
     auto links = fetch_link_dump();
@@ -1049,42 +998,15 @@ int do_ip_addresses(yuzu::CommandContext& ctx) {
         }
     }
 #endif
-    return 0;
+    return rc;
 }
 
 // ── dns_servers action ────────────────────────────────────────────────────
 
 int do_dns_servers(yuzu::CommandContext& ctx) {
+    int rc = 0;
 #ifdef _WIN32
-    ULONG buf_size = 0;
-    GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, nullptr, nullptr, &buf_size);
-    if (buf_size == 0)
-        return 0;
-
-    std::vector<BYTE> buffer(buf_size);
-    auto* adapters = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
-    if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, nullptr, adapters, &buf_size) !=
-        NO_ERROR) {
-        return 1;
-    }
-
-    for (auto* a = adapters; a; a = a->Next) {
-        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
-            continue;
-        if (a->IfType == IF_TYPE_TUNNEL)
-            continue;
-
-        auto adapter_name = from_wide(a->FriendlyName);
-
-        for (auto* dns = a->FirstDnsServerAddress; dns; dns = dns->Next) {
-            auto addr = sockaddr_to_string(dns->Address.lpSockaddr);
-            if (addr.empty())
-                continue;
-            auto family = dns->Address.lpSockaddr->sa_family;
-            const char* type = (family == AF_INET6) ? "IPv6" : "IPv4";
-            ctx.write_output(std::format("dns|{}|{}|{}", adapter_name, addr, type));
-        }
-    }
+    rc = write_adapter_list_rows(ctx, yuzu::network_config::windows_dns_rows);
 
 #elif defined(__linux__)
     std::ifstream resolv("/etc/resolv.conf");
@@ -1172,40 +1094,37 @@ int do_dns_servers(yuzu::CommandContext& ctx) {
                           "network_config:no_systemconfiguration");
 #endif
 #endif
-    return 0;
+    return rc;
 }
 
 // ── proxy action ──────────────────────────────────────────────────────────
 
 int do_proxy(yuzu::CommandContext& ctx) {
 #ifdef _WIN32
+    // Runs in the signed-in user's session (session_actions below), so WinHTTP answers that
+    // user's Internet Explorer setting.
     WINHTTP_CURRENT_USER_IE_PROXY_CONFIG proxy_cfg{};
-    if (WinHttpGetIEProxyConfigForCurrentUser(&proxy_cfg)) {
-        if (proxy_cfg.lpszAutoConfigUrl) {
-            ctx.write_output(std::format("proxy_type|pac"));
-            ctx.write_output(
-                std::format("proxy_address|{}", from_wide(proxy_cfg.lpszAutoConfigUrl)));
-            GlobalFree(proxy_cfg.lpszAutoConfigUrl);
-        }
-        if (proxy_cfg.lpszProxy) {
-            auto proxy = from_wide(proxy_cfg.lpszProxy);
-            ctx.write_output(std::format("proxy_type|http"));
-            ctx.write_output(std::format("proxy_address|{}", proxy));
-            GlobalFree(proxy_cfg.lpszProxy);
-        }
-        if (proxy_cfg.lpszProxyBypass) {
-            ctx.write_output(std::format("bypass|{}", from_wide(proxy_cfg.lpszProxyBypass)));
-            GlobalFree(proxy_cfg.lpszProxyBypass);
-        }
-        if (!proxy_cfg.lpszAutoConfigUrl && !proxy_cfg.lpszProxy) {
-            if (proxy_cfg.fAutoDetect) {
-                ctx.write_output("proxy_type|auto_detect");
-            } else {
-                ctx.write_output("proxy_type|none");
-            }
-        }
-    } else {
-        ctx.write_output("proxy_type|none");
+    yuzu::network_config::IeProxyConfig ie;
+    ie.read_ok = WinHttpGetIEProxyConfigForCurrentUser(&proxy_cfg) != FALSE;
+    const DWORD winhttp_error = ie.read_ok ? 0 : GetLastError();
+    // The three strings are GlobalAlloc'd by WinHTTP: own them before anything can throw.
+    const GlobalFreeStr pac_owner{proxy_cfg.lpszAutoConfigUrl};
+    const GlobalFreeStr proxy_owner{proxy_cfg.lpszProxy};
+    const GlobalFreeStr bypass_owner{proxy_cfg.lpszProxyBypass};
+    if (ie.read_ok) {
+        ie.auto_detect = proxy_cfg.fAutoDetect != FALSE;
+        ie.pac_url = from_wide(pac_owner.get());
+        ie.proxy = from_wide(proxy_owner.get());
+        ie.bypass = from_wide(bypass_owner.get());
+    }
+    for (const auto& row : yuzu::network_config::ie_proxy_rows(ie))
+        ctx.write_output(row);
+    if (!ie.read_ok) {
+        spdlog::warn("network_config: WinHttpGetIEProxyConfigForCurrentUser failed (error {})",
+                     winhttp_error);
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "windows:winhttp:ie_proxy_config_failed");
+        return 1;
     }
 
 #elif defined(__linux__)
@@ -1216,10 +1135,10 @@ int do_proxy(yuzu::CommandContext& ctx) {
         if (val && *val) {
             if (std::string_view(var).find("no_proxy") != std::string_view::npos ||
                 std::string_view(var).find("NO_PROXY") != std::string_view::npos) {
-                ctx.write_output(std::format("bypass|{}", val));
+                ctx.write_output(yuzu::network_config::format_bypass_row(val));
             } else {
                 ctx.write_output(std::format("proxy_type|{}", var));
-                ctx.write_output(std::format("proxy_address|{}", val));
+                ctx.write_output(yuzu::network_config::format_proxy_address_row(val));
             }
             found = true;
         }
@@ -1329,7 +1248,7 @@ int do_proxy(yuzu::CommandContext& ctx) {
         const auto choice = yuzu::network_config::select_proxy(candidates);
         if (choice.found) {
             ctx.write_output(std::format("proxy_type|{}", choice.type));
-            ctx.write_output(std::format("proxy_address|{}", choice.address));
+            ctx.write_output(yuzu::network_config::format_proxy_address_row(choice.address));
             emitted = true;
         }
 
@@ -1352,7 +1271,7 @@ int do_proxy(yuzu::CommandContext& ctx) {
             // is the acquisition half.
             const std::string joined = yuzu::network_config::join_bypass_list(entries);
             if (!joined.empty())
-                ctx.write_output(std::format("bypass|{}", joined));
+                ctx.write_output(yuzu::network_config::format_bypass_row(joined));
         }
     } else {
         // SCDynamicStoreCopyProxies failed. Falling through to the
@@ -1368,6 +1287,63 @@ int do_proxy(yuzu::CommandContext& ctx) {
                           "network_config:no_systemconfiguration");
     ctx.write_output("proxy_type|none");
 #endif
+#endif
+    return 0;
+}
+
+// ── mapped_drives action ──────────────────────────────────────────────────
+
+// Windows: the network drives connected for the user whose session the call runs in (the table
+// below sends it there), read with the WNet enumeration, which lists this user's own connections
+// without reading the registry. Linux and macOS have no such per-user table: the plugin answers
+// its unsupported row.
+int do_mapped_drives(yuzu::CommandContext& ctx) {
+#ifdef _WIN32
+    const auto fail = [&ctx](const char* token, DWORD error) {
+        spdlog::warn("network_config: mapped_drives {} (error {})", token, error);
+        ctx.write_output(std::format("drive|unavailable|{}", token));
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                             token);
+        return 1;
+    };
+
+    HANDLE raw_enum = nullptr;
+    const DWORD open_rc = WNetOpenEnumW(RESOURCE_CONNECTED, RESOURCETYPE_DISK, 0, nullptr, &raw_enum);
+    if (open_rc != NO_ERROR)
+        return fail("windows:wnet:open_failed", open_rc);
+    const WNetEnumHandle enum_owner{raw_enum};
+
+    std::vector<yuzu::network_config::MappedDrive> drives;
+    bool capped = false;
+    std::vector<std::byte> buffer(16 * 1024); // new[] storage: aligned for NETRESOURCEW
+    while (!capped) {
+        DWORD count = static_cast<DWORD>(-1); // as many entries as fit
+        DWORD size = static_cast<DWORD>(buffer.size());
+        const DWORD rc = WNetEnumResourceW(raw_enum, &count, buffer.data(), &size);
+        if (rc == ERROR_NO_MORE_ITEMS)
+            break;
+        // ERROR_MORE_DATA (one entry larger than the buffer) is a failed read like any other.
+        if (rc != NO_ERROR)
+            return fail("windows:wnet:enum_failed", rc);
+        const auto* entries = reinterpret_cast<const NETRESOURCEW*>(buffer.data());
+        for (DWORD i = 0; i < count; ++i) {
+            if (drives.size() >= yuzu::network_config::kMappedDriveRowCap) {
+                capped = true;
+                break;
+            }
+            drives.push_back({from_wide(entries[i].lpLocalName), from_wide(entries[i].lpRemoteName),
+                              from_wide(entries[i].lpProvider)});
+        }
+    }
+
+    for (const auto& row : yuzu::network_config::mapped_drive_rows(drives))
+        ctx.write_output(row);
+    if (capped) {
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "windows:wnet:row_cap");
+    }
+#else
+    ctx.write_output("drive|unsupported|mapped drives are read on Windows only");
 #endif
     return 0;
 }
@@ -1392,6 +1368,20 @@ int do_proxy(yuzu::CommandContext& ctx) {
 // AF_UNSPEC, the PF_ROUTE NET_RT_DUMP sysctl for every address family, and
 // GetIpForwardTable2 — the same native readers adapters/ip_addresses/arp use,
 // widened from "the default route" to "every route".
+// proxy and mapped_drives answer one signed-in user's setting, so on Windows they run in that user's
+// session through the agent's session bridge, never in the agent's own account. The table is not
+// #ifdef'd: os_mask says where it applies, and on Linux and macOS both actions stay in the daemon.
+// 30 s is the call deadline: it bounds the read end to end, and a read that has not returned by then is
+// answered status|timeout.
+constexpr const char* kWindowsSessionNote =
+    "runs in each signed-in user's session; not_reachable when nobody is signed in or the "
+    "installer task is absent; answers that user's setting";
+
+const YuzuSessionAction kSessionActions[] = {
+    {"proxy", YUZU_SESSION_OS_WINDOWS, 30, nullptr},
+    {"mapped_drives", YUZU_SESSION_OS_WINDOWS, 30, nullptr},
+};
+
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "adapters",
@@ -1441,7 +1431,15 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "a host configured with only those reads as none"},
 #endif
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "WinHttpGetIEProxyConfigForCurrentUser", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+winhttp_ie_proxy_config",
+         kWindowsSessionNote},
+    },
+    {
+        /* .action      = */ "mapped_drives",
+        /* .linux_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, nullptr},
+        /* .macos_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, nullptr},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+wnet_enum", kWindowsSessionNote},
     },
     {
         /* .action      = */ "dns_cache",
@@ -1504,8 +1502,9 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"adapters", "ip_addresses", "dns_servers", "proxy",
-                                     "dns_cache", "arp",         "routes",      nullptr};
+        static const char* acts[] = {"adapters",  "ip_addresses",  "dns_servers", "proxy",
+                                     "dns_cache", "arp",           "routes",      "mapped_drives",
+                                     nullptr};
         return acts;
     }
 
@@ -1514,6 +1513,11 @@ public:
     }
     size_t action_descriptor_count() const noexcept override {
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    const YuzuSessionAction* session_actions() const noexcept override { return kSessionActions; }
+    size_t session_action_count() const noexcept override {
+        return sizeof(kSessionActions) / sizeof(kSessionActions[0]);
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }
@@ -1536,6 +1540,8 @@ public:
             return do_arp(ctx);
         if (action == "routes")
             return do_routes(ctx);
+        if (action == "mapped_drives")
+            return do_mapped_drives(ctx);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
@@ -1575,10 +1581,10 @@ private:
     // kernel neighbour cache via GetIpNetTable2(AF_UNSPEC); Linux reads /proc/net/arp
     // natively; macOS reads the PF_ROUTE NET_RT_FLAGS/RTF_LLINFO sysctl via
     // agents/shared/route_sysctl_arp.hpp, reused as-is. Mirrors the proven
-    // enumeration in tar_arp_collector.cpp (reimplemented here — the TAR plugin
+    // enumeration in echo_arp_collector.cpp (reimplemented here — the Echo plugin
     // internals aren't linked into network_config).
     // Cap entries so a large or forged neighbour table can't produce an
-    // unbounded response (mirrors the TAR collector's posture). Shared by all
+    // unbounded response (mirrors the Echo collector's posture). Shared by all
     // three platform legs -- /proc/net/arp and the PF_ROUTE RTF_LLINFO dump
     // are just as capable of an oversized or spoofed table as GetIpNetTable2.
     static constexpr std::size_t kArpEntryCap = 20000;
@@ -1764,66 +1770,67 @@ private:
     static int do_dns_cache(yuzu::CommandContext& ctx) {
 #ifdef _WIN32
         // Dynamically load DnsGetCacheDataTable from dnsapi.dll
-        using DNS_CACHE_ENTRY = struct _DNS_CACHE_ENTRY {
-            struct _DNS_CACHE_ENTRY* pNext;
-            PWSTR pszName;
-            WORD wType;
-            WORD wDataLength;
-            DWORD dwFlags;
-        };
-        using DnsGetCacheDataTableFn = BOOL(WINAPI*)(DNS_CACHE_ENTRY*);
+        using DnsGetCacheDataTableFn = BOOL(WINAPI*)(yuzu::shared::DnsCacheNode**);
 
-        auto hDnsApi = LoadLibraryA("dnsapi.dll");
+        auto hDnsApi = LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!hDnsApi) {
             ctx.write_output("dns_cache|not_available|dnsapi.dll not found");
             return 0;
         }
 
         auto pFunc = reinterpret_cast<DnsGetCacheDataTableFn>(
-            GetProcAddress(hDnsApi, "DnsGetCacheDataTable"));
+            reinterpret_cast<void*>(GetProcAddress(hDnsApi, "DnsGetCacheDataTable")));
         if (!pFunc) {
             FreeLibrary(hDnsApi);
             ctx.write_output("dns_cache|not_available|DnsGetCacheDataTable not found");
             return 0;
         }
 
-        DNS_CACHE_ENTRY root{};
-        if (pFunc(&root)) {
-            int count = 0;
-            for (auto* entry = root.pNext; entry; entry = entry->pNext) {
-                if (entry->pszName) {
-                    auto name = from_wide(entry->pszName);
-                    // wType: 1=A, 28=AAAA, 5=CNAME, etc.
-                    const char* type = "unknown";
-                    switch (entry->wType) {
-                    case 1:
-                        type = "A";
-                        break;
-                    case 28:
-                        type = "AAAA";
-                        break;
-                    case 5:
-                        type = "CNAME";
-                        break;
-                    case 12:
-                        type = "PTR";
-                        break;
-                    case 15:
-                        type = "MX";
-                        break;
-                    case 33:
-                        type = "SRV";
-                        break;
+        {
+            // The list is caller-owned (F64): the owner frees every node + name on scope exit,
+            // including when write_output/from_wide throws. It must be destroyed BEFORE
+            // FreeLibrary below, which it is (inner scope).
+            yuzu::shared::DnsCacheTableOwner table(hDnsApi);
+            if (pFunc(table.out())) {
+                int count = 0;
+                std::size_t nodes = 0;
+                for (auto* entry = table.head(); entry; entry = entry->pNext) {
+                    if (++nodes > yuzu::shared::kDnsCacheNodeWalkCap)
+                        break; // corrupted/cyclic list: bound the walk
+                    if (entry->pszName) {
+                        auto name = from_wide(entry->pszName);
+                        // wType: 1=A, 28=AAAA, 5=CNAME, etc.
+                        const char* type = "unknown";
+                        switch (entry->wType) {
+                        case 1:
+                            type = "A";
+                            break;
+                        case 28:
+                            type = "AAAA";
+                            break;
+                        case 5:
+                            type = "CNAME";
+                            break;
+                        case 12:
+                            type = "PTR";
+                            break;
+                        case 15:
+                            type = "MX";
+                            break;
+                        case 33:
+                            type = "SRV";
+                            break;
+                        }
+                        ctx.write_output(std::format("cache_entry|{}|{}|0|", name, type));
+                        ++count;
                     }
-                    ctx.write_output(std::format("cache_entry|{}|{}|0|", name, type));
-                    ++count;
                 }
+                if (count == 0) {
+                    ctx.write_output("dns_cache|empty");
+                }
+            } else {
+                ctx.write_output("dns_cache|not_available|query failed");
             }
-            if (count == 0) {
-                ctx.write_output("dns_cache|empty");
-            }
-        } else {
-            ctx.write_output("dns_cache|not_available|query failed");
         }
         FreeLibrary(hDnsApi);
 

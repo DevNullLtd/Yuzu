@@ -26,10 +26,16 @@
 /// (included below). Rule 1 (`docs/api-twin-recipe.md` §1): REST/MCP/the HTML
 /// fragment serialize from ONE function so their shapes cannot drift.
 
+#include "dex_score_policy.hpp"
+#include "dex_stability_score.hpp"
+#include "dex_stats.hpp"
 #include "dex_types.hpp" // ADR-0031 WS-A4: DEX leaf value types + DexFleet/DexSignalGroup (pure)
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server {
@@ -106,15 +112,158 @@ struct DexAppModel {
 /// (`build_dex_app_model` — the store-reaching builder — is in `dex_read_builders.hpp`.)
 std::string dex_app_json(const DexAppModel& model, bool audit_persisted = true);
 
-// ── New twin #2: app-centric stability list (/fragments/dex/apps, GET /api/v1/dex/apps) ──
+// ── New twin #2: app-centric stability list (GET /api/v1/dex/apps, MCP list_dex_apps and the
+// /fragments/dex/apps tab, rendered by dex_apps_ui.cpp from this same model) ──
 
-/// The whole-fleet apps-by-reliability list — no per-agent identity (a
-/// distinct-device COUNT per app, never an agent_id), so this capability
-/// carries no confinement and no audit, matching the fragment's own posture.
+/// Figures published for one application or one version of it. Counts are
+/// scoped to the requested platform and window-wide. The share, rate and score are over ONE
+/// population, the devices of that platform scope online now: their numerators count only
+/// devices in that set (`distinct_devices_online` is the share's numerator), so
+/// a device that crashed and went offline is in the counts but not in the share.
+/// The score is withheld as `offline_affected` when any affected device is not
+/// online, since it would otherwise read healthy for an app that takes devices offline.
+struct DexStabilityFigures {
+    int64_t crashes{0};
+    int64_t hangs{0};
+    int64_t distinct_devices{0};
+    /// Of distinct_devices, those online now (the share's numerator); nullopt when
+    /// there is no fleet source, so membership is unknown (not zero).
+    std::optional<int64_t> distinct_devices_online;
+    std::string last_seen;
+    std::optional<DexInterval> share_affected; ///< Wilson; null when no population
+    std::optional<DexInterval> rate_per_1000;  ///< exact; online-device events per 1,000 online
+                                               ///< devices
+    StabilityScore score;
+    /// The tier name the score reads as under the policy that scored this row (an override's own
+    /// names for an overridden application and its versions); "" when no score is given.
+    std::string tier;
+};
+
+struct DexAppVersionStability {
+    std::string version; ///< "" = the unknown-version bucket
+    DexStabilityFigures figures;
+};
+
+struct DexAppStability {
+    std::string subject;
+    /// Whether a per-application override shaped this row's policy. Versions
+    /// inherit it.
+    DexPolicyProfile profile{DexPolicyProfile::Default};
+    DexStabilityFigures figures;
+    std::vector<DexAppVersionStability> versions;
+    int64_t version_count{0};
+    bool versions_truncated{false};
+};
+
+inline constexpr int kDexAppsLimit = 100;
+inline constexpr int kDexAppsVersionCap = 20;
+
+/// The platform scopes an Apps read answers for: every platform, or one OS.
+/// Tokens match the OS-filter precedent (`dex_normalize_os_filter`).
+inline constexpr const char* kDexAppsScopeAll = "all";
+inline constexpr const char* kDexAppsScopeWindows = "windows";
+inline constexpr const char* kDexAppsScopeMacos = "macos";
+inline constexpr const char* kDexAppsScopeLinux = "linux";
+
+/// The scope token for all|windows|macos|linux (exact, lowercase); empty for
+/// anything else, so a caller fails closed rather than defaulting to a platform.
+std::string dex_normalize_apps_scope(std::string_view scope);
+
+/// Ids of the connected agents in `scope` (every connected agent for "all", else
+/// those whose normalized os equals the scope). `scope` must be a normalized token.
+std::vector<std::string> dex_apps_online_ids(const DexFleet& fleet, std::string_view scope);
+
+/// The published `population_basis`: `<scope>_online` ("windows_online" for windows).
+std::string dex_apps_population_basis(std::string_view scope);
+
+/// The published `crash_source_coverage`: how complete the crash/hang sources are per
+/// platform in `scope` (a normalized token). windows = "complete"; linux and macos =
+/// "partial" (an empty list there is not proof of stability). `all` carries all three
+/// keys, a single scope its one key; the vector order is this helper's, and the JSON
+/// object is keyed by platform with no ordering promise.
+/// A fixed table of the shipped design, NOT live collector health: it mirrors the crash
+/// sources in docs/dex-signal-catalog.md (Windows WER/event log; Linux
+/// `process.crashed` needs systemd-coredump as the active handler; macOS fidelity notes)
+/// and does not change when a collector is disabled or absent on a host.
+std::vector<std::pair<std::string, std::string>> dex_apps_crash_source_coverage(std::string_view scope);
+
+/// The score policy an Apps read scored under, and where it came from.
+/// `source` is "default" (nothing stored, or the stored document was refused and
+/// the shipped defaults are in force) or "custom". `revision` identifies the
+/// stored document ("default" when none). `fault` is empty unless a stored
+/// document was refused, in which case it says why and `policy` is the shipped
+/// defaults: a policy is never half-applied.
+struct DexPolicyInForce {
+    DexScorePolicy policy;
+    std::string source{"default"};
+    std::string revision{"default"};
+    std::string fault;
+};
+
+/// How many of the online devices in one platform report the crash and hang observer armed,
+/// disarmed, or not at all (a count per state, never an agent id).
+struct DexObserverSplit {
+    std::string platform; ///< windows, linux, macos or other
+    int64_t armed{0};
+    int64_t disarmed{0};
+    int64_t none_reported{0};
+};
+
+/// The whole-fleet apps-by-reliability list - no per-agent identity (a
+/// distinct-device COUNT per app, never an agent_id). `degraded` means the
+/// read could not be completed (null store, failed read, a read over its
+/// concurrency budget, or an invalid score policy): never render it as an empty
+/// or perfect list.
 struct DexAppsModel {
     std::string window;
-    std::vector<DexAppCrashCount> apps; ///< top 100 by the store's own ranking
+    /// The platform scope this model answers for: all|windows|macos|linux.
+    std::string platform_scope{kDexAppsScopeWindows};
+    /// Devices in `platform_scope` online now; nullopt = no fleet source wired
+    /// (unknown), 0 = no device in scope online.
+    std::optional<int64_t> population;
+    std::vector<DexAppStability> apps;
+    /// Every application with a crash/hang signal in the window on `platform_scope`.
+    int64_t apps_total{0};
+    bool apps_truncated{false}; ///< apps_total > apps.size(): the top-N cut dropped some
+    DexPolicyInForce policy;    ///< the policy every figure in this model was scored under
+    /// The live observer state of the devices in `platform_scope`, counted per platform;
+    /// nullopt = no observer source is wired (unknown, never zero). Unlike
+    /// `crash_source_coverage` (the shipped design) this is what the devices report now.
+    std::optional<std::vector<DexObserverSplit>> observer_state;
+    bool degraded{false};
+    /// Why the read is degraded: invalid_scope, score_policy_unavailable, score_policy_invalid,
+    /// not_wired, internal_error, or a `dex_read_fault_token` (store_not_open,
+    /// pool_acquire_timeout, query_error, statement_timeout, concurrency_budget).
+    std::string degraded_reason;
 };
+
+/// The message of the 503 / MCP error for a degraded Apps read: the generic text, with
+/// the reason token appended when the model carries one (any of the tokens listed on
+/// `DexAppsModel::degraded_reason`). One copy for the REST and MCP handlers.
+[[nodiscard]] inline std::string dex_degraded_message(const DexAppsModel& m) {
+    return m.degraded_reason.empty() ? std::string("DEX store read degraded")
+                                     : "DEX store read degraded (" + m.degraded_reason + ")";
+}
+
+/// PURE assembly of the Apps model from grouped store rows. OWNS the published
+/// order: applications by crashes+hangs DESC then subject ASC (membership at the
+/// top-N cut is the store's: most devices affected first); each
+/// application's versions by devices affected DESC then version ASC. Scores use
+/// kDexCohortFloor (one device, maintainer ruling 2026-10-14): every figure is
+/// published at any device count; an unknown or zero population withholds
+/// `no_population`.
+DexAppsModel dex_apps_model_from_rows(const std::string& window, const std::string& platform_scope,
+                                      const std::vector<DexAppStabilityRow>& rows,
+                                      std::optional<int64_t> population,
+                                      const DexPolicyInForce& policy);
+
+/// PURE: counts the scope's online devices by observer state. `states` is aligned by index to
+/// `dex_apps_online_ids(fleet, scope)`. A platform scope yields its one row; `all` yields
+/// windows, linux, macos and other (any other operating system), always present and zero-filled
+/// so the rows sum to the population. A size mismatch yields nullopt: unknown, never wrong numbers.
+std::optional<std::vector<DexObserverSplit>>
+dex_apps_observer_split(const DexFleet& fleet, std::string_view scope,
+                        const std::vector<DexObserverState>& states);
 
 std::string dex_apps_json(const DexAppsModel& model);
 

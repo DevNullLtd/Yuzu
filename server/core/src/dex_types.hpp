@@ -38,6 +38,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -71,6 +72,31 @@ struct DexAppCrashCount {          // top unreliable apps + blast radius
     int64_t crashes{0};
     int64_t hangs{0};
     int64_t distinct_devices{0};   // blast radius = distinct devices, not event count
+    std::string last_seen;
+};
+/// One grouped row of the application-stability read: an application TOTAL
+/// (`version` == nullopt) or one of its versions (`version` == "" is the
+/// unknown-version bucket, the same convention as AppPerfVersionFailureRow).
+/// `crashes`, `hangs` and `affected_devices` are window-wide. The `*_online`
+/// figures cover only the devices in the caller's online set (the share, rate
+/// and score numerators, so they are members of the population they are
+/// divided by); `capped_*` are sums over those online devices of
+/// min(events_d, per-device cap), the stability score's caller duty.
+/// `version_count` and `apps_total` (every application with a signal in the
+/// window, before the top-N cut) are set on total rows only.
+struct DexAppStabilityRow {
+    std::string subject;
+    std::optional<std::string> version;
+    int64_t crashes{0};
+    int64_t hangs{0};
+    int64_t affected_devices{0};
+    int64_t affected_online{0};
+    int64_t crashes_online{0};
+    int64_t hangs_online{0};
+    int64_t capped_crashes{0};
+    int64_t capped_hangs{0};
+    int64_t version_count{0};
+    int64_t apps_total{0};
     std::string last_seen;
 };
 struct DexModuleCrashCount {       // top faulting modules (crash-scoped)
@@ -151,6 +177,9 @@ struct DexDeviceBoot {             // slowest-booting devices
 /// lenses. `total_online` is context. A struct (not a registry dep) keeps
 /// render pure + testable.
 struct DexFleet {
+    /// Equals the count of `connected_agents` whose os is "windows". The Apps list
+    /// (DexApi::apps) takes its population and numerator ids from `connected_agents`
+    /// filtered to its platform scope, not from this count.
     int64_t windows_online{0};
     int64_t total_online{0};
     /// Distinct OS tokens (lowercased: "windows"/"linux"/"darwin") of the agents
@@ -286,5 +315,40 @@ struct DexHealthResult {
 /// productivity/security).
 DexHealthResult dex_compute_health(const std::vector<DexSignalCount>& signals, int64_t N,
                                    const std::string& preset);
+
+/// Why a DEX read returned nothing: the closed set behind a degraded read. The token is the one
+/// vocabulary shared by the store's `yuzu_server_guardian_read_degrade_total{reason}` label, the
+/// model's `degraded_reason` and the REST and MCP error text, so a refused read is told apart the
+/// same way everywhere.
+enum class DexReadFault {
+    kStoreNotOpen,
+    kPoolTimeout,
+    kQueryError,
+    kStatementTimeout,
+    kConcurrencyBudget,
+};
+
+/// The token for `f`: store_not_open, pool_acquire_timeout, query_error, statement_timeout or
+/// concurrency_budget.
+[[nodiscard]] constexpr const char* dex_read_fault_token(DexReadFault f) noexcept {
+    switch (f) {
+    case DexReadFault::kStoreNotOpen:
+        return "store_not_open";
+    case DexReadFault::kPoolTimeout:
+        return "pool_acquire_timeout";
+    case DexReadFault::kQueryError:
+        return "query_error";
+    case DexReadFault::kStatementTimeout:
+        return "statement_timeout";
+    case DexReadFault::kConcurrencyBudget:
+        return "concurrency_budget";
+    }
+    return "query_error";
+}
+
+/// What one device's heartbeat says about the agent's crash and hang observer. `NoneReported`
+/// covers an agent that opted out, one on a build with no observer, a stale snapshot and an
+/// unknown id: none of them sends the tag, and the server cannot tell them apart.
+enum class DexObserverState : std::uint8_t { NoneReported, Armed, Disarmed };
 
 } // namespace yuzu::server

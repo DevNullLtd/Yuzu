@@ -6,6 +6,19 @@
 
 ---
 
+## Planned incident-mode dispatch
+
+In a broad threat hunt the device verdict can be small even when the evidence is enormous.
+For example, 1,000 path records averaging 93 bytes across 1.3 million devices produce about
+121 GB of text before storage overhead. The approved design streams bulk live responses through
+core to ClickHouse in both ordinary and incident runs. PostgreSQL holds run control and bounded
+warm verdicts. Incident mode admits a higher rate in waves as ClickHouse acknowledges writes.
+A stalled sink pauses dispatch. The run must show the destination, acknowledged progress and
+devices with incomplete coverage. Operators cannot infer absence from missing evidence.
+
+This is planned for the live-input ladder. Today's response store writes to PostgreSQL.
+See [criteria-run live delivery](adr/0075-criteria-runs.md#r13-live-delivery-from-slice-3-d17-d23-d25-d30).
+
 ## 1. Epistemic Status
 
 ### Verified from implementation
@@ -14,7 +27,7 @@
 - **Phase 1** data infrastructure complete — `ResponseStore` (PostgreSQL, TTL-based cleanup, query with filtering/pagination, **aggregation engine** with GROUP BY + COUNT/SUM/AVG/MIN/MAX), `AuditStore` (structured events with principal/action/target/result), `TagStore` (agent-synced and server-set tags, validation), `ScopeEngine` (494 LOC recursive-descent parser, 9 operators, AND/OR/NOT combinators, wildcard LIKE, case-insensitive matching), **data export** (CSV/JSON export with RFC 4180 compliance, generic JSON-to-CSV conversion). All in `server/core/src/`.
 - **Phase 2** implemented — `InstructionStore` (full CRUD with YAML source storage, parameter/result schema fields, JSON import/export, InstructionSet CRUD with cascade delete), `ExecutionTracker` (create/query/get executions, per-agent status tracking with UPSERT, aggregate count refresh, auto-status transitions, rerun with failed-only targeting, cancel), `ApprovalManager` (submit/approve/reject with ownership validation — reviewer != submitter, pending count), `ScheduleEngine` (CRUD with frequency validation, evaluate_due for firing, advance_schedule with per-type next-execution computation). All methods backed by PostgreSQL (`InstructionStore`: ADR-0058; `ScheduleEngine`/`ApprovalManager`/`ExecutionTracker`: ADR-0065).
 - **30 plugins** across `agents/plugins/`: 24 cross-platform, 4 Windows-only (`bitlocker`, `msi_packages`, `sccm`, `windows_updates`), 2 test/debug (`chargen`, `example`).
-- **Plugin ABI** at v4 (`YUZU_PLUGIN_ABI_VERSION`), minimum supported v1 (`YUZU_PLUGIN_ABI_VERSION_MIN`): `YuzuPluginDescriptor` with `abi_version`, `name`, `version`, `description`, `actions[]`, `init`, `shutdown`, `execute`, plus the ABI4 per-OS `YuzuActionDescriptor` capability-matrix fields (append-only; see `sdk/README.md`'s ABI compatibility table and §14.3 below).
+- **Plugin ABI** at v5 (`YUZU_PLUGIN_ABI_VERSION`), minimum supported v1 (`YUZU_PLUGIN_ABI_VERSION_MIN`): `YuzuPluginDescriptor` with `abi_version`, `name`, `version`, `description`, `actions[]`, `init`, `shutdown`, `execute`, plus the ABI4 per-OS `YuzuActionDescriptor` capability-matrix fields (append-only; see `sdk/README.md`'s ABI compatibility table and §14.3 below).
 - **Wire protocol**: gRPC/Protobuf — `CommandRequest` (plugin + action + parameters + expires_at), `CommandResponse` (status enum: RUNNING/SUCCESS/FAILURE/TIMEOUT/REJECTED, streaming output).
 - **Scope DSL grammar**: `expr → or_expr → and_expr → not_expr → primary → condition`. Operators: `==`, `!=`, `LIKE`, `<`, `>`, `<=`, `>=`, `IN`, `CONTAINS`. Max nesting depth 10.
 - **Dashboard** — HTMX-based instruction management page (`instruction_ui.cpp`) with tabs for Definitions, Executions, Schedules, Approvals. All load fragments via `hx-get`.
@@ -56,7 +69,7 @@ This document is the architectural blueprint for that work.
 | **ScopeEngine** | `scope_engine.cpp` (494 LOC) | **Real** | Full recursive-descent parser. 9 comparison operators. AND/OR/NOT combinators. Wildcard LIKE matching. Numeric comparison with fallback. `AttributeResolver` callback for evaluation. |
 | **ResponseStore** | `response_store.hpp` | **Real** | PostgreSQL-backed (ADR-0039). `StoredResponse` with instruction_id, agent_id, timestamp, status, output, error_detail, ttl_expires_at. Query with agent/status/time filtering and pagination. Configurable retention (default 90 days). Background cleanup thread. |
 | **AuditStore** | `audit_store.hpp` | **Real** | PostgreSQL-backed (ADR-0040). `AuditEvent` with timestamp, principal, principal_role, action, target_type, target_id, detail, source_ip, user_agent, session_id, result. Query with filtering. Retention default 365 days. Background cleanup. |
-| **TagStore** | `tag_store.hpp` | **Real** | PostgreSQL-backed (ADR-0050, schema `tag_store`). `DeviceTag` with agent_id, key, value, source ("agent"/"server"/"api"/"mcp"), updated_at. CRUD, sync from agent heartbeat, validation (key 64 chars, value 448 bytes). `agents_with_tag` for scope queries. |
+| **TagStore** | `tag_store.hpp` | **Real** | PostgreSQL-backed (ADR-0050, schema `tag_store`). `DeviceTag` (declared in `tag_types.hpp`, which `tag_store.hpp` re-includes) with agent_id, key, value, source ("agent"/"server"/"api"/"mcp"), updated_at. CRUD, sync from agent heartbeat, validation (key 64 chars, value 448 bytes). `agents_with_tag` for scope queries. |
 | **Instruction UI** | `instruction_ui.cpp` | **Real** | HTMX page with 4 tabs (Definitions, Executions, Schedules, Approvals). Loads fragments via `hx-get`. Dark theme consistent with dashboard. |
 
 **Overall progress:** 150/184 capabilities done (82%). All 7 phases complete (72/72 issues). Instruction engine fully implemented.
@@ -171,7 +184,7 @@ spec:
         - count
   readablePayload: "Inspect service '${serviceName}'"
   gather:
-    ttlSeconds: 300                      # agent must respond within this window
+    ttlSeconds: 300                      # response window; at least 660 s is applied
   response:
     retentionDays: 90
   approval:
@@ -308,7 +321,8 @@ spec:
   assignment:
     mode: dynamic
     managementGroups:
-      - workstations
+      # the workstations group's id (ids, not names)
+      - 8d41e0c7a2b9
   fragment:
     ref: fragment.service.must_be_running
     with:
@@ -536,7 +550,7 @@ This table replaces the previous per-OS tables (Sections 9, 10, 11 of the origin
 | `network.diagnostics.run` | `network_diag` | Y | Y | Y | Verified | Ping, traceroute |
 | `network.adapter.enable` | `network_actions` | Y | Y | Y | Verified | Enable network adapter |
 | `network.adapter.disable` | `network_actions` | Y | Y | Y | Verified | Disable network adapter |
-| `network.quarantine` | `quarantine` | Y | Y | - | Planned | Isolate device (Phase 3) |
+| `network.quarantine` | `firewall` (`quarantine` action) | Y | Y | - | Planned | Isolate device (Phase 3) |
 
 ### 7.6 Software and Patching
 
@@ -783,6 +797,8 @@ spec:
 ```
 
 **Aggregate status computation:**
+
+The table below is the original design. The server does not apply `minSuccessPercent` or the `failed`, `partial` and `timed_out` run statuses: a finished run is `succeeded` only when every intended device answered successfully, otherwise `completed` (or `cancelled`). A silent device is `timed_out` per device. See [Execution lifecycle](user-manual/instructions.md#10-execution-lifecycle).
 
 | Condition | Status |
 |---|---|
@@ -1061,7 +1077,7 @@ spec:
 **Server-side check before dispatch:**
 1. Compare agent's `agent_version` (from `RegisterRequest.AgentInfo`) against `minAgentVersion`
 2. Compare agent's `plugins[]` list against `requiredPlugins`
-3. If incompatible → skip agent, record `REJECTED(4003)` in `AgentExecStatus`
+3. If incompatible → skip agent, record `REJECTED(4003)` in `AgentExecStatus` (design intent: dispatch does not compare `minAgentVersion` or `requiredPlugins` versions today, so an older agent is dispatched to)
 
 ### 14.2 Agent-Side Rejection
 
@@ -1073,7 +1089,7 @@ This is already the current behavior — the instruction engine formalizes it.
 
 ### 14.3 Plugin ABI Evolution
 
-The plugin ABI (`plugin.h`) uses a single `abi_version` field, currently `YUZU_PLUGIN_ABI_VERSION = 4` with a minimum supported version `YUZU_PLUGIN_ABI_VERSION_MIN = 1` (ABI4 landed the per-OS `YuzuActionDescriptor` capability-matrix fields for #2204). See `sdk/README.md`'s ABI compatibility table for what each version added and whether it required a rebuild.
+The plugin ABI (`plugin.h`) uses a single `abi_version` field, currently `YUZU_PLUGIN_ABI_VERSION = 5` with a minimum supported version `YUZU_PLUGIN_ABI_VERSION_MIN = 1` (ABI4 landed the per-OS `YuzuActionDescriptor` capability-matrix fields for #2204; ABI5 added the session declarations for the user-session bridge). See `sdk/README.md`'s ABI compatibility table for what each version added and whether it required a rebuild.
 
 **Rules:**
 - `YuzuPluginDescriptor` can only grow by appending new fields after the previous version's last field — never reordered or repurposed
@@ -1085,7 +1101,7 @@ The plugin ABI (`plugin.h`) uses a single `abi_version` field, currently `YUZU_P
 During fleet upgrades, older agents coexist with newer agents:
 - Older agents receive ad-hoc `CommandRequest` messages (plugin + action + params) — same as today
 - Newer agents receive the same `CommandRequest` — the wire protocol doesn't change
-- InstructionDefinitions with `minAgentVersion` higher than an agent's version are simply not dispatched to that agent
+- InstructionDefinitions with `minAgentVersion` higher than an agent's version are meant not to be dispatched to that agent (declared and exported today; dispatch does not compare it)
 - No forced upgrades; the OTA update mechanism is opt-in per rollout configuration
 
 ### 14.5 OTA Rollback
@@ -1460,7 +1476,8 @@ This document is grounded in the following implementation files:
 | `server/core/src/schedule_engine.hpp` | InstructionSchedule struct, ScheduleEngine API |
 | `server/core/src/response_store.hpp` | StoredResponse struct, ResponseStore API |
 | `server/core/src/audit_store.hpp` | AuditEvent struct, AuditStore API |
-| `server/core/src/tag_store.hpp` | DeviceTag struct, TagStore API |
+| `server/core/src/tag_types.hpp` | DeviceTag struct, TagReadError |
+| `server/core/src/tag_store.hpp` | TagStore API |
 | `server/core/src/instruction_ui.cpp` | HTMX instruction management page |
 | `server/core/src/settings_ui.cpp` | File upload UI pattern (TLS certs, OTA binaries) |
 | `sdk/include/yuzu/plugin.h` | Plugin ABI v1, command handler signature |

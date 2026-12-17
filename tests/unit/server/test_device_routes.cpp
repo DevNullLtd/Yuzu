@@ -15,12 +15,14 @@
 /// so the bug is caught here (deterministically under ASan in nightly CI).
 
 #include "device_routes.hpp"
+#include "execution_scope_rules.hpp" // execution_owner_key: the owner-admits closure server.cpp builds
 #include "test_route_sink.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -35,8 +37,8 @@ using namespace yuzu::server;
 namespace {
 
 // Minimal test double for the DeviceApi seam (ADR-0031 WS-A4 wave 2). `rows`
-// backs list_devices() (UNSCOPED — DeviceRoutes applies its own visible_set_fn
-// filter, matching the real seam's contract); `details` backs lookup_device()
+// backs list_devices() and list_devices_basic() (UNSCOPED -- DeviceRoutes applies its own
+// visible_set_fn filter, matching the real seam's contract); `details` backs lookup_device()
 // by agent_id (explicit per-id entries take precedence). `device_os_ptr`, when
 // wired and non-empty, makes lookup_device(ANY id without an explicit `details`
 // entry) resolve to a bare identity row carrying that OS — the K-4 live-result
@@ -50,7 +52,22 @@ public:
     std::vector<std::string> degraded_ids;
     const std::string* device_os_ptr = nullptr;
 
-    [[nodiscard]] std::vector<DeviceListRow> list_devices() const override { return rows; }
+    // Call counters: which list method a route used is the property under test for the
+    // "callers that discard the per-device backend must not pay for it" pin below.
+    mutable int full_list_calls = 0;
+    mutable int basic_list_calls = 0;
+
+    [[nodiscard]] std::vector<DeviceListRow> list_devices() const override {
+        ++full_list_calls;
+        return rows;
+    }
+    [[nodiscard]] std::vector<DeviceListRow> list_devices_basic() const override {
+        ++basic_list_calls;
+        auto out = rows;
+        for (auto& r : out)
+            r.guardian_backend.reset();
+        return out;
+    }
 
     [[nodiscard]] std::expected<std::optional<DeviceDetail>, DeviceReadError>
     lookup_device(const std::string& id) const override {
@@ -76,8 +93,22 @@ DeviceRoutes::VisibleSetFn fixed_scope(std::set<std::string> ids) {
     };
 }
 
+// The operator the live harness signs in as, and the owner a hand-written dispatch record names
+// (#9163): the card result renders only for the operator who dispatched the command.
+constexpr const char* kLiveOperator = "alice";
+constexpr const char* kOtherOperator = "bob";
+
+// A dispatch record as the server writes it: the plugin and action dispatched, and the owner.
+CommandRecord owned_record(std::string plugin, std::string action,
+                           std::string owner = kLiveOperator) {
+    return CommandRecord{.plugin = std::move(plugin),
+                         .action = std::move(action),
+                         .owner_key = std::move(owner)};
+}
+
 // A live-route harness: stub fns + a registered DeviceRoutes over a TestRouteSink.
 struct LiveHarness {
+    yuzu::MetricsRegistry metrics; // declared before `routes`, which borrows it
     yuzu::server::test::TestRouteSink sink;
     DeviceRoutes routes;
 
@@ -87,29 +118,64 @@ struct LiveHarness {
     std::vector<std::pair<std::string, std::string>> seen_dispatches; // ALL (plugin,action)
     std::vector<DexAgentResponse> fake_rows;                  // default response store contents
     std::unordered_map<std::string, std::vector<DexAgentResponse>> rows_by_cmd; // per-command override
-    std::string audited;                                      // "action|result|target_id"
+    std::string audited;                                      // "action|result|target_id" (the LAST row)
+    std::string audited_detail;                               // the LAST row's detail text
+    int audit_count = 0;                                      // rows written, to observe "exactly one"
     bool allow_execute = true;
     bool audit_ok = true;      // #1647: flip to drop the evidence row (audit_fn → false)
     bool audit_throws = false; // #1647: flip to throw a bad_alloc-class fault from audit_fn
     std::string device_os;     // K-4: lookup_fn returns a DeviceRow with this os when non-empty
 
+    // #9219: the server's dispatch record the result poll must find bound to the kind. By default
+    // it is what the harness's own dispatch recorded, so the tests that run a card and poll it see
+    // a bound record; a result request that hand-writes a command id without dispatching falls back
+    // to the polled kind's own (plugin, action) so the older tests keep their meaning.
+    std::unordered_map<std::string, CommandRecord> recorded; // command id -> dispatched record
+    std::unordered_map<std::string, std::optional<CommandRecord>> record_override; // nullopt = miss
+    std::set<std::string> record_degraded;                   // command ids whose read degrades
+    // Command ids whose read reports a degrade reason AND still hands back the matching record.
+    std::set<std::string> record_degraded_bound;
+    std::string last_kind;                                   // `kind` of the latest request
+    std::string degrade_reason = "query_failed"; // the reason a degraded record read reports
+    std::string service_scope; // non-empty: the session is a service-scoped token (the ceiling)
+    std::string session_user = kLiveOperator; // the signed-in operator (flip to a second operator)
+    int response_reads = 0; // stored-row reads (`responses_fn`): a refused poll must leave it at 0
+
+    // The two live-card counters, read by label. Reading creates a series at 0, which is fine here.
+    double no_verdict(const std::string& surface = "dashboard") {
+        return metrics.counter("yuzu_server_live_ceiling_no_verdict_total", {{"surface", surface}})
+            .value();
+    }
+    double degraded_count(const std::string& reason) {
+        return metrics
+            .counter("yuzu_server_live_result_record_lookup_degraded_total", {{"reason", reason}})
+            .value();
+    }
+
     LiveHarness() {
-        auto okAuth = [](const httplib::Request&, httplib::Response&) {
-            return std::optional<auth::Session>(auth::Session{});
+        auto okAuth = [this](const httplib::Request&, httplib::Response&) {
+            auth::Session session;
+            session.username = session_user;
+            session.token_scope_service = service_scope;
+            return std::optional<auth::Session>(std::move(session));
         };
         auto perm = [](const httplib::Request&, httplib::Response&, const std::string&,
                        const std::string&) { return true; };
         // The live routes gate per-device via scoped_perm (not the unscoped perm):
         // Read always allowed; Execute toggled by allow_execute.
-        auto scoped_perm = [this](const httplib::Request&, httplib::Response&, const std::string&,
-                                  const std::string& op, const std::string&) {
+        auto scoped_perm = [this](const httplib::Request& req, httplib::Response&,
+                                  const std::string&, const std::string& op, const std::string&) {
+            // Runs before the record lookup on every live request; remembers the polled kind for
+            // the fallback record below.
+            last_kind = req.has_param("kind") ? req.get_param_value("kind") : "";
             return op == "Execute" ? allow_execute : true;
         };
         // device_os empty by default: exercises the content-sniff fallback.
         auto api = std::make_shared<FakeDeviceApi>();
         api->device_os_ptr = &device_os;
-        auto dispatch = [this](const std::string& plugin, const std::string& action,
-                               const std::vector<std::string>& ids, const std::string&,
+        auto dispatch = [this](const yuzu::server::auth::Session& sess, const std::string& plugin,
+                               const std::string& action, const std::vector<std::string>& ids,
+                               const std::string&,
                                const std::unordered_map<std::string, std::string>&)
             -> yuzu::server::ConfinedDispatchOutcome {
             ++dispatched;
@@ -118,24 +184,60 @@ struct LiveHarness {
             seen_id = ids.empty() ? "" : ids.front();
             seen_dispatches.emplace_back(plugin, action);
             // command_id prefix MUST be <plugin>- so the result route accepts it.
+            // The record names the dispatching operator, as the production stamp does.
+            recorded[plugin + "-test"] = owned_record(
+                plugin, action, record_owner_of(execution_owner_key(sess)));
             return {.sent = fake_sent, .command_id = plugin + "-test"};
         };
+        auto record_lookup = [this](const std::string& cmd,
+                                    std::string* degrade) -> std::optional<CommandRecord> {
+            if (record_degraded.contains(cmd)) {
+                if (degrade) *degrade = degrade_reason;
+                return std::nullopt;
+            }
+            if (record_degraded_bound.contains(cmd) && degrade) *degrade = degrade_reason;
+            if (auto o = record_override.find(cmd); o != record_override.end()) return o->second;
+            if (auto d = recorded.find(cmd); d != recorded.end()) return d->second;
+            const std::string prefix = cmd.substr(0, cmd.find('-'));
+            if (const auto lk = live::resolve_dashboard_kind(last_kind)) {
+                if (prefix == lk->plugin) return owned_record(lk->plugin, lk->action);
+                if (prefix == lk->plugin2) return owned_record(lk->plugin2, lk->action2);
+            }
+            return std::nullopt;
+        };
         auto responses = [this](const std::string& cmd, const std::string& /*agent_id*/) {
+            ++response_reads;
             // #1634: production scopes by agent_id at the store seam; the stub returns
             // by command_id and relies on the route's post-filter for isolation tests.
             auto it = rows_by_cmd.find(cmd);
-            return it != rows_by_cmd.end() ? it->second : fake_rows;
+            auto out = it != rows_by_cmd.end() ? it->second : fake_rows;
+            // #9164: production rows carry the SERVER-recorded plugin, which for a command this route
+            // dispatched is the plugin its id is prefixed with. A fixture row that names no plugin
+            // gets that label; one that names a plugin keeps it (the mismatch cases below).
+            const std::string recorded = cmd.substr(0, cmd.find('-'));
+            for (auto& r : out)
+                if (r.plugin.empty()) r.plugin = recorded;
+            return out;
         };
         auto audit = [this](const httplib::Request&, const std::string& a, const std::string& r,
                             const std::string&, const std::string& tid,
-                            const std::string&) -> bool {
+                            const std::string& detail) -> bool {
             audited = a + "|" + r + "|" + tid;
+            audited_detail = detail;
+            ++audit_count;
             // #1647: the row is recorded before the throw so `audited` still proves the
             // site was reached; the throw then exercises the shared helper's catch-arm.
             if (audit_throws)
                 throw std::runtime_error("audit DB write blew up");
             return audit_ok; // DexRoutes::AuditFn (aliased by DeviceRoutes) is bool-returning (#1549)
         };
+        routes.set_command_record_fn(record_lookup);
+        // The closure server.cpp builds once: the real owner key's `owns`.
+        routes.set_record_owner_admits_fn(
+            [](const auth::Session& s, const CommandRecord& r) {
+                return execution_owner_key(s).owns(r);
+            });
+        routes.set_metrics(&metrics);
         routes.register_routes(sink, okAuth, perm, scoped_perm, api, /*visible_set_fn=*/{},
                                /*dex_score_fn=*/{}, dispatch, responses, audit);
     }
@@ -325,13 +427,13 @@ TEST_CASE("device live result: output renders, server survives the poll", "[devi
         REQUIRE(r);
         CHECK(r->body.find("No processes returned") != std::string::npos); // empty result rendered
         CHECK(r->body.find("hx-trigger") == std::string::npos);            // not re-polled
-        CHECK(r->body.find("timed out") == std::string::npos);             // NOT a false timeout
+        CHECK(r->body.find("No result is shown") == std::string::npos);             // NOT a false timeout
     }
     SECTION("command_id whose prefix doesn't match the kind's plugin is rejected") {
         LiveHarness h;
-        // kind=uptime expects os_info-; a tar- id must not be pollable here.
+        // kind=uptime expects os_info-; an echo- id must not be pollable here.
         auto r = h.sink.Get(
-            "/fragments/device/live/result?command_id=tar-deadbeef&agent_id=a-1&kind=uptime&n=1");
+            "/fragments/device/live/result?command_id=echo-deadbeef&agent_id=a-1&kind=uptime&n=1");
         REQUIRE(r);
         CHECK(r->status == 400);
     }
@@ -340,7 +442,7 @@ TEST_CASE("device live result: output renders, server survives the poll", "[devi
         auto r = h.sink.Get(
             "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=40");
         REQUIRE(r);
-        CHECK(r->body.find("timed out") != std::string::npos);
+        CHECK(r->body.find("No result is shown") != std::string::npos);
         CHECK(r->body.find("hx-trigger") == std::string::npos);
     }
     SECTION("below the attempt cap keeps polling (cap raised for hash latency)") {
@@ -348,7 +450,7 @@ TEST_CASE("device live result: output renders, server survives the poll", "[devi
         auto r = h.sink.Get(
             "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=20");
         REQUIRE(r);
-        CHECK(r->body.find("timed out") == std::string::npos); // 20 < 40 -> still polling
+        CHECK(r->body.find("No result is shown") == std::string::npos); // 20 < 40 -> still polling
         CHECK(r->body.find("&amp;n=21") != std::string::npos);
     }
 }
@@ -424,10 +526,10 @@ TEST_CASE("device live run: expanded kinds map to the right plugin/action + audi
         {"dns_cache", "network_config", "dns_cache", "device.live.dns_cache"},
         {"listening", "network_diag", "listening", "device.live.listening"},
         {"connections", "network_diag", "connections", "device.live.connections"},
-        {"capture_sources", "tar", "status", "device.live.capture_sources"},
+        {"capture_sources", "echo", "status", "device.live.capture_sources"},
         {"disk", "disk_space", "free", "device.live.disk"},
         // Round-3 item 11: ten physical-hardware "generic pipe-row" kinds
-        // (live_kinds.hpp LiveKind::columns/.row_prefix + device_ui.cpp
+        // (live_model.hpp LiveKind::columns/.row_prefix + device_ui.cpp
         // render_device_live_generic). Same plugin/action/verb mapping as the
         // canonical kind table — see test_device_live_generic_kinds below for
         // render-path coverage of hw_disks + thermal.
@@ -489,11 +591,54 @@ TEST_CASE("device live process_tree: dual-dispatch (list_tree + connections), jo
     }
     SECTION("a network_diag- secondary id is the ONLY accepted command_id2 prefix") {
         LiveHarness h;
-        // A foreign secondary prefix (e.g. tar-) must be rejected.
+        // A foreign secondary prefix (e.g. echo-) must be rejected.
         auto r = h.sink.Get("/fragments/device/live/result?command_id=processes-test"
-                            "&command_id2=tar-evil&agent_id=a-1&kind=process_tree&n=1");
+                            "&command_id2=echo-evil&agent_id=a-1&kind=process_tree&n=1");
         REQUIRE(r);
         CHECK(r->status == 400);
+    }
+    SECTION("a row whose recorded plugin is not the kind's plugin never renders (#9164)") {
+        LiveHarness h;
+        // The id prefix matches (os_info-), but the server recorded a DIFFERENT plugin for these
+        // rows: the output must not be read through this kind.
+        DexAgentResponse foreign{"a-1", 1, "uptime_display|SECRET-OTHER-PLUGIN", ""};
+        foreign.plugin = "echo";
+        h.fake_rows = {foreign};
+        auto r = h.sink.Get(
+            "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("SECRET-OTHER-PLUGIN") == std::string::npos);
+        // An unverified label (the record write failed) is dropped the same way.
+        h.fake_rows.front().plugin = "~unverified";
+        r = h.sink.Get(
+            "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("SECRET-OTHER-PLUGIN") == std::string::npos);
+        // Control: the same row with the kind's recorded plugin DOES render, so the absence above is
+        // the plugin check and not the render format.
+        h.fake_rows.front().plugin = "os_info";
+        r = h.sink.Get(
+            "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("SECRET-OTHER-PLUGIN") != std::string::npos);
+    }
+    SECTION("a secondary row whose recorded plugin is not network_diag is never joined (#9164)") {
+        LiveHarness h;
+        h.rows_by_cmd["processes-test"] = {{"a-1", 1, "proc|800|4|svchost.exe|abc|", ""}};
+        DexAgentResponse foreign{"a-1", 1, "conn|tcp|10.0.0.5|52000|203.0.113.77|443|800", ""};
+        foreign.plugin = "echo";
+        h.rows_by_cmd["network_diag-test"] = {foreign};
+        auto r = h.sink.Get("/fragments/device/live/result?command_id=processes-test"
+                            "&command_id2=network_diag-test&agent_id=a-1&kind=process_tree&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("svchost.exe") != std::string::npos);
+        CHECK(r->body.find("203.0.113.77") == std::string::npos);
+        // Control: with the recorded plugin the same connection IS joined.
+        h.rows_by_cmd["network_diag-test"].front().plugin = "network_diag";
+        r = h.sink.Get("/fragments/device/live/result?command_id=processes-test"
+                       "&command_id2=network_diag-test&agent_id=a-1&kind=process_tree&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("203.0.113.77") != std::string::npos);
     }
     SECTION("secondary not ready: tree renders best-effort WITHOUT connections, no re-poll") {
         LiveHarness h;
@@ -506,6 +651,592 @@ TEST_CASE("device live process_tree: dual-dispatch (list_tree + connections), jo
         CHECK(r->body.find("svchost.exe") != std::string::npos); // tree still renders
         CHECK(r->body.find("tt-net") == std::string::npos);      // no connection chips (best-effort)
         CHECK(r->body.find("hx-trigger") == std::string::npos);  // primary terminal -> not re-polled
+    }
+}
+
+// #9219: the result poll reads a stored row only for a command id whose SERVER dispatch record binds
+// both the plugin and the action of the polled kind. Each negative section carries a control (a
+// record that does bind the kind renders the same row), so an absence is the record check and not the
+// render format. The marker 7654321 is the Echo `process` row count the capture_sources card prints.
+TEST_CASE("device live result: the dispatch record must bind the kind's plugin and action (#9219)",
+          "[device][routes][live]") {
+    const std::string url = "/fragments/device/live/result?command_id=echo-test"
+                            "&agent_id=a-1&kind=capture_sources&n=1";
+    const auto seed = [](LiveHarness& h) {
+        h.fake_rows = {{"a-1", 1, "config|process_enabled|true\nconfig|process_rows|7654321", ""}};
+    };
+    const auto rendered = [](const std::unique_ptr<httplib::Response>& r) {
+        return r && r->body.find("7654321") != std::string::npos;
+    };
+    SECTION("control: a record binding echo/status renders") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = owned_record("echo", "status");
+        CHECK(rendered(h.sink.Get(url)));
+    }
+    SECTION("same plugin, different action (echo/sql) does not render") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = owned_record("echo", "sql");
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK_FALSE(rendered(r));
+        // The generic pending card, with no id/plugin/action text: no oracle for which ids exist.
+        CHECK(r->body.find("&amp;n=2") != std::string::npos);
+        CHECK(r->body.find("sql") == std::string::npos);
+        h.record_override["echo-test"] = owned_record("echo", "status");
+        CHECK(rendered(h.sink.Get(url))); // control
+    }
+    SECTION("a different plugin does not render") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = owned_record("processes", "status");
+        CHECK_FALSE(rendered(h.sink.Get(url)));
+        h.record_override["echo-test"] = owned_record("echo", "status");
+        CHECK(rendered(h.sink.Get(url))); // control
+    }
+    SECTION("a legacy record with no action does not render") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = owned_record("echo", "");
+        CHECK_FALSE(rendered(h.sink.Get(url)));
+        h.record_override["echo-test"] = owned_record("echo", "status");
+        CHECK(rendered(h.sink.Get(url))); // control
+    }
+    SECTION("a genuine miss (forged or reaped id) does not render") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = std::nullopt;
+        CHECK_FALSE(rendered(h.sink.Get(url)));
+        h.record_override["echo-test"] = owned_record("echo", "status");
+        CHECK(rendered(h.sink.Get(url))); // control
+    }
+    SECTION("a degraded record read does not render and does not fail the request") {
+        LiveHarness h;
+        seed(h);
+        h.record_degraded.insert("echo-test");
+        std::unique_ptr<httplib::Response> r;
+        REQUIRE_NOTHROW(r = h.sink.Get(url));
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK_FALSE(rendered(r));
+        h.record_degraded.clear();
+        h.record_override["echo-test"] = owned_record("echo", "status");
+        CHECK(rendered(h.sink.Get(url))); // control
+    }
+    SECTION("a degraded read that still returns a BOUND record does not render") {
+        // Pins the `degrade.empty()` clause of record_binds: the record matches the kind, so only
+        // the degrade reason keeps the row from rendering.
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = owned_record("echo", "status");
+        h.record_degraded_bound.insert("echo-test");
+        std::unique_ptr<httplib::Response> r;
+        REQUIRE_NOTHROW(r = h.sink.Get(url));
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK_FALSE(rendered(r));
+        h.record_degraded_bound.clear();
+        CHECK(rendered(h.sink.Get(url))); // control: the same record, no degrade
+    }
+    SECTION("rows of another device under a bound command id are not rendered") {
+        // A fan-out id reaches many devices; the route post-filters on the polled agent id.
+        LiveHarness h;
+        h.record_override["echo-test"] = owned_record("echo", "status");
+        h.fake_rows = {{"a-2", 1, "config|process_enabled|true\nconfig|process_rows|7654321", ""}};
+        CHECK_FALSE(rendered(h.sink.Get(url)));
+        h.fake_rows = {{"a-1", 1, "config|process_enabled|true\nconfig|process_rows|7654321", ""}};
+        CHECK(rendered(h.sink.Get(url))); // control: the polled device's own row
+    }
+    SECTION("an unwired record seam answers the unavailable note and reads nothing") {
+        LiveHarness h;
+        seed(h);
+        h.routes.set_command_record_fn({});
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK_FALSE(rendered(r));
+        CHECK(r->body.find("Live device query unavailable on this server.") != std::string::npos);
+        h.routes.set_command_record_fn([](const std::string&, std::string*) {
+            return std::optional<CommandRecord>{owned_record("echo", "status")};
+        });
+        CHECK(rendered(h.sink.Get(url))); // control
+    }
+    SECTION("process_tree: a secondary whose record does not bind is not joined, the primary renders") {
+        LiveHarness h;
+        h.rows_by_cmd["processes-test"] = {{"a-1", 1, "proc|800|4|svchost.exe|abc|", ""}};
+        h.rows_by_cmd["network_diag-test"] = {
+            {"a-1", 1, "conn|tcp|10.0.0.5|52000|203.0.113.77|443|800", ""}};
+        const std::string tree = "/fragments/device/live/result?command_id=processes-test"
+                                 "&command_id2=network_diag-test&agent_id=a-1&kind=process_tree&n=1";
+        // Control: both records bind (the harness falls back to the kind's own pairs).
+        auto r = h.sink.Get(tree);
+        REQUIRE(r);
+        CHECK(r->body.find("203.0.113.77") != std::string::npos);
+        // Same plugin family, wrong action.
+        h.record_override["network_diag-test"] =
+            owned_record("network_diag", "listening");
+        r = h.sink.Get(tree);
+        REQUIRE(r);
+        CHECK(r->body.find("svchost.exe") != std::string::npos); // primary still renders
+        CHECK(r->body.find("203.0.113.77") == std::string::npos);
+        // A missing secondary record, and a degraded one, are not joined either.
+        h.record_override["network_diag-test"] = std::nullopt;
+        r = h.sink.Get(tree);
+        REQUIRE(r);
+        CHECK(r->body.find("svchost.exe") != std::string::npos);
+        CHECK(r->body.find("203.0.113.77") == std::string::npos);
+        h.record_override.erase("network_diag-test");
+        h.record_degraded.insert("network_diag-test");
+        r = h.sink.Get(tree);
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK(r->body.find("svchost.exe") != std::string::npos);
+        CHECK(r->body.find("203.0.113.77") == std::string::npos);
+    }
+    SECTION("process_tree: a primary whose record does not bind reads no stored row at all") {
+        LiveHarness h;
+        h.rows_by_cmd["processes-test"] = {{"a-1", 1, "proc|800|4|svchost.exe|abc|", ""}};
+        h.record_override["processes-test"] =
+            owned_record("processes", "list_hashed");
+        auto r = h.sink.Get("/fragments/device/live/result?command_id=processes-test"
+                            "&agent_id=a-1&kind=process_tree&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("svchost.exe") == std::string::npos);
+        h.record_override["processes-test"] =
+            owned_record("processes", "list_tree");
+        r = h.sink.Get("/fragments/device/live/result?command_id=processes-test"
+                       "&agent_id=a-1&kind=process_tree&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("svchost.exe") != std::string::npos); // control
+    }
+}
+
+// #9163 PR 2: the result poll renders a stored row only for the operator who dispatched the command.
+// Every refusal renders the SAME pending card as a command with no rows yet (no oracle), reads no
+// stored row, and is never counted: only a degraded record read has a counter.
+TEST_CASE("device live result: another operator's command id renders pending, reads nothing, "
+          "counts nothing (#9163)",
+          "[device][routes][live][owner_bind]") {
+    const std::string run = "/fragments/device/live/run?id=a-1&kind=capture_sources";
+    const std::string poll = "/fragments/device/live/result?command_id=echo-test"
+                             "&agent_id=a-1&kind=capture_sources&n=1";
+    const auto seed = [](LiveHarness& h) {
+        h.fake_rows = {{"a-1", 1, "config|process_enabled|true\nconfig|process_rows|7654321", ""}};
+    };
+    const auto rendered = [](const std::unique_ptr<httplib::Response>& r) {
+        return r && r->body.find("7654321") != std::string::npos;
+    };
+    const auto total = [](LiveHarness& h) {
+        double t = 0;
+        for (const auto* r : {"pool_exhausted", "query_failed", "tracker_unavailable", "other"})
+            t += h.degraded_count(r);
+        return t;
+    };
+    SECTION("the dispatching operator's own card renders; a second operator's poll does not") {
+        LiveHarness h;
+        seed(h);
+        REQUIRE(h.sink.Get(run));
+        REQUIRE(h.dispatched == 1);
+        REQUIRE(h.recorded.at("echo-test").owner_key == kLiveOperator); // the stamp names the operator
+        CHECK(rendered(h.sink.Get(poll)));
+        const int reads_after_owner = h.response_reads;
+        REQUIRE(reads_after_owner > 0);
+        h.session_user = kOtherOperator;
+        const auto r = h.sink.Get(poll);
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK_FALSE(rendered(r));
+        CHECK(h.response_reads == reads_after_owner); // no stored row read for the other operator
+        // The same card as a command with no rows yet: no new text, so no oracle for the id.
+        CHECK(r->body.find("&amp;n=2") != std::string::npos);
+        CHECK(r->body.find("Waiting for the device to respond") != std::string::npos);
+        CHECK(total(h) == 0.0);
+    }
+    SECTION("a refused poll is the same body as a poll of an id nobody dispatched") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = owned_record("echo", "status", kOtherOperator);
+        const auto refused = h.sink.Get(poll);
+        h.record_override["echo-test"] = std::nullopt;
+        const auto missed = h.sink.Get(poll);
+        REQUIRE(refused);
+        REQUIRE(missed);
+        CHECK(refused->body == missed->body);
+        CHECK(h.response_reads == 0);
+        CHECK(total(h) == 0.0);
+    }
+    SECTION("a legacy record naming no owner (written before the column) renders to nobody") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = owned_record("echo", "status", "");
+        const auto r = h.sink.Get(poll);
+        REQUIRE(r);
+        CHECK_FALSE(rendered(r));
+        CHECK(h.response_reads == 0);
+        CHECK(total(h) == 0.0);
+        h.record_override["echo-test"] = owned_record("echo", "status"); // control: owned
+        CHECK(rendered(h.sink.Get(poll)));
+    }
+    SECTION("an owner match does not rescue a plugin or an action mismatch") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = owned_record("echo", "sql");
+        CHECK_FALSE(rendered(h.sink.Get(poll)));
+        h.record_override["echo-test"] = owned_record("processes", "status");
+        CHECK_FALSE(rendered(h.sink.Get(poll)));
+        h.record_override["echo-test"] = owned_record("echo", "");
+        CHECK_FALSE(rendered(h.sink.Get(poll)));
+        CHECK(h.response_reads == 0);
+        CHECK(total(h) == 0.0);
+    }
+    SECTION("a degraded record read renders pending and counts once on the existing counter") {
+        LiveHarness h;
+        seed(h);
+        h.record_degraded.insert("echo-test");
+        const auto r = h.sink.Get(poll);
+        REQUIRE(r);
+        CHECK_FALSE(rendered(r));
+        CHECK(h.response_reads == 0);
+        CHECK(h.degraded_count("query_failed") == 1.0);
+        CHECK(total(h) == 1.0);
+        // Even when the degraded read hands back a record the polling operator owns.
+        LiveHarness g;
+        seed(g);
+        g.record_override["echo-test"] = owned_record("echo", "status");
+        g.record_degraded_bound.insert("echo-test");
+        CHECK_FALSE(rendered(g.sink.Get(poll)));
+        CHECK(g.degraded_count("query_failed") == 1.0);
+    }
+    SECTION("an unwired owner closure fails closed: nothing renders and nothing is counted") {
+        LiveHarness h;
+        seed(h);
+        h.routes.set_record_owner_admits_fn({});
+        const auto r = h.sink.Get(poll);
+        REQUIRE(r);
+        CHECK_FALSE(rendered(r));
+        CHECK(h.response_reads == 0);
+        CHECK(total(h) == 0.0);
+    }
+    SECTION("process_tree: the secondary id is held to the same owner, and a refusal is not counted") {
+        const std::string tree_run = "/fragments/device/live/run?id=a-1&kind=process_tree";
+        const std::string tree = "/fragments/device/live/result?command_id=processes-test"
+                                 "&command_id2=network_diag-test&agent_id=a-1&kind=process_tree&n=1";
+        LiveHarness h;
+        h.rows_by_cmd["processes-test"] = {{"a-1", 1, "proc|800|4|svchost.exe|abc|", ""}};
+        h.rows_by_cmd["network_diag-test"] = {
+            {"a-1", 1, "conn|tcp|10.0.0.5|52000|203.0.113.77|443|800", ""}};
+        REQUIRE(h.sink.Get(tree_run));
+        REQUIRE(h.dispatched == 2); // the tree and its connections, both owned by the operator
+        REQUIRE(h.recorded.at("network_diag-test").owner_key == kLiveOperator);
+        auto r = h.sink.Get(tree);
+        REQUIRE(r);
+        CHECK(r->body.find("svchost.exe") != std::string::npos); // control: both render
+        CHECK(r->body.find("203.0.113.77") != std::string::npos);
+        // Only the secondary belongs to someone else: the tree renders without the connections.
+        h.recorded["network_diag-test"].owner_key = kOtherOperator;
+        r = h.sink.Get(tree);
+        REQUIRE(r);
+        CHECK(r->body.find("svchost.exe") != std::string::npos);
+        CHECK(r->body.find("203.0.113.77") == std::string::npos);
+        CHECK(total(h) == 0.0);
+        // The secondary of a legacy record names no owner: not joined either.
+        h.recorded["network_diag-test"].owner_key.clear();
+        r = h.sink.Get(tree);
+        REQUIRE(r);
+        CHECK(r->body.find("203.0.113.77") == std::string::npos);
+        // A second operator reads neither.
+        h.recorded["network_diag-test"].owner_key = kLiveOperator;
+        const int reads = h.response_reads;
+        h.session_user = kOtherOperator;
+        r = h.sink.Get(tree);
+        REQUIRE(r);
+        CHECK(r->body.find("svchost.exe") == std::string::npos);
+        CHECK(r->body.find("203.0.113.77") == std::string::npos);
+        CHECK(h.response_reads == reads);
+        CHECK(total(h) == 0.0);
+    }
+    SECTION("process_tree: a degraded secondary read is counted once and the primary still renders") {
+        const std::string tree = "/fragments/device/live/result?command_id=processes-test"
+                                 "&command_id2=network_diag-test&agent_id=a-1&kind=process_tree&n=1";
+        LiveHarness h;
+        h.rows_by_cmd["processes-test"] = {{"a-1", 1, "proc|800|4|svchost.exe|abc|", ""}};
+        h.rows_by_cmd["network_diag-test"] = {
+            {"a-1", 1, "conn|tcp|10.0.0.5|52000|203.0.113.77|443|800", ""}};
+        h.record_degraded.insert("network_diag-test");
+        const auto r = h.sink.Get(tree);
+        REQUIRE(r);
+        CHECK(r->body.find("svchost.exe") != std::string::npos);
+        CHECK(r->body.find("203.0.113.77") == std::string::npos);
+        CHECK(h.degraded_count("query_failed") == 1.0);
+        CHECK(total(h) == 1.0);
+    }
+}
+
+// #9163 PR 2 (owner ruling A): a service-scoped token shares its minter's username but owns nothing
+// a result poll binds, so the run arm refuses it BEFORE any dispatch, with an operator-visible note
+// and one audited `failure` row of the kind's own verb. The ceiling still decides first.
+TEST_CASE("device live run: a service-scoped session is refused before any dispatch (#9163)",
+          "[device][routes][live][owner_bind][security]") {
+    const std::string run = "/fragments/device/live/run?id=a-1&kind=capture_sources";
+    const std::string refusal = "Service-scoped API tokens cannot run this tool";
+    const auto admit = [](LiveHarness& h) {
+        h.service_scope = "printers";
+        h.routes.set_service_ceiling_fn([](const httplib::Request&, httplib::Response&,
+                                           const auth::Session&, const std::string&,
+                                           const std::string&, live::CeilingWrite) {
+            return ScopedGateOutcome::Admitted;
+        });
+    };
+    const auto verb = std::string(live::resolve_dashboard_kind("capture_sources")->audit_action);
+    SECTION("a service-scoped session the ceiling admits is refused: no dispatch, a note, one audit row") {
+        LiveHarness h;
+        admit(h);
+        const auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(h.dispatched == 0);
+        CHECK(h.recorded.empty());
+        CHECK(r->body.find(refusal) != std::string::npos);
+        CHECK(r->body.find("hx-get") == std::string::npos); // not the polling card
+        CHECK(h.audited == verb + "|failure|a-1");
+        CHECK(h.audit_count == 1);
+        CHECK(h.audited_detail == "service_scoped_refused");
+        CHECK(r->get_header_value("Sec-Audit-Failed").empty());
+    }
+    SECTION("the same on the process_tree card, which would dispatch a second pair") {
+        LiveHarness h;
+        admit(h);
+        const auto r = h.sink.Get("/fragments/device/live/run?id=a-1&kind=process_tree");
+        REQUIRE(r);
+        CHECK(h.dispatched == 0);
+        CHECK(r->body.find(refusal) != std::string::npos);
+    }
+    SECTION("a refusal whose audit row cannot be stored still refuses and flags the response") {
+        LiveHarness h;
+        admit(h);
+        h.audit_ok = false;
+        const auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(h.dispatched == 0);
+        CHECK(r->body.find(refusal) != std::string::npos);
+        CHECK(r->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    SECTION("the refusal also covers a throwing audit writer") {
+        LiveHarness h;
+        admit(h);
+        h.audit_throws = true;
+        std::unique_ptr<httplib::Response> r;
+        REQUIRE_NOTHROW(r = h.sink.Get(run));
+        REQUIRE(r);
+        CHECK(h.dispatched == 0);
+        CHECK(h.audit_count == 1);
+        CHECK(r->body.find(refusal) != std::string::npos);
+    }
+    SECTION("a ceiling that denies the pair keeps its own note, not this refusal") {
+        LiveHarness h;
+        h.service_scope = "printers";
+        h.routes.set_service_ceiling_fn([](const httplib::Request&, httplib::Response&,
+                                           const auth::Session&, const std::string&,
+                                           const std::string&, live::CeilingWrite) {
+            return ScopedGateOutcome::Denied;
+        });
+        const auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(h.dispatched == 0);
+        CHECK(r->body.find("ITServiceOwner") != std::string::npos);
+        CHECK(r->body.find(refusal) == std::string::npos);
+    }
+    SECTION("control: an operator session of the same name dispatches, and no refusal row is written") {
+        LiveHarness h;
+        const auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(h.dispatched == 1);
+        CHECK(r->body.find(refusal) == std::string::npos);
+        CHECK(h.audited == verb + "|dispatched|a-1");
+    }
+}
+
+// #9221: a service-scoped session whose ceiling reaches NO verdict (an unwired function) is refused
+// with no audit row, so it is counted, by surface only, once per refusal.
+TEST_CASE("device live: a ceiling with no verdict is counted once per refusal on the dashboard "
+          "(#9221)",
+          "[device][routes][live][metrics]") {
+    const std::string run = "/fragments/device/live/run?id=a-1&kind=uptime";
+    const std::string poll = "/fragments/device/live/result?command_id=os_info-test"
+                             "&agent_id=a-1&kind=uptime&n=1";
+    const std::string unavailable = "Live device query unavailable on this server.";
+    SECTION("a service-scoped session with no ceiling function: the run and the poll count once each") {
+        LiveHarness h;
+        h.service_scope = "printers";
+        auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(r->body.find(unavailable) != std::string::npos);
+        CHECK(h.dispatched == 0);
+        CHECK(h.no_verdict() == 1.0);
+        r = h.sink.Get(poll);
+        REQUIRE(r);
+        CHECK(r->body.find(unavailable) != std::string::npos);
+        CHECK(h.no_verdict() == 2.0);
+        // Only the dashboard series moved, and no degraded-record counter did.
+        CHECK(h.no_verdict("rest") == 0.0);
+        CHECK(h.no_verdict("mcp") == 0.0);
+        CHECK(h.degraded_count("query_failed") == 0.0);
+    }
+    SECTION("control: a session that is not service-scoped never reaches the ceiling") {
+        LiveHarness h;
+        auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(h.dispatched == 1);
+        r = h.sink.Get(poll);
+        REQUIRE(r);
+        CHECK(r->body.find(unavailable) == std::string::npos);
+        CHECK(h.no_verdict() == 0.0);
+    }
+    SECTION("control: a wired ceiling that admits counts nothing (and the run arm still refuses, #9163)") {
+        LiveHarness h;
+        h.service_scope = "printers";
+        h.routes.set_service_ceiling_fn([](const httplib::Request&, httplib::Response&,
+                                           const auth::Session&, const std::string&,
+                                           const std::string&, live::CeilingWrite) {
+            return ScopedGateOutcome::Admitted;
+        });
+        REQUIRE(h.sink.Get(run));
+        // #9163: a ceiling that admits is still no dispatch for a service-scoped session (the run
+        // arm refuses it: its result could never be read back); it counts nothing either way.
+        CHECK(h.dispatched == 0);
+        REQUIRE(h.sink.Get(poll));
+        CHECK(h.no_verdict() == 0.0);
+    }
+    SECTION("control: a wired ceiling that refuses is a verdict, not a no-verdict") {
+        LiveHarness h;
+        h.service_scope = "printers";
+        h.routes.set_service_ceiling_fn([](const httplib::Request&, httplib::Response&,
+                                           const auth::Session&, const std::string&,
+                                           const std::string&, live::CeilingWrite) {
+            return ScopedGateOutcome::Denied;
+        });
+        auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(r->body.find("ITServiceOwner") != std::string::npos);
+        CHECK(h.dispatched == 0);
+        CHECK(h.no_verdict() == 0.0);
+    }
+    SECTION("no registry wired: the refusal is the same and nothing throws") {
+        LiveHarness h;
+        h.service_scope = "printers";
+        h.routes.set_metrics(nullptr);
+        auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(r->body.find(unavailable) != std::string::npos);
+        CHECK(h.no_verdict() == 0.0);
+    }
+}
+
+// #9221 (G1-6): only a DEGRADED dispatch-record read is counted, by a closed reason. A genuine miss,
+// a mismatch and a legacy record are the fail-closed answer without a signal, since a counter of
+// those would say which command ids exist.
+TEST_CASE("device live result: a degraded dispatch-record read is counted by reason, a miss or a "
+          "mismatch is not (#9221)",
+          "[device][routes][live][metrics]") {
+    const std::string url = "/fragments/device/live/result?command_id=echo-test"
+                            "&agent_id=a-1&kind=capture_sources&n=1";
+    const auto bound = owned_record("echo", "status");
+    const auto seed = [](LiveHarness& h) {
+        h.fake_rows = {{"a-1", 1, "config|process_enabled|true\nconfig|process_rows|7654321", ""}};
+    };
+    const auto all_reasons = {"pool_exhausted", "query_failed", "tracker_unavailable", "other"};
+    // The total across the four reasons, so one stray increment under any label is seen.
+    const auto total = [&](LiveHarness& h) {
+        double t = 0;
+        for (const auto* r : all_reasons) t += h.degraded_count(r);
+        return t;
+    };
+    SECTION("a degraded read that finds nothing counts query_failed once") {
+        LiveHarness h;
+        seed(h);
+        h.record_degraded.insert("echo-test");
+        REQUIRE(h.sink.Get(url));
+        CHECK(h.degraded_count("query_failed") == 1.0);
+        CHECK(total(h) == 1.0);
+        CHECK(h.no_verdict() == 0.0);
+    }
+    SECTION("a degraded read that still hands back the BOUND record counts once") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = bound;
+        h.record_degraded_bound.insert("echo-test");
+        REQUIRE(h.sink.Get(url));
+        CHECK(h.degraded_count("query_failed") == 1.0);
+        CHECK(total(h) == 1.0);
+    }
+    SECTION("each reason lands on its own label, and an unexpected text on other") {
+        for (const std::string reason :
+             {"pool_exhausted", "query_failed", "tracker_unavailable", "other", "disk on fire"}) {
+            LiveHarness h;
+            seed(h);
+            h.degrade_reason = reason;
+            h.record_degraded.insert("echo-test");
+            REQUIRE(h.sink.Get(url));
+            const std::string label =
+                reason == "disk on fire" ? std::string("other") : reason;
+            INFO(reason);
+            CHECK(h.degraded_count(label) == 1.0);
+            CHECK(total(h) == 1.0);
+        }
+    }
+    SECTION("controls: a bound record, a miss, a mismatch and a legacy record count nothing") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = bound;
+        REQUIRE(h.sink.Get(url));
+        h.record_override["echo-test"] = std::nullopt; // a genuine miss
+        REQUIRE(h.sink.Get(url));
+        h.record_override["echo-test"] = owned_record("echo", "sql");
+        REQUIRE(h.sink.Get(url));
+        h.record_override["echo-test"] = owned_record("processes", "status");
+        REQUIRE(h.sink.Get(url));
+        h.record_override["echo-test"] = owned_record("echo", "");
+        REQUIRE(h.sink.Get(url));
+        CHECK(total(h) == 0.0);
+    }
+    SECTION("an unwired record seam is not a degraded read and counts nothing") {
+        LiveHarness h;
+        seed(h);
+        h.routes.set_command_record_fn({});
+        REQUIRE(h.sink.Get(url));
+        CHECK(total(h) == 0.0);
+    }
+    SECTION("a command id with a byte outside letters, digits, _ and - is refused 400 and never reads the record") {
+        // A NUL or invalid UTF-8 byte makes the record read fail inside PostgreSQL, which would count
+        // as a degraded store while the store is healthy; the id is refused before the lookup.
+        for (const std::string bad : {"echo-te.st", "echo-te st", "echo-te;st"}) {
+            LiveHarness h;
+            seed(h);
+            h.record_degraded.insert(bad);
+            const std::string bad_url = "/fragments/device/live/result?command_id=" + bad +
+                                        "&agent_id=a-1&kind=capture_sources&n=1";
+            INFO(bad);
+            const auto r = h.sink.Get(bad_url);
+            REQUIRE(r);
+            CHECK(r->status == 400);
+            CHECK(total(h) == 0.0);
+        }
+        LiveHarness h;
+        seed(h);
+        h.record_degraded.insert("network_diag-te.st");
+        const auto r = h.sink.Get("/fragments/device/live/result?command_id=processes-test"
+                                  "&command_id2=network_diag-te.st&agent_id=a-1&kind=process_tree&n=1");
+        REQUIRE(r);
+        CHECK(r->status == 400); // the secondary id is held to the same shape
+        CHECK(total(h) == 0.0);
+    }
+    SECTION("process_tree: a degraded secondary read counts once, the bound primary counts nothing") {
+        LiveHarness h;
+        h.rows_by_cmd["processes-test"] = {{"a-1", 1, "proc|800|4|svchost.exe|abc|", ""}};
+        h.record_degraded.insert("network_diag-test");
+        REQUIRE(h.sink.Get("/fragments/device/live/result?command_id=processes-test"
+                           "&command_id2=network_diag-test&agent_id=a-1&kind=process_tree&n=1"));
+        CHECK(h.degraded_count("query_failed") == 1.0);
+        CHECK(total(h) == 1.0);
     }
 }
 
@@ -639,29 +1370,72 @@ TEST_CASE("device live result: table kinds parse + render", "[device][routes]") 
     }
 }
 
-TEST_CASE("device live capture_sources: tar status -> read-only source table", "[device][routes]") {
+TEST_CASE("device live capture_sources: echo status -> read-only source table", "[device][routes]") {
     LiveHarness h;
     h.fake_rows = {{"a-1", 1,
-                    "config|process_enabled|true\nconfig|process_live_rows|1234\n"
-                    "config|arp_enabled|false\nconfig|arp_live_rows|0",
+                    "config|process_enabled|true\nconfig|process_rows|1234\n"
+                    "config|arp_enabled|false\nconfig|arp_rows|0",
                     ""}};
-    auto r = h.sink.Get("/fragments/device/live/result?command_id=tar-test"
+    auto r = h.sink.Get("/fragments/device/live/result?command_id=echo-test"
                         "&agent_id=a-1&kind=capture_sources&n=1");
     REQUIRE(r);
-    CHECK(r->body.find("$Process_Live") != std::string::npos);
-    CHECK(r->body.find("1234") != std::string::npos);                  // live-row count
+    CHECK(r->body.find("$Process_Hourly") != std::string::npos);
+    CHECK(r->body.find("1234") != std::string::npos);                  // row count
     CHECK(r->body.find("id=\"ls-cnt-capture_sources\"") != std::string::npos); // OOB "X of N on"
-    CHECK(r->body.find("/tar") != std::string::npos);                  // configure-on-TAR link
+    CHECK(r->body.find("/echo") != std::string::npos);                  // configure-on-Echo link
+}
+
+TEST_CASE("device live capture_sources: row count reads <src>_rows only",
+          "[device][routes]") {
+    const auto count_cell = [](const std::string& status) {
+        LiveHarness h;
+        h.fake_rows = {{"a-1", 1, status, ""}};
+        auto r = h.sink.Get("/fragments/device/live/result?command_id=echo-test"
+                            "&agent_id=a-1&kind=capture_sources&n=1");
+        REQUIRE(r);
+        return r->body;
+    };
+    // Only the new key: fails if the <src>_rows lookup is removed.
+    CHECK(count_cell("config|process_enabled|true\nconfig|process_rows|4321")
+              .find("<td class=\"ls-num\">4321</td>") != std::string::npos);
+    // Only the retired `<src>_live_rows` spelling: not read, so a dash, never the number.
+    const auto retired = count_cell("config|process_enabled|true\nconfig|process_live_rows|8765");
+    CHECK(retired.find("8765") == std::string::npos);
+    CHECK(retired.find("&mdash;") != std::string::npos);
+    CHECK(retired.find("without the roll-up tables") == std::string::npos);
+    // Both present: `<src>_rows` is the count.
+    const auto both = count_cell(
+        "config|process_enabled|true\nconfig|process_live_rows|1\nconfig|process_rows|2");
+    CHECK(both.find("<td class=\"ls-num\">2</td>") != std::string::npos);
+    CHECK(both.find("<td class=\"ls-num\">1</td>") == std::string::npos);
+    CHECK(both.find("without the roll-up tables") == std::string::npos);
+    // Neither: a dash, not a zero.
+    const auto neither = count_cell("config|process_enabled|true");
+    CHECK(neither.find("&mdash;") != std::string::npos);
+    CHECK(neither.find("without the roll-up tables") == std::string::npos);
+}
+
+TEST_CASE("device live capture_sources: registry row renders with the System category",
+          "[device][routes]") {
+    LiveHarness h;
+    h.fake_rows = {{"a-1", 1, "config|registry_enabled|true\nconfig|registry_rows|7", ""}};
+    auto r = h.sink.Get("/fragments/device/live/result?command_id=echo-test"
+                        "&agent_id=a-1&kind=capture_sources&n=1");
+    REQUIRE(r);
+    CHECK(r->body.find("<span class=\"src-on\">registry</span>") != std::string::npos);
+    CHECK(r->body.find("<code>$Registry_Hourly</code></td><td class=\"ls-num\">7</td>"
+                       "<td><span class=\"ls-pill\">System</span>") != std::string::npos);
+    CHECK(r->body.find("1 of 1 on") != std::string::npos);
 }
 
 // Round-3 item 11: the ten new physical-hardware live kinds share ONE generic
-// pipe-row path (live_kinds.hpp LiveKind::columns/.row_prefix -> device_routes.cpp
+// pipe-row path (live_model.hpp LiveKind::columns/.row_prefix -> device_routes.cpp
 // render_live_result's `!lk.columns.empty()` branch -> device_ui.cpp
 // render_device_live_generic) instead of a bespoke render_device_live_KIND
 // function each. hw_disks gets the straightforward well-formed-row case;
 // thermal is the one kind whose row width VARIES (the "no zones" shape omits
 // celsius), so it gets both shapes exercised explicitly, matching the shared
-// renderer's pad-short-rows contract (device_routes.cpp: `f.resize(lk.columns.size())`).
+// renderer's pad-short-rows contract (live_model.cpp parse_generic_rows: `f.resize(lk.columns.size())`).
 TEST_CASE("device live: physical-hardware generic-table kinds dispatch + render",
           "[device][routes]") {
     SECTION("hw_disks dispatches hardware/disks, audited, polls hardware-<id>") {
@@ -727,6 +1501,47 @@ TEST_CASE("device live: physical-hardware generic-table kinds dispatch + render"
         CHECK(structured_pos != std::string::npos);
         CHECK(raw_pos != std::string::npos);
         CHECK(structured_pos < raw_pos); // structured rows render before raw rows
+    }
+    SECTION("hw_processors: an escaped pipe in the CPU model stays in its cell and shifts no "
+            "column (#7040)") {
+        LiveHarness h;
+        h.fake_rows = {{"a-1", 1, "cpu|0|Foo \\| Bar CPU|4|8|2800|-|-", ""}};
+        auto r = h.sink.Get("/fragments/device/live/result?command_id=hardware-test"
+                            "&agent_id=a-1&kind=hw_processors&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("<td>0</td><td>Foo | Bar CPU</td><td>4</td><td>8</td>"
+                           "<td>2800</td>") != std::string::npos);
+    }
+    SECTION("hw_memory: an escaped pipe in the DIMM slot stays in its cell (#7040)") {
+        LiveHarness h;
+        h.fake_rows = {{"a-1", 1, "dimm|Bank\\|0 DIMM|8192|DDR4|3200|-|-|-", ""}};
+        auto r = h.sink.Get("/fragments/device/live/result?command_id=hardware-test"
+                            "&agent_id=a-1&kind=hw_memory&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("<td>Bank|0 DIMM</td><td>8192</td><td>DDR4</td><td>3200</td>") !=
+              std::string::npos);
+    }
+    SECTION("hw_disks keeps the raw split: its rows are not escaped at the source, so a backslash "
+            "before a separator must not swallow it (#7040 carve-out)") {
+        LiveHarness h;
+        h.fake_rows = {{"a-1", 1, "disk|0|Model\\|931|SSD|NVMe", ""}};
+        auto r = h.sink.Get("/fragments/device/live/result?command_id=hardware-test"
+                            "&agent_id=a-1&kind=hw_disks&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("<td>0</td><td>Model\\</td><td>931</td><td>SSD</td><td>NVMe</td>") !=
+              std::string::npos);
+    }
+    SECTION("volumes splits on an unescaped pipe: the disk_actions writer escapes a pipe and folds a "
+            "backslash, so a Windows mount point arrives as `C:/` and a pipe stays in its cell") {
+        LiveHarness h;
+        h.fake_rows = {{"a-1", 1, "volume|C:/|C:/|NTFS|100|-\nvolume|Back\\|up|/mnt/a|disk1|apfs|5|-", ""}};
+        auto r = h.sink.Get("/fragments/device/live/result?command_id=disk_actions-test"
+                            "&agent_id=a-1&kind=volumes&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("<td>C:/</td><td>C:/</td><td>NTFS</td><td>100</td>") !=
+              std::string::npos);
+        CHECK(r->body.find("<td>Back|up</td><td>/mnt/a</td><td>disk1</td><td>apfs</td><td>5</td>") !=
+              std::string::npos);
     }
     SECTION("thermal dispatches power_health/thermal, audited, polls power_health-<id>") {
         LiveHarness h;
@@ -797,7 +1612,8 @@ TEST_CASE("device routes: out-of-scope device is not listed/openable/live-querya
         if (agent_id == "other-team") { res.status = 403; return false; }
         return true;
     };
-    // The API's list_devices() is UNSCOPED (both "mine" and "other-team" resolve);
+    // The API's list_devices()/list_devices_basic() are UNSCOPED (both "mine" and "other-team"
+    // resolve);
     // visible_set_fn_ below is this test's OWN confinement filter, matching a flat
     // get_visible_agents JOIN with no ancestor walk — "ancestor-child" is absent
     // from it even though scoped_perm authorizes it (an ancestor-group role).
@@ -810,8 +1626,9 @@ TEST_CASE("device routes: out-of-scope device is not listed/openable/live-querya
     api->details["ancestor-child"] =
         DeviceDetail{.row = {.agent_id = "ancestor-child", .hostname = "ancestor-child-host"}};
     int dispatched = 0;
-    auto dispatch = [&dispatched](const std::string& plugin, const std::string&,
-                                  const std::vector<std::string>&, const std::string&,
+    auto dispatch = [&dispatched](const yuzu::server::auth::Session&, const std::string& plugin,
+                                  const std::string&, const std::vector<std::string>&,
+                                  const std::string&,
                                   const std::unordered_map<std::string, std::string>&)
         -> yuzu::server::ConfinedDispatchOutcome {
         ++dispatched;
@@ -831,6 +1648,16 @@ TEST_CASE("device routes: out-of-scope device is not listed/openable/live-querya
         CHECK(r->status == 200);
         CHECK(r->body.find("mine-host") != std::string::npos);
         CHECK(r->body.find("other-team") == std::string::npos);
+    }
+    SECTION("the list fragment reads the basic list and never the full one") {
+        // The dashboard row never renders the per-device backend, so it must not pay the
+        // health-store read that list_devices() costs (#2240); a return to the full list
+        // would leave every row-content assertion green.
+        auto r = sink.Get("/fragments/devices/list");
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK(api->basic_list_calls >= 1);
+        CHECK(api->full_list_calls == 0);
     }
     SECTION("out-of-scope device page is 403, not opened") {
         auto r = sink.Get("/fragments/device/page?id=other-team");
@@ -912,6 +1739,44 @@ TEST_CASE("device routes: /fragments/devices/list denies a service-scoped "
     CHECK(audit_log[0] == "device.list.view|denied");
 }
 
+// The "Get live info" run route keeps the refusal its authenticator wrote (a redirect to the login
+// page survives) and answers 401 itself only when the authenticator wrote none.
+TEST_CASE("device routes: live run keeps the authenticator's own refusal and never answers an "
+          "unauthenticated caller with 200",
+          "[device][routes][live]") {
+    auto okPerm = [](const httplib::Request&, httplib::Response&, const std::string&,
+                     const std::string&) { return true; };
+    auto okScoped = [](const httplib::Request&, httplib::Response&, const std::string&,
+                       const std::string&, const std::string&) { return true; };
+    auto noApi = std::make_shared<FakeDeviceApi>();
+    const std::string url = "/fragments/device/live/run?id=a-1&kind=uptime";
+
+    SECTION("an authenticator that redirected to the login page: that 302 survives") {
+        auto redirectAuth = [](const httplib::Request&, httplib::Response& res) {
+            res.set_redirect("/login");
+            return std::optional<auth::Session>(std::nullopt);
+        };
+        yuzu::server::test::TestRouteSink sink;
+        DeviceRoutes routes;
+        routes.register_routes(sink, redirectAuth, okPerm, okScoped, noApi);
+        auto r = sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->status == 302);
+        CHECK(r->get_header_value("Location") == "/login");
+    }
+    SECTION("an authenticator that wrote nothing: a 401, never an empty 200") {
+        auto silentAuth = [](const httplib::Request&, httplib::Response&) {
+            return std::optional<auth::Session>(std::nullopt);
+        };
+        yuzu::server::test::TestRouteSink sink;
+        DeviceRoutes routes;
+        routes.register_routes(sink, silentAuth, okPerm, okScoped, noApi);
+        auto r = sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->status == 401);
+    }
+}
+
 // Round-3 merge: /devices and /device?id= are retired in favour of the Hardware CI
 // list/record (302, not route removal — bookmarks and the API-parity ledger's
 // history stay intact). The DEX/Guardian bare=1 tab-bar-suppression coverage moved
@@ -979,5 +1844,210 @@ TEST_CASE("device routes: /devices + /device redirect to Hardware CI",
         REQUIRE(r);
         CHECK(r->status == 302);
         CHECK(r->get_header_value("Location") == "/hardware/ci");
+    }
+}
+
+// #7811: every per-device fragment takes the device id raw from the URL and hands it to the
+// scoped permission check, whose denial audit carries it, and to `target_id`. An over-long or
+// control-byte id is refused with a 400 before that check, before any audit row and before any
+// dispatch. The scoped gate below refuses every device, so a route that reached it would answer
+// 403: a 400 with `scoped_calls == 0` proves the id check runs first.
+TEST_CASE("device routes: a per-device fragment refuses an unsafe device id before the scoped check, "
+          "any audit row or dispatch",
+          "[device][routes][audit][authz]") {
+    auto okAuth = [](const httplib::Request&, httplib::Response&) {
+        return std::optional<auth::Session>(auth::Session{});
+    };
+    auto okPerm = [](const httplib::Request&, httplib::Response&, const std::string&,
+                     const std::string&) { return true; };
+    int scoped_calls = 0;
+    auto denyScoped = [&scoped_calls](const httplib::Request&, httplib::Response& res,
+                                      const std::string&, const std::string&, const std::string&) {
+        ++scoped_calls;
+        res.status = 403;
+        return false;
+    };
+    std::vector<std::string> audited;
+    auto audit = [&audited](const httplib::Request&, const std::string& action, const std::string&,
+                            const std::string&, const std::string& target_id,
+                            const std::string&) -> bool {
+        audited.push_back(action + "|" + target_id);
+        return true;
+    };
+    int dispatched = 0;
+    auto dispatch = [&dispatched](const yuzu::server::auth::Session&, const std::string& plugin,
+                                  const std::string&, const std::vector<std::string>&,
+                                  const std::string&,
+                                  const std::unordered_map<std::string, std::string>&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = plugin + "-x"};
+    };
+    auto responses = [](const std::string&, const std::string&) {
+        return std::vector<DexAgentResponse>{};
+    };
+    auto api = std::make_shared<FakeDeviceApi>();
+    DeviceRoutes routes;
+    yuzu::server::test::TestRouteSink sink; // after `routes`: its handlers capture `this`
+    routes.register_routes(sink, okAuth, okPerm, denyScoped, api, /*visible_set_fn=*/{},
+                           /*dex_score_fn=*/{}, dispatch, responses, audit);
+
+    struct Route {
+        const char* path;
+        const char* id_param;
+        const char* rest; // the other parameters a real request carries
+    };
+    const std::vector<Route> device_routes = {
+        {"/fragments/device/page", "id", ""},
+        {"/fragments/device/info", "id", ""},
+        {"/fragments/device/live", "id", ""},
+        {"/fragments/device/live/run", "id", "&kind=uptime"},
+        {"/fragments/device/live/result", "agent_id", "&kind=uptime&command_id=uptime-1"},
+    };
+    const std::vector<std::string> bad = {std::string(257, 'a'), "dev%00A", "dev%0D%0AA", "dev%0AA",
+                                          "dev%09A"};
+    for (const auto& route : device_routes) {
+        INFO(route.path);
+        for (const auto& id : bad) {
+            INFO(id.substr(0, 16));
+            auto r = sink.Get(std::string(route.path) + "?" + route.id_param + "=" + id + route.rest);
+            REQUIRE(r);
+            CHECK(r->status == 400);
+            CHECK(r->body.find("Invalid device id.") != std::string::npos);
+        }
+        // The same route does reach the permission check for a safe id, at the 256-byte limit.
+        const int before = scoped_calls;
+        auto safe = sink.Get(std::string(route.path) + "?" + route.id_param + "=" +
+                             std::string(256, 'a') + route.rest);
+        REQUIRE(safe);
+        CHECK(safe->status == 403);
+        CHECK(safe->body.find("Invalid device id.") == std::string::npos);
+        CHECK(scoped_calls == before + 1);
+    }
+    // Only the safe-id controls reached the gate: one per route, none for any refused id.
+    CHECK(scoped_calls == static_cast<int>(device_routes.size()));
+    CHECK(audited.empty());
+    CHECK(dispatched == 0);
+}
+
+// Behaviour-neutrality pin for the live-result render path (the #2146 live_model hoist). Each case
+// feeds one fixed agent output through the REAL /fragments/device/live/result route
+// and pins a 64-bit FNV-1a hash of the full response body (rendered card + OOB
+// count/KPI spans). The hashes were recorded against the code BEFORE the kind table
+// and parsers were hoisted into live_model.{hpp,cpp}; they must not move when a
+// parser is touched without intent. The inputs include malformed, oversized-pid,
+// HTML-special and short-row lines so the defensive branches are covered too.
+namespace {
+
+std::uint64_t fnv1a64(const std::string& s) {
+    std::uint64_t h = 1469598103934665603ULL;
+    for (const unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+struct LiveGoldenCase {
+    const char* name;
+    const char* kind;
+    const char* plugin;  // the poll command_id prefix the route requires
+    const char* output;
+    const char* output2; // process_tree's joined connections, else ""
+    const char* os;      // device record OS ("" = lookup unavailable)
+    std::uint64_t hash;
+};
+
+} // namespace
+
+TEST_CASE("device live result: every kind renders byte-identically (golden hashes)",
+          "[device][routes][live][golden]") {
+    // clang-format off
+    static const LiveGoldenCase kCases[] = {
+        {"uptime", "uptime", "os_info",
+         "uptime_display|3 days, 2 hours <b>\nuptime_seconds|266400\nnoise\n", "", "", 17714377614741603122ULL},
+        {"uptime_empty", "uptime", "os_info", "", "", "", 13908522961337362132ULL},
+        {"processes", "processes", "processes",
+         "proc|4|System||\nproc|800|svchost.exe|abc123|C:\\Windows\\svchost.exe\r\n"
+         "proc|xx|bad<script>\nproc|5\nproc|7|a|b|c|d|e\nnot-a-proc\n", "", "", 9272368529522833123ULL},
+        {"process_tree", "process_tree", "processes",
+         "proc|4|0|System||\nproc|800|4|svchost.exe|abc123|C:\\svchost.exe\n"
+         "proc|4294967296|4|huge|x|y\nproc|900|notnum|orph<an>|\nproc|1|2\nproc|zz|0|bad|\n",
+         "conn|tcp|10.0.0.5|52000|140.82.112.4|443|800\nconn|tcp|1|2|3|4|4294967296\n"
+         "conn|tcp|1|2|3\n", "", 5608399316293021798ULL},
+        {"process_tree_no_conns", "process_tree", "processes",
+         "proc|4|0|System||\nproc|800|4|svchost.exe|abc|\n", "", "", 17484148619117437842ULL},
+        {"services_windows", "services", "services",
+         "svc|Spooler|Print Spooler|Running|Automatic\nsvc|wuauserv|123|Stopped|Manual\n"
+         "svc|short\nsvc|a|b|c|d|e\nother|x\n", "", "windows", 11273355650890507249ULL},
+        {"services_macos5", "services", "services",
+         "svc|com.apple.a|1234|running|auto\nsvc|com.apple.b|-|stopped|manual\n", "", "darwin", 35018312916660046ULL},
+        {"services_unknown_os", "services", "services",
+         "svc|com.apple.mdworker|1234|running\nsvc|sshd|running|OpenSSH <daemon>\n"
+         "svc|x|-|stopped\nsvc|Win|Display Name|Running|Auto\n", "", "", 4002544976314623930ULL},
+        {"users", "users", "users",
+         "user|alice|host1|interactive|tty1\nuser|bob\nuser\nuser|c<d>|h|t|s|extra\n", "", "", 16842101205548047952ULL},
+        {"netconfig", "netconfig", "network_config",
+         "ip|eth0|10.0.0.5|24|10.0.0.1\nip|eth1|10.0.1.5|abc|-\nip|lo|127.0.0.1|8|0.0.0.0\n"
+         "ip|short\n", "", "", 2495346885234050625ULL},
+        {"arp", "arp", "network_config",
+         "arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|dynamic\narp|eth0|10.0.0.2|-|static\narp|a|b\n",
+         "", "", 10404120183992007253ULL},
+        {"dns_cache", "dns_cache", "network_config",
+         "cache_entry|example.com|A|1.2.3.4\ncache_entry|not_available|x\ncache_entry|only\n",
+         "", "", 14179553637856115045ULL},
+        {"listening", "listening", "network_diag",
+         "listen|tcp|0.0.0.0|22|100\nlisten|tcp|::|443\nlisten|tcp|1|nan|zz\nlisten|tcp\n", "", "", 9997056980947231045ULL},
+        {"connections", "connections", "network_diag",
+         "conn|tcp|10.0.0.5|52000|140.82.112.4|443|800\nconn|tcp|1|2|3\nconn|tcp|a|b|c|d\n",
+         "", "", 13132329531586418674ULL},
+        {"capture_sources", "capture_sources", "echo",
+         "config|process_enabled|true\nconfig|process_rows|42\nconfig|tcp_enabled|false\n"
+         "config|dns_enabled|true\nconfig|dns_rows|notnum\nconfig|bogus_enabled|true\n"
+         "config|registry_enabled|true\nconfig|registry_rows|7\n", "", "", 7383387908523866823ULL},
+        {"disk", "disk", "disk_space",
+         "disk|C:\\|1000|400|60\ndisk|D:\\|0|0|150\ndisk|E:\\|500|100|-5\ndisk|F:\\|x|y|z\n"
+         "disk|short\n", "", "", 11830862051687948488ULL},
+        {"disk_no_measured", "disk", "disk_space", "disk|C:\\|0|0|50\n", "", "", 8722607696415057087ULL},
+        {"hw_disks", "hw_disks", "hardware",
+         "disk|0|Samsung 970 EVO|931|SSD|NVMe\ndisk|1|short\nwarning|something <odd>\n", "", "", 15735852678560545135ULL},
+        {"hw_memory", "hw_memory", "hardware", "dimm|0|8192|DDR4|3200\n", "", "", 2632541226714463539ULL},
+        {"hw_processors", "hw_processors", "hardware", "cpu|0|Intel i7|8|16|3600\n", "", "", 17790793213014768953ULL},
+        {"hw_drivers", "hw_drivers", "hardware",
+         "driver|0|nvlddmkm|31.0|2024-01-01|NVIDIA|DISPLAY\n", "", "", 8425620710457206543ULL},
+        {"battery", "battery", "power_health",
+         "battery|true|charging|88|45|312|91\n", "", "", 9551677740290655581ULL},
+        {"thermal", "thermal", "power_health",
+         "thermal|ok|zone0|45.5\nthermal|no_zones\n", "", "", 12547511890097125445ULL},
+        {"smart", "smart", "disk_actions",
+         "smart|/dev/sda|Model X|sata|ssd|PASSED|3|97|ok\n", "", "", 8890680075107580598ULL},
+        // The volume row is written as disk_actions writes it (safe_output_field folds a backslash to
+        // `/`); the hash was re-pinned when the kind started splitting on an unescaped pipe.
+        {"volumes", "volumes", "disk_actions",
+         "volume|C:|C:/|//?/Vol|NTFS|1000000|\n", "", "", 7305030705989273850ULL},
+        {"adapters", "adapters", "network_config",
+         "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up\n", "", "", 4018180594806629998ULL},
+        {"wifi", "wifi", "wifi", "connected|Home<Net>|80|WPA2|aa:bb|6\n", "", "", 11256949046592304492ULL},
+        {"generic_empty", "hw_memory", "hardware", "", "", "", 8433749018518019790ULL},
+    };
+    // clang-format on
+    for (const auto& c : kCases) {
+        DYNAMIC_SECTION(c.name) {
+            LiveHarness h;
+            h.device_os = c.os;
+            const std::string cmd = std::string(c.plugin) + "-test";
+            h.rows_by_cmd[cmd] = {{"a-1", 1, c.output, ""}};
+            std::string url = "/fragments/device/live/result?command_id=" + cmd +
+                              "&agent_id=a-1&kind=" + c.kind + "&n=1";
+            if (std::string(c.kind) == "process_tree") {
+                h.rows_by_cmd["network_diag-test"] = {{"a-1", 1, c.output2, ""}};
+                url += "&command_id2=network_diag-test";
+            }
+            auto r = h.sink.Get(url);
+            REQUIRE(r);
+            CHECK(r->status == 200);
+            CAPTURE(r->body);
+            CHECK(fnv1a64(r->body) == c.hash);
+        }
     }
 }

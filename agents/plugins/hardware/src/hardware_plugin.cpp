@@ -8,7 +8,13 @@
  *   "processors"   — Lists installed CPUs with model, cores, threads, clock.
  *   "memory"       — Lists installed memory modules.
  *   "disks"        — Lists physical disk drives.
+ *   "drivers_inventory" — Stable-ordered driver rows with signer/signed/INF/hardware id
+ *                    (Windows + Linux; one unsupported status row on macOS).
  *   "system"       — Serial number + system UUID (CMDB correlation key).
+ *   "chassis", "baseboard", "swap", "machine_id" — the hardware-estate actions. Windows reads
+ *                    them (hardware_estate_win.cpp) and Linux reads them (hardware_estate_linux.cpp);
+ *                    macOS reads `swap` and answers the other three `unsupported`, naming the
+ *                    absent source (hardware_macos_estate.hpp).
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value   (for scalar actions)
@@ -17,7 +23,20 @@
 
 #include <yuzu/plugin.hpp>
 
+#include "hardware_estate_emit.hpp"    // report_wmi_failure (typed status for a failed WMI query)
+#include "hardware_estate_legs.hpp"    // chassis/baseboard/swap/machine_id Kind
+#include "hardware_estate_parsers.hpp"  // pure field hygiene shared by every OS leg
+#include "hardware_estate_win.hpp"      // run_windows (Windows builds only)
+#include "hardware_estate_linux.hpp"    // run_linux, read_system_dmi_table (Linux builds only)
+#include "hardware_wmi_rows.hpp"        // shared WMI row accessors (Windows builds only)
+#include "hardware_drivers_inventory.hpp" // drivers_inventory: pure compose + Linux read shell
+
+#include <planned_leg.hpp> // shared planned-leg reporter (agents/shared)
+
+#include <algorithm>
 #include <cstdint>
+#include <exception>
+#include <expected>
 #include <format>
 #include <map>
 #include <optional>
@@ -35,6 +54,7 @@
 
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess/probe_tool_path (Wave 3, ADR-3002)
 
+#include "hardware_linux_estate.hpp" // dimm_rows_from_table, socket_designations
 #include "hardware_linux_parsers.hpp"
 #endif
 
@@ -50,8 +70,11 @@
 #include <yuzu/agent/scoped_ioobject.hpp>
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess (Wave 3, ADR-3002)
 
+#include <subprocess_degradation.hpp> // shared run-failure cause (agents/shared)
+
 #include "hardware_disks_macos.hpp"
 #include "hardware_macos_bios.hpp"
+#include "hardware_macos_estate.hpp"
 #endif
 
 #ifdef _WIN32
@@ -62,10 +85,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winioctl.h> // STORAGE_BUS_TYPE, for the bus-token static_asserts below
 #include <wmi_bounded.hpp> // shared bounded WMI query helper (#3404 -- kills the old unbounded Next() enumerator wait; pulls in comdef.h/wbemidl.h)
 #pragma comment(lib, "wbemuuid.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+
+#include "hardware_disks_win.hpp" // the disks rows and the written answer
 #endif
 
 namespace {
@@ -135,6 +161,50 @@ std::string io_registry_cf_string(io_object_t entry, CFStringRef key) {
         return {};
     return std::string(buf.c_str());
 }
+
+/// `processors` / `memory`: their rows carry no status row, so a degraded read is declared through
+/// the typed status, before the rows. A clean read declares nothing.
+int emit_rows_with_status(yuzu::CommandContext& ctx, std::string_view action,
+                          const yuzu::hardware::estate::Report& r) {
+    namespace estate = yuzu::hardware::estate;
+    if (r.outcome != estate::Outcome::ok) {
+        const auto code = estate::result_code_for(r.outcome);
+        ctx.set_result_status(code.status, code.completeness, r.token);
+        if (r.token != estate::kMacosPerDimmAbsent) // every Mac's clean `memory` read
+            spdlog::warn("hardware: {} degraded read ({})", action, r.token);
+    }
+    for (const auto& row : r.rows)
+        ctx.write_output(row);
+    return 0;
+}
+
+constexpr std::chrono::seconds kSpMemoryDeadline{20};
+
+yuzu::hardware::estate::Report build_macos(yuzu::hardware::estate::Kind kind) {
+    namespace estate = yuzu::hardware::estate;
+    if (kind != estate::Kind::swap)
+        return estate::absent_report(kind);
+    std::optional<estate::SwapUsage> usage;
+    if (const auto x = sysctl_value<xsw_usage>("vm.swapusage"))
+        usage = estate::SwapUsage{x->xsu_total, x->xsu_used};
+    return estate::swap_report_macos(usage, sysctl_string("vm.swapfileprefix"));
+}
+
+/// chassis / baseboard / swap / machine_id. Same catch shape as run_windows.
+int run_macos(yuzu::CommandContext& ctx, yuzu::hardware::estate::Kind kind) noexcept {
+    namespace estate = yuzu::hardware::estate;
+    try {
+        return estate::emit_report(ctx, estate::kind_name(kind), build_macos(kind));
+    } catch (...) {
+        try {
+            return estate::emit_report(
+                ctx, estate::kind_name(kind),
+                estate::Report::failure(estate::Outcome::constrained, "macos:internal_error"));
+        } catch (...) {
+            return 1;
+        }
+    }
+}
 #endif
 
 // ── Windows: WMI helper class ─────────────────────────────────────────────
@@ -147,32 +217,12 @@ std::string io_registry_cf_string(io_object_t entry, CFStringRef key) {
 // the whole enumeration, and the row count (BoundedQueryOptions defaults).
 namespace wmi = yuzu::shared::wmi;
 
-std::string wmi_row_string(const wmi::WmiRow& row, const char* key) {
-    const auto it = row.find(key);
-    return it == row.end() ? std::string{} : it->second;
-}
-
-uint32_t wmi_row_uint32(const wmi::WmiRow& row, const char* key) {
-    const auto s = wmi_row_string(row, key);
-    if (s.empty())
-        return 0;
-    try {
-        return static_cast<uint32_t>(std::stoul(s));
-    } catch (...) {
-        return 0;
-    }
-}
-
-uint64_t wmi_row_uint64(const wmi::WmiRow& row, const char* key) {
-    const auto s = wmi_row_string(row, key);
-    if (s.empty())
-        return 0;
-    try {
-        return std::stoull(s);
-    } catch (...) {
-        return 0;
-    }
-}
+using yuzu::hardware::estate::report_wmi_failure;
+using yuzu::hardware::estate::WmiFailure;
+using yuzu::hardware::wmi_rows::wmi_row_has;
+using yuzu::hardware::wmi_rows::wmi_row_string;
+using yuzu::hardware::wmi_rows::wmi_row_uint32;
+using yuzu::hardware::wmi_rows::wmi_row_uint64;
 
 // Run a bounded WQL query against ROOT\CIMV2 and invoke fn(row) once per
 // result row. A connect/query/enumerate failure -- or a genuinely empty
@@ -181,10 +231,11 @@ uint64_t wmi_row_uint64(const wmi::WmiRow& row, const char* key) {
 // not-found case, e.g. an empty accumulator string or a zero row count).
 //
 // #3404 sentinel-row decision: several callers below (do_bios,
-// do_processors, do_memory, do_disks) now track a `found`/`idx` flag across
-// this call and emit an explicit "unknown"-valued row when it stays
-// false/zero -- covering BOTH the connect/query failure case AND a
-// genuinely empty (connected, zero-row) result. The pre-migration WmiQuery
+// do_processors, do_memory) now track a `found`/`idx` flag across this call
+// and emit an explicit "unknown"-valued row when it stays false/zero (the
+// disks read does the same from an empty row list, in emit_disks) --
+// covering BOTH the connect/query failure case AND a genuinely empty
+// (connected, zero-row) result. The pre-migration WmiQuery
 // class only emitted that sentinel on a connect/query failure (`!wmi.valid()`);
 // a connected-but-empty query silently emitted no row at all, because the
 // per-row callback -- the only place those actions wrote output -- simply
@@ -206,9 +257,13 @@ uint64_t wmi_row_uint64(const wmi::WmiRow& row, const char* key) {
 // do_disks/do_system) still discards it exactly as before; only do_drivers
 // below reads it, because it is the one action whose result set can
 // realistically exceed the row cap on a host with many installed drivers.
-template <typename Fn> bool wmi_query(const wchar_t* wql, Fn&& fn) {
+template <typename Fn> bool wmi_query(const wchar_t* wql, Fn&& fn, WmiFailure* failure_out = nullptr) {
     auto result = wmi::run_bounded_wmi_query(L"ROOT\\CIMV2", wql);
     if (result.error) {
+        if (failure_out) {
+            failure_out->error = *result.error;
+            failure_out->rows_before_error = result.rows_before_error;
+        }
         // gate-6 sre remediation: a connect/query/deadline failure was
         // previously indistinguishable from a genuinely-absent WMI class --
         // every caller emits the same "unknown" sentinel either way, with no
@@ -217,8 +272,10 @@ template <typename Fn> bool wmi_query(const wchar_t* wql, Fn&& fn) {
         // an ordinary "no such provider" outcome. wmi_plugin.cpp's own
         // actions surface result.error directly in their output; this
         // helper is a fire-and-forget accumulator instead (its callers embed
-        // an "unknown" row, not an error token), so a log line is the only
-        // place this can be observed.
+        // an "unknown" row, not an error token), so a log line is the place
+        // this is observed -- EXCEPT do_processors / do_memory (a WmiFailure
+        // out-parameter) and read_wmi_disks (returns it; emit_disks declares
+        // the first query's status).
         spdlog::warn("hardware: WMI query failed: {}", *result.error);
         return false;
     }
@@ -355,13 +412,13 @@ int do_bios(yuzu::CommandContext& ctx) {
 
 int do_system(yuzu::CommandContext& ctx) {
 #ifdef __linux__
-    // /sys/class/dmi/id/product_serial and product_uuid are 0400 (root-owned). The
-    // Linux agent runs as the UNPRIVILEGED `yuzu` account, not root — the default
-    // install grants the binary cap_dac_read_search+eip (scripts/install-agent-user.sh),
-    // which this in-process ifstream inherits in its effective set, so the read
-    // succeeds. (A spawned child — e.g. dmidecode — would NOT inherit the effective
-    // cap, so reading the file in-process is deliberate.) With --no-setcap, missing
-    // libcap, or a dev/manual launch the read fails and both yield "unknown".
+    // /sys/class/dmi/id/product_serial and product_uuid are 0400 (root-owned) and the agent
+    // runs unprivileged. The packaged unit grants CAP_DAC_READ_SEARCH as an ambient
+    // capability (the dev/UAT launcher uses setpriv --ambient-caps instead; no file capability, WP13/F21); this in-process
+    // ifstream reads with the effective set. The agent clears its inheritable and ambient
+    // sets at start, so an exec'd child such as dmidecode does NOT get it, which is why the
+    // read stays in-process. Without the capability (opt-out, dev/manual launch) both
+    // fields read "unknown".
     auto serial = read_dmi_file("/sys/class/dmi/id/product_serial");
     auto uuid = read_dmi_file("/sys/class/dmi/id/product_uuid");
     ctx.write_output(std::format("serial|{}", serial.empty() ? "unknown" : serial));
@@ -405,97 +462,95 @@ int do_system(yuzu::CommandContext& ctx) {
 
 // ── processors action ─────────────────────────────────────────────────────
 
-int do_processors(yuzu::CommandContext& ctx) {
+int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
 #ifdef __linux__
-    std::ifstream cpuinfo("/proc/cpuinfo");
-    if (!cpuinfo) {
-        ctx.write_output("cpu|0|unknown|0|0|0");
-        return 0;
-    }
-    // Collect unique physical CPUs
-    struct CpuInfo {
-        std::string model;
-        int cores = 0;
-        int threads = 0;
-        double mhz = 0.0;
+    // The pure parser groups /proc/cpuinfo by physical id and reads the nominal clock (never the live
+    // "cpu MHz" sample: #6863); the two cpufreq attributes it may use come through read_file_fn.
+    const auto read_file_fn = [](const std::string& path) -> std::string {
+        std::ifstream f(path, std::ios::binary);
+        return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>())
+                 : std::string{};
     };
-    std::map<int, CpuInfo> cpus; // keyed by physical id
-    int current_phys_id = 0;
-    std::string line;
-    while (std::getline(cpuinfo, line)) {
-        if (line.starts_with("physical id")) {
-            auto pos = line.find(':');
-            if (pos != std::string::npos)
-                current_phys_id = std::stoi(line.substr(pos + 1));
-        } else if (line.starts_with("model name")) {
-            auto pos = line.find(':');
-            if (pos != std::string::npos) {
-                auto val = line.substr(pos + 2);
-                cpus[current_phys_id].model = val;
-            }
-        } else if (line.starts_with("cpu cores")) {
-            auto pos = line.find(':');
-            if (pos != std::string::npos)
-                cpus[current_phys_id].cores = std::stoi(line.substr(pos + 1));
-        } else if (line.starts_with("siblings")) {
-            auto pos = line.find(':');
-            if (pos != std::string::npos)
-                cpus[current_phys_id].threads = std::stoi(line.substr(pos + 1));
-        } else if (line.starts_with("cpu MHz")) {
-            auto pos = line.find(':');
-            if (pos != std::string::npos)
-                cpus[current_phys_id].mhz = std::stod(line.substr(pos + 1));
-        }
-    }
-    if (cpus.empty()) {
-        ctx.write_output("cpu|0|unknown|0|0|0");
+    const std::string cpuinfo_text = read_file_fn("/proc/cpuinfo");
+    // The socket designation comes from the SMBIOS type 4 structures, paired by ordinal with the
+    // packages; socket_designations answers {} (every socket "-") when the two lists do not agree.
+    std::vector<std::string> sockets;
+    if (const auto table = yuzu::hardware::linuxestate::read_system_dmi_table(data_dir))
+        sockets = yuzu::hardware::linuxestate::socket_designations(
+            table->table, yuzu::hardware::linuxutil::parse_cpuinfo(cpuinfo_text).size());
+    const auto rows = yuzu::hardware::linuxutil::build_cpu_rows(cpuinfo_text, read_file_fn, sockets);
+    if (rows.empty()) {
+        ctx.write_output("cpu|0|unknown|0|0|0|-|-");
     } else {
-        for (auto& [id, c] : cpus) {
-            ctx.write_output(
-                std::format("cpu|{}|{}|{}|{}|{:.0f}", id, c.model, c.cores, c.threads, c.mhz));
-        }
+        for (const auto& row : rows)
+            ctx.write_output(row);
     }
 
 #elif defined(__APPLE__)
     auto brand = sysctl_string("machdep.cpu.brand_string");
-    auto cores = sysctl_value<int32_t>("hw.physicalcpu").value_or(0);
-    auto threads = sysctl_value<int32_t>("hw.logicalcpu").value_or(0);
+    const auto packages = sysctl_value<int32_t>("hw.packages");
+    const auto cores = sysctl_value<int32_t>("hw.physicalcpu");
+    const auto threads = sysctl_value<int32_t>("hw.logicalcpu");
     // hw.cpufrequency is absent on Apple Silicon (sysctlbyname fails ==
     // ENOENT), same as the prior `sysctl -n` invocation printing nothing --
     // mhz stays 0.0 in that case, matching the pre-Wave-3 fallback exactly.
     auto freq = sysctl_value<uint64_t>("hw.cpufrequency");
     double mhz = freq ? static_cast<double>(*freq) / 1e6 : 0.0;
-    ctx.write_output(
-        std::format("cpu|0|{}|{}|{}|{:.0f}", brand.empty() ? "unknown" : brand, cores, threads, mhz));
+    return emit_rows_with_status(
+        ctx, "processors",
+        yuzu::hardware::estate::cpu_report_macos(brand, packages, cores, threads, mhz));
 
 #elif defined(_WIN32)
     int idx = 0;
-    wmi_query(L"SELECT Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed FROM "
-              L"Win32_Processor",
+    WmiFailure wmi_failure;
+    wmi_query(L"SELECT Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, "
+              L"SocketDesignation, ProcessorId, Architecture, Stepping FROM Win32_Processor",
               [&](const wmi::WmiRow& row) {
                   auto name = wmi_row_string(row, "Name");
                   auto cores = wmi_row_uint32(row, "NumberOfCores");
                   auto threads = wmi_row_uint32(row, "NumberOfLogicalProcessors");
                   auto mhz = wmi_row_uint32(row, "MaxClockSpeed");
-                  ctx.write_output(
-                      std::format("cpu|{}|{}|{}|{}|{}", idx++, name, cores, threads, mhz));
-              });
+                  // Appended columns come from the class this row already comes from, so there
+                  // is no cross-source join. MaxClockSpeed (the nominal clock) is stable between
+                  // cycles; a live reading would flap the daily hash.
+                  const auto socket = yuzu::hardware::estate::socket_designation_field(
+                      wmi_row_string(row, "SocketDesignation"));
+                  // An absent Architecture must stay absent: 0 is a real value (x86).
+                  // A present-but-unparsable value is also "unknown", not 0: wmi_row_uint32 maps a
+                  // parse failure to 0, which would read as x86.
+                  std::optional<std::uint32_t> arch;
+                  const std::string arch_s = wmi_row_string(row, "Architecture");
+                  if (!arch_s.empty() && arch_s.size() <= 4 &&
+                      std::all_of(arch_s.begin(), arch_s.end(),
+                                  [](char c) { return c >= '0' && c <= '9'; }))
+                      arch = wmi_row_uint32(row, "Architecture");
+                  const auto stepping = yuzu::hardware::estate::stepping_field(
+                      wmi_row_string(row, "ProcessorId"), arch, wmi_row_string(row, "Stepping"));
+                  ctx.write_output(yuzu::hardware::estate::format_cpu_row(
+                      idx++, name, cores, threads, mhz, socket, stepping));
+              },
+              &wmi_failure);
     // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query()'s
     // doc comment above.
-    if (idx == 0)
-        ctx.write_output("cpu|0|unknown|0|0|0");
+    if (idx == 0) {
+        ctx.write_output("cpu|0|unknown|0|0|0|-|-");
+        report_wmi_failure(ctx, "processors", wmi_failure);
+    }
 
 #else
-    ctx.write_output("cpu|0|unknown|0|0|0");
+    ctx.write_output("cpu|0|unknown|0|0|0|-|-");
 #endif
     return 0;
 }
 
 // ── memory action ─────────────────────────────────────────────────────────
 
-int do_memory(yuzu::CommandContext& ctx) {
+int do_memory(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
 #ifdef __linux__
-    // Try dmidecode first (needs root), fall back to /proc/meminfo.
+    // Ladder: the SMBIOS type 17 structures read in-process (the live table, else the start-up
+    // snapshot); then dmidecode (needs root); then the /proc/meminfo total. The table rung is all or
+    // nothing: this action carries no status row, so a partial DIMM list would read as a smaller RAM
+    // total, and an incomplete table falls through to the next rung.
     // hardware/do_memory#1 — dmidecode runs unprivileged here: it typically
     // fails EPERM/empty (docs/agent-spawn-sink-manifest.md), and the
     // existing EPERM->empty->/proc/meminfo fallback is preserved exactly
@@ -505,7 +560,10 @@ int do_memory(yuzu::CommandContext& ctx) {
     auto dmidecode_path =
         yuzu::agent::probe_tool_path({"/usr/sbin/dmidecode", "/sbin/dmidecode"});
     std::vector<std::string> dimm_rows;
-    if (!dmidecode_path.empty()) {
+    if (const auto table = yuzu::hardware::linuxestate::read_system_dmi_table(data_dir))
+        if (auto rows = yuzu::hardware::linuxestate::dimm_rows_from_table(table->table))
+            dimm_rows = std::move(*rows);
+    if (dimm_rows.empty() && !dmidecode_path.empty()) {
         auto res = yuzu::agent::run_bounded_subprocess(
             {dmidecode_path, "-t", "memory"},
             yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(10)});
@@ -534,7 +592,7 @@ int do_memory(yuzu::CommandContext& ctx) {
                 auto pos = line.find_first_of("0123456789");
                 if (pos != std::string::npos) {
                     auto kb = std::stoull(line.substr(pos));
-                    ctx.write_output(std::format("dimm|total|{}|unknown|0", kb / 1024));
+                    ctx.write_output(std::format("dimm|total|{}|unknown|0|-|-|-", kb / 1024));
                 }
                 break;
             }
@@ -542,55 +600,101 @@ int do_memory(yuzu::CommandContext& ctx) {
     }
 
 #elif defined(__APPLE__)
-    auto mem = sysctl_value<uint64_t>("hw.memsize");
-    if (mem) {
-        ctx.write_output(std::format("dimm|total|{}|unknown|0", *mem / (1024 * 1024)));
-    } else {
-        ctx.write_output("dimm|total|unknown|unknown|0");
-    }
+    const auto mem = sysctl_value<uint64_t>("hw.memsize");
+    // hardware/do_memory#2 — read-only, no operator input; rung 2 (no public memory-type API on
+    // macOS) via the bounded runner (docs/agent-spawn-sink-manifest.md).
+    const auto res = yuzu::agent::run_bounded_subprocess(
+        {"/usr/sbin/system_profiler", "SPMemoryDataType", "-json"},
+        yuzu::agent::SubprocessOptions{.deadline = kSpMemoryDeadline});
+    using yuzu::agent::TerminationReason;
+    const auto why = res.termination_reason;
+    const auto cause = yuzu::shared::subprocess_failure_cause(
+        why == TerminationReason::spawn_error,
+        why == TerminationReason::deadline || why == TerminationReason::cancelled,
+        why == TerminationReason::exited, res.exit_code, res.output_truncated);
+    return emit_rows_with_status(ctx, "memory",
+                                 yuzu::hardware::estate::memory_report_macos(mem, cause, res.output));
 
 #elif defined(_WIN32)
     bool found = false;
-    wmi_query(L"SELECT DeviceLocator, Capacity, MemoryType, SMBIOSMemoryType, Speed FROM "
-              L"Win32_PhysicalMemory",
+    WmiFailure wmi_failure;
+    wmi_query(L"SELECT DeviceLocator, Capacity, MemoryType, SMBIOSMemoryType, Speed, "
+              L"Manufacturer, PartNumber, SerialNumber FROM Win32_PhysicalMemory",
               [&](const wmi::WmiRow& row) {
                   found = true;
                   auto slot = wmi_row_string(row, "DeviceLocator");
                   auto capacity = wmi_row_uint64(row, "Capacity");
                   auto speed = wmi_row_uint32(row, "Speed");
                   auto smbios_type = wmi_row_uint32(row, "SMBIOSMemoryType");
-                  // SMBIOSMemoryType: 26=DDR4, 34=DDR5, 24=DDR3, 20=DDR2
-                  const char* type_str = "unknown";
-                  switch (smbios_type) {
-                  case 20:
-                      type_str = "DDR2";
-                      break;
-                  case 24:
-                      type_str = "DDR3";
-                      break;
-                  case 26:
-                      type_str = "DDR4";
-                      break;
-                  case 34:
-                      type_str = "DDR5";
-                      break;
-                  }
+                  const auto type_str = yuzu::hardware::estate::dimm_type_name(smbios_type);
                   auto size_mb = capacity / (1024 * 1024);
-                  ctx.write_output(
-                      std::format("dimm|{}|{}|{}|{}", slot, size_mb, type_str, speed));
-              });
+                  // The module's own identity strings; OEM filler and empty -> "-". The pure
+                  // formatter escapes `slot` (WMI text) like the appended identity columns.
+                  ctx.write_output(yuzu::hardware::estate::format_dimm_row(
+                      slot, size_mb, type_str, speed,
+                      yuzu::hardware::estate::dimm_identity_field(wmi_row_string(row, "Manufacturer")),
+                      yuzu::hardware::estate::dimm_identity_field(wmi_row_string(row, "PartNumber")),
+                      yuzu::hardware::estate::dimm_identity_field(wmi_row_string(row, "SerialNumber"))));
+              },
+              &wmi_failure);
     // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query()'s
     // doc comment above.
-    if (!found)
-        ctx.write_output("dimm|unknown|0|unknown|0");
+    if (!found) {
+        ctx.write_output("dimm|unknown|0|unknown|0|-|-|-");
+        report_wmi_failure(ctx, "memory", wmi_failure);
+    }
 
 #else
-    ctx.write_output("dimm|unknown|0|unknown|0");
+    ctx.write_output("dimm|unknown|0|unknown|0|-|-|-");
 #endif
     return 0;
 }
 
 // ── disks action ──────────────────────────────────────────────────────────
+
+#ifdef _WIN32
+namespace windisk = yuzu::hardware::windisk;
+
+// hardware_disks_win.hpp maps plain integers so every host can test it; these pin them to the SDK.
+static_assert(windisk::bus_token(BusTypeScsi) == "scsi");
+static_assert(windisk::bus_token(BusTypeAta) == "sata");
+static_assert(windisk::bus_token(BusTypeUsb) == "usb");
+static_assert(windisk::bus_token(BusTypeRAID) == "raid");
+static_assert(windisk::bus_token(BusTypeiScsi) == "iscsi");
+static_assert(windisk::bus_token(BusTypeSas) == "sas");
+static_assert(windisk::bus_token(BusTypeSata) == "sata");
+static_assert(windisk::bus_token(BusTypeSd) == "sd");
+static_assert(windisk::bus_token(BusTypeMmc) == "mmc");
+static_assert(windisk::bus_token(BusTypeVirtual) == "virtual");
+static_assert(windisk::bus_token(BusTypeFileBackedVirtual) == "virtual");
+static_assert(windisk::bus_token(BusTypeSpaces) == "spaces");
+static_assert(windisk::bus_token(BusTypeNvme) == "nvme");
+static_assert(yuzu::agent::win::kMaxPhysicalDrives == 64,
+              "agents/plugins/hardware/README.md and content/definitions/hardware.yaml state this "
+              "limit; change them with it");
+
+// The Win32_DiskDrive rows `wql` selects (a property it leaves out reads empty), or what the failed
+// query left behind.
+std::expected<std::vector<windisk::WmiDisk>, WmiFailure> read_wmi_disks(const wchar_t* wql) {
+    std::vector<windisk::WmiDisk> disks;
+    WmiFailure failure;
+    wmi_query(
+        wql,
+        [&](const wmi::WmiRow& row) {
+            disks.push_back({wmi_row_has(row, "Index")
+                                 ? std::optional{wmi_row_uint32(row, "Index")}
+                                 : std::nullopt,
+                             wmi_row_string(row, "Model"),
+                             wmi_row_uint64(row, "Size") / (1024ULL * 1024 * 1024),
+                             wmi_row_string(row, "MediaType"),
+                             wmi_row_string(row, "PNPDeviceID")});
+        },
+        &failure);
+    if (!failure.error.empty())
+        return std::unexpected(std::move(failure));
+    return disks;
+}
+#endif
 
 int do_disks(yuzu::CommandContext& ctx) {
 #ifdef __linux__
@@ -662,34 +766,17 @@ int do_disks(yuzu::CommandContext& ctx) {
     }
 
 #elif defined(_WIN32)
-    bool found = false;
-    wmi_query(L"SELECT Index, Model, Size, MediaType, InterfaceType FROM Win32_DiskDrive",
-              [&](const wmi::WmiRow& row) {
-                  found = true;
-                  auto idx = wmi_row_uint32(row, "Index");
-                  auto model = wmi_row_string(row, "Model");
-                  auto size = wmi_row_uint64(row, "Size");
-                  auto media = wmi_row_string(row, "MediaType");
-                  auto iface = wmi_row_string(row, "InterfaceType");
-                  auto size_gb = size / (1024ULL * 1024 * 1024);
-                  // Simplify media type
-                  std::string type_str = "unknown";
-                  if (media.find("SSD") != std::string::npos ||
-                      media.find("Solid") != std::string::npos) {
-                      type_str = "SSD";
-                  } else if (media.find("Fixed") != std::string::npos ||
-                             media.find("Hard") != std::string::npos) {
-                      type_str = "HDD";
-                  } else if (media.find("Removable") != std::string::npos) {
-                      type_str = "Removable";
-                  }
-                  ctx.write_output(
-                      std::format("disk|{}|{}|{}|{}|{}", idx, model, size_gb, type_str, iface));
-              });
-    // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query()'s
-    // doc comment above.
-    if (!found)
-        ctx.write_output("disk|0|unknown|0|unknown|unknown");
+    // A failed first query keeps no row and falls through to the sentinel row, with its status.
+    const auto first =
+        read_wmi_disks(L"SELECT Index, Model, Size, MediaType, PNPDeviceID FROM Win32_DiskDrive");
+    windisk::emit_disks(
+        ctx, first.value_or(std::vector<windisk::WmiDisk>{}),
+        [](const auto& indices) {
+            return yuzu::agent::win::read_physical_drives(yuzu::agent::win::kPhysicalDrivesDeadline,
+                                                          indices);
+        },
+        [] { return read_wmi_disks(L"SELECT Index, PNPDeviceID FROM Win32_DiskDrive"); },
+        first ? WmiFailure{} : first.error());
 
 #else
     ctx.write_output("disk|0|unknown|0|unknown|unknown");
@@ -768,6 +855,59 @@ int do_drivers(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+// ── drivers_inventory action ──────────────────────────────────────────────
+// The stable-ordered, bounded sibling of `drivers` (which stays idx-ordered and unchanged): adds
+// signer / signed state / INF / hardware id, sorts and de-duplicates every row, and leads with a
+// typed status row. The row grammar, ordering and every parser live in
+// hardware_drivers_inventory.hpp so the unit suite runs them on any host; this function is only
+// the OS read plus the output.
+//   Windows: Win32_PnPSignedDriver straight through run_bounded_wmi_query with a 4096-row cap (not
+//            the 512-row wmi_query wrapper, which truncates real hosts).
+//   Linux:   /proc/modules plus /sys/module/<m>/{version,taint} (hardware_drivers_inventory.hpp
+//            read_linux, no-follow bounded reads, no subprocess, no .ko parsing).
+//   macOS:   no public kext/dext enumeration API: one unsupported status row.
+
+int do_drivers_inventory(yuzu::CommandContext& ctx) {
+    namespace di = yuzu::hardware::drivers_inventory;
+#if defined(_WIN32) || defined(__linux__)
+    yuzu::shared::ConstraintAccumulator acc;
+    std::vector<di::Row> rows;
+#ifdef _WIN32
+    auto result = wmi::run_bounded_wmi_query(
+        L"ROOT\\CIMV2",
+        L"SELECT DeviceName, DriverVersion, DriverDate, DriverProviderName, DeviceClass, Signer, "
+        L"IsSigned, InfName, HardWareID FROM Win32_PnPSignedDriver WHERE DeviceName IS NOT NULL",
+        wmi::BoundedQueryOptions{.row_cap = di::kRowCap});
+    if (result.error) {
+        // A failed query is never an empty supported answer: it is a constrained, row-less one.
+        spdlog::warn("hardware: drivers_inventory WMI query failed: {}", *result.error);
+        acc.add_failure(std::string{di::kWindowsPrefix} + *result.error);
+    } else {
+        rows.reserve(result.rows.size());
+        for (const auto& r : result.rows)
+            rows.push_back(di::row_from_wmi(r));
+        if (result.truncated)
+            acc.add_failure(di::kWindowsRowCap);
+    }
+#else
+    rows = di::read_linux("/proc/modules", "/sys/module", acc);
+#endif
+    const auto composed = di::compose(std::move(rows), acc);
+    for (const auto& line : composed.lines)
+        ctx.write_output(line);
+    if (composed.constrained)
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              composed.tokens);
+    else
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
+#else
+    const std::string_view token = di::kMacosUnsupported;
+    ctx.write_output(di::unsupported_line(token));
+    ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL, token);
+#endif
+    return 0;
+}
+
 // ABI4 capability declarations (#2204). Windows reads WMI throughout — the
 // ADR-3002 context section names this plugin's WMI usage as an existing
 // rung-1 example ("Windows plugins live here (hardware/bitlocker/
@@ -779,9 +919,13 @@ int do_drivers(yuzu::CommandContext& ctx) {
 // still shell out (no public API answers either question) but now via the
 // bounded runner (rung 2) instead of raw popen (rung 3). "drivers" remains
 // unsupported on macOS (no public per-driver/kext enumeration API). "memory"
-// stays CONSTRAINED on Linux/macOS: both return a value, but only the
-// aggregate total, not full per-DIMM detail, without additional privilege /
-// API surface.
+// stays CONSTRAINED on Linux/macOS: Linux falls back to an aggregate total without
+// privilege, and macOS has no per-DIMM source, so it reports the total with the type
+// and manufacturer from system_profiler (rung 2). The four hardware-estate actions
+// (chassis/baseboard/swap/machine_id) are read on Windows (rung 1,
+// hardware_estate_win.cpp) and on Linux (rung 1, hardware_estate_linux.cpp; chassis and
+// baseboard CONSTRAINED because their serials are root-only); macOS reads swap (rung 1)
+// and declares the other three UNSUPPORTED, naming the absent source.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "manufacturer",
@@ -815,20 +959,31 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         /* .action      = */ "processors",
-        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/proc/cpuinfo", nullptr},
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "/proc/cpuinfo + cpufreq base_frequency/cpuinfo_max_freq (nominal clock) + SMBIOS type 4 "
+         "(socket designation)",
+         nullptr},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "sysctlbyname(machdep.cpu.*, hw.*cpu*)", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctlbyname(machdep.cpu.*, hw.*cpu*, hw.packages)", nullptr},
         /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_Processor", nullptr},
     },
     {
         /* .action      = */ "memory",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2, "run_bounded_subprocess(dmidecode -t memory)",
-         "falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when "
-         "dmidecode is unavailable or unprivileged"},
+        {YUZU_SUPPORT_CONSTRAINED, 2,
+         "SMBIOS type 17 from /sys/firmware/dmi/tables/DMI or the start-up snapshot; else "
+         "run_bounded_subprocess(dmidecode -t memory)",
+         "falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when the "
+         "table is unreadable or incomplete and dmidecode is unavailable or unprivileged"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 1, "sysctlbyname(hw.memsize)",
-         "aggregate total only, no per-DIMM breakdown (macOS has no public per-DIMM API)"},
+        {YUZU_SUPPORT_CONSTRAINED, 2,
+         "sysctlbyname(hw.memsize) + run_bounded_subprocess(system_profiler SPMemoryDataType "
+         "-json)",
+         "one aggregate row, no per-DIMM breakdown (macOS has no public per-DIMM API); type and "
+         "manufacturer are read where system_profiler reports its two top-level fields (measured "
+         "on one Apple Silicon host), else unknown and - with "
+         "macos:system_profiler_memory:aggregate_fields_absent"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PhysicalMemory", nullptr},
     },
@@ -841,13 +996,30 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "run_bounded_subprocess(system_profiler SPStorageDataType SPNVMeDataType "
          "SPSerialATADataType -json) + native parser (hardware_disks_macos.hpp)",
          nullptr},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_DiskDrive", nullptr},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "WMI Win32_DiskDrive; bus and media from IOCTL_STORAGE_QUERY_PROPERTY on a zero-access "
+         "drive handle",
+         nullptr},
     },
     {
         /* .action      = */ "drivers",
         /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/proc/modules", nullptr},
         /* .macos_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, nullptr},
         /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PnPSignedDriver", nullptr},
+    },
+    {
+        /* .action      = */ "drivers_inventory",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/modules + /sys/module/<m>/{version,taint} bounded no-follow reads",
+         "signed state is derived from the per-module taint flag E only; signer, INF, hardware id "
+         "and date have no Linux source"},
+        /* .macos_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, "no public kext/dext enumeration API"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "WMI Win32_PnPSignedDriver (DeviceName, DriverVersion, DriverDate, DriverProviderName, "
+         "DeviceClass, Signer, IsSigned, InfName, HardWareID), bounded",
+         nullptr},
     },
     {
         /* .action      = */ "system",
@@ -863,6 +1035,59 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1,
          "WMI Win32_BIOS.SerialNumber + Win32_ComputerSystemProduct.UUID", nullptr},
     },
+    {
+        /* .action      = */ "chassis",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "/sys/class/dmi/id/chassis_{type,serial,asset_tag}; SMBIOS type 3 from the DMI table or the "
+         "start-up snapshot when the serial is refused",
+         "the serial is root-only: without CAP_DAC_READ_SEARCH and a snapshot it reads '-' and the "
+         "section is constrained (linux:dmi:serial_denied)"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr,
+         "no public SMBIOS API on macOS: one unsupported status row, "
+         "macos:public_smbios_api:absent"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "GetSystemFirmwareTable('RSMB') SMBIOS type 3 via the shared SMBIOS walker", nullptr},
+    },
+    {
+        /* .action      = */ "baseboard",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "/sys/class/dmi/id/board_{vendor,name,serial}; SMBIOS type 2 from the DMI table or the "
+         "start-up snapshot when the serial is refused",
+         "the serial is root-only: without CAP_DAC_READ_SEARCH and a snapshot it reads '-' and the "
+         "section is constrained (linux:dmi:serial_denied)"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr,
+         "no public SMBIOS API on macOS: one unsupported status row, "
+         "macos:public_smbios_api:absent"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "GetSystemFirmwareTable('RSMB') SMBIOS type 2 via the shared SMBIOS walker", nullptr},
+    },
+    {
+        /* .action      = */ "swap",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/swaps", nullptr},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctlbyname(vm.swapusage)", nullptr},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PageFileUsage + Win32_PageFileSetting", nullptr},
+    },
+    {
+        /* .action      = */ "machine_id",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "HMAC-SHA256 (fixed public label) of /etc/machine-id", nullptr},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr,
+         "no OS machine identifier beyond the hardware UUID `system` already reports: one "
+         "unsupported status row, macos:os_machine_id:absent"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "HMAC-SHA256 (fixed public label) of the registry MachineGuid", nullptr},
+    },
 };
 
 } // namespace
@@ -873,12 +1098,13 @@ public:
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
         return "Reports hardware inventory: manufacturer, model, BIOS, CPU, memory, disks, "
-               "drivers";
+               "drivers, chassis, baseboard, swap, machine id";
     }
 
     const char* const* actions() const noexcept override {
         static const char* acts[] = {"manufacturer", "model",   "bios",   "processors", "memory",
-                                     "disks",        "drivers", "system", nullptr};
+                                     "disks",        "drivers", "drivers_inventory", "system",
+                                     "chassis",      "baseboard", "swap", "machine_id", nullptr};
         return acts;
     }
 
@@ -890,12 +1116,25 @@ public:
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
     }
 
-    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }
+    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
+        // The Linux table rung reads the start-up snapshot under agent.data_dir (CommandContext has no
+        // config accessor, so it is captured here). "" = none configured: no snapshot path is guessed.
+        data_dir_ = std::string{ctx.get_config("agent.data_dir")};
+        return {};
+    }
 
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
 
-    int execute(yuzu::CommandContext& ctx, std::string_view action,
-                yuzu::Params /*params*/) override {
+    // The SDK's exported trampoline (sdk/include/yuzu/plugin.hpp _yuzu_execute_) has no try/catch, so an
+    // exception escaping here would cross the C ABI and terminate the agent. Every action below
+    // allocates (std::format, std::string), so contain it: report failure, never throw.
+    int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
+        return yuzu::hardware::estate::guarded_rc(action,
+                                                  [&] { return dispatch(ctx, action, params); });
+    }
+
+private:
+    int dispatch(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params /*params*/) {
         if (action == "manufacturer")
             return do_manufacturer(ctx);
         if (action == "model")
@@ -903,19 +1142,34 @@ public:
         if (action == "bios")
             return do_bios(ctx);
         if (action == "processors")
-            return do_processors(ctx);
+            return do_processors(ctx, data_dir_);
         if (action == "memory")
-            return do_memory(ctx);
+            return do_memory(ctx, data_dir_);
         if (action == "disks")
             return do_disks(ctx);
         if (action == "drivers")
             return do_drivers(ctx);
+        if (action == "drivers_inventory")
+            return do_drivers_inventory(ctx);
         if (action == "system")
             return do_system(ctx);
+        if (auto k = yuzu::hardware::estate::parse_kind(action)) {
+#if defined(_WIN32)
+            return yuzu::hardware::estate::run_windows(ctx, *k);
+#elif defined(__linux__)
+            return yuzu::hardware::linuxestate::run_linux(ctx, *k, data_dir_);
+#elif defined(__APPLE__)
+            return run_macos(ctx, *k);
+#else
+            return yuzu::shared::report_planned(ctx, yuzu::hardware::estate::kind_name(*k));
+#endif
+        }
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
     }
+
+    std::string data_dir_; ///< agent.data_dir, captured in init()
 };
 
 YUZU_PLUGIN_EXPORT(HardwarePlugin)

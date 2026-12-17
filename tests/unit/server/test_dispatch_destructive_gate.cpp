@@ -53,6 +53,7 @@
 #include "capability_decls/plugin_action_catalogue_update_source_trust.hpp"
 #include "capability_decls/plugin_action_catalogue_app_control.hpp"
 #include "capability_decls/plugin_action_catalogue_firmware_posture.hpp"
+#include "capability_decls/plugin_action_catalogue_components.hpp"
 #include "capability_decls/plugin_action_catalogue_runtimes.hpp"
 #include "capability_decls/plugin_action_catalogue_platform_security.hpp"
 #include "capability_decls/plugin_action_catalogue_browser_inventory.hpp"
@@ -61,6 +62,12 @@
 #include "capability_decls/plugin_action_catalogue_system_hardening.hpp"
 #include "capability_decls/plugin_action_catalogue_pkg_inventory.hpp"
 #include "capability_decls/plugin_action_catalogue_mgmt_posture.hpp"
+#include "capability_decls/plugin_action_catalogue_shares.hpp"
+#include "capability_decls/plugin_action_catalogue_certificates.hpp"
+#include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
+#include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
+#include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "command_capability.hpp"
 #include "dispatch_caller.hpp"
 
@@ -103,7 +110,7 @@ namespace {
 // content).
 inline constexpr std::array<CommandCapability, 3> kFixture{{
     {
-        .plugin = "tar",
+        .plugin = "echo",
         .action = "purge_source",
         .dispatch_class = DispatchClass::Destructive,
         .mutability = Mutability::Irreversible,
@@ -114,7 +121,7 @@ inline constexpr std::array<CommandCapability, 3> kFixture{{
         .execute_gate = ExecuteGate::None,
     },
     {
-        .plugin = "tar",
+        .plugin = "echo",
         .action = "query",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -137,12 +144,12 @@ inline constexpr std::array<CommandCapability, 3> kFixture{{
     },
 }};
 
-// A second, independently-authored fragment that redeclares tar.purge_source
+// A second, independently-authored fragment that redeclares echo.purge_source
 // — exercises the Ambiguous classify-miss path, same technique
 // test_command_capability.cpp uses for its own Ambiguous case.
 inline constexpr std::array<CommandCapability, 1> kCollidingFragment{{
     {
-        .plugin = "TAR",
+        .plugin = "Echo",
         .action = "PURGE_SOURCE",
         .dispatch_class = DispatchClass::Destructive,
         .mutability = Mutability::Irreversible,
@@ -193,7 +200,7 @@ std::vector<std::string> ids(std::initializer_list<std::string> v) { return {v};
 TEST_CASE("Destructive row, explicit non-empty agent_ids, no scope: Targeted",
           "[server][dispatch][security]") {
     CommandCapabilityRegistry registry{std::span<const CommandCapability>(kFixture)};
-    auto classified = registry.classify("tar", "purge_source");
+    auto classified = registry.classify("echo", "purge_source");
     REQUIRE(classified.has_value());
 
     const auto gate = evaluate_destructive_targeting(classified,
@@ -201,7 +208,7 @@ TEST_CASE("Destructive row, explicit non-empty agent_ids, no scope: Targeted",
                                                       /*scope_key_present=*/false);
     CHECK(gate.verdict == DestructiveTargetingVerdict::Targeted);
     REQUIRE(gate.capability.has_value());
-    CHECK(gate.capability->plugin == "tar");
+    CHECK(gate.capability->plugin == "echo");
     CHECK(gate.capability->action == "purge_source");
     CHECK_FALSE(gate.miss.has_value());
 }
@@ -209,7 +216,7 @@ TEST_CASE("Destructive row, explicit non-empty agent_ids, no scope: Targeted",
 TEST_CASE("Destructive row, empty/absent agent_ids: RefuseUntargeted",
           "[server][dispatch][security]") {
     CommandCapabilityRegistry registry{std::span<const CommandCapability>(kFixture)};
-    auto classified = registry.classify("tar", "purge_source");
+    auto classified = registry.classify("echo", "purge_source");
     REQUIRE(classified.has_value());
 
     const auto gate = evaluate_destructive_targeting(classified,
@@ -224,7 +231,7 @@ TEST_CASE("Destructive row, agent_ids AND scope both present: RefuseUntargeted �
           "scope:\"__all__\"-alongside-ids combo check_targeting_shape uniquely permits through",
           "[server][dispatch][security]") {
     CommandCapabilityRegistry registry{std::span<const CommandCapability>(kFixture)};
-    auto classified = registry.classify("tar", "purge_source");
+    auto classified = registry.classify("echo", "purge_source");
     REQUIRE(classified.has_value());
 
     // `scope_key_present=true` stands for BOTH real-world request shapes at
@@ -246,7 +253,7 @@ TEST_CASE("Destructive row, agent_ids AND scope both present: RefuseUntargeted �
 TEST_CASE("Destructive row, scope-only or broadcast (no agent_ids): RefuseUntargeted",
           "[server][dispatch][security]") {
     CommandCapabilityRegistry registry{std::span<const CommandCapability>(kFixture)};
-    auto classified = registry.classify("tar", "purge_source");
+    auto classified = registry.classify("echo", "purge_source");
     REQUIRE(classified.has_value());
 
     // Same collapse as above: a real scope expression and a scope:"__all__"
@@ -278,7 +285,7 @@ TEST_CASE("Classify miss (Ambiguous): ClassifyMiss, capability disengaged, error
           "[server][dispatch][security]") {
     CommandCapabilityRegistry registry{std::span<const CommandCapability>(kFixture),
                                        std::span<const CommandCapability>(kCollidingFragment)};
-    auto classified = registry.classify("tar", "purge_source");
+    auto classified = registry.classify("echo", "purge_source");
     REQUIRE_FALSE(classified.has_value());
     CHECK(classified.error() == ClassificationError::Ambiguous);
 
@@ -295,7 +302,7 @@ TEST_CASE("ReadOnly and Mutating rows: NotDestructive regardless of targeting sh
           "[server][dispatch][security]") {
     CommandCapabilityRegistry registry{std::span<const CommandCapability>(kFixture)};
 
-    auto read_only = registry.classify("tar", "query");
+    auto read_only = registry.classify("echo", "query");
     REQUIRE(read_only.has_value());
     // Even with no ids and no scope — NotDestructive means this gate simply
     // does not apply; it is not this function's job to say whether the
@@ -305,7 +312,7 @@ TEST_CASE("ReadOnly and Mutating rows: NotDestructive regardless of targeting sh
                                                        /*scope_key_present=*/false);
     CHECK(gate1.verdict == DestructiveTargetingVerdict::NotDestructive);
     REQUIRE(gate1.capability.has_value());
-    CHECK(gate1.capability->plugin == "tar");
+    CHECK(gate1.capability->plugin == "echo");
 
     auto mutating = registry.classify("tags", "set");
     REQUIRE(mutating.has_value());
@@ -414,6 +421,83 @@ TEST_CASE("execution_artifacts: the REAL catalogue fragment (not the independent
                                                               /*valid_nonempty_agent_ids=*/true,
                                                               /*scope_key_present=*/false,
                                                               /*agent_id_count=*/2);
+        CHECK(refused.verdict == DestructiveTargetingVerdict::RefuseUntargeted);
+        CHECK(refused.refusal_reason == kReasonForensicUntargeted);
+        CHECK(refused.refusal_message == kForensicUntargetedMessage);
+    }
+}
+
+TEST_CASE("remote_access_audit: the REAL catalogue fragment is Forensics-securable and gates "
+          "as single-target — one agent id is Targeted; zero or two are refused — so a drift in "
+          "the shipped securable string (the Forensics literal the gate keys on) fails here",
+          "[server][dispatch][security]") {
+    CommandCapabilityRegistry registry{
+        yuzu::server::capdecls::plugin_action_catalogue_remote_access_audit()};
+    auto classified = registry.classify("remote_access_audit", "list");
+    REQUIRE(classified.has_value());
+    CHECK(classified->securable == kForensicsSecurable);
+    CHECK(requires_explicit_targets(*classified));
+
+    const auto targeted = evaluate_destructive_targeting(classified,
+                                                          /*valid_nonempty_agent_ids=*/true,
+                                                          /*scope_key_present=*/false,
+                                                          /*agent_id_count=*/1);
+    CHECK(targeted.verdict == DestructiveTargetingVerdict::Targeted);
+    for (const std::size_t n : {std::size_t{0}, std::size_t{2}}) {
+        const auto refused = evaluate_destructive_targeting(classified,
+                                                             /*valid_nonempty_agent_ids=*/n != 0,
+                                                             /*scope_key_present=*/false,
+                                                             /*agent_id_count=*/n);
+        CHECK(refused.verdict == DestructiveTargetingVerdict::RefuseUntargeted);
+        CHECK(refused.refusal_reason == kReasonForensicUntargeted);
+        CHECK(refused.refusal_message == kForensicUntargetedMessage);
+    }
+}
+
+TEST_CASE("file_search: the REAL catalogue fragment is NOT single-target — its stored rows are "
+          "Forensics-tier through the stored-row flag, but its dispatch securable is FileRetrieval, so "
+          "a multi-target, group or fleet dispatch is not refused for targeting",
+          "[server][dispatch][security]") {
+    CommandCapabilityRegistry registry{
+        yuzu::server::capdecls::plugin_action_catalogue_file_search()};
+    auto classified = registry.classify("file_search", "search");
+    REQUIRE(classified.has_value());
+    CHECK(classified->securable != kForensicsSecurable);
+    CHECK(classified->dispatch_class == DispatchClass::ReadOnly);
+    CHECK_FALSE(requires_explicit_targets(*classified));
+
+    // The same decision the dispatch surfaces make: never RefuseUntargeted for this row. The verdict is
+    // decided before any targeting argument is read, so two shapes stand for them all: two ids, and a
+    // scope with no ids.
+    CHECK(evaluate_destructive_targeting(classified, /*valid_nonempty_agent_ids=*/true,
+                                         /*scope_key_present=*/false, /*agent_id_count=*/2)
+              .verdict == DestructiveTargetingVerdict::NotDestructive);
+    CHECK(evaluate_destructive_targeting(classified, /*valid_nonempty_agent_ids=*/false,
+                                         /*scope_key_present=*/true, /*agent_id_count=*/0)
+              .verdict == DestructiveTargetingVerdict::NotDestructive);
+}
+
+TEST_CASE("process_introspect: the REAL catalogue fragment is Forensics-securable and gates "
+          "as single-target — one agent id is Targeted; zero or two are refused — so a drift in "
+          "the shipped securable string (the Forensics literal the gate keys on) fails here",
+          "[server][dispatch][security]") {
+    CommandCapabilityRegistry registry{
+        yuzu::server::capdecls::plugin_action_catalogue_process_introspect()};
+    auto classified = registry.classify("process_introspect", "inspect");
+    REQUIRE(classified.has_value());
+    CHECK(classified->securable == kForensicsSecurable);
+    CHECK(requires_explicit_targets(*classified));
+
+    const auto targeted = evaluate_destructive_targeting(classified,
+                                                          /*valid_nonempty_agent_ids=*/true,
+                                                          /*scope_key_present=*/false,
+                                                          /*agent_id_count=*/1);
+    CHECK(targeted.verdict == DestructiveTargetingVerdict::Targeted);
+    for (const std::size_t n : {std::size_t{0}, std::size_t{2}}) {
+        const auto refused = evaluate_destructive_targeting(classified,
+                                                             /*valid_nonempty_agent_ids=*/n != 0,
+                                                             /*scope_key_present=*/false,
+                                                             /*agent_id_count=*/n);
         CHECK(refused.verdict == DestructiveTargetingVerdict::RefuseUntargeted);
         CHECK(refused.refusal_reason == kReasonForensicUntargeted);
         CHECK(refused.refusal_message == kForensicUntargetedMessage);
@@ -529,7 +613,7 @@ TEST_CASE("Destructive RefuseUntargeted arms carry the Destructive reason/messag
           "Forensics pair",
           "[server][dispatch][security]") {
     CommandCapabilityRegistry registry{std::span<const CommandCapability>(kFixture)};
-    auto classified = registry.classify("tar", "purge_source");
+    auto classified = registry.classify("echo", "purge_source");
     REQUIRE(classified.has_value());
 
     const auto gate = evaluate_destructive_targeting(classified,
@@ -615,12 +699,12 @@ TEST_CASE("#3685 defect 4: the two Destructive refusal strings are pinned byte-e
 // so a future catalogue change that adds or removes a Destructive row has
 // to touch this test, not silently drift past #3685's own coverage claim
 // the way the design doc's count already did.
-TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 19, not the design "
+TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21, not the design "
           "doc's stale 14 (#3685) — a new/removed Destructive row must touch this test",
           "[server][dispatch][security]") {
     namespace capdecls = yuzu::server::capdecls;
 
-    const std::array<std::span<const CommandCapability>, 27> sources{{
+    const auto sources = std::to_array<std::span<const CommandCapability>>({
         capdecls::plugin_action_catalogue_content_dist(),
         capdecls::plugin_action_catalogue_a(),
         capdecls::plugin_action_catalogue_b(),
@@ -639,6 +723,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 19,
         capdecls::plugin_action_catalogue_update_source_trust(),
         capdecls::plugin_action_catalogue_app_control(),
         capdecls::plugin_action_catalogue_firmware_posture(),
+        capdecls::plugin_action_catalogue_components(),
         capdecls::plugin_action_catalogue_runtimes(),
         capdecls::plugin_action_catalogue_platform_security(),
         capdecls::plugin_action_catalogue_browser_inventory(),
@@ -647,8 +732,12 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 19,
         capdecls::plugin_action_catalogue_system_hardening(),
         capdecls::plugin_action_catalogue_pkg_inventory(),
         capdecls::plugin_action_catalogue_mgmt_posture(),
+        capdecls::plugin_action_catalogue_shares(),
+        capdecls::plugin_action_catalogue_remote_access_audit(),
+        capdecls::plugin_action_catalogue_certificates(),
+        capdecls::plugin_action_catalogue_interaction(),
         capdecls::core_dispatch_capabilities(),
-    }};
+    });
 
     std::size_t destructive_count = 0;
     std::size_t destructive_execution_securable_count = 0;
@@ -667,12 +756,14 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 19,
             CHECK_FALSE(row.system_reserved);
         }
     }
-    // 19: re-verified fresh against the merged tree (see the TEST_CASE-level
+    // 21: re-verified fresh against the merged tree (see the TEST_CASE-level
     // comment above) rather than carried forward unchecked — a FUTURE
     // Destructive row in any fragment must land with the aggregate tripwire
     // still passing, which is exactly the drift this test's own title
-    // forbids.
-    CHECK(destructive_count == 19);
+    // forbids. (19 + registry.delete_user_value and registry.apply, registry 2.1.0,
+    // + firewall.quarantine, firewall 1.0.0; minus the removed containment plugin's
+    // Destructive row (PRQ.2).)
+    CHECK(destructive_count == 21);
     // D4's rationale (dispatch_destructive_gate.hpp doc comment): exactly
     // the four Execution:Execute rows rely on the chokepoint's
     // AdminOrApproval gate as their elevation ceiling. This sub-claim WAS
@@ -683,7 +774,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 19,
     CHECK(destructive_execution_securable_count == 4);
 
     // Composability spot check — mirrors test_capability_catalogue.cpp's own
-    // `build_registry`: the same twenty-seven spans compose into a real registry
+    // `build_registry`: the same thirty-one spans compose into a real registry
     // exactly as the production composition site does, and a known
     // Destructive row still resolves through it.
     CommandCapabilityRegistry registry{
@@ -705,6 +796,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 19,
         capdecls::plugin_action_catalogue_update_source_trust(),
         capdecls::plugin_action_catalogue_app_control(),
         capdecls::plugin_action_catalogue_firmware_posture(),
+        capdecls::plugin_action_catalogue_components(),
         capdecls::plugin_action_catalogue_runtimes(),
         capdecls::plugin_action_catalogue_platform_security(),
         capdecls::plugin_action_catalogue_browser_inventory(),
@@ -713,9 +805,13 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 19,
         capdecls::plugin_action_catalogue_system_hardening(),
         capdecls::plugin_action_catalogue_pkg_inventory(),
         capdecls::plugin_action_catalogue_mgmt_posture(),
+        capdecls::plugin_action_catalogue_shares(),
+        capdecls::plugin_action_catalogue_remote_access_audit(),
+        capdecls::plugin_action_catalogue_certificates(),
+        capdecls::plugin_action_catalogue_interaction(),
         capdecls::core_dispatch_capabilities(),
     };
-    auto classified = registry.classify("tar", "purge_source");
+    auto classified = registry.classify("echo", "purge_source");
     REQUIRE(classified.has_value());
     CHECK(classified->dispatch_class == DispatchClass::Destructive);
 }
@@ -748,7 +844,7 @@ TEST_CASE("#3685 composition: a Targeted verdict makes NO authorization decision
     // Step 1 — the pure targeting evaluator: explicit ids, no scope, a
     // Destructive row. Targeted means only "proceed to confinement"; it says
     // nothing about whether the caller is authorized to issue the command.
-    auto classified = registry.classify("tar", "purge_source");
+    auto classified = registry.classify("echo", "purge_source");
     REQUIRE(classified.has_value());
     const auto gate = evaluate_destructive_targeting(classified,
                                                       /*valid_nonempty_agent_ids=*/true,
@@ -764,7 +860,7 @@ TEST_CASE("#3685 composition: a Targeted verdict makes NO authorization decision
     // calling the other.
     DispatchCaller caller{.principal = "alice", .principal_role = "operator"};
     auto result =
-        classify_and_authorize_dispatch(registry, caller, "tar", "purge_source", always_deny);
+        classify_and_authorize_dispatch(registry, caller, "echo", "purge_source", always_deny);
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().reason == DispatchDenialReason::Forbidden);
     CHECK(result.error().securable == "Infrastructure");
@@ -867,7 +963,7 @@ TEST_CASE("Destructive+Reversible row gates identically to Destructive+Irreversi
     REQUIRE(classified.has_value());
     REQUIRE(classified->mutability == Mutability::Reversible);
 
-    // Same targeting-shape matrix kFixture's Irreversible tar.purge_source
+    // Same targeting-shape matrix kFixture's Irreversible echo.purge_source
     // row exercises above: Targeted, RefuseUntargeted (no ids), and
     // RefuseUntargeted (ids + scope both present) — the verdict must match
     // in every case, because evaluate_destructive_targeting keys off

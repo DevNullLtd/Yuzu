@@ -8,15 +8,24 @@
 #include "api_token_model.hpp" // #2146 Batch B4: shared REST+MCP API-token JSON builders
 #include "api_token_store.hpp"
 #include "approval_manager.hpp"
+#include "approval_read_admission.hpp" // ApprovalReadProbeFn (#4654 R8)
+#include "approval_read_tier.hpp" // ApprovalTierFn (#4654)
 #include "audit_store.hpp"
 #include "auth_routes.hpp" // #4037: ListReadGate — get_guardian_status's require_list_read confinement seam
 #include "authz_gates.hpp" // #3290 Phase 2: authz::FleetReadGate — query_installed_software's real confinement seam
+#include "guardian_push_intent.hpp" // #5718: PushIntentFn -- GuardianPushFn's fourth parameter
+#include "mcp_tool_deps.hpp" // ToolDeps: provider closures a registry handler may reach
+#include "hardware_actions_model.hpp" // HwActionSources: the list_device_actions providers
 #include "authz_model.hpp" // #1788: VisibleSet — MCP dispatch confinement (in_scope/filter_to_scope)
 #include "ca_routes.hpp" // IssueCodeSigningFn/CodeSigningIssuance (free at yuzu::server scope, unlike
                          // CaRoutes::PublishCrlFn below) — reused verbatim by issue_code_signing_cert
                          // rather than re-declared, so the two error-prefix constants stay one copy.
 #include "ca_store.hpp"
+#include "instruction_execute.hpp" // #2146: Ports for execute_instruction_definition
+#include "mcp_file_search_job.hpp" // Deps of the four file search job tools
+#include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
 #include "command_capability.hpp" // #3685: CommandCapability / ClassificationError — ClassifyFn's return type
+#include "config_write.hpp" // config::Backing: get/set_runtime_config's backing pointers
 #include "dispatch_caller.hpp" // PLAN-006: DispatchCaller — the principal threaded to dispatch_fn
 // ADR-0031 operator surface (PR1.6c) — MCP twins of the operator
 // mint/list/revoke upload-grant routes. Reuses UploadGrantListAuthorization/
@@ -26,18 +35,29 @@
 // fully defined, so no separate include is needed for that.
 #include "file_retrieval_routes.hpp"
 #include "dex_perf_model.hpp"
+#include "discovered_devices_model.hpp" // list_discovered_devices read seam (DiscoveredDevicesReadFn)
+#include "software_collection_settings_api.hpp" // the four collection-settings tools: the shared REST body
+#include "software_list_model.hpp"    // query_installed_software + query_software_components: the shared lookup core
+#include "software_read_api.hpp"       // the five installed-software v3 read tools: the shared REST body
+#include "software_sync_runner.hpp"      // sync_hardware_software: the shared fleet-run (Runner)
+#include "software_sync_status.hpp"      // get_software_sync_status: the shared status function
 #include "network_api.hpp" // ADR-0031 WS-A4: the public in-process /network API seam
 #include "verify_api.hpp" // ADR-0031 WS-A4 #4250: the public in-process VERIFY API seam
 #include "dex_api.hpp"    // ADR-0031 WS-A4 (fifth family): the public in-process DEX signals API seam
 #include "dex_perf_api.hpp" // ADR-0031 WS-A4 (sixth family): the public in-process DEX app-perf-over-time API seam
+#include "crypto_widget_catalogue.hpp" // crypto_widgets::Access / WidgetGate (pure)
+#include "crypto_api.hpp" // ADR-0031 WS-A4 (tenth family): the public in-process crypto-library read API seam
 #include "compliance_api.hpp" // ADR-0031 WS-A4: the public in-process compliance/policy API seam
 #include "device_api.hpp" // ADR-0031 WS-A4 wave 2: the public in-process DEVICE API seam
 #include "network_perf_model.hpp"
+#include "event_emit.hpp"        // EmitEventFn: legacy-equivalent events for the execution twins
+#include "execution_mutation.hpp" // cancel_execution/record_execution_rerun test seam type
 #include "execution_tracker.hpp"
 #include "execution_statistics_model.hpp" // #2146 Batch B3: shared REST+MCP statistics builders
 #include "fleet_topology_store.hpp" // #2146 Batch B3: FleetTopologyStore + merge_offline_topology
 #include "offline_endpoint_store.hpp" // #2146 Batch B3: OfflineEndpoint -- see set_viz_deps below
 #include "guaranteed_state_store.hpp"
+#include "instruction_referrers.hpp" // DefinitionReferrersFn
 #include "instruction_store.hpp"
 #include "inventory_store.hpp"
 #include "kek_routes.hpp" // KekOps / KekOpResult (#2395 track C): reused, not redefined
@@ -55,6 +75,7 @@
 #include "policy_store.hpp"
 #include "quarantine_store.hpp"
 #include "rbac_store.hpp"
+#include "forensics_visibility.hpp" // ForensicsVisibilityFn (#4990)
 #include "response_store.hpp"
 #include "result_set_model.hpp" // #2146 Batch B2: ResultSetStore (fwd-declared only otherwise) + shared JSON builder
 #include "schedule_api.hpp" // ADR-0031 WS-A4 (seventh family): the public in-process schedule-read API seam
@@ -65,17 +86,21 @@
 #include "workflow_api.hpp" // ADR-0031 WS-A4 (eighth family): the public in-process workflow-read API seam
 #include "guardian_api.hpp" // ADR-0031 WS-A4 (ninth family): the public in-process Guardian-read API seam
 #include "workflow_engine.hpp" // still needed for the WorkflowEngine* build_handler param -- see set_workflow_api's doc comment
-// #4027: DeviceRow (via device_routes.hpp) + TarRetentionPausedScan/
-// TarPausedSourceRow + the tar_*_json pure builders the read-twin MCP tools
+#include "workflow_run_port.hpp" // WorkflowRunFn: the run port set_workflow_run_fn takes
+// #4027: DeviceRow (via device_routes.hpp) + EchoRetentionPausedScan/
+// EchoPausedSourceRow + the echo_*_json pure builders the read-twin MCP tools
 // share with their REST siblings (api-twin-recipe.md Rule 1).
-#include "tar_tree_routes.hpp"
+#include "echo_tree_routes.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <expected>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -89,13 +114,16 @@ class MetricsRegistry; // optional bundle-metrics sink (yuzu_bundle_*)
 namespace yuzu::server {
 class HttpRouteSink; // #2542 PR-6: register_routes(HttpRouteSink&, ...) overload
 class SoftwareInventoryStore; // typed daily-sync software store (ADR-0016)
-class SoftwareLicensingStore; // ADR-0024 discovery store (query_software_licenses)
+class SoftwareLifecycleStore; // SAM-29: lifecycle-rule twins (list/import/delete_software_lifecycle_rules)
+class ProductRegistryStore;  // SAM-29: normalisation curation twins
+class SoftwareLicensingStore; // ADR-3018 discovery store (query_software_licenses)
 class AppUsageStore; // wave 7 PR7.2 app-usage projection (get_agent_app_usage)
 // EnginePrincipalStore backs BOTH the PR 4.2 role-assignment MCP twins
 // (assign_engine_role/unassign_engine_role/list_engine_roles) AND the PR 4.3
 // engine-principal lifecycle tools (ADR-1005 item 2b). Forward-declared
 // (pointer-only here); the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 // Periodic Access Reviews (SOC 2 CC6.2) — the campaign store plus the
 // optional read-model enrichment dep. Forward-declared (pointer-only in
 // build_handler/register_routes); the .cpp includes access_review_store.hpp /
@@ -114,6 +142,10 @@ class PluginConfigStore;
 // handler, which is the same shape). Forward-declared (pointer-only in the
 // setter below); the .cpp includes preflight_run_store.hpp for the definition.
 class PreflightRunStore;
+// Read-only deployment list/detail (list_deployments / get_deployment). Forward-declared
+// (pointer-only in the setter below); the .cpp includes deployment_routes.hpp, which pulls in
+// the store definition and the shared JSON builders.
+class DeploymentRunStore;
 // #2146 Batch B1 — backs get_guardian_device_compliance (the SAME BaselineStore
 // GET /guaranteed-state/device-compliance already reads). Forward-declared
 // (pointer-only in the setter below); the .cpp includes baseline_store.hpp for
@@ -123,7 +155,7 @@ class BaselineStore;
 // (pointer-only in build_handler/register_routes); the .cpp includes
 // product_pack_model.hpp, which pulls in product_pack_store.hpp.
 class ProductPackStore;
-// #4027: backs list_tar_retention_paused — forward-declared (pointer-only via
+// #4027: backs list_echo_retention_paused — forward-declared (pointer-only via
 // set_dashboard_routes below); the .cpp includes dashboard_routes.hpp for the
 // full definition.
 class DashboardRoutes;
@@ -155,6 +187,12 @@ namespace yuzu::server::detail {
 class AgentRegistry;
 } // namespace yuzu::server::detail
 
+// ADR-0070 R1: the revocation-source seam behind the six *_revocation_source* tools
+// (revocation_source_service.hpp). Pointer-only here; the .cpp includes the definition.
+namespace yuzu::server::revocation_source {
+class RevocationSourceService;
+} // namespace yuzu::server::revocation_source
+
 namespace yuzu::server::mcp {
 
 // Progress bridge core (track 2f PR 3a). Forward-declared (pointer-only here,
@@ -177,12 +215,20 @@ namespace detail {
 class McpServer {
 public:
     /// C8 fail-closed boot validator (#2383): throws std::runtime_error naming
-    /// the offenders when the served kTools[] names, the kToolSecurity
-    /// registrations, and the kWriteTools read-only guard set disagree — a
-    /// misregistered build refuses to construct (and therefore to boot) instead
-    /// of silently skipping the generic tier+approval gate for the missing tool.
+    /// the offenders when the served tool names (legacy kTools[] plus the
+    /// registry-resident records, merged by mcp_server.cpp's catalogue()), the
+    /// security registrations (catalogue().security), the --mcp-read-only write set
+    /// (catalogue().writes) and the kToolAnnotation key set (#2422) disagree: a misregistered build
+    /// refuses to construct (and therefore to boot) instead of silently skipping the generic
+    /// tier+approval gate for the missing tool. The message is capped at the first offences
+    /// (sorted) plus a count; all are logged individually.
     McpServer();
 
+    /// Resolves the request's session, or writes the refusal response and returns nullopt.
+    /// The PRODUCTION hook MUST be built with `mcp::make_admission_auth_fn`
+    /// (mcp_admission.hpp) so /mcp/v1/ refuses empty-tier credentials on every verb (#4309);
+    /// a harness that passes a bare resolver lacks that rule (McpTestServer deliberately does,
+    /// so the per-tool tier guards stay testable as defence in depth).
     using AuthFn =
         std::function<std::optional<auth::Session>(const httplib::Request&, httplib::Response&)>;
     using PermFn =
@@ -240,7 +286,8 @@ public:
     /// fan-out reads (the remaining #1634 work; see rest_api_v1.hpp ResponseScopeFn).
     /// The handler resolves the principal ONCE (it already authed the request) and
     /// passes `username` in, so the predicate does NOT re-resolve the session per
-    /// call. RBAC-off → returns true (legacy-open, matching require_scoped_permission).
+    /// call. RBAC-off → returns true for a human (legacy-open, matching require_scoped_permission), but
+    /// false for an engine principal, whose only authority is an explicit RBAC grant (#6204).
     ///
     /// FAIL-OPEN-WHEN-UNWIRED, deliberately: the default `= {}` means an unset
     /// predicate applies NO filter. This diverges from DeviceRoutes' required
@@ -445,6 +492,14 @@ public:
     void set_engine_principal_store(EnginePrincipalStore* store) {
         engine_principal_store_ = store;
     }
+    /// #6969 - the cross-store grant owner `export_access_review` and `open_access_review` read
+    /// the grant population through (fleet-wide AND management-group role grants, one
+    /// statement). Borrowed; must outlive this object; set BEFORE the first request (same
+    /// contract as `set_engine_principal_store`). Unset (nullptr) = both tools answer
+    /// `kInternalError` with a retry hint, never a fleet-grants-only list.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
+    }
     /// The SAME `ApiTokenStore` instance server.cpp wires everywhere else —
     /// not an engine-only store. Used here for `create_token`(engine
     /// readonly)/`rotate_engine_credential`/`list_active_for_principal`/
@@ -461,6 +516,20 @@ public:
     /// immediately above (the handler's `[=]` lambda captures `this`, so the
     /// injection is a live read on the next request).
     void set_authorize_dispatch_fn(AuthorizeDispatchFn fn) { authorize_dispatch_fn_ = std::move(fn); }
+    /// #2146: the shared pipeline's ports for `execute_instruction_definition`
+    /// (instruction_execute.hpp). server.cpp builds them with `instruction_execute::make_ports`
+    /// from the SAME stores, dispatch closure and authorizer the REST twin uses. Left unset,
+    /// every seam is empty and the tool FAILS CLOSED (definition store unavailable) rather than
+    /// running anything. Same setter idiom as `set_capability_classify_fn`.
+    void set_instruction_execute_ports(instruction_execute::Ports ports) {
+        instr_exec_ports_ = std::move(ports);
+    }
+
+    /// The four file search job tools (mcp_file_search_job.hpp): the SAME ports the REST routes
+    /// bind. Left unset, every dependency is empty and each tool answers an internal error.
+    void set_file_search_job_deps(file_search_job_tools::Deps deps) {
+        file_search_job_deps_ = std::move(deps);
+    }
 
     /// Progress bridge (2f PR 3a). Same setter idiom + lifetime argument as
     /// set_engine_principal_store above (the handler's `[=]` lambda captures
@@ -489,6 +558,37 @@ public:
     /// (`nullptr`, the default) ⇒ every one of those tools answers
     /// "unavailable" rather than crashing or silently no-op'ing.
     void set_plugin_config_store(PluginConfigStore* store) { plugin_config_store_ = store; }
+
+    /// Backs get_runtime_config / set_runtime_config, the MCP twins of GET/PUT /api/v1/config
+    /// (api-parity rows get.api-config, put.api-config-param). Same objects the config routes
+    /// hold. Unset (all nullptr, the default) => both tools answer "unavailable".
+    void set_runtime_config_backing(config::Backing backing) { runtime_config_ = backing; }
+
+    /// TEST SEAM for cancel_execution / record_execution_rerun. Production leaves this unset and
+    /// the tools bind `make_tracker_mutation_ports(execution_tracker)`; a test with no Postgres
+    /// installs fake ports. An unwired set is ignored, never used as "no store".
+    void set_execution_mutation_ports_for_test(ExecutionMutationPorts ports) {
+        execution_mutation_ports_for_test_ = std::move(ports);
+    }
+
+    /// The platform event emitter (`ServerImpl::emit_event`) for the tools whose LEGACY siblings
+    /// publish an event: cancel_execution -> `execution.completed`, record_execution_rerun ->
+    /// `execution.created`, execute_instruction_definition -> `approval.created` /
+    /// `instruction.executed`. Best effort, after the effect; unset = no event. MUST be called
+    /// before the server starts listening.
+    void set_emit_event_fn(EmitEventFn fn) { emit_event_fn_ = std::move(fn); }
+    /// What still references a definition (UP-6): `delete_definition` refuses a referenced one.
+    /// Unset or failing is a retryable store fault and nothing is deleted. Same instance as the
+    /// v1 DELETE twin's `RouteDeps::referrers_fn`.
+    void set_definition_referrers_fn(DefinitionReferrersFn fn) {
+        definition_referrers_fn_ = std::move(fn);
+    }
+
+    /// The advisory pack lookup (M2-3): `delete_definition`'s success row notes `packs=<ids>`.
+    /// Unset or failing = no note. Same instance as the v1 DELETE twin's `pack_advisory_fn`.
+    void set_definition_pack_advisory_fn(DefinitionPackAdvisoryFn fn) {
+        definition_pack_advisory_fn_ = std::move(fn);
+    }
 
     /// ADR-0031 operator surface (PR1.6c) — upload-grant store + the
     /// ADR-0017 list-admit resolver for list_upload_grants, backing
@@ -519,6 +619,19 @@ public:
     /// `set_plugin_config_store` above. Unset (`nullptr`, the default) ⇒
     /// both tools answer "unavailable" rather than crashing.
     void set_preflight_run_store(PreflightRunStore* store) { preflight_run_store_ = store; }
+
+    /// The deployment run store, backing `list_deployments` and `get_deployment`
+    /// (mirror GET /api/v1/deployments[/{id}], owner-scoped, read-only). Unset
+    /// (`nullptr`, the default) => both tools answer "unavailable". This is the live
+    /// `/auto` engine's store, NOT the dormant `SoftwareDeploymentStore`.
+    void set_deployment_run_store(DeploymentRunStore* store) { deployment_run_store_ = store; }
+    /// Network discovery read seam, backing `list_discovered_devices` (mirrors
+    /// GET /api/v1/network/discovered-devices; same shared builders). A
+    /// function rather than a store so tests inject fixtures. Unset (empty,
+    /// the default) => the tool answers "unavailable" rather than crashing.
+    void set_discovered_devices_reader(DiscoveredDevicesReadFn reader) {
+        discovered_devices_reader_ = std::move(reader);
+    }
 
     /// #2146 Batch B2 — the scope-walking result-set store, backing the 12
     /// result-set MCP tools (`list_result_sets` through `delete_result_set`).
@@ -580,8 +693,55 @@ public:
                                            const std::string& operation)>;
     void set_fleet_read_fn(FleetReadFn fn) { fleet_read_fn_ = std::move(fn); }
 
+    /// #4990 - the Forensics plugin set the stored-response read tier excludes
+    /// (`ServerImpl::forensics_plugin_set_`, borrowed: it outlives this object). Same live-read
+    /// timing as `set_fleet_read_fn`: the handlers read the member per request. Unset (nullptr, a
+    /// test harness) fails closed: the response tools refuse every row (`tier_filter_for`).
+    void set_forensics_plugin_set(const ForensicsPluginSet* plugins) { forensics_plugins_ = plugins; }
+
+    /// #4990 - the resolver behind the response tools' Forensics tier (see
+    /// `forensics_visibility.hpp`); read live per request like `fleet_read_fn_`. Unset resolves to
+    /// present-empty at the use site.
+    void set_forensics_visibility_fn(ForensicsVisibilityFn fn) {
+        forensics_visibility_fn_ = std::move(fn);
+    }
+
+    /// #4654 - the request-level `Approval:Approve` answer behind the approval READ TIER of
+    /// `list_pending_approvals` (`approval_read_tier.hpp`); read live per request. Unset is NOT
+    /// permissive and NOT restrictive: the tool answers an internal error with no rows, never a
+    /// silently full or reduced list.
+    void set_approval_tier_fn(ApprovalTierFn fn) { approval_tier_fn_ = std::move(fn); }
+
+    /// #4654 R8/R8a - the non-auditing `Approval:Read` answer behind OWNER ADMISSION on
+    /// `list_pending_approvals` and `get_pending_approval_count` (`approval_read_admission.hpp`);
+    /// read live per request. Unset turns owner admission OFF: both tools behave as they did before
+    /// it existed, and it never admits anyone.
+    void set_approval_read_probe_fn(ApprovalReadProbeFn fn) {
+        approval_read_probe_fn_ = std::move(fn);
+    }
+
+    /// The provider closures a registry tool handler may reach (mcp_tool_deps.hpp),
+    /// passed to every registry handler as `ctx.deps`. The SAME closure instances
+    /// `HardwareRoutes::Deps` receives, wired beside `set_fleet_read_fn` in the
+    /// ServerImpl constructor, so a twin cannot observe a different composition
+    /// than the REST route. Set once before `build_handler`; the value lives as long
+    /// as this McpServer, which outlives every request. Unset leaves every closure
+    /// empty and the handlers answer an internal error.
+    void set_tool_deps(ToolDeps deps) { tool_deps_ = std::move(deps); }
+
+    /// `list_device_actions`: the SAME catalogue providers the Actions lens and
+    /// `GET /api/v1/hardware/{id}/actions` are built from (server.cpp passes the same closure
+    /// objects), plus the same definition-parameter rule. Set once before `build_handler`. An
+    /// unset `actions_fn` makes the tool answer an internal error, never an empty list; an unset
+    /// rule omits the definition-derived parameters for every caller.
+    void set_hardware_action_sources(HwActionSources sources, HwDefinitionReadFn definition_read_fn) {
+        hw_action_sources_ = std::move(sources);
+        hw_definition_read_fn_ = std::move(definition_read_fn);
+    }
+
     /// #4037 — the injected-callback twin of `AuthRoutes::require_list_read`
-    /// (ADR-0017), backing `get_guardian_status`'s real confinement. Same
+    /// (ADR-0017), backing `get_guardian_status`'s real confinement and
+    /// `list_plugin_config` (which refuses a scoped admission). Same
     /// shape as `RestApiV1::ListReadFn`/`ListReadGate` (auth_routes.hpp) reused
     /// verbatim, not redefined, so the REST `GET /guaranteed-state/status`
     /// list-read gate and this MCP twin cannot drift — server.cpp wires the
@@ -633,31 +793,92 @@ public:
     /// own null-callback contract: `push_guardian_rules` degrades to ack-only
     /// with `agents:0` rather than failing (dispatch isn't wired — production
     /// always wires this; the unwired path is a test-only affordance).
-    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync)>;
+    /// The fourth parameter is the #5718 push-intent hook described on
+    /// `RestApiV1::GuardianPushFn`: called once with the resolved target list before the first
+    /// send, and a false return makes the fan-out send nothing and return
+    /// `guardian::kPushAuditRefused`.
+    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync,
+                                             bool emit_verdicts,
+                                             const guardian::PushIntentFn& on_intent)>;
     void set_guardian_push_fn(GuardianPushFn fn) { guardian_push_fn_ = std::move(fn); }
 
+    /// The fleet "Sync now" run behind `sync_hardware_software` - the SAME instance
+    /// `POST /api/v1/hardware/sync` uses, so the run keys, the cooldown window and the pacing
+    /// budget bind both surfaces. Wired once before register_routes (permanent when unset).
+    void set_software_sync_runner(std::shared_ptr<software_sync::Runner> runner) {
+        software_sync_runner_ = std::move(runner);
+    }
+
+    /// The lookup reads behind query_installed_software and query_software_components: ONE
+    /// software_list::bind_lookup_reads over the SAME store and the SAME device-table roster the
+    /// REST lookup routes bind, so the two surfaces answer from one core (lookup_installs /
+    /// lookup_components). Unset = both tools answer "Software inventory store unavailable".
+    void set_software_lookup_reads(software_list::LookupReads reads) {
+        software_lookup_reads_ = std::move(reads);
+    }
+
+    /// The tracker read and the unfiltered-Execution:Execute answer behind get_software_sync_status:
+    /// the SAME two closures `GET /api/v1/hardware/sync/{execution_id}` is given. Wired once
+    /// before register_routes (permanent when unset): an unset read answers an internal error with
+    /// no retry hint (never an empty result); an unset unfiltered fn means nobody is unfiltered
+    /// (a caller reads only the runs it started).
+    void set_software_sync_status_fns(software_sync::StatusReadFn read,
+                                      software_sync::UnfilteredFn unfiltered) {
+        software_sync_status_fn_ = std::move(read);
+        software_sync_unfiltered_fn_ = std::move(unfiltered);
+    }
+
+    /// The installed-software v3 read context behind list_software_hosts, get_software_host,
+    /// list_software_changes, get_software_summary and get_software_plugin_health: the SAME
+    /// software_read_api::Ctx construction the REST SoftwareReadRoutes get (the store reads, the
+    /// roster and the fleet snapshot), so the two surfaces answer from one body. Unset = those
+    /// tools answer "unavailable" (a build without the software inventory store).
+    void set_software_read_ctx(software_read_api::Ctx ctx) { software_read_ctx_ = std::move(ctx); }
+
+    /// The collection-settings stores behind the four *_software_collection_settings tools (the
+    /// SAME instances SoftwareCollectionSettingsRoutes borrows) and the RBAC-unavailable-aware
+    /// permission probe (AuthRoutes::probe_permission_unavailable_aware) the per-group read and the
+    /// write decide authority from. Unset = those tools answer "unavailable"; an unset probe fails
+    /// the per-group read and the write closed.
+    void set_collection_settings_deps(software_collection_settings_api::Stores stores,
+                                      PermFn probe_perm_fn) {
+        collection_settings_stores_ = stores;
+        collection_settings_probe_perm_fn_ = std::move(probe_perm_fn);
+    }
+
+    /// The lifecycle rule store behind list/import/delete_software_lifecycle_rules: the SAME
+    /// instance SoftwareLifecycleRoutes borrows. Wired once at construction; unset = those tools
+    /// answer an internal error with no retry hint.
+    void set_software_lifecycle_store(SoftwareLifecycleStore* store) { software_lifecycle_store_ = store; }
+
+    /// The product registry behind get_software_normalization_status, list_software_curation_queue,
+    /// curate_software_alias, reject_software_curation and replace_software_normalization_pack: the
+    /// SAME instance SoftwareCurationRoutes borrows. Wired once at construction; unset = those tools
+    /// answer an internal error with no retry hint.
+    void set_product_registry_store(ProductRegistryStore* store) { product_registry_store_ = store; }
+
     /// #4143 review fix (external colleague review, BLOCKING, confirmed against
-    /// ADR-0017 INV-4/INV-7 by direct source inspection): `list_tar_process_
-    /// tree_devices`/`list_tar_capture_sources_devices` previously intersected
-    /// `fleet_read_fn_`'s admit-scope with `tar_devices_fn_`'s direct-
+    /// ADR-0017 INV-4/INV-7 by direct source inspection): `list_echo_process_
+    /// tree_devices`/`list_echo_capture_sources_devices` previously intersected
+    /// `fleet_read_fn_`'s admit-scope with `echo_devices_fn_`'s direct-
     /// membership-only pre-filter — two divergent resolvers, so an operator
     /// admitted via an ancestor-ward management-group role (not a DIRECT
     /// member) could see an incomplete or empty list despite being admitted
     /// (INV-4/INV-7 violation, not a merely-conservative narrowing). Fixed:
     /// both tools now read this UNFILTERED registry snapshot — the SAME
-    /// zero-arg source `list_agents`' own `agents_fn` and REST's
+    /// zero-arg source `list_agents`' own `DeviceApi` and REST's
     /// `GET /api/v1/devices` (#4033) use (`registry_.to_json_obj()`) — with
-    /// `gate.scope` as the SOLE filter. `list_agents`' unscoped `agents_fn` was
+    /// `gate.scope` as the SOLE filter. `list_agents`' unscoped `DeviceApi` read was
     /// never the gap: `require_fleet_read`'s `gate.scope` is the actual
     /// authorization boundary in that pattern, applied after the unfiltered
     /// read, exactly as here.
     using AllDevicesFn = std::function<std::vector<DeviceRow>()>;
     void set_all_devices_fn(AllDevicesFn fn) { all_devices_fn_ = std::move(fn); }
 
-    /// #4027: `list_tar_retention_paused`'s data source — the SAME
-    /// `DashboardRoutes::gather_tar_retention_paused` the REST twin
-    /// `GET /api/v1/tar/retention-paused` calls, reached via a raw borrowed
-    /// pointer (same lifetime contract as `tar_tree_routes_`/
+    /// #4027: `list_echo_retention_paused`'s data source — the SAME
+    /// `DashboardRoutes::gather_echo_retention_paused` the REST twin
+    /// `GET /api/v1/echo/retention-paused` calls, reached via a raw borrowed
+    /// pointer (same lifetime contract as `echo_tree_routes_`/
     /// `dashboard_routes_` in `server.cpp`'s `ServerImpl`: a persistent
     /// `std::unique_ptr` member that outlives the web server, per `stop()`'s
     /// join-before-destruct ordering — safe to borrow raw, same reasoning as
@@ -754,6 +975,80 @@ public:
     /// `!workflow_engine` guard's behaviour exactly.
     void set_workflow_api(std::shared_ptr<const WorkflowApi> a) { workflow_api_ = std::move(a); }
 
+    /// ADR-1007 per-device concurrency variant of `DispatchFn` (REST's `WorkflowRoutes::
+    /// ConcurrencyDispatchFn`, same shape), used ONLY by `execute_workflow` so a workflow step
+    /// honours its instruction's `concurrency_mode` exactly as the REST twin does. Unset (the
+    /// default, and every harness that does not wire it) means `execute_workflow` dispatches each
+    /// step through the plain `DispatchFn` with no concurrency claim: the pre-ADR-1007 behaviour
+    /// `execute_instruction` still has. server.cpp wires the identical closure the REST route gets.
+    using ConcurrencyDispatchFn = std::function<yuzu::server::ConfinedDispatchOutcome(
+        const std::string& plugin, const std::string& action,
+        const std::vector<std::string>& agent_ids, const std::string& scope_expr,
+        const std::unordered_map<std::string, std::string>& parameters,
+        const std::string& execution_id, const yuzu::server::DispatchCaller& caller,
+        const std::string& definition_id, const std::string& concurrency_mode)>;
+    void set_workflow_concurrency_dispatch_fn(ConcurrencyDispatchFn fn) {
+        workflow_concurrency_dispatch_fn_ = std::move(fn);
+    }
+
+    /// The run port `execute_workflow` starts a run through (`workflow_run_port.hpp`); server.cpp
+    /// wires the identical closure the REST route gets. Unset (the default) means
+    /// `execute_workflow` answers "workflow engine not available" and dispatches nothing.
+    void set_workflow_run_fn(WorkflowRunFn fn) { workflow_run_fn_ = std::move(fn); }
+
+    /// The idempotency pre-check `execute_workflow` asks beside the run port; server.cpp wires the
+    /// identical function the REST route gets. Unset means a keyed call (every MCP call is keyed)
+    /// answers "workflow engine not available".
+    void set_workflow_idempotency_lookup_fn(WorkflowIdempotencyLookupFn fn) {
+        workflow_idempotency_lookup_fn_ = std::move(fn);
+    }
+
+    /// True while the server is draining. `execute_workflow` refuses a new run then
+    /// (`StreamBudget::try_acquire` does not consult its own closing flag). Unset (the default)
+    /// is never draining: a harness that does not wire it. server.cpp wires `draining_`.
+    void set_draining_fn(std::function<bool()> fn) { draining_fn_ = std::move(fn); }
+
+    /// The typed per-device scoped gate: the SAME body as `ScopedPermFn` (server.cpp wires the one
+    /// `scoped_gate_fn` lambda it hands the REST routes), returning the refusal class instead of a
+    /// bool. `get_device_live` uses it at its #7110 re-decision only, to tell a withdrawn
+    /// permission from a gate that could not read its authority (a store degrade, which is
+    /// retryable and is not a revocation). Unset (a harness that does not wire it) = the re-decision
+    /// fails closed: `get_device_live` answers a retryable `gate_unreadable` and sends nothing.
+    using ScopedGateFn = std::function<ScopedGateOutcome(
+        const httplib::Request&, httplib::Response&, const std::string& securable_type,
+        const std::string& operation, const std::string& agent_id)>;
+    void set_scoped_gate_fn(ScopedGateFn fn) { scoped_gate_fn_ = std::move(fn); }
+
+    /// The service-token ceiling over the pairs a live kind dispatches (`live::ServiceCeilingFn`,
+    /// the same `AuthRoutes::service_ceiling_pair` the REST route holds). `get_device_live` decides
+    /// it for a service-scoped session before the `requested` row and again at the #7110
+    /// re-decision. Unset (a harness that does not wire it) refuses every service-scoped session on
+    /// that tool (fail closed); a session that is not service-scoped is unaffected.
+    void set_service_ceiling_fn(live::ServiceCeilingFn fn) { service_ceiling_fn_ = std::move(fn); }
+
+    /// The wait before the single retry of an indeterminate per-step credential check in an
+    /// `execute_workflow` run. Unset (the production default) is `kReauthorizeRetryDelay`; set
+    /// only by a test that drives the indeterminate path.
+    void set_workflow_reauthorize_retry_delay(std::chrono::milliseconds d) {
+        workflow_reauthorize_retry_delay_ = d;
+    }
+
+    /// The per-step credential check of an `execute_workflow` run, asked against the principal
+    /// and the request of THAT call. Separate from the `StreamRevalidateFn` that `build_handler`
+    /// takes for the GET stream pump, which may answer from the token and engine caches: a run
+    /// asks at a step boundary, so server.cpp wires the authoritative question here. Unset is
+    /// "no per-step check" (a harness that does not wire it); there is no fallback to the
+    /// stream function, so a missing wire cannot quietly turn into the cached question.
+    void set_workflow_revalidate_fn(StreamRevalidateFn fn) {
+        workflow_revalidate_fn_ = std::move(fn);
+    }
+
+    /// The digest `execute_workflow` binds a ticket's step effects with. Unset (the production
+    /// default) is `sha256_hex`; set only by a test that drives the fail-closed refusal.
+    void set_workflow_digest_fn(std::function<std::optional<std::string>(std::string_view)> fn) {
+        workflow_digest_fn_ = std::move(fn);
+    }
+
     /// ADR-0031 WS-A4 (ninth family): the SAME in-process Guardian-read API
     /// seam the REST `GET /api/v1/guaranteed-state/*` handlers use —
     /// server.cpp wires the IDENTICAL instance so the eight Guardian read
@@ -773,12 +1068,44 @@ public:
     /// the pre-seam `!guaranteed_state_store` guard's practical behaviour.
     void set_guardian_api(std::shared_ptr<const GuardianApi> a) { guardian_api_ = std::move(a); }
 
+    /// ADR-0031 WS-A4 (tenth family): the SAME in-process crypto-library read seam the
+    /// `/crypto` page and REST `GET /api/v1/crypto/libraries[/devices]` use - server.cpp wires
+    /// the IDENTICAL instance. A SETTER, not a `build_handler` parameter, like the sibling
+    /// seams above. Unset (null, no software-inventory store) => the tool answers an internal
+    /// error, never an empty result.
+    ///
+    /// Only `list_issued_certs` (the filtered CA-certificate form) still reads this member. The
+    /// seven /crypto tools (get_crypto_libraries, list_crypto_library_devices,
+    /// export_crypto_cbom, list_crypto_widgets, get_crypto_dashboard_layout,
+    /// set_crypto_dashboard_layout, get_crypto_ca_stats) live in mcp_tools_crypto.cpp and reach
+    /// the same instance through ToolDeps' forwarding closures (server.cpp builds both from one
+    /// `crypto_api_`), so this seam and those closures cannot diverge.
+    void set_crypto_api(std::shared_ptr<const CryptoApi> a) { crypto_api_ = std::move(a); }
+
+    /// The ONE non-auditing /crypto availability callback (server.cpp builds it once and wires
+    /// the SAME function into CryptoRoutes and into ToolDeps::crypto_access_fn, which serves
+    /// `list_crypto_widgets` from mcp_tools_crypto.cpp; `get_crypto_ca_stats` gates on
+    /// fleet_read_fn instead): this member serves the R2 confinement withhold of
+    /// `list_issued_certs` (both the filtered and the unfiltered form). It decides what is DRAWN
+    /// or withheld, never a grant (every data tool keeps its own gate). Unset => that path
+    /// answers an internal error, never a guessed answer.
+    using CryptoAccessFn = std::function<crypto_widgets::Access(
+        const httplib::Request&, crypto_widgets::WidgetGate, const std::string& securable_type,
+        const std::string& operation)>;
+    void set_crypto_access_fn(CryptoAccessFn fn) { crypto_access_fn_ = std::move(fn); }
+    /// ADR-0070 R1: the revocation-source seam the six `*_revocation_source*` tools call - the
+    /// SAME instance the REST routes use. Borrowed; null = unwired (the tools answer an internal
+    /// error, never an empty result).
+    void set_revocation_source_service(::yuzu::server::revocation_source::RevocationSourceService* s) {
+        revocation_source_service_ = s;
+    }
+
     /// B4 (#2146 API-parity): mirrors `RestApiV1::LockoutClearFn` (rest_api_v1.hpp)
     /// so the MCP `unlock_account` tool clears an account's lockout counter
     /// exactly as the REST `POST /api/v1/users/{name}/unlock` handler does,
     /// without pulling in rest_api_v1.hpp for one nested type (same mirror-not-
     /// reuse discipline as `PublishCrlFn` below, which mirrors `CaRoutes::
-    /// PublishCrlFn`). Wraps `AuthDB::clear_failed_logins`. Returns true when
+    /// PublishCrlFn`). Wraps `AuthDB::clear_account_lockouts` (password lockout AND MFA failure budget). Returns true when
     /// the underlying auth store write succeeded. Empty/unset callback = the
     /// tool answers "lockout subsystem unavailable" (503-equivalent), matching
     /// the REST route's degrade when `lockout_clear_fn` is unwired.
@@ -848,7 +1175,7 @@ public:
                             // caller has not wired the flag in, not the production posture.
                             const bool* mcp_streamed_post_enabled = nullptr,
                             std::vector<std::string> allowed_origins = {},
-                            // ADR-0024: backs the query_software_licenses discovery read
+                            // ADR-3018: backs the query_software_licenses discovery read
                             // (the MCP twin of GET /api/v1/sle/agents/{id}).
                             SoftwareLicensingStore* software_licensing_store = nullptr,
                             // PR 4.2 (design §4.1): backs assign_engine_role /
@@ -986,9 +1313,9 @@ public:
     /// Separate builders so tests can drive them without the httplib acceptor
     /// thread (#438), mirroring build_handler(). GET is the SSE channel (PR 2:
     /// heartbeats, Last-Event-ID resume, stream caps — the tail lives in
-    /// mcp_stream.cpp); DELETE terminates a principal-bound session. Both no-op
-    /// to 405 when streaming is disabled and to a kMcpDisabled JSON-RPC error
-    /// when MCP is disabled.
+    /// mcp_stream.cpp); DELETE terminates a session bound to the caller's principal
+    /// and credential class. Both no-op to 405 when streaming is disabled and to a
+    /// kMcpDisabled JSON-RPC error when MCP is disabled.
     ///
     /// `stream_budget` / `revalidate_fn` are trailing-defaulted for the test
     /// seams; PRODUCTION MUST WIRE BOTH — without the budget there is no
@@ -1167,6 +1494,13 @@ public:
                          // (kept last across the device_api merge).
                          AppUsageStore* app_usage_store = nullptr);
 
+    /// Test hook: push the cached `get_security_posture` payload's `generated_at`
+    /// backward by `elapsed`, so a test crosses the `ttl_seconds` cache window
+    /// without sleeping. A no-op while the cache is empty (nothing cached yet).
+    /// Production code MUST NOT call this — no caller in `server/core/src/**`
+    /// references it.
+    void age_posture_cache_for_test(std::chrono::milliseconds elapsed);
+
 private:
     // ── Engine-principal lifecycle wiring (ADR-1005 item 2b, plan PR 4.3) ──
     // COEXISTENCE (4.2→4.3 rebase): the 4.2 role-assignment handlers use the
@@ -1175,6 +1509,7 @@ private:
     // BOTH to the same store. Follow-up: unify onto the member. Nullable;
     // every tool checks before use and answers a clean "unavailable" error.
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     ApiTokenStore* engine_credential_store_{nullptr};
     OwnerExistsFn owner_exists_fn_;
     // #3685 — see ClassifyFn's doc comment above: unset means
@@ -1185,6 +1520,33 @@ private:
     // pre-dispatch dry run in mcp_server.cpp fails closed rather than
     // silently reverting to the pre-#3687 collapsed-envelope behaviour.
     AuthorizeDispatchFn authorize_dispatch_fn_;
+    // #2146: see set_instruction_execute_ports. Default-constructed = every seam unwired.
+    instruction_execute::Ports instr_exec_ports_;
+    // See set_file_search_job_deps. Default-constructed = every dependency unwired.
+    file_search_job_tools::Deps file_search_job_deps_;
+    // Posture cache shared across httplib worker threads (the POST handler lambda
+    // is captured by value, so every worker shares this one object). Reads and
+    // writes of the string fields MUST be serialised — an unsynchronised
+    // std::string read/write across threads is UB (G-S1, #1653 review). The
+    // cached `body` is the full posture payload MINUS the `data_age_seconds`
+    // field; that field is volatile (depends on read time) so it is injected
+    // per-request from the freshly computed age — never baked into the cache
+    // (G-S4: cache hits previously misreported freshness as 0).
+    //
+    // A member, not a build_handler local, so age_posture_cache_for_test can reach
+    // it. The scope widens from "per handler" to "per McpServer", which is benign:
+    // build_handler's one production call site is register_routes' single
+    // registration of its result on the /mcp/v1/ route (written without the call's
+    // quoted path: the header scan in test_step_up_route_inventory.cpp reads comments
+    // as code), so production still has exactly one cache per route (a test that calls
+    // build_handler again on the same McpServer shares this cache). build_handler
+    // copies the shared_ptr into the handler lambda.
+    struct PostureCache {
+        std::mutex mtx;
+        std::chrono::steady_clock::time_point generated_at{};
+        std::string body; // payload JSON object string, WITHOUT data_age_seconds
+    };
+    std::shared_ptr<PostureCache> posture_cache_ = std::make_shared<PostureCache>();
     // Progress bridge core (2f PR 3a) - see set_stream_bridge above.
     McpStreamBridge* stream_bridge_{nullptr};
     // KEK rotation seam (#2395 track C) - see set_kek_ops above. Default-
@@ -1195,14 +1557,30 @@ private:
     // use and answers a clean "unavailable" error, matching
     // engine_principal_store_'s contract above.
     PluginConfigStore* plugin_config_store_{nullptr};
+    config::Backing runtime_config_{};
+    ExecutionMutationPorts execution_mutation_ports_for_test_{}; // see set_execution_mutation_ports_for_test
+    EmitEventFn emit_event_fn_;                                  // see set_emit_event_fn
+    DefinitionReferrersFn definition_referrers_fn_;              // see set_definition_referrers_fn
+    DefinitionPackAdvisoryFn definition_pack_advisory_fn_;       // see set_definition_pack_advisory_fn
     UploadGrantStore* upload_grant_store_{nullptr};
     UploadGrantListReadFn upload_grant_list_read_fn_;
     // #3290 Phase 2 — see set_fleet_read_fn above.
     FleetReadFn fleet_read_fn_;
+    const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
+    ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn
+    ApprovalTierFn approval_tier_fn_;                       // #4654 - see set_approval_tier_fn
+    ApprovalReadProbeFn approval_read_probe_fn_;            // #4654 R8 - see set_approval_read_probe_fn
+    // See set_tool_deps above; `&tool_deps_` is ToolCallContext::deps.
+    ToolDeps tool_deps_;
+    // See set_hardware_action_sources above.
+    HwActionSources hw_action_sources_;
+    HwDefinitionReadFn hw_definition_read_fn_;
     // #4037 — see set_list_read_fn above.
     ListReadFn list_read_fn_;
     // #4036 (api-parity Batch A) — see set_preflight_run_store above.
     PreflightRunStore* preflight_run_store_{nullptr};
+    DeploymentRunStore* deployment_run_store_{nullptr};
+    DiscoveredDevicesReadFn discovered_devices_reader_;
     // #2146 Batch B2 — see set_result_set_store above.
     ResultSetStore* result_set_store_{nullptr};
     // #4981 PR-2 — see set_scope_evaluate_fn above.
@@ -1211,6 +1589,18 @@ private:
     BaselineStore* baseline_store_{nullptr};
     // #2146 Batch B1 — see set_guardian_push_fn above.
     GuardianPushFn guardian_push_fn_;
+    std::shared_ptr<software_sync::Runner> software_sync_runner_;
+    // SAM-21 - see set_software_lookup_reads / set_software_sync_status_fns above.
+    std::optional<software_list::LookupReads> software_lookup_reads_;
+    software_sync::StatusReadFn software_sync_status_fn_;
+    software_sync::UnfilteredFn software_sync_unfiltered_fn_;
+    // SAM-35 - see set_software_read_ctx / set_collection_settings_deps above.
+    std::optional<software_read_api::Ctx> software_read_ctx_;
+    software_collection_settings_api::Stores collection_settings_stores_;
+    PermFn collection_settings_probe_perm_fn_;
+    // SAM-29 - see set_software_lifecycle_store / set_product_registry_store above.
+    SoftwareLifecycleStore* software_lifecycle_store_{nullptr};
+    ProductRegistryStore* product_registry_store_{nullptr};
     // #2146 Batch B3 — see set_viz_deps above.
     FleetTopologyStore* fleet_topology_store_{nullptr};
     yuzu::server::OfflineRosterFn offline_roster_fn_;
@@ -1227,8 +1617,23 @@ private:
     std::shared_ptr<const ScheduleApi> schedule_api_;
     // ADR-0031 WS-A4 (eighth family) — see set_workflow_api above.
     std::shared_ptr<const WorkflowApi> workflow_api_;
+    ConcurrencyDispatchFn workflow_concurrency_dispatch_fn_; // see set_workflow_concurrency_dispatch_fn
+    WorkflowRunFn workflow_run_fn_;                          // see set_workflow_run_fn
+    WorkflowIdempotencyLookupFn workflow_idempotency_lookup_fn_; // see set_workflow_idempotency_lookup_fn
+    std::function<bool()> draining_fn_;                      // see set_draining_fn
+    ScopedGateFn scoped_gate_fn_;                            // see set_scoped_gate_fn
+    live::ServiceCeilingFn service_ceiling_fn_;              // see set_service_ceiling_fn
+    std::function<std::optional<std::string>(std::string_view)> workflow_digest_fn_; // see set_workflow_digest_fn
+    std::optional<std::chrono::milliseconds> workflow_reauthorize_retry_delay_; // see set_workflow_reauthorize_retry_delay
+    StreamRevalidateFn workflow_revalidate_fn_;              // see set_workflow_revalidate_fn
     // ADR-0031 WS-A4 (ninth family) — see set_guardian_api above.
     std::shared_ptr<const GuardianApi> guardian_api_;
+    // ADR-0031 WS-A4 (tenth family) - see set_crypto_api above.
+    std::shared_ptr<const CryptoApi> crypto_api_;
+    // ADR-0070 R1 - see set_revocation_source_service above.
+    ::yuzu::server::revocation_source::RevocationSourceService* revocation_source_service_{nullptr};
+    // /crypto widgets - see set_crypto_access_fn above.
+    CryptoAccessFn crypto_access_fn_;
 };
 
 // The (tool, securable, operation) test-only accessors that formerly lived here

@@ -12,6 +12,7 @@
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -225,9 +226,10 @@ const std::vector<pg::PgMigration>& migrations() {
         // sqlite_backfill_source's sole purpose was the backfill idempotency marker,
         // which no longer has a writer. Appended at the next free version (3) rather
         // than reusing v2 — v2 (the idempotency-key ALTER above) has actually run
-        // against real dev/UAT databases, and PgMigrationRunner tracks a bare version
-        // integer with no content check, so renumbering an already-shipped migration
-        // makes any database already at v2 re-apply it and fail closed on boot. See
+        // against real dev/UAT databases, and PgMigrationRunner tracks the version
+        // integer (plus, since #7158, a hash of each applied migration's text), so
+        // renumbering an already-shipped migration makes any database already at v2
+        // re-apply it and fail closed on boot. See
         // ADR-0054's Update.
         {3, "DROP TABLE IF EXISTS sqlite_backfill_source;"},
     };
@@ -655,23 +657,53 @@ std::expected<std::string, std::string> ProductPackStore::install(
     // starving theirs (docs/postgres-store-playbook.md "never call another store while holding
     // a lease"). See product_pack_store.hpp file header for the full rationale.
     int installed_count = 0;
+    bool authz_denied = false;      // an item's install was refused by the authorizer (403)
+    bool authz_unavailable = false; // the authorizer could not answer (503)
+    bool authz_misconfigured = false; // no authorizer, or no pair: 503 a retry cannot clear
     std::vector<std::string> errors;
     std::vector<ProductPackItem> items_to_store;
 
-    for (int i = 0; i < static_cast<int>(documents.size()); ++i) {
-        if (i == pack_doc_idx)
-            continue; // Skip the ProductPack metadata document itself
-
+    // The kind of a document: its `kind:`, or InstructionDefinition when it has none but looks
+    // like one; "" when it has no kind and none can be inferred.
+    const auto kind_of = [&](int i) {
         auto kind = extract_yaml_value(documents[i], "kind");
+        if (kind.empty() && (documents[i].find("execution:") != std::string::npos ||
+                             documents[i].find("plugin:") != std::string::npos))
+            kind = "InstructionDefinition";
+        return kind;
+    };
+    // WP06 F4 (D5): install by kind, stably within a kind, so an InstructionDefinition is stored
+    // before a PolicyFragment is authorised against it, and a fragment before a Policy that names
+    // it. A kind this loop does not know goes last (its install_fn refuses it). The compensation
+    // walk below reverses the installed order, so it still undoes policies before fragments before
+    // definitions.
+    const auto kind_rank = [](const std::string& kind) {
+        if (kind == "InstructionDefinition")
+            return 0;
+        if (kind == "PolicyFragment")
+            return 1;
+        if (kind == "Policy")
+            return 2;
+        if (kind == "Workflow")
+            return 3;
+        return 4;
+    };
+    // Each document's kind is read once (a YAML scan), not on every comparison of the sort.
+    std::vector<std::string> kinds(documents.size());
+    std::vector<int> install_order;
+    for (int i = 0; i < static_cast<int>(documents.size()); ++i)
+        if (i != pack_doc_idx) { // the ProductPack metadata document itself is not installed
+            kinds[i] = kind_of(i);
+            install_order.push_back(i);
+        }
+    std::stable_sort(install_order.begin(), install_order.end(),
+                     [&](int a, int b) { return kind_rank(kinds[a]) < kind_rank(kinds[b]); });
+
+    for (const int i : install_order) {
+        const auto& kind = kinds[i];
         if (kind.empty()) {
-            // Try to infer kind from content
-            if (documents[i].find("execution:") != std::string::npos ||
-                documents[i].find("plugin:") != std::string::npos) {
-                kind = "InstructionDefinition";
-            } else {
-                errors.push_back("document " + std::to_string(i) + ": " + kind_missing_error());
-                continue;
-            }
+            errors.push_back("document " + std::to_string(i) + ": " + kind_missing_error());
+            continue;
         }
 
         // Delegate to the appropriate store via callback
@@ -700,7 +732,20 @@ std::expected<std::string, std::string> ProductPackStore::install(
             return std::unexpected(std::string(kProductPackDbErrorPrefix) + "failed to install " +
                                    kind + " item: " + result.error());
         } else {
-            errors.push_back(kind + ": " + result.error());
+            // An authorization refusal keeps its HTTP class through the aggregation below (the
+            // prefix must sit at byte 0 of the final error): strip it here, remember the class.
+            std::string_view detail = result.error();
+            if (detail.starts_with(kProductPackAuthzMisconfiguredPrefix)) {
+                authz_misconfigured = true;
+                detail.remove_prefix(kProductPackAuthzMisconfiguredPrefix.size());
+            } else if (detail.starts_with(kProductPackAuthzUnavailablePrefix)) {
+                authz_unavailable = true;
+                detail.remove_prefix(kProductPackAuthzUnavailablePrefix.size());
+            } else if (detail.starts_with(kProductPackAuthzDeniedPrefix)) {
+                authz_denied = true;
+                detail.remove_prefix(kProductPackAuthzDeniedPrefix.size());
+            }
+            errors.push_back(kind + ": " + std::string(detail));
         }
     }
 
@@ -727,7 +772,12 @@ std::expected<std::string, std::string> ProductPackStore::install(
             joined += errors[i];
         }
         populate_partial_result();
-        return std::unexpected("no items installed: " + joined);
+        // A misconfiguration wins over an outage (C-g8-4): a retry clears the outage but not it.
+        return std::unexpected(std::string(authz_misconfigured ? kProductPackAuthzMisconfiguredPrefix
+                                           : authz_unavailable ? kProductPackAuthzUnavailablePrefix
+                                           : authz_denied      ? kProductPackAuthzDeniedPrefix
+                                                               : std::string_view{}) +
+                               "no items installed: " + joined);
     }
 
     // F031/#3481 (gov Gate 2 finding, security-guardian): factored out so every failure path
@@ -908,7 +958,11 @@ std::expected<std::string, std::string> ProductPackStore::install(
                 pack_id, sanitize_pg_text(pack_name), sanitize_pg_text(pack_version),
                 sanitize_pg_text(pack_description), sanitize_pg_text(yaml_bundle),
                 std::to_string(now), pack_verified ? "true" : "false",
-                idempotency_key.empty() ? std::nullopt
+                // WP06 F4: a PARTIAL install (some item refused or unavailable) never records its
+                // key. Persisting it would make a retry answer "existing_id" as a clean success
+                // and never install the missing items: the half-installed pack would read as
+                // complete.
+                (idempotency_key.empty() || !errors.empty()) ? std::nullopt
                                         : std::optional<std::string>(
                                               sanitize_pg_text(idempotency_key))});
         if (pres.status() != PGRES_COMMAND_OK)
@@ -1087,6 +1141,29 @@ std::expected<std::optional<ProductPack>, std::string> ProductPackStore::get(
     }
     p.items = std::move(*items);
     return std::optional<ProductPack>{std::move(p)};
+}
+
+std::expected<std::vector<std::string>, std::string>
+ProductPackStore::packs_containing_item(const std::string& kind, const std::string& item_id,
+                                        int limit) {
+    if (!open_)
+        return std::unexpected(std::string(kProductPackDbErrorPrefix) + "database not open");
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected(std::string(kProductPackDbErrorPrefix) +
+                               "database unavailable");
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT pack_id FROM product_pack_store.product_pack_items "
+        "WHERE kind = $1 AND item_id = $2 ORDER BY pack_id ASC LIMIT $3::int",
+        std::vector<std::string>{kind, item_id, std::to_string(std::max(limit, 1))});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(std::string(kProductPackDbErrorPrefix) +
+                               "pack lookup failed: " + PQerrorMessage(lease.get()));
+    std::vector<std::string> ids;
+    for (int i = 0; i < PQntuples(res.get()); ++i)
+        ids.push_back(text_col(res.get(), i, 0));
+    return ids;
 }
 
 // ── Uninstall ───────────────────────────────────────────────────────────────

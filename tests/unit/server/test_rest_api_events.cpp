@@ -28,12 +28,15 @@
 
 #include "api_token_store.hpp"
 #include "approval_manager.hpp"
+#include "approval_model.hpp" // approval_row_json, read-tier shape (#4654)
 #include "audit_store.hpp"
 #include "pg/pg_exec.hpp" // #2146 A2-R4: DROP TABLE fault injection for the store-degrade tests
 #include "pg/pg_raii.hpp"
 #include "device_token_store.hpp"
 #include "event_bus.hpp"
+#include "file_search_job_rules.hpp" // approval_subject, kApprovalDefinitionId (read-tier minting shape)
 #include "execution_event_bus.hpp"
+#include "query_int_parse.hpp"
 #include "stream_budget.hpp"
 #include "execution_tracker.hpp"
 #include "pg/pg_raii.hpp"
@@ -43,6 +46,7 @@
 #include "test_execution_tracker_pg_helper.hpp"
 #include "test_response_execution_authz_pg_helper.hpp"
 #include "test_route_sink.hpp"
+#include "test_stream_authority_api_helpers.hpp" // #7815: inert stream authority seam
 
 #include <yuzu/metrics.hpp>
 
@@ -51,6 +55,7 @@
 #include <httplib.h>
 #include <libpq-fe.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -183,7 +188,10 @@ struct RestEventsHarness {
                 res.set_content(R"({"error":"forbidden"})", "application/json");
                 return {false, authz::deny_all()};
             }
-            return {true, fleet_read_scope};
+            auth::Session s; // the session `auth_fn` above resolves
+            s.username = "tester";
+            s.role = auth::Role::admin;
+            return {true, fleet_read_scope, s};
         };
         if (fleet_read_override)
             fleet_read_fn = std::move(fleet_read_override);
@@ -199,7 +207,6 @@ struct RestEventsHarness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,
@@ -228,7 +235,15 @@ struct RestEventsHarness {
                             /*engine_principal_store=*/nullptr,
                             /*access_review_store=*/nullptr, /*auth_db=*/nullptr,
                             /*directory_sync=*/nullptr, stream_budget,
-                            /*exec_visible_fn=*/{}, /*list_read_fn=*/{}, fleet_read_fn);
+                            /*exec_visible_fn=*/{}, /*list_read_fn=*/{}, fleet_read_fn,
+                            // #7815: the stream authority seam (a null one answers 503 at attach);
+                            // the defaulted dependencies between are spelled out for the same
+                            // reason as above.
+                            /*agents_fn=*/{}, /*response_visible_set_fn=*/{}, /*verify_api=*/{},
+                            /*device_api=*/{}, /*dex_api=*/{}, /*dex_perf_api=*/{},
+                            /*guardian_api=*/{}, /*tier_policy_fn=*/{},
+                            /*authorize_dispatch_fn=*/{},
+                            yuzu::test::inert_stream_authority_api());
     }
 
     std::string make_exec(const std::string& status,
@@ -287,6 +302,73 @@ TEST_CASE("error_json_a4: envelope carries remediation hint when present",
     auto body =
         detail::error_json_a4(403, "permission denied", "req-cid-2", "request Execution:Read");
     REQUIRE(body.find(R"("remediation":"request Execution:Read")") != std::string::npos);
+}
+
+// Exact-bytes goldens for the A4 error builder. The substring cases above pin the
+// presence of fields; these pin the whole wire body, key order and the JSON string
+// escaping. error_json_a4 lives in rest_a4_envelope.cpp with its own private JSON
+// object builder (rest_api_v1.cpp and mcp_server.cpp keep theirs), so any change to
+// this builder's wire bytes must fail here.
+TEST_CASE("error_json_a4: exact wire bytes for every overload", "[events][envelope][a4][golden]") {
+    // 1. No-retry overload: retry_after_ms is ALWAYS a key (A4), null when unset;
+    //    remediation is omitted when empty.
+    CHECK(detail::error_json_a4(404, "execution not found", "req-abc-1") ==
+          R"json({"error":{"code":404,"message":"execution not found","correlation_id":"req-abc-1","retry_after_ms":null},"meta":{"api_version":"v1"}})json");
+
+    // 2. Concrete-retry overload: 5000 with a remediation hint, and 0 (a concrete
+    //    number, not "unset") with an empty remediation.
+    CHECK(detail::error_json_a4(503, "store degraded", "req-r-1", std::int64_t{5000},
+                                "retry shortly") ==
+          R"json({"error":{"code":503,"message":"store degraded","correlation_id":"req-r-1","retry_after_ms":5000,"remediation":"retry shortly"},"meta":{"api_version":"v1"}})json");
+    CHECK(detail::error_json_a4(503, "store degraded", "req-r-2", std::int64_t{0}, "") ==
+          R"json({"error":{"code":503,"message":"store degraded","correlation_id":"req-r-2","retry_after_ms":0},"meta":{"api_version":"v1"}})json");
+
+    // 3. Full A4ErrorOpts form: every optional field, in emission order.
+    detail::A4ErrorOpts full;
+    full.retry_after_ms = 250;
+    full.remediation = "ask an approver";
+    full.permission = "Execution:Execute";
+    full.approval_id = "ap-1";
+    full.status_url = "/api/v1/approvals/ap-1";
+    CHECK(detail::error_json_a4(409, "approval required", "req-o-1", full) ==
+          R"json({"error":{"code":409,"message":"approval required","correlation_id":"req-o-1","retry_after_ms":250,"remediation":"ask an approver","permission":"Execution:Execute","approval_id":"ap-1","status_url":"/api/v1/approvals/ap-1"},"meta":{"api_version":"v1"}})json");
+
+    // 3b. approval_id and status_url are independent fields: each is emitted
+    //     without the other.
+    detail::A4ErrorOpts approval_only;
+    approval_only.approval_id = "ap-2";
+    CHECK(detail::error_json_a4(409, "approval required", "req-o-3", approval_only) ==
+          R"json({"error":{"code":409,"message":"approval required","correlation_id":"req-o-3","retry_after_ms":null,"approval_id":"ap-2"},"meta":{"api_version":"v1"}})json");
+    detail::A4ErrorOpts status_only;
+    status_only.status_url = "/api/v1/approvals/ap-3";
+    CHECK(detail::error_json_a4(409, "approval required", "req-o-4", status_only) ==
+          R"json({"error":{"code":409,"message":"approval required","correlation_id":"req-o-4","retry_after_ms":null,"status_url":"/api/v1/approvals/ap-3"},"meta":{"api_version":"v1"}})json");
+
+    // 4. Only the permission specialisation set: nothing else leaks in.
+    detail::A4ErrorOpts perm_only;
+    perm_only.permission = "Execution:Read";
+    CHECK(detail::error_json_a4(403, "denied", "req-o-2", perm_only) ==
+          R"json({"error":{"code":403,"message":"denied","correlation_id":"req-o-2","retry_after_ms":null,"permission":"Execution:Read"},"meta":{"api_version":"v1"}})json");
+}
+
+TEST_CASE("error_json_a4: JSON string escaping in message, correlation id and remediation",
+          "[events][envelope][a4][golden]") {
+    // Quote, backslash, LF, a raw 0x01 control byte (-> the 6-char escape for U+0001), TAB, CR, BS, FF,
+    // then 0x1a and 0x1f (control bytes whose hex digits include a letter, which pins
+    // the lowercase `%04x` form, and the top of the < 0x20 range). 0x7f (DEL) and a
+    // UTF-8 sequence (U+00E9) are NOT escaped: they pass through as raw bytes.
+    const std::string message = std::string("q\"b\\n\n") + std::string(1, '\x01') +
+                                "t\t|\r\b\f" + std::string(1, '\x1a') +
+                                std::string(1, '\x1f') + std::string(1, '\x7f') + "\xc3\xa9";
+    // Ordinary (non-raw) literals on purpose: MSVC 14.44 rejected the raw-string form
+    // of this expectation (C2017/C3850 on its quote and control-character escapes).
+    const std::string expected =
+        std::string("{\"error\":{\"code\":400,\"message\":\"q\\\"b\\\\n\\n\\u0001t\\t|\\r\\b\\f"
+                    "\\u001a\\u001f") +
+        std::string(1, '\x7f') + "\xc3\xa9" +
+        "\",\"correlation_id\":\"c\\\"\\t1\",\"retry_after_ms\":null,\"remediation\":\"r\\n\"},"
+        "\"meta\":{\"api_version\":\"v1\"}}";
+    CHECK(detail::error_json_a4(400, message, "c\"\t1", "r\n") == expected);
 }
 
 TEST_CASE("make_correlation_id: monotonic + unique within a process", "[events][envelope][a4]") {
@@ -686,17 +768,20 @@ TEST_CASE("GET /api/v1/events: ?since param replays buffered events", "[pg][even
     REQUIRE(h.event_bus->subscriber_count(exec_id) == 1);
 }
 
-TEST_CASE("GET /api/v1/events: invalid ?since parses to no-replay (0)", "[pg][events][replay]") {
+TEST_CASE("GET /api/v1/events: an invalid ?since is a 400 and not a silent no-replay",
+          "[pg][events][replay]") {
     RestEventsHarness h;
     auto exec_id = h.make_exec("running");
     h.event_bus->publish(exec_id, "execution-progress", R"({"pending":1})", false);
-    // Garbage `since` value should not 400 — mirrors the dashboard SSE
-    // sibling which silently degrades to "no replay" rather than
-    // breaking an EventSource auto-reconnect on a stale id.
+    // #4644 flipped this from "degrades to no replay": `?since` is the caller's EXPLICIT
+    // cursor (stoull read "-1" as a cursor past every event and "5abc" as 5), so a malformed one
+    // is refused before any subscription or stream-budget lease. The `Last-Event-ID` HEADER, which a
+    // browser sends on its own reconnect, keeps the neutral no-replay outcome (see the
+    // numeric_params tests below).
     auto res = h.sink.Get("/api/v1/events?execution_id=" + exec_id + "&since=not-a-number");
     REQUIRE(res);
-    REQUIRE(res->status == 200);
-    REQUIRE(h.event_bus->subscriber_count(exec_id) == 1);
+    REQUIRE(res->status == 400);
+    REQUIRE(h.event_bus->subscriber_count(exec_id) == 0);
 }
 
 // ── OpenAPI discovery (A2) ──────────────────────────────────────────────────
@@ -710,7 +795,7 @@ TEST_CASE("OpenAPI spec lists /events under the agentic-first surface", "[pg][ev
     // documented OpenAPI surface. The text-shape check is enough — the
     // JSON parse is exercised by the OpenAPI ecosystem, not here.
     REQUIRE(res->body.find(R"("/events":)") != std::string::npos);
-    REQUIRE(res->body.find("agentic-first JSON Server-Sent Events") != std::string::npos);
+    REQUIRE(res->body.find("Authenticated JSON Server-Sent Events channel") != std::string::npos);
     REQUIRE(res->body.find("Execution:Read") != std::string::npos);
 }
 
@@ -766,10 +851,79 @@ TEST_CASE("OpenAPI spec declares ExecutionSseEvent and A4ErrorEnvelope schemas",
     // BLOCKING.
     REQUIRE(res->body.find(R"("ExecutionSseEvent":)") != std::string::npos);
     REQUIRE(res->body.find(R"("A4ErrorEnvelope":)") != std::string::npos);
-    REQUIRE(res->body.find(R"("$ref": "#/components/schemas/ExecutionSseEvent")") !=
+    // The served document is re-serialised compact, so compare the refs on the
+    // compact form and not on the spacing of the source literal.
+    const auto compact = nlohmann::json::parse(res->body).dump();
+    REQUIRE(compact.find(R"("$ref":"#/components/schemas/ExecutionSseEvent")") !=
             std::string::npos);
-    REQUIRE(res->body.find(R"("$ref": "#/components/schemas/A4ErrorEnvelope")") !=
+    REQUIRE(compact.find(R"("$ref":"#/components/schemas/A4ErrorEnvelope")") !=
             std::string::npos);
+}
+
+TEST_CASE("OpenAPI spec describes the stream-closed and stream-renew final frames (#7815)",
+          "[pg][events][discovery][a2]") {
+    RestEventsHarness h;
+    auto res = h.sink.Get("/api/v1/openapi.json");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto doc = nlohmann::json::parse(res->body);
+    const auto& schemas = doc.at("components").at("schemas");
+
+    // The envelope is one of ExecutionSseEvent's alternatives and is mapped by its discriminator.
+    const auto& sse = schemas.at("ExecutionSseEvent");
+    bool in_one_of = false;
+    for (const auto& alt : sse.at("oneOf"))
+        in_one_of = in_one_of || alt.value("$ref", "") == "#/components/schemas/ExecutionStreamClosedEvent";
+    CHECK(in_one_of);
+    bool renew_in_one_of = false;
+    for (const auto& alt : sse.at("oneOf"))
+        renew_in_one_of = renew_in_one_of ||
+                          alt.value("$ref", "") == "#/components/schemas/ExecutionStreamRenewEvent";
+    CHECK(renew_in_one_of);
+    CHECK(sse.at("discriminator").at("mapping").at("stream-closed") ==
+          "#/components/schemas/ExecutionStreamClosedEvent");
+    CHECK(sse.at("discriminator").at("mapping").at("stream-renew") ==
+          "#/components/schemas/ExecutionStreamRenewEvent");
+
+    // Its fields and closed reason set match the frame the server writes (build_close_frame in
+    // stream_authority_api.cpp; close_reason_text in stream_revalidate.cpp).
+    const auto& frame = schemas.at("ExecutionStreamClosedEvent");
+    CHECK(frame.at("properties").at("type").at("enum") == nlohmann::json::array({"stream-closed"}));
+    CHECK(frame.at("properties").at("reason").at("enum") ==
+          nlohmann::json::array({"credential_revoked", "authority_changed"}));
+    for (const char* field :
+         {"type", "reason", "retry_after_ms", "correlation_id", "execution_id"}) {
+        INFO(field);
+        CHECK(frame.at("properties").contains(field));
+        CHECK(std::find(frame.at("required").begin(), frame.at("required").end(), field) !=
+              frame.at("required").end());
+    }
+    // The 30 minute lifetime end is a different event: stream-renew, reason lifetime_expired only.
+    const auto& renew = schemas.at("ExecutionStreamRenewEvent");
+    CHECK(renew.at("properties").at("type").at("enum") == nlohmann::json::array({"stream-renew"}));
+    CHECK(renew.at("properties").at("reason").at("enum") ==
+          nlohmann::json::array({"lifetime_expired", "auth_unavailable"}));
+    for (const char* field :
+         {"type", "reason", "retry_after_ms", "correlation_id", "execution_id"}) {
+        INFO(field);
+        CHECK(renew.at("properties").contains(field));
+        const auto& req = renew.at("required");
+        CHECK(std::find(req.begin(), req.end(), field) != req.end());
+    }
+    const auto renew_desc = renew.at("description").get<std::string>();
+    CHECK(renew_desc.find("NO `id:` line") != std::string::npos);
+    CHECK(renew_desc.find("reconnect") != std::string::npos);
+
+    const auto desc = frame.at("description").get<std::string>();
+    CHECK(desc.find("NO `id:` line") != std::string::npos);
+    CHECK(desc.find("`retry:`") != std::string::npos);
+
+    // The path entry tells a client the stream is bounded and what the last frame is.
+    const auto path_desc =
+        doc.at("paths").at("/events").at("get").at("description").get<std::string>();
+    CHECK(path_desc.find("`stream-closed`") != std::string::npos);
+    CHECK(path_desc.find("`stream-renew`") != std::string::npos);
+    CHECK(path_desc.find("30 minutes") != std::string::npos);
 }
 
 // ── A4 envelope retry_after_ms overload ─────────────────────────────────────
@@ -873,8 +1027,8 @@ TEST_CASE("GET /api/v1/events: Last-Event-ID header drives replay when ?since ab
     REQUIRE(snap.size() == 3);
 }
 
-TEST_CASE("GET /api/v1/events: ?since query takes precedence over Last-Event-ID header (with "
-          "header injected)",
+TEST_CASE("GET /api/v1/events: ?since query takes precedence over Last-Event-ID header "
+          "with header injected",
           "[pg][events][replay]") {
     // Paired with the existing `?since` precedence test — that one
     // proves `?since` alone works; this one proves `?since` WINS when
@@ -1306,6 +1460,20 @@ struct RestApprovalsHarness {
     std::optional<yuzu::test::ApprovalManagerPg> approvals_bundle;
     bool session_present{true};
     bool perm_grant{true};
+    // The approval read tier (#4654): the request-level Approval:Approve answer (nullopt = the
+    // RBAC read failed; the constructor can leave the closure unwired) and who the session is. The
+    // defaults are an admin who may approve, so every pre-tier case still sees full rows.
+    std::optional<TierAuthority> tier_answer{TierAuthority::kApproveAllowed};
+    std::string session_username{"tester"};
+    int tier_calls{0};
+    // Owner admission (#4654 R8): the non-auditing Approval:Read answer (nullopt is never
+    // returned: leave the closure unwired with wire_probe=false), the session's token scope and
+    // principal kind, and every pair the route's own gate was asked about.
+    ApprovalReadProbe probe_answer{ApprovalReadProbe::kAllowed};
+    std::string session_scope_service;
+    std::string session_principal_kind;
+    int probe_calls{0};
+    int gate_read_calls{0};
     yuzu::MetricsRegistry metrics;
     RestApiV1 api;
     // compliance-officer governance finding (#2146 A2-R4): captures each
@@ -1315,7 +1483,8 @@ struct RestApprovalsHarness {
     // test silently.
     std::vector<std::tuple<std::string, std::string, std::string>> audit_calls;
 
-    explicit RestApprovalsHarness(bool with_manager = true) {
+    explicit RestApprovalsHarness(bool with_manager = true, bool wire_tier = true,
+                                  bool wire_probe = true) {
         if (with_manager)
             approvals_bundle.emplace();
         ApprovalManager* approvals = with_manager ? approvals_bundle->get() : nullptr;
@@ -1327,12 +1496,16 @@ struct RestApprovalsHarness {
                 return std::nullopt;
             }
             auth::Session s;
-            s.username = "tester";
+            s.username = session_username;
             s.role = auth::Role::admin;
+            s.token_scope_service = session_scope_service;
+            s.principal_kind = session_principal_kind;
             return s;
         };
-        auto perm_fn = [this](const httplib::Request&, httplib::Response& res, const std::string&,
-                              const std::string&) -> bool {
+        auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
+                              const std::string& type, const std::string& op) -> bool {
+            if (type == "Approval" && op == "Read")
+                ++gate_read_calls;
             if (!perm_grant) {
                 res.status = 403;
                 res.set_content(R"({"error":"forbidden"})", "application/json");
@@ -1346,6 +1519,18 @@ struct RestApprovalsHarness {
             audit_calls.emplace_back(action, result, detail);
             return true;
         };
+        if (wire_tier) {
+            api.set_approval_tier_fn([this](const httplib::Request&) {
+                ++tier_calls;
+                return tier_answer;
+            });
+        }
+        if (wire_probe) {
+            api.set_approval_read_probe_fn([this](const httplib::Request&) {
+                ++probe_calls;
+                return probe_answer;
+            });
+        }
         api.register_routes(sink, auth_fn, perm_fn, audit_fn,
                             /*rbac_store=*/nullptr,
                             /*mgmt_store=*/nullptr,
@@ -1401,6 +1586,39 @@ TEST_CASE("GET /api/v1/approvals/{id}: unknown id → 404 A4 envelope",
     auto hdr = res->get_header_value("X-Correlation-Id");
     REQUIRE_FALSE(hdr.empty());
     REQUIRE(res->body.find("\"correlation_id\":\"" + hdr + "\"") != std::string::npos);
+}
+
+TEST_CASE("GET /api/v1/approvals/{id}: a store failure answers 503, not a false 404, while a "
+          "healthy missing id is still 404 (#4654)",
+          "[pg][events][approvals][a4]") {
+    RestApprovalsHarness h;
+    auto id = h->submit("def-x", "operator1", "scope", "", ApprovalOrigin::kInstruction);
+    REQUIRE(id.has_value());
+
+    // Healthy store, unknown id: 404.
+    auto missing = h.sink.Get("/api/v1/approvals/deadbeefdeadbeefdeadbeefdeadbeef");
+    REQUIRE(missing);
+    REQUIRE(missing->status == 404);
+
+    {
+        auto lease = h.approvals_bundle->pool().acquire();
+        REQUIRE(lease);
+        pg::PgResult res =
+            pg::exec_params(lease.get(), "DROP TABLE approval_manager.approvals",
+                            std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    }
+    h.audit_calls.clear();
+
+    // The id EXISTED a moment ago: with the table gone the read fails, and the
+    // route must say so instead of answering 404.
+    auto res = h.sink.Get("/api/v1/approvals/" + *id);
+    REQUIRE(res);
+    REQUIRE(res->status == 503);
+    REQUIRE(res->body.find(R"("message":"approval store unavailable")") != std::string::npos);
+    REQUIRE(res->body.find(R"("retry_after_ms":null)") != std::string::npos);
+    REQUIRE_FALSE(res->get_header_value("X-Correlation-Id").empty());
+    CHECK(h.audit_calls.empty());
 }
 
 TEST_CASE("GET /api/v1/approvals/{id}: unwired store → 503 A4 envelope with retry",
@@ -1532,8 +1750,7 @@ TEST_CASE("GET /api/v1/approvals: audits a success read with surface/count detai
     for (const auto& [action, result, detail] : h.audit_calls) {
         if (action == "approval.read" && result == "success") {
             found = true;
-            CHECK(detail.find("surface=list") != std::string::npos);
-            CHECK(detail.find("count=1") != std::string::npos);
+            CHECK(detail == "surface=list count=1 full=1 reduced=0");
         }
     }
     CHECK(found);
@@ -1668,4 +1885,743 @@ TEST_CASE("GET /api/v1/approvals/pending/count: a genuine store failure answers 
     // Same permanent (42P01) classification as the list route above.
     REQUIRE(res->body.find(R"("message":"approval store unavailable")") != std::string::npos);
     REQUIRE(res->body.find(R"("retry_after_ms":null)") != std::string::npos);
+}
+
+// ── #4644: the replay cursor is ONE non-negative base-10 integer ─────────
+// `stoull` accepted "-1" (wrapping to a cursor past every event) and "5abc" (as 5), so a typo
+// silently replayed the wrong window. A malformed `?since` is the caller's explicit input: 400,
+// answered BEFORE the stream budget and the bus subscription are touched. A malformed
+// `Last-Event-ID` header is browser-supplied inference: the neutral "no replay", never a 400
+// that would fail a reconnect.
+TEST_CASE("GET /api/v1/events: a malformed ?since is a 400 and never subscribes",
+          "[pg][events][replay][numeric_params]") {
+    RestEventsHarness h;
+    auto exec_id = h.make_exec("running");
+    h.event_bus->publish(exec_id, "agent-transition", R"({"agent_id":"a1"})", false);
+    for (const char* bad : {"5abc", "-1", "0x10", "1e1", "", "+3", "99999999999999999999"}) {
+        INFO("since=" << bad);
+        auto res = h.sink.Get("/api/v1/events?execution_id=" + exec_id + "&since=" + bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(h.event_bus->subscriber_count(exec_id) == 0);
+    }
+}
+
+TEST_CASE("GET /api/v1/events: a malformed Last-Event-ID header is live only and not a 400",
+          "[pg][events][replay][numeric_params]") {
+    for (const char* bad : {"5abc", "-1", "0x10", "", "99999999999999999999"}) {
+        RestEventsHarness h;
+        auto exec_id = h.make_exec("running");
+        h.event_bus->publish(exec_id, "agent-transition", R"({"agent_id":"a1"})", false);
+        INFO("Last-Event-ID=" << bad);
+        auto res = h.sink.Get("/api/v1/events?execution_id=" + exec_id, {{"Last-Event-ID", bad}});
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h.event_bus->subscriber_count(exec_id) == 1);
+    }
+}
+
+// ── #4644: a malformed Last-Event-ID is LIVE ONLY, never replay-everything ─────
+// A cursor of 0 replays the whole ring buffer (every id is > 0), so the old `-> 0` fallback
+// replayed up to 1000 events as duplicates while the comment, upgrading.md and the test above
+// all said "no replay". TestRouteSink cannot drain a chunked SSE body, so the frame count is
+// taken from the REAL bus with the cursor the routes use (sse_cursor_from_header is the one
+// helper shared by /api/v1/events and the workflow stream).
+TEST_CASE("sse_cursor_from_header: a malformed header replays zero buffered events",
+          "[events][replay][numeric_params]") {
+    using yuzu::server::sse_cursor_from_header;
+    for (const char* bad : {"-1", "5abc", "0x10", "", " 3", "+3", "99999999999999999999"}) {
+        INFO("Last-Event-ID=" << bad);
+        const auto cur = sse_cursor_from_header(bad);
+        CHECK(cur.live_only);
+
+        ExecutionEventBus bus;
+        for (int i = 0; i < 3; ++i)
+            bus.publish("exec-1", "agent-transition", R"({"agent_id":"a"})", false);
+        int replayed = 0;
+        const auto sub = bus.subscribe_and_replay(
+            "exec-1", cur.since_id, [&replayed](const ExecutionEvent&) { ++replayed; });
+        CHECK(replayed == 0);
+        // Live delivery is unaffected by the maximum cursor.
+        bus.publish("exec-1", "agent-transition", R"({"agent_id":"b"})", false);
+        CHECK(replayed == 1);
+        bus.unsubscribe("exec-1", sub);
+    }
+}
+
+TEST_CASE("sse_cursor_from_header: a valid header replays exactly the tail",
+          "[events][replay][numeric_params]") {
+    using yuzu::server::sse_cursor_from_header;
+    struct Case {
+        const char* header;
+        int expected_replayed;
+    };
+    for (const Case c : {Case{"0", 3}, Case{"1", 2}, Case{"2", 1}, Case{"3", 0}, Case{"002", 1},
+                         Case{"9000", 0}}) {
+        INFO("Last-Event-ID=" << c.header);
+        const auto cur = sse_cursor_from_header(c.header);
+        CHECK_FALSE(cur.live_only);
+        ExecutionEventBus bus;
+        for (int i = 0; i < 3; ++i)
+            bus.publish("exec-1", "agent-transition", R"({"agent_id":"a"})", false);
+        int replayed = 0;
+        bus.subscribe_and_replay("exec-1", cur.since_id,
+                                 [&replayed](const ExecutionEvent&) { ++replayed; });
+        CHECK(replayed == c.expected_replayed);
+    }
+}
+
+// ── #4644: pin the ROUTE wiring (not only the helper) by draining the provider ─────
+// TestRouteSink cannot read a chunked transfer-encoding body off a socket, but the sink hands back
+// the real `httplib::Response`, whose chunked content provider can be driven directly with a
+// capturing DataSink. The provider writes only through `DataSink::write`, drains the sink queue
+// (replayed + live events) and ends with one heartbeat, so one invocation returns exactly the frames
+// the subscription has queued so far. These tests therefore count the frames the ROUTE serves:
+// a route that mapped a malformed header to cursor 0, dropped the `+1`, or lost the live-only flag
+// (which would make `since_id + 1` wrap to 0 and emit a spurious replay-gap frame) goes red here.
+namespace {
+std::string drain_sse_once(httplib::Response& res) {
+    REQUIRE(res.content_provider_);
+    return yuzu::server::test::drain_chunked_provider_once(res);
+}
+
+int count_substr(const std::string& hay, const std::string& needle) {
+    int n = 0;
+    for (auto at = hay.find(needle); at != std::string::npos; at = hay.find(needle, at + 1))
+        ++n;
+    return n;
+}
+} // namespace
+
+TEST_CASE("GET /api/v1/events route: a malformed Last-Event-ID serves live events only",
+          "[pg][events][replay][numeric_params]") {
+    for (const char* bad : {"5abc", "-1", "0x10", "99999999999999999999"}) {
+        RestEventsHarness h;
+        auto exec_id = h.make_exec("running");
+        for (int i = 0; i < 3; ++i)
+            h.event_bus->publish(exec_id, "agent-transition", R"({"agent_id":"a"})", false);
+        INFO("Last-Event-ID=" << bad);
+        auto res = h.sink.Get("/api/v1/events?execution_id=" + exec_id, {{"Last-Event-ID", bad}});
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        // One genuinely live event after the subscription: it is the ONLY frame.
+        h.event_bus->publish(exec_id, "agent-transition", R"({"agent_id":"live"})", false);
+        const auto wire = drain_sse_once(*res);
+        CHECK(count_substr(wire, "event: agent-transition") == 1);
+        CHECK(wire.find("\"live\"") != std::string::npos);
+        // `since_id + 1` must not wrap to 0 for a live-only cursor: that would fabricate a gap.
+        CHECK(count_substr(wire, "event: replay-gap") == 0);
+        CHECK(h.metrics.counter("yuzu_server_sse_api_replay_gap_total", {{"route", "events"}})
+                  .value() == 0.0);
+    }
+}
+
+TEST_CASE("GET /api/v1/events route: a valid cursor replays exactly the tail",
+          "[pg][events][replay][numeric_params]") {
+    struct Case {
+        const char* via;  // "header" or "since"
+        const char* cursor;
+        int expected_replayed;
+    };
+    for (const Case c : {Case{"header", "0", 3}, Case{"header", "1", 2}, Case{"header", "2", 1},
+                         Case{"header", "3", 0}, Case{"header", "002", 1}, Case{"since", "1", 2},
+                         Case{"since", "2", 1}, Case{"since", "3", 0}}) {
+        RestEventsHarness h;
+        auto exec_id = h.make_exec("running");
+        for (int i = 0; i < 3; ++i)
+            h.event_bus->publish(exec_id, "agent-transition", R"({"agent_id":"a"})", false);
+        INFO(c.via << "=" << c.cursor);
+        const std::string base = "/api/v1/events?execution_id=" + exec_id;
+        auto res = std::string(c.via) == "since"
+                       ? h.sink.Get(base + "&since=" + c.cursor)
+                       : h.sink.Get(base, {{"Last-Event-ID", c.cursor}});
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const auto wire = drain_sse_once(*res);
+        CHECK(count_substr(wire, "event: agent-transition") == c.expected_replayed);
+        CHECK(count_substr(wire, "event: replay-gap") == 0);
+    }
+}
+
+// A cursor ONE BELOW the oldest buffered id is exactly the gap boundary: with 1003 events published
+// the ring (cap 1000) holds ids 4..1003. `Last-Event-ID: 2` means the client missed id 3, which is no
+// longer replayable, so the route must emit ONE replay-gap frame; `3` is contiguous (4 follows 3) so it
+// must emit none. An off-by-one in the route's cursor (either direction) flips exactly one of the two.
+TEST_CASE("GET /api/v1/events route: the replay-gap boundary is exact at the ring edge",
+          "[pg][events][replay][gap][numeric_params]") {
+    for (const auto& [cursor, expected_gap] : {std::pair<const char*, int>{"2", 1},
+                                               std::pair<const char*, int>{"3", 0}}) {
+        RestEventsHarness h;
+        auto exec_id = h.make_exec("running");
+        for (int i = 0; i < 1003; ++i)
+            h.event_bus->publish(exec_id, "agent-transition", R"({"agent_id":"a"})", false);
+        const auto snap = h.event_bus->snapshot(exec_id);
+        REQUIRE_FALSE(snap.empty());
+        REQUIRE(snap.front().id == 4);
+        INFO("Last-Event-ID=" << cursor);
+        auto res = h.sink.Get("/api/v1/events?execution_id=" + exec_id, {{"Last-Event-ID", cursor}});
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const auto wire = drain_sse_once(*res);
+        CHECK(count_substr(wire, "event: replay-gap") == expected_gap);
+        CHECK(h.metrics.counter("yuzu_server_sse_api_replay_gap_total", {{"route", "events"}})
+                  .value() == static_cast<double>(expected_gap));
+    }
+}
+
+// A rejected `?since` must leave NO success audit row and must be answered BEFORE the stream
+// lease is taken: the harness default (no budget) cannot see either order, so wire a budget with
+// its single slot already held. A reorder would turn the 400 into a 429.
+TEST_CASE("GET /api/v1/events: a bad since is a 400 before the budget and before the audit row",
+          "[pg][events][admission][numeric_params]") {
+    yuzu::server::detail::StreamBudget budget{
+        yuzu::server::detail::StreamBudget::Config{/*global_cap=*/1}};
+    auto held = budget.try_acquire(yuzu::server::detail::SseSurface::kApiEvents, "someone-else",
+                                   yuzu::server::detail::kPerPrincipalApiEvents);
+    REQUIRE(held.lease);
+
+    RestEventsHarness h{/*with_bus=*/true, /*with_tracker=*/true, &budget};
+    const auto exec_id = h.make_exec("running");
+    const auto before = h.audit_log.size();
+    for (const char* bad : {"5abc", "-1", ""}) {
+        INFO("since=" << bad);
+        auto res = h.sink.Get("/api/v1/events?execution_id=" + exec_id + "&since=" + bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(budget.active() == 1);
+        CHECK(h.event_bus->subscriber_count(exec_id) == 0);
+    }
+    for (std::size_t i = before; i < h.audit_log.size(); ++i)
+        CHECK(h.audit_log[i].result != "success");
+}
+
+// ── Bound tickets (#6062): the frozen request on the A4 read shape ─────────────
+
+TEST_CASE("GET /api/v1/approvals/{id} and the list: a bound ticket carries request/digest/roots; "
+          "an unbound row is unchanged; same Approval:Read gate",
+          "[pg][events][approvals][a4][bound]") {
+    RestApprovalsHarness h;
+    auto plain = h->submit("def-plain", "alice", "tag:prod", "", ApprovalOrigin::kInstruction);
+    REQUIRE(plain.has_value());
+    const std::string request = R"({"definition":{"name":"Block RDP","hash":"abc"},"targets":["host-1"]})";
+    auto bound = h->submit_bound("guardian.deploy.r1", "alice", "", ApprovalOrigin::kGuardianDeploy,
+                                 BoundRequest{request, {"designer1"}});
+    REQUIRE(bound.has_value());
+
+    SECTION("single fetch") {
+        auto res = h.sink.Get("/api/v1/approvals/" + *bound);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const auto data = nlohmann::json::parse(res->body)["data"];
+        REQUIRE(data["request"].is_object());
+        CHECK(data["request"]["definition"]["name"] == "Block RDP");
+        CHECK(data["request_digest"].get<std::string>().size() == 64);
+        CHECK(data["excluded_roots"] == nlohmann::json::array({"designer1"}));
+
+        auto unbound = h.sink.Get("/api/v1/approvals/" + *plain);
+        REQUIRE(unbound);
+        const auto row = nlohmann::json::parse(unbound->body)["data"];
+        CHECK(row.size() == 9);
+        CHECK_FALSE(row.contains("request"));
+    }
+    SECTION("list") {
+        auto res = h.sink.Get("/api/v1/approvals");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const auto j = nlohmann::json::parse(res->body);
+        REQUIRE(j["data"].size() == 2);
+        int bound_rows = 0;
+        for (const auto& row : j["data"]) {
+            if (row["id"] == *bound) {
+                ++bound_rows;
+                CHECK(row["request"].is_object());
+                CHECK(row.contains("request_digest"));
+                CHECK(row.contains("excluded_roots"));
+            } else {
+                CHECK(row.size() == 9);
+            }
+        }
+        CHECK(bound_rows == 1);
+    }
+    SECTION("a caller without Approval:Read gets neither (the gate is unchanged)") {
+        h.perm_grant = false;
+        auto one = h.sink.Get("/api/v1/approvals/" + *bound);
+        REQUIRE(one);
+        CHECK(one->status == 403);
+        CHECK(one->body.find("request_digest") == std::string::npos);
+        auto list = h.sink.Get("/api/v1/approvals");
+        REQUIRE(list);
+        CHECK(list->status == 403);
+        CHECK(list->body.find("request_digest") == std::string::npos);
+    }
+}
+
+// ── The approval read tier on the v1 surfaces (#4654) ────────────────────────────────────
+
+namespace {
+
+constexpr const char* kTierWithheld[] = {"request", "scope_expression", "excluded_roots",
+                                         "review_comment"};
+
+/// A bound ticket with every withheld field populated: a scope expression, a frozen request with a
+/// three-entry targets array, excluded roots, and a review comment (from a rejection).
+std::string mint_populated_bound_ticket(ApprovalManager& mgr, const std::string& submitter) {
+    auto id = mgr.submit_bound("guardian.deploy.r1", submitter, "ostype = 'windows'",
+                               ApprovalOrigin::kGuardianDeploy,
+                               BoundRequest{R"({"definition":{"name":"Block RDP"},)"
+                                            R"("targets":["host-1","host-2","host-3"]})",
+                                            {"designer1"}});
+    REQUIRE(id.has_value());
+    REQUIRE(mgr.reject(*id, "reviewer9", "private reviewer note").has_value());
+    return *id;
+}
+
+void check_reduced_row(const nlohmann::json& row, const std::string& id) {
+    for (const char* field : kTierWithheld)
+        CHECK_FALSE(row.contains(field));
+    CHECK(row["redacted"] == true);
+    CHECK(row["id"] == id);
+    CHECK(row["submitted_by"] == "submitter1");
+    CHECK(row["reviewed_by"] == "reviewer9");
+    CHECK(row["request_digest"].get<std::string>().size() == 64);
+    CHECK(row["target_count"] == 3);
+}
+
+void check_nothing_withheld_leaks(const std::string& body) {
+    for (const char* secret :
+         {"Block RDP", "host-1", "designer1", "private reviewer note", "ostype"})
+        CHECK(body.find(secret) == std::string::npos);
+}
+
+} // namespace
+
+TEST_CASE("read tier: GET /api/v1/approvals withholds a populated request from a principal "
+          "outside the tier",
+          "[pg][events][approvals][read_tier]") {
+    RestApprovalsHarness h;
+    h.session_username = "outsider1";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "submitter1");
+
+    auto res = h.sink.Get("/api/v1/approvals");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto j = nlohmann::json::parse(res->body);
+    REQUIRE(j["data"].size() == 1);
+    check_reduced_row(j["data"][0], id);
+    check_nothing_withheld_leaks(res->body);
+    // The list, its count and its paging are the same at both tiers.
+    CHECK(j["pagination"]["total"] == 1);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=list count=1 full=0 reduced=1");
+    CHECK(h.tier_calls == 1); // once per request, not per row
+}
+
+TEST_CASE("read tier: GET /api/v1/approvals/{id} withholds a populated request from a principal "
+          "outside the tier",
+          "[pg][events][approvals][read_tier]") {
+    RestApprovalsHarness h;
+    h.session_username = "outsider1";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "submitter1");
+
+    auto res = h.sink.Get("/api/v1/approvals/" + id);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    check_reduced_row(nlohmann::json::parse(res->body)["data"], id);
+    check_nothing_withheld_leaks(res->body);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "status=rejected tier=reduced");
+}
+
+TEST_CASE("read tier: GET /api/v1/approvals and /{id} give a caller who may approve the full rows",
+          "[pg][events][approvals][read_tier]") {
+    RestApprovalsHarness h; // defaults: may approve
+    const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "submitter1");
+    const auto direct = approval_row_json(*h->get(id), ApprovalReadTier::kFull);
+
+    auto one = h.sink.Get("/api/v1/approvals/" + id);
+    REQUIRE(one);
+    REQUIRE(one->status == 200);
+    CHECK(nlohmann::json::parse(one->body)["data"] == direct);
+    auto list = h.sink.Get("/api/v1/approvals");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    CHECK(nlohmann::json::parse(list->body)["data"][0] == direct);
+    REQUIRE(h.audit_calls.size() == 2);
+    CHECK(std::get<2>(h.audit_calls[0]) == "status=rejected tier=full");
+    CHECK(std::get<2>(h.audit_calls[1]) == "surface=list count=1 full=1 reduced=0");
+}
+
+TEST_CASE("read tier: GET /api/v1/approvals shows a submitter without approve authority their own "
+          "ticket in full and another's reduced",
+          "[pg][events][approvals][read_tier]") {
+    RestApprovalsHarness h;
+    h.session_username = "carol";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    const auto mine = mint_populated_bound_ticket(*h.approvals_bundle->get(), "carol");
+    const auto theirs = mint_populated_bound_ticket(*h.approvals_bundle->get(), "dave");
+
+    auto list = h.sink.Get("/api/v1/approvals");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    const auto data = nlohmann::json::parse(list->body)["data"];
+    REQUIRE(data.size() == 2);
+    for (const auto& row : data) {
+        if (row["id"] == mine) {
+            CHECK(row.contains("request"));
+            CHECK(row.contains("scope_expression"));
+            CHECK_FALSE(row.contains("redacted"));
+        } else {
+            REQUIRE(row["id"] == theirs);
+            CHECK_FALSE(row.contains("request"));
+            CHECK(row["redacted"] == true);
+        }
+    }
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=list count=2 full=1 reduced=1");
+
+    // The detail route applies the same submitter rule.
+    auto own = h.sink.Get("/api/v1/approvals/" + mine);
+    REQUIRE(own);
+    CHECK(nlohmann::json::parse(own->body)["data"].contains("request"));
+    auto other = h.sink.Get("/api/v1/approvals/" + theirs);
+    REQUIRE(other);
+    CHECK(nlohmann::json::parse(other->body)["data"]["redacted"] == true);
+}
+
+TEST_CASE("read tier: the v1 approval routes answer 503 with no rows when the tier cannot be "
+          "decided or is unwired",
+          "[pg][events][approvals][read_tier]") {
+    SECTION("the RBAC read failed") {
+        RestApprovalsHarness h;
+        h.tier_answer = std::nullopt;
+        const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "submitter1");
+        for (const std::string path : {std::string("/api/v1/approvals"), "/api/v1/approvals/" + id}) {
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(res->body.find(R"("retry_after_ms":5000)") != std::string::npos);
+            check_nothing_withheld_leaks(res->body);
+            CHECK(res->body.find(id) == std::string::npos);
+        }
+        // One failure row per refusal (#4654 adb-2), the list and then the single ticket.
+        REQUIRE(h.audit_calls.size() == 2);
+        CHECK(h.audit_calls[0] == std::make_tuple("approval.read", "failure",
+                                                  "read tier unavailable; surface=list"));
+        CHECK(h.audit_calls[1] == std::make_tuple("approval.read", "failure",
+                                                  "read tier unavailable; surface=detail"));
+    }
+    SECTION("the tier closure is unwired") {
+        RestApprovalsHarness h(/*with_manager=*/true, /*wire_tier=*/false);
+        const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "submitter1");
+        for (const std::string path : {std::string("/api/v1/approvals"), "/api/v1/approvals/" + id}) {
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            check_nothing_withheld_leaks(res->body);
+        }
+        REQUIRE(h.audit_calls.size() == 2);
+        CHECK(std::get<1>(h.audit_calls[0]) == "failure");
+        CHECK(std::get<2>(h.audit_calls[0]) == "read tier unavailable; surface=list");
+        CHECK(std::get<1>(h.audit_calls[1]) == "failure");
+        CHECK(std::get<2>(h.audit_calls[1]) == "read tier unavailable; surface=detail");
+    }
+}
+
+TEST_CASE("read tier: GET /api/v1/approvals reduces an unbound file-search job subject and an MCP "
+          "canonical-arguments blob for an outside reader",
+          "[pg][events][approvals][read_tier]") {
+    namespace fsj = yuzu::server::file_search_job;
+    RestApprovalsHarness h;
+    h.session_username = "outsider1";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    // Unbound tickets whose scope_expression carries the request content, minted the way
+    // file_search_job_routes.cpp (the subject function itself) and execute_instruction do.
+    auto job = h->submit(std::string(fsj::kApprovalDefinitionId), "submitter1",
+                         fsj::approval_subject("C:\\secrets", "*.kdbx", "file", 2, "abc123"), "",
+                         ApprovalOrigin::kFileSearchJob);
+    REQUIRE(job.has_value());
+    auto blob = h->submit("mcp.execute_instruction", "submitter1",
+                          R"({"agent_ids":["host-1"],"definition_id":"x"})", "", ApprovalOrigin::kMcp);
+    REQUIRE(blob.has_value());
+
+    auto res = h.sink.Get("/api/v1/approvals");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto data = nlohmann::json::parse(res->body)["data"];
+    REQUIRE(data.size() == 2);
+    for (const auto& row : data) {
+        CHECK_FALSE(row.contains("scope_expression"));
+        CHECK_FALSE(row.contains("review_comment"));
+        CHECK(row["redacted"] == true);
+        CHECK_FALSE(row.contains("target_count")); // unbound: no frozen request
+    }
+    for (const char* secret : {"kdbx", "secrets", "host-1", "agent_ids", "abc123"})
+        CHECK(res->body.find(secret) == std::string::npos);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=list count=2 full=0 reduced=2");
+}
+
+// ── Owner admission on the v1 approval reads (#4654 R8/R8a) ─────────────────────────────────
+//
+// A caller the Approval:Read probe definitively refused (a submitter whose grant is gone, or who
+// never had one) reads only their OWN tickets. The harness's gate (`perm_grant = false`) models the
+// route's own refusal; `probe_answer` models the non-auditing probe.
+
+namespace {
+
+/// A caller with no Approval:Read: the probe says denied and the route's own gate refuses.
+void as_owner_mode_caller(RestApprovalsHarness& h, const std::string& username) {
+    h.session_username = username;
+    h.perm_grant = false;
+    h.probe_answer = ApprovalReadProbe::kDenied;
+    h.tier_answer = TierAuthority::kApproveDenied;
+}
+
+std::string submit_plain(RestApprovalsHarness& h, const std::string& submitter) {
+    auto id = h->submit("def-owner", submitter, "tag:prod", "", ApprovalOrigin::kInstruction);
+    REQUIRE(id.has_value());
+    return *id;
+}
+
+bool wrote_read_row(const RestApprovalsHarness& h) {
+    return std::any_of(h.audit_calls.begin(), h.audit_calls.end(),
+                       [](const auto& c) { return std::get<0>(c) == "approval.read"; });
+}
+
+} // namespace
+
+TEST_CASE("owner admission: GET /api/v1/approvals/{id} serves a submitter their own ticket in full "
+          "and audits admission=owner",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "carol");
+
+    auto res = h.sink.Get("/api/v1/approvals/" + id);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto row = nlohmann::json::parse(res->body)["data"];
+    CHECK(row["id"] == id);
+    CHECK(row.contains("request"));
+    CHECK(row.contains("scope_expression"));
+    CHECK_FALSE(row.contains("redacted"));
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<0>(h.audit_calls[0]) == "approval.read");
+    CHECK(std::get<2>(h.audit_calls[0]) == "status=rejected tier=full admission=owner");
+    CHECK(h.probe_calls == 1);
+    CHECK(h.tier_calls == 0); // the tier probe is not consulted in owner mode
+    CHECK(h.gate_read_calls == 0); // an owner-admitted read never runs the refusing gate
+}
+
+TEST_CASE("owner admission: another caller's ticket and a nonexistent id both answer the gate's 403",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    const auto theirs = submit_plain(h, "dave");
+
+    for (const std::string id : {theirs, std::string("0123456789abcdef0123456789abcdef")}) {
+        h.gate_read_calls = 0;
+        auto res = h.sink.Get("/api/v1/approvals/" + id);
+        REQUIRE(res);
+        INFO("id " << id);
+        CHECK(res->status == 403); // never 404, never 200
+        CHECK(h.gate_read_calls == 1); // the standard refusal ran, so the standard denial row is written
+        CHECK(res->body.find("dave") == std::string::npos);
+        CHECK(res->body.find("tag:prod") == std::string::npos);
+    }
+    CHECK_FALSE(wrote_read_row(h));
+}
+
+TEST_CASE("owner admission: GET /api/v1/approvals answers exactly the caller's own tickets, "
+          "filtered in the query, never another's",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    // carol's tickets are the OLDEST: a post-filter over the newest 100 rows would lose them.
+    const auto mine1 = submit_plain(h, "carol");
+    const auto mine2 = submit_plain(h, "carol");
+    for (int i = 0; i < 101; ++i)
+        submit_plain(h, "dave");
+
+    auto res = h.sink.Get("/api/v1/approvals?status=pending");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto j = nlohmann::json::parse(res->body);
+    REQUIRE(j["data"].size() == 2);
+    for (const auto& row : j["data"]) {
+        CHECK(row["submitted_by"] == "carol");
+        CHECK(row.contains("scope_expression")); // full: all of them are the caller's own
+        CHECK_FALSE(row.contains("redacted"));
+    }
+    CHECK(j["pagination"]["total"] == 2);
+    CHECK_FALSE(j["pagination"].contains("result_truncated_by_cap"));
+    CHECK(res->body.find(mine1) != std::string::npos);
+    CHECK(res->body.find(mine2) != std::string::npos);
+    CHECK(res->body.find("dave") == std::string::npos);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=list count=2 full=2 reduced=0 admission=owner");
+    CHECK(h.tier_calls == 0);
+}
+
+TEST_CASE("owner admission: a submitted_by filter naming anyone else is the gate's 403; naming "
+          "oneself is served",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    submit_plain(h, "carol");
+    submit_plain(h, "dave");
+
+    h.gate_read_calls = 0;
+    auto other = h.sink.Get("/api/v1/approvals?submitted_by=dave");
+    REQUIRE(other);
+    CHECK(other->status == 403);
+    CHECK(h.gate_read_calls == 1);
+    CHECK(other->body.find("dave") == std::string::npos);
+    CHECK_FALSE(wrote_read_row(h));
+
+    auto self = h.sink.Get("/api/v1/approvals?submitted_by=carol");
+    REQUIRE(self);
+    REQUIRE(self->status == 200);
+    CHECK(nlohmann::json::parse(self->body)["data"].size() == 1);
+}
+
+TEST_CASE("owner admission: GET /api/v1/approvals/pending/count is the caller's OWN pending count",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    submit_plain(h, "carol");
+    submit_plain(h, "carol");
+    const auto decided = submit_plain(h, "carol");
+    REQUIRE(h->approve(decided, "reviewer9", "ok").has_value());
+    for (int i = 0; i < 3; ++i)
+        submit_plain(h, "dave");
+
+    auto res = h.sink.Get("/api/v1/approvals/pending/count");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(nlohmann::json::parse(res->body)["data"]["count"] == 2);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=count count=2 admission=owner");
+}
+
+TEST_CASE("owner admission: the v1 own pending count is not capped at 100 rows and counts "
+          "expired-but-pending rows like the fleet count (#4654 C1)",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    yuzu::test::seed_pending_for(h.approvals_bundle->pool(), "mine-", "carol", 101, 60);
+    yuzu::test::seed_pending_for(h.approvals_bundle->pool(), "stale-", "carol", 4,
+                                 yuzu::server::kApprovalTicketTtlSeconds + 60);
+    yuzu::test::seed_pending_for(h.approvals_bundle->pool(), "theirs-", "dave", 7, 60);
+
+    auto res = h.sink.Get("/api/v1/approvals/pending/count");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(nlohmann::json::parse(res->body)["data"]["count"] == 105);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=count count=105 admission=owner");
+}
+
+TEST_CASE("owner admission: a service-scoped or engine session is refused on every v1 approval "
+          "read, and the probe is never asked",
+          "[pg][events][approvals][owner_admission]") {
+    for (const bool engine : {false, true}) {
+        RestApprovalsHarness h;
+        as_owner_mode_caller(h, "carol"); // the minting account owns this ticket
+        if (engine)
+            h.session_principal_kind = "engine";
+        else
+            h.session_scope_service = "billing";
+        const auto mine = submit_plain(h, "carol");
+        INFO((engine ? "engine session" : "service-scoped session"));
+        for (const std::string path :
+             {"/api/v1/approvals/" + mine, std::string("/api/v1/approvals"),
+              std::string("/api/v1/approvals/pending/count")}) {
+            INFO(path);
+            h.gate_read_calls = 0;
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 403);
+            CHECK(h.gate_read_calls == 1);
+            CHECK(res->body.find(mine) == std::string::npos);
+        }
+        CHECK(h.probe_calls == 0);
+        CHECK(h.audit_calls.empty());
+    }
+}
+
+TEST_CASE("owner admission: an unreadable RBAC store is a 503 with no rows and no owner admission",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    h.probe_answer = ApprovalReadProbe::kUnavailable;
+    const auto mine = submit_plain(h, "carol");
+    for (const std::string path : {"/api/v1/approvals/" + mine, std::string("/api/v1/approvals"),
+                                   std::string("/api/v1/approvals/pending/count")}) {
+        INFO(path);
+        auto res = h.sink.Get(path);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->body.find(mine) == std::string::npos);
+    }
+    // One failure row per refusal (#4654 adb-2), in request order: detail, list, count.
+    REQUIRE(h.audit_calls.size() == 3);
+    const char* const surfaces[] = {"detail", "list", "count"};
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK(std::get<0>(h.audit_calls[i]) == "approval.read");
+        CHECK(std::get<1>(h.audit_calls[i]) == "failure");
+        CHECK(std::get<2>(h.audit_calls[i]) ==
+              std::string("read tier unavailable; surface=") + surfaces[i]);
+    }
+    CHECK(h.gate_read_calls == 0);
+}
+
+TEST_CASE("owner admission: an empty username is never an owner, and an unwired probe leaves the "
+          "routes as they were",
+          "[pg][events][approvals][owner_admission]") {
+    SECTION("empty username") {
+        RestApprovalsHarness h;
+        as_owner_mode_caller(h, "");
+        const auto id = submit_plain(h, "someone");
+        for (const std::string path : {"/api/v1/approvals/" + id, std::string("/api/v1/approvals")}) {
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 403);
+        }
+        CHECK(h.audit_calls.empty());
+    }
+    SECTION("unwired probe") {
+        RestApprovalsHarness h(/*with_manager=*/true, /*wire_tier=*/true, /*wire_probe=*/false);
+        as_owner_mode_caller(h, "carol");
+        const auto mine = submit_plain(h, "carol");
+        for (const std::string path : {"/api/v1/approvals/" + mine, std::string("/api/v1/approvals"),
+                                       std::string("/api/v1/approvals/pending/count")}) {
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 403);
+        }
+        CHECK(h.audit_calls.empty());
+    }
+}
+
+TEST_CASE("owner admission: a caller WITH Approval:Read is served exactly as before, through the "
+          "gate, with no owner marker",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h; // gate grants; probe says allowed
+    h.session_username = "carol";
+    submit_plain(h, "carol");
+    submit_plain(h, "dave");
+
+    auto list = h.sink.Get("/api/v1/approvals");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    CHECK(nlohmann::json::parse(list->body)["data"].size() == 2); // the whole queue, not just hers
+    auto count = h.sink.Get("/api/v1/approvals/pending/count");
+    REQUIRE(count);
+    CHECK(nlohmann::json::parse(count->body)["data"]["count"] == 2);
+    CHECK(h.gate_read_calls == 2); // the route's own gate decided both
+    for (const auto& c : h.audit_calls)
+        CHECK(std::get<2>(c).find("admission=owner") == std::string::npos);
 }

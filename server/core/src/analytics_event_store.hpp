@@ -52,6 +52,8 @@
 /// `sqlite3_changes()`.
 
 #include "analytics_event.hpp"
+#include "analytics_sink_destination.hpp" // ClickHouseTarget
+#include "bounded_resolver.hpp"           // net::LookupFn
 
 #include <atomic>
 #include <cstddef>
@@ -136,6 +138,20 @@ public:
     /// Stop the background drain thread.
     void stop_drain();
 
+    /// Test hook: run exactly ONE synchronous drain pass on the calling thread
+    /// (`drain_batch()`), bypassing the drain thread's 1 s sleep loop, so a test
+    /// observes a drain without waiting `drain_interval_seconds_`. Do not call it
+    /// while the drain thread is running. Production code MUST NOT call this — no
+    /// caller in `server/core/src/**` references it.
+    void drain_once_for_test();
+
+    /// Test hook: true while the background drain thread is started and not yet
+    /// stopped (`drain_thread_.joinable()`), so a test can assert the sticky-stop
+    /// latch kept `start_drain()` from restarting it. Call it from the thread that
+    /// called `start_drain()`/`stop_drain()`: the read is unsynchronised. Production
+    /// code MUST NOT call this — no caller in `server/core/src/**` references it.
+    [[nodiscard]] bool drain_running_for_test() const;
+
 private:
     pg::PgPool& pool_;
     bool open_{false};
@@ -191,9 +207,22 @@ private:
 /// Factory: create a JSONL file sink.
 std::unique_ptr<AnalyticsEventSink> make_jsonlines_sink(const std::filesystem::path& path);
 
-/// Factory: create a ClickHouse HTTP sink.
+/// Collaborators of the ClickHouse sink. `metrics` may be null (no counter); `lookup` is the
+/// resolver test seam (empty in production: the system resolver), and `pool` the pool seam.
+struct ClickHouseSinkOptions {
+    yuzu::MetricsRegistry* metrics{nullptr};
+    net::LookupFn lookup;
+    /// Resolver pool for the delivery-time name lookup; empty in production (the delivery pool).
+    std::shared_ptr<net::ResolverPool> pool;
+};
+
+/// Factory: create a ClickHouse HTTP sink for a target `parse_clickhouse_url` accepted. Every
+/// delivery vets the destination under `DestinationPolicy::legacy_delivery()` (never-allowed
+/// address tier refused; loopback and private accepted) and connects pinned to the vetted address.
+/// `options` is required (no default), so a caller states its metrics and resolver.
 std::unique_ptr<AnalyticsEventSink>
-make_clickhouse_sink(const std::string& url, const std::string& database, const std::string& table,
-                     const std::string& username, const std::string& password);
+make_clickhouse_sink(ClickHouseTarget target, const std::string& database, const std::string& table,
+                     const std::string& username, const std::string& password,
+                     ClickHouseSinkOptions options);
 
 } // namespace yuzu::server

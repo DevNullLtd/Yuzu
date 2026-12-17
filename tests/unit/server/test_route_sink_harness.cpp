@@ -118,8 +118,8 @@ TEST_CASE("TestRouteSink: media type follows httplib's extract_media_type rules"
         CHECK(p.saw_param);
     }
     SECTION("a whitespace-padded value cannot be injected at all — set_header drops it") {
-        // NOT a media-type rule: httplib::Request::set_header (httplib.h:9436)
-        // silently discards any value failing is_field_value, and surrounding
+        // NOT a media-type rule: httplib::Request::set_header (httplib.h v0.59.0:8185-8188, 10267)
+        // silently discards any value failing is_field_valid, and surrounding
         // whitespace fails it. On the wire httplib trims the value long before
         // set_header, so this padding is unreachable in production — the sink
         // ends up with NO Content-Type and therefore does not parse the body.
@@ -166,4 +166,54 @@ TEST_CASE("TestRouteSink: an unmatched route returns nullptr", "[server][routesi
     CHECK(p.sink.dispatch("POST", "/nope", "", kForm) == nullptr);
     CHECK(p.sink.dispatch("GET", "/probe", "") == nullptr); // right path, wrong method
     CHECK(p.calls == 0);
+}
+
+TEST_CASE("drive_chunked_provider_once reports the provider's return value and whether it called done",
+          "[route_sink][chunked][7815]") {
+    using yuzu::server::test::drive_chunked_provider_once;
+    const auto make = [](bool call_done, bool ret) {
+        httplib::Response res;
+        res.set_chunked_content_provider("text/event-stream",
+                                         [call_done, ret](size_t, httplib::DataSink& sink) {
+                                             sink.write("event: x\n\n", 10);
+                                             if (call_done)
+                                                 sink.done();
+                                             return ret;
+                                         });
+        return res;
+    };
+
+    {   // a clean end: done(), then true
+        auto res = make(true, true);
+        const auto run = drive_chunked_provider_once(res);
+        CHECK(run.body == "event: x\n\n");
+        CHECK(run.returned);
+        CHECK(run.done_called);
+    }
+    {   // a truncated end: false, no done()
+        auto res = make(false, false);
+        const auto run = drive_chunked_provider_once(res);
+        CHECK(run.body == "event: x\n\n");
+        CHECK_FALSE(run.returned);
+        CHECK_FALSE(run.done_called);
+    }
+    {   // an open body: true, no done()
+        auto res = make(false, true);
+        const auto run = drive_chunked_provider_once(res);
+        CHECK(run.returned);
+        CHECK_FALSE(run.done_called);
+    }
+    {   // done() then false still reports both facts
+        auto res = make(true, false);
+        const auto run = drive_chunked_provider_once(res);
+        CHECK_FALSE(run.returned);
+        CHECK(run.done_called);
+    }
+    {   // no provider at all
+        httplib::Response res;
+        const auto run = drive_chunked_provider_once(res);
+        CHECK(run.body.empty());
+        CHECK_FALSE(run.returned);
+        CHECK_FALSE(run.done_called);
+    }
 }

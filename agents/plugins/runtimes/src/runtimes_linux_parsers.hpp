@@ -6,7 +6,8 @@
  * Two halves: a PORTABLE pure layer (failure tokens, errno -> token maps, path
  * helpers) that compiles on every OS, and a WALK SHELL (`#if !defined(_WIN32)`,
  * because agents/shared/posix_dir_walk.hpp is POSIX-only) holding
- * `dotnet_rows_at` / `jvm_rows_at` and the injected-root leg body
+ * `dotnet_rows_at` / `jvm_rows_at` / `python_rows_at` (and the walk layer the macOS python walk
+ * reuses, runtimes_macos_parsers.hpp) and the injected-root leg body
  * `run_linux_at`.
  *
  * WHAT IS READ (<root> + a literal, rung 1, zero subprocess):
@@ -17,8 +18,13 @@
  *           <d>/release (parse_release_file). A home with no `release` file but a
  *           bin/java or jre/bin/java (some distro OpenJDK 8 packages, e.g. Ubuntu and
  *           Rocky, ship none) is reported with an unknown version and `release_missing`.
+ *   python  usr/bin, usr/local/bin and var/usrlocal/bin (rpm-ostree hosts, where /usr/local is a
+ *           symlink to ../var/usrlocal): the file NAMES `python3.<minor>` (regular files only). The
+ *           version is major.minor from the name; the patch level is not read (it needs the
+ *           interpreter) and that limit is documented, not a constraint token. A symlinked
+ *           `python3.X` entry (a distro alias) is skipped, the alias rule below.
  *   NOT walked: any other location (an Oracle-RPM /usr/java, tarball installs under
- *   /usr/local or a home directory). "None found" covers the roots above only.
+ *   /usr/local or a home directory; a venv or pyenv python). "None found" covers the roots above only.
  *
  * SYMLINK SAFETY. Every directory is opened O_RDONLY|O_DIRECTORY|O_NOFOLLOW
  * (private copy of autoruns_macos.cpp's open_dir_no_follow_checked /
@@ -64,12 +70,15 @@
  * NETWORK MOUNTS ARE NOT WALKED. An open/getdents on a hard NFS/CIFS/FUSE mount
  * whose server is down blocks in the kernel with no deadline and pins one of the
  * agent's shared command workers. The production leg reads /proc/self/mountinfo
- * once, at dispatch start (scan_mounts, streamed: a container host's table runs to
- * tens of megabytes); a candidate root that is on, under or contains a network
- * mount (yuzu::shared::is_network_fstype) is skipped BEFORE any syscall touches it
- * and records `network_fs_skipped`. A healthy network-mounted JDK is skipped too,
- * and a network-typed `/` skips every candidate. When the table cannot be read in
- * full the walk runs guarded only by the mounts read (`mountinfo_unreadable`).
+ * once, at dispatch start, through the shared bounded reader
+ * (yuzu::shared::fs_walk::read_network_mounts, agents/shared/mount_table_read.hpp,
+ * streamed: a container host's table runs to tens of megabytes); a candidate root
+ * that is on, under or contains a network mount (yuzu::shared::is_network_fstype) is
+ * skipped BEFORE any syscall touches it and records `network_fs_skipped`. A healthy
+ * network-mounted JDK is skipped too, and a network-typed `/` skips every candidate.
+ * When one line of the table cannot be parsed the walk runs guarded by the mounts parsed from the
+ * other lines; when the read fails or passes a bound of the shared reader there are no mounts and the
+ * walk has no mount guard. Either way it records `mountinfo_unreadable`.
  * Residuals a plugin cannot close: a mount that appears after the snapshot, a
  * STACKED filesystem (an overlay, ecryptfs or loop device over a dead network mount
  * reports its own local type), a network or FUSE type the deny-list does not name
@@ -79,7 +88,9 @@
 
 #include "runtimes_legs.hpp"
 #include "runtimes_parsers.hpp"
+#include "runtimes_python_parsers.hpp"
 
+#include <mount_table_read.hpp> // yuzu::shared::fs_walk::read_network_mounts (agents/shared)
 #include <network_fstype.hpp> // yuzu::shared::is_network_fstype (agents/shared)
 
 #include <algorithm>
@@ -134,16 +145,6 @@ inline constexpr std::string_view kTokMountinfoUnreadable = "linux:runtimes:moun
 inline constexpr std::size_t kMaxDirEntries = 16384;
 /// `release` read bound.
 inline constexpr std::size_t kMaxReleaseBytes = 64 * 1024;
-/// `/proc/self/mountinfo` is STREAMED, not slurped: procfs reports st_size 0 and a container host's
-/// table runs to tens of megabytes (16k mounts measured at 24.7 MB), so a whole-file cap fails the
-/// guard OPEN on exactly the busiest hosts and a larger one multiplies memory by the command pool.
-/// Bounds: kMountinfoChunk bytes per read; an unfinished line longer than kMaxMountinfoLine (a real
-/// line is a few KiB, an overlay with hundreds of layers ~100 KiB) is dropped, not kept, and
-/// scanning resumes at its newline (a line over 2 x the chunk is always dropped); and a runaway
-/// bound on the whole read.
-inline constexpr std::size_t kMountinfoChunk = 64 * 1024;
-inline constexpr std::size_t kMaxMountinfoLine = 64 * 1024;
-inline constexpr std::size_t kMaxMountinfoBytes = 256 * 1024 * 1024;
 
 /// Aggregate bounds for ONE action's walk, shared by every root and nesting level. A real host
 /// holds tens of runtimes; these leave two orders of magnitude of headroom while capping what a
@@ -163,8 +164,9 @@ struct WalkLimits {
 
 /// Everything a walk needs besides the root: its bounds and the absolute mount points of the
 /// network filesystems to keep away from (empty: no guard, the unit-suite default).
-/// `mountinfo_unreadable`: the mount table could not be read in full (the walk still runs, guarded
-/// by the mounts read).
+/// `mountinfo_unreadable`: the mount table was not read whole. A line that could not be parsed leaves the
+/// mounts parsed from the other lines as the guard; a read that failed or passed a bound leaves no mounts, so
+/// the walk has no mount guard.
 struct WalkConfig {
     WalkLimits limits{};
     std::vector<std::string> network_mounts{};
@@ -231,6 +233,13 @@ inline constexpr std::array<std::string_view, 3> kDotnetRoots{"usr/share/dotnet"
 // jvm dispatch would report `symlink_refused` for opt/java; with it the link is a covered alias.
 inline constexpr std::array<std::string_view, 4> kJvmRoots{"usr/lib/jvm", "opt/java", "usr/lib64/jvm",
                                                            "var/opt/java"};
+// python: the distro interpreters (/usr/bin) and a source build's `make install` (/usr/local/bin). The
+// sibling alias rule applies: a symlinked /usr/local naming the other candidate is a covered alias.
+// var/usrlocal/bin: on rpm-ostree hosts (Fedora CoreOS, Silverblue, RHCOS, RHEL Edge) /usr/local is a
+// symlink to ../var/usrlocal, so without this candidate every python dispatch would report
+// `symlink_refused` for usr/local/bin; with it the link is a covered alias.
+inline constexpr std::array<std::string_view, 3> kPythonRoots{"usr/bin", "usr/local/bin",
+                                                              "var/usrlocal/bin"};
 
 /// Lexically normalises a root-relative path: empty and `.` components dropped,
 /// `..` pops one. nullopt when a `..` would climb above the root. Pure text --
@@ -275,69 +284,11 @@ inline constexpr std::array<std::string_view, 4> kJvmRoots{"usr/lib/jvm", "opt/j
 
 // -- network-mount guard (pure) ---------------------------------------------------
 
-/// Decodes the octal escapes /proc/self/mountinfo uses inside a field (\040 space, \011 tab,
-/// \012 newline, \134 backslash). A malformed escape is kept verbatim.
-[[nodiscard]] inline std::string unescape_mountinfo(std::string_view s) {
-    std::string out;
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        const bool octal = s[i] == '\\' && i + 3 < s.size() && s[i + 1] >= '0' && s[i + 1] <= '3' &&
-                           s[i + 2] >= '0' && s[i + 2] <= '7' && s[i + 3] >= '0' && s[i + 3] <= '7';
-        if (!octal) {
-            out += s[i];
-            continue;
-        }
-        out += static_cast<char>(((s[i + 1] - '0') << 6) | ((s[i + 2] - '0') << 3) | (s[i + 3] - '0'));
-        i += 3;
-    }
-    return out;
-}
-
-/// The mount points of network-backed filesystems in /proc/self/mountinfo text. A line is
-/// `id parent maj:min root mount_point options [optional...] - fstype source super_options`;
-/// the mount point is field 5 and the filesystem type follows the ` - ` separator. A malformed
-/// line is skipped (it names no mount we can avoid); a well-formed line of a local type is not
-/// reported.
-[[nodiscard]] inline std::vector<std::string> network_mount_points(std::string_view mountinfo) {
-    std::vector<std::string> out;
-    std::size_t pos = 0;
-    while (pos < mountinfo.size()) {
-        const auto nl = mountinfo.find('\n', pos);
-        const std::string_view line =
-            mountinfo.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
-        pos = nl == std::string_view::npos ? mountinfo.size() : nl + 1;
-        const auto sep = line.find(" - ");
-        if (sep == std::string_view::npos) continue;
-        const std::string_view head = line.substr(0, sep);
-        std::string_view mount_point; // the 5th space-separated field of the head
-        std::size_t start = 0;
-        for (int field = 0; field <= 4 && start <= head.size(); ++field) {
-            const auto sp = head.find(' ', start);
-            const auto end = sp == std::string_view::npos ? head.size() : sp;
-            if (field == 4) mount_point = head.substr(start, end - start);
-            start = end + 1;
-        }
-        if (mount_point.empty()) continue;
-        const auto after = line.substr(sep + 3);
-        const auto fstype = after.substr(0, after.find(' '));
-        if (!yuzu::shared::is_network_fstype(fstype)) continue;
-        out.push_back(unescape_mountinfo(mount_point));
-    }
-    return out;
-}
-
-/// True iff `path` (absolute, normalised) is on or under a listed mount point, or contains one:
-/// a walk of `path` then touches that mount. The root mount "/" contains everything.
-[[nodiscard]] inline bool touches_network_mount(std::string_view path,
-                                                std::span<const std::string> mounts) {
-    const auto under = [](std::string_view inner, std::string_view outer) {
-        if (outer == "/") return true;
-        if (outer.size() > inner.size() || inner.substr(0, outer.size()) != outer) return false;
-        return inner.size() == outer.size() || inner[outer.size()] == '/';
-    };
-    for (const auto& m : mounts)
-        if (under(path, m) || under(m, path)) return true;
-    return false;
-}
+// The mountinfo text parser and the path matcher live in agents/shared/network_fstype.hpp (the other plugins that read
+// the same table share them); re-exported so this plugin's call sites and tests keep their names.
+using yuzu::shared::network_mount_points;
+using yuzu::shared::touches_network_mount; // on, under or containing a listed mount point; "/" contains everything
+using yuzu::shared::unescape_mountinfo;
 
 // -- POSIX walk shell ------------------------------------------------------------
 
@@ -559,7 +510,7 @@ inline bool push_row(std::vector<std::string>& rows, std::string&& row, WalkBudg
     return true;
 }
 
-enum class EntryType { directory, symlink, other };
+enum class EntryType { directory, symlink, regular, other };
 
 struct EntryInfo {
     std::string name;
@@ -590,6 +541,7 @@ inline std::vector<EntryInfo> list_entries(DIR* d, ConstraintAccumulator& acc, W
         info.name = std::string{e->d_name};
         info.type = S_ISDIR(st.st_mode)   ? EntryType::directory
                     : S_ISLNK(st.st_mode) ? EntryType::symlink
+                    : S_ISREG(st.st_mode) ? EntryType::regular
                                           : EntryType::other;
         out.push_back(std::move(info));
         return true;
@@ -697,61 +649,55 @@ inline bool home_has_java_binary(DIR* home, ConstraintAccumulator& acc) {
     return false;
 }
 
-/// The mount table at `path` (production: /proc/self/mountinfo) reduced to its network mount
-/// points, streamed line-wise (see kMountinfoChunk). `ok` is false when it cannot be read in full
-/// (absent, refused, not a regular file, an I/O error, more than `max_total` bytes, or a line too
-/// long to keep, which is skipped and the scan goes on): the caller then records
-/// `mountinfo_unreadable`, and the walk runs guarded only by the mounts read.
-struct MountScan {
-    std::vector<std::string> network_mounts;
-    bool ok = false;
-};
-
-inline MountScan scan_mounts(const char* path, std::size_t max_total = kMaxMountinfoBytes) {
-    MountScan s;
-    const int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return s;
-    const yuzu::agent::ScopedFd guard{fd};
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return s;
-    const auto take = [&s](std::string_view lines) {
-        for (auto& m : network_mount_points(lines)) s.network_mounts.push_back(std::move(m));
-    };
-    std::string chunk(kMountinfoChunk, '\0');
-    std::string pending; // the unfinished last line of what has been read so far
-    std::size_t total = 0;
-    bool whole = true;     // false once a line was too long to keep
-    bool skipping = false; // inside such a line: drop bytes up to its newline
-    for (;;) {
-        const ssize_t n = ::read(fd, chunk.data(), chunk.size());
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return s;
-        }
-        if (n == 0) break;
-        total += static_cast<std::size_t>(n);
-        if (total > max_total) return s;
-        std::string_view in{chunk.data(), static_cast<std::size_t>(n)};
-        if (skipping) {
-            const auto nl = in.find('\n');
-            if (nl == std::string_view::npos) continue; // still inside the long line
-            in.remove_prefix(nl + 1);
-            skipping = false;
-        }
-        pending.append(in);
-        if (const auto nl = pending.rfind('\n'); nl != std::string::npos) {
-            take(std::string_view{pending}.substr(0, nl + 1));
-            pending.erase(0, nl + 1);
-        }
-        if (pending.size() > kMaxMountinfoLine) {
-            pending.clear();
-            skipping = true;
-            whole = false;
-        }
+/// Whether <home>/bin/javac is a regular file or a symlink (never followed, never run: directory
+/// entry only). `bin` is opened O_NOFOLLOW; no `bin` or no `javac` is a definite `false`. A failed
+/// open of `bin`, a symlinked `bin` (refused, `symlink_refused`) or a failed stat of `javac` (other
+/// than ENOENT) is recorded and answers nullopt: undecided, never read as "no javac". A directory
+/// or other special file named `javac` is not a compiler.
+[[nodiscard]] inline std::optional<bool> home_has_javac(DIR* home, ConstraintAccumulator& acc) {
+    Opened o = open_child(home, "bin");
+    if (o.status == OpenStatus::absent) return false;
+    if (o.status == OpenStatus::alias) {
+        acc.add_failure(kTokSymlinkRefused);
+        return std::nullopt;
     }
-    if (!skipping) take(pending);
-    s.ok = whole;
-    return s;
+    if (o.status == OpenStatus::failed) {
+        acc.add_failure(o.token);
+        return std::nullopt;
+    }
+    struct stat st{};
+    if (::fstatat(::dirfd(o.dir.get()), "javac", &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        const auto tok = stat_errno_token(errno);
+        if (!tok) return false;
+        acc.add_failure(*tok);
+        return std::nullopt;
+    }
+    return S_ISREG(st.st_mode) || S_ISLNK(st.st_mode);
+}
+
+/// Flavour of a home whose `release` file names no IMAGE_TYPE: `jdk` when bin/javac is there, `jre`
+/// when it is not but a java binary is (`java_known` skips the second probe when the caller has
+/// already found one), `unmodelled` when neither can be established. Validated by real Debian,
+/// Ubuntu and openSUSE JDK/JRE package captures (tests/unit/fixtures/wave10/runtimes/linux/).
+///
+/// The probe is charged one unit of `budget.entries_left` BEFORE it runs, however many fixed-name
+/// opens it makes (up to four per home: `bin` for javac, then `bin`, `jre` and `jre/bin` for java).
+/// A spent budget answers nullopt after recording `row_cap` and exhausting the walk, exactly as
+/// list_entries does: the caller stops, and the home's flavour is never guessed.
+[[nodiscard]] inline std::optional<JvmFlavour> flavour_from_bin(DIR* home, bool java_known,
+                                                                ConstraintAccumulator& acc,
+                                                                WalkBudget& budget) {
+    if (budget.entries_left == 0) {
+        budget.exhausted = true;
+        acc.add_failure(kTokRowCap);
+        return std::nullopt;
+    }
+    --budget.entries_left;
+    const auto javac = home_has_javac(home, acc);
+    if (!javac) return JvmFlavour::unmodelled;
+    if (*javac) return JvmFlavour::jdk;
+    return (java_known || home_has_java_binary(home, acc)) ? JvmFlavour::jre
+                                                           : JvmFlavour::unmodelled;
 }
 
 } // namespace walk
@@ -809,7 +755,9 @@ inline MountScan scan_mounts(const char* path, std::size_t max_total = kMaxMount
 /// neither a `release` file nor a bin/java or jre/bin/java is not a JVM home (silent); one with a
 /// java binary but no `release` (e.g. Ubuntu OpenJDK 8) is a row with an unknown version plus
 /// `release_missing`; an unreadable / oversized / version-less `release` is a recorded constraint.
-/// Symlinked homes are aliases.
+/// Symlinked homes are aliases. The flavour is the release file's IMAGE_TYPE; where that is absent
+/// (Debian, Ubuntu, openSUSE, ...) it is read from the home's bin/ by directory entry (see
+/// flavour_from_bin, which states the opens and the budget charge).
 [[nodiscard]] inline std::vector<std::string> jvm_rows_at(
     const std::filesystem::path& root, yuzu::shared::ConstraintAccumulator& acc,
     const WalkConfig& cfg = {}) {
@@ -831,7 +779,9 @@ inline MountScan scan_mounts(const char* path, std::size_t max_total = kMaxMount
             if (rr.status == ReadStatus::absent) {
                 if (!home_has_java_binary(hh.get(), acc)) continue;
                 acc.add_failure(kTokReleaseMissing);
-                if (!push_row(rows, jvm_row_release_missing(path), budget, acc)) break;
+                const auto flavour = flavour_from_bin(hh.get(), /*java_known=*/true, acc, budget);
+                if (!flavour) break;
+                if (!push_row(rows, jvm_row_release_missing(path, *flavour), budget, acc)) break;
                 continue;
             }
             if (rr.status == ReadStatus::failed) {
@@ -840,12 +790,55 @@ inline MountScan scan_mounts(const char* path, std::size_t max_total = kMaxMount
             }
             const auto fields = parse_release_file(rr.text);
             if (fields.oversized) acc.add_failure(kTokFieldOversized);
-            auto row = jvm_row(fields, path);
+            // A version-less file yields no row (jvm_row): decided before the probe, so it costs
+            // no budget and no bin token.
+            if (fields.java_version.empty() && fields.java_runtime_version.empty()) {
+                acc.add_failure(kTokReleaseUnparsable);
+                continue;
+            }
+            std::optional<JvmFlavour> fallback = JvmFlavour::unmodelled; // IMAGE_TYPE decides
+            if (!has_image_type(fields)) {
+                fallback = flavour_from_bin(hh.get(), /*java_known=*/false, acc, budget);
+                if (!fallback) break;
+            }
+            auto row = jvm_row(fields, path, *fallback);
             if (!row) {
                 acc.add_failure(kTokReleaseUnparsable);
                 continue;
             }
             if (!push_row(rows, std::move(*row), budget, acc)) break;
+        }
+    }
+    return rows;
+}
+
+/// python: single-level listing of <root>/{usr/bin,usr/local/bin,var/usrlocal/bin}; every REGULAR
+/// file named exactly `python3.<minor>` is a row
+/// `python|unmodelled|3.<minor>|/usr/bin/python3.<minor>|-`. A symlink (`python3`, a distro alias),
+/// `python3.12-config`, `python3.12m` and anything else produce nothing.
+/// The version is major.minor from the NAME: the patch level is not read (it would take running the
+/// interpreter), and a missing patch level is a documented limit of this leg, never a constraint
+/// token. The only walk here is the one listing per root, on one WalkBudget shared by all roots.
+[[nodiscard]] inline std::vector<std::string> python_rows_at(
+    const std::filesystem::path& root, yuzu::shared::ConstraintAccumulator& acc,
+    const WalkConfig& cfg = {}) {
+    using namespace walk;
+    std::vector<std::string> rows;
+    WalkBudget budget{cfg.limits};
+    const std::string root_s = root.string();
+    for (const std::string_view rel : kPythonRoots) {
+        if (budget.exhausted) break;
+        const DirHandle dir = open_path(root_s, rel, kPythonRoots, cfg, acc);
+        if (!dir) continue;
+        const std::string logical = "/" + std::string{rel};
+        for (const auto& e : list_entries(dir.get(), acc, budget)) {
+            if (e.type != EntryType::regular) continue;
+            const auto version = python3_minor_from_name(e.name);
+            if (!version) continue;
+            PythonRecord rec;
+            rec.version = *version;
+            rec.install_path = join_logical(logical, e.name);
+            if (!push_row(rows, python_row(rec), budget, acc)) break;
         }
     }
     return rows;
@@ -861,20 +854,22 @@ inline MountScan scan_mounts(const char* path, std::size_t max_total = kMaxMount
     switch (a) {
     case Action::dotnet: return dotnet_rows_at(root, acc, cfg);
     case Action::jvm:    return jvm_rows_at(root, acc, cfg);
+    case Action::python: return python_rows_at(root, acc, cfg);
     }
     acc.add_failure("internal_error");
     return {};
 }
 
-/// Production's WalkConfig: the default bounds plus the network mount points read from
-/// /proc/self/mountinfo (`mountinfo_unreadable` when it cannot be read in full). The path is a
-/// parameter so the unit suite can point it at a fixture.
+/// Production's WalkConfig: the default bounds plus the network mount points the shared reader found
+/// (`mountinfo_unreadable` when the table was not read whole: a line that could not be parsed leaves the mounts
+/// parsed from the other lines as the guard, a read that failed or passed a bound leaves none). The reader is a
+/// parameter (the live read by default) so a test can feed a failed, a partial or a clean one.
 [[nodiscard]] inline WalkConfig production_config(
-    const char* mountinfo_path = "/proc/self/mountinfo") {
-    auto scan = walk::scan_mounts(mountinfo_path);
+    yuzu::shared::fs_walk::NetworkMounts (*read_mounts)() = &yuzu::shared::fs_walk::read_network_mounts) {
+    auto read = read_mounts();
     WalkConfig cfg;
-    cfg.network_mounts = std::move(scan.network_mounts);
-    cfg.mountinfo_unreadable = !scan.ok;
+    cfg.network_mounts = std::move(read.mounts);
+    cfg.mountinfo_unreadable = !read.complete;
     return cfg;
 }
 

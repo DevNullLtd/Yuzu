@@ -3,7 +3,7 @@
 Yuzu detects each endpoint's **installed software licences** — what is licensed, of
 what type and channel, and what has lapsed or expires soon — and syncs the result to
 the central server's PostgreSQL database on a **daily** cadence. This is a source of
-the agent **daily-sync framework** (ADR-0016), governed by **ADR-0024 (Software
+the agent **daily-sync framework** (ADR-0016), governed by **ADR-3018 (Software
 Licensing & Entitlements, "SLE")**, and it powers the `/api/v1/sle/*` REST surface and
 its MCP twin. **There is no SLE dashboard page in this release** — this release ships the
 read/erase API only; see
@@ -33,9 +33,9 @@ Detection surfaces v1:
 | Windows | Extensible **`ProbeSpec`** table — MS server products (SQL Server, Exchange, Visual Studio), Autodesk (AdskLicensing), security / backup agents (Veeam, Acronis, AV suites), VMware Workstation, WinRAR, open-source classification rows | probable / heuristic | presence, type, serial-derived hints, `exe_hints` |
 | Windows | **Per-user surfaces** — loaded `HKU\<SID>` hives first, then offline `NTUSER.DAT`; per-profile licence files (e.g. JetBrains `%LOCALAPPDATA%`, Adobe NGL) | probable | per-user records with `user_scope=user` + `user_ref` |
 | Linux | `rpm --qf %{LICENSE}` / dpkg DEP-5 `copyright` header | probable / heuristic | declared SPDX-style licence classification (no lapse detection — stated gap) |
-| Linux | RHEL entitlement certificates (`/etc/pki/entitlement/*.pem`, `notAfter`) | authoritative | subscription expiry |
+| Linux | RHEL entitlement certificates (`/etc/pki/entitlement/*.pem`, `notAfter`, read in-process) | authoritative | subscription expiry. Whether the agent account can read them on RHEL is unmeasured; a refused directory or file reports `PERMISSION_DENIED` and pauses the sync ([details](#when-the-entitlement-directory-is-refused)) |
 | Linux | FlexLM `.lic` files (`INCREMENT` parser, MATLAB / Ansys class) | authoritative (expiry) | feature expiry dates |
-| macOS | `_MASReceipt` presence + `Info.plist` identity; machine-scope vendor plists (Office volume, Parallels) | probable | App Store / retail licensed |
+| macOS | `_MASReceipt` presence + `Info.plist` identity and version (XML and binary `bplist00`); machine-scope vendor plists (Office volume, Parallels) presence-only | probable | App Store / retail licensed |
 
 Adding a vendor later is one `ProbeSpec` row (plus an optional interpreter function) —
 no engine change.
@@ -56,7 +56,7 @@ Most surfaces are **machine scope**. The per-user surfaces (loaded `HKU\<SID>` h
 and per-profile licence files) are the deliberate exception: they attribute a licence
 to a **local profile** and therefore emit two extra fields — `user_scope=user` and
 `user_ref`. This is a **contained, maintainer-signed-off deviation** from ADR-0016's
-machine-scope / no-PII posture (ADR-0024 Decision 11), confined to these two fields on
+machine-scope / no-PII posture (ADR-3018 Decision 11), confined to these two fields on
 this one source.
 
 `user_ref` is a **local profile name only** — never a SID, email, or directory
@@ -105,11 +105,14 @@ co-determination question; set the mode per that agreement.
   device's licence rows in a single transaction — the store is always current-state,
   never an append log.
 - **Resilient.** Sync state lives on the agent and survives reconnects and reboots; a
-  failed sync retries on the next cycle.
+  failed sync retries on the next cycle. An error on a primary or authoritative surface
+  (on Linux, the RHEL entitlement certificates) keeps the last good state and skips the
+  cycle instead of wiping stored licences; see
+  [When the entitlement directory is refused](#when-the-entitlement-directory-is-refused).
 
 ## Reading detected licences
 
-Per **ADR-0024's "Placement under ADR-1005"**, the server hosts the **discovery
+Per **ADR-3018's "Placement under ADR-1005"**, the server hosts the **discovery
 mechanism** only. The in-server read/erase surface (gated on the `SoftwareLicensing`
 securable — see [Access control](#access-control)):
 
@@ -180,18 +183,29 @@ enabling the SLE sources — deny-override wins).
   Because each sync **full-replaces** the device's rows, the identifier is purged
   **within one 24 h cycle** for a syncing agent (an offline agent purges on reconnect).
   This knob-flip full-replace is the erasure path available today.
+- **Stored data panel on the Hardware record.** The bottom of a device's Overview tab has a
+  **Stored data** control (loaded on click) that drives the same route. It needs
+  `Decommission:Delete` for the device, asks you to type the hostname (the agent id when none is
+  known) exactly, then confirms. It does not unenrol the device and does not remove tags,
+  custom properties, quarantine records or property schemas. A partial failure lists each
+  store's outcome and can be re-issued; a failed audit write refuses the erase.
 - **Decommission cascade — live via `DELETE /api/v1/sle/agents/{id}`.** This release wires
-  the agent-decommission cascade to an audited REST route that clears the seven stores in
+  the agent-decommission cascade to an audited REST route that clears the ten stores in
   the cascade for a removed device (inventory, installed-software, device-CI, app-perf,
-  detected-licence, app-usage and presence rows). Because it erases well beyond licences, it is gated on a
-  single dedicated securable, **`Decommission:Delete`**, scoped to the device (ADR-0024 Decision 9,
+  detected-licence, app-usage, presence, fleet-certificate, Guardian compliance-census and
+  management-group membership rows). The device is removed from every management group, but not
+  un-enrolled: the same agent id can reconnect, and its next registration attempts (best effort) to add it back to the All Devices group only.
+  For the Guardian store, `deleted` means the device's census rows and its per-agent emit-order
+  row were erased and its pending census evidence retired; the Guardian event log and DEX observations are not erased by the
+  decommission. They are kept until retention expires (30 days by default; rows stamped while `guardian_event_retention_days` is 0 or below never expire). Because it erases well beyond licences, it is gated on a
+  single dedicated securable, **`Decommission:Delete`**, scoped to the device (ADR-3018 Decision 9,
   amended Wave 7 PR7.2; see [RBAC](rbac.md)). Administrator and ITServiceOwner hold it by default; a custom
   role that only holds the old per-store `Delete` grants is refused. It is
   **audit-before-erase, fail-closed**: it records a durable
   `sle.agent.decommission|attempt` and refuses to erase if that evidence row cannot persist,
   then reports the per-store outcome. Because each store's delete now returns its committed
-  status, a store whose delete rolled back is reported `failed` (HTTP 500 — re-issue the
-  idempotent DELETE), never a false "decommissioned".
+  status, a store whose delete is not confirmed committed is reported `failed` (HTTP 500 — re-issue the
+  idempotent DELETE; "not confirmed committed" includes a COMMIT the database did not acknowledge, which may have landed), never a false "decommissioned".
 - **Stated gap:** there is **no row-level erasure API** — you cannot delete a single
   `user_ref` row while keeping the device's other rows. The knob-flip full-replace and the
   device-level decommission above are the erasure mechanisms shipped today; a targeted
@@ -218,9 +232,47 @@ the same channel if a host has more. Per-user hives are
 cycle — the machine-scope detections proceed. See
 [`docs/agent-privilege-model.md`](../agent-privilege-model.md) (the `license_scan` row).
 
+### When the entitlement directory is refused
+
+On a RHEL-family Linux host the agent reads `/etc/pki/entitlement` itself; no `openssl`
+binary is run. Whether the unprivileged agent account may list that directory and read
+its certificates on a real RHEL host has **not been measured**. A host without the
+directory (not RHEL-family, or no subscription) is unchanged: an empty entitlement
+result, not an error.
+
+If the agent is refused the directory, or a certificate in it, the `entitlement_certs`
+surface reports `cert_permission_denied` and the action's result status is
+`PERMISSION_DENIED`. `entitlement_certs` is an authoritative surface, so **any error on
+it keeps the last good state and skips that day's sync for the whole host**: the agent
+logs a warning starting `sync: license_scan primary/authoritative surface reported an error`,
+sends nothing, and every licence row of the host (RPM/dpkg package metadata, FlexLM and
+entitlement certificates) stays at its last synced value until the cause is cleared. The
+surface reports an error for:
+
+- a directory the agent may not list, or a certificate it may not read
+  (`cert_permission_denied`);
+- an unreadable, empty, encrypted or unparseable `.pem`, one larger than 64 KiB, or a
+  directory that fails to open for a reason other than absence or refusal
+  (`cert_parse_failed`, or `cert_parse_partial` when other certificates did parse);
+- more than 4,096 directory entries, 64 certificate files or 16 certificates in one
+  file, or a scan that spent its 10-second budget (`cert_scan_budget_exhausted`).
+
+Before this release an agent read a directory it could not list as an empty surface, so
+the daily sync replaced the host's stored entitlement rows with nothing while the other
+rows kept syncing; only an unreadable, empty or unparseable `.pem` paused the sync. A
+refused directory and a `.pem` over 64 KiB now pause it as well. Rolling the agent back
+to an earlier build restores the silent wipe.
+
+To see why a host is paused, run the `license_scan` plugin's `surfaces` action on the
+device (see the plugin README): its `probe_status|entitlement_certs|error|<token>` line
+names the cause. Remove the cause the token names, for example delete a junk or
+oversized `.pem`; this page does not prescribe a permission change for a refused
+directory, because what the agent account can read on RHEL has not been measured. The
+next cycle then syncs normally.
+
 ## See also
 
-- `docs/adr/0024-software-licensing-entitlements.md` — the design of record.
+- `docs/adr/3018-software-licensing-entitlements.md` — the design of record.
 - [Installed-Software Inventory](inventory.md) — the machine-scope software asset inventory (sibling daily-sync source).
 - `docs/agent-privilege-model.md` — the `license_scan` privilege row and degraded-mode behaviour.
 - `docs/enterprise-readiness-soc2-first-customer.md` — the Workstream-E data-inventory rows and read-inventory channel for this source.

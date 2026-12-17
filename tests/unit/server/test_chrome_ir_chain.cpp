@@ -17,7 +17,7 @@
  *   • The chain is driven in-process with a REAL ResultSetStore + a FAKE command
  *     dispatch (records args, returns a configurable sent-count) — the same
  *     pattern as test_rest_result_sets_async.cpp. There is no running agent, so
- *     the two async producers (tar_query / instruction_result) land `pending`
+ *     the two async producers (echo_query / instruction_result) land `pending`
  *     and are materialised by calling ResultSetStore::materialize() directly,
  *     standing in for the server's maintenance thread.
  *   • The ground set uses the direct create endpoint as a deterministic stand-in
@@ -30,6 +30,7 @@
  *     set survives a sweep.
  */
 
+#include "command_capability.hpp"
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
 #include "pg/pg_pool.hpp"
@@ -152,7 +153,7 @@ struct ChromeIrHarness {
                             /*rbac_store=*/nullptr, /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
                             /*quarantine_store=*/nullptr, /*response_store=*/nullptr, instr.get(),
                             tracker.get(), /*schedule_engine=*/nullptr, /*approval_manager=*/nullptr,
-                            /*tag_store=*/nullptr, /*audit_store=*/nullptr, /*service_group_fn=*/{},
+                            /*tag_store=*/nullptr, /*audit_store=*/nullptr,
                             /*tag_push_fn=*/{}, /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
                             /*device_token_store=*/nullptr, /*license_store=*/nullptr,
@@ -176,7 +177,30 @@ struct ChromeIrHarness {
                             [](const auth::Session&) -> yuzu::server::authz::VisibleSet {
                                 return std::nullopt;
                             },
-                            /*list_read_fn=*/{}, fleet_read_fn);
+                            /*list_read_fn=*/{}, fleet_read_fn, /*agents_fn=*/{},
+                            /*response_visible_set_fn=*/{}, /*verify_api=*/nullptr,
+                            /*device_api=*/nullptr, /*dex_api=*/nullptr, /*dex_perf_api=*/nullptr,
+                            /*guardian_api=*/nullptr, /*tier_policy_fn=*/{},
+                            // The producers run the dispatch dry run before any execution row
+                            // (ADR-3011) and answer an audited 500 when it is unwired. This file
+                            // exercises lineage, not the secret check: admit every pair with a
+                            // catalogue row that takes no secret parameter.
+                            [](const yuzu::server::DispatchCaller&, std::string_view,
+                               std::string_view)
+                                -> std::expected<CommandCapability,
+                                                 yuzu::server::detail::DispatchDenial> {
+                                return CommandCapability{
+                                    .plugin = "echo",
+                                    .action = "sql",
+                                    .dispatch_class = DispatchClass::ReadOnly,
+                                    .mutability = Mutability::None,
+                                    .securable = "Infrastructure",
+                                    .operation = yuzu::server::authz::Operation::Read,
+                                    .risk_tier = yuzu::server::authz::RiskTier::Low,
+                                    .system_reserved = false,
+                                    .execute_gate = ExecuteGate::None,
+                                };
+                            });
     }
 
     nlohmann::json post(const std::string& path, const std::string& body, int& status) {
@@ -247,18 +271,18 @@ TEST_CASE("chrome-ir: composable-scope chain — lineage, audit, pin-prevents-GC
     CHECK(j1["data"]["status"] == "materialized");
     CHECK(j1["data"]["device_count"] == 3);
 
-    // ── Step 2: narrow within rs1 via a TAR SQL query → pending; then materialise
+    // ── Step 2: narrow within rs1 via an Echo SQL query → pending; then materialise
     //            (two agents returned ≥1 row). Dispatch must be scoped to the parent set. ──
     const std::string b2 =
         std::string(
-            R"({"name":"windows-chrome-vulnerable","sql":"SELECT pid FROM process_live WHERE name='chrome.exe'","parent_id":")") +
+            R"({"name":"windows-chrome-vulnerable","sql":"SELECT name FROM $Process_Hourly WHERE name='chrome.exe'","parent_id":")") +
         rs1 + R"("})";
-    auto j2 = h.post("/api/v1/result-sets/from-tar-query", b2, st);
+    auto j2 = h.post("/api/v1/result-sets/from-echo-query", b2, st);
     REQUIRE(st == 202);
     const auto rs2 = j2["data"]["id"].get<std::string>();
     CHECK(j2["data"]["status"] == "pending");
     REQUIRE(h.calls.size() == 1);
-    CHECK(h.calls.back().plugin == "tar");
+    CHECK(h.calls.back().plugin == "echo");
     CHECK(h.calls.back().scope_expr == "from_result_set:" + rs1); // scoped to the parent set
     REQUIRE(h.store->materialize(rs2, {"win-1", "win-2"}).has_value());
 

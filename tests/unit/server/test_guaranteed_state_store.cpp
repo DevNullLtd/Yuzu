@@ -27,6 +27,7 @@
  */
 
 #include "guaranteed_state_store.hpp"
+#include "guardian_rule_error.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -43,12 +44,22 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
+#include <regex>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace yuzu::server;
 using yuzu::server::pg::PgPool;
@@ -84,6 +95,13 @@ GuaranteedStateRuleRow make_rule(std::string rule_id, std::string name) {
     r.created_by = "alice";
     r.updated_by = "alice";
     return r;
+}
+
+// The census table has a foreign key to the rule table (schema v3), so a census row needs its
+// rule to exist first.
+void create_rules(GuaranteedStateStore& store, std::initializer_list<const char*> ids) {
+    for (const char* id : ids)
+        REQUIRE(store.create_rule(make_rule(id, std::string("guard-") + id)));
 }
 
 GuaranteedStateEventRow make_event(std::string event_id, std::string rule_id,
@@ -193,6 +211,14 @@ TEST_CASE("GuaranteedStateStore: opens in-memory and runs migrations",
     CHECK(store.event_count() == 0);
 }
 
+TEST_CASE("GuaranteedStateStore: retention_days() reports the constructor-time window",
+          "[pg][guaranteed_state_store][db][retention]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool, 31);
+    REQUIRE(store.is_open());
+    CHECK(store.retention_days() == 31);
+}
 // ── M6 / #1209: monotonic policy generation ─────────────────────────────────
 
 TEST_CASE("GuaranteedStateStore: policy_generation bumps monotonically on mutations",
@@ -243,6 +269,550 @@ TEST_CASE("GuaranteedStateStore: policy_generation persists across reopen",
     CHECK(reopened.current_policy_generation() == 1);
 }
 
+// ── #5513 chaos-F1: the post-mutation hook ───────────────────────────────────
+
+namespace {
+
+// Make the generation bump fail deterministically: with its table renamed the
+// UPDATE errors (42P01), while the rule tables the mutation itself writes are untouched.
+// Restores on destruction.
+class BrokenBump {
+public:
+    // The constructor may REQUIRE (a throw there leaves no object, so no destructor runs); the
+    // destructor path below never throws, because a Catch2 REQUIRE failing during unwinding
+    // would std::terminate the whole binary.
+    explicit BrokenBump(PgPool& pool) : pool_(pool) {
+        active_ = rename("guardian_meta", "guardian_meta_off");
+        REQUIRE(active_);
+    }
+    ~BrokenBump() { (void)restore(); }
+    bool restore() noexcept {
+        if (!active_)
+            return true;
+        active_ = !rename("guardian_meta_off", "guardian_meta");
+        return !active_;
+    }
+    BrokenBump(const BrokenBump&) = delete;
+    BrokenBump& operator=(const BrokenBump&) = delete;
+
+private:
+    bool rename(const char* from, const char* to) noexcept {
+        try {
+            auto lease = pool_.acquire();
+            if (!lease)
+                return false;
+            const std::string sql =
+                std::string("ALTER TABLE guaranteed_state_store.") + from + " RENAME TO " + to;
+            pg::PgResult r = pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+            return r.status() == PGRES_COMMAND_OK;
+        } catch (...) {
+            return false;
+        }
+    }
+    PgPool& pool_;
+    bool active_{false};
+};
+
+} // namespace
+
+TEST_CASE("GuaranteedStateStore: the rule-mutation hook fires once per successful create, update and delete",
+          "[pg][guaranteed_state_store][generation][rule_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+
+    // What the hook sees: the committed row, the already-bumped generation, and whether a
+    // pool lease was free (the pool has size 1 below for that last probe, not here).
+    int fired = 0;
+    std::vector<std::optional<std::uint64_t>> generations_seen;
+    std::vector<bool> row_present_seen;
+    store.set_on_rule_mutation([&] {
+        ++fired;
+        generations_seen.push_back(store.current_policy_generation());
+        const auto row = store.get_rule("r1");
+        row_present_seen.push_back(row.has_value() && row->has_value());
+    });
+
+    REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+    CHECK(fired == 1);
+    auto upd = make_rule("r1", "guard-one");
+    upd.enabled = false;
+    REQUIRE(store.update_rule(upd));
+    CHECK(fired == 2);
+    REQUIRE(store.delete_rule("r1"));
+    CHECK(fired == 3);
+
+    // AFTER the bump attempt, not before it: each call saw its own bump already applied.
+    REQUIRE(generations_seen.size() == 3);
+    CHECK(generations_seen[0] == 1);
+    CHECK(generations_seen[1] == 2);
+    CHECK(generations_seen[2] == 3);
+    // AFTER commit: the create's row was visible, the delete's row already gone.
+    CHECK(row_present_seen[0]);
+    CHECK(row_present_seen[1]);
+    CHECK_FALSE(row_present_seen[2]);
+
+    // A mutation that did not commit does not fire it (nothing changed, nothing to invalidate).
+    CHECK_FALSE(store.update_rule(make_rule("nope", "missing")));
+    CHECK_FALSE(store.delete_rule("nope"));
+    REQUIRE(store.create_rule(make_rule("dup", "guard-dup")));
+    CHECK(fired == 4);
+    CHECK_FALSE(store.create_rule(make_rule("dup", "guard-dup")));  // conflict
+    CHECK(fired == 4);
+}
+
+TEST_CASE("GuaranteedStateStore: a failed generation bump undoes the rule write and the hook does not fire",
+          "[pg][guaranteed_state_store][generation][rule_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    int fired = 0;
+    store.set_on_rule_mutation([&] { ++fired; });
+
+    // A rule that exists before the bump is broken, so update and delete have something to act on.
+    REQUIRE(store.create_rule(make_rule("r0", "guard-zero")));
+    CHECK(fired == 1);
+    CHECK(store.current_policy_generation() == 1);
+
+    BrokenBump broken(pool);
+    // The write and the bump commit together (#8952): a bump that cannot run fails the write, so no
+    // caller is told a change succeeded that no agent will be told about.
+    const auto created = store.create_rule(make_rule("r1", "guard-one"));
+    REQUIRE_FALSE(created);
+    CHECK(created.error().find("policy generation bump failed: ") == 0);
+    auto upd = make_rule("r0", "guard-zero");
+    upd.enabled = false;
+    const auto updated = store.update_rule(upd);
+    REQUIRE_FALSE(updated);
+    CHECK(updated.error().find("policy generation bump failed: ") == 0);
+    REQUIRE_FALSE(store.delete_rule("r0"));
+    CHECK(fired == 1);
+
+    REQUIRE(broken.restore());
+    // Nothing committed: the rule set and the generation are as they were.
+    CHECK(store.current_policy_generation() == 1);
+    CHECK_FALSE(store.get_rule("r1").value().has_value());
+    const auto r0 = store.get_rule("r0");
+    REQUIRE(r0.has_value());
+    REQUIRE(r0->has_value());
+    CHECK((*r0)->enabled);
+}
+
+TEST_CASE("GuaranteedStateStore: a throwing rule-mutation hook never breaks the mutation",
+          "[pg][guaranteed_state_store][generation][rule_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    int fired = 0;
+    SECTION("std::exception") {
+        store.set_on_rule_mutation([&] {
+            ++fired;
+            throw std::runtime_error("hook exploded");
+        });
+    }
+    SECTION("a non-std exception") {
+        store.set_on_rule_mutation([&] {
+            ++fired;
+            throw 42;
+        });
+    }
+    REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+    const auto row = store.get_rule("r1");
+    REQUIRE(row.has_value());
+    CHECK(row->has_value());  // committed
+    CHECK(store.current_policy_generation() == 1);  // bumped
+    REQUIRE(store.delete_rule("r1"));
+    CHECK(fired == 2);
+
+    // And a store with no hook at all (the default, and what clearing it restores) is fine.
+    store.set_on_rule_mutation({});
+    REQUIRE(store.create_rule(make_rule("r2", "guard-two")));
+    CHECK(fired == 2);
+}
+
+TEST_CASE("GuaranteedStateStore: the rule-mutation hook runs with no pool lease held",
+          "[pg][guaranteed_state_store][generation][rule_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    // A single connection: if the mutating thread still held its lease while the hook ran, the
+    // hook's own acquire could not succeed.
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    int leases_granted = 0;
+    int fired = 0;
+    store.set_on_rule_mutation([&] {
+        ++fired;
+        if (auto lease = pool.try_acquire_for(std::chrono::milliseconds(200)))
+            ++leases_granted;
+    });
+    REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+    REQUIRE(store.update_rule(make_rule("r1", "guard-one")));
+    REQUIRE(store.delete_rule("r1"));
+    CHECK(fired == 3);
+    CHECK(leases_granted == 3);
+}
+
+// ── raise_policy_generation ──────────────────────────────────────────────────
+
+namespace {
+
+// Run one statement on its own connection (a second session, independent of the pool under
+// test). Used to damage the schema the way the degrade tests above do.
+void exec_on_side_connection(const std::string& dsn, const char* sql) {
+    pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    pg::PgResult r{PQexec(conn.get(), sql)};
+    INFO(PQresultErrorMessage(r.get()));
+    REQUIRE(r.ok());
+}
+
+} // namespace
+
+TEST_CASE("GuaranteedStateStore: raise_policy_generation raises monotonically and reports the "
+          "value it replaced",
+          "[pg][guaranteed_state_store][generation][raise]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    REQUIRE(store.current_policy_generation() == 0);
+
+    auto first = store.raise_policy_generation(10);
+    REQUIRE(first.has_value());
+    CHECK(first->previous == 0);
+    CHECK(first->resulting == 10);
+    CHECK(first->raised);
+    CHECK(store.current_policy_generation() == 10);
+
+    // A higher target raises again and reports the intermediate value as `previous`.
+    auto second = store.raise_policy_generation(25);
+    REQUIRE(second.has_value());
+    CHECK(second->previous == 10);
+    CHECK(second->resulting == 25);
+    CHECK(second->raised);
+    CHECK(store.current_policy_generation() == 25);
+
+    // The ordinary bump continues from the raised value.
+    store.bump_policy_generation();
+    CHECK(store.current_policy_generation() == 26);
+}
+
+TEST_CASE("GuaranteedStateStore: raise_policy_generation to a target at or below the stored "
+          "value changes nothing",
+          "[pg][guaranteed_state_store][generation][raise]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    REQUIRE(store.raise_policy_generation(40).has_value());
+
+    for (const std::int64_t target : {std::int64_t{40}, std::int64_t{39}, std::int64_t{1}}) {
+        INFO("target=" << target);
+        auto r = store.raise_policy_generation(target);
+        REQUIRE(r.has_value());
+        CHECK(r->previous == 40);
+        CHECK(r->resulting == 40);
+        CHECK_FALSE(r->raised);
+        CHECK(store.current_policy_generation() == 40);
+    }
+}
+
+TEST_CASE("GuaranteedStateStore: raise_policy_generation fires the rule-mutation hook exactly "
+          "once per raise and never for a no-op",
+          "[pg][guaranteed_state_store][generation][raise][rule_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    int fired = 0;
+    std::vector<std::optional<std::uint64_t>> generations_seen;
+    store.set_on_rule_mutation([&] {
+        ++fired;
+        generations_seen.push_back(store.current_policy_generation());
+    });
+
+    REQUIRE(store.raise_policy_generation(7).has_value());
+    CHECK(fired == 1);
+    // After the commit: the hook already sees the raised value.
+    REQUIRE(generations_seen.size() == 1);
+    CHECK(generations_seen[0] == 7);
+
+    // A no-op (equal, then lower) fires nothing.
+    REQUIRE(store.raise_policy_generation(7).has_value());
+    REQUIRE(store.raise_policy_generation(3).has_value());
+    CHECK(fired == 1);
+
+    REQUIRE(store.raise_policy_generation(8).has_value());
+    CHECK(fired == 2);
+}
+
+TEST_CASE("GuaranteedStateStore: raise_policy_generation runs its hook with no pool lease held",
+          "[pg][guaranteed_state_store][generation][raise][rule_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    // One connection: a hook that ran while the raise still held its lease could not acquire.
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    int leases_granted = 0;
+    store.set_on_rule_mutation([&] {
+        if (auto lease = pool.try_acquire_for(std::chrono::milliseconds(200)))
+            ++leases_granted;
+    });
+    REQUIRE(store.raise_policy_generation(5).has_value());
+    CHECK(leases_granted == 1);
+}
+
+TEST_CASE("GuaranteedStateStore: raise_policy_generation enforces 1 <= target <= the ceiling "
+          "and changes nothing when it refuses",
+          "[pg][guaranteed_state_store][generation][raise]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    int fired = 0;
+    store.set_on_rule_mutation([&] { ++fired; });
+
+    constexpr std::int64_t kCeiling = 9'007'199'254'740'991;
+    for (const std::int64_t bad : {std::int64_t{0}, std::int64_t{-1}, kCeiling + 1,
+                                   std::numeric_limits<std::int64_t>::max(),
+                                   std::numeric_limits<std::int64_t>::min()}) {
+        INFO("target=" << bad);
+        auto r = store.raise_policy_generation(bad);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == PolicyGenerationRaiseError::kOutOfRange);
+    }
+    CHECK(store.current_policy_generation() == 0);
+    CHECK(fired == 0);
+
+    // The ceiling itself is accepted, and a following ordinary bump cannot overflow.
+    auto top = store.raise_policy_generation(kCeiling);
+    REQUIRE(top.has_value());
+    CHECK(top->raised);
+    CHECK(top->resulting == static_cast<std::uint64_t>(kCeiling));
+    CHECK(fired == 1);
+    store.bump_policy_generation();
+    CHECK(store.current_policy_generation() == static_cast<std::uint64_t>(kCeiling) + 1);
+    // The smallest accepted target is 1.
+    auto low = store.raise_policy_generation(1);
+    REQUIRE(low.has_value());
+    CHECK_FALSE(low->raised);
+}
+
+TEST_CASE("GuaranteedStateStore: a negative stored generation is a degraded read, never a "
+          "number, and raise_policy_generation repairs it",
+          "[pg][guaranteed_state_store][generation][raise]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    int fired = 0;
+    store.set_on_rule_mutation([&] { ++fired; });
+
+    // Only out-of-band SQL can store this. Casting it to unsigned would read as about 1.8e19,
+    // which no raise (ceiling 2^53-1) could ever exceed.
+    exec_on_side_connection(db.dsn(), "UPDATE guaranteed_state_store.guardian_meta "
+                                      "SET value = -5 WHERE key = 'policy_generation'");
+    CHECK_FALSE(store.current_policy_generation().has_value());
+    // The ordinary bump keeps the value negative and the read stays degraded.
+    store.bump_policy_generation();
+    CHECK_FALSE(store.current_policy_generation().has_value());
+
+    // The raise reports the negative value as a previous of 0, lands on the target, and
+    // makes the generation readable again.
+    auto repaired = store.raise_policy_generation(7);
+    REQUIRE(repaired.has_value());
+    CHECK(repaired->previous == 0);
+    CHECK(repaired->resulting == 7);
+    CHECK(repaired->raised);
+    CHECK(fired == 1);
+    REQUIRE(store.current_policy_generation().has_value());
+    CHECK(*store.current_policy_generation() == 7);
+}
+
+TEST_CASE("GuaranteedStateStore: concurrent raises interleaved with ordinary bumps never lower "
+          "the generation",
+          "[pg][guaranteed_state_store][generation][raise][concurrency]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+
+    constexpr int kRaisers = 4;
+    constexpr int kRaisesEach = 25;
+    constexpr int kBumps = 40;
+    std::atomic<bool> go{false};
+    std::atomic<int> bad_reports{0};
+    std::atomic<std::uint64_t> highest_resulting{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kRaisers; ++t) {
+        threads.emplace_back([&, t] {
+            while (!go.load())
+                std::this_thread::yield();
+            for (int i = 0; i < kRaisesEach; ++i) {
+                // Distinct, interleaved targets: thread t raises to 100 + t + 4*i.
+                const std::int64_t target = 100 + t + static_cast<std::int64_t>(kRaisers) * i;
+                auto r = store.raise_policy_generation(target);
+                if (!r || r->resulting < static_cast<std::uint64_t>(target) ||
+                    r->resulting < r->previous || (r->raised != (r->resulting > r->previous))) {
+                    ++bad_reports;
+                    continue;
+                }
+                auto seen = highest_resulting.load();
+                while (r->resulting > seen &&
+                       !highest_resulting.compare_exchange_weak(seen, r->resulting)) {
+                }
+            }
+        });
+    }
+    threads.emplace_back([&] {
+        while (!go.load())
+            std::this_thread::yield();
+        for (int i = 0; i < kBumps; ++i)
+            store.bump_policy_generation();
+    });
+    go.store(true);
+    for (auto& th : threads)
+        th.join();
+
+    CHECK(bad_reports.load() == 0);
+    const auto final_value = store.current_policy_generation();
+    REQUIRE(final_value.has_value());
+    // Never below the highest raise target, and never below any value a raise reported.
+    CHECK(*final_value >= 100 + (kRaisers - 1) + static_cast<std::uint64_t>(kRaisers) * (kRaisesEach - 1));
+    CHECK(*final_value >= highest_resulting.load());
+    // Each bump adds one to the value it finds, so no interleaving can end above the largest
+    // target plus the number of bumps.
+    CHECK(*final_value <= 100 + (kRaisers - 1) + static_cast<std::uint64_t>(kRaisers) * (kRaisesEach - 1) +
+                              kBumps);
+}
+
+TEST_CASE("GuaranteedStateStore: concurrent raises to the same target report exactly one raise "
+          "and fire the hook once",
+          "[pg][guaranteed_state_store][generation][raise][concurrency]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    std::atomic<int> fired{0};
+    store.set_on_rule_mutation([&] { ++fired; });
+
+    constexpr int kThreads = 6;
+    std::atomic<bool> go{false};
+    std::atomic<int> raised_reports{0};
+    std::atomic<int> consistent{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&] {
+            while (!go.load())
+                std::this_thread::yield();
+            auto r = store.raise_policy_generation(500);
+            if (!r)
+                return;
+            if (r->raised)
+                ++raised_reports;
+            // `previous` is the value this call replaced: 0 for the winner, 500 for the rest.
+            if (r->resulting == 500 && r->previous == (r->raised ? 0u : 500u))
+                ++consistent;
+        });
+    }
+    go.store(true);
+    for (auto& th : threads)
+        th.join();
+
+    CHECK(raised_reports.load() == 1);
+    CHECK(consistent.load() == kThreads);
+    CHECK(fired.load() == 1);
+    CHECK(store.current_policy_generation() == 500);
+}
+
+TEST_CASE("GuaranteedStateStore: raise_policy_generation reports kStoreUnavailable, never 0, "
+          "for a missing row or a closed store",
+          "[pg][guaranteed_state_store][generation][raise]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    int fired = 0;
+    store.set_on_rule_mutation([&] { ++fired; });
+
+    SECTION("the policy_generation row is missing") {
+        exec_on_side_connection(
+            db.dsn(), "DELETE FROM guaranteed_state_store.guardian_meta WHERE key = 'policy_generation'");
+        auto r = store.raise_policy_generation(9);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == PolicyGenerationRaiseError::kStoreUnavailable);
+        CHECK(fired == 0);
+    }
+    SECTION("the table is unreadable") {
+        exec_on_side_connection(db.dsn(),
+                                "ALTER TABLE guaranteed_state_store.guardian_meta RENAME TO guardian_meta_off");
+        auto r = store.raise_policy_generation(9);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == PolicyGenerationRaiseError::kStoreUnavailable);
+        CHECK(fired == 0);
+    }
+    SECTION("a closed store") {
+        PgPool bad_pool{{.conninfo = "host=192.0.2.1 port=1 connect_timeout=1", .size = 1}};
+        GuaranteedStateStore bad(bad_pool);
+        REQUIRE_FALSE(bad.is_open());
+        auto r = bad.raise_policy_generation(9);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == PolicyGenerationRaiseError::kStoreUnavailable);
+        // Out of range still wins over unavailable: the range check precedes any I/O.
+        auto oob = bad.raise_policy_generation(0);
+        REQUIRE_FALSE(oob.has_value());
+        CHECK(oob.error() == PolicyGenerationRaiseError::kOutOfRange);
+    }
+}
+
+TEST_CASE("GuaranteedStateStore: rule_count_checked returns the count and an error on degrade, "
+          "never 0",
+          "[pg][guaranteed_state_store][rules][raise]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+
+    auto empty = store.rule_count_checked();
+    REQUIRE(empty.has_value());
+    CHECK(*empty == 0);
+
+    REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+    REQUIRE(store.create_rule(make_rule("r2", "guard-two")));
+    auto two = store.rule_count_checked();
+    REQUIRE(two.has_value());
+    CHECK(*two == 2);
+
+    // Every row counts, enabled or not: the figure is the size of the rule set a raise
+    // replaces, and a disabled rule is part of it.
+    auto off = make_rule("r3", "guard-three");
+    off.enabled = false;
+    REQUIRE(store.create_rule(off));
+    auto three = store.rule_count_checked();
+    REQUIRE(three.has_value());
+    CHECK(*three == 3);
+
+    SECTION("a query-level failure") {
+        exec_on_side_connection(
+            db.dsn(), "DROP TABLE guaranteed_state_store.guaranteed_state_rules CASCADE");
+        auto degraded = store.rule_count_checked();
+        REQUIRE_FALSE(degraded.has_value());
+        CHECK_FALSE(degraded.error().empty());
+        // The plain form collapses the same failure to 0; this twin must not.
+        CHECK(store.rule_count() == 0);
+    }
+    SECTION("a closed store") {
+        PgPool bad_pool{{.conninfo = "host=192.0.2.1 port=1 connect_timeout=1", .size = 1}};
+        GuaranteedStateStore bad(bad_pool);
+        auto degraded = bad.rule_count_checked();
+        REQUIRE_FALSE(degraded.has_value());
+        CHECK_FALSE(degraded.error().empty());
+    }
+}
+
 // ── Rule CRUD ──────────────────────────────────────────────────────────────
 
 TEST_CASE("GuaranteedStateStore: rule round-trip", "[pg][guaranteed_state_store][rules]") {
@@ -266,6 +836,86 @@ TEST_CASE("GuaranteedStateStore: rule round-trip", "[pg][guaranteed_state_store]
     CHECK((*fetched)->scope_expr == "tag:workstations");
     CHECK((*fetched)->created_by == "alice");
     CHECK((*fetched)->updated_by == "alice");
+}
+
+TEST_CASE("GuaranteedStateStore: rule version is bounded to 1..kMaxRuleVersion on create and update",
+          "[pg][guaranteed_state_store][rules]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    int n = 0;
+    for (const int64_t bad : {int64_t{0}, int64_t{-1}, kMaxRuleVersion + 1,
+                              std::numeric_limits<int64_t>::max()}) {
+        INFO("version=" << bad);
+        auto rule = make_rule("bad-" + std::to_string(++n), "bad-name-" + std::to_string(n));
+        rule.version = bad;
+        auto r = store.create_rule(rule);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().find("out of range") != std::string::npos);
+    }
+    CHECK(store.rule_count() == 0);
+
+    auto edge = make_rule("edge", "edge-name");
+    edge.version = kMaxRuleVersion;
+    REQUIRE(store.create_rule(edge));
+
+    auto low = make_rule("low", "low-name");
+    REQUIRE(store.create_rule(low));
+    low.version = std::numeric_limits<int64_t>::max();
+    auto u = store.update_rule(low);
+    REQUIRE_FALSE(u.has_value());
+    CHECK(u.error().find("out of range") != std::string::npos);
+}
+
+// A row stored before the bound existed (or written out of band) can carry an out-of-range
+// version. `apply_guard_change` rewrites the stored version UNCHANGED when an operator disables
+// the rule, so update_rule must let an unchanged version through and refuse only a CHANGE to an
+// out-of-range one; otherwise such a rule could not even be disabled.
+TEST_CASE("GuaranteedStateStore: update_rule lets a legacy out-of-range version stay unchanged",
+          "[pg][guaranteed_state_store][rules]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    int n = 0;
+    for (const int64_t legacy : {int64_t{0}, int64_t{1} << 40}) {
+        INFO("stored version=" << legacy);
+        const std::string id = "legacy-" + std::to_string(++n);
+        REQUIRE(store.create_rule(make_rule(id, "legacy-name-" + std::to_string(n))));
+        exec_sql(db.dsn(), "UPDATE guaranteed_state_store.guaranteed_state_rules SET version = " +
+                               std::to_string(legacy) + " WHERE rule_id = '" + id + "'");
+
+        // Disable it: the version round-trips UNCHANGED.
+        auto row = store.get_rule(id);
+        REQUIRE(row.has_value());
+        REQUIRE(row->has_value());
+        auto disabled = **row;
+        REQUIRE(disabled.version == legacy);
+        disabled.enabled = false;
+        auto ok = store.update_rule(disabled);
+        REQUIRE(ok.has_value());
+        CHECK(query_scalar(db.dsn(), "SELECT enabled::text FROM guaranteed_state_store."
+                                     "guaranteed_state_rules WHERE rule_id = '" + id + "'") ==
+              "false");
+
+        // A CHANGE to another out-of-range value is still refused; a change into range works.
+        auto bad = disabled;
+        bad.version = legacy == 0 ? -1 : legacy + 1; // legacy 0 + 1 would be IN range
+        auto refused = store.update_rule(bad);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().find("out of range") != std::string::npos);
+        auto fixed = disabled;
+        fixed.version = 5;
+        REQUIRE(store.update_rule(fixed).has_value());
+    }
+
+    // An out-of-range version for a rule that does not exist is "not found", not "out of range".
+    auto ghost = make_rule("ghost", "ghost-name");
+    ghost.version = 0;
+    auto g = store.update_rule(ghost);
+    REQUIRE_FALSE(g.has_value());
+    CHECK(g.error().find("not found") != std::string::npos);
 }
 
 TEST_CASE("GuaranteedStateStore: list returns all rules ordered by name",
@@ -321,6 +971,570 @@ TEST_CASE("GuaranteedStateStore: update of unknown rule returns error",
     REQUIRE_FALSE(r.has_value());
     CHECK_FALSE(is_conflict_error(r.error()));
     CHECK(r.error().find("not found") != std::string::npos);
+}
+
+// #8952 D-up-1 / D-up-2: update_rule with `expected` is a compare-and-set on the row the caller
+// read, so two read-merge-write updates cannot revert each other and a write cannot land on a rule
+// that was deleted and created again under the same rule_id.
+TEST_CASE("GuaranteedStateStore: update_rule with an expected row refuses a parallel edit and "
+          "lands over an unchanged row",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("cas-1", "cas-name")));
+    const auto read = **store.get_rule("cas-1"); // what both writers read
+
+    // Writer 1 narrows the scope (an edit: version + 1).
+    auto narrow = read;
+    narrow.scope_expr = "tag:pilot";
+    narrow.version = read.version + 1;
+    REQUIRE(store.update_rule(narrow, &read).has_value());
+
+    // Writer 2, from the same stale read, re-enables the rule: a whole-row rewrite with the
+    // version UNCHANGED (the dashboard enable/disable shape). It would have undone the narrowing.
+    auto toggle = read;
+    toggle.enabled = false;
+    auto lost = store.update_rule(toggle, &read);
+    REQUIRE_FALSE(lost.has_value());
+    CHECK(is_conflict_error(lost.error()));
+    CHECK(strip_conflict_prefix(lost.error()) == GuaranteedStateStore::kRuleModifiedSinceRead);
+    const auto stored = **store.get_rule("cas-1");
+    CHECK(stored.scope_expr == "tag:pilot"); // writer 1 survived
+    CHECK(stored.enabled);                   // writer 2 wrote nothing
+    CHECK(stored.version == read.version + 1);
+
+    // From a fresh read the same change lands.
+    const auto fresh = **store.get_rule("cas-1");
+    auto retry = fresh;
+    retry.enabled = false;
+    REQUIRE(store.update_rule(retry, &fresh).has_value());
+    CHECK_FALSE((**store.get_rule("cas-1")).enabled);
+}
+
+TEST_CASE("GuaranteedStateStore: update_rule with an expected row refuses a rule deleted and "
+          "created again under the same rule_id",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("aba-1", "aba-name")));
+    const auto read = **store.get_rule("aba-1");
+
+    // Delete, then create the same rule_id again, same version, another mode and spec.
+    REQUIRE(store.delete_rule("aba-1").has_value());
+    auto again = make_rule("aba-1", "aba-name");
+    again.enforcement_mode = "audit";
+    again.spec_json = R"({"recreated":true})";
+    again.created_at = "2026-04-19T12:00:05Z";
+    REQUIRE(store.create_rule(again).has_value());
+
+    auto stale = read;
+    stale.enabled = false; // the stale writer's change, carrying the OLD mode and spec
+    auto r = store.update_rule(stale, &read);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_conflict_error(r.error()));
+    const auto stored = **store.get_rule("aba-1");
+    CHECK(stored.enforcement_mode == "audit"); // no silent mode flip
+    CHECK(stored.spec_json == R"({"recreated":true})");
+    CHECK(stored.enabled);
+}
+
+// The incarnation is the row's xmin, not created_at: a delete and create inside one second, with
+// every compared column identical, repeats created_at and the content and must still be refused.
+TEST_CASE("GuaranteedStateStore: update_rule with an expected row refuses a rule deleted and "
+          "created again in the same second with identical content",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("aba-same-1", "aba-same-name")));
+    const auto read = **store.get_rule("aba-same-1");
+    CHECK_FALSE(read.row_token.empty());
+
+    REQUIRE(store.delete_rule("aba-same-1").has_value());
+    auto again = make_rule("aba-same-1", "aba-same-name"); // same make_rule: same created_at
+    again.created_by = "another-operator";
+    REQUIRE(store.create_rule(again).has_value());
+    const auto recreated = **store.get_rule("aba-same-1");
+    // The two rows agree on every column the comparison reads except the token.
+    CHECK(recreated.created_at == read.created_at);
+    CHECK(recreated.version == read.version);
+    CHECK(recreated.spec_json == read.spec_json);
+    CHECK(recreated.row_token != read.row_token);
+
+    auto stale = read;
+    stale.enabled = false;
+    auto r = store.update_rule(stale, &read);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_conflict_error(r.error()));
+    CHECK((**store.get_rule("aba-same-1")).enabled); // the new incarnation is untouched
+    // From a read of the new incarnation the same change lands.
+    auto retry = recreated;
+    retry.enabled = false;
+    CHECK(store.update_rule(retry, &recreated).has_value());
+}
+
+TEST_CASE("GuaranteedStateStore: a write that changes nothing still moves the row token, so a "
+          "stale read is refused",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("tok-1", "tok-name")));
+    const auto first = **store.get_rule("tok-1");
+    REQUIRE(store.update_rule(first, &first).has_value()); // identical row written back
+    const auto second = **store.get_rule("tok-1");
+    CHECK(second.row_token != first.row_token);
+    auto from_first = first;
+    from_first.enabled = false;
+    auto r = store.update_rule(from_first, &first);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_conflict_error(r.error()));
+}
+
+// The store-fault classifier (guardian_rule_error.hpp) and the messages the store returns.
+TEST_CASE("guardian_rule_error_is_store_fault classifies the store's own messages",
+          "[guardian_rule_error][sg5]") {
+    CHECK(guardian_rule_error_is_store_fault("database not open"));
+    CHECK(guardian_rule_error_is_store_fault("no database connection: pool exhausted"));
+    CHECK(guardian_rule_error_is_store_fault(std::string(kGuardianPushProbeFault)));
+    // A failed statement, the generation bump or the commit is a fault of the store, whatever
+    // text the database adds after the prefix.
+    for (const char* prefix : {"BEGIN failed: ", "insert failed: ", "update failed: ",
+                               "delete failed: ", "policy generation bump failed: ",
+                               "commit failed: "})
+        CHECK(guardian_rule_error_is_store_fault(std::string(prefix) + "ERROR: canceling statement"));
+    // The push-size REFUSAL is the store's verdict on the request, a client error.
+    CHECK_FALSE(guardian_rule_error_is_store_fault(
+        "the Guardian rule set would exceed the push size limit (an estimated 3700000 of 3670016 "
+        "bytes across the enabled rules): disable, shorten or delete a rule first"));
+    CHECK_FALSE(guardian_rule_error_is_store_fault(
+        std::string(kConflictPrefix) + std::string(GuaranteedStateStore::kRuleModifiedSinceRead)));
+    CHECK_FALSE(guardian_rule_error_is_store_fault("not found: rule_id 'x'"));
+    // Caller text echoed after a fixed prefix never reads as a fault.
+    CHECK_FALSE(guardian_rule_error_is_store_fault("rule name 'database not open' already exists"));
+    CHECK_FALSE(guardian_rule_error_is_store_fault(
+        std::string(kConflictPrefix) + "rule name 'no database connection: x' already exists"));
+}
+
+TEST_CASE("every store-fault message the classifier names is one the store returns",
+          "[guardian_rule_error][sg5]") {
+    namespace fs = std::filesystem;
+    std::ifstream in(fs::path(YUZU_SERVER_SRC_DIR) / "guaranteed_state_store.cpp",
+                     std::ios::binary);
+    REQUIRE(in);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    CHECK(src.find("std::unexpected(\"database not open\")") != std::string::npos);
+    CHECK(src.find("std::unexpected(\"no database connection: \"") != std::string::npos);
+    CHECK(src.find("std::string(kGuardianPushProbeFault)") != std::string::npos);
+    // Every prefix `store_fault(...)` is called with is one the classifier names...
+    const std::string mark = "store_fault(\"";
+    int seen = 0;
+    for (auto pos = src.find(mark); pos != std::string::npos; pos = src.find(mark, pos + 1)) {
+        const auto start = pos + mark.size();
+        const auto end = src.find('"', start);
+        REQUIRE(end != std::string::npos);
+        const std::string prefix = src.substr(start, end - start);
+        // The helper's own definition passes a variable, not a literal, so it never matches here.
+        if (prefix.empty() || prefix == "{}")
+            continue;
+        ++seen;
+        INFO("prefix in guaranteed_state_store.cpp: " << prefix);
+        CHECK(guardian_rule_error_is_store_fault(prefix + "x"));
+    }
+    CHECK(seen >= 10);
+    // ...and the three rule writers return NO other string built from a database error: every
+    // `std::unexpected(` argument in create_rule .. delete_rule is a fixed client answer
+    // (a conflict, not found, the version range, the size refusal) or a store_fault(...).
+    const auto first = src.find("GuaranteedStateStore::create_rule(");
+    const auto last = src.find("bool GuaranteedStateStore::delete_agent");
+    REQUIRE(first != std::string::npos);
+    REQUIRE(last != std::string::npos);
+    const std::string writers = src.substr(first, last - first);
+    CHECK(writers.find("std::unexpected(\"insert failed") == std::string::npos);
+    CHECK(writers.find("std::unexpected(\"update failed") == std::string::npos);
+    CHECK(writers.find("std::unexpected(\"delete failed") == std::string::npos);
+    CHECK(writers.find("std::unexpected(std::string(\"BEGIN failed") == std::string::npos);
+}
+
+TEST_CASE("GuaranteedStateStore: update_rule with an expected row keeps not-found, the name "
+          "conflict and a legacy out-of-range version working",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    auto ghost = make_rule("cas-ghost", "cas-ghost-name");
+    auto missing = store.update_rule(ghost, &ghost);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK_FALSE(is_conflict_error(missing.error()));
+    CHECK(missing.error().find("not found") != std::string::npos);
+
+    REQUIRE(store.create_rule(make_rule("cas-a", "cas-a-name")));
+    REQUIRE(store.create_rule(make_rule("cas-b", "cas-b-name")));
+    const auto b = **store.get_rule("cas-b");
+    auto dup = b;
+    dup.name = "cas-a-name";
+    auto name_conflict = store.update_rule(dup, &b);
+    REQUIRE_FALSE(name_conflict.has_value());
+    CHECK(is_conflict_error(name_conflict.error()));
+    CHECK(strip_conflict_prefix(name_conflict.error()) != GuaranteedStateStore::kRuleModifiedSinceRead);
+
+    // A stored version outside the range stays disable-able when the row round-trips unchanged.
+    exec_sql(db.dsn(), "UPDATE guaranteed_state_store.guaranteed_state_rules SET version = 0 "
+                       "WHERE rule_id = 'cas-a'");
+    const auto legacy = **store.get_rule("cas-a");
+    REQUIRE(legacy.version == 0);
+    auto disabled = legacy;
+    disabled.enabled = false;
+    CHECK(store.update_rule(disabled, &legacy).has_value());
+}
+
+// #8952 G10-cpps-5: the SQL size probe and `rule_push_cost_bytes` agree to the byte. The last rule
+// is sized, with multibyte text (octet and character counts differ), so its C++ cost is exactly
+// the room left: it is accepted, and one more byte of spec is refused. A SQL formula that drifted
+// from the C++ one moves this edge.
+TEST_CASE("GuaranteedStateStore: the SQL push-size probe agrees with rule_push_cost_bytes at the "
+          "edge",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    const std::string big(65536, 'x');
+    for (int i = 0; i < 80; ++i) {
+        auto r = make_rule("fill-" + std::to_string(i), "fill-name-" + std::to_string(i));
+        r.spec_json = big;
+        if (!store.create_rule(r).has_value())
+            break;
+    }
+    std::size_t others = 0;
+    const auto all = store.list_rules();
+    REQUIRE(all.has_value());
+    for (const auto& r : *all)
+        if (r.enabled)
+            others += rule_push_cost_bytes(r);
+    REQUIRE(others < kGuardianPushMaxBytes);
+    const std::size_t room = kGuardianPushMaxBytes - others;
+
+    // The text of `n` bytes: two-byte characters, plus one ASCII byte when n is odd.
+    const auto text_of = [](std::size_t n) {
+        std::string t;
+        for (std::size_t i = 0; i + 1 < n; i += 2)
+            t += "\xC3\xA9";
+        if (n % 2)
+            t += 'a';
+        return t;
+    };
+    auto edge = make_rule("edge-1", "edge-name-1");
+    // The largest n whose cost still fits (the cost never decreases as n grows): binary search.
+    std::size_t lo = 0, hi = 200000;
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo + 1) / 2;
+        edge.spec_json = text_of(mid);
+        if (rule_push_cost_bytes(edge) > room)
+            hi = mid - 1;
+        else
+            lo = mid;
+    }
+    const std::size_t fit = lo;
+    REQUIRE(fit > 0);
+    // One byte more of spec is over the limit: refused, and nothing stored.
+    auto over = make_rule("edge-2", "edge-name-2"); // same id and name lengths as `edge`
+    over.spec_json = text_of(fit + 1);
+    REQUIRE(rule_push_cost_bytes(over) > room);
+    auto refused = store.create_rule(over);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("push size limit") != std::string::npos);
+    // The largest rule that still fits is accepted.
+    edge.spec_json = text_of(fit);
+    CHECK(store.create_rule(edge).has_value());
+}
+
+// #8952 D-up-6: the stored rules are bounded in total, so no agent's push can outgrow what an agent
+// receives. An estimate (the real size is checked at send time), refusing growth only.
+TEST_CASE("GuaranteedStateStore: the total push cost of the stored rules is bounded; shrinking "
+          "and disabling stay possible over the limit",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    // Fill most of the budget with a few maximal rules (64 KiB specs): each costs spec + fixed.
+    const std::string big(65536, 'x');
+    int created = 0;
+    for (; created < 80; ++created) {
+        auto r = make_rule("big-" + std::to_string(created), "big-name-" + std::to_string(created));
+        r.spec_json = big;
+        auto ok = store.create_rule(r);
+        if (!ok.has_value()) {
+            CHECK(ok.error().find("push size limit") != std::string::npos);
+            CHECK_FALSE(is_conflict_error(ok.error()));
+            break;
+        }
+    }
+    // About 3.5 MiB / (1.5 x 64 KiB + overhead) rules fit, so the loop stopped on the limit, not
+    // the cap.
+    REQUIRE(created < 80);
+    REQUIRE(created >= 30);
+
+    // A small rule still does not fit once the budget is spent; growing a stored one is refused.
+    auto small = make_rule("small-1", "small-name-1");
+    small.spec_json = std::string(1 << 20, 'y');
+    CHECK_FALSE(store.create_rule(small).has_value());
+
+    const auto first = **store.get_rule("big-0");
+    auto grown = first;
+    grown.spec_json = big + std::string(1 << 20, 'z'); // far more than the slack left
+    auto grew = store.update_rule(grown, &first);
+    REQUIRE_FALSE(grew.has_value());
+    CHECK(grew.error().find("push size limit") != std::string::npos);
+
+    // An update that does not grow the rule (disable it, or shorten it) is accepted.
+    auto disabled = first;
+    disabled.enabled = false;
+    CHECK(store.update_rule(disabled, &first).has_value());
+    const auto again = **store.get_rule("big-0");
+    auto shorter = again;
+    shorter.spec_json = "short";
+    CHECK(store.update_rule(shorter, &again).has_value());
+
+    // The freed room admits a rule of that size again, and a delete frees more.
+    auto fits = make_rule("fits-1", "fits-name-1");
+    fits.spec_json = big;
+    CHECK(store.create_rule(fits).has_value());
+    CHECK(store.delete_rule("big-1").has_value());
+}
+
+// #8952 review (UP-1, UP-2, UP-5, UP-6, hp-2): the size estimate counts ENABLED rules only, a
+// disable and a delete are never refused for size, a re-enable is growth, and an update of a rule
+// that does not exist answers not found, not the size refusal.
+TEST_CASE("GuaranteedStateStore: the size bound counts enabled rules; disable and delete are "
+          "never refused; a re-enable is growth",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    const std::string big(65536, 'x');
+    int created = 0;
+    for (; created < 80; ++created) {
+        auto r = make_rule("en-" + std::to_string(created), "en-name-" + std::to_string(created));
+        r.spec_json = big;
+        if (!store.create_rule(r).has_value())
+            break;
+    }
+    REQUIRE(created < 80);
+    REQUIRE(created >= 30);
+
+    // Full: a disabled rule is not in a push, so it costs nothing and is admitted.
+    auto parked = make_rule("parked-1", "parked-name-1");
+    parked.spec_json = big;
+    parked.enabled = false;
+    CHECK(store.create_rule(parked).has_value());
+
+    // An update of a rule that does not exist is not found, not the size refusal.
+    auto ghost = make_rule("ghost-1", "ghost-name-1");
+    ghost.spec_json = std::string(1 << 20, 'g');
+    auto missing = store.update_rule(ghost, &ghost);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().find("not found") != std::string::npos);
+    CHECK(missing.error().find("push size limit") == std::string::npos);
+
+    // Re-enabling the parked rule would put it into the push: refused while the room is spent.
+    const auto parked_row = **store.get_rule("parked-1");
+    auto reenabled = parked_row;
+    reenabled.enabled = true;
+    auto refused = store.update_rule(reenabled, &parked_row);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("push size limit") != std::string::npos);
+
+    // Disabling an enabled rule frees its room and is never refused, even though the stored
+    // spec grows by a byte on the way (the disabled row is not counted at all).
+    const auto first = **store.get_rule("en-0");
+    auto off = first;
+    off.enabled = false;
+    off.spec_json += "y";
+    CHECK(store.update_rule(off, &first).has_value());
+
+    // The freed room admits the re-enable, and a delete is never refused.
+    const auto parked_again = **store.get_rule("parked-1");
+    auto on = parked_again;
+    on.enabled = true;
+    CHECK(store.update_rule(on, &parked_again).has_value());
+    CHECK(store.delete_rule("en-1").has_value());
+}
+
+TEST_CASE("GuaranteedStateStore: a set already over the limit can still be shrunk",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    // A set stored before the bound existed: seed past the limit directly.
+    for (int i = 0; i < 3; ++i) {
+        auto r = make_rule("legacy-" + std::to_string(i), "legacy-name-" + std::to_string(i));
+        r.spec_json = "{}";
+        REQUIRE(store.create_rule(r).has_value());
+    }
+    exec_sql(db.dsn(), "UPDATE guaranteed_state_store.guaranteed_state_rules SET spec_json = "
+                       "repeat('x', 1500000)");
+    auto fresh = make_rule("fresh-1", "fresh-name-1");
+    CHECK_FALSE(store.create_rule(fresh).has_value()); // growth: refused
+
+    const auto row = **store.get_rule("legacy-0");
+    auto shorter = row;
+    shorter.spec_json = "{}";
+    CHECK(store.update_rule(shorter, &row).has_value()); // shrinking: accepted
+    const auto next = **store.get_rule("legacy-1");
+    auto off = next;
+    off.enabled = false;
+    CHECK(store.update_rule(off, &next).has_value());    // disabling: accepted
+    CHECK(store.delete_rule("legacy-2").has_value());    // deleting: accepted
+    CHECK(store.create_rule(fresh).has_value());         // and the room is back
+}
+
+// #8952 review (UP-4): the policy-generation bump commits WITH the rule write, so a bump that
+// cannot run undoes the write instead of leaving a change no agent was told about.
+TEST_CASE("GuaranteedStateStore: a failed generation bump rolls the rule write back",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    REQUIRE(store.create_rule(make_rule("atomic-a", "atomic-a-name")).has_value());
+    const auto before = store.current_policy_generation();
+    REQUIRE(before.has_value());
+
+    // Without its row the bump matches nothing: the statement answers zero rows.
+    exec_sql(db.dsn(), "DELETE FROM guaranteed_state_store.guardian_meta "
+                       "WHERE key = 'policy_generation'");
+
+    auto created = store.create_rule(make_rule("atomic-b", "atomic-b-name"));
+    REQUIRE_FALSE(created.has_value());
+    CHECK(created.error().starts_with("policy generation bump failed: "));
+    CHECK(guardian_rule_error_is_store_fault(created.error()));
+    CHECK_FALSE((*store.get_rule("atomic-b")).has_value());
+
+    const auto row = **store.get_rule("atomic-a");
+    auto changed = row;
+    changed.severity = "low";
+    auto updated = store.update_rule(changed, &row);
+    REQUIRE_FALSE(updated.has_value());
+    CHECK(guardian_rule_error_is_store_fault(updated.error()));
+    CHECK((**store.get_rule("atomic-a")).severity == row.severity);
+
+    auto deleted = store.delete_rule("atomic-a");
+    REQUIRE_FALSE(deleted.has_value());
+    CHECK(guardian_rule_error_is_store_fault(deleted.error()));
+    CHECK((*store.get_rule("atomic-a")).has_value()); // the delete did not stick
+
+    // Restore the row: the same writes now land, and each moves the generation by one.
+    exec_sql(db.dsn(), "INSERT INTO guaranteed_state_store.guardian_meta(key, value) "
+                       "VALUES ('policy_generation', " +
+                           std::to_string(*before) + ")");
+    REQUIRE(store.create_rule(make_rule("atomic-c", "atomic-c-name")).has_value());
+    CHECK(store.current_policy_generation().value_or(0) == *before + 1);
+}
+
+// Tripwire (best effort, lexical): the store's update writers are compare-and-set only when a
+// caller passes the row it read, so a NEW production caller that omits it silently restores
+// last-writer-wins (#8952 D-up-1, D-up-2, B-up-2). Every `update_rule(` / `update_group(` call in
+// the production routes must carry a second argument.
+TEST_CASE("every production update_rule and update_group call passes the row it read",
+          "[guaranteed_state_store][management_group][sg5]") {
+    namespace fs = std::filesystem;
+    struct Site {
+        const char* file;
+        const char* call;
+        std::size_t min_calls;
+    };
+    for (const Site& site : {Site{"rest_api_v1.cpp", "update_rule(", 1},
+                             Site{"mcp_server.cpp", "update_rule(", 1},
+                             Site{"guardian_routes.cpp", "update_rule(", 2},
+                             Site{"rest_api_v1.cpp", "update_group(", 1},
+                             Site{"mcp_server.cpp", "update_group(", 1}}) {
+        INFO(site.file << " " << site.call);
+        std::ifstream in(fs::path(YUZU_SERVER_SRC_DIR) / site.file, std::ios::binary);
+        REQUIRE(in);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string src = ss.str();
+        std::size_t calls = 0, pos = 0;
+        while ((pos = src.find(std::string("->") + site.call, pos)) != std::string::npos ||
+               (pos = src.find(std::string("store_->") + site.call, pos)) != std::string::npos) {
+            const std::size_t open = src.find('(', pos);
+            int depth = 0;
+            std::size_t i = open;
+            bool top_level_comma = false;
+            for (; i < src.size(); ++i) {
+                if (src[i] == '(')
+                    ++depth;
+                else if (src[i] == ')' && --depth == 0)
+                    break;
+                else if (src[i] == ',' && depth == 1)
+                    top_level_comma = true;
+            }
+            ++calls;
+            CHECK(top_level_comma);
+            pos = i;
+        }
+        CHECK(calls >= site.min_calls);
+    }
+}
+
+// Tripwire (best effort, lexical): a Guardian push reaches the wire only through
+// guardian::serialize_push_bounded, so the size limit cannot be skipped by a new send site.
+TEST_CASE("the two Guardian push send sites serialize through serialize_push_bounded",
+          "[guardian_push_builder][sg5]") {
+    namespace fs = std::filesystem;
+    for (const char* file : {"guardian_reconcile_flow.hpp", "server.cpp"}) {
+        INFO(file);
+        std::ifstream in(fs::path(YUZU_SERVER_SRC_DIR) / file, std::ios::binary);
+        REQUIRE(in);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string src = ss.str();
+        CHECK(src.find("serialize_push_bounded(") != std::string::npos);
+        CHECK(src.find("push.SerializeAsString()") == std::string::npos);
+    }
+}
+
+// The same chokepoint, from the other side: no source file that handles a push serializes one
+// itself. A file counts as handling a push when it names the type or includes the builder header.
+// Only guardian_push_builder.cpp may call a Serialize* function, and only once (inside
+// serialize_push_bounded).
+TEST_CASE("no source file other than the push builder serializes a Guardian push directly",
+          "[guardian_push_builder][sg5]") {
+    namespace fs = std::filesystem;
+    const std::regex serialize{R"(\.Serialize(AsString|ToString|PartialToString|PartialAsString|ToArray|PartialToArray|ToOstream|ToCodedStream)\s*\()"};
+    std::size_t files_seen = 0;
+    for (const auto& entry : fs::directory_iterator(fs::path(YUZU_SERVER_SRC_DIR))) {
+        const auto ext = entry.path().extension();
+        if (!entry.is_regular_file() || (ext != ".cpp" && ext != ".hpp"))
+            continue;
+        std::ifstream in(entry.path(), std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string src = ss.str();
+        if (src.find("GuaranteedStatePush") == std::string::npos &&
+            src.find("guardian_push_builder.hpp") == std::string::npos)
+            continue;
+        ++files_seen;
+        const auto name = entry.path().filename().string();
+        const auto calls = static_cast<std::size_t>(
+            std::distance(std::sregex_iterator(src.begin(), src.end(), serialize),
+                          std::sregex_iterator()));
+        INFO(name << " serializes " << calls << " time(s)");
+        if (name == "guardian_push_builder.cpp")
+            CHECK(calls == 1);
+        else
+            CHECK(calls == 0);
+    }
+    CHECK(files_seen >= 3);
 }
 
 TEST_CASE("GuaranteedStateStore: delete removes row", "[pg][guaranteed_state_store][rules]") {
@@ -572,6 +1786,8 @@ TEST_CASE("GuaranteedStateStore: ruleless crash observation skips the compliance
     YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GuaranteedStateStore store(pool);
+    // The census row has a foreign key to the rule (schema v3), so the rule must exist.
+    REQUIRE(store.create_rule(make_rule("rule-1", "guard-one")));
     // A normal rule-bound drift (drift.remediated) -> updates the census.
     REQUIRE(store.insert_event(make_event("evt-drift", "rule-1", "agent-A")));
 
@@ -619,6 +1835,10 @@ TEST_CASE("GuaranteedStateStore: a reserved sentinel rule_id never updates the c
     YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GuaranteedStateStore store(pool);
+    // A rule row with the reserved id is created so the census foreign key would ACCEPT a
+    // row for it: without this the key refuses the write on its own and the test could not
+    // tell whether the store's reserved-id skip is still in place.
+    REQUIRE(store.create_rule(make_rule("__observation__", "reserved-id-rule")));
     GuaranteedStateEventRow abuse;
     abuse.event_id = "__observation__-abuse-1";
     abuse.rule_id = "__observation__";
@@ -643,6 +1863,7 @@ TEST_CASE("GuaranteedStateStore: a reserved sentinel rule_id never updates the c
     // Regression guard: the skip is EXACT-match, NOT a "__"-prefix. A legitimately
     // authored guard whose name slugifies to a "__"-prefixed rule_id (e.g. "__foo-<hex>")
     // is a REAL rule-bound id and MUST keep its compliance census.
+    REQUIRE(store.create_rule(make_rule("__foo-abc123", "guard-foo")));
     GuaranteedStateEventRow real;
     real.event_id = "evt-real-1";
     real.rule_id = "__foo-abc123"; // not the exact sentinel
@@ -727,27 +1948,30 @@ TEST_CASE("GuaranteedStateStore: a hostile rule_id is neutralised on a failed "
     GuaranteedStateStore store(pool);
 
     // A CHECK constraint the public API can never violate on its own — added
-    // directly so upsert_rule_status's INSERT...ON CONFLICT genuinely fails,
-    // exercising the real "status upsert failed" warn path rather than
-    // mocking the log call.
+    // directly so the census INSERT...ON CONFLICT genuinely fails (SQLSTATE 23514, not
+    // the 23503 foreign-key refusal), exercising the real "census upsert failed" error
+    // path rather than mocking the log call.
     exec_sql(db.dsn(),
              "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
              "ADD CONSTRAINT chk_test_no_newline_rule_id "
              "CHECK (rule_id NOT LIKE '%' || chr(10) || '%')");
 
     const std::string hostile_rule_id = "rule\ninjected-line";
-    yuzu::test::LogCapture cap(spdlog::level::warn);
+    yuzu::test::LogCapture cap(spdlog::level::err);
     // drift.remediated -> "compliant" state, so the census upsert fires.
     REQUIRE(store.insert_event(make_event("evt-census-1", hostile_rule_id, "agent-A")));
     cap.stop();
 
     const std::string logs = cap.text();
-    CHECK(logs.find("status upsert failed") != std::string::npos);
+    CHECK(logs.find("census upsert failed") != std::string::npos);
     // log_id_token(rule_id) is inserted correctly at the rule_id= field: the
     // embedded newline is folded to '_' rather than splitting the log line
     // or leaking a second, forged rule_id= token.
     CHECK(logs.find("rule_id=rule_injected-line") != std::string::npos);
     CHECK(logs.find("rule_id=rule\ninjected-line") == std::string::npos);
+    // The database error text echoes the failing row, including the raw newline; the
+    // logged message folds it too, so no second log line can start with the hostile text.
+    CHECK(logs.find("\ninjected-line") == std::string::npos);
 }
 
 TEST_CASE("GuaranteedStateStore: a hostile event_id is neutralised on a failed "
@@ -1897,8 +3121,7 @@ TEST_CASE("GuaranteedStateStore: insert_events batch projects only observations"
 
 TEST_CASE("GuaranteedStateStore: batch ingest never pollutes the census with the sentinel",
           "[pg][guaranteed_state_store][events][dex][security]") {
-    // Adversarial-review F1: the batch insert_events path (the preferred gRPC
-    // GuaranteedStatePush ingest) must apply the SAME sentinel guard as the
+    // Adversarial-review F1: the batch insert_events path (no production caller today) must apply the SAME sentinel guard as the
     // single-row path — a batch carrying rule_id="__observation__" with a
     // census-mapping event_type (drift.detected) must NOT mint a phantom
     // (agent, __observation__) census row (§24). Enforce server-side, never trust
@@ -1906,6 +3129,9 @@ TEST_CASE("GuaranteedStateStore: batch ingest never pollutes the census with the
     YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GuaranteedStateStore store(pool);
+    // The reserved-id rule row exists on purpose: the census foreign key would otherwise
+    // refuse the sentinel row on its own and hide the store's reserved-id skip.
+    create_rules(store, {"rule-real", "__observation__"});
     std::vector<GuaranteedStateEventRow> batch;
     // A real rule's drift (SHOULD create a census row) + a hostile sentinel row
     // with a census-mapping event_type (must NOT) in the same batch.
@@ -2689,6 +3915,7 @@ TEST_CASE("GuaranteedStateStore: overview aggregations", "[pg][guaranteed_state_
                   std::string ts) {
         auto e = make_event(std::move(id), std::move(rule), std::move(agent), "high", std::move(ts));
         e.event_type = std::move(type);
+        e.agent_ns = yuzu::test::iso8601_to_ns(e.timestamp);
         return e;
     };
     // Insertion order == rowid order, so the LAST event per (agent,rule) is "latest".
@@ -2735,6 +3962,7 @@ TEST_CASE("GuaranteedStateStore: per-(agent,rule) compliance census (Slice B)",
                   std::string ts) {
         auto e = make_event(std::move(id), std::move(rule), std::move(agent), "high", std::move(ts));
         e.event_type = std::move(type);
+        e.agent_ns = yuzu::test::iso8601_to_ns(e.timestamp);
         return e;
     };
     // agent_rule_statuses is now type-distinguishable (ADR-0038 catastrophic-
@@ -2749,6 +3977,7 @@ TEST_CASE("GuaranteedStateStore: per-(agent,rule) compliance census (Slice B)",
         return m;
     };
 
+    create_rules(store, {"r1", "r2", "r3", "r5"});
     // (a1,r1): compliant → drift → remediated  ⇒ final "compliant".
     REQUIRE(store.insert_event(ev("c1", "r1", "a1", "guard.compliant", "2026-06-04T10:00:00Z")));
     REQUIRE(store.insert_event(ev("c2", "r1", "a1", "drift.detected", "2026-06-04T10:01:00Z")));
@@ -2802,15 +4031,7 @@ TEST_CASE("GuaranteedStateStore: per-(agent,rule) compliance census (Slice B)",
         CHECK(all->size() == 3); // unfiltered = whole fleet
     }
     SECTION("deleting a rule drops its status rows (no orphan census inflation)") {
-        GuaranteedStateRuleRow r;
-        r.rule_id = "r1";
-        r.name = "rule-one";
-        r.yaml_source = "x";
-        r.enforcement_mode = "audit";
-        r.severity = "high";
-        r.created_at = "2026-06-04T09:00:00Z";
-        r.updated_at = r.created_at;
-        REQUIRE(store.create_rule(r)); // r1 already has a1/a2 status rows from above
+        // r1 and r2 exist (created above) and r1 has a1/a2 status rows.
         REQUIRE(census().count({"a1", "r1"}) == 1);
 
         REQUIRE(store.delete_rule("r1"));
@@ -2825,8 +4046,9 @@ TEST_CASE("GuaranteedStateStore: guard.errored maps to the errored census state 
           "[pg][guaranteed_state_store][census]") {
     // guard.errored is the #2818 spark subscription-death detach lifecycle event. It
     // must set the per-(agent, rule) census state to "errored" exactly as
-    // guard.unhealthy does. The upsert is ordered by updated_at with `>=` (equal
-    // timestamps overwrite), so D4 characterises that existing tie behaviour.
+    // guard.unhealthy does. The census is ordered by the (key, ingest_seq) tuple, with the agent
+    // stamp as the key (equal timestamps overwrite), so D4 characterises that existing tie
+    // behaviour.
     YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GuaranteedStateStore store{pool, /*retention_days=*/30};
@@ -2836,6 +4058,7 @@ TEST_CASE("GuaranteedStateStore: guard.errored maps to the errored census state 
                   std::string ts) {
         auto e = make_event(std::move(id), std::move(rule), std::move(agent), "high", std::move(ts));
         e.event_type = std::move(type);
+        e.agent_ns = yuzu::test::iso8601_to_ns(e.timestamp);
         return e;
     };
     auto census = [&] {
@@ -2846,6 +4069,7 @@ TEST_CASE("GuaranteedStateStore: guard.errored maps to the errored census state 
             m[{s.agent_id, s.rule_id}] = s.state;
         return m;
     };
+    create_rules(store, {"r1", "r2"});
 
     SECTION("D1: a later guard.errored replaces a compliant verdict") {
         REQUIRE(store.insert_event(ev("d1a", "r1", "a1", "guard.compliant", "2026-06-04T10:00:00Z")));
@@ -2863,7 +4087,8 @@ TEST_CASE("GuaranteedStateStore: guard.errored maps to the errored census state 
         REQUIRE(store.insert_event(ev("d3b", "r1", "a1", "guard.errored", "2026-06-04T10:01:00Z")));
         CHECK(census()[{"a1", "r1"}] == "compliant");
     }
-    SECTION("D4: equal timestamps, distinct event ids: the later arrival wins (existing >=)") {
+    SECTION("D4: equal timestamps, distinct event ids: the later arrival wins (and the pair is "
+            "flagged, #5690)") {
         REQUIRE(store.insert_event(ev("d4a", "r1", "a1", "guard.compliant", "2026-06-04T10:00:00Z")));
         REQUIRE(store.insert_event(ev("d4b", "r1", "a1", "guard.errored", "2026-06-04T10:00:00Z")));
         CHECK(census()[{"a1", "r1"}] == "errored");
@@ -2873,9 +4098,10 @@ TEST_CASE("GuaranteedStateStore: guard.errored maps to the errored census state 
         CHECK(census()[{"a1", "r2"}] == "compliant");
     }
     SECTION("D5: an exact redelivery of the errored event never reaches the census write") {
-        // Equal timestamps (compliant arrives after errored, so it wins the >= tie): had the
-        // redelivery reached the upsert, the tie would flip the row to errored, so the final
-        // census assertion can observe a reached census write.
+        // Equal timestamps (compliant arrives after errored, so it wins the same-key tie by
+        // arrival, and the pair is flagged, #5690): had the redelivery reached the upsert, the tie
+        // would flip the row to errored, so the final census assertion can observe a reached census
+        // write.
         const auto errored = ev("d5x", "r1", "a1", "guard.errored", "2026-06-04T10:00:00Z");
         CHECK(store.insert_event_classified(errored).outcome == EventInsertOutcome::Inserted);
         REQUIRE(store.insert_event(ev("d5y", "r1", "a1", "guard.compliant", "2026-06-04T10:00:00Z")));
@@ -2942,9 +4168,10 @@ TEST_CASE("GuaranteedStateStore::errored_rule_count — ADR-0017 INV-3 SQL-level
     REQUIRE(store.insert_event(ev("e1", "r1", "a1", "guard.unhealthy")));
     REQUIRE(store.insert_event(ev("e2", "r1", "a2", "guard.unhealthy")));
     REQUIRE(store.insert_event(ev("e3", "r2", "a1", "guard.unhealthy")));
-    // r-orphan has a census row but was never created as a rule — the SQL JOIN
-    // against guaranteed_state_rules must exclude it (mirrors the C++
-    // rule_names.count() intersection the route used to do post-fetch).
+    // r-orphan was never created as a rule: the foreign key refuses its census write, so
+    // the event is stored but no census row exists, and the counts below must not include
+    // it. (The SQL JOIN against guaranteed_state_rules is the second line of defence; the
+    // route-level test with the key removed exercises that.)
     REQUIRE(store.insert_event(ev("e4", "r-orphan", "a1", "guard.unhealthy")));
     // r1 also compliant on a3 — must not contribute.
     REQUIRE(store.insert_event(ev("e5", "r1", "a3", "guard.compliant")));
@@ -2975,5 +4202,689 @@ TEST_CASE("GuaranteedStateStore::errored_rule_count — ADR-0017 INV-3 SQL-level
         auto n = store.errored_rule_count(std::vector<std::string>{"a3"});
         REQUIRE(n.has_value());
         CHECK(*n == 0); // a3's only row is compliant, not errored
+    }
+}
+
+// ── #5674 — the census write is atomic with the event, and tied to the rule ────
+
+namespace {
+
+// A trigger on the census table that raises a non-foreign-key error (SQLSTATE XX000) for any
+// row whose state is 'drifted'. The public API cannot produce such a failure on its own.
+void install_census_failure_trigger(const std::string& dsn) {
+    exec_sql(dsn,
+             "CREATE FUNCTION guaranteed_state_store.yuzu_test_census_fail() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN "
+             "IF NEW.state = 'drifted' THEN "
+             "RAISE EXCEPTION 'forced census failure' USING ERRCODE = 'XX000'; END IF; "
+             "RETURN NEW; END $$");
+    exec_sql(dsn,
+             "CREATE TRIGGER yuzu_test_census_fail BEFORE INSERT OR UPDATE ON "
+             "guaranteed_state_store.guardian_agent_rule_status FOR EACH ROW "
+             "EXECUTE FUNCTION guaranteed_state_store.yuzu_test_census_fail()");
+}
+
+GuaranteedStateEventRow make_drift(std::string event_id, std::string rule_id, std::string agent_id,
+                                   std::string timestamp) {
+    auto e = make_event(std::move(event_id), std::move(rule_id), std::move(agent_id), "high",
+                        std::move(timestamp));
+    e.event_type = "drift.detected"; // census state 'drifted'
+    return e;
+}
+
+std::string census_state(const std::string& dsn, const std::string& agent, const std::string& rule) {
+    return query_scalar(dsn, "SELECT state FROM guaranteed_state_store.guardian_agent_rule_status "
+                             "WHERE agent_id = '" + agent + "' AND rule_id = '" + rule + "'");
+}
+
+std::string census_count(const std::string& dsn) {
+    return query_scalar(dsn,
+                        "SELECT COUNT(*) FROM guaranteed_state_store.guardian_agent_rule_status");
+}
+
+} // namespace
+
+TEST_CASE("GuaranteedStateStore: delete_rule removes the rule's census rows with it",
+          "[pg][guaranteed_state_store][rules][census]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+    REQUIRE(store.create_rule(make_rule("r2", "guard-two")));
+    REQUIRE(store.insert_event(make_event("e1", "r1", "agent-A")));
+    REQUIRE(store.insert_event(make_event("e2", "r1", "agent-B")));
+    REQUIRE(store.insert_event(make_event("e3", "r2", "agent-A")));
+    REQUIRE(census_count(db.dsn()) == "3");
+
+    REQUIRE(store.delete_rule("r1"));
+    CHECK(query_scalar(db.dsn(), "SELECT COUNT(*) FROM guaranteed_state_store.guaranteed_state_rules "
+                                 "WHERE rule_id = 'r1'") == "0");
+    CHECK(query_scalar(db.dsn(), "SELECT COUNT(*) FROM guaranteed_state_store."
+                                 "guardian_agent_rule_status WHERE rule_id = 'r1'") == "0");
+    CHECK(census_state(db.dsn(), "agent-A", "r2") == "compliant");
+    // The event log is an audit stream: it outlives the rule.
+    CHECK(store.event_count() == 3);
+
+    // A delete of a rule that is not there keeps its existing error and touches nothing.
+    auto again = store.delete_rule("r1");
+    REQUIRE_FALSE(again.has_value());
+    CHECK(again.error().starts_with("not found"));
+    CHECK(census_count(db.dsn()) == "1");
+}
+
+TEST_CASE("GuaranteedStateStore: the census foreign key cascades a rule deleted out of band",
+          "[pg][guaranteed_state_store][rules][census]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+    REQUIRE(store.insert_event(make_event("e1", "r1", "agent-A")));
+    REQUIRE(census_count(db.dsn()) == "1");
+    exec_sql(db.dsn(), "DELETE FROM guaranteed_state_store.guaranteed_state_rules WHERE rule_id = 'r1'");
+    CHECK(census_count(db.dsn()) == "0");
+}
+
+TEST_CASE("GuaranteedStateStore: a census write for a deleted rule keeps the event and is not a fault",
+          "[pg][guaranteed_state_store][events][census]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    SECTION("single event") {
+        const auto r = store.insert_event_classified(make_event("e1", "no-such-rule", "agent-A"));
+        CHECK(r.outcome == EventInsertOutcome::Inserted);
+        CHECK(store.event_count() == 1);
+        CHECK(census_count(db.dsn()) == "0");
+        CHECK(store.census_proj_failures_total() == 0);
+        CHECK(store.events_ingest_errors_total() == 0);
+    }
+
+    SECTION("batch") {
+        REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+        auto n = store.insert_events({make_event("e1", "r1", "agent-A"),
+                                      make_event("e2", "no-such-rule", "agent-A"),
+                                      make_event("e3", "r1", "agent-B")});
+        REQUIRE(n.has_value());
+        CHECK(*n == 3);
+        CHECK(store.event_count() == 3);
+        // Only the rows whose rule exists reached the census; the refused one did not
+        // take the batch with it.
+        CHECK(census_count(db.dsn()) == "2");
+        CHECK(store.census_proj_failures_total() == 0);
+    }
+}
+
+TEST_CASE("GuaranteedStateStore: a failed census write keeps a single event, is counted once, and "
+          "leaves the old census row and the transaction intact",
+          "[pg][guaranteed_state_store][events][census]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+    REQUIRE(store.insert_event(make_event("e1", "r1", "agent-A", "high", "2026-04-19T12:00:00Z")));
+    REQUIRE(census_state(db.dsn(), "agent-A", "r1") == "compliant");
+    install_census_failure_trigger(db.dsn());
+
+    SECTION("single event") {
+        const auto r = store.insert_event_classified(
+            make_drift("e2", "r1", "agent-A", "2026-04-19T12:05:00Z"));
+        CHECK(r.outcome == EventInsertOutcome::Inserted);
+        CHECK(store.event_count() == 2); // the event committed although the census write failed
+        CHECK(store.census_proj_failures_total() == 1);
+        CHECK(store.events_ingest_errors_total() == 0);
+        CHECK(census_state(db.dsn(), "agent-A", "r1") == "compliant");
+        CHECK(query_scalar(db.dsn(), "SELECT updated_at FROM guaranteed_state_store."
+                                     "guardian_agent_rule_status WHERE agent_id = 'agent-A'") ==
+              "2026-04-19T12:00:00Z");
+
+        // The connection pool still serves a working store afterwards.
+        REQUIRE(store.insert_event(make_event("e3", "r1", "agent-A", "high", "2026-04-19T12:10:00Z")));
+        CHECK(store.census_proj_failures_total() == 1);
+        CHECK(query_scalar(db.dsn(), "SELECT updated_at FROM guaranteed_state_store."
+                                     "guardian_agent_rule_status WHERE agent_id = 'agent-A'") ==
+              "2026-04-19T12:10:00Z");
+    }
+
+    SECTION("batch: a failed census write rolls the whole batch back") {
+        // The batch path records no pending evidence, so it never stores an event whose census
+        // write failed: the rows before and after the failed one are rolled back with it.
+        auto n = store.insert_events({make_event("b1", "r1", "agent-B", "high", "2026-04-19T12:01:00Z"),
+                                      make_drift("b2", "r1", "agent-A", "2026-04-19T12:06:00Z"),
+                                      make_event("b3", "r1", "agent-C", "high", "2026-04-19T12:02:00Z")});
+        REQUIRE_FALSE(n.has_value());
+        CHECK(n.error().find("batch rolled back") != std::string::npos);
+        CHECK(store.event_count() == 1);
+        CHECK(store.census_proj_failures_total() == 1);
+        CHECK(census_state(db.dsn(), "agent-A", "r1") == "compliant");
+        CHECK(census_count(db.dsn()) == "1"); // agent-B's row from b1 was rolled back; agent-C never ran
+    }
+}
+
+TEST_CASE("GuaranteedStateStore: an abandoned census savepoint stores nothing, is an ingest error "
+          "and logs the census error",
+          "[pg][guaranteed_state_store][events][census]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+    REQUIRE(store.insert_event(make_event("e1", "r1", "agent-A", "high", "2026-04-19T12:00:00Z")));
+    // A drifted census row ends the writing backend, so the census statement fails and the
+    // ROLLBACK TO and RELEASE that follow cannot run: the Abandoned outcome.
+    exec_sql(db.dsn(),
+             "CREATE FUNCTION guaranteed_state_store.yuzu_test_census_kill() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN "
+             "IF NEW.state = 'drifted' THEN "
+             "PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(5); END IF; "
+             "RETURN NEW; END $$");
+    exec_sql(db.dsn(),
+             "CREATE TRIGGER yuzu_test_census_kill BEFORE INSERT OR UPDATE ON "
+             "guaranteed_state_store.guardian_agent_rule_status FOR EACH ROW "
+             "EXECUTE FUNCTION guaranteed_state_store.yuzu_test_census_kill()");
+
+    yuzu::test::LogCapture cap(spdlog::level::err);
+    const auto r = store.insert_event_classified(
+        make_drift("e2", "r1", "agent-A", "2026-04-19T12:05:00Z"));
+    cap.stop();
+
+    CHECK(r.outcome == EventInsertOutcome::Error);
+    // The caller reports the failure and does not go on to commit.
+    CHECK(r.error.find("census savepoint failed") != std::string::npos);
+    CHECK(store.events_ingest_errors_total() == 1);
+    CHECK(store.census_proj_failures_total() == 0);
+    // Nothing of the abandoned transaction was committed: not the event, not the census row.
+    CHECK(query_scalar(db.dsn(), "SELECT COUNT(*) FROM guaranteed_state_store."
+                                 "guaranteed_state_events") == "1");
+    CHECK(census_state(db.dsn(), "agent-A", "r1") == "compliant");
+    // The census error that started it is logged with the event, agent and rule.
+    CHECK(cap.text().find("census write abandoned") != std::string::npos);
+    CHECK(cap.text().find("savepoint could not be rolled back and released") !=
+          std::string::npos);
+    // ... and so is the error of the census statement itself, not only the control statement's:
+    // the line ends in the libpq text, whatever its wording on this libpq version.
+    {
+        const std::string log = cap.text();
+        const std::string tail_key = "rule_id=r1: ";
+        const auto at = log.find(tail_key);
+        REQUIRE(at != std::string::npos);
+        CHECK(log.size() > at + tail_key.size());
+    }
+    CHECK(cap.text().find("event_id=e2") != std::string::npos);
+    CHECK(cap.text().find("rule_id=r1") != std::string::npos);
+
+    // The pool serves a working store afterwards.
+    exec_sql(db.dsn(), "DROP TRIGGER yuzu_test_census_kill ON "
+                       "guaranteed_state_store.guardian_agent_rule_status");
+    REQUIRE(store.insert_event(make_drift("e3", "r1", "agent-A", "2026-04-19T12:10:00Z")));
+    CHECK(census_state(db.dsn(), "agent-A", "r1") == "drifted");
+}
+
+TEST_CASE("GuaranteedStateStore: redelivery returns before the census write and repairs nothing",
+          "[pg][guaranteed_state_store][events][census]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+    const auto ev = make_event("e1", "r1", "agent-A");
+    REQUIRE(store.insert_event_classified(ev).outcome == EventInsertOutcome::Inserted);
+    exec_sql(db.dsn(), "UPDATE guaranteed_state_store.guardian_agent_rule_status "
+                       "SET state = 'errored' WHERE agent_id = 'agent-A'");
+
+    CHECK(store.insert_event_classified(ev).outcome == EventInsertOutcome::Redelivered);
+    CHECK(census_state(db.dsn(), "agent-A", "r1") == "errored");
+    CHECK(store.census_proj_failures_total() == 0);
+}
+
+TEST_CASE("GuaranteedStateStore: migration v3 deletes orphan census rows and adds the cascade key",
+          "[pg][guaranteed_state_store][db][census]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    {
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+        REQUIRE(store.insert_event(make_event("e1", "r1", "agent-A")));
+    }
+    // Put the database back to its pre-v3 shape: no key, an orphan row, version 2.
+    exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                       "DROP CONSTRAINT guardian_agent_rule_status_rule_fk");
+    exec_sql(db.dsn(), "INSERT INTO guaranteed_state_store.guardian_agent_rule_status "
+                       "(agent_id, rule_id, state, updated_at) "
+                       "VALUES ('agent-A', 'gone', 'drifted', '2026-04-19T12:00:00Z')");
+    exec_sql(db.dsn(), "UPDATE public.schema_meta SET version = 2 "
+                       "WHERE store = 'guaranteed_state_store'");
+
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    CHECK(query_scalar(db.dsn(), "SELECT version FROM public.schema_meta "
+                                 "WHERE store = 'guaranteed_state_store'") == "5");
+    CHECK(census_count(db.dsn()) == "1");
+    CHECK(census_state(db.dsn(), "agent-A", "r1") == "compliant");
+    CHECK(query_scalar(db.dsn(), "SELECT confdeltype FROM pg_constraint WHERE conname = "
+                                 "'guardian_agent_rule_status_rule_fk'") == "c");
+}
+
+TEST_CASE("GuaranteedStateStore: migration v3 text is safe to run again over an existing key",
+          "[pg][guaranteed_state_store][db][census]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    {
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+    }
+    exec_sql(db.dsn(), "UPDATE public.schema_meta SET version = 2 "
+                       "WHERE store = 'guaranteed_state_store'");
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    CHECK(store.is_open());
+    CHECK(query_scalar(db.dsn(), "SELECT COUNT(*) FROM pg_constraint WHERE conname = "
+                                 "'guardian_agent_rule_status_rule_fk'") == "1");
+}
+
+TEST_CASE("GuaranteedStateStore: a database carrying a different schema v3 is refused, not opened",
+          "[pg][guaranteed_state_store][db][census]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    {
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+    }
+
+    SECTION("the discarded design: census-order columns and no cascade key") {
+        exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                           "ADD COLUMN updated_at_ns BIGINT");
+        exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_events "
+                           "ADD COLUMN census_order_ns BIGINT");
+        exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                           "DROP CONSTRAINT guardian_agent_rule_status_rule_fk");
+    }
+    SECTION("no cascade key although the version row reads 3") {
+        exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                           "DROP CONSTRAINT guardian_agent_rule_status_rule_fk");
+    }
+    SECTION("a cascade key on the wrong column") {
+        exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                           "DROP CONSTRAINT guardian_agent_rule_status_rule_fk");
+        exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                           "ADD CONSTRAINT guardian_agent_rule_status_rule_fk "
+                           "FOREIGN KEY (agent_id) REFERENCES "
+                           "guaranteed_state_store.guaranteed_state_rules(rule_id) "
+                           "ON DELETE CASCADE");
+    }
+    SECTION("a deferrable cascade key") {
+        exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                           "DROP CONSTRAINT guardian_agent_rule_status_rule_fk");
+        exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                           "ADD CONSTRAINT guardian_agent_rule_status_rule_fk "
+                           "FOREIGN KEY (rule_id) REFERENCES "
+                           "guaranteed_state_store.guaranteed_state_rules(rule_id) "
+                           "ON DELETE CASCADE DEFERRABLE");
+    }
+
+    yuzu::test::LogCapture cap(spdlog::level::err);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    cap.stop();
+    CHECK_FALSE(store.is_open());
+    // The refusal names its cause and says the server will not start (the operator sees
+    // only this line before the generic "Refusing to start" one).
+    CHECK(cap.text().find("unsupported schema, refusing to start") != std::string::npos);
+    CHECK(cap.text().find("no ON DELETE CASCADE foreign key") != std::string::npos);
+}
+
+TEST_CASE("GuaranteedStateStore: the documented remedy reopens a database with a wrong-shaped key",
+          "[pg][guaranteed_state_store][db][census]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    {
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+    }
+    exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                       "DROP CONSTRAINT guardian_agent_rule_status_rule_fk");
+    SECTION("a deferrable key") {
+        exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                           "ADD CONSTRAINT guardian_agent_rule_status_rule_fk "
+                           "FOREIGN KEY (rule_id) REFERENCES "
+                           "guaranteed_state_store.guaranteed_state_rules(rule_id) "
+                           "ON DELETE CASCADE DEFERRABLE");
+    }
+    SECTION("a key on the wrong column") {
+        exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                           "ADD CONSTRAINT guardian_agent_rule_status_rule_fk "
+                           "FOREIGN KEY (agent_id) REFERENCES "
+                           "guaranteed_state_store.guaranteed_state_rules(rule_id) "
+                           "ON DELETE CASCADE");
+    }
+    {
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE_FALSE(store.is_open());
+    }
+    // The two statements the refusal names, in the order it names them.
+    exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                       "DROP CONSTRAINT IF EXISTS guardian_agent_rule_status_rule_fk");
+    exec_sql(db.dsn(), "UPDATE public.schema_meta SET version = 2 "
+                       "WHERE store = 'guaranteed_state_store'");
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    CHECK(query_scalar(db.dsn(), "SELECT condeferrable FROM pg_constraint WHERE conname = "
+                                 "'guardian_agent_rule_status_rule_fk'") == "f");
+    CHECK(query_scalar(db.dsn(), "SELECT a.attname FROM pg_constraint c JOIN pg_attribute a ON "
+                                 "a.attrelid = c.conrelid AND a.attnum = c.conkey[1] WHERE "
+                                 "c.conname = 'guardian_agent_rule_status_rule_fk'") == "rule_id");
+}
+
+TEST_CASE("GuaranteedStateStore: columns a later schema version adds do not stop the store opening",
+          "[pg][guaranteed_state_store][db][census]") {
+    // The boot check looks only at the cascade key, so a later migration can add columns to
+    // the census and event tables (the locked ordering work does) without this schema's
+    // check refusing the database it produced.
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    {
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+    }
+    exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guardian_agent_rule_status "
+                       "ADD COLUMN updated_at_ns BIGINT");
+    exec_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_events "
+                       "ADD COLUMN census_order_ns BIGINT");
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    CHECK(store.is_open());
+}
+
+// ── #5718: census pins for the resync emit_verdicts push ─────────────────────────────────────
+//
+// A census resync makes each agent send a fresh, stamped verdict (guard.compliant or
+// drift.detected) for every healthy rule, with a higher pair in the agent's current epoch than
+// any verdict it sent before. These cases pin what the server's census does with such an
+// event. They PASS on the tree that introduced them: they are characterisation pins of the
+// comparator (YUZU_CENSUS_PAIR_APPLY_ and YUZU_AGENT_ORDER_MODE_ in guaranteed_state_store.cpp),
+// written so a later change to it cannot silently break the resync, not red-first tests of new
+// server behaviour. The server is not changed by #5718.
+//
+// Each case asserts the whole row (state, order_uncertain flag and the stored pair), never only
+// that a row exists. Needs Postgres: with YUZU_TEST_POSTGRES_DSN unset each case reports SKIPPED
+// through `YUZU_REQUIRE_PG_DB_TPL` (a visible skip, not a pass), so a run without it proves
+// nothing (the evidence step must show them run and none skipped).
+//
+// Two more cases at the end pin the same-state resync, the verdict the runbook's verify step
+// reads: a resync verdict equal in state to the row it replaces still applies at a higher pair,
+// and `updated_at` advances.
+
+namespace {
+
+constexpr std::int64_t kResyncBase = 1'700'000'000'000'000'000LL; // a plausible receipt instant, ns
+constexpr std::int64_t kResyncSec = 1'000'000'000LL;
+
+// A census-bearing event for agent "a" stamped `ts_s` seconds after kResyncBase and received at
+// the same instant, so the receipt skew bound never caps the stamp. epoch 0 = an unpaired event.
+GuaranteedStateEventRow resync_event(const std::string& id, const std::string& rule,
+                                     const char* type, std::int64_t ts_s, std::int64_t epoch,
+                                     std::int64_t seq) {
+    GuaranteedStateEventRow e = make_event(id, rule, "a", "high", "2026-04-19T12:00:00Z");
+    e.event_type = type;
+    e.agent_ns = kResyncBase + ts_s * kResyncSec;
+    e.received_ns = kResyncBase + ts_s * kResyncSec;
+    if (epoch != 0) {
+        e.boot_epoch = epoch;
+        e.emit_seq = seq;
+    }
+    return e;
+}
+
+// "<verdict initial> <F when order_uncertain, else -> <epoch>/<emit_seq>" of the census row of
+// agent "a" and the rule ("-/-" = an unpaired verdict), or "absent" when the row does not exist.
+std::string resync_row(const std::string& dsn, const std::string& rule) {
+    const std::string v = query_scalar(
+        dsn, "SELECT upper(left(state, 1)) || ' ' || CASE WHEN order_uncertain THEN 'F' ELSE '-' "
+             "END || ' ' || COALESCE(boot_epoch::text, '-') || '/' || COALESCE(emit_seq::text, "
+             "'-') FROM guaranteed_state_store.guardian_agent_rule_status WHERE agent_id = 'a' "
+             "AND rule_id = '" + rule + "'");
+    return v.empty() ? "absent" : v;
+}
+
+// Models the server's census state being lost while the agent keeps running: the census row goes,
+// and optionally the agent's pair clock with it (a database restored from before the agent first
+// reported).
+void lose_census_state(const std::string& dsn, const std::string& rule, bool also_pair_clock) {
+    exec_sql(dsn, "DELETE FROM guaranteed_state_store.guardian_agent_rule_status WHERE agent_id = "
+                  "'a' AND rule_id = '" + rule + "'");
+    if (also_pair_clock)
+        exec_sql(dsn, "DELETE FROM guaranteed_state_store.guardian_agent_order WHERE agent_id = "
+                      "'a'");
+}
+
+} // namespace
+
+TEST_CASE("GuaranteedStateStore #5718: a lost census row is written again by a paired "
+          "guard.compliant with a higher pair",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    for (const bool also_pair_clock : {false, true}) {
+        INFO("pair clock lost too: " << also_pair_clock);
+        YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        create_rules(store, {"r1"});
+
+        // The verdict the server held before the loss: drifted at pair 5/1.
+        REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "drift.detected", 1, 5, 1))
+                    .outcome == EventInsertOutcome::Inserted);
+        REQUIRE(resync_row(db.dsn(), "r1") == "D - 5/1");
+
+        lose_census_state(db.dsn(), "r1", also_pair_clock);
+        REQUIRE(resync_row(db.dsn(), "r1") == "absent");
+
+        // The resync verdict: the same epoch, a higher sequence.
+        REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "guard.compliant", 2, 5, 2))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1") == "C - 5/2");
+    }
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a lost census row is written again by a paired "
+          "drift.detected with a higher pair",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    for (const bool also_pair_clock : {false, true}) {
+        INFO("pair clock lost too: " << also_pair_clock);
+        YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        create_rules(store, {"r1"});
+
+        REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "guard.compliant", 1, 5, 1))
+                    .outcome == EventInsertOutcome::Inserted);
+        REQUIRE(resync_row(db.dsn(), "r1") == "C - 5/1");
+
+        lose_census_state(db.dsn(), "r1", also_pair_clock);
+        REQUIRE(resync_row(db.dsn(), "r1") == "absent");
+
+        REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "drift.detected", 2, 5, 2))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1") == "D - 5/2");
+    }
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a row holding an older pair of the same epoch and the "
+          "opposite verdict is replaced by the resync verdict",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    create_rules(store, {"r1"});
+
+    // Drifted at 5/1, then compliant at 5/2, then drifted again at 5/3: each is the opposite
+    // verdict of the row it replaces and carries the next sequence of the same epoch.
+    REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "drift.detected", 1, 5, 1))
+                .outcome == EventInsertOutcome::Inserted);
+    REQUIRE(resync_row(db.dsn(), "r1") == "D - 5/1");
+    REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "guard.compliant", 2, 5, 2))
+                .outcome == EventInsertOutcome::Inserted);
+    CHECK(resync_row(db.dsn(), "r1") == "C - 5/2");
+    REQUIRE(store.insert_event_classified(resync_event("e3", "r1", "drift.detected", 3, 5, 3))
+                .outcome == EventInsertOutcome::Inserted);
+    CHECK(resync_row(db.dsn(), "r1") == "D - 5/3");
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a row of an older epoch is replaced by a verdict of a "
+          "higher epoch, whatever its sequence",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    create_rules(store, {"r1"});
+
+    REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "drift.detected", 1, 5, 90))
+                .outcome == EventInsertOutcome::Inserted);
+    REQUIRE(resync_row(db.dsn(), "r1") == "D - 5/90");
+    // The agent restarted: epoch 6, sequence restarts at 1, far below the old row's 90.
+    REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "guard.compliant", 2, 6, 1))
+                .outcome == EventInsertOutcome::Inserted);
+    CHECK(resync_row(db.dsn(), "r1") == "C - 6/1");
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a straggler below the row's sequence in the same epoch "
+          "is refused and the row is flagged",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    create_rules(store, {"r1"});
+
+    REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "guard.compliant", 1, 5, 5))
+                .outcome == EventInsertOutcome::Inserted);
+    REQUIRE(resync_row(db.dsn(), "r1") == "C - 5/5");
+    // An older verdict (sequence 3) arriving after sequence 5, while the agent's pair clock is
+    // fresh: it must not replace the newer verdict, and the row says its order is in doubt.
+    REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "drift.detected", 2, 5, 3))
+                .outcome == EventInsertOutcome::Inserted);
+    CHECK(resync_row(db.dsn(), "r1") == "C F 5/5");
+}
+
+TEST_CASE("GuaranteedStateStore #5718: an unpaired event over a fresh paired row is held, not "
+          "applied (the epoch-0 limit)",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    create_rules(store, {"r1"});
+
+    REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "guard.compliant", 1, 5, 2))
+                .outcome == EventInsertOutcome::Inserted);
+    REQUIRE(resync_row(db.dsn(), "r1") == "C - 5/2");
+    // The same agent, a moment later, sends a drift verdict with no pair (epoch 0). While the
+    // agent's pair clock is fresh the paired verdict stands. A resync verdict that arrived
+    // unpaired could therefore not replace a fresh paired row.
+    REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "drift.detected", 2, 0, 0))
+                .outcome == EventInsertOutcome::Inserted);
+    CHECK(resync_row(db.dsn(), "r1") == "C F 5/2");
+}
+
+// The runbook's verify step reads `updated_at`: a healthy rule whose resync verdict says the same
+// thing as the row (compliant over compliant, drifted over drifted) must still be applied at a
+// higher pair, or the row would never show that the agent answered. YUZU_CENSUS_PAIR_APPLY_ has
+// no state-equality term, so it is. An equal or lower pair of the same state is refused.
+namespace {
+
+// The stored `updated_at` text of the census row of agent "a" and the rule.
+std::string resync_updated_at(const std::string& dsn, const std::string& rule) {
+    return query_scalar(dsn, "SELECT updated_at FROM "
+                             "guaranteed_state_store.guardian_agent_rule_status WHERE agent_id = "
+                             "'a' AND rule_id = '" + rule + "'");
+}
+
+GuaranteedStateEventRow resync_event_at(const std::string& id, const std::string& rule,
+                                        const char* type, std::int64_t ts_s, std::int64_t epoch,
+                                        std::int64_t seq, const char* iso) {
+    GuaranteedStateEventRow e = resync_event(id, rule, type, ts_s, epoch, seq);
+    e.timestamp = iso;
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("GuaranteedStateStore #5718: a same-state resync verdict at a higher pair is applied "
+          "and updated_at advances; an equal or lower pair of the same state is refused",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    struct Variant {
+        const char* type;
+        const char* state_initial;
+    };
+    for (const Variant v : {Variant{"guard.compliant", "C"}, Variant{"drift.detected", "D"}}) {
+        INFO("verdict: " << v.type);
+        YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        create_rules(store, {"r1"});
+        const std::string tag = v.state_initial;
+
+        // The row already holds this verdict at pair 5/2.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e1", "r1", v.type, 2, 5, 2, "2026-04-19T12:00:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        REQUIRE(resync_row(db.dsn(), "r1") == tag + " - 5/2");
+        const std::string t0 = resync_updated_at(db.dsn(), "r1");
+        REQUIRE(t0 == "2026-04-19T12:00:00Z");
+
+        // Control: the same verdict at a LOWER pair (5/1) is a straggler. Refused: the pair and
+        // updated_at stay, and the row says its order is in doubt.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e2", "r1", v.type, 3, 5, 1, "2026-04-19T12:05:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1") == tag + " F 5/2");
+        CHECK(resync_updated_at(db.dsn(), "r1") == t0);
+
+        // Control: the same verdict at an EQUAL pair (5/2) from a different event is refused:
+        // the pair and updated_at stay.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e3", "r1", v.type, 4, 5, 2, "2026-04-19T12:06:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1").substr(0, 1) == tag);
+        CHECK(resync_row(db.dsn(), "r1").substr(4) == "5/2");
+        CHECK(resync_updated_at(db.dsn(), "r1") == t0);
+
+        // The resync verdict: the same state at a HIGHER pair (5/3) in the same epoch. Applied:
+        // the pair moves and updated_at advances to the new event's time. The state is unchanged.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e4", "r1", v.type, 5, 5, 3, "2026-04-19T12:10:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1").substr(0, 1) == tag);
+        CHECK(resync_row(db.dsn(), "r1").substr(4) == "5/3");
+        CHECK(resync_updated_at(db.dsn(), "r1") == "2026-04-19T12:10:00Z");
+    }
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a same-state resync verdict of a higher epoch is applied "
+          "and updated_at advances",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    for (const char* type : {"guard.compliant", "drift.detected"}) {
+        INFO("verdict: " << type);
+        YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        create_rules(store, {"r1"});
+        const std::string tag = std::string(1, type[0] == 'g' ? 'C' : 'D');
+
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e1", "r1", type, 1, 5, 90, "2026-04-19T12:00:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        REQUIRE(resync_row(db.dsn(), "r1") == tag + " - 5/90");
+        // The agent restarted (epoch 6, sequence 1) and its resync repeats the same verdict.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e2", "r1", type, 2, 6, 1, "2026-04-19T12:10:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1") == tag + " - 6/1");
+        CHECK(resync_updated_at(db.dsn(), "r1") == "2026-04-19T12:10:00Z");
     }
 }

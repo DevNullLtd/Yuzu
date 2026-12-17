@@ -1,10 +1,13 @@
 ## Printing Definitions
 ## Reports printers and their queued jobs, plus one narrowly-scoped mutation
 ## that cancels EXACTLY ONE job.
-## Plugin: printing | Actions: printers, jobs, clear_queue
+## Plugin: printing | Actions: printers, jobs, printer_connections, clear_queue
 ##
 ## Sources by platform:
-##   Windows: winspool EnumPrintersW/EnumJobsW level 2 (printers/jobs);
+##   Windows: winspool EnumPrintersW/EnumJobsW level 2 (printers/jobs; printers
+##            lists the printers installed on the device, not a user's
+##            printer connections); EnumPrintersW with PRINTER_ENUM_CONNECTIONS
+##            in each signed-in user's session (printer_connections);
 ##            SetJobW(JOB_CONTROL_CANCEL) on one job id (clear_queue).
 ##   macOS/Linux: raw IPP (RFC 8010) over the CUPS Unix domain socket via
 ##            cpp-httplib — no libcups. Reads fall back to TCP
@@ -33,7 +36,9 @@ metadata:
   description: >
     Lists every printer known to the local print system: name, state
     (idle/processing/stopped/unknown), state reasons, whether it is the
-    system default, make and model, uri/port, and queued job count.
+    system default, make and model, uri/port, and queued job count. On
+    Windows these are the printers installed on the device; the printer
+    connections of a signed-in user are listed by `printer_connections`.
   tags: [printing, inventory]
 
 spec:
@@ -120,7 +125,7 @@ metadata:
     and size in bytes. The document field is the job's user-supplied
     title/filename — it is treated as instruction-result user content
     (server instruction-result retention only; never forwarded to
-    daily-sync, TAR, or DEX). It exists so an operator can identify which
+    daily-sync, Echo, or DEX). It exists so an operator can identify which
     job a subsequent clear_queue call should target.
   tags: [printing, inventory]
 
@@ -159,7 +164,7 @@ spec:
       - name: owner
         type: string
         description: 'The submitting user, or "-" when unavailable.'
-        example: alex
+        example: jsmith
         platforms: [windows, linux, darwin]
       - name: document
         type: string
@@ -186,6 +191,125 @@ spec:
 
   gather:
     ttlSeconds: 60
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 1.0.0
+    requiredPlugins: [printing]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.printing.printer_connections
+  displayName: List Printer Connections
+  version: 1.0.0
+  description: >
+    Lists the printer connections of each signed-in user on a Windows device:
+    the network printers that user has connected, in the same fields as
+    `printers`. The read runs in the user's own session, because a printer
+    connection belongs to that user's profile, and every row set is headed by
+    the user and session it came from, so the rows name a person. A device
+    with nobody signed in answers `status|not_reachable`. The printers
+    installed on the device itself are listed by `printers`.
+  tags: [printing, inventory]
+
+spec:
+  type: question
+  platforms: [windows]
+
+  execution:
+    plugin: printing
+    action: printer_connections
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      session_user:
+        type: string
+        description: >
+          Reach only the signed-in account with this name, as the device names it (usually
+          DOMAIN\name), compared without regard to ASCII case. Omit to reach every active
+          session; the rows of each session then follow that session's own user row. An account
+          that is not signed in is answered status|not_reachable.
+        maxLength: 256
+
+  result:
+    # user|<account>            one per session reached, written by the agent
+    # session|<id>              the session named by the user row before it
+    # printer|<name>|<state>|<state_reasons>|<is_default>|<make_model>|<uri>|<queued_jobs>
+    #                           that session's printer connections, or printer|none, or
+    #                           printer|unavailable|<token> when the enumeration failed or timed out
+    # status|<outcome>          not_reachable | busy | timeout | error|<reason>
+    columns:
+      - name: user
+        type: string
+        description: >-
+          The account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the printer rows after that are that session's printer connections. Values: account name (usually DOMAIN\name).
+        example: "CORP\\alice"
+        platforms: [windows]
+      - name: session
+        type: int64
+        description: >-
+          The id of the session named by the user row before it. Values: integer.
+        example: "2"
+        platforms: [windows]
+      - name: name
+        type: string
+        description: 'Printer connection name as the spooler reports it (a network printer reads //server/queue), or "-" when unavailable.'
+        example: //printsrv/Office-LaserJet
+        platforms: [windows]
+      - name: state
+        type: string
+        description: 'Reported printer state. Values: idle, processing, stopped, unknown.'
+        example: idle
+        platforms: [windows]
+      - name: state_reasons
+        type: string
+        description: 'Always "-": winspool has no printer-state-reasons vocabulary.'
+        example: "-"
+        platforms: [windows]
+      - name: is_default
+        type: boolean
+        description: "Whether this is that user's default printer. Values: 1, 0 — a digit, never true/false."
+        example: "1"
+        platforms: [windows]
+      - name: make_model
+        type: string
+        description: 'The winspool driver name, or "-" when unavailable.'
+        example: "HP Universal Printing PCL 6"
+        platforms: [windows]
+      - name: uri
+        type: string
+        description: 'The winspool port name, or "-" when unavailable.'
+        example: "//printsrv/Office-LaserJet"
+        platforms: [windows]
+      - name: queued_jobs
+        type: int64
+        description: 'Number of jobs currently queued on this printer. Values: 0 or greater, or -1 (unknown — the mechanism did not report a count).'
+        example: "0"
+        platforms: [windows]
+      - name: status
+        type: string
+        description: >-
+          Why a session gave no printer rows: not_reachable (nobody is signed in, or the session helper is not installed), busy (four calls already run on that helper, try again later), timeout (the call was sent and its time ran out), or error|<reason>. A session that answered has no status row; a read that failed inside the session is a printer|unavailable|<token> row instead. Values: not_reachable, busy, timeout, error|<reason> (reason is free text).
+        example: not_reachable
+        platforms: [windows]
+
+  readablePayload: "List printer connections{{#if session_user}} of {{session_user}}{{/if}}"
+
+  gather:
+    ttlSeconds: 120
 
   approval:
     mode: auto

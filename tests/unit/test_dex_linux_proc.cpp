@@ -99,6 +99,25 @@ TEST_CASE("parse_commit_pct clamps heuristic overcommit to 100", "[guardian][dex
     CHECK_THAT(*pct, WithinAbs(100.0, 1e-9));
 }
 
+TEST_CASE("parse_mem_used_pct = 100 * (MemTotal - MemAvailable) / MemTotal",
+          "[guardian][dex][linux][proc]") {
+    const std::string s = "MemTotal:       11034524 kB\n"
+                          "MemFree:         1203408 kB\n"
+                          "MemAvailable:    9141240 kB\n"
+                          "CommitLimit:     9711560 kB\n"
+                          "Committed_AS:    7532440 kB\n";
+    const auto pct = parse_mem_used_pct(s);
+    REQUIRE(pct.has_value());
+    CHECK_THAT(*pct, WithinAbs(100.0 * (11034524.0 - 9141240.0) / 11034524.0, 1e-6)); // ~17.16%
+}
+
+TEST_CASE("parse_mem_used_pct guards missing/zero fields and clamps", "[guardian][dex][linux][proc]") {
+    CHECK_FALSE(parse_mem_used_pct("MemTotal: 100 kB\nMemFree: 50 kB\n").has_value()); // no MemAvailable
+    CHECK_FALSE(parse_mem_used_pct("MemAvailable: 50 kB\n").has_value());              // no MemTotal
+    CHECK_FALSE(parse_mem_used_pct("MemTotal: 0 kB\nMemAvailable: 0 kB\n").has_value());
+    CHECK(parse_mem_used_pct("MemTotal: 100 kB\nMemAvailable: 150 kB\n") == 0.0);
+}
+
 TEST_CASE("overcommit_is_always detects mode 1 only", "[guardian][dex][linux][proc]") {
     CHECK(overcommit_is_always("1\n"));
     CHECK(overcommit_is_always("1"));

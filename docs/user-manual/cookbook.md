@@ -516,12 +516,12 @@ exec_id = execute("windows.registry.get_value",
                   params={
                       "hive": "HKLM",
                       "key": "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-                      "value": "CurrentBuildNumber"
+                      "name": "CurrentBuildNumber"
                   })
 wait_for(exec_id)
 responses = get_responses("windows.registry.get_value", exec_id)
 for row in responses:
-    build = row["output"].get("data", "unknown")
+    build = row["output"].get("value", "unknown")
     print(f"{row['agent_id']}: Windows Build {build}")
 ```
 
@@ -530,16 +530,98 @@ for row in responses:
 Policy: Windows build must be 22621 or higher (Windows 11 22H2+):
 
 ```cel
-int(result.data) >= 22621
+int(result.value) >= 22621
 ```
 
 #### Dashboard UI
 
 1. **Instructions > Definitions** > `windows.registry.get_value`
 2. Click **Execute**
-3. Parameters: **Hive** = `HKLM`, **Key** = `SOFTWARE\Microsoft\Windows NT\CurrentVersion`, **Value** = `CurrentBuildNumber`
-4. Scope: leave empty (Windows-only plugin only runs on Windows agents)
+3. Parameters: **Hive** = `HKLM`, **Key** = `SOFTWARE\Microsoft\Windows NT\CurrentVersion`, **Name** = `CurrentBuildNumber`
+4. Scope: `ostype == "windows"` (the plugin also loads on macOS and Linux agents, where every action answers a `registry|unsupported|...` line instead of reading the registry)
 5. Click **Run**
+
+#### Recipe: Preview, Apply and Undo a Registry Plan
+
+`windows.registry.apply` is Destructive, so it takes explicit `agent_ids` (scope and broadcast are refused) and an
+administrator or an approval.
+
+1. **Preview.** Run it with the default `dry_run=true` and this `plan`:
+
+   ```json
+   [{"op":"set_value","key":"SOFTWARE\\Acme","name":"Mode","type":"REG_SZ","value":"new"},
+    {"op":"delete_key","key":"SOFTWARE\\AcmeLegacy"}]
+   ```
+
+   The two items touch unrelated keys: an item on a key and one on its ancestor or descendant would be refused
+   `dependent_items`. Every `item` row should say `would_apply` and the `summary` row `undo_complete` 1. Save the reply.
+2. **Apply.** Run the same plan with `dry_run=false` and save the reply to the change record: its `item` rows
+   (`old_state`, `old_type`, `old_hex`) and `undo` rows are the only copy of the previous values.
+3. **Undo**, in reverse item order, only for items that say `applied` (or `failed` with a change): recreate
+   `SOFTWARE\AcmeLegacy` with `create_key`, then in a second plan one `set_value` per `undo` row of item 1
+   (`name`, `type`, hex as `data_hex`); for item 0, `set_value` with `type` = `old_type` and `data_hex` = `old_hex`
+   when `old_state` is `present`, or `delete_value` when it is `absent`. A row `name` of `-` is the default value:
+   omit `name` for it (a plan refuses `-`). When item 0's `created` is above 0, remove the keys it made with
+   `delete_key` in plans of their own, one call per level, deepest first (a value op and a key op on one key are
+   `dependent_items`). The undo restores values only, not the deleted key's security or volatility (the registry
+   README, "Undoing a plan").
+
+#### Recipe: Change One Value in a User's Hive
+
+`hive=HKCU` is the agent's own hive (LocalSystem's `HKU\.DEFAULT`), not the logged-on user's, so a person's setting
+is read with `windows.registry.get_user_value` (the ungated reads refuse `hive=HKU` with a user SID and answer
+`per_user_hive_requires_get_user_value`) and changed with `windows.registry.set_user_value`. It needs an administrator or an approval, and it has no dry run: it writes at once. Its twin `windows.registry.delete_user_value` is Destructive, so it
+also takes explicit `agent_ids`.
+
+1. **Find the profile.** Run `windows.registry.list_profiles` on the device. Each row is
+   `<sid>|<profile_name>|<profile_path>|<hive_state>`; note the `sid`. `hive_state` `loaded` means the user's hive is
+   open and the write goes to it live; otherwise the agent mounts the profile's `NTUSER.DAT` for the one call (the
+   offline hive), behind the hive-file guard, and flushes it before unloading.
+2. **Record the current value.** Run `windows.registry.get_user_value` with `sid`, `key` (relative to the user's hive
+   root, e.g. `Software\Acme`) and `name`. Keep the answer: it is your preview.
+3. **Write.** Run `windows.registry.set_user_value` with the same `sid`, `key` and `name`, plus `type` (default
+   `REG_SZ`) and either `value` or `data_hex`. Save the reply: its `audit|` line (`hive=HKU`, `sid=<SID>`) carries the
+   old value as hex (`old_state`, `old_type`, `old=`, 256 bytes at most), the only record of it.
+4. **Read the answer.** `status|ok` means the value was written and read back (and, offline, flushed). The other
+   lines explain the hive:
+   - `warning|hive_unload_failed: ...`: the write is durable, but the offline hive stayed mounted; run the
+     `reg unload` the warning names once nothing holds it, or the user's next logon can get a temporary profile.
+   - `warning|hive_loaded_after_offline_write`: the user logged on right after the offline write; read the value back
+     in their live hive.
+   - an `error|...` sentence before the audit line, and `error|hive_not_found`, `privilege_missing`,
+     `hive_mount_failed` or a guard token such as `hive_hardlinked` after it: the hive could not be reached or
+     trusted, and nothing was written.
+   - `error|flush_failed:<token>`: the offline write could not be made durable; read the value back and retry.
+5. **Undo.** With `old_state=present`, run `set_user_value` again with `type` = `old_type` and `data_hex` = `old`.
+   That works only when `old` was not cut (no `~<total>` at its end), `old_type` is one of the six types
+   `set_user_value` writes and the bytes fit that type (a string type ends in its NUL, a `REG_DWORD` is 4 bytes);
+   restore any other value with another tool (the registry README, "Undoing a change"). With `old_state=absent`, run
+   `delete_user_value` with the same `key` and `name`. Keys the write created (`created` above 0) can be removed only
+   with `windows.registry.delete_key`, `hive=HKU` and `key=<SID>\...`, while the user's hive is loaded.
+
+#### Recipe: Remove a Registry Branch Safely
+
+`windows.registry.delete_key` is Destructive (explicit `agent_ids`, administrator or approval) and deletes by default.
+An earlier registry agent is unsupported (see the registry README, "Earlier agents").
+
+1. **Preview.** Run it with `hive` = `HKLM`, `key` = `SOFTWARE\AcmeLegacy`, `recursive=true` and `dry_run=true`. The
+   reply ends `status|ok`, `counted_keys|<n>`, `counted_values|<n>`, `dry_run|1` and `capped|0`. Nothing is deleted;
+   the vet has checked every key in the tree for a registry link and for the agent's right to delete it.
+2. **Decide.** There is no undo for a recursive delete: the keys, values and permissions are not recorded. If the
+   values matter, read them first (`enumerate_keys`, `enumerate_values`, `get_value`). `capped|1` means the tree is
+   over 10,000 keys and values or 600 levels: a real run is refused `tree_too_large`, so delete it in parts, deepest
+   subtrees first.
+3. **Delete.** Run the same request with `dry_run=false` and save the reply. Its counts are what was removed, which can
+   exceed the preview if keys were added since.
+4. **Verify.** `windows.registry.key_exists` for the key answers `exists|false`.
+
+What a refusal means: `key_is_link` (a registry link inside the tree; the plugin never deletes through one),
+`access_denied` (a key the agent may not delete) and `unrepresentable_name` (a key whose raw name is malformed)
+delete nothing when the vet finds them, in the preview or in the real run; `tree_too_large` comes only from a real
+run (the preview answers `capped|1` instead) and also deletes nothing. During the real delete, a link or malformed
+name that appeared after the vet, or `concurrent_change` (the tree grew past the bound), stops the run: keys already
+removed stay removed (`result=failed` in the audit line), so run the preview again to see what is left, then delete
+again.
 
 ---
 
@@ -596,25 +678,37 @@ summary = wait_for(exec_id, timeout=600)  # scans take longer
 print(f"Scanned {summary['agents_success']} machines")
 
 responses = get_responses("security.vuln_scan.scan", exec_id)
-critical = [r for r in responses if r["output"].get("severity") in ("critical", "high")]
+# r["output"] is the plugin's raw pipe-delimited text (one string per machine), not a dict
+critical = [r for r in responses if "CRITICAL|" in r["output"] or "HIGH|" in r["output"]]
 print(f"Found {len(critical)} critical/high vulnerabilities across fleet")
 ```
 
 #### CEL Compliance Expression
 
-Policy: no critical vulnerabilities allowed:
+Policy: no critical or high vulnerabilities, and no unreadable macOS software list or unusable CVE input (attach it to `scan`, `cve_scan` or `config_scan`, not to `summary`, whose `summary|CRITICAL|0` row always matches):
 
 ```cel
-result.severity != 'critical' && result.severity != 'high'
+!result.output.contains('CRITICAL|') && !result.output.contains('HIGH|') && !result.output.contains('UNREADABLE|scan|Coverage|')
 ```
 
-An `UNREADABLE` row means the check could not run (unreadable `/proc/sys` or `sshd_config`); treat it as not assessed — add `&& result.severity != 'UNREADABLE'` or gate on the `summary|UNREADABLE|<n>` count — rather than letting a "no critical/high" policy pass a host it never measured.
+A policy sees the plugin's whole output as ONE text value, `result.output` (the plugin emits pipe-delimited text, not a column set, so `result.severity` and `result.cvss_score` are not bound: an expression on them is true for every host). The row prefixes are upper case (`CRITICAL|`, `HIGH|`, `UNREADABLE|`); CEL `contains` is case-insensitive (both sides are lowercased), so `high|` in any case also matches, while the Python `in` test above is case-sensitive. The third clause marks a macOS host as non-compliant when its software list could not be read, a profiler line was not recognised, an application matching a built-in rule had no usable version, or a configuration check could not be read (each of those runs ends with an `UNREADABLE|scan|Coverage|...` row). A compliant result does not prove every application was matched: an application missing from `system_profiler`'s list, or listed in a shape the parser does not recognise, is not seen. The same clause also catches an unreadable configuration check on macOS, because that run adds an `UNREADABLE|scan|Coverage|One or more macOS configuration checks could not be read ...` row; to see WHICH check, read the rows through REST or MCP. On macOS the output of every `scan` and `config_scan` includes one `UNREADABLE|config|Open Ports|...` row because the open-port check does not exist there, and `summary` counts it (it has no per-check rows), so do not use a bare `UNREADABLE|` match as a gate; `summary|UNREADABLE|<n>` is at least 1 on a healthy Mac for the same reason. That Open Ports row has no Coverage row and raises no status; every other macOS configuration check that cannot be read is an `UNREADABLE` row with a Coverage row and the `CONSTRAINED` status. The third clause above also trips on that last case: it fires on the `UNREADABLE|scan|Coverage|One or more macOS configuration checks could not be read ...` row, and Remote Login read `UNREADABLE` as an interactive user (euid 501) and is unmeasured as the root LaunchDaemon. If it is unreadable as the daemon, every Mac fails a policy that carries that clause. A policy that only asks about software should run `cve_scan` (it never runs the configuration checks) and carry the Coverage clause there; keep configuration coverage in a separate policy on `config_scan`. A policy check also reads each device's result once, 15 seconds after dispatch, so a macOS action that takes longer scores the device `unknown` every cycle; use the scheduled-execution route for those.
 
-Policy: CVSS score must be below threshold:
+#### macOS Homebrew coverage
 
-```cel
-result.cvss_score < 7.0
-```
+On macOS, `vuln_scan` reads applications from `system_profiler` only. Homebrew formulae and casks are not scanned (Homebrew CVE matching is tracked in #8256), so a macOS result with no CVE rows means only that no built-in rule matched the applications `system_profiler` listed; it says nothing about Homebrew packages, and matched Homebrew CVEs are not available. `pkg_inventory.packages` lists Homebrew packages (the machine prefixes and the user-owned prefixes) but does not match them against CVE rules.
+
+The scan says so in its own output: every coverage problem the agent detects is an `UNREADABLE` row or an `INFO` Coverage row, and these rows mark the cases that mean "not assessed". Problems the agent cannot detect remain (see the notes after the list):
+
+- `cve_scan` and `scan` end with `INFO|scan|Coverage|Homebrew formulae and casks are not scanned` (a standing gap, present on every Mac), and `summary` ends with `summary|COVERAGE|<same text>`. `inventory` returns software rows only.
+- If `system_profiler` fails, times out (60 s), exceeds the 8 MiB output cap or returns no applications, no application is matched or listed, the "No vulnerabilities" row is not printed, and the run ends with `UNREADABLE|scan|Coverage|The macOS software list could not be read completely ...` (`summary|COVERAGE|...` for `summary`).
+- If `system_profiler` ran cleanly but one or more lines did not fit the expected report shape (for example a name without a colon or at an odd indent, a four-space line that is not a name, a name starting `Version:`, a tab, a second `Version:` in one block, a `Version:` that does not directly follow its name line, an orphaned property line at indent 3 or deeper after a blank, or a line at indent 5 or deeper directly after a name line that is followed by two or more blank lines), the run ends with `UNREADABLE|scan|Coverage|<n> line(s) of the software list were not recognised; applications may be missing; not a clean result` and the "No vulnerabilities" row is not printed. If an application whose name matches a built-in rule has no usable version (empty, not starting with a digit, or on macOS a numeric segment of more than 18 digits), it is skipped and the run ends with `UNREADABLE|scan|Coverage|<n> application(s) matching a built-in CVE rule had no usable version; not a clean result`.
+- A configuration check whose tool cannot be read (missing, refused, localized or unrecognised output) is `UNREADABLE|config|<check>|Unknown (read failed)`, counted in `summary|UNREADABLE|<n>`, and the run adds `UNREADABLE|scan|Coverage|One or more macOS configuration checks could not be read ...`.
+
+Not detected: a NUL byte inside an application name or version is replaced with `?`; a name line lost together with other faults the parser cannot attribute can still hide an application; versions are compared as dotted numbers, so a version with any non-numeric text in a segment (`131.0b2`, `3.9rc1`, `0.9 (rc)`, `1e2`, a non-ASCII digit) may not be ordered correctly against a fixed version and a vulnerable build can be missed (tracked in #8276).
+
+To monitor coverage, watch the `UNREADABLE|scan|Coverage|` rows in `scan`, `cve_scan` and `config_scan`. In `summary`, watch the `summary|COVERAGE|` rows EXCEPT the standing Homebrew text (`Homebrew formulae and casks are not scanned`), which every healthy Mac emits; do not alert on the `summary|UNREADABLE|<n>` count: that count includes the standing `Open Ports` row on every Mac and does not include the software-list and CVE-input causes. A healthy Mac whose status tools all read produces, in `scan`/`cve_scan`, the standing `INFO|scan|Coverage|Homebrew formulae and casks are not scanned` row and no `UNREADABLE|scan|Coverage|` row; in `config_scan` the standing `UNREADABLE|config|Open Ports|` row; and in `summary` `summary|UNREADABLE|1` and the one standing Homebrew `summary|COVERAGE|` row. The captured sample reads `summary|UNREADABLE|2` because `systemsetup -getremotelogin` read `UNREADABLE` when the agent ran as an interactive user (euid 501); how it reads as the root LaunchDaemon is unmeasured.
+
+When the software list is empty or unreadable: do not read a macOS `cve_scan` with no rows as "no vulnerabilities" or an empty `inventory` as "no software"; do not run several macOS vulnerability actions on one host at once (the agent runs one `system_profiler` at a time and reuses its result for 45 s, so a second request inside that window repeats the same answer; a request that arrives while it is running waits at most 75 s, then reads unreadable); retry after the window, and check that Spotlight and MDM are not holding `system_profiler`. Whether the agent needs a Full Disk Access or PPPC grant for any of these tools has not been measured. The agent also records `CONSTRAINED`/`PARTIAL` in its own log (provenance `macos:vuln_scan:homebrew_not_scanned`, `macos:vuln_scan:system_profiler_unreadable`, `macos:vuln_scan:cve_input_incomplete`, `macos:vuln_scan:software_list_unrecognised` or `macos:vuln_scan:config_unreadable`); the response rows REST, MCP and the dashboard serve do not carry the status, and the completeness and provenance token are in the agent log only, so the rows are what operators see.
 
 ---
 
@@ -656,10 +750,10 @@ Apply the cheapest filters first to minimize work at each stage:
 | Step | What | Why first | Cost |
 |---|---|---|---|
 | 1 | Scope to `ostype == "windows"` | Attribute check, instant | Free (scope engine) |
-| 2 | Query TAR for network events matching `example.com` | SQLite SELECT on agent-side TAR DB | Medium (per-agent DB query) |
+| 2 | Query Echo for network events matching `example.com` | SQLite SELECT on agent-side Echo DB | Medium (per-agent DB query) |
 | 3 | Run `os_info.os_version` on matching agents only | Only runs on the filtered set | Low (small target set) |
 
-The key insight: **use the TAR (Timeline Activity Record), not netstat.** `netstat` only shows *current* connections. The TAR continuously records network connection events (opened/closed) with timestamps, so it has 90 days of history. Each TAR network event stores both the IP and the DNS hostname (resolved at collection time):
+The key insight: **use the Echo, not netstat.** `netstat` only shows *current* connections. The Echo continuously records network connection events (opened/closed) with timestamps, so it has 90 days of history. Each Echo network event stores both the IP and the DNS hostname (resolved at collection time):
 
 ```json
 {"proto":"tcp", "local_addr":"10.0.1.5", "local_port":52341,
@@ -668,7 +762,7 @@ The key insight: **use the TAR (Timeline Activity Record), not netstat.** `netst
  "pid":1234, "process_name":"chrome.exe"}
 ```
 
-The `remote_host` field is resolved via reverse DNS at the moment the connection is first recorded by the TAR collector. This means hostname searches are just a string match against stored data — no DNS resolution at query time.
+The `remote_host` field is resolved via reverse DNS at the moment the connection is first recorded by the Echo collector. This means hostname searches are just a string match against stored data — no DNS resolution at query time.
 
 #### Complete Python Script
 
@@ -715,13 +809,13 @@ def get_responses(definition_id, exec_id=None, limit=1000):
         raise RuntimeError("response page is full: narrow the scope or filter, or fetch it in pages")
     return body
 
-# ── Step 1: Query TAR on Windows machines for network events ─────────────
+# ── Step 1: Query Echo on Windows machines for network events ─────────────
 # Scope to Windows first (cheapest filter — just an attribute check).
-# Then query the TAR for network events in the last 90 days.
+# Then query the Echo for network events in the last 90 days.
 since_epoch = int(time.time()) - (DAYS_BACK * 86400)
 
-print(f"Step 1: Querying TAR network events on all Windows machines (last {DAYS_BACK} days)...")
-exec1 = execute("crossplatform.tar.query",
+print(f"Step 1: Querying Echo network events on all Windows machines (last {DAYS_BACK} days)...")
+exec1 = execute("crossplatform.echo.query",
                 scope='ostype == "windows"',
                 params={
                     "from": str(since_epoch),
@@ -731,11 +825,11 @@ exec1 = execute("crossplatform.tar.query",
 summary1 = wait_for(exec1, timeout=600)
 print(f"  Received responses from {summary1['agents_responded']} agents")
 
-# ── Step 2: Filter TAR results for connections to our target hostname ────
-# TAR stores remote_host (DNS name resolved at collection time), so this
+# ── Step 2: Filter Echo results for connections to our target hostname ────
+# Echo stores remote_host (DNS name resolved at collection time), so this
 # is a simple string match — no DNS resolution needed at query time.
 print(f"Step 2: Filtering for connections to {TARGET_HOSTNAME}...")
-responses = get_responses("crossplatform.tar.query", exec1)
+responses = get_responses("crossplatform.echo.query", exec1)
 
 matching_agents = set()
 for row in responses:
@@ -785,27 +879,27 @@ All agents (e.g., 10,000)
     ▼ scope: ostype == "windows"    ← FREE (attribute check)
 Windows agents (e.g., 6,000)
     │
-    ▼ TAR query: network events     ← MEDIUM (SQLite SELECT per agent)
+    ▼ Echo query: network events     ← MEDIUM (SQLite SELECT per agent)
 Connected to example.com (e.g., 47)
     │
     ▼ os_info.os_version            ← CHEAP (47 agents, not 6,000)
 Final results (47 rows)
 ```
 
-If you reversed the order and ran `os_info` on all 10,000 agents first, you'd gather 10,000 OS version responses only to discard 9,953 of them. By filtering first with the TAR, you avoid dispatching unnecessary work to thousands of agents.
+If you reversed the order and ran `os_info` on all 10,000 agents first, you'd gather 10,000 OS version responses only to discard 9,953 of them. By filtering first with the Echo, you avoid dispatching unnecessary work to thousands of agents.
 
 #### Dashboard UI Walkthrough
 
 **Manual three-step approach:**
 
-1. **Step 1: Query TAR on Windows fleet**
-   - **Instructions > Definitions** > `crossplatform.tar.query`
+1. **Step 1: Query Echo on Windows fleet**
+   - **Instructions > Definitions** > `crossplatform.echo.query`
    - Scope: `ostype == "windows"`
    - Parameters: **Start Time** = epoch for 90 days ago (e.g., `1719500000`), **Event Type Filter** = `network`, **Result Limit** = `10000`
    - Click **Run**
 
-2. **Step 2: Review TAR results**
-   - **Instructions > Executions** > click the TAR query execution
+2. **Step 2: Review Echo results**
+   - **Instructions > Executions** > click the Echo query execution
    - In the results, look at the `detail_json` column for `remote_addr` values matching the target IP (e.g., `93.184.216.34` for example.com)
    - Note the agent IDs of matching machines
 
@@ -853,7 +947,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `crossplatform.process.query` | query | Q | WLM | name:string (req) | found:bool, pid:int64, name:string |
 | `crossplatform.service.list` | list | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
 | `crossplatform.service.running` | running | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
-| `crossplatform.service.set_start_mode` | set_start_mode | A | WLM | name:string (req), mode:enum (req) | status:string, service:string, mode:string |
+| `crossplatform.service.set_start_mode` | set_start_mode | A | WLM | name:string (req), mode:enum (req) | status:string, service:string, mode:string (Linux also writes state:string, and note:string for static, indirect, alias or generated units) |
 
 ### User & Session
 
@@ -891,7 +985,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 |---|---|---|---|---|---|
 | `crossplatform.software.inventory` | list | Q | WLM | *(none)* | name:string, version:string, publisher:string, install_date:string, install_location:string, bundle_id:string |
 | `crossplatform.software.query` | query | Q | WLM | name:string (req) | found:bool, name:string, version:string, publisher:string |
-| `device.software_actions.list_upgradable` | upgradable | Q | WLM | *(none)* | package_name:string, current_version:string, available_version:string |
+| `device.software_actions.list_upgradable` | upgradable | Q | WLM | session_user:string (optional; Windows only, ignored elsewhere) | user:string, session:int64, status:string (Windows: the agent writes user, session and status), package_name:string, current_version:string, available_version:string |
 | `device.software_actions.installed_count` | count | Q | WLM | *(none)* | count:int32 |
 | `windows.software.msi.list` | msi list | Q | W | *(none)* | product_code:guid, name:string, version:string |
 | `windows.software.msi.product_codes` | msi codes | Q | W | *(none)* | product_code:guid, name:string |
@@ -913,13 +1007,14 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `security.certificates.delete` | delete | A | WLM | thumbprint:string (req), store:string | status:string |
 | `device.event_logs.errors` | errors | Q | WLM | log:string, hours:int32 | timestamp:string, event_id:string, source:string, message:string |
 | `device.event_logs.query` | query | Q | WLM | log:string (req), filter:string (req), count:int32 | timestamp:string, level:string, event_id:string, message:string |
-| `security.ioc.check` | ioc check | Q | WLM | ip_addresses:string, domains:string, file_hashes:string | type:string, value:string, matched:bool, detail:string |
+| `security.ioc.check` | ioc check | Q | WLM | ip_addresses:string, domains:string, file_hashes:string | type:string, value:string, matched:string, detail:string |
 | `security.vuln_scan.scan` | vuln scan | Q | WLM | *(none)* | severity:string, category:string, title:string, detail:string |
 | `security.vuln_scan.summary` | vuln summary | Q | WLM | *(none)* | severity:string, count:int32 |
 | `security.encryption.state` | bitlocker | Q | WLM | *(none)* | volume:string, protection_status:string, encryption_method:string |
-| `security.quarantine.status` | status | Q | WLM | *(none)* | state:string, whitelist:string |
-| `security.quarantine.isolate` | isolate | A | WLM | server_ip:string, whitelist_ips:string | status:string, rules_applied:int32 |
-| `security.quarantine.release` | release | A | WLM | *(none)* | status:string |
+| `security.firewall.quarantine_status` | quarantine status | Q | WLM | *(none)* | row:string, value:string |
+| `security.firewall.quarantine` | quarantine | A | WLM | exceptions:string, ttl_seconds:string, probe_target:string | row:string, value:string |
+| `security.firewall.release` | release | A | WLM | *(none)* | row:string, value:string |
+| `security.firewall.quarantine_allow` | quarantine allow | A | WLM | op:string (req), exceptions:string (req) | row:string, value:string |
 | `security.sccm.client_version` | sccm version | Q | W | *(none)* | installed:bool, version:string, service_status:string |
 
 ### File System
@@ -962,12 +1057,15 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `windows.registry.get_value` | get_value | Q | W | hive:enum (req), key:string (req), name:string (req) | value:string, type:string |
+| `windows.registry.get_value` | get_value | Q | W | hive:enum (req), key:string (req), name:string | value:string, type:string |
 | `windows.registry.get_user_value` | get_user_value | Q | W | username:string, sid:string, key:string (req), name:string | username:string, value:string, type:string |
 | `windows.registry.list_profiles` | list_profiles | Q | W | (none) | sid:string, profile_name:string, profile_path:string, hive_state:string |
-| `windows.registry.set_value` | set_value | A | W | hive:enum (req), key:string (req), name:string (req), value:string (req), type:enum | status:string |
+| `windows.registry.set_value` | set_value | A | W | hive:enum (req), key:string (req), name:string (req), value:string, data_hex:string (send one of the two), type:enum | status:string |
 | `windows.registry.delete_value` | delete_value | A | W | hive:enum (req), key:string (req), name:string (req) | status:string |
-| `windows.registry.delete_key` | delete_key | A | W | hive:enum (req), key:string (req) | status:string |
+| `windows.registry.delete_key` | delete_key | A | W | hive:enum (req), key:string (req), recursive:enum, dry_run:enum | status:string, counted_keys:int32, counted_values:int32, dry_run:bool, capped:bool |
+| `windows.registry.set_user_value` | set_user_value | A | W | username:string, sid:string, key:string (req), name:string (req), value:string, data_hex:string (send one of the two), type:enum | status:string |
+| `windows.registry.delete_user_value` | delete_user_value | A | W | username:string, sid:string, key:string (req), name:string (req) | status:string |
+| `windows.registry.apply` | apply | A | W | plan:string (req, JSON array of up to 256 items), dry_run:enum (default true), continue_on_error:enum | row_kind:string, field_1..field_13:string |
 | `windows.registry.enumerate_keys` | enum_keys | Q | W | hive:enum (req), key:string (req) | subkey:string |
 | `windows.registry.enumerate_values` | enum_values | Q | W | hive:enum (req), key:string (req) | name:string, type:string |
 | `windows.registry.key_exists` | key_exists | Q | W | hive:enum (req), key:string (req) | exists:bool |

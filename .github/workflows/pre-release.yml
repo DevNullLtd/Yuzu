@@ -2,7 +2,23 @@ name: Pre-release QA
 
 # Runs after a release workflow completes, or manually for any tag.
 on:
-  workflow_run:
+  # workflow_run accepted (zizmor dangerous-triggers, reviewed 2026-11-17).
+  # It matches the triggering workflow by NAME, so besides release.yml any
+  # workflow named "Release" that completes successfully can start this one,
+  # including one added on a branch or in a pull request (a fork's run needs a
+  # maintainer's approval first). Such a trigger can pick only which tag is
+  # tested, and nothing it built is used: every job runs on a GitHub-hosted
+  # runner and checks out this repository's default branch (never the
+  # triggering run's head), so only that branch's code ever holds the
+  # read-only GITHUB_TOKEN or the GHCR_PAT some jobs log in with to pull
+  # images; the triggering run is read only for its conclusion and
+  # head_branch, which `resolve` binds through env and must shape-check as a
+  # release tag; and the assets tested are the PUBLISHED release's, verified
+  # against its SHA256SUMS, never the triggering run's artifacts. The ignore
+  # covers the whole trigger, so a later edit that checks out the triggering
+  # head or downloads its artifacts would not be flagged: review such an edit
+  # by hand.
+  workflow_run:  # zizmor: ignore[dangerous-triggers] approver: fjarvis (2026-11-18), revisit: 2027-05-18 (#8228)
     workflows: ["Release"]
     types: [completed]
   workflow_dispatch:
@@ -24,7 +40,7 @@ permissions:
 # job does it once and publishes `needs.resolve.outputs.registry`. The jobs that
 # pull images by name (artifact-verify, security-scan) set
 # `env: REGISTRY: ${{ needs.resolve.outputs.registry }}`, and steps that cannot
-# read env (action `with:` inputs, e.g. trivy's image-ref) reference the output
+# read env (action `with:` inputs, e.g. an `image-ref`) reference the output
 # directly. Defining a mixed-case default here again would just re-arm the trap
 # for the next job that forgets to override it.
 #
@@ -85,7 +101,7 @@ jobs:
       # name (DevNullLtd/yuzu-server) must be lowercase`. release.yml lowercases the
       # owner for this reason; this workflow never did. Every job below that
       # touches an image overrides REGISTRY with this value, and steps that
-      # cannot read env (action `with:` inputs, e.g. trivy's image-ref) use the
+      # cannot read env (action `with:` inputs, e.g. an `image-ref`) use the
       # output directly.
       - name: Lowercase registry owner
         id: reg
@@ -188,7 +204,7 @@ jobs:
           echo "All checksums verified"
 
       - name: Upload verified artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-artifacts
           path: artifacts/
@@ -211,7 +227,7 @@ jobs:
           persist-credentials: false
 
       - name: Login to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           # GHCR_PAT (write:packages-only PAT) instead
@@ -234,7 +250,7 @@ jobs:
 
       - name: Test — Dashboard reachable
         run: |
-          CODE=$(curl -s --max-time 30 --cacert /tmp/yuzu-qa/ca.pem -o /dev/null -w "%{http_code}" https://localhost:8443/login)
+          CODE=$(curl -s --max-time 30 --cacert /tmp/yuzu-qa/ca.pem -o /dev/null -w "%{http_code}" https://localhost:8443/home)
           [ "$CODE" = "200" ] && echo "PASS: Dashboard HTTPS $CODE (verified against the install CA)" || { echo "FAIL: HTTP $CODE"; exit 1; }
 
       - name: Test — Gateway health
@@ -279,7 +295,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-logs
           path: /tmp/yuzu-qa/integration-logs.txt
@@ -314,7 +330,7 @@ jobs:
         distro: ["ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12"]
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-artifacts
           path: artifacts
@@ -411,6 +427,27 @@ jobs:
           else
             runs "yuzu-$PKG --version" "/usr/local/bin/yuzu-$PKG" --version
           fi
+          if [ "$PKG" = agent ]; then
+            # The user-session helper and the user units that start it (docs/user-session-bridge.md,
+            # "Linux"): installed, the helper root-owned, the path unit linked into paths.target.wants.
+            # With no daemon waiting for it the helper has nothing to do and leaves with status 0.
+            HELPER=/usr/libexec/yuzu/yuzu-session-helper
+            [ -x "$HELPER" ] && [ "$(stat -c %U:%G "$HELPER")" = root:root ] \
+              || { echo "FAIL: $HELPER is missing, not executable or not owned by root"; exit 1; }
+            for USER_UNIT in yuzu-session-helper.path yuzu-session-helper.service; do
+              test -f "/usr/lib/systemd/user/$USER_UNIT" \
+                || { echo "FAIL: no $USER_UNIT in /usr/lib/systemd/user"; exit 1; }
+            done
+            # The two keys that bound how often a helper that dies before it dials is started.
+            grep -qxF 'StartLimitIntervalSec=0' /usr/lib/systemd/user/yuzu-session-helper.service \
+              || { echo "FAIL: yuzu-session-helper.service does not switch the start limit off"; exit 1; }
+            grep -qxF 'ExecStopPost=/bin/sleep 1' /usr/lib/systemd/user/yuzu-session-helper.service \
+              || { echo "FAIL: yuzu-session-helper.service does not hold its stop"; exit 1; }
+            [ "$(readlink /usr/lib/systemd/user/paths.target.wants/yuzu-session-helper.path)" = ../yuzu-session-helper.path ] \
+              || { echo "FAIL: yuzu-session-helper.path is not linked into paths.target.wants"; exit 1; }
+            echo 'PASS: the session helper and its user units are installed'
+            runs "yuzu-session-helper with no daemon" timeout 30 "$HELPER"
+          fi
           dpkg -r "yuzu-$PKG"
           echo 'PASS: removed cleanly'
           SMOKE
@@ -447,7 +484,7 @@ jobs:
   # - fedora:42, gateway: the bundled OTP crypto NIF needs OpenSSL SM4
   #   symbols Red Hat's OpenSSL lacks (#5171).
   #
-  # NON-GATING legs (matrix.experimental, ADR-2003 (Proposed, PR #5631) slice
+  # NON-GATING legs (matrix.experimental, ADR-2003 (Accepted, PR #5631) slice
   # S0): rockylinux:8 (the agent's glibc 2.28 floor) and amazonlinux:2023 are
   # expected to FAIL on the 0.14.x artefacts until the EL8-built agent lands
   # (ADR-2003 S2). They run so the gap is measured on every pre-release.
@@ -475,7 +512,7 @@ jobs:
             experimental: true
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-artifacts
           path: artifacts
@@ -580,6 +617,27 @@ jobs:
           else
             runs "yuzu-$PKG --version" "/usr/bin/yuzu-$PKG" --version
           fi
+          if [ "$PKG" = agent ]; then
+            # The user-session helper and the user units that start it (docs/user-session-bridge.md,
+            # "Linux"): installed, the helper root-owned, the path unit linked into paths.target.wants.
+            # With no daemon waiting for it the helper has nothing to do and leaves with status 0.
+            HELPER=/usr/libexec/yuzu/yuzu-session-helper
+            [ -x "$HELPER" ] && [ "$(stat -c %U:%G "$HELPER")" = root:root ] \
+              || { echo "FAIL: $HELPER is missing, not executable or not owned by root"; exit 1; }
+            for USER_UNIT in yuzu-session-helper.path yuzu-session-helper.service; do
+              test -f "/usr/lib/systemd/user/$USER_UNIT" \
+                || { echo "FAIL: no $USER_UNIT in /usr/lib/systemd/user"; exit 1; }
+            done
+            # The two keys that bound how often a helper that dies before it dials is started.
+            grep -qxF 'StartLimitIntervalSec=0' /usr/lib/systemd/user/yuzu-session-helper.service \
+              || { echo "FAIL: yuzu-session-helper.service does not switch the start limit off"; exit 1; }
+            grep -qxF 'ExecStopPost=/bin/sleep 1' /usr/lib/systemd/user/yuzu-session-helper.service \
+              || { echo "FAIL: yuzu-session-helper.service does not hold its stop"; exit 1; }
+            [ "$(readlink /usr/lib/systemd/user/paths.target.wants/yuzu-session-helper.path)" = ../yuzu-session-helper.path ] \
+              || { echo "FAIL: yuzu-session-helper.path is not linked into paths.target.wants"; exit 1; }
+            echo 'PASS: the session helper and its user units are installed'
+            runs "yuzu-session-helper with no daemon" timeout 30 "$HELPER"
+          fi
           rpm -e "yuzu-$PKG"
           echo 'PASS: removed cleanly'
           SMOKE
@@ -643,7 +701,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-artifacts
           path: artifacts
@@ -682,6 +740,26 @@ jobs:
           if (!$svc) { Write-Error "FAIL: service not registered"; exit 1 }
           Write-Host "PASS: service registered (Status: $($svc.Status))"
 
+      - name: Verify the user-session helper and its task
+        shell: pwsh
+        run: |
+          # The user-session bridge (docs/user-session-bridge.md): an action that must run in a
+          # signed-in user's session is sent to yuzu-session-helper.exe, which the scheduled task
+          # YuzuSessionHelper starts in that user's session. The installer ignores [Run] exit codes
+          # (yuzu-agent.iss), so a failed `--register-session-task` is silent at install and the
+          # agent would only answer status|not_reachable at run time; this is the regression net.
+          # The task has no triggers: nothing starts the helper except the agent's own request.
+          $helper = "${env:ProgramFiles}\Yuzu\bin\yuzu-session-helper.exe"
+          if (!(Test-Path $helper)) { Write-Error "FAIL: yuzu-session-helper.exe not installed"; exit 1 }
+          $task = Get-ScheduledTask -TaskName YuzuSessionHelper -ErrorAction SilentlyContinue
+          if (!$task) { Write-Error "FAIL: scheduled task YuzuSessionHelper not registered"; exit 1 }
+          # `@($null).Count` is 1, so drop the null a task with no triggers reports.
+          $triggers = @($task.Triggers | Where-Object { $_ })
+          if ($triggers.Count -ne 0) { Write-Error "FAIL: YuzuSessionHelper has $($triggers.Count) trigger(s), expected none"; exit 1 }
+          $action = @($task.Actions)[0].Execute
+          if ($action -notlike "*yuzu-session-helper.exe*") { Write-Error "FAIL: YuzuSessionHelper runs '$action'"; exit 1 }
+          Write-Host "PASS: helper installed and task registered with no triggers ($action)"
+
       - name: Verify service binPath carries its arguments
         shell: pwsh
         run: |
@@ -694,7 +772,7 @@ jobs:
           # reporting RUNNING. Assert every argument actually reached the SCM.
           $path = (Get-CimInstance Win32_Service -Filter "Name='YuzuAgent'").PathName
           Write-Host "binPath: $path"
-          foreach ($arg in '--service', '--server', '--data-dir', '--plugin-dir', '--log-file', '--no-tls') {
+          foreach ($arg in '--service', '--server', '--data-dir', '--plugin-dir', '--log-file', '--enrollment-token-file', '--no-tls') {
             if ($path -notlike "*$arg*") { Write-Error "FAIL: binPath is missing $arg"; exit 1 }
           }
           Write-Host "PASS: binPath carries all service arguments"
@@ -928,7 +1006,7 @@ jobs:
 
       - name: Upload install logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-install-log
           path: |
@@ -950,7 +1028,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-artifacts
           path: artifacts
@@ -965,6 +1043,33 @@ jobs:
             echo "::error::expected exactly one YuzuAgent-*.pkg in the release, found ${#PKGS[@]}: ${PKGS[*]}"
             exit 1
           fi
+          CHAIN=(/usr/local /usr/local/lib /usr/local/lib/yuzu /usr/local/bin)
+          for d in "${CHAIN[@]}"; do [ -e "$d" ] && /usr/bin/stat -f '%Su:%Sg %Sp %N' "$d"; done
+          # The hosted image creates /usr/local/bin as runner:admin 775
+          # (actions/runner-images configure-machine.sh), which the installer
+          # must refuse for the loose lane before installing anything (#4482).
+          loose=0
+          for d in "${CHAIN[@]}"; do
+            [ -e "$d" ] || continue
+            [ "$(/usr/bin/stat -f '%u' "$d")" = 0 ] && [ $(( 8#$(/usr/bin/stat -f '%Lp' "$d") & 8#022 )) = 0 ] || loose=1
+          done
+          if [ "$loose" = 1 ]; then
+            echo "Checking the refusal on the loosened /usr/local chain"
+            if sudo installer -pkg "${PKGS[0]}" -target / -verboseR; then
+              echo "::error::the installer accepted an untrusted /usr/local chain"; exit 1
+            fi
+            test ! -e /usr/local/bin/yuzu-agent || { echo "::error::refused install left a binary"; exit 1; }
+            grep -q 'must be root-owned and not group/world writable' /var/log/install.log ||
+              { echo "::error::refusal reason missing from install.log"; exit 1; }
+            echo "PASS: untrusted /usr/local chain refused; nothing installed"
+            # An administrator's remediation: root-own the chain, drop group/world write.
+            for d in "${CHAIN[@]}"; do
+              [ -e "$d" ] || continue
+              sudo chown root:wheel "$d"; sudo chmod go-w "$d"
+            done
+          else
+            echo "::notice::the hosted image's /usr/local chain is already trusted; the refusal path was not exercised"
+          fi
           echo "Installing: ${PKGS[0]}"
           sudo installer -pkg "${PKGS[0]}" -target / -verboseR
 
@@ -973,6 +1078,11 @@ jobs:
           test -x /usr/local/bin/yuzu-agent && echo "PASS: binary installed" || { echo "FAIL: binary missing"; exit 1; }
           /usr/local/bin/yuzu-agent --version || { echo "FAIL: --version exited $?"; exit 1; }
           test -f /Library/LaunchDaemons/com.yuzu.agent.plist && echo "PASS: launchd plist installed" || { echo "FAIL: plist missing"; exit 1; }
+          # A first install with no server trust anchor is installed, not started (#4482).
+          if sudo launchctl print system/com.yuzu.agent >/dev/null 2>&1; then
+            echo "FAIL: an unconfigured first install was loaded"; exit 1
+          fi
+          echo "PASS: unconfigured first install left unloaded"
           # Same floor as the Windows job: an install with no plugins is an
           # agent that can do nothing, and used to pass here.
           PLUGINS=$(find /usr/local/lib/yuzu/plugins -maxdepth 1 -name '*.dylib' 2>/dev/null | wc -l | tr -d ' ')
@@ -981,6 +1091,28 @@ jobs:
             exit 1
           fi
           echo "PASS: $PLUGINS plugins installed"
+          # The per-user session helper and the LaunchAgent that starts it: both
+          # root-owned and not writable by another account, the plist holding
+          # exactly the four keys the package ships (no RunAtLoad or KeepAlive:
+          # the agent starts the job itself), and the daemon's plist declaring the
+          # Mach service the helper dials.
+          HELPER=/usr/local/bin/yuzu-session-helper
+          AGENT_PLIST=/Library/LaunchAgents/com.yuzu.session-helper.plist
+          test -x "$HELPER" || { echo "FAIL: session helper missing"; exit 1; }
+          [ "$(/usr/bin/stat -f '%Su:%Sg %Lp' "$HELPER")" = "root:wheel 755" ] ||
+            { echo "FAIL: session helper is not root:wheel 755"; exit 1; }
+          [ "$(/usr/bin/stat -f '%Su:%Sg %Lp' "$AGENT_PLIST")" = "root:wheel 644" ] ||
+            { echo "FAIL: session helper LaunchAgent is not root:wheel 644"; exit 1; }
+          PLIST_KEYS=$(/usr/libexec/PlistBuddy -c Print "$AGENT_PLIST" | grep -cE '^    [A-Za-z]+ = ')
+          [ "$PLIST_KEYS" = 4 ] || { echo "FAIL: session helper LaunchAgent has $PLIST_KEYS keys, expected 4"; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$AGENT_PLIST")" = com.yuzu.session-helper ] &&
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$AGENT_PLIST")" = "$HELPER" ] &&
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :LimitLoadToSessionType' "$AGENT_PLIST")" = Aqua ] &&
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :ThrottleInterval' "$AGENT_PLIST")" = 1 ] ||
+            { echo "FAIL: session helper LaunchAgent keys are not the packaged ones"; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :MachServices:com.yuzu.agent.session-bridge' /Library/LaunchDaemons/com.yuzu.agent.plist)" = true ] ||
+            { echo "FAIL: the daemon's plist does not declare the session bridge Mach service"; exit 1; }
+          echo "PASS: session helper and LaunchAgent installed"
 
   # ── Artifact deep inspection ────────────────────────────────────────
   artifact-verify:
@@ -992,7 +1124,7 @@ jobs:
       REGISTRY: ${{ needs.resolve.outputs.registry }}
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-artifacts
           path: artifacts
@@ -1115,10 +1247,15 @@ jobs:
 
   # ── Security scanning ───────────────────────────────────────────────
   security-scan:
-    name: "Security scan (Trivy)"
+    name: "Security scan (Trivy + grype)"
     needs: resolve
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Seven images, each pulled, scanned twice by Trivy (report + gate; the
+    # second scan reuses the first's layer cache), exported once (`docker
+    # save`) and scanned twice by grype, plus one DB download per scanner.
+    # About 3 minutes locally for six images with Trivy alone; the gate's
+    # --budget below bounds the whole scan inside this timeout.
+    timeout-minutes: 30
     env:
       REGISTRY: ${{ needs.resolve.outputs.registry }}
     steps:
@@ -1127,7 +1264,7 @@ jobs:
           persist-credentials: false
 
       - name: Login to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           # GHCR_PAT (write:packages-only PAT) instead
@@ -1137,52 +1274,57 @@ jobs:
           username: ${{ vars.GHCR_USERNAME }}
           password: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
 
-      # Scope: Trivy is used here ONLY for vulnerability scanning of
+      # Scope: Trivy and grype are used here ONLY for vulnerability scanning of
       # published container images. SBOM generation is NOT done here —
       # the authoritative SBOMs ship from release.yml via
       # `anchore/sbom-action` (Syft). Two generators would produce two
       # SBOMs that disagree on component enumeration for the same image.
-      # Agents are installed natively on managed endpoints and not
-      # published as a container image; only server + gateway are
-      # scanned here.
+      #
+      # Every image release.yml publishes is scanned (WP15/S9): server,
+      # gateway, postgres, the three chisel variants and the agent bundle.
+      # release.yml already ran the same gate on each image BEFORE pushing it
+      # (scripts/ci/image-vuln-gate.sh); this re-run, with fresher DBs,
+      # catches a CRITICAL disclosed after the push. Like the rest of this
+      # workflow it is detective: a fixable CRITICAL not accepted in
+      # .trivyignore.yaml (Trivy) or .grypeignore.yaml (grype) fails this job,
+      # which cannot unpublish anything.
       - name: Pull images for scanning
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           # A missing image must fail here: Trivy would otherwise scan nothing and
           # the job would read as a clean scan (#5151). One retry for a registry blip.
-          for img in yuzu-server yuzu-gateway; do
+          for img in yuzu-server yuzu-gateway yuzu-postgres yuzu-server-chisel \
+                     yuzu-gateway-chisel yuzu-agent-chisel yuzu-agent-bundle-chisel; do
             docker pull -q "$REGISTRY/$img:$VERSION" || { sleep 15; docker pull -q "$REGISTRY/$img:$VERSION"; } \
               || { echo "::error::$img:$VERSION could not be pulled from $REGISTRY"; exit 1; }
           done
 
-      - name: Scan yuzu-server
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ needs.resolve.outputs.registry }}/yuzu-server:${{ needs.resolve.outputs.version }}
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: '0'
-          format: table
-          output: trivy-yuzu-server.txt
-
-      - name: Scan yuzu-gateway
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ needs.resolve.outputs.registry }}/yuzu-gateway:${{ needs.resolve.outputs.version }}
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: '0'
-          format: table
-          output: trivy-yuzu-gateway.txt
+      - name: Scan published images (fixable CRITICAL fails)
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          images=()
+          for img in yuzu-server yuzu-gateway yuzu-postgres yuzu-server-chisel \
+                     yuzu-gateway-chisel yuzu-agent-chisel yuzu-agent-bundle-chisel; do
+            images+=("$REGISTRY/$img:$VERSION")
+          done
+          # --report-dir . keeps the trivy-* names the upload below expects.
+          # --budget 1200: the gate stops itself, with a report per image,
+          # 20 minutes in, inside this job's 30-minute timeout (checkout and
+          # the pulls above come first).
+          scripts/ci/image-vuln-gate.sh --budget 1200 --report-dir . "${images[@]}"
 
       - name: Upload scan results
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: security-scan
+          # Every scanner's reports (trivy-* and grype-*): the JSON, the table
+          # and the .gate.txt verdict.
           path: |
-            trivy-*.txt
+            trivy-*
+            grype-*
           retention-days: 90
 
   # ── Soak test (10 min stability) ────────────────────────────────────
@@ -1206,7 +1348,7 @@ jobs:
           persist-credentials: false
 
       - name: Login to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           # GHCR_PAT (write:packages-only PAT) instead
@@ -1394,7 +1536,7 @@ jobs:
 
       - name: Upload soak data
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soak-test
           path: |
@@ -1427,7 +1569,7 @@ jobs:
           persist-credentials: false
 
       - name: Login to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           # GHCR_PAT (write:packages-only PAT) instead
@@ -1503,7 +1645,7 @@ jobs:
           bash scripts/ci/qa-stack.sh check-stable
           echo "PASS: 4/4 services running, none restarted"
 
-          CODE=$(curl -s --max-time 30 --cacert /tmp/yuzu-upgrade/ca.pem -o /dev/null -w "%{http_code}" https://localhost:8443/login)
+          CODE=$(curl -s --max-time 30 --cacert /tmp/yuzu-upgrade/ca.pem -o /dev/null -w "%{http_code}" https://localhost:8443/home)
           [ "$CODE" = "200" ] && echo "PASS: Dashboard HTTPS $CODE" || { echo "FAIL: HTTP $CODE"; exit 1; }
 
           curl -sf --max-time 10 http://127.0.0.1:8081/readyz | grep -q '"ready"' && echo "PASS: Gateway healthy" || { echo "FAIL: Gateway unhealthy"; exit 1; }
@@ -1545,7 +1687,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upgrade-logs
           path: /tmp/yuzu-upgrade/upgrade-logs.txt
@@ -1646,7 +1788,7 @@ jobs:
           | Windows installer (silent) | $(cell "$R_WINDOWS") |
           | macOS .pkg install | $(cell "$R_MACOS") |
           | Artifact verification | $(cell "$R_ARTIFACT") |
-          | Security scan (Trivy) | $(cell "$R_SECURITY") |
+          | Security scan (Trivy + grype) | $(cell "$R_SECURITY") |
           | Soak test (10 min) | $(cell "$R_SOAK") |
           | Upgrade test | ${UPGRADE_CELL} |
 

@@ -22,104 +22,25 @@
 #include <yuzu/server/auth.hpp>
 
 #include "authz_gates.hpp"             // authz::FleetReadGate (the Software fragments' SOLE gate)
+#include "inventory_types.hpp"       // InventoryDeviceRow / InventoryDevicesResult (store-free)
 #include "software_catalogue_model.hpp" // KpiFigures (the page does no arithmetic of its own)
+#include "software_list_model.hpp"      // TotalsReads (the Find software panel reads the REST lookup's model)
 #include "software_inventory_store.hpp" // SoftwareCatalogRow / SoftwareVersionCount / SoftwareEntry / SoftwareFleetRow / *Query
 
 #include <httplib.h>
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace yuzu::server {
 
 class HttpRouteSink;
-
-/// One row of the device-CI inventory list — host/OS/online/last-seen sourced from
-/// the persisted endpoint_state store (+ the live registry's online set), PLUS the
-/// device-CI enrichment (PR2, `DeviceInventoryStore`-backed, attached by
-/// `attach_device_ci` in `inventory_ci_join.cpp`). A `ci_*` field is an empty string
-/// OR the literal `"unknown"` sentinel when the agent hasn't synced yet / doesn't
-/// know it (e.g. a serial-less VM) — render via hardware_ui.cpp's `ci_disp()`
-/// helper, never raw.
-struct InventoryDeviceRow {
-    std::string agent_id;
-    std::string hostname;
-    std::string os;        ///< "windows" | "linux" | "darwin" | "?"
-    bool online = false;   ///< has a live Subscribe stream right now (registry)
-    std::string last_seen; ///< human-ish ("now", "12m ago", "3d ago"); "" if unknown
-    bool stale = false;    ///< last heartbeat older than the staleness window
-
-    std::string ci_serial;
-    std::string ci_model;
-    std::string ci_cpu_cores;   ///< decimal string
-    std::string ci_cpu_threads; ///< decimal string
-    std::string ci_ram_bytes;   ///< decimal string (bytes)
-
-    // Hardware CI list/record fields (feat/hardware-ci-view). Same sentinel
-    // semantics as the fields above: empty or the literal "unknown" when the
-    // agent hasn't synced yet — render via ci_disp(), never raw.
-    std::int64_t last_seen_ms = -1; ///< server receipt epoch ms; -1 = unknown (sort key).
-                                    ///< An online row carries "now" at render time.
-    std::string ci_manufacturer;
-    std::string ci_cpu_model;
-    std::string ci_os_name;
-    std::string ci_os_version;
-    std::string ci_os_build;
-    std::string ci_arch;
-    std::string ci_domain;
-    std::string ci_primary_mac;
-
-    // Round-3 merge fields (the retired /devices list + /device entity page folded
-    // into Hardware — nothing left duplicated between the two surfaces):
-    /// Online: the live session's self-reported agent_version (registry, identity
-    /// field, lock-free). Offline: the last value a session of this agent reported,
-    /// persisted in endpoint_state (empty until that migration lands). "" = unknown.
-    std::string agent_version;
-    /// Same online/offline provenance as agent_version. Prefer this over ci_arch
-    /// when both are present — it is the agent's own self-report, not a device-CI
-    /// sync cycle that may be up to 24h stale.
-    std::string arch;
-    /// Claimed IPs from the live TAR fleet-snapshot cache (FleetTopologyStore,
-    /// 60s TTL) — ONLINE-ONLY, evicted on deregistration. Empty is honest for an
-    /// offline row, not a degrade: there is no durable IP source today (round-3
-    /// item 10; a device-CI blob field is the tracked follow-up).
-    std::vector<std::string> ips;
-    /// Tags (TagStore, bulk-preloaded once per roster build — never a
-    /// per-row store read). Empty is a genuine "no tags", not a degrade; see
-    /// InventoryDevicesResult::tags_degraded for the degrade case.
-    std::vector<std::pair<std::string, std::string>> tags;
-    /// DEX experience score 0-100, scored ONLY for rows the caller is about to
-    /// render (device_routes.cpp's "score only rendered rows" rule — a GROUP-BY
-    /// per device is too costly to run over the whole roster). -1 = not scored /
-    /// no GuaranteedStateStore wired.
-    int dex_score = -1;
-};
-
-/// Result of the device-CI roster read. `rows` is the roster and is ALWAYS populated
-/// on the happy path — a CI-store failure never blanks the whole list, only the CI
-/// columns on the affected rows (the endpoint_state roster and the device-CI
-/// enrichment are two independent reads; see `attach_device_ci`). `ci_degraded` is
-/// true when the CI-enrichment read itself failed (or was never wired), so any CI
-/// columns on `rows` are blank rather than genuinely absent — the Hardware list's
-/// "CI columns unavailable" banner and the REST `ci_degraded` field read this bit so a
-/// partial read is never shown as genuinely-empty columns (#1785 review HIGH-1). The
-/// `inventory.devices` audit row is `success` unless `roster_degraded` is set, which
-/// audits `failure`; `ci_degraded` alone does not change it.
-struct InventoryDevicesResult {
-    std::vector<InventoryDeviceRow> rows;
-    bool ci_degraded = false;
-    /// True when the bulk tag preload failed (TagStore degrade / unwired) — every
-    /// row's `tags` is then genuinely empty-because-degraded, not empty-because-
-    /// no-tags; the Tags column renders an honest note instead of a blank column.
-    bool tags_degraded = false;
-    /// True when the durable roster read itself failed (#5531): `rows` is then
-    /// empty-because-unread, never empty-because-no-devices.
-    bool roster_degraded = false;
-};
 
 // ── PURE renderers (implemented in inventory_ui.cpp) ─────────────────────────────
 // Each returns an HTML fragment: the whole Software page (component CSS, title block and
@@ -175,6 +96,82 @@ struct SoftwareDevicesTable {
     bool scoped{false};                ///< confined caller: no `of M`, management-group note
     std::int64_t now_secs{0};
 };
+
+// -- Find software panel (SAM-18): one searchable answer to "how many, on which devices, how
+// fresh" through the SAME model the REST lookups (`GET /api/v1/inventory/software[/components]`)
+// call, so the card equals the REST `totals` and the rows are the REST rows.
+
+/// Rows per Find software page (the REST call line the panel shows carries the same `limit`).
+inline constexpr std::int64_t kSoftwareFindPageSize = 50;
+
+/// The panel's kind chips, in display order: "app" (Applications) or a component kind. This is
+/// the one closed set: the route refuses any other `kind` before a read and the panel renders one
+/// chip per entry. Native is not offered until its collector ships.
+struct SoftwareFindKind {
+    std::string_view token;
+    std::string_view label;
+};
+/// The kind token for an application search (the first chip). Every other token is a component
+/// kind that reads the components model.
+inline constexpr std::string_view kSoftwareFindApp{"app"};
+inline constexpr std::array<SoftwareFindKind, 4> kSoftwareFindKinds{
+    {{kSoftwareFindApp, "Applications"}, {"java", "Java"}, {"python", "Python"}, {"node", "Node"}}};
+
+/// The panel's inputs as the route parsed them. `kind` is "app" (Applications) or a component
+/// kind: "java" | "python" | "node" (kSoftwareFindKinds).
+struct SoftwareFindFilters {
+    std::string name, kind{kSoftwareFindApp}, version, version_min, version_max;
+    std::string status;  ///< "" | "unconfirmed" (the "show only these" link)
+    std::string cursor;  ///< non-empty = a Load-more page: the rows only
+};
+
+/// True when the filters select a component kind (the components model), not applications.
+[[nodiscard]] inline bool find_is_components(const SoftwareFindFilters& f) {
+    return f.kind != kSoftwareFindApp;
+}
+
+/// One table row, resolved by the route (hostname, last poll) so the renderer reads nothing.
+struct SoftwareFindRow {
+    std::string agent_id;
+    std::string hostname;  ///< "" = the roster does not know the device
+    std::string os;        ///< the roster's OS string; "" = unknown
+    std::string ecosystem; ///< installs only: the OS-family fallback when the roster has no OS
+    std::string name;
+    std::string version;
+    std::string version_source; ///< components: where the version was read from
+    std::string path;           ///< installs: install location; components: the component path
+    std::string anchor_app;     ///< components: the application folder it sits inside
+    std::string install_type;   ///< installs only
+    std::string status;         ///< current | unconfirmed | disabled
+    std::int64_t last_confirmed_at{0};     ///< installs only (the component table has no such column); 0 = never
+    std::optional<std::int64_t> last_synced; ///< server-receipt epoch of the last sync; nullopt = never
+};
+
+/// The REST `totals` block as the panel shows it. `devices_unconfirmed` is served for components
+/// only (the model does not return it for installs).
+struct SoftwareFindTotals {
+    std::int64_t rows{0};
+    std::int64_t devices{0};
+    std::int64_t devices_unconfirmed{0};
+    std::optional<std::int64_t> as_of; ///< rollup refresh epoch; nullopt = computed live
+};
+
+struct SoftwareFindData {
+    SoftwareFindFilters f;
+    /// nullopt = STORE DEGRADE: the retry banner, never an empty table.
+    std::optional<std::vector<SoftwareFindRow>> rows;
+    std::optional<SoftwareFindTotals> totals;
+    std::string totals_omitted; ///< when !totals: "scope" | "filters" | "building"
+    std::string next_cursor;    ///< non-empty = more rows follow
+    std::int64_t shown_before{0}; ///< rows on the page(s) loaded so far, this one included
+    bool confined{false};         ///< management-group-confined caller: no fleet count
+    std::int64_t now_secs{0};
+    std::optional<std::string> caveat; ///< parse/cursor refusal: shown instead of a table (200)
+};
+
+/// The fragment `/fragments/inventory/software/find` swaps into `#fs-results`; a Load-more
+/// request (`f.cursor` non-empty) returns the next `<tr>` rows instead.
+[[nodiscard]] std::string render_software_find(const SoftwareFindData& d);
 
 [[nodiscard]] std::string render_software_page(const SoftwarePageFilters& f,
                                                const SoftwarePageData& d, SoftwarePageMode mode);
@@ -256,6 +253,20 @@ public:
     /// (every row shows its agent_id).
     using HostnamesFn = std::function<std::unordered_map<std::string, std::string>()>;
 
+    /// Find software panel reads (the REST lookups' own store calls, injected so the route is
+    /// unit-testable). Each returns nullopt on a store degrade.
+    using ComponentsFn = std::function<std::optional<std::vector<SoftwareComponentRow>>(
+        const SoftwareComponentQuery&)>;
+    /// Live distinct versions of one installed title / component over the caller's scope
+    /// (`software_list::scope_ids`), the input of a version range.
+    using InstallVersionsFn = std::function<std::optional<std::vector<std::string>>(
+        const std::string& name, const std::optional<std::vector<std::string>>& agent_ids)>;
+    using ComponentVersionsFn = std::function<std::optional<std::vector<std::string>>(
+        const std::string& kind, const std::string& name,
+        const std::optional<std::vector<std::string>>& agent_ids)>;
+    /// agent_id -> OS string from the device roster (one read per page); empty = OS unknown.
+    using HostOsFn = std::function<std::unordered_map<std::string, std::string>()>;
+
     /// Everything the routes need, by name. The Software fragments use `fleet_read_fn` as
     /// their ONLY gate.
     struct Deps {
@@ -271,6 +282,12 @@ public:
         HostnamesFn hostnames_fn;
         LastSyncedFn last_synced_fn;
         AuditFn audit_fn;
+        // Find software panel (SAM-18).
+        ComponentsFn components_fn;
+        InstallVersionsFn install_versions_fn;
+        ComponentVersionsFn component_versions_fn;
+        software_list::TotalsReads totals_reads;
+        HostOsFn host_os_fn;
     };
 
     void register_routes(httplib::Server& svr, Deps deps);

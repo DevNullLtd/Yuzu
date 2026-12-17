@@ -31,6 +31,10 @@ from ~2s up to ~108s) before becoming visible to ANY external reader, this scrip
 Widened ROOT_CAUSED_T0_TIMEOUT/ROOT_CAUSED_T1_TIMEOUT to compensate - a bounded workaround for
 this one-time measurement, NOT a proven-reliable fix.
 
+LATER (noted 2026-11-28): the paragraph above describes the agent as measured then. The agent now
+sets `flush_on(warn)` on its logger (agents/core/src/log_handoff.cpp), so a warn or error line
+flushes the file; info lines with no later warn or error line can still lag (#4608).
+
 FIXED 2026-09-07: `run_repeat()` folds `functional_valid` into `void_reason` itself for the
 clean-verdict phases (B/B2). Cohort service-watch targets use `BLACKOUT_SVC_OVERRIDE` (5
 services confirmed live, replacing 5 confirmed Stopped on DGRHP).
@@ -1603,8 +1607,12 @@ def run_repeat(op, phase, backend, trigger_kind, cohort_ids, exp_rule_ids, repea
     wm = compute_window_math(t0["ts"], t0d["ts"], t1["ts"], result["selected"])
     row.update(wm)
 
-    reconcile_sent_delta = metric_sum(m1, 'yuzu_server_guardian_reconciles_total{result="sent"}') \
-        - metric_sum(m0, 'yuzu_server_guardian_reconciles_total{result="sent"}')
+    # `sent_remote` (a push through the route directory) exists only with a second replica; this
+    # rig runs one, so it stays 0 here, but it is summed so the figure is right on either shape.
+    reconcile_sent_delta = sum(
+        metric_sum(m1, f'yuzu_server_guardian_reconciles_total{{result="{r}"}}')
+        - metric_sum(m0, f'yuzu_server_guardian_reconciles_total{{result="{r}"}}')
+        for r in ("sent", "sent_remote"))
     pushes_policy_change_delta = (
         metric_sum(m1, 'yuzu_server_guardian_pushes_dispatched_total{reason="policy_change"}')
         - metric_sum(m0, 'yuzu_server_guardian_pushes_dispatched_total{reason="policy_change"}')

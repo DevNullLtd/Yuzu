@@ -20,15 +20,20 @@
 ///
 /// Error surfaces never echo raw DSN fragments: a malformed conninfo is
 /// reported as a fixed string (libpq's parse error quotes tokens, which can
-/// include credentials — F1 conditions ledger #3 on #1320). Connect errors
-/// from a well-formed conninfo pass through `PQerrorMessage`, which names
-/// host/port but never the password.
+/// include credentials — F1 conditions ledger #3 on #1320). Connect failures
+/// from a well-formed conninfo surface only a FIXED cause (`connect_failure_cause`,
+/// pg_raii.hpp) in the log and in `last_error()`, never libpq's text: that text
+/// quotes the host/port/dbname libpq parsed, and a URI password holding an unescaped
+/// '/' or '@' puts part of itself there (F56).
 ///
 /// TLS note for DSN wiring (F1 ledger #4): on Windows libpq verifies
 /// `sslmode=verify-ca/verify-full` against `%APPDATA%\postgresql\root.crt`
 /// (or the DSN's `sslrootcert=`), NOT the Windows certificate store that
 /// `cert_store.cpp` handles — provision the root there when a TLS DSN ships.
 
+#include "pg_raii.hpp"
+
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -50,7 +55,10 @@ public:
     /// destroy), which risks self-deadlock, and SHOULD NOT throw
     /// (`on_unhealthy_discard` fires from a noexcept context, where a throw
     /// is swallowed). The server wires these to its Prometheus registry; the
-    /// default — every hook empty — is a zero-overhead no-op. Connection
+    /// default — every hook empty — is a zero-overhead no-op. Releasing a
+    /// lease the caller already holds IS allowed from a hook (the pool's lock
+    /// is not held, and `release()` takes it itself); acquiring, `with_txn`
+    /// and destroying the pool are not. Connection
     /// in_use/open/size are polled gauges via the accessors below, not hooks.
     struct Observer {
         /// A fresh connection attempt failed (feeds a connect-failure counter).
@@ -82,12 +90,16 @@ public:
         /// acquiring thread indefinitely.
         int connect_timeout_s = 10;
         /// Server-side per-statement timeout (ms), injected as a startup GUC
-        /// (`-c statement_timeout=`) via the `options` keyword unless the
-        /// conninfo sets its own `options`. Bounds a wedged query — including
+        /// (`-c statement_timeout=`) via the `options` keyword, placed BEFORE any
+        /// `options` (or PGOPTIONS) text the operator set: the server keeps the
+        /// last value of a setting, so an operator who names `statement_timeout`
+        /// themselves wins, and other options leave this in place. Bounds a
+        /// wedged query, including
         /// the `PgTxn`-dtor ROLLBACK on a half-open connection. 0 disables
         /// (libpq default = no timeout). (#1368 UP-2/4)
         int statement_timeout_ms = 30000;
-        /// Server-side lock-acquisition timeout (ms), injected the same way.
+        /// Server-side lock-acquisition timeout (ms), injected the same way (the
+        /// operator's own `lock_timeout` in `options` wins).
         /// Bounds the migration-runner advisory-lock wait so a wedged
         /// lock-holder fails the boot closed instead of hanging forever — the
         /// runner inherits this from its pooled lease. 0 disables. (#1368 CH-10)
@@ -363,9 +375,26 @@ public:
     /// saturation alone — all leases out but no connect failures — does NOT
     /// arm the breaker, so this never false-trips under load, which a
     /// lease-consuming probe would (gov UP-2).
+    ///
+    /// Takes no lock: reads `connect_blocked_until_rep_` (one relaxed atomic load)
+    /// and the clock, never `mu_`, so a credential-less `/health` poll cannot
+    /// queue behind lease traffic. The result is the same value the
+    /// lock-protected read returned: the breaker is a pure function of the
+    /// stored deadline and `steady_clock::now()`, so expiry needs no write.
+    /// Relaxed is sufficient because the answer is advisory: a caller that was
+    /// itself refused by the breaker (or armed it) read/wrote the deadline
+    /// under `mu_`, which orders the earlier atomic store before this load;
+    /// any other caller can at worst observe a transition that is concurrently
+    /// in flight, exactly as it could when it took the lock a moment earlier.
     [[nodiscard]] bool connect_breaker_open() const;
 
 private:
+    // Test seam (same shape as RbacStoreTestAccess / EngineLivenessTestAccess):
+    // defined only in tests/unit/server/test_pg_pool.cpp, where it takes `mu_`
+    // so a test can prove connect_breaker_open() does not queue behind lease
+    // traffic. No production code names it.
+    friend struct PgPoolTestAccess;
+
     // Shared BEGIN/run/COMMIT-or-ROLLBACK body for with_txn / with_txn_for, so
     // the PQTRANS_INERROR commit-guard lives in exactly one place.
     bool run_in_txn(Lease lease, const std::function<bool(PGconn*)>& fn);
@@ -379,6 +408,9 @@ private:
     /// Arm the connect-failure breaker after a failed connect. Caller holds
     /// `mu_`; grows the suppression window exponentially with ±jitter.
     void arm_connect_backoff_locked();
+    /// The ONLY writer of the breaker deadline: stores `connect_blocked_until_`
+    /// and its unlocked mirror together. Caller holds `mu_`.
+    void set_connect_blocked_until_locked(std::chrono::steady_clock::time_point t);
 
     std::string conninfo_;
     std::size_t size_{16};
@@ -389,7 +421,9 @@ private:
     int tcp_user_timeout_ms_{10000};
     bool valid_{false};
     bool conninfo_has_timeout_{false};
-    bool conninfo_has_options_{false};
+    /// The `options` the connection string sets, else PGOPTIONS (empty = none). Only used to MERGE the
+    /// pool's timeouts into it; never logged (it can carry an operator's GUCs).
+    std::string conninfo_options_;
     bool conninfo_has_keepalives_{false};
     bool conninfo_has_tcp_user_timeout_{false};
     std::chrono::milliseconds saturated_fast_fail_{500};
@@ -405,16 +439,46 @@ private:
     bool shutdown_{false};
     std::string last_error_;
 
-    // Connect-failure circuit breaker (guarded by mu_). connect_blocked_until_
-    // is the steady-clock instant before which no new connect is attempted.
+    // Connect-failure circuit breaker (guarded by mu_, except the unlocked
+    // mirror below). connect_blocked_until_ is the steady-clock instant
+    // before which no new connect is attempted.
     std::chrono::milliseconds backoff_base_{200};
     std::chrono::milliseconds backoff_cap_{5000};
     std::size_t connect_failures_{0};
     std::chrono::steady_clock::time_point connect_blocked_until_{};
+    /// Unlocked mirror of `connect_blocked_until_` (its `time_since_epoch()`
+    /// count) for `connect_breaker_open()`. Written ONLY by
+    /// `set_connect_blocked_until_locked`, under `mu_`; read without it.
+    std::atomic<std::chrono::steady_clock::rep> connect_blocked_until_rep_{0};
     /// Backoff jitter only (not crypto). Seeded from random_device so a fleet
     /// of instances started together decorrelate their reconnect jitter — a
     /// fixed seed gives every instance the identical sequence (gov fjarvis L1).
     std::minstd_rand jitter_rng_{std::random_device{}()};
 };
+
+/// The `options` startup parameter for a connection that must carry the pool's timeouts: the two
+/// `-c` settings first (each only when its value is above 0), then `operator_options` unchanged,
+/// joined by single spaces with nothing trailing (a pooler refuses a trailing space). The server
+/// keeps the last value of a setting, so an operator who names a timeout themselves, in any
+/// spelling and also as 0, wins without any parsing of their text; the operator's text is last, so
+/// a value ending in a backslash swallows nothing. Empty when both timeouts are off (the caller
+/// then passes no `options` keyword at all and the DSN's own text and PGOPTIONS apply as they are).
+/// Shared by `PgPool` and the leader elector's own connection.
+[[nodiscard]] std::string merge_pool_timeout_options(int statement_timeout_ms, int lock_timeout_ms,
+                                                     const std::string& operator_options);
+
+/// Open ONE dedicated connection (not a pool lease) that carries the pool's two timeouts the same way
+/// the pool does: `merge_pool_timeout_options(statement_ms, lock_ms, operator_options_of(dsn))` as the
+/// `options` keyword on top of the DSN (`expand_dbname`), or a plain `PQconnectdb(dsn)` when the merge
+/// is empty. Returns the connection as libpq left it: the caller checks `PQstatus`. Used by the leader
+/// elector, whose connection must be bounded from its first protocol message.
+[[nodiscard]] PgConn connect_dedicated_with_timeouts(const std::string& dsn, int statement_timeout_ms,
+                                                     int lock_timeout_ms);
+
+/// The `options` the DSN sets, else PGOPTIONS, else empty (a DSN that does not parse falls back to
+/// PGOPTIONS like one without `options`). A DSN with `options=''` is read as having none, and
+/// `options` from a `service=` file entry are not read (the explicit keyword the connection then
+/// passes replaces them). Never log the result: it can carry an operator's settings.
+[[nodiscard]] std::string operator_options_of(const std::string& conninfo);
 
 } // namespace yuzu::server::pg

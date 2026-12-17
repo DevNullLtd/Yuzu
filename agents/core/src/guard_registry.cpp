@@ -49,11 +49,12 @@
 #include <windows.h>
 
 // Self-sufficient link (#1287): this TU calls advapi32 directly (RegOpenKeyExW,
-// RegNotifyChangeKeyValue, RegQueryValueExW, RegSetValueExW). Don't rely on a
+// RegNotifyChangeKeyValue, RegQueryValueExW). Don't rely on a
 // sibling TU's pragma to carry advapi32 across the whole yuzu_agent_core link line.
 #pragma comment(lib, "advapi32.lib")
 
 #include "guard_win_handle.hpp"
+#include "guardian_fix_actions.hpp" // write_registry_value, create_registry_key
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
 
 #include <algorithm>
@@ -140,52 +141,17 @@ std::string read_value(HKEY key, const std::string& value_name) {
     }
 }
 
-// Re-encode `expected` per value_type and write it to value_name — the inverse
-// of read_value(). Used only in enforce mode. Returns true on a successful
-// RegSetValueExW. The write is bounded to the rule's `expected`: a fixed-value
-// restore, never an arbitrary-write-of-arbitrary-data primitive — value name,
-// type, and content all come from the server-authored rule, not from any
-// runtime/endpoint input. NOTE on trust: the rule's `signature` is NOT yet
-// verified by the agent (deferred — contract G3), so the integrity gate on
-// "what gets written where" is Push RBAC + mTLS on the control-plane link, not
-// rule signing. Unsupported types are refused rather than written as garbage.
-// `key` may be null (target absent) — write_value returns false so the caller
-// reports remediation.failed rather than dereferencing a dead handle.
-bool write_value(HKEY key, const std::string& value_name, const std::string& value_type,
-                 const std::string& expected) {
-    if (!key)
-        return false;
-    std::wstring wname = to_wide(value_name);
-    const wchar_t* name = value_name.empty() ? nullptr : wname.c_str();
-    if (value_type == "REG_DWORD") {
-        DWORD v = 0;
-        auto [ptr, ec] = std::from_chars(expected.data(), expected.data() + expected.size(), v);
-        if (ec != std::errc{}) return false;
-        return RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v),
-                              sizeof(v)) == ERROR_SUCCESS;
-    }
-    if (value_type == "REG_QWORD") {
-        unsigned long long v = 0;
-        auto [ptr, ec] = std::from_chars(expected.data(), expected.data() + expected.size(), v);
-        if (ec != std::errc{}) return false;
-        return RegSetValueExW(key, name, 0, REG_QWORD, reinterpret_cast<const BYTE*>(&v),
-                              sizeof(v)) == ERROR_SUCCESS;
-    }
-    if (value_type == "REG_SZ" || value_type == "REG_EXPAND_SZ") {
-        std::wstring w = to_wide(expected);
-        const DWORD bytes = static_cast<DWORD>((w.size() + 1) * sizeof(wchar_t)); // include NUL
-        const DWORD t = (value_type == "REG_EXPAND_SZ") ? REG_EXPAND_SZ : REG_SZ;
-        return RegSetValueExW(key, name, 0, t, reinterpret_cast<const BYTE*>(w.c_str()), bytes) ==
-               ERROR_SUCCESS;
-    }
-    return false; // unsupported type — refuse rather than write garbage
-}
-
 // RAII owner for an HKEY obtained from RegOpenKeyExW. Closes on reset/destruction.
-// Only ever holds opened handles (never a predefined hive-root constant) — the
-// resolver below always goes through RegOpenKeyExW, even for the hive root (via a
-// null subkey) — so RegCloseKey is always the correct teardown. Leak/double-close
-// proof for the repeated open/close churn of the reconcile loop (Gate-3 ownership).
+// The resolver below always goes through RegOpenKeyExW, so this guard holds opened handles,
+// with ONE exception: in the hive-root-ancestor case (open_nearest_ancestor, an empty path)
+// RegOpenKeyExW(root, nullptr) returns the predefined root value itself, which this
+// RegKeyHandle then closes with RegCloseKey. Leak/double-close proof for the repeated
+// open/close churn of the reconcile loop (Gate-3 ownership).
+// Caveat: R2's rig measurement (docs/spark-legacy-delta-registry.md, Windows build 26100.2605,
+// HKCU root only) found that the open and the close of a predefined root pseudo-handle
+// completes every notify pending on it, including other watches' root registrations (for
+// example a Spark root-held watch). The effect on this guard is NOT measured (tracked as a
+// follow-up to #7877 R2).
 class RegKeyHandle {
 public:
     RegKeyHandle() = default;
@@ -322,11 +288,9 @@ void RegistryGuard::run() try {
     // an HKLM key under a non-privileged account) returns false — reported as
     // remediation.failed; NO self-elevation.
     auto create_target = [&]() -> bool {
-        std::wstring wkey = to_wide(cfg_.key);
         HKEY h = nullptr;
-        LONG rc = RegCreateKeyExW(root, wkey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
-                                  KEY_NOTIFY | KEY_READ | KEY_SET_VALUE, nullptr, &h, nullptr);
-        if (rc != ERROR_SUCCESS) return false;
+        if (!fix_actions::create_registry_key(root, cfg_.key, h))
+            return false;
         target.reset(h);
         return true;
     };
@@ -360,7 +324,7 @@ void RegistryGuard::run() try {
         // Enforce mode: write `expected` back through the live target handle before
         // reporting (so the self-write's notify re-reads expected==expected and emit
         // short-circuits — no remediation loop). When the key is ABSENT (target null)
-        // write_value() returns false → reported as remediation.failed. C1 does NOT
+        // write_registry_value() returns false → reported as remediation.failed. C1 does NOT
         // (re)create the key — that is C2.
         if (cfg_.enforce) {
             // C3: the resilience strategy decides whether to fix THIS drift and when
@@ -374,14 +338,19 @@ void RegistryGuard::run() try {
                 bool ok;
                 if (!target) {
                     // C2: the key itself is gone — recreate it (whole chain) THEN write
-                    // the value. write_value uses the freshly-opened handle create_target
+                    // the value. write_registry_value uses the freshly-opened handle create_target
                     // stores in `target`. If create is denied, ok stays false below.
                     d.remediation_action = "registry-create";
-                    ok = create_target() &&
-                         write_value(target.get(), cfg_.value_name, cfg_.value_type, cfg_.expected);
+                    // A value write_registry_value would refuse (malformed numeric `expected`)
+                    // must not create the key chain first and leave it empty.
+                    ok = registry_support::expected_is_writable(cfg_.value_type, cfg_.expected) &&
+                         create_target() &&
+                         fix_actions::write_registry_value(target.get(), cfg_.value_name,
+                                                           cfg_.value_type, cfg_.expected);
                 } else {
                     d.remediation_action = "registry-write";
-                    ok = write_value(target.get(), cfg_.value_name, cfg_.value_type, cfg_.expected);
+                    ok = fix_actions::write_registry_value(target.get(), cfg_.value_name,
+                                                           cfg_.value_type, cfg_.expected);
                 }
                 d.remediation_latency_us = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(

@@ -4,7 +4,7 @@ Reproduce with `python3 tests/prometheus/blind_band_sweep.py --emit` (needs Dock
 native `promtool` 3.x; the script pins the same image the CI gate uses). `--check`
 (the default) compares a fresh measurement against the committed
 `tests/prometheus/blind_band_manifest.json` and is what `.github/workflows/docs-lint.yml`'s
-`prometheus-rules` job runs on every PR as of #2854 rung B — this file is the METHOD, the
+`prometheus-rules-sweep` job runs on every PR (it has been in CI since #2854 rung B) — this file is the METHOD, the
 manifest is the RESULT and the gate. A change to `docs/prometheus/yuzu-alerts.yml` that
 widens or narrows coverage shows up as `--check` reddening; the fix is
 

@@ -16,11 +16,11 @@
 # ecosystem — new releases will open a PR with the new digest rather than
 # silently repointing the `:latest` tag at a new SHA. Refresh cadence also
 # documented in docs/security/scorecard-token.md.
-FROM ghcr.io/actions/actions-runner:latest@sha256:4ffadc0002b2581327e06101fc8c06cd189232baf79fe561fac9caeb76f5e807
+FROM ghcr.io/actions/actions-runner:latest@sha256:10b27a808cadac719f97ba54e0aad3f97de2809fae33a9d7c0e7173147952359
 
 USER root
 
-ARG VCPKG_COMMIT=4b77da7fed37817f124936239197833469f1b9a8
+ARG VCPKG_COMMIT=9eec002df1cd109f8f104cd966a763daf9751489
 
 # ── Build tools (mirrors Dockerfile.ci-linux) ─────────────────────────
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -1,6 +1,6 @@
 /**
  * test_licensing_parsers.cpp — pure-parser coverage for the license_scan
- * plugin (SLE roadmap §5 PR1 test matrix; ADR-0024 Decision 2).
+ * plugin (SLE roadmap §5 PR1 test matrix; ADR-3018 Decision 2).
  *
  * Everything here runs against fixture strings — no WMI, registry, rpm or
  * filesystem on the test host — because licensing_parsers.hpp and
@@ -10,7 +10,7 @@
  *   - the channel / SPDX / DEP-5 / Office-release classifiers
  *     (unknown-preserving, closed-vocabulary discipline, §3.2),
  *   - the FlexLM INCREMENT parser (dates, permanent, uncounted, malformed),
- *   - key_hint derivation NEVER echoing raw key material (ADR-0024 D2),
+ *   - key_hint derivation NEVER echoing raw key material (ADR-3018 D2),
  *   - grace countdown → ABSOLUTE midnight-epoch conversion (blob stability, D3),
  *   - the expires_at wire encoding (UTC-midnight epoch decimal, §3.1 pins),
  *   - the §3.3 layer-1 record sanitiser (byte set + 1024 B clamp),
@@ -285,14 +285,6 @@ TEST_CASE("WMI CIM_DATETIME parses to a midnight-epoch expiry", "[licensing][par
     }
 }
 
-TEST_CASE("openssl -enddate output parses in both date formats", "[licensing][parsers]") {
-    CHECK(parse_openssl_enddate("notAfter=2027-03-04 12:00:00Z") == "1804118400");    // 2027-03-04
-    CHECK(parse_openssl_enddate("notAfter=Mar  4 12:00:00 2027 GMT") == "1804118400"); // 2027-03-04
-    CHECK(parse_openssl_enddate("notBefore=2020-01-01 00:00:00Z").empty());
-    CHECK(parse_openssl_enddate("garbage").empty());
-    CHECK(parse_openssl_enddate("notAfter=banana").empty());
-}
-
 // ── Office ClickToRun release-id classifier ────────────────────────────────
 
 TEST_CASE("Office C2R release ids classify by SKU family", "[licensing][parsers]") {
@@ -466,23 +458,23 @@ TEST_CASE("entitlement_certs_outcome: a budget-exhausted scan is never clean",
     // Whatever was parsed before the deadline is kept as real data (the
     // `rows` count), but the outcome must never read as a completed scan --
     // certs were left unexamined.
-    auto o = entitlement_certs_outcome(/*budget_exhausted=*/true, /*emitted=*/3,
-                                       /*any_parse_failure=*/false);
+    auto o = entitlement_certs_outcome(/*permission_denied=*/false, /*budget_exhausted=*/true,
+                                       /*emitted=*/3, /*any_parse_failure=*/false);
     CHECK_FALSE(o.ok);
     CHECK(o.rows == 3);
     CHECK(o.error == "cert_scan_budget_exhausted");
 
     // Budget exhaustion wins even alongside a parse failure -- one reason is
     // reported, not both, and it's the one that stopped the scan.
-    auto o2 = entitlement_certs_outcome(true, 1, true);
+    auto o2 = entitlement_certs_outcome(false, true, 1, true);
     CHECK_FALSE(o2.ok);
     CHECK(o2.error == "cert_scan_budget_exhausted");
 }
 
 TEST_CASE("entitlement_certs_outcome: every cert failing is total failure, not partial",
           "[licensing][entitlement_certs]") {
-    auto o = entitlement_certs_outcome(/*budget_exhausted=*/false, /*emitted=*/0,
-                                       /*any_parse_failure=*/true);
+    auto o = entitlement_certs_outcome(/*permission_denied=*/false, /*budget_exhausted=*/false,
+                                       /*emitted=*/0, /*any_parse_failure=*/true);
     CHECK_FALSE(o.ok);
     CHECK(o.rows == 0);
     CHECK(o.error == "cert_parse_failed");
@@ -494,8 +486,8 @@ TEST_CASE("entitlement_certs_outcome: a mix of parsed and unreadable certs is ne
     // parsed AND at least one failed used to report a clean success, so the
     // corrupt/lapsed cert vanished from this authoritative compliance
     // surface with no trace.
-    auto o = entitlement_certs_outcome(/*budget_exhausted=*/false, /*emitted=*/2,
-                                       /*any_parse_failure=*/true);
+    auto o = entitlement_certs_outcome(/*permission_denied=*/false, /*budget_exhausted=*/false,
+                                       /*emitted=*/2, /*any_parse_failure=*/true);
     CHECK_FALSE(o.ok);
     CHECK(o.rows == 2);
     CHECK(o.error == "cert_parse_partial");
@@ -506,15 +498,180 @@ TEST_CASE("entitlement_certs_outcome: a mix of parsed and unreadable certs is ne
 
 TEST_CASE("entitlement_certs_outcome: every cert parsing cleanly is a genuine success",
           "[licensing][entitlement_certs]") {
-    auto o = entitlement_certs_outcome(/*budget_exhausted=*/false, /*emitted=*/5,
-                                       /*any_parse_failure=*/false);
+    auto o = entitlement_certs_outcome(/*permission_denied=*/false, /*budget_exhausted=*/false,
+                                       /*emitted=*/5, /*any_parse_failure=*/false);
     CHECK(o.ok);
     CHECK(o.rows == 5);
     CHECK(o.error.empty());
 
     // Zero certs found (no failure, nothing to fail) is also clean --
-    // structurally a successful probe of an empty surface (ADR-0024 D3).
-    auto o2 = entitlement_certs_outcome(false, 0, false);
+    // structurally a successful probe of an empty surface (ADR-3018 D3).
+    auto o2 = entitlement_certs_outcome(false, false, 0, false);
     CHECK(o2.ok);
     CHECK(o2.rows == 0);
+}
+
+TEST_CASE("entitlement_certs_outcome: a refusal is cert_permission_denied and keeps the parsed rows",
+          "[licensing][entitlement_certs]") {
+    // The agent could not list the directory or read a cert: "could not
+    // check" is never an empty or clean surface. Records already parsed stay.
+    auto o = entitlement_certs_outcome(/*permission_denied=*/true, /*budget_exhausted=*/false,
+                                       /*emitted=*/2, /*any_parse_failure=*/false);
+    CHECK_FALSE(o.ok);
+    CHECK(o.rows == 2);
+    CHECK(o.error == "cert_permission_denied");
+
+    // A refusal with nothing parsed (the denied-directory case) is still a failure, not ok|0.
+    auto none = entitlement_certs_outcome(true, false, 0, false);
+    CHECK_FALSE(none.ok);
+    CHECK(none.rows == 0);
+    CHECK(none.error == "cert_permission_denied");
+}
+
+TEST_CASE("entitlement_certs_outcome: permission_denied outranks every other degradation",
+          "[licensing][entitlement_certs]") {
+    // Precedence: permission_denied > budget_exhausted > parse_failed > parse_partial.
+    CHECK(entitlement_certs_outcome(true, true, 1, true).error == "cert_permission_denied");
+    CHECK(entitlement_certs_outcome(true, true, 0, false).error == "cert_permission_denied");
+    CHECK(entitlement_certs_outcome(true, false, 0, true).error == "cert_permission_denied");
+    CHECK(entitlement_certs_outcome(true, false, 3, true).error == "cert_permission_denied");
+    // ...and each lower rung still holds without it.
+    CHECK(entitlement_certs_outcome(false, true, 0, true).error == "cert_scan_budget_exhausted");
+    CHECK(entitlement_certs_outcome(false, false, 0, true).error == "cert_parse_failed");
+    CHECK(entitlement_certs_outcome(false, false, 1, true).error == "cert_parse_partial");
+}
+
+TEST_CASE("has_permission_denied_outcome: true only for a failed outcome carrying exactly "
+          "cert_permission_denied",
+          "[licensing][entitlement_certs]") {
+    CHECK_FALSE(has_permission_denied_outcome({}));
+
+    const ProbeOutcome refused = entitlement_certs_outcome(true, false, 0, false);
+    const ProbeOutcome parse_failed = entitlement_certs_outcome(false, false, 0, true);
+    const ProbeOutcome budget = entitlement_certs_outcome(false, true, 1, false);
+    const ProbeOutcome clean = entitlement_certs_outcome(false, false, 2, false);
+
+    CHECK(has_permission_denied_outcome({refused}));
+    CHECK(has_permission_denied_outcome({clean, refused}));
+    CHECK_FALSE(has_permission_denied_outcome({parse_failed}));
+    CHECK_FALSE(has_permission_denied_outcome({budget}));
+    CHECK_FALSE(has_permission_denied_outcome({clean}));
+    CHECK_FALSE(has_permission_denied_outcome({parse_failed, budget, clean}));
+
+    // An OK outcome that merely mentions the token is not a refusal.
+    ProbeOutcome ok_with_text{"entitlement_certs", true, 0, "cert_permission_denied"};
+    CHECK_FALSE(has_permission_denied_outcome({ok_with_text}));
+    // A different failed token is not a refusal either, even for another surface.
+    CHECK_FALSE(has_permission_denied_outcome({ProbeOutcome{"pkg_metadata", false, 0, "rpm_query_failed"}}));
+}
+
+// ── surface_result_status (pure typed-status seam; license_scan_plugin.cpp's
+//    propagate_surface_status hands its result to ctx.set_result_status for BOTH actions) ──
+
+TEST_CASE("surface_result_status: a run with no failed surface reports nothing",
+          "[licensing][result_status]") {
+    CHECK_FALSE(surface_result_status({}).has_value());
+    CHECK_FALSE(surface_result_status({ProbeOutcome{"pkg_metadata", true, 4, {}},
+                                       entitlement_certs_outcome(false, false, 2, false),
+                                       ProbeOutcome{"flexlm_lic", true, 0, {}}})
+                    .has_value());
+}
+
+TEST_CASE("surface_result_status: a failed surface that is not a refusal is CONSTRAINED / PARTIAL",
+          "[licensing][result_status]") {
+    const std::vector<std::vector<ProbeOutcome>> runs = {
+        {ProbeOutcome{"pkg_metadata", false, 0, "rpm_query_failed"}},
+        {entitlement_certs_outcome(false, false, 0, true)},  // cert_parse_failed
+        {entitlement_certs_outcome(false, false, 1, true)},  // cert_parse_partial
+        {entitlement_certs_outcome(false, true, 2, false)},  // cert_scan_budget_exhausted
+        // a failure on one surface beside a clean entitlement surface
+        {ProbeOutcome{"pkg_metadata", false, 0, "output_truncated"},
+         entitlement_certs_outcome(false, false, 3, false)},
+    };
+    for (const auto& outcomes : runs) {
+        const auto st = surface_result_status(outcomes);
+        REQUIRE(st.has_value());
+        CHECK(st->status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(st->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(st->provenance == "license_scan:surface_error");
+    }
+}
+
+TEST_CASE("surface_result_status: a refusal is PERMISSION_DENIED / PARTIAL and outranks every other failure",
+          "[licensing][result_status]") {
+    const ProbeOutcome refused = entitlement_certs_outcome(true, false, 0, false);
+    const ProbeOutcome refused_with_rows = entitlement_certs_outcome(true, true, 2, true);
+    const ProbeOutcome other_failure{"pkg_metadata", false, 0, "dpkg_query_failed"};
+    const ProbeOutcome clean{"flexlm_lic", true, 1, {}};
+
+    const std::vector<std::vector<ProbeOutcome>> runs = {
+        {refused},
+        {refused_with_rows},
+        {other_failure, refused},   // precedence does not depend on order
+        {refused, other_failure},
+        {clean, refused, clean},
+    };
+    for (const auto& outcomes : runs) {
+        const auto st = surface_result_status(outcomes);
+        REQUIRE(st.has_value());
+        CHECK(st->status == YUZU_RESULT_STATUS_PERMISSION_DENIED);
+        CHECK(st->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(st->provenance == "license_scan:permission_denied");
+    }
+}
+
+// ── per_user_hives_outcome (pure decision seam, related issue #5291) ───────
+
+TEST_CASE("per_user_hives_outcome: precedence is privilege_missing > hive_file_refused > "
+          "hive_unload_failed > profile_list_truncated > ok, rows carried on every branch",
+          "[licensing][per_user_hives]") {
+    // Every flag set at once: privilege_missing wins.
+    auto pm = per_user_hives_outcome(/*privilege_missing=*/true, /*file_refused=*/true,
+                                     /*unload_failed=*/true, /*truncated=*/true, /*rows=*/3);
+    CHECK_FALSE(pm.ok);
+    CHECK(pm.surface == "per_user_hives");
+    CHECK(pm.rows == 3);
+    CHECK(pm.error == "privilege_missing");
+
+    auto fr = per_user_hives_outcome(false, true, true, true, 4);
+    CHECK_FALSE(fr.ok);
+    CHECK(fr.rows == 4);
+    CHECK(fr.error == "hive_file_refused");
+
+    auto uf = per_user_hives_outcome(false, false, true, true, 5);
+    CHECK_FALSE(uf.ok);
+    CHECK(uf.rows == 5);
+    CHECK(uf.error == "hive_unload_failed");
+
+    auto tr = per_user_hives_outcome(false, false, false, true, 6);
+    CHECK_FALSE(tr.ok);
+    CHECK(tr.rows == 6);
+    CHECK(tr.error == "profile_list_truncated");
+
+    auto ok = per_user_hives_outcome(false, false, false, false, 7);
+    CHECK(ok.ok);
+    CHECK(ok.rows == 7);
+    CHECK(ok.error.empty());
+}
+
+TEST_CASE("render_probe_status_line of a refused per_user_hives surface",
+          "[licensing][per_user_hives]") {
+    CHECK(render_probe_status_line({"per_user_hives", false, 2, "hive_file_refused"}) ==
+          "probe_status|per_user_hives|error|hive_file_refused");
+}
+
+TEST_CASE("is_valid_dpkg_package_name accepts what dpkg accepts",
+          "[licensing][dpkg_name]") {
+    for (const char* n : {"bash", "libstdc++6", "g++-13", "python3.12", "a", "0ad", "Foo",
+                          "foo_bar"})
+        CHECK(is_valid_dpkg_package_name(n));
+}
+
+TEST_CASE("is_valid_dpkg_package_name rejects path-shaped and malformed names",
+          "[licensing][dpkg_name]") {
+    for (const char* n : {"", ".", "..", "../x", "a/b", "a\\b", "/etc", ".x", "-x", "+x",
+                          "a b", "a\tb", "a\nb"})
+        CHECK_FALSE(is_valid_dpkg_package_name(n));
+    CHECK_FALSE(is_valid_dpkg_package_name(std::string_view("a\0b", 3)));
+    CHECK_FALSE(is_valid_dpkg_package_name(std::string_view("\0", 1)));
 }

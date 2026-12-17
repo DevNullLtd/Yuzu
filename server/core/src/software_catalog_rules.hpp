@@ -2,7 +2,10 @@
 
 /// @file software_catalog_rules.hpp
 /// Pure decision core for the Software catalogue rollup (M.9 PR-1): the grain mask,
-/// the OS-family table, the catalogue's own TRANSITIVE version order, the
+/// the OS-family table (and the OpenAPI/MCP ecosystem renderers `ecosystem_json_enum_items()` /
+/// `ecosystem_pipe_list()` generated from it, plus `expand_ecosystem_tokens()`, used by the MCP
+/// tool catalogue; rest_api_v1.cpp keeps its own copy until a REST-only follow-up), the
+/// catalogue's own TRANSITIVE version order, the
 /// streaming fleet-newest fold, search hygiene and the refresh/search bounds. No libpq,
 /// no clock, no I/O — the store (`software_inventory_store.cpp`) owns every statement and
 /// feeds this header plain values, so the unit suite never touches a database for any of it.
@@ -43,9 +46,12 @@ struct EcosystemFamily {
     std::string_view family; ///< windows | macos | linux; any other ecosystem is "other"
 };
 
-inline constexpr std::array<EcosystemFamily, 9> kEcosystemFamilies{{
+/// Row order is the published order of the OpenAPI and MCP ecosystem enums; a mid-table insert
+/// shifts positions, so say so in the changelog.
+inline constexpr std::array<EcosystemFamily, 20> kEcosystemFamilies{{
     {"windows", "windows"},
     {"optional_feature", "windows"},
+    {"msi", "windows"},
     {"macos", "macos"},
     {"macos_pkgutil", "macos"},
     {"brew", "macos"},
@@ -53,7 +59,130 @@ inline constexpr std::array<EcosystemFamily, 9> kEcosystemFamilies{{
     {"deb", "linux"},
     {"apk", "linux"},
     {"pacman", "linux"},
+    {"snap", "linux"},
+    {"flatpak", "linux"},
+    {"python", "other"},
+    {"ibm_mq", "other"},  // middleware (SAM.2): no OS family -- the product runs on several
+    {"dotnet", "other"},
+    {"jvm", "other"},
+    {"chocolatey", "windows"}, // pkg_inventory Windows legs
+    {"winget", "windows"},
+    {"appx", "windows"},
+    {"kernel_module", "linux"}, // hardware.drivers_inventory (Linux loaded kernel modules)
 }};
+
+/// The table is non-empty, every ecosystem is `[a-z_]+` and every family `[a-z]+` (so none is
+/// empty), and no ecosystem repeats. A row commented out of the initializer while the declared
+/// size is kept leaves a value-initialised (empty) row, which every consumer of the table would
+/// otherwise carry silently. The charset is what the renderers below splice unescaped into SQL
+/// literals, JSON strings and a `|` list; tests/test_software_vocabulary_consistency.py's table
+/// parser (`{"([a-z_]+)", "[a-z]+"}`) is the other side of the same contract: widen both together.
+// ponytail: the duplicate scan is O(n^2) in constexpr steps. MSVC's default /constexpr:steps is
+// 100000 and its step accounting is unmeasured here; re-measure on the Windows leg past ~50 rows,
+// or drop the scan (the vocabulary test already rejects duplicates).
+[[nodiscard]] consteval bool ecosystem_table_well_formed() {
+    constexpr auto name_ok = [](std::string_view s, bool underscore) {
+        if (s.empty())
+            return false;
+        for (const char c : s) {
+            if ((c < 'a' || c > 'z') && !(underscore && c == '_'))
+                return false;
+        }
+        return true;
+    };
+    if (kEcosystemFamilies.empty())
+        return false;
+    for (std::size_t i = 0; i < kEcosystemFamilies.size(); ++i) {
+        if (!name_ok(kEcosystemFamilies[i].ecosystem, true) ||
+            !name_ok(kEcosystemFamilies[i].family, false))
+            return false;
+        for (std::size_t j = i + 1; j < kEcosystemFamilies.size(); ++j) {
+            if (kEcosystemFamilies[i].ecosystem == kEcosystemFamilies[j].ecosystem)
+                return false;
+        }
+    }
+    return true;
+}
+static_assert(ecosystem_table_well_formed(),
+              "kEcosystemFamilies: an empty table, an empty or duplicate row (a commented-out "
+              "entry with the declared size kept?), or a name outside the charset the renderers "
+              "assume (ecosystem [a-z_], family [a-z])");
+
+// ── UI vocabulary: Software-page kind chips and Found-by chips ──────────────
+
+struct VocabEntry {
+    std::string_view value;   ///< the filter token (`kind`, or a collector `plugin.action` source)
+    std::string_view title;   ///< chip label
+    std::string_view tooltip; ///< chip title attribute
+};
+
+/// Row order is the order the Kind chips render. A new kind is one row here.
+inline constexpr std::array<VocabEntry, 5> kSoftwareKinds{{
+    {"app", "app",
+     "applications (Windows and macOS apps, Homebrew casks, store apps, runtimes and middleware)"},
+    {"pkg", "pkg",
+     "packages: macOS pkgutil receipts, Homebrew formulae, snap and flatpak runtimes, MSI products"},
+    {"package", "package", "OS packages (rpm, deb, apk, pacman)"},
+    {"feat", "feat", "Windows optional features"},
+    {"driver", "driver", "device drivers (Windows PnP signed drivers, Linux loaded kernel modules)"},
+}};
+
+/// One row per collector source, in the collector's kInventoryActions order
+/// (agents/core/src/sync_source_installed_software.cpp); the vocabulary test compares the ordered
+/// lists. A new source is one row here.
+inline constexpr std::array<VocabEntry, 11> kSoftwareSources{{
+    {"installed_apps.list_inventory", "installed_apps.list_inventory",
+     "Windows Uninstall registry, Linux dpkg/rpm/pacman/apk, macOS applications and installer "
+     "receipts"},
+    {"pkg_inventory.managers", "pkg_inventory.managers",
+     "Manager presence rows (Homebrew on macOS; Chocolatey and winget on Windows)"},
+    {"pkg_inventory.packages", "pkg_inventory.packages",
+     "Homebrew formulae and casks (macOS); Chocolatey packages (Windows)"},
+    {"pkg_inventory.store_packages", "pkg_inventory.store_packages",
+     "Active snaps and flatpaks (Linux); Appx and MSIX packages (Windows)"},
+    {"windows_optional_features.list", "windows_optional_features.list",
+     "Windows optional features (state in the version column)"},
+    {"msi_packages.list_inventory", "msi_packages.list_inventory",
+     "Machine-context Windows Installer (MSI) products"},
+    {"runtimes.python", "runtimes.python",
+     "Python interpreters at the standard machine-wide locations (Windows, macOS, Linux)"},
+    {"middleware.ibm_mq", "middleware.ibm_mq",
+     "Registered IBM MQ installations, from installer metadata (Linux, Windows)"},
+    {"runtimes.dotnet", "runtimes.dotnet",
+     ".NET runtimes, SDKs and Framework at the standard machine-wide locations (Windows, macOS, "
+     "Linux)"},
+    {"runtimes.jvm", "runtimes.jvm",
+     "Java runtimes and development kits at the standard machine-wide locations (Windows, macOS, "
+     "Linux)"},
+    {"hardware.drivers_inventory", "hardware.drivers_inventory",
+     "Windows PnP signed drivers (WMI); Linux loaded kernel modules"},
+}};
+
+/// Non-empty, every value `[a-z_.]+` (the chips splice it into attributes and URLs), non-empty
+/// title and tooltip, no repeated value. A row commented out with the declared size kept leaves an
+/// empty row, which this rejects.
+template <std::size_t N>
+[[nodiscard]] consteval bool vocab_table_well_formed(const std::array<VocabEntry, N>& t) {
+    if (N == 0)
+        return false;
+    for (std::size_t i = 0; i < N; ++i) {
+        if (t[i].value.empty() || t[i].title.empty() || t[i].tooltip.empty())
+            return false;
+        for (const char c : t[i].value) {
+            if ((c < 'a' || c > 'z') && c != '_' && c != '.')
+                return false;
+        }
+        for (std::size_t j = i + 1; j < N; ++j) {
+            if (t[i].value == t[j].value)
+                return false;
+        }
+    }
+    return true;
+}
+static_assert(vocab_table_well_formed(kSoftwareKinds),
+              "kSoftwareKinds: empty table, empty/duplicate row, or value outside [a-z_.]");
+static_assert(vocab_table_well_formed(kSoftwareSources),
+              "kSoftwareSources: empty table, empty/duplicate row, or value outside [a-z_.]");
 
 /// SQL `CASE` over the `ecosystem` column generated from kEcosystemFamilies, so the SQL has
 /// one source of truth. Every literal comes from the constexpr table (never input).
@@ -68,6 +197,73 @@ inline constexpr std::array<EcosystemFamily, 9> kEcosystemFamilies{{
     }
     sql += " ELSE 'other' END";
     return sql;
+}
+
+/// JSON array items (no brackets, table order) for the OpenAPI and MCP `ecosystem` enums. Every
+/// literal comes from the constexpr table (never input).
+[[nodiscard]] inline std::string ecosystem_json_enum_items() {
+    std::string out;
+    for (const auto& e : kEcosystemFamilies) {
+        if (!out.empty())
+            out += ", ";
+        out += '"';
+        out += e.ecosystem;
+        out += '"';
+    }
+    return out;
+}
+
+/// `a|b|c` list (table order) for the OpenAPI /inventory/software and MCP query_installed_software
+/// descriptions.
+[[nodiscard]] inline std::string ecosystem_pipe_list() {
+    std::string out;
+    for (const auto& e : kEcosystemFamilies) {
+        if (!out.empty())
+            out += '|';
+        out += e.ecosystem;
+    }
+    return out;
+}
+
+/// Expands the ecosystem placeholders in a template with values generated from
+/// kEcosystemFamilies: `"@@ECOSYSTEM_ENUM@@"` (quotes included) -> the quoted table items,
+/// `"@@ECOSYSTEM_ENUM_OR_EMPTY@@"` -> `"", ` + the items, `@@ECOSYSTEM_LIST@@` (bare) -> the
+/// pipe list. The quotes belong to the two ENUM tokens, so an unquoted enum token is left intact.
+/// A missing or malformed token is not an error here; the consumer guards its template
+/// (build_catalogue()'s boot refusal in mcp_server.cpp).
+/// One allocation, sized to the largest the string reaches (the final size, the template's when
+/// every substitution shrinks it, or a mid-way peak when substitutions mix growing and
+/// shrinking): reserve() runs on an empty string (no capacity doubling),
+/// so the append and the in-place replaces below never reallocate for any well-formed table.
+[[nodiscard]] inline std::string expand_ecosystem_tokens(std::string_view tmpl) {
+    const std::string items = ecosystem_json_enum_items();
+    const std::pair<std::string_view, std::string> subs[] = {
+        {"\"@@ECOSYSTEM_ENUM@@\"", items},
+        {"\"@@ECOSYSTEM_ENUM_OR_EMPTY@@\"", "\"\", " + items},
+        {"@@ECOSYSTEM_LIST@@", ecosystem_pipe_list()},
+    };
+    // Same token order and counts as the replace loop below, so `peak` is the largest size the
+    // in-place replaces reach (a table whose substitutions mix growing and shrinking ones peaks
+    // mid-way).
+    std::size_t size = tmpl.size();
+    std::size_t peak = size;
+    for (const auto& [tok, val] : subs) {
+        for (std::size_t pos = tmpl.find(tok); pos != std::string_view::npos;
+             pos = tmpl.find(tok, pos + tok.size())) {
+            size = size - tok.size() + val.size();
+            peak = std::max(peak, size);
+        }
+    }
+    std::string out;
+    out.reserve(peak);
+    out.append(tmpl);
+    for (const auto& [tok, val] : subs) {
+        for (std::size_t pos = 0; (pos = out.find(tok, pos)) != std::string::npos;
+             pos += val.size()) {
+            out.replace(pos, tok.size(), val);
+        }
+    }
+    return out;
 }
 
 // ── Version order ────────────────────────────────────────────────────────────

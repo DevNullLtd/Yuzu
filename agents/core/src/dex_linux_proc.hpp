@@ -15,6 +15,8 @@
  * Everything here is a PURE text parse (no syscalls, no platform guards) so the
  * fiddly /proc field handling is unit-tested on every host against captured
  * fixtures, exactly like extract_named_data and the dex_perf_breach derivations.
+ * ONE exception: read_proc_file(), the small-file reader the agent-core callers
+ * share, which is the header's only impure helper.
  * Parsers NEVER throw (std::from_chars, not stoull): a malformed /proc line must
  * not unwind out of the poll thread (the dex_observer parse_int_field rule).
  *
@@ -64,6 +66,17 @@ YUZU_EXPORT std::optional<double> cpu_busy_pct(const CpuJiffies& prev, const Cpu
 /// raw ratio above the limit).
 YUZU_EXPORT std::optional<double> parse_commit_pct(std::string_view proc_meminfo);
 
+/// PURE: memory in use as a percentage, from /proc/meminfo
+/// (100 * (MemTotal - MemAvailable) / MemTotal). nullopt when MemTotal is missing
+/// or zero, or MemAvailable is missing. Clamped to [0,100], so a MemAvailable above
+/// MemTotal reads 0.
+YUZU_EXPORT std::optional<double> parse_mem_used_pct(std::string_view proc_meminfo);
+
+/// IMPURE, agent core only (not exported): read a small /proc or sysfs pseudo-file
+/// whole, in one shot. nullopt when it cannot be opened, or the read is empty or
+/// errors.
+[[nodiscard]] std::optional<std::string> read_proc_file(const char* path);
+
 /// One local filesystem worth a storage.low check, from /proc/mounts.
 struct MountPoint {
     std::string device; ///< backing source (the dedup key)
@@ -91,7 +104,7 @@ YUZU_EXPORT std::vector<MountPoint> parse_storage_mounts(std::string_view proc_m
 
 /// PURE: a stable, NON-PII storage.low subject derived from the backing DEVICE,
 /// never the mount path. A mount path is *where users put files* and routinely
-/// carries usernames / tenant / project names (`/home/alice/...`,
+/// carries usernames / tenant / project names (`/home/jsmith/...`,
 /// `/srv/acme-data`) — exactly the content the DEX edge-privacy contract forbids
 /// leaving the device (`docs/dex-signal-catalog.md`). The backing-device
 /// identifier is infrastructure config (the same class as the hostname), so it is

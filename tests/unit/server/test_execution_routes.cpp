@@ -36,12 +36,16 @@
 #include "test_route_sink.hpp"
 
 #include "execution_tracker.hpp"
+#include "pg/pg_exec.hpp"
+#include "pg/pg_pool.hpp"
 #include "test_execution_tracker_pg_helper.hpp"
 
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
+
+#include <libpq-fe.h>
 
 #include <filesystem>
 #include <fstream>
@@ -332,7 +336,9 @@ TEST_CASE("execution_routes: unconfined LIST/detail/summary/agents/children roun
     REQUIRE(list);
     CHECK(list->status == 200);
     bool found = false;
-    for (const auto& e : body(list->body)["executions"])
+    // Named local, not a range-for over a temporary's operator[]: it dangles before P2718R0 (#5924).
+    auto listed = body(list->body);
+    for (const auto& e : listed["executions"])
         found = found || (e["id"] == *id);
     CHECK(found);
 
@@ -572,15 +578,17 @@ TEST_CASE("execution_routes: cancel success audits + emits; an unconfined caller
     CHECK(h.emits[0].event_type == "execution.completed");
     CHECK(h.emits[0].attrs["status"] == "cancelled");
 
-    // Cancelling an already-terminal execution -- mark_cancelled returns
-    // false (PR #3842's RETURNING id + terminal-status guard) -> audited
-    // "failure", 503.
+    // Cancelling an already-terminal execution is a state-guard refusal, not a store
+    // failure: 409, audited "denied", no second execution.completed event.
     auto recancel = h.sink.Post("/api/executions/" + *id + "/cancel", "{}");
     REQUIRE(recancel);
-    CHECK(recancel->status == 503);
+    CHECK(recancel->status == 409);
+    CHECK(recancel->body.find("execution already finished") != std::string::npos);
     REQUIRE(h.audits.size() == 2);
     CHECK(h.audits[1].action == "execution.cancel");
-    CHECK(h.audits[1].result == "failure");
+    CHECK(h.audits[1].result == "denied");
+    CHECK(h.audits[1].detail.find("already finished") != std::string::npos);
+    CHECK(h.emits.size() == 1);
 
     // A genuinely unknown id, unconfined -- the defense-in-depth
     // `if (!exec_opt)` 404 fires and is NOT audited.
@@ -588,6 +596,43 @@ TEST_CASE("execution_routes: cancel success audits + emits; an unconfined caller
     REQUIRE(unknown);
     CHECK(unknown->status == 404);
     CHECK(h.audits.size() == 2); // unchanged
+}
+
+// #3845: a genuine store failure on the cancel write is the ONE case that answers 503. Break the
+// outbox append (the cancel and its event commit in one transaction) so `mark_cancelled_checked`
+// returns kFailed on a row the route has already read and admitted.
+TEST_CASE("execution_routes: #3845 cancel answers 503 + audited 'failure' only on a real store "
+          "failure, and the row is left running",
+          "[pg][server][routes][execution_routes]") {
+    yuzu::test::ExecutionTrackerPg tracker;
+    Harness h;
+    h.execution_tracker = tracker.get();
+    h.fleet_scope = std::nullopt;
+    h.wire();
+
+    auto id = tracker->create_execution(make_execution("def-degrade", "bob"));
+    REQUIRE(id.has_value());
+
+    {
+        auto lease = tracker.pool().acquire();
+        REQUIRE(lease);
+        auto res = pg::exec_params(lease.get(), "DROP TABLE execution_tracker.event_outbox",
+                                   std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    }
+
+    auto r = h.sink.Post("/api/executions/" + *id + "/cancel", "{}");
+    REQUIRE(r);
+    CHECK(r->status == 503);
+    CHECK(r->body.find("execution store degraded") != std::string::npos);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "execution.cancel");
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.emits.empty());
+
+    auto exec = tracker->get_execution(*id);
+    REQUIRE(exec.has_value());
+    CHECK(exec->status == "running");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -607,4 +652,26 @@ TEST_CASE("execution_routes: wiring -- server.cpp still calls register_execution
     REQUIRE(in.is_open());
     std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     CHECK(src.find("register_execution_routes(") != std::string::npos);
+}
+
+// ── #4644: the legacy list reads `limit` strictly ────────────────────
+
+TEST_CASE("execution_routes: GET /api/executions rejects a trailing-garbage or overflowing "
+          "limit with 400 instead of reading its numeric prefix (#4644)",
+          "[pg][server][routes][execution_routes]") {
+    yuzu::test::ExecutionTrackerPg tracker;
+    Harness h;
+    h.execution_tracker = tracker.get();
+    h.wire();
+
+    for (const char* bad : {"limit=100abc", "limit=1e3", "limit=0x10", "limit=", "limit=4294967296"}) {
+        INFO(bad);
+        auto res = h.sink.Get(std::string("/api/executions?") + bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(body(res->body)["error"]["message"] == "invalid numeric query parameter");
+    }
+    auto ok = h.sink.Get("/api/executions?limit=10");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
 }

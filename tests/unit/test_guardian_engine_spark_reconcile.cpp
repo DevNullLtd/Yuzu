@@ -11,6 +11,8 @@
 
 #include "guaranteed_state.pb.h"
 #include "guardian_arm_ack.hpp" // kWedgeSuppressMaxDecisions (#5459: the held-generation valve test)
+#include "guardian_emit_seq.hpp" // GuardianEmitSeqSource (UP-14: one sequence across both emit paths)
+#include "guardian_legacy_sink_executor.hpp" // LegacySendOutcome (the legacy EventSink's return type)
 #include "guardian_baseline_heartbeat.hpp" // emit_guardian_baseline_persist_heartbeat_tags (#4045)
 #include "guardian_baseline_persister.hpp" // GuardianBaselinePersister (#4045)
 #include "guardian_arm_heartbeat.hpp" // GuardianArmStats complete type (rung 9c PR-3)
@@ -18,6 +20,7 @@
 #include "guardian_convergence_scheduler.hpp" // ConvergenceScheduler (started_for_test, #2238)
 #include "guardian_journal_format.hpp" // kJournalNamespace, parse_journal_batch (item 7 PR-Ag)
 #include "guardian_health_heartbeat.hpp" // #5403: the pending-Disarm age / deadline-count emitters
+#include "guardian_detached_worker_role.hpp" // on_guardian_detached_worker_thread (#5766 E1: the send executor's role marker)
 #include "guardian_joined_thread_role.hpp" // GuardianJoinedThreadRole (death test below)
 #include "guardian_io_executor.hpp" // GuardianIoExecutor::submit() (rung 9c R5.1 death test)
 #include "guardian_journal_heartbeat.hpp" // emit_guardian_journal_heartbeat_tags (aggregate inertness)
@@ -25,14 +28,18 @@
 #include "guardian_outbox.hpp" // OutboxEntry, SendResult - full definitions for the test's send_fn
 #include "guardian_outbox_drain_worker.hpp" // GuardianOutboxDrainWorker (started_for_test, #2238)
 #include "guardian_spark_runtime.hpp" // GuardianSparkRuntime::set_detach_fault_for_test (rung 9c PR-2 Unit 6 test (b))
+#include "guardian_spark_send.hpp" // guardian_outbox_entry_to_event (UP-14 parity with the legacy wire event)
 #include "shutdown_deadline_guard.hpp" // #2233 item 3 ("S+") wedge-pattern test
 #include "spark_engine.hpp"
 #include "spark_heartbeat.hpp" // emit_spark_heartbeat_tags (#4685 AC8)
 #include "spark_mechanism.hpp"
 
+#include "test_bounded_return.hpp" // must_return_within (#5551: the stop() under test must RETURN)
 #include "test_helpers.hpp"
+#include "test_log_capture.hpp" // LogCapture (#5551: the tick's persist-failure warning)
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp> // #4045: the persisted baseline record
 
 #include <algorithm>
@@ -40,6 +47,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -58,6 +66,9 @@
 #include <thread>
 #include <version> // __cpp_lib_jthread
 #include <vector>
+
+#include <google/protobuf/io/coded_stream.h> // UP-14: raw wire scan of the emit-pair fields
+#include <google/protobuf/wire_format_lite.h>
 
 #include <sqlite3.h> // real KV-write-failure seam (test_kv_store.cpp's own "drop the table
                      // through a second connection" pattern) - no fault-injection stand-in
@@ -165,6 +176,57 @@ void recreate_kv_store_table_for_test(const std::filesystem::path& db_path) {
     if (err)
         sqlite3_free(err);
     REQUIRE(rc == SQLITE_OK);
+}
+
+/// Runs the DDL `sql` on a second connection to the engine's database, retrying only on
+/// SQLITE_BUSY until a kSpinScale-scaled deadline.
+void exec_trigger_ddl_for_test(const std::filesystem::path& db_path, const char* sql) {
+    ScopedTestSqlite3 db;
+    REQUIRE(sqlite3_open(db_path.string().c_str(), &db.raw) == SQLITE_OK);
+    // The engine's own connection holds this file open (WAL). The busy timeout and the retry
+    // deadline scale with kSpinScale; the deadline is steady_clock liveness only. Every
+    // statement passed here is idempotent (IF NOT EXISTS / IF EXISTS), so a retry after a
+    // partial run is safe.
+    sqlite3_busy_timeout(db.raw, 5000 * yuzu::test::kSpinScale);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds{10 * yuzu::test::kSpinScale};
+    int rc = SQLITE_OK;
+    int busy_retries = 0;
+    for (;;) {
+        rc = sqlite3_exec(db.raw, sql, nullptr, nullptr, nullptr);
+        if (rc != SQLITE_BUSY || std::chrono::steady_clock::now() >= deadline)
+            break;
+        ++busy_retries;
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    INFO("sqlite rc " << rc << ": " << sqlite3_errmsg(db.raw));
+    INFO("busy retries: " << busy_retries);
+    REQUIRE(rc == SQLITE_OK);
+}
+
+/// #5551 gap 2: veto every write of the ONE generation key (`__guardian__` /
+/// `meta:policy_generation`), and nothing else, so a persist of the generation fails while the
+/// rest of the store (the lifecycle journal, the rule rows) keeps working.
+/// drop_kv_store_table_for_test cannot do this: it fails every write, so the tick would fail at the
+/// journal persist before it reached the generation. KvStore::set is an upsert, and SQLite fires
+/// BEFORE INSERT for the insert arm and BEFORE UPDATE only when the row exists, so both triggers
+/// are needed (settled empirically on SQLite 3.46.1: either alone leaves a hole). The trigger names
+/// carry the yuzu_test_ prefix; each test has its own database file, so they need no further salt.
+void veto_generation_writes_for_test(const std::filesystem::path& db_path) {
+    exec_trigger_ddl_for_test(
+        db_path,
+        "CREATE TRIGGER IF NOT EXISTS yuzu_test_gen_veto_ins BEFORE INSERT ON kv_store "
+        "WHEN NEW.plugin = '__guardian__' AND NEW.key = 'meta:policy_generation' "
+        "BEGIN SELECT RAISE(ABORT, 'yuzu_test injected generation write failure'); END;"
+        "CREATE TRIGGER IF NOT EXISTS yuzu_test_gen_veto_upd BEFORE UPDATE ON kv_store "
+        "WHEN NEW.plugin = '__guardian__' AND NEW.key = 'meta:policy_generation' "
+        "BEGIN SELECT RAISE(ABORT, 'yuzu_test injected generation write failure'); END;");
+}
+
+void allow_generation_writes_for_test(const std::filesystem::path& db_path) {
+    exec_trigger_ddl_for_test(db_path,
+                              "DROP TRIGGER IF EXISTS yuzu_test_gen_veto_ins;"
+                              "DROP TRIGGER IF EXISTS yuzu_test_gen_veto_upd;");
 }
 
 std::string uid_suffix() {
@@ -433,6 +495,13 @@ public:
         std::lock_guard<std::mutex> gate_lk{gate_mu_};
         return parked_watches_;
     }
+    /// Opens every gate above (each one latches or is idempotent), so no watch()/unwatch()
+    /// - parked now or entering later - can block. Fixture teardown only.
+    void release_all_gates() {
+        release_hang();
+        release_park_all();
+        release_isolated_unwatch_hang();
+    }
 
 private:
     std::atomic<int> watch_calls_{0};
@@ -597,10 +666,13 @@ struct SparkReconcileFixture {
     /// start_local() (agent.cpp), so spark is Available while the boot re-arm walk runs.
     /// Default false keeps the historical order (start_local() first, so the walk never
     /// reaches spark) that every pre-existing fixture user was written against.
-    explicit SparkReconcileFixture(std::uint64_t periodic_bound_ms = 0,
-                                   std::optional<std::chrono::milliseconds> backend_op_deadline = std::nullopt,
-                                   SparkType mechanism_type = SparkType::Service,
-                                   bool with_registry_sibling = false, bool wire_first = false) {
+    /// `boot_epoch` (UP-14) is the engine's claimed epoch; 0 (default) is the unordered engine
+    /// every pre-UP-14 caller built.
+    explicit SparkReconcileFixture(
+        std::uint64_t periodic_bound_ms = 0,
+        std::optional<std::chrono::milliseconds> backend_op_deadline = std::nullopt,
+        SparkType mechanism_type = SparkType::Service, bool with_registry_sibling = false,
+        bool wire_first = false, std::uint64_t boot_epoch = 0) {
         auto opened = KvStore::open(db_.path);
         REQUIRE(opened.has_value());
         kv = std::make_unique<KvStore>(std::move(*opened));
@@ -616,7 +688,8 @@ struct SparkReconcileFixture {
         }
         spark_engine.start();
 
-        engine = std::make_unique<GuardianEngine>(kv.get(), "agent-test", /*prefer_spark=*/true);
+        engine = std::make_unique<GuardianEngine>(kv.get(), "agent-test", /*prefer_spark=*/true,
+                                                  boot_epoch);
         // The two timing seams must precede wire_spark_engine() (it constructs the worker and
         // the runtime), and are harmless before start_local(), so one lambda serves both orders.
         const auto configure_and_wire = [&] {
@@ -645,6 +718,27 @@ struct SparkReconcileFixture {
     // teardown must complete before the SparkEngine it borrowed from is torn
     // down, since GuardianSparkEngineBackend holds a borrowed SparkEngine*.
     ~SparkReconcileFixture() {
+        // Quiesce the detached arm/disarm workers BEFORE anything they touch is destroyed.
+        // Releasing a parked mechanism does not wait for its worker: it resumes into
+        // SparkEngine::arm() on `spark_engine`, a member of this fixture, so without an
+        // edge from "worker finished" to "fixture destroyed" it can run after the frame
+        // is gone (nightly ASan stack-use-after-return in SparkEngine::arm, 2026-10-11, in
+        // the #2233 item 3 test). active_io_workers() counts a worker until its payload is
+        // destroyed (#4147), so 0 means none can still reach the mechanism or the engine.
+        // Bounded, like BootRig5513::shutdown(): a worker that never finishes is reported
+        // on stderr (no CHECK/REQUIRE -- this can run during unwind) and teardown proceeds
+        // as before. Not covered: a test that resets `engine` itself skips this wait.
+        if (mechanism)
+            mechanism->release_all_gates();
+        if (sibling_mechanism)
+            sibling_mechanism->release_all_gates();
+        if (engine &&
+            !yuzu::test::spin_until([this] { return engine->active_io_workers() == 0; },
+                                    std::chrono::seconds{10})) {
+            std::fprintf(stderr,
+                         "~SparkReconcileFixture: workers still alive after the bounded wait; "
+                         "proceeding with teardown anyway\n");
+        }
         engine.reset();
         spark_engine.stop();
     }
@@ -1205,11 +1299,8 @@ struct BootRig5513 {
 
     void release_gates() {
         for (FakeServiceMechanism* m : {mechanism, sibling_mechanism}) {
-            if (!m)
-                continue;
-            m->release_hang();
-            m->release_park_all();
-            m->release_isolated_unwatch_hang();
+            if (m)
+                m->release_all_gates();
         }
     }
 
@@ -1387,7 +1478,7 @@ TEST_CASE("#5513 live (prefer_spark=false): a catch-up push the KV refuses leave
 
 TEST_CASE("#5513 live (prefer_spark=false): a catch-up whose generation persist fails clears the "
           "flag but reports the HELD generation, never a newer one",
-          "[spark][guardian][reconcile][boot][5513]") {
+          "[spark][guardian][reconcile][boot][5513][5547]") {
     // The flag clears on a clean APPLICATION; advancing the internal generation is a separate step
     // that needs the generation write to succeed. An empty delta push writes no rule, so the only
     // KV write is that generation persist: dropping the table makes exactly it fail. The agent
@@ -1395,6 +1486,12 @@ TEST_CASE("#5513 live (prefer_spark=false): a catch-up whose generation persist 
     // kGen5513 + 1, so the server's reconcile keeps pushing; reporting the pushed value here
     // would be a false acknowledgment. Once the store is back, the same push persists and
     // advances, and a restart reads it from disk.
+    //
+    // #5547: this case used to clear the boot flag with an EMPTY DELTA, which now carries the boot
+    // debt (an unattributed latch is inherited by every replacing application and discharged only
+    // by a clean full_sync). So the flag is cleared first by a clean full_sync at the held
+    // generation, with the KV intact; only then is the table dropped for the empty delta, which has
+    // nothing left to carry. The next case pins that the delta alone cannot clear the debt.
     BootRig5513 r;
     r.seed(/*prefer_spark=*/false, /*with_spark=*/false, {make_file_rule("r1")}, kGen5513);
 
@@ -1403,8 +1500,12 @@ TEST_CASE("#5513 live (prefer_spark=false): a catch-up whose generation persist 
     REQUIRE(r.engine->start_local().has_value());
     REQUIRE(r.engine->boot_rearm_unresolved());
 
+    r.push_ok({make_file_rule("r1")}, kGen5513); // a clean full_sync discharges the boot debt
+    REQUIRE_FALSE(r.engine->boot_rearm_unresolved());
+    REQUIRE(r.engine->policy_generation() == kGen5513);
+
     drop_kv_store_table_for_test(r.db_.path);
-    r.push_ok({}, kGen5513 + 1, /*full_sync=*/false);
+    r.push_ok({}, kGen5513 + 1, /*full_sync=*/false); // nothing carried, tail clean, persist fails
     CHECK_FALSE(r.engine->boot_rearm_unresolved());
     CHECK(r.engine->policy_generation() == kGen5513); // held, below the server's current
 
@@ -1417,6 +1518,408 @@ TEST_CASE("#5513 live (prefer_spark=false): a catch-up whose generation persist 
     REQUIRE(r.engine->start_local().has_value());
     CHECK(r.engine->policy_generation() == kGen5513 + 1); // durable
     CHECK_FALSE(r.engine->boot_rearm_unresolved());
+}
+
+TEST_CASE("#5547 live (prefer_spark=false): boot debt is not cleared by an unrelated empty delta, "
+          "only by a clean full_sync",
+          "[spark][guardian][reconcile][boot][5513][5547]") {
+    // AC-13 (flip gate): an unrelated delta must not clear boot_unresolved_. The boot re-arm
+    // failure is recorded against r1 (tagged boot-origin; the application-wide latch is only the
+    // allocation-failure fallback), and the omitting empty delta carries that record, so the
+    // delta's application is not clean and the flag, and the reported generation 0, stay. A
+    // full_sync at the next generation is the authoritative repair (it carries no per-rule
+    // outcome). Mutation: the carry of sync_failed_ids in begin_delta_application deleted (the
+    // delta clears the flag and reports kGen5513 + 1).
+    BootRig5513 r;
+    r.seed(/*prefer_spark=*/false, /*with_spark=*/false, {make_file_rule("r1")}, kGen5513);
+
+    r.construct(false, false);
+    r.engine->set_rearm_fault_hook_for_test(rearm_throw_hook_5513("r1"));
+    REQUIRE(r.engine->start_local().has_value());
+    REQUIRE(r.engine->boot_rearm_unresolved());
+
+    r.push_ok({}, kGen5513 + 1, /*full_sync=*/false);
+    CHECK(r.engine->boot_rearm_unresolved());
+    CHECK(r.engine->policy_generation() == 0); // reported, not the persisted kGen5513
+
+    r.push_ok({make_file_rule("r1")}, kGen5513 + 1); // the authoritative full_sync
+    CHECK_FALSE(r.engine->boot_rearm_unresolved());
+    CHECK(r.engine->policy_generation() == kGen5513 + 1);
+}
+
+TEST_CASE("#5547 live (prefer_spark=false): a delta that names the failed boot rule as DISABLED "
+          "drops its carried boot failure",
+          "[spark][guardian][reconcile][boot][5513][5547]") {
+    // A rule a push names is covered by it whatever its enabled flag: a disabled rule is disarmed,
+    // not armed, and that is clean, so the record the boot failure left against r1 is dropped with
+    // it (the omitting delta in the case above is the one that carries it). Mutation: the named
+    // set narrowed to enabled rules (the boot record stays carried and the flag stays).
+    BootRig5513 r;
+    r.seed(/*prefer_spark=*/false, /*with_spark=*/false, {make_file_rule("r1")}, kGen5513);
+    r.construct(false, false);
+    r.engine->set_rearm_fault_hook_for_test(rearm_throw_hook_5513("r1"));
+    REQUIRE(r.engine->start_local().has_value());
+    REQUIRE(r.engine->boot_rearm_unresolved());
+    REQUIRE(r.engine->ack_boot_origin_for_test("r1"));
+
+    r.push_ok({make_file_rule("r1", /*enabled=*/false)}, kGen5513 + 1, /*full_sync=*/false);
+    CHECK_FALSE(r.engine->ack_boot_origin_for_test("r1"));
+    CHECK_FALSE(r.engine->boot_rearm_unresolved());
+    CHECK(r.engine->policy_generation() == kGen5513 + 1);
+}
+
+TEST_CASE("#5547 live (prefer_spark=false): a failed full_sync's latch is carried through deltas, "
+          "including one naming a rule, and a clean full_sync recovers",
+          "[spark][guardian][reconcile][5547]") {
+    // The production configuration has no tick-based advance, so every outcome here is decided in
+    // apply_rules(). The latch is a real KV failure: with the table dropped, a full_sync's rule-key
+    // sweep fails (list_entries), an unattributed failure that latches the application. Before
+    // #5547 the next delta opened a fresh application, forgot the latch and acknowledged
+    // kGen5513 + 1. Mutations: begin_delta_application not inheriting the latch; the discharge
+    // deleted.
+    BootRig5513 r;
+    r.seed(/*prefer_spark=*/false, /*with_spark=*/false, {make_file_rule("r1")}, kGen5513);
+    r.construct(false, false);
+    REQUIRE(r.engine->start_local().has_value());
+    REQUIRE_FALSE(r.engine->boot_rearm_unresolved());
+
+    drop_kv_store_table_for_test(r.db_.path);
+    r.push_ok({}, kGen5513 + 1); // full_sync: the sweep fails, the application latches
+    recreate_kv_store_table_for_test(r.db_.path);
+    CHECK(r.engine->policy_generation() == kGen5513);
+
+    const auto delta = make_file_rule("r1");
+    r.push_ok({delta}, kGen5513 + 1, /*full_sync=*/false);
+    CHECK(r.engine->policy_generation() == kGen5513);
+    r.push_ok({delta}, kGen5513 + 1, /*full_sync=*/false); // identical: a Reapply, still held
+    CHECK(r.engine->policy_generation() == kGen5513);
+    r.push_ok({}, kGen5513 + 1, /*full_sync=*/false);
+    CHECK(r.engine->policy_generation() == kGen5513);
+
+    r.push_ok({make_file_rule("r1")}, kGen5513 + 1); // a clean full_sync recovers
+    CHECK(r.engine->policy_generation() == kGen5513 + 1);
+    r.shutdown();
+    r.construct(false, false);
+    REQUIRE(r.engine->start_local().has_value());
+    CHECK(r.engine->policy_generation() == kGen5513 + 1); // durable
+}
+
+TEST_CASE("#5547 live (prefer_spark=false): a clean full_sync after a latched one at the same "
+          "generation clears the boot flag and acknowledges in that very call",
+          "[spark][guardian][reconcile][boot][5513][5547]") {
+    // Plan F5. The inherited latch must be discharged BEFORE the tail computes `clean`; discharged
+    // after it, the repairing full_sync is judged unclean, leaves the flag set and does not
+    // advance, and at prefer_spark=false nothing else (no tick) would advance until the next
+    // identical re-push. Mutation: the discharge moved below `const bool clean`.
+    BootRig5513 r;
+    r.seed(/*prefer_spark=*/false, /*with_spark=*/false, {make_file_rule("r1")}, kGen5513);
+    r.construct(false, false);
+    r.engine->set_rearm_fault_hook_for_test(rearm_throw_hook_5513("r1"));
+    REQUIRE(r.engine->start_local().has_value());
+    REQUIRE(r.engine->boot_rearm_unresolved());
+
+    drop_kv_store_table_for_test(r.db_.path);
+    r.push_ok({}, kGen5513 + 1); // a latched full_sync
+    recreate_kv_store_table_for_test(r.db_.path);
+    REQUIRE(r.engine->boot_rearm_unresolved());
+    REQUIRE(r.engine->policy_generation() == 0);
+
+    r.push_ok({make_file_rule("r1")}, kGen5513 + 1); // clean, same generation as the latched one
+    CHECK_FALSE(r.engine->boot_rearm_unresolved());
+    CHECK(r.engine->policy_generation() == kGen5513 + 1);
+}
+
+TEST_CASE("#5547: a push naming a rule id twice is rejected with no state change",
+          "[spark][guardian][reconcile][5547]") {
+    // Duplicate ids are rejected beside the id-validity check, before the ack application is
+    // replaced, before anything is hashed or written. The server cannot emit one (rule_id is the
+    // primary key and pushes are built from the deployed set), so this is defensive against
+    // hand-built pushes. Mutation: the uniqueness check deleted.
+    BootRig5513 r;
+    r.seed(/*prefer_spark=*/false, /*with_spark=*/false, {make_file_rule("r1")}, kGen5513);
+    r.construct(false, false);
+    r.engine->set_rearm_fault_hook_for_test(rearm_throw_hook_5513("r1"));
+    REQUIRE(r.engine->start_local().has_value());
+    REQUIRE(r.engine->boot_rearm_unresolved());
+    const auto rules_before = r.engine->rule_count();
+    const auto failures_before = r.engine->arm_failure_count();
+    const auto holdoff_failures_before = r.engine->boot_catchup_failures_for_test();
+
+    for (const bool full_sync : {true, false}) {
+        const auto dup = r.push({make_file_rule("r1"), make_file_rule("r2"), make_file_rule("r1")},
+                                kGen5513 + 1, full_sync);
+        CHECK(dup.exit_code != 0);
+        CHECK(dup.output.find("more than once") != std::string::npos);
+        CHECK(r.engine->rule_count() == rules_before); // r1 was neither torn down nor re-persisted
+        CHECK(r.engine->policy_generation() == 0);
+        CHECK(r.engine->boot_rearm_unresolved());
+        CHECK(r.engine->arm_failure_count() == failures_before);
+        CHECK(r.engine->boot_catchup_failures_for_test() == holdoff_failures_before);
+        // The rejection precedes the ack application: the ledger still holds the boot record.
+        CHECK(r.engine->ack_boot_origin_for_test("r1"));
+    }
+    // r2 was not persisted by the rejected pushes: a later valid full_sync still applies cleanly.
+    r.push_ok({make_file_rule("r1")}, kGen5513 + 1);
+    CHECK_FALSE(r.engine->boot_rearm_unresolved());
+    CHECK(r.engine->policy_generation() == kGen5513 + 1);
+    CHECK(r.engine->rule_count() == rules_before);
+}
+
+TEST_CASE("#5547 live (prefer_spark=false): a synchronous boot failure keeps its rule identity "
+          "across unrelated deltas, and only a push naming the rule that arms it cleanly clears it",
+          "[spark][guardian][reconcile][boot][5513][5547]") {
+    // AC-13 (flip gate). The boot failure is recorded against r1 (tagged boot-origin), not as an
+    // application-wide latch. Unrelated deltas carry it (the flag, the reported 0 and the #5513
+    // back-off counters all stay), and a delta naming r1 that arms it cleanly drops exactly that
+    // entry: the gap is closed, so the flag clears in that call. Under the previous rule-less
+    // latch the last step could not clear (the latch is inherited by every later application).
+    // Mutations: note_boot_rearm_failure_locked() calling latch_failure() only (the last step
+    // fails); passing boot_origin=false (the tag assertions fail).
+    BootRig5513 r;
+    r.seed(/*prefer_spark=*/false, /*with_spark=*/false, {make_file_rule("r1")}, kGen5513);
+    r.construct(false, false);
+    r.engine->set_rearm_fault_hook_for_test(rearm_throw_hook_5513("r1"));
+    REQUIRE(r.engine->start_local().has_value());
+    REQUIRE(r.engine->boot_rearm_unresolved());
+    CHECK(r.engine->ack_boot_origin_for_test("r1"));
+    CHECK_FALSE(r.engine->ack_latched_for_test()); // identity, not the rule-less latch
+
+    for (int i = 0; i < 3; ++i) {
+        r.push_ok({make_file_rule("r2")}, kGen5513, /*full_sync=*/false); // unrelated, omits r1
+        CHECK(r.engine->boot_rearm_unresolved());
+        CHECK(r.engine->policy_generation() == 0);
+        CHECK(r.engine->boot_catchup_failures_for_test() == 0);
+        CHECK(r.engine->boot_report_holdoff_for_test() == 0);
+        CHECK(r.engine->ack_boot_origin_for_test("r1")); // carried
+    }
+
+    r.push_ok({make_file_rule("r1")}, kGen5513, /*full_sync=*/false); // names r1, arms cleanly
+    CHECK_FALSE(r.engine->boot_rearm_unresolved());
+    CHECK(r.engine->policy_generation() == kGen5513);
+    CHECK_FALSE(r.engine->ack_boot_origin_for_test("r1"));
+}
+
+TEST_CASE("#5547 live (prefer_spark=false): repeated unrelated deltas neither extend nor "
+          "replenish the #5513 holdoff",
+          "[spark][guardian][reconcile][boot][5513][5547]") {
+    // A failed full_sync catch-up earns the back-off (failure 1, holdoff 1). A delta is never the
+    // catch-up (the server re-pushes full_sync=true), and an unrelated delta now carries the
+    // inherited debt so it is always unclean: without the full_sync gate on the whole holdoff
+    // branch a stream of operator deltas would keep raising the counter and the holdoff.
+    // Mutation: the `&& push.full_sync()` gate removed.
+    BootRig5513 r;
+    r.seed(/*prefer_spark=*/false, /*with_spark=*/false, {make_file_rule("r1")}, kGen5513);
+    r.construct(false, false);
+    r.engine->set_rearm_fault_hook_for_test(rearm_throw_hook_5513("r1"));
+    REQUIRE(r.engine->start_local().has_value());
+    REQUIRE(r.engine->boot_rearm_unresolved());
+
+    drop_kv_store_table_for_test(r.db_.path);
+    r.push_ok({}, kGen5513); // full_sync whose KV sweep fails: unclean, counts
+    recreate_kv_store_table_for_test(r.db_.path);
+    REQUIRE(r.engine->boot_rearm_unresolved());
+    CHECK(r.engine->boot_catchup_failures_for_test() == 1);
+    CHECK(r.engine->boot_report_holdoff_for_test() == 1);
+
+    for (int i = 0; i < 3; ++i) {
+        r.push_ok({make_file_rule("r2")}, kGen5513, /*full_sync=*/false);
+        CHECK(r.engine->boot_rearm_unresolved());
+        CHECK(r.engine->boot_catchup_failures_for_test() == 1);
+        CHECK(r.engine->boot_report_holdoff_for_test() == 1);
+    }
+    CHECK(r.engine->generation_report().reported == kGen5513); // consumes the one holdoff beat
+    for (int i = 0; i < 3; ++i) {
+        r.push_ok({make_file_rule("r2")}, kGen5513, /*full_sync=*/false);
+        CHECK(r.engine->boot_catchup_failures_for_test() == 1);
+        CHECK(r.engine->boot_report_holdoff_for_test() == 0); // not replenished
+    }
+
+    r.push_ok({make_file_rule("r1")}, kGen5513); // the real catch-up (full_sync) clears it
+    CHECK_FALSE(r.engine->boot_rearm_unresolved());
+    CHECK(r.engine->boot_catchup_failures_for_test() == 0);
+}
+
+namespace {
+
+/// Boots r1 (a Spark arm parked in watch()), then pushes a DELTA naming only `other` so the
+/// replacing application no longer names r1. Leaves the boot receipt carried and pending.
+void boot_hang_then_omitting_delta_5547(BootRig5513& r, const gpb::GuaranteedStateRule& named) {
+    using namespace std::chrono_literals;
+    r.seed(true, true, {make_service_rule("r1")}, kGen5513);
+    r.construct(true, true);
+    r.wire(); // production order
+    r.mechanism->hang_next_watch();
+    REQUIRE(r.engine->start_local().has_value());
+    REQUIRE(r.mechanism->wait_entered_hang(30s)); // the boot arm is IN watch()
+    REQUIRE(r.engine->ack_pending_count_for_test() == 1);
+    REQUIRE(r.engine->ack_boot_origin_for_test("r1"));
+    REQUIRE_FALSE(r.engine->boot_rearm_unresolved());
+
+    r.push_ok({named}, kGen5513, /*full_sync=*/false);
+}
+
+} // namespace
+
+TEST_CASE("#5547 dormant (prefer_spark=true): a boot arm that fails late AFTER an omitting delta "
+          "still sets the boot flag, through the carried origin",
+          "[spark][guardian][reconcile][boot][5513][5547][dormant]") {
+    // The delta replaced the boot application, so boot_app_open_ is false when the carried
+    // receipt drains as a failure; only the entry's boot-origin tag can set the flag. Mutation:
+    // the tick's set side reverted to `if (boot_app_open_)` (the flag never sets).
+    BootRig5513 r;
+    boot_hang_then_omitting_delta_5547(r, make_file_rule("r2"));
+    CHECK(r.engine->ack_pending_count_for_test() == 1); // carried, not dropped
+    CHECK(r.engine->ack_boot_origin_for_test("r1"));
+    CHECK_FALSE(r.engine->boot_rearm_unresolved());
+
+    r.mechanism->set_late_watch_outcome(FakeServiceMechanism::LateWatchOutcome::Refuse);
+    r.mechanism->release_hang();
+    REQUIRE(r.tick_until([&] { return r.engine->boot_rearm_unresolved(); }));
+    CHECK(r.engine->policy_generation() == 0);
+
+    // A full_sync naming r1 repairs it: the arm commits and the tick clears the flag.
+    r.push_ok({make_service_rule("r1")}, kGen5513);
+    REQUIRE(r.tick_until([&] { return r.engine->policy_generation() == kGen5513; }));
+    CHECK_FALSE(r.engine->boot_rearm_unresolved());
+}
+
+TEST_CASE("#5547 dormant (prefer_spark=true): a delta that names a still-pending boot rule keeps "
+          "the boot tag on the same claim, and the flag sets when it then fails",
+          "[spark][guardian][reconcile][boot][5513][5547][dormant]") {
+    // PR-A returns the existing in-flight claim for an identical re-push, so the replacing
+    // application's add_pending() sees the SAME claim the boot application registered and the
+    // ledger keeps the boot tag (boot_claims). Mutation: add_pending() not given the engine's
+    // boot flag AND the boot_claims identity ignored (the tag assertion and the flag fail).
+    BootRig5513 r;
+    boot_hang_then_omitting_delta_5547(r, make_service_rule("r1")); // names r1 (identical)
+    CHECK(r.engine->ack_pending_count_for_test() == 1);
+    CHECK(r.engine->ack_boot_origin_for_test("r1")); // same claim: tag kept
+
+    r.mechanism->set_late_watch_outcome(FakeServiceMechanism::LateWatchOutcome::Refuse);
+    r.mechanism->release_hang();
+    REQUIRE(r.tick_until([&] { return r.engine->boot_rearm_unresolved(); }));
+    CHECK(r.engine->policy_generation() == 0);
+}
+
+TEST_CASE("#5547 dormant (prefer_spark=true): a drain that throws after committing a boot-origin "
+          "failure still publishes it",
+          "[spark][guardian][reconcile][boot][5513][5547][dormant]") {
+    // The drain commits the failure (counters, boot out-flag) and a later step in the same
+    // receipt throws before the erase from `pending`. The next drain finds the receipt already
+    // counted and reports nothing new, so the engine must consume the outputs the throwing drain
+    // had already produced. Mutation: the tick consuming them only on a normal return (the flag
+    // never sets and the failure is never counted).
+    BootRig5513 r;
+    boot_hang_then_omitting_delta_5547(r, make_file_rule("r2"));
+    const auto failures_before = r.engine->arm_failure_count();
+    const auto maint_before = r.engine->ack_maint_exceptions();
+    int calls = 0;
+    int throws = 0;
+    r.engine->set_ack_drain_after_accounting_hook_for_test([&](std::string_view rule_id) {
+        if (rule_id != "r1")
+            return;
+        ++calls;
+        if (throws == 0) {
+            ++throws;
+            throw std::runtime_error("injected drain fault");
+        }
+    });
+
+    r.mechanism->set_late_watch_outcome(FakeServiceMechanism::LateWatchOutcome::Refuse);
+    r.mechanism->release_hang();
+    REQUIRE(r.tick_until([&] { return r.engine->boot_rearm_unresolved(); }));
+    r.tick_n(3); // re-drain: the receipt is already counted and must not be counted again
+    CHECK(r.engine->policy_generation() == 0);
+    CHECK(throws == 1);
+    CHECK(calls >= 2); // the re-drain reached the same receipt again
+    CHECK(r.engine->ack_maint_exceptions() == maint_before + 1);
+    CHECK(r.engine->arm_failure_count() == failures_before + 1);
+    CHECK(r.engine->boot_rearm_unresolved());
+}
+
+namespace {
+
+/// C3 body. An allocation failure after begin_*_application() has published the new ack
+/// application unwinds out of apply_rules() (dispatch() has no try around it). `full_sync`
+/// selects the push shape. The meaningful assertions are that the heartbeat tick, which
+/// acknowledges any application whose pending set is empty and that holds no failure, does NOT
+/// acknowledge the generation of the application the unwind left behind, and that the ledger holds
+/// a latched failure. (An empty unlatched application already returns Reapply from decide_retry, so
+/// a "next identical push is a Reapply" assertion would pass without the guard.)
+void run_unwind_after_publication_5547(bool full_sync) {
+    BootRig5513 r;
+    r.seed(true, true, {make_service_rule("r1")}, kGen5513);
+    r.construct(true, true);
+    r.wire();
+    REQUIRE(r.engine->start_local().has_value());
+    REQUIRE(r.tick_until([&] { return r.engine->spark_armed_rule_count() == 1; }));
+    r.quiesce();
+    REQUIRE(r.engine->policy_generation() == kGen5513);
+    REQUIRE_FALSE(r.engine->ack_latched_for_test());
+
+    r.engine->set_apply_post_drain_hook_for_test([] { throw std::bad_alloc{}; });
+    CHECK_THROWS_AS(r.push({make_service_rule("r1")}, kGen5513 + 1, full_sync), std::bad_alloc);
+    r.engine->set_apply_post_drain_hook_for_test(nullptr);
+
+    CHECK(r.engine->ack_latched_for_test());
+    r.tick_n(5); // a published, empty, unlatched application would be acknowledged here
+    CHECK(r.engine->policy_generation() == kGen5513);
+    CHECK(r.engine->ack_latched_for_test());
+
+    // An authoritative full_sync repairs it and the generation then advances.
+    r.push_ok({make_service_rule("r1")}, kGen5513 + 1);
+    REQUIRE(r.tick_until([&] { return r.engine->policy_generation() == kGen5513 + 1; }));
+    CHECK_FALSE(r.engine->ack_latched_for_test());
+}
+
+} // namespace
+
+TEST_CASE("#5547 unwind guard: a throw after the ack application is published latches it, so the "
+          "tick never acknowledges the generation (full_sync)",
+          "[spark][guardian][reconcile][5547][unwind]") {
+    // Mutations: the guard's fn never assigned; the guard never armed (committed left true); the
+    // guard disarmed immediately after arming.
+    run_unwind_after_publication_5547(/*full_sync=*/true);
+}
+
+TEST_CASE("#5547 unwind guard: a throw after the ack application is published latches it, so the "
+          "tick never acknowledges the generation (delta)",
+          "[spark][guardian][reconcile][5547][unwind]") {
+    run_unwind_after_publication_5547(/*full_sync=*/false);
+}
+
+TEST_CASE("#5547 unwind guard: a throw between the guard's assignment and the application's "
+          "publication is a clean abort that leaves the open application untouched and the guard "
+          "disarmed",
+          "[spark][guardian][reconcile][5547][unwind]") {
+    // Plan F7. The hook fires after fn is assigned (step 2) and before begin_*_application()
+    // (step 3). The push returns std::unexpected and never escapes dispatch(), and the
+    // application that is still current (clean here) must not be latched: a guard armed at the
+    // fn assignment would fire during this return. Mutation: `committed = false` moved to
+    // immediately after the fn assignment.
+    BootRig5513 r;
+    r.seed(/*prefer_spark=*/false, /*with_spark=*/false, {make_file_rule("r1")}, kGen5513);
+    r.construct(false, false);
+    REQUIRE(r.engine->start_local().has_value());
+    REQUIRE_FALSE(r.engine->ack_latched_for_test());
+    const auto failures_before = r.engine->arm_failure_count();
+    const auto rules_before = r.engine->rule_count();
+
+    for (const bool full_sync : {true, false}) {
+        r.engine->set_apply_pre_begin_hook_for_test([] { throw std::bad_alloc{}; });
+        const auto reply = r.push({make_file_rule("r1")}, kGen5513 + 1, full_sync);
+        r.engine->set_apply_pre_begin_hook_for_test(nullptr);
+        CHECK(reply.exit_code != 0);
+        CHECK_FALSE(r.engine->ack_latched_for_test());
+        CHECK(r.engine->policy_generation() == kGen5513);
+        CHECK(r.engine->arm_failure_count() == failures_before);
+        CHECK(r.engine->rule_count() == rules_before);
+    }
+
+    // Nothing was published, so the next clean push applies and advances normally.
+    r.push_ok({make_file_rule("r1")}, kGen5513 + 1);
+    CHECK(r.engine->policy_generation() == kGen5513 + 1);
+    CHECK_FALSE(r.engine->ack_latched_for_test());
 }
 
 TEST_CASE("#5513 dormant (prefer_spark=true): a boot arm that drains as a failure reports 0, and "
@@ -1632,7 +2135,7 @@ TEST_CASE("#5513 dormant (prefer_spark=true): a persistently failing rule holds 
     // asynchronously (drained), and BOTH hold, so the case never depends on which. Each iteration
     // drains to quiescence BEFORE re-arming the single-shot (an arm still in flight would consume
     // it, the flake the boot_inert refusal loop in this file documents). Mutation: a clear fired
-    // by begin_application or by a Reapply flips the reported value to kGen5513 mid-loop.
+    // by begin_*_application or by a Reapply flips the reported value to kGen5513 mid-loop.
     using namespace std::chrono_literals;
     BootRig5513 r;
     r.seed(true, true, {make_service_rule("r1")}, kGen5513);
@@ -2076,7 +2579,7 @@ TEST_CASE("#5513 dormant (prefer_spark=true): a rejected push leaves a set flag 
           "application untouched, and the next clean push clears it",
           "[spark][guardian][reconcile][boot][5513][dormant]") {
     // Flag already set by the synchronous boot throw. The #4665 reject returns before
-    // begin_application(), so nothing about the boot state may change. Mutation: clearing the
+    // begin_*_application(), so nothing about the boot state may change. Mutation: clearing the
     // flag (or the boot application's ledger state) on a rejected push.
     BootRig5513 r;
     const std::vector<gpb::GuaranteedStateRule> rules = {make_service_rule("r2", true, "SvcB")};
@@ -2196,7 +2699,8 @@ TEST_CASE("#5513 dormant (prefer_spark=true): a post-boot held push never report
 TEST_CASE("prefer_spark=false never populates unsupported_rules_, even for a type "
           "with no mechanism",
           "[spark][guardian][reconcile]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine; // no mechanism registered - file-change would be
@@ -2278,7 +2782,8 @@ TEST_CASE("macOS: every mechanism is unsupported under spark preference - the re
 
 TEST_CASE("SparkDisabled never populates unsupported_rules_ either",
           "[spark][guardian][reconcile]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -2464,7 +2969,8 @@ TEST_CASE("wire_spark_engine reports Available; --spark-disable reports SparkDis
         CHECK(f.engine->spark_availability() == GuardianEngine::SparkAvailability::Available);
     }
     {
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -2473,7 +2979,8 @@ TEST_CASE("wire_spark_engine reports Available; --spark-disable reports SparkDis
         CHECK(engine.spark_availability() == GuardianEngine::SparkAvailability::SparkDisabled);
     }
     {
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -2498,7 +3005,8 @@ TEST_CASE("wire_spark_engine reports Available; --spark-disable reports SparkDis
 TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but Unwired (wire_spark_engine "
           "never called) stays ABSENT, not a false-present {0,0}",
           "[spark][guardian][arm_stats]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -2518,7 +3026,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but Unwired (wire_spa
 TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but SparkFailed (boot failed) "
           "stays ABSENT",
           "[spark][guardian][arm_stats]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -2537,7 +3046,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but SparkFailed (boot
 TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but SparkDisabled "
           "(--spark-disable) stays ABSENT",
           "[spark][guardian][arm_stats]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -2586,15 +3096,15 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true, Available, not stopp
     // was previously proven only at GuardianArmAckLedger::arm_stats()'s own call
     // site, never through GuardianEngine::arm_stats()'s forwarding.
     //
-    // NOT SparkReconcileFixture: that fixture's constructor calls start_local()
-    // (which unconditionally opens a boot-bookkeeping application, guardian_engine.cpp
-    // ~line 503) BEFORE wire_spark_engine() - so by the time the fixture's own
-    // constructor returns, ack_ledger_ already has a live application and this state
-    // is unreachable through it. Uses the file's own documented PRODUCTION wire order
-    // instead (wire_spark_engine() before start_local() - see "a production-order
-    // restart..." above) and stops BEFORE calling start_local(), so ack_ledger_ has
-    // never had begin_application() called on it at all.
-    auto opened = KvStore::open(unique_kv_path());
+    // NOT SparkReconcileFixture: that fixture's constructor calls start_local() (which
+    // unconditionally opens a boot-bookkeeping application, in GuardianEngine::start_local()'s
+    // begin_full_application() call) BEFORE wire_spark_engine() - so by the time the fixture's own
+    // constructor returns, ack_ledger_ already has a live application and this state is unreachable
+    // through it. Uses the file's own documented PRODUCTION wire order instead (wire_spark_engine()
+    // before start_local() - see "a production-order restart..." above) and stops BEFORE calling
+    // start_local(), so ack_ledger_ has never had begin_*_application() called on it at all.
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -2616,7 +3126,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true, Available, not stopp
 TEST_CASE("prefer_spark=false (the rung 7 production default) never attempts spark, "
           "even when Available",
           "[spark][guardian][reconcile]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -2685,7 +3196,8 @@ TEST_CASE("journal_age_stats: present on a live prefer_spark worker, nullopt whe
     // posture that keeps a pre-flip fleet from paging on a "stale" inert journal: a
     // fabricated 0 would be wrong the other way (it claims a live fresh worker).
     {
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         SparkEngine spark_engine;
@@ -2720,7 +3232,8 @@ TEST_CASE("wire_spark_engine constructs the spark workers unconditionally but st
     // started-but-dormant worker). This drives both classes' started_for_test() directly.
     {
         // prefer_spark=false + wired: both constructed, neither started.
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         SparkEngine spark_engine;
@@ -2802,7 +3315,8 @@ TEST_CASE("prefer_spark=true: journaled event_ids embed the real agent_id (#2237
 
 TEST_CASE("prefer_spark=false: no lifecycle record is journaled (inert)",
           "[spark][guardian][reconcile][journal]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -2937,7 +3451,8 @@ TEST_CASE("prefer_spark=true: page_journal kicks the drain worker into a paging 
 
 TEST_CASE("prefer_spark=false: page_journal + tick are inert (no pass, journal untouched)",
           "[spark][guardian][reconcile][journal]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     // Seed the journal namespace with a batch that must be left untouched.
@@ -2970,7 +3485,8 @@ TEST_CASE("prefer_spark=false: page_journal + tick are inert (no pass, journal u
 
 TEST_CASE("prefer_spark=false: journal telemetry is all-zero (aggregate inertness)",
           "[spark][guardian][reconcile][journal]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3009,7 +3525,8 @@ TEST_CASE("journal_stats() surfaces evicted_unclassified from the engine's real 
     // ships field 0 -> the fleet gauge is permanently ABSENT, reading as "nothing to report".
     // This drives the engine's OWN journal to one unclassified eviction and asserts it arrives
     // through journal_stats(). Deleting the assignment turns this red (item 3, consult gap 1).
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3067,7 +3584,9 @@ TEST_CASE("journal_stats() forwards the drain worker's cross-lane hold release c
     };
     auto gate = std::make_shared<Gate>(); // shared: the parked detached send keeps it alive
 
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3129,6 +3648,318 @@ TEST_CASE("journal_stats() forwards the drain worker's cross-lane hold release c
 }
 
 // ---------------------------------------------------------------------------
+// #5766: the two send-lane forwards in journal_stats() (send_orphan_exceptions, send_stalls).
+// Same plumbing seam as the cross-lane release forward above: deleting a forward leaves every
+// worker-level test green while the heartbeat tag reads as "never happened". Built by hand at
+// prefer_spark=false (the worker is constructed, not started), so the entries are hand-fed on this
+// thread; hand-fed entries are unstamped (seq 0), so wrapped_send() skips the blocker read (fail
+// open), which is all these cases need. Tagged [drain] like the [tsan] case below so they run in
+// agent shard A with the rest of the drain-worker suite.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// The production send-stall threshold, restated locally so the CHECKs below compare against a
+/// plain constant instead of odr-using `GuardianOutboxSendExecutor::kGuardianSendStallThreshold`
+/// (a static constexpr member of an exported class: under dllimport an odr-use is a possible
+/// LNK2001 on MSVC). The static_assert only compares the two values at compile time, so no
+/// runtime reference to the exported member is emitted or linked, and it fails the build if the
+/// production default ever moves.
+constexpr std::chrono::milliseconds kProductionStallThreshold{5000};
+static_assert(yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold == kProductionStallThreshold,
+              "the F-case bounds assume the production send-stall threshold is 5 s; update both together");
+
+/// A never-started engine whose drain worker is driven by hand. Owns a gate that the detached send
+/// for event "c-5" parks on; the destructor opens it and waits the detached workers out BEFORE the
+/// engine goes away, so a REQUIRE unwind can never leave a parked send running against a dead
+/// engine. Declared state is ordered so the engine and spark engine die after the gate is open,
+/// and `db` is declared first so it is destroyed last: the KvStore closes before the file (and its
+/// -wal/-shm siblings) is removed, so the rig leaves no temp file behind.
+struct SendForwardRig {
+    yuzu::test::TempDbFile db{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    struct Gate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open{false};
+        bool throw_after_open{false}; ///< c-5 throws once released (F1's orphan exception)
+    };
+    std::shared_ptr<Gate> gate{std::make_shared<Gate>()}; ///< shared: a parked detached send keeps it alive
+    std::optional<KvStore> kv;
+    SparkEngine spark_engine;
+    std::unique_ptr<GuardianEngine> engine;
+    yuzu::agent::GuardianOutboxDrainWorker* worker{nullptr};
+
+    /// `stall_threshold`, when set, is handed to the engine seam only if positive, matching what a
+    /// caller that has a value to apply would do. `pre_wire` runs after start_local() and before
+    /// wire_spark_engine() (the only window in which the engine seams are read), so a case can call
+    /// the setters directly, with any value and in any order. `post_wire` runs right after
+    /// wire_spark_engine() returns, so a case can call a setter AFTER the worker was built.
+    explicit SendForwardRig(std::chrono::milliseconds stall_threshold = {}, bool throw_after_open = false,
+                            const std::function<void(GuardianEngine&)>& pre_wire = {},
+                            const std::function<void(GuardianEngine&)>& post_wire = {}) {
+        gate->throw_after_open = throw_after_open;
+        auto opened = KvStore::open(db.path);
+        REQUIRE(opened.has_value());
+        kv.emplace(std::move(*opened));
+        REQUIRE(spark_engine.register_mechanism(SparkType::Service, std::make_unique<FakeServiceMechanism>())
+                    .has_value());
+        spark_engine.start();
+        engine = std::make_unique<GuardianEngine>(&*kv, "agent-test", /*prefer_spark=*/false);
+        REQUIRE(engine->start_local().has_value());
+        if (stall_threshold.count() > 0)
+            engine->set_drain_worker_send_stall_threshold_for_test(stall_threshold);
+        if (pre_wire)
+            pre_wire(*engine);
+        engine->wire_spark_engine(&spark_engine, /*spark_disabled_by_config=*/false,
+                                  [g = gate](const OutboxEntry& e) {
+                                      if (e.event_id == "c-5") {
+                                          std::unique_lock<std::mutex> lk{g->mu};
+                                          g->cv.wait(lk, [&] { return g->open; });
+                                          if (g->throw_after_open)
+                                              throw std::runtime_error("#5766 F1: injected orphan send throw");
+                                      }
+                                      return SendResult::Sent;
+                                  });
+        worker = engine->drain_worker_for_test();
+        REQUIRE(worker != nullptr);
+        if (post_wire)
+            post_wire(*engine);
+    }
+    /// The send executor that owns `d`'s lane. Both lanes carry their own executor, and the engine
+    /// forwards (and the threshold seam) must reach both, so the F cases run over both domains.
+    [[nodiscard]] const yuzu::agent::GuardianOutboxSendExecutor& exec(yuzu::agent::OutboxDomain d) const {
+        return d == yuzu::agent::OutboxDomain::Lifecycle ? worker->lifecycle_send_exec_for_test()
+                                                         : worker->compliance_send_exec_for_test();
+    }
+    void release() {
+        {
+            std::lock_guard<std::mutex> lk{gate->mu};
+            gate->open = true;
+        }
+        gate->cv.notify_all();
+    }
+    ~SendForwardRig() {
+        release();
+        CHECK(yuzu::test::spin_until([&] { return worker->active_send_workers() == 0; }));
+        engine->stop();
+        spark_engine.stop();
+    }
+    SendForwardRig(const SendForwardRig&) = delete;
+    SendForwardRig& operator=(const SendForwardRig&) = delete;
+};
+
+OutboxEntry send_forward_entry(const std::string& id,
+                               yuzu::agent::OutboxDomain domain = yuzu::agent::OutboxDomain::Compliance) {
+    OutboxEntry e;
+    e.domain = domain;
+    e.event_id = e.rule_id = id; // seq stays 0: unstamped, so the cross-lane blocker read is skipped
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("#5766 F1: journal_stats() forwards the send orphan-exception count",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f1]") {
+    // Both lanes: each owns its own send executor, and a lifecycle-only miswiring (the executor's
+    // threshold, or a lane missing from the fleet sums) would pass a compliance-only case.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    SendForwardRig rig{{}, /*throw_after_open=*/true};
+    CHECK(rig.worker->send_orphan_exception_count() == 0);
+    CHECK(rig.engine->journal_stats().send_orphan_exceptions == 0);
+
+    // c-5 parks in the domain's own executor (past the 200 ms offer wait), then throws once released.
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    REQUIRE(rig.exec(domain).in_flight_snapshot().running);
+    rig.release();
+    // Wait for "done, not running": a different entry offered while the send still runs takes the
+    // mismatch_still_running path, which reclaims nothing and so discards no exception.
+    REQUIRE(yuzu::test::spin_until([&] {
+        const auto s = rig.exec(domain).in_flight_snapshot();
+        return s.in_flight && !s.running;
+    }));
+
+    // A different entry reclaims the finished orphan (discarding its exception) and launches.
+    // Re-offer the SAME id until consumed: the 200 ms offer wait is a fixed constant, so a
+    // launching offer can come back Retain on a slow box.
+    bool sent = false;
+    for (int i = 0; i < 100 && !sent; ++i)
+        sent = rig.worker->wrapped_send_for_test(send_forward_entry("c-6", domain)) == SendResult::Sent;
+    REQUIRE(sent);
+
+    // The site first, so a forward that reads 1 cannot come from anywhere else, then the forward.
+    REQUIRE(rig.worker->send_orphan_exception_count() == 1);
+    CHECK(rig.engine->journal_stats().send_orphan_exceptions == 1); // the assignment under test
+    CHECK_FALSE(rig.exec(domain).in_flight_snapshot().in_flight);
+}
+
+TEST_CASE("#5766 F2: journal_stats() forwards send stalls (a short threshold through the engine seam)",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2]") {
+    // Both lanes: each owns its own send executor, and a lifecycle-only miswiring (the executor's
+    // threshold, or a lane missing from the fleet sums) would pass a compliance-only case.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    using namespace std::chrono_literals;
+    // Hook B: without it the threshold is the production 5 s and this case would wait that out.
+    SendForwardRig rig{300ms};
+    CHECK(rig.engine->journal_stats().send_stalls == 0);
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+
+    // Hook-site assertion: remaining_to_stall reads 0 when nothing is in flight, so require the
+    // send to be running first. With the production threshold it reads about 4.8 s, so this one-
+    // sided bound proves the threshold reached the executor (and a slow box cannot fail it).
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall <= 300ms);
+
+    // Re-offer the parked entry: every offer checks the stall clock. No "not yet counted"
+    // assertion: that would be an upper bound on scheduling.
+    REQUIRE(yuzu::test::spin_until([&] {
+        (void)rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain));
+        return rig.worker->send_stall_count() == 1;
+    }));
+    CHECK(rig.engine->journal_stats().send_stalls == 1); // the assignment under test
+}
+
+TEST_CASE("#5766 F2 control: the engine seam installs the threshold the executor reads",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2ctl]") {
+    // Both lanes: each owns its own send executor, and a lifecycle-only miswiring (the executor's
+    // threshold, or a lane missing from the fleet sums) would pass a compliance-only case.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    using namespace std::chrono_literals;
+    // A deliberately LONG threshold: it exceeds the 5 s production default, so
+    // remaining_to_stall > the production constant cannot hold on a path that ignores the seam,
+    // whatever the scheduler does. This is the scheduling-proof kill for a missing wiring `if`.
+    SendForwardRig rig{60s};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall > kProductionStallThreshold);
+}
+
+TEST_CASE("#5766 F2 setter contract: zero and negative keep the production threshold",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2setter]") {
+    using namespace std::chrono_literals;
+    // SendForwardRig filters its own `stall_threshold` argument to positive values, so the engine's
+    // own `> 0` guard is never reached through it. Call the setter DIRECTLY with the two values the
+    // contract names. A guard weakened to `!= 0` hands -1 ms to the executor, which then counts
+    // every in-flight send as stalled at once: remaining_to_stall reads 0, not about 5 s.
+    const auto bad = GENERATE(0ms, -1ms);
+    // Both lanes: the engine hands the threshold to each lane's own executor.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    SendForwardRig rig{{}, false, [&](GuardianEngine& e) { e.set_drain_worker_send_stall_threshold_for_test(bad); }};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    REQUIRE(snap.running);
+    // One-sided on each side: strictly positive distinguishes the correctly installed threshold
+    // (about 5 s remaining) from the 0 a stalled-at-once (negative threshold) reading gives; at most
+    // the production constant proves nothing longer was installed.
+    CHECK(snap.remaining_to_stall > 0ms);
+    CHECK(snap.remaining_to_stall <= kProductionStallThreshold);
+    CHECK(rig.engine->journal_stats().send_stalls == 0);
+}
+
+TEST_CASE("#5766 F2 setter contract: the timing setter cannot reset the stall threshold",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2setter]") {
+    using namespace std::chrono_literals;
+    // set_drain_worker_timing_for_test assigns each of its own members unconditionally, which is
+    // why the threshold is a separate setter. Prove it in both call orders with a threshold longer
+    // than the production constant, so a reset to the default cannot satisfy the bound.
+    const bool timing_first = GENERATE(false, true);
+    SendForwardRig rig{{}, false, [&](GuardianEngine& e) {
+                           if (timing_first)
+                               e.set_drain_worker_timing_for_test(0);
+                           e.set_drain_worker_send_stall_threshold_for_test(60s);
+                           if (!timing_first)
+                               e.set_drain_worker_timing_for_test(0);
+                       }};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
+    const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall > kProductionStallThreshold);
+}
+
+TEST_CASE("#5766 F2 setter contract: a call after wire_spark_engine() is silently inert",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2setter]") {
+    using namespace std::chrono_literals;
+    // The setter's comment says the threshold is read ONCE, when wire_spark_engine() builds the
+    // worker, and that a later call is silently inert. Two observable consequences, both with a
+    // bound that a re-read or a late install cannot satisfy:
+    //   late_only:  no value before the wire, 60 s after it. The executors keep the production
+    //               5 s, so the remaining time stays AT MOST the production constant (a late
+    //               install would read about 60 s).
+    //   reread:     60 s before the wire, 1 ms after it. The executors keep the 60 s read at
+    //               wiring, so the remaining time stays ABOVE the production constant (a re-read
+    //               would read at most 1 ms, i.e. the send would be counted as stalled at once).
+    const bool reread = GENERATE(false, true);
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    CAPTURE(reread);
+    SendForwardRig rig{{},
+                       false,
+                       [&](GuardianEngine& e) {
+                           if (reread)
+                               e.set_drain_worker_send_stall_threshold_for_test(60s);
+                       },
+                       [&](GuardianEngine& e) {
+                           e.set_drain_worker_send_stall_threshold_for_test(reread ? 1ms : 60s);
+                       }};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    REQUIRE(snap.running);
+    if (reread) {
+        CHECK(snap.remaining_to_stall > kProductionStallThreshold);
+        CHECK(rig.engine->journal_stats().send_stalls == 0);
+    } else {
+        CHECK(snap.remaining_to_stall > 0ms);
+        CHECK(snap.remaining_to_stall <= kProductionStallThreshold);
+    }
+}
+
+TEST_CASE("#5766 F2 exact threshold: the installed value is the configured one to the millisecond",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2exact]") {
+    using namespace std::chrono_literals;
+    using clock = std::chrono::steady_clock;
+    // 1999 ms is chosen for its sub-second part: a whole-second truncation of the setter's value
+    // (the seconds-cast mutant, 1999 ms -> 1 s) installs 1000 ms, which no whole-second or
+    // sub-second-only threshold (300 ms, 60 s) can tell from the real value.
+    //
+    // Both checks below are one-sided against the test's OWN clock, so they hold on a correct tree
+    // however slow the box is, and only a mutant needs a quiet box to be caught:
+    //   (1) the executor launched the send at some instant >= t0, so its age at the snapshot is at
+    //       most t_snap - t0, and remaining_to_stall = ceil(T - age) >= T - age gives
+    //       remaining + (t_snap - t0) >= T. An installed threshold shorter than T fails this by
+    //       (T - installed) minus the gap between t0 and the real launch/snapshot instants.
+    //   (2) a stall is counted only once the send's age reaches T, and that age is at most
+    //       t_counted - t0, so the count cannot be observed before T has elapsed on this clock.
+    // No assertion bounds the time the count takes to appear from above (that would be an upper
+    // bound on scheduling); the wait is bounded for liveness only.
+    constexpr auto kT = 1999ms;
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    SendForwardRig rig{kT};
+    const auto t0 = clock::now();
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    const auto t_snap = clock::now();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall + (t_snap - t0) >= kT);
+
+    clock::time_point t_counted{};
+    bool counted = false;
+    yuzu::test::must_return_within(std::chrono::seconds{60 * yuzu::test::kSpinScale},
+                                   "#5766 F2 exact threshold: wait for the stall count", [&] {
+                                       counted = yuzu::test::spin_until(
+                                           [&] {
+                                               (void)rig.worker->wrapped_send_for_test(
+                                                   send_forward_entry("c-5", domain));
+                                               t_counted = clock::now();
+                                               return rig.worker->send_stall_count() == 1;
+                                           },
+                                           30s);
+                                   });
+    REQUIRE(counted);
+    CHECK(t_counted - t0 >= kT); // not stalled before the configured threshold had elapsed
+    CHECK(rig.engine->journal_stats().send_stalls == 1);
+}
+
+// ---------------------------------------------------------------------------
 // Death test: the drain worker taking GuardianEngine::mtx_ must ABORT, not hang.
 // ---------------------------------------------------------------------------
 #ifndef _WIN32
@@ -3161,6 +3992,7 @@ TEST_CASE("a worker-thread mtx_ acquisition aborts the process (death test)",
     // OS-thread exit), and under TSan that makes the child die at its first thread start
     // (die_after_fork; seen 2 of 6 runs on rung 9c PR-1). Wait for quiescence first, loudly.
     // The child is short-lived and aborts; it never returns to the harness.
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // the child opens it; the parent removes it
     REQUIRE(yuzu::test::wait_until_quiescent());
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
@@ -3174,7 +4006,9 @@ TEST_CASE("a worker-thread mtx_ acquisition aborts the process (death test)",
         // the whole assertion.
         ::signal(SIGABRT, SIG_DFL);
 
-        auto opened = KvStore::open(unique_kv_path());
+        // kv_file is the PARENT's, declared before fork(): this child aborts or _exit()s, so a
+        // TempDbFile owned here would never run its destructor.
+        auto opened = KvStore::open(kv_file.path);
         if (!opened)
             ::_exit(90); // distinct codes so the parent can tell setup failure from no-abort
         KvStore kv{std::move(*opened)};
@@ -3254,6 +4088,7 @@ TEST_CASE("a GuardianIoExecutor::submit() completion callback taking mtx_ aborts
     // an isolated child executable would remove it and is noted as the follow-up. Until
     // then, wait for thread quiescence (governance pass-3 qe-2/cp-1/cs-4) so the fork is
     // never taken with a stray worker alive - TSan kills such a child at its first thread.
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // the child opens it; the parent removes it
     REQUIRE(yuzu::test::wait_until_quiescent());
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
@@ -3262,7 +4097,9 @@ TEST_CASE("a GuardianIoExecutor::submit() completion callback taking mtx_ aborts
         // ---- child ----
         ::signal(SIGABRT, SIG_DFL);
 
-        auto opened = KvStore::open(unique_kv_path());
+        // kv_file is the PARENT's, declared before fork(): this child aborts or _exit()s, so a
+        // TempDbFile owned here would never run its destructor.
+        auto opened = KvStore::open(kv_file.path);
         if (!opened)
             ::_exit(90);
         KvStore kv{std::move(*opened)};
@@ -5199,7 +6036,21 @@ TEST_CASE("rung 9c PR-2 Unit 6 gate: journal_maintenance_tick() does not advance
     // therefore false on every later tick, permanently (the server's heartbeat
     // reconcile only re-pushes while the agent reports a generation BEHIND its own -
     // this would silently and permanently stop that retry).
+    //
+    // The arm is PARKED in the mechanism across the push, not left to race it (nightly
+    // TSan, #4019). attach_rule(NonWaiting) reports Armed - not Accepted - whenever the
+    // detached arm worker commits before the push re-checks the claim
+    // (guardian_spark_runtime.cpp, "completion can precede this function's own
+    // resumption"); an Armed rule leaves nothing pending, so apply_rules() itself
+    // persists and advances the generation and the tick under test never gets to. Both
+    // orders are correct production behaviour. This test needs the Accepted one, so it
+    // makes the commit happen-after the push returns: watch() cannot return until
+    // release_hang(), which runs only once the push has. Without that edge the order was
+    // scheduler luck - TSan's slowdown lost it most nights (`1 == 0` below).
     SparkReconcileFixture f;
+    f.mechanism->hang_next_watch();
+    // Every exit path, declared after `f` so it runs first (governance cs-202).
+    yuzu::test::ScopeExit release_parked{[&] { f.mechanism->release_hang(); }};
 
     gpb::GuaranteedStatePush p;
     p.set_full_sync(true);
@@ -5207,14 +6058,23 @@ TEST_CASE("rung 9c PR-2 Unit 6 gate: journal_maintenance_tick() does not advance
     *p.add_rules() = make_service_rule("r1");
     REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*f.engine, p.SerializeAsString())
                 .exit_code == 0);
-    REQUIRE(yuzu::test::spin_until([&] { return f.engine->spark_armed_rule_count() == 1; }));
+    REQUIRE(f.mechanism->wait_entered_hang(std::chrono::seconds{30}));
+    REQUIRE(f.engine->ack_pending_count_for_test() == 1); // Accepted, not Armed
     REQUIRE(f.engine->policy_generation() == 0); // not yet acknowledged - no tick has run
+
+    // Let the arm commit, and wait for the worker's completion (which records the
+    // outcome) to finish - so the next tick's drain finds the receipt terminal.
+    f.mechanism->release_hang();
+    REQUIRE(yuzu::test::spin_until([&] { return f.engine->active_io_workers() == 0; }));
+    REQUIRE(f.engine->spark_armed_rule_count() == 1);
 
     // A real KV-write failure (not a fault-injection stand-in): drop the table through
     // a second connection to the SAME on-disk file, so persist_generation_locked()'s
     // kv_->set() call genuinely fails ("no such table") on THIS tick.
     drop_kv_store_table_for_test(f.db_.path);
     f.engine->journal_maintenance_tick();
+    // Non-vacuity: this tick drained the receipt, so it really attempted the persist.
+    REQUIRE(f.engine->ack_pending_count_for_test() == 0);
     // TARGET: the failed persist must NOT have published policy_generation_. Before the
     // fix, this was already 1 here - the exact bug the coordinator's gate caught.
     CHECK(f.engine->policy_generation() == 0);
@@ -5254,6 +6114,7 @@ TEST_CASE("rung 9c PR-2 governance hardening: an IDENTICAL repeat push recovers 
     // persist_generation_locked() - policy_generation() stayed wedged at 0
     // forever, exactly the production-live defect governance found.
     const auto kv_path = unique_kv_path();
+    yuzu::test::TempDbFile kv_file{kv_path}; // declared first: destroyed last, after `kv` closes
     auto opened = KvStore::open(kv_path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
@@ -6285,6 +7146,707 @@ TEST_CASE("#5459 option D probe (NOT part of the regression set): after the late
     }
 }
 
+// #5551 gap 1: stop() while a wedge is retained and its parked arm has NOT been released.
+// The sibling above (#2233 item 3, "a hung watch() no longer wedges apply_rules() or stop()")
+// stops with an arm that is parked but not yet expired, so no wedge is ever retained and nothing
+// is asserted about the ledger, the generation, a tick or a push after stop. Here the ledger holds
+// a retained, outstanding Wedged receipt when stop() runs, so what is pinned is: stop() RETURNS
+// with the arm still parked; the ledger is retired (nothing left to acknowledge); the generation
+// stays held in memory and on disk; a tick and a push are refused (a push with exit code 3); and
+// the late success, once released, is torn down and never adopted. Both stop() calls go through
+// must_return_within, which ends the process with a named message on a hang instead of unwinding
+// into the owner's destructor, which blocks in the same call. The parked arm is deliberately NOT
+// released on a timeout: the property is that stop() returns while it is still parked.
+TEST_CASE("#5551 stop() with a retained, unreleased wedge: the ledger is retired, the generation "
+          "stays held, a tick and a push are refused, and the late success is torn down, not "
+          "adopted",
+          "[spark][guardian][reconcile][ack][5459][5551][5551stop]") {
+    // A red here means a stop wedge: must_return_within calls hard_exit(3) on a timeout, which
+    // ends the whole shard process, not just this case.
+    using namespace std::chrono_literals;
+    // The bound is the property under test, not a tuned figure: stop() must come back at all.
+    // must_return_within applies no scaling, so the sanitizer stretch is applied here.
+    const std::chrono::seconds stop_bound{30 * yuzu::test::kSpinScale};
+
+    LateFailureRig5459 r;
+    r.park_and_wedge();
+    auto& rt = r.runtime(); // once, on the case thread (runtime() holds a REQUIRE)
+    auto& engine = *r.f.engine;
+    auto& mech = *r.f.mechanism;
+
+    // The pre-state that makes the post-stop assertions non-vacuous: the wedge is a retained,
+    // outstanding failure and its claim is still queued behind the parked watch().
+    REQUIRE(engine.ack_failed_receipt_count_for_test() == 1);
+    REQUIRE(rt.claim_queue_depth_for_test(r.key) == 1);
+    REQUIRE(mech.watch_call_count() == 1);
+    REQUIRE(mech.unwatch_completed_count() == 0);
+    r.require_generation_held();
+
+    yuzu::test::must_return_within(stop_bound, "#5551 GuardianEngine::stop() with a retained wedge",
+                                   [&] { engine.stop(); });
+
+    // The arm is STILL parked: stop() did not wait for it and did not release it.
+    const auto require_stopped_state = [&] {
+        CHECK(engine.ack_failed_receipt_count_for_test() == 0); // retired, not merely drained
+        CHECK(engine.ack_pending_count_for_test() == 0);
+        r.require_generation_held();
+        // A tick after stop leaves the retired ledger empty and the generation held. This does
+        // NOT pin the stopped_ guard in journal_maintenance_tick: retire() already emptied the
+        // ledger, so the tick has nothing to acknowledge with or without that guard. The stopped
+        // check is pinned for apply_rules only (the refused push below).
+        engine.journal_maintenance_tick();
+        r.require_generation_held();
+        // A push after stop is refused, and refused as exit code 3 (not merely nonzero).
+        const auto dr =
+            yuzu::agent::guardian_dispatch_push_bytes_for_test(engine, r.push_bytes);
+        CHECK(dr.exit_code == 3);
+        CHECK(mech.watch_call_count() == 1); // nothing reached the backend
+        CHECK(engine.spark_armed_rule_count() == 0);
+    };
+    require_stopped_state();
+    // Still parked: the late success has not landed.
+    REQUIRE(rt.claim_queue_depth_for_test(r.key) == 1);
+
+    // stop() has no early return on an already-stopped engine; a second call also returns and
+    // the same state holds. Never bare on the case thread.
+    yuzu::test::must_return_within(stop_bound,
+                                   "#5551 second GuardianEngine::stop() with a retained wedge",
+                                   [&] { engine.stop(); });
+    require_stopped_state();
+    REQUIRE(rt.claim_queue_depth_for_test(r.key) == 1);
+
+    // Release the parked arm. The late success lands after stop: it is torn down by the
+    // compensating disarm, never adopted into a live subscription. The order matters: wait for
+    // the worker and the claim to finish BEFORE the zero-watcher check, otherwise a zero that was
+    // already true while the arm was parked passes vacuously.
+    mech.release_hang();
+    r.await_late_result_landed();
+    REQUIRE(yuzu::test::spin_until([&] { return mech.watching_count() == 0; }, 10s));
+    CHECK(engine.spark_armed_rule_count() == 0);
+    CHECK(mech.watching_count() == 0);
+    CHECK(mech.watch_call_count() == 1);
+    CHECK(mech.unwatch_completed_count() == 1); // the late subscription WAS made, then disarmed
+    CHECK(rt.claim_queue_depth_for_test(r.key) == 0);
+    r.require_generation_held();
+}
+
+namespace {
+
+// Deliberate local copy (a second user exists in test_device_ci_sync.cpp); promote to
+// test_helpers.hpp when a third appears.
+std::size_t count_of(const std::string& haystack, const std::string& needle) {
+    std::size_t n = 0;
+    for (auto at = haystack.find(needle); at != std::string::npos;
+         at = haystack.find(needle, at + needle.size()))
+        ++n;
+    return n;
+}
+
+/// #5551 gap 2, the shared setup: a wedge is parked, expired and retained; the late success lands
+/// and is ADOPTED (a live subscription), and NO tick has run, so the ledger still holds the
+/// retained receipt and the generation is held at 0.
+void land_adopted_success_before_any_tick_5551(LateFailureRig5459& r) {
+    r.park_and_wedge();
+    r.f.mechanism->release_hang();
+    r.await_late_result_landed();
+    REQUIRE(r.f.engine->ack_failed_receipt_count_for_test() == 1);
+    REQUIRE(r.has_live_subscription());
+}
+
+/// The veto proof: the one generation key refuses a write, an unrelated key (a different plugin
+/// namespace, so the guardian namespace gains no stray key) does not. Neither is the tick's own
+/// persist; together they show the veto is scoped to the generation key.
+void install_generation_veto_5551(LateFailureRig5459& r) {
+    veto_generation_writes_for_test(r.f.db_.path);
+    REQUIRE_FALSE(r.f.kv->set("__guardian__", "meta:policy_generation", "999"));
+    REQUIRE(r.f.kv->set("yuzu_test_probe", "k", "1"));
+}
+
+/// ONE tick under the veto, then the state the failed persist must leave: the recovery scan ran
+/// (retained receipt gone, nothing pending, no failed arm), so the tick reached the persist; the
+/// generation is held in memory and on disk (the durable value is compared with the one recorded
+/// before the veto), and the rule stays armed with no teardown.
+void require_held_after_failed_persist_5551(LateFailureRig5459& r,
+                                            const std::optional<std::uint64_t>& durable_before) {
+    r.f.engine->journal_maintenance_tick();
+    REQUIRE(r.f.engine->ack_failed_receipt_count_for_test() == 0);
+    REQUIRE(r.f.engine->ack_pending_count_for_test() == 0);
+    const auto stats = r.f.engine->arm_stats();
+    REQUIRE(stats.has_value());
+    REQUIRE(stats->failed == 0);
+    CHECK(r.f.engine->policy_generation() == 0);
+    CHECK(r.persisted_generation() == durable_before);
+    CHECK(r.has_live_subscription());
+    CHECK(r.f.mechanism->watch_call_count() == 1);
+    CHECK(r.f.mechanism->unwatch_completed_count() == 0);
+    CHECK(r.f.mechanism->watched_snapshot() == std::set<std::string>{r.key});
+}
+
+} // namespace
+
+// #5551 gap 2: the tick's persist FAILS at the Recovered-to-ack step. A wedged arm is retained,
+// its late success lands and is adopted, and the next tick's recovery scan resolves the receipt
+// (so can_advance() is true) and then tries to persist generation 5. A vetoed write must leave the
+// generation HELD at 0 (memory and disk), must not tear the adopted rule down, must keep retrying
+// on every tick, and must acknowledge on the FIRST tick after the store heals, then stay put. A
+// delete-the-table fault cannot stand in: it would fail the journal persist first. The veto is a
+// pair of triggers scoped to the one generation key. The tick-after-heal assertion is "the first
+// tick acknowledges and nothing changes afterwards", not "exactly one physical write": a stable
+// generation does not prove the write count.
+TEST_CASE("#5551 a persist failure at the Recovered-to-ack tick holds the generation without a "
+          "teardown, and the first tick after the store heals acknowledges",
+          "[spark][guardian][reconcile][ack][5459][5551][5551persist]") {
+    LateFailureRig5459 r;
+    land_adopted_success_before_any_tick_5551(r);
+    const auto durable_before = r.persisted_generation();
+    install_generation_veto_5551(r);
+
+    require_held_after_failed_persist_5551(r, durable_before); // ONE tick, then the held state
+    for (int i = 0; i < 5; ++i) { // still failing, still held
+        INFO("tick under the veto " << i);
+        require_held_after_failed_persist_5551(r, durable_before);
+    }
+
+    allow_generation_writes_for_test(r.f.db_.path);
+    r.f.engine->journal_maintenance_tick(); // the FIRST tick after the heal acknowledges
+    CHECK(r.f.engine->policy_generation() == kHeldGeneration5459);
+    CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
+    for (int i = 0; i < 5; ++i) {
+        INFO("tick after the heal " << i);
+        r.f.engine->journal_maintenance_tick();
+        CHECK(r.f.engine->policy_generation() == kHeldGeneration5459);
+        CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
+    }
+    CHECK(r.has_live_subscription());
+    CHECK(r.f.mechanism->watch_call_count() == 1);
+    CHECK(r.f.mechanism->unwatch_completed_count() == 0);
+}
+
+// #5551 gap 2, supplemental: an identical server re-push BETWEEN the failed persist and the retry.
+// This case RECORDS what the code does; it does not presuppose it. The push is a real Reapply (the
+// application fence's detach epoch advances), the healthy rule is skipped rather than torn down
+// and re-armed (#4415: one watch, no unwatch), the held generation does not move in memory or on
+// disk while the veto stands, and once the veto lifts a further push acknowledges and persists it.
+// This case SKIPs in exactly one condition: require_rule_has_known_verdict() finds the rule's
+// status in_unknown (a host with no system bus reads the Service rule Unknown), where the rule is
+// deliberately rebuilt and the recorded behaviour would not apply. On every other host it runs.
+TEST_CASE("#5551 an identical push between the failed persist and the retry: recorded behaviour",
+          "[spark][guardian][reconcile][ack][5459][5551][5551persist2]") {
+    LateFailureRig5459 r;
+    land_adopted_success_before_any_tick_5551(r);
+    r.require_rule_has_known_verdict("r1"); // SKIPs on a host with no system bus
+    const auto durable_before = r.persisted_generation();
+    install_generation_veto_5551(r);
+    require_held_after_failed_persist_5551(r, durable_before);
+
+    const auto fence_before = r.runtime().application_fence_for_test();
+    r.push();
+    // A real Reapply: the full_sync detach bumped the detach epoch exactly once.
+    CHECK(r.runtime().application_fence_for_test().first == fence_before.first + 1);
+    // The healthy rule is skipped, not torn down and re-armed.
+    CHECK(r.f.mechanism->watch_call_count() == 1);
+    CHECK(r.f.mechanism->unwatch_completed_count() == 0);
+    CHECK(r.has_live_subscription());
+    // The held generation did not move, in memory or durably, while the store refuses it.
+    CHECK(r.f.engine->policy_generation() == 0);
+    CHECK(r.persisted_generation() == durable_before);
+
+    allow_generation_writes_for_test(r.f.db_.path);
+    r.push();
+    CHECK(r.f.engine->policy_generation() == kHeldGeneration5459);
+    CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
+    CHECK(r.f.mechanism->watch_call_count() == 1);
+    CHECK(r.f.mechanism->unwatch_completed_count() == 0);
+}
+
+// #5551 gap 2: the warning the tick logs when the persist fails. Every assertion above reads
+// engine state, which a deleted spdlog::warn leaves untouched. A LogCapture swap does not reach
+// code in a separate shared library on every toolchain (test_log_capture.hpp, #3355), so the
+// assertion is guarded by an in-band probe: the proof-of-veto write inside the engine's own
+// KvStore logs `KvStore::set step failed` through the same library, and if that is absent from the
+// capture the capture cannot see the agent library and the case SKIPs rather than passing
+// vacuously. This case SKIPs in exactly one condition: the capture holds no `KvStore::set step
+// failed` line after the tick under the veto. Where the probe is present, the tick's own wording
+// must be there exactly once.
+// The rig is destroyed before the capture stops, so no worker logs through it afterwards.
+TEST_CASE("#5551 the tick's persist-failure warning is logged once",
+          "[spark][guardian][reconcile][ack][5459][5551][5551persistlog]") {
+    yuzu::test::LogCapture cap;
+    {
+        LateFailureRig5459 r;
+        land_adopted_success_before_any_tick_5551(r);
+        const auto durable_before = r.persisted_generation();
+        install_generation_veto_5551(r);
+        require_held_after_failed_persist_5551(r, durable_before); // exactly ONE tick under the veto
+    }
+    cap.stop();
+    const std::string logged = cap.text();
+    if (count_of(logged, "KvStore::set step failed") == 0)
+        SKIP("the log capture does not reach the agent library's spdlog registry on this toolchain "
+             "(#3355): the KvStore::set failure probe is absent");
+    CHECK(count_of(logged, "from the ack-drain tick (kv write returned false)") == 1);
+}
+
+// #5550 [5550engineseam] (engine level): the same instant as the ledger-level [5550seam] cases, through the real tick. The
+// runtime's one-shot receipt-read hook (set_receipt_read_hook_for_test) fires after the FIRST
+// receipt read of the tick's ledger drain (the recovery scan's receipt_recovery_status) and
+// before whatever the drain does next; the hook lands the parked arm's late SUCCESS there (it
+// releases the hang and waits until the worker has adopted the rule and popped the claim). The
+// tick therefore decided on the PRE-landing state: the generation did not advance, the retained
+// receipt is stale by design, and the rule is live. A ledger that split the classification into two
+// reads would see "not recovered" and then "not wedged" and record a failure for a healthy adopted
+// rule; the next tick would never acknowledge. Here the next tick reads Recovered and acknowledges
+// generation 5, in memory and on disk.
+//
+// The hook runs on the case thread, INSIDE the tick, so it runs under the engine's mtx_ with
+// registry_mu_ already released. It calls only the mechanism's release and non-receipt runtime
+// accessors (active_backend_op_workers, claim_queue_depth_for_test), never the ledger, the engine or
+// a receipt accessor. That is safe only if no runtime worker takes mtx_ (the Spark row's clause (4):
+// a worker mtx_ take aborts a debug or sanitizer build), which this case therefore also exercises.
+// It depends on neither the #4415 skip nor a system bus (nothing is pushed). It proves the engine
+// tolerates a landing at this instant, not how often production lands there.
+namespace {
+
+/// State the engine-level receipt-read hook writes. Declared BEFORE the rig so it outlives every
+/// callback (the hook is stored in the runtime, which the rig owns).
+struct EngineSeamProbe5550 {
+    std::atomic<bool> fired{false};
+    std::atomic<bool> landed_ok{false};
+    std::atomic<int> site{-1};
+};
+
+const char* engine_seam_site_name_5550(int site) {
+    using Site = yuzu::agent::GuardianSparkRuntime::ReceiptReadSite;
+    switch (site) {
+    case static_cast<int>(Site::RecoveryStatus): return "RecoveryStatus";
+    case static_cast<int>(Site::Recovered): return "Recovered";
+    case static_cast<int>(Site::Status): return "Status";
+    case static_cast<int>(Site::StatusWedgeAware): return "StatusWedgeAware";
+    default: return "none";
+    }
+}
+
+} // namespace
+
+TEST_CASE("#5550 the tick reads a retained wedge once: a late success adopted right after the "
+          "tick's first receipt read is acknowledged by the NEXT tick, not recorded as a failure",
+          "[spark][guardian][reconcile][ack][5459][5550][5550engineseam]") {
+    using namespace std::chrono_literals;
+    using Site = yuzu::agent::GuardianSparkRuntime::ReceiptReadSite;
+    EngineSeamProbe5550 probe;
+
+    LateFailureRig5459 r;
+    r.park_and_wedge();
+    auto& rt = r.runtime(); // once, on the case thread (runtime() holds a REQUIRE)
+    auto& engine = *r.f.engine;
+    auto& mech = *r.f.mechanism;
+    // Declared after the rig, so it runs first on every exit path: an unfired hook must never run
+    // against dead locals. It uses the pointer taken above, never r.runtime() (a REQUIRE must not
+    // throw from a destructor during unwind).
+    auto* const rt_ptr = &rt;
+    const yuzu::test::ScopeExit clear_hook{[rt_ptr] { rt_ptr->set_receipt_read_hook_for_test({}); }};
+
+    // Pre-state, every line true BEFORE the landing (this is what makes the snapshot below
+    // non-vacuous): one retained outstanding failure, no live subscription yet, the generation held.
+    REQUIRE(engine.ack_failed_receipt_count_for_test() == 1);
+    REQUIRE_FALSE(r.has_live_subscription());
+    REQUIRE(mech.watch_call_count() == 1);
+    REQUIRE(mech.unwatch_completed_count() == 0);
+    r.require_generation_held();
+    const auto durable_before = r.persisted_generation();
+
+    // ARM LAST: after every setup line, so nothing between here and the tick can consume the hook.
+    rt.set_receipt_read_hook_for_test([&probe, rt_ptr, &mech, &key = r.key](Site s) {
+        probe.site.store(static_cast<int>(s));
+        probe.fired.store(true);
+        mech.release_hang();
+        probe.landed_ok.store(yuzu::test::spin_until(
+            [&] {
+                return rt_ptr->active_backend_op_workers() == 0 &&
+                       rt_ptr->claim_queue_depth_for_test(key) == 0;
+            },
+            10s));
+    });
+    yuzu::test::must_return_within(30s * yuzu::test::kSpinScale,
+                                   "#5550 engine seam: journal_maintenance_tick() with a landing under the hook",
+                                   [&] { engine.journal_maintenance_tick(); });
+    std::fprintf(stderr, "[5550engineseam] fired=%d landed_ok=%d site=%s\n",
+                 probe.fired.load() ? 1 : 0, probe.landed_ok.load() ? 1 : 0,
+                 engine_seam_site_name_5550(probe.site.load()));
+    REQUIRE(probe.fired.load());
+    REQUIRE(probe.landed_ok.load());
+
+    // The snapshot BEFORE any repair: the tick decided on the pre-landing state.
+    CHECK(probe.site.load() == static_cast<int>(Site::RecoveryStatus));
+    CHECK(engine.policy_generation() == 0);                // did not advance
+    CHECK(r.persisted_generation() == durable_before);     // nor on disk
+    CHECK(engine.ack_failed_receipt_count_for_test() == 1); // stale by design
+    CHECK(r.has_live_subscription());                      // the late success IS adopted
+    CHECK(mech.watch_call_count() == 1);
+    CHECK(mech.unwatch_completed_count() == 0);
+
+    // One more tick, no hook: the receipt now reads Recovered and the held generation is acknowledged
+    // and durably stored, with the one original subscription still live.
+    engine.journal_maintenance_tick();
+    CHECK(engine.policy_generation() == kHeldGeneration5459);
+    CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
+    CHECK(engine.ack_failed_receipt_count_for_test() == 0);
+    CHECK(r.has_live_subscription());
+    CHECK(mech.watch_call_count() == 1);
+    CHECK(mech.unwatch_completed_count() == 0);
+
+    // And it stays put.
+    for (int i = 0; i < 5; ++i) {
+        INFO("tick after the acknowledgement " << i);
+        engine.journal_maintenance_tick();
+    }
+    CHECK(engine.policy_generation() == kHeldGeneration5459);
+    CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
+    CHECK(engine.ack_failed_receipt_count_for_test() == 0);
+    CHECK(r.has_live_subscription());
+    CHECK(mech.watch_call_count() == 1);
+    CHECK(mech.unwatch_completed_count() == 0);
+}
+
+// #5550 [5550engine] (engine level, real threads): the issue's AC1 at engine level. A heartbeat
+// actor drives journal_maintenance_tick() (and, for an adopted success, identical pushes) while a
+// releaser actor lands the parked arm's late outcome through the real completion worker. Only the
+// heartbeat touches the engine while the actors run; the case thread builds the pre-state before
+// any thread starts and reads the actors' records after both joins. No Catch2 macro runs on an
+// actor, and the only waits are condition polls (yuzu::test::spin_until, which sleeps 1 ms per
+// poll). This is the real lock topology (the heartbeat takes mtx_ then registry_mu_, the
+// releaser and the completion worker take registry_mu_ only; a worker that took mtx_ would abort a
+// debug or sanitizer build) and a body for the ThreadSanitizer run.
+//
+// PACING. The landing is paced against the heartbeat by a handshake, not by chance. The heartbeat
+// runs kWarmupRounds ordinary rounds (tick, and for an adopted success an identical push, all
+// Suppressed or settled, so the actors really run concurrently against the parked outcome), then
+// ARMS the runtime's one-shot receipt-read hook as the last thing before the operation that must
+// land and calls that operation: a tick ((a) tick, (b)) or an identical push ((a) push). The first
+// receipt read of that operation consumes the hook. The hook body runs on the heartbeat thread,
+// under the engine's mtx_, with registry_mu_ already released; it only publishes `hook_reached`
+// and spins until the RELEASER thread has landed the outcome (release the hang, wait for the
+// completion worker to adopt it and pop the claim). So the outcome lands after the operation's
+// first receipt read and before its second, in every run, through real threads. The hook body
+// calls no receipt accessor, the ledger or the engine, and takes no lock of its own. After the
+// landing round the heartbeat runs two more rounds, then takes the pre-repair snapshot.
+//
+// What it states, exactly. The per-observation invariant after every operation is checked in
+// the heartbeat: (a) a generation is never acknowledged without a live subscription, and a
+// retained wedge receipt never leaves the ledger without the generation being acknowledged (the
+// stale-by-design state between the landing and the next tick); (b) the generation never moves
+// and nothing goes live. It proves the engine tolerates a landing at that instant under real
+// threads, not how often production lands there ([5550engineseam] states the same instant
+// without threads; the ledger-level [5550seam] cases state it per accessor). Scenario (b) is
+// followed by ONE serial recovery push from the case thread (the heartbeat never pushes in (b):
+// after the pop an identical push is a real Reapply whose outcome depends on timing and on the
+// host).
+namespace {
+
+struct EngineRaceShared5550 {
+    std::atomic<bool> abort{false};
+    std::atomic<bool> heart_done{false};
+    std::atomic<bool> hook_reached{false};
+    std::atomic<bool> hook_timed_out{false};
+    std::atomic<bool> landed{false};
+    std::atomic<bool> land_timed_out{false};
+    std::atomic<int> site{-1};
+};
+
+/// Owned by the heartbeat while it runs; read by the case thread only after the join.
+struct EngineRaceRecord5550 {
+    std::uint64_t rounds = 0;
+    std::uint64_t landing_round = 0; // the round whose operation carried the landing
+    // What the landing operation itself left behind, read immediately after it returned (before
+    // any further operation): it decided on the PRE-landing state, so it did not advance.
+    bool landing_obs_taken = false;
+    std::uint64_t landing_generation = ~std::uint64_t{0};
+    std::size_t landing_retained = ~std::size_t{0};
+    bool landing_live = false;
+    std::uint64_t violations = 0;
+    std::vector<int> exit_codes; // every identical push the heartbeat made ((a) only)
+    // The pre-repair snapshot: taken after two post-landing rounds, before any helper.
+    bool snapshot_taken = false;
+    std::uint64_t snap_generation = ~std::uint64_t{0};
+    std::size_t snap_armed = ~std::size_t{0};
+    std::size_t snap_watching = ~std::size_t{0};
+    std::vector<std::string> notes; // capped: the first few violations, for the failure report
+};
+
+void engine_race_note_5550(EngineRaceRecord5550& rec, const char* what) {
+    ++rec.violations;
+    if (rec.notes.size() < 4)
+        rec.notes.emplace_back(std::string{what} + " (round " + std::to_string(rec.rounds) + ")");
+}
+
+/// The heartbeat's loop. No Catch2 macro, never throws out (the caller wraps it); its only waits
+/// are condition polls (spin_until, which sleeps 1 ms per poll). A
+/// fixed round budget, never a wall-clock or count cap that could end it before the landing.
+void engine_race_heartbeat_5550(GuardianEngine& engine, FakeServiceMechanism& mech,
+                                yuzu::agent::GuardianSparkRuntime& rt, const std::string& push_bytes,
+                                bool adopted_success, bool push_lands, EngineRaceShared5550& sh,
+                                EngineRaceRecord5550& rec) {
+    using Site = yuzu::agent::GuardianSparkRuntime::ReceiptReadSite;
+    constexpr int kWarmupRounds = 2;
+    constexpr int kPostRounds = 2;
+
+    const auto observe = [&] {
+        // Read in this order: the generation first, then the live subscription. A generation of 5
+        // was acknowledged only after the rule was adopted, so it must read live afterwards.
+        const std::uint64_t g = engine.policy_generation();
+        const bool live = engine.spark_armed_rule_count() == 1 && mech.watching_count() == 1;
+        const std::size_t retained = engine.ack_failed_receipt_count_for_test();
+        if (adopted_success) {
+            if (g == kHeldGeneration5459 && !live)
+                engine_race_note_5550(rec, "(a): generation acknowledged without a live subscription");
+            if (retained == 0 && g != kHeldGeneration5459)
+                engine_race_note_5550(rec, "(a): the retained wedge receipt left the ledger without the "
+                                           "generation being acknowledged");
+        } else {
+            if (g != 0)
+                engine_race_note_5550(rec, "(b): the generation moved after a late failure");
+            if (live)
+                engine_race_note_5550(rec, "(b): a live subscription after a late failure");
+        }
+    };
+    const auto tick = [&] {
+        engine.journal_maintenance_tick();
+        observe();
+    };
+    const auto push = [&] {
+        // At most 5 pushes per run (2 warm-up rounds, the landing round, 2 post rounds), far below
+        // kWedgeSuppressMaxDecisions, so the safety valve stays unspent.
+        if (!adopted_success || engine.policy_generation() >= kHeldGeneration5459)
+            return;
+        const auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(engine, push_bytes);
+        rec.exit_codes.push_back(dr.exit_code);
+        observe();
+    };
+
+    for (int i = 0; i < kWarmupRounds; ++i) {
+        if (sh.abort.load())
+            return;
+        ++rec.rounds;
+        tick();
+        push();
+    }
+    if (sh.abort.load())
+        return;
+
+    // The landing round. ARM LAST: nothing between this call and the operation reads a receipt.
+    ++rec.rounds;
+    rec.landing_round = rec.rounds;
+    rt.set_receipt_read_hook_for_test([&sh](Site s) {
+        sh.site.store(static_cast<int>(s));
+        sh.hook_reached.store(true);
+        // Only an atomic is read here. No receipt accessor, no ledger, no engine, no lock.
+        if (!yuzu::test::spin_until([&] { return sh.landed.load() || sh.abort.load(); },
+                                    std::chrono::seconds{10}))
+            sh.hook_timed_out.store(true);
+    });
+    const auto landing_obs = [&] {
+        rec.landing_generation = engine.policy_generation();
+        rec.landing_retained = engine.ack_failed_receipt_count_for_test();
+        rec.landing_live = engine.spark_armed_rule_count() == 1 && mech.watching_count() == 1;
+        rec.landing_obs_taken = true;
+    };
+    if (push_lands) {
+        push();
+        landing_obs();
+        tick();
+    } else {
+        tick();
+        landing_obs();
+        push();
+    }
+
+    for (int i = 0; i < kPostRounds; ++i) {
+        if (sh.abort.load())
+            return;
+        ++rec.rounds;
+        tick();
+        push();
+    }
+    rec.snap_generation = engine.policy_generation();
+    rec.snap_armed = engine.spark_armed_rule_count();
+    rec.snap_watching = mech.watching_count();
+    rec.snapshot_taken = true;
+}
+
+struct EngineRaceResult5550 {
+    EngineRaceRecord5550 rec;
+    int site = -1;
+};
+
+/// One iteration of one scenario. Returns the heartbeat record so the caller can report.
+EngineRaceResult5550 engine_race_iteration_5550(bool adopted_success, bool push_lands) {
+    using namespace std::chrono_literals;
+    EngineRaceShared5550 sh; // declared before the rig: the hook stored in the runtime reads it
+    EngineRaceRecord5550 rec;
+    std::exception_ptr heart_ex, release_ex;
+
+    LateFailureRig5459 r;
+    r.park_and_wedge();
+    if (!adopted_success)
+        r.f.mechanism->set_late_watch_outcome(FakeServiceMechanism::LateWatchOutcome::Refuse);
+    auto& rt = r.runtime(); // once, on the case thread (runtime() holds a REQUIRE)
+    auto* const rt_ptr = &rt;
+    auto* const engine_ptr = r.f.engine.get();
+    auto* const mech_ptr = r.f.mechanism;
+    const std::string key = r.key;
+    const std::string push_bytes = r.push_bytes;
+
+    // Ownership protocol: thread storage first; the guard that joins it lives INSIDE the bounded
+    // call, so the joins on every exit path are bounded too.
+    std::thread heart, release;
+    struct Guard {
+        EngineRaceShared5550& sh;
+        FakeServiceMechanism* mech;
+        yuzu::agent::GuardianSparkRuntime* rt;
+        std::thread& a;
+        std::thread& b;
+        ~Guard() {
+            sh.abort.store(true);
+            mech->release_hang();
+            mech->release_isolated_unwatch_hang();
+            if (a.joinable())
+                a.join();
+            if (b.joinable())
+                b.join();
+            // An unfired hook must never run against dead locals during the rig's teardown. Uses
+            // the pointer taken once above, never r.runtime() (a REQUIRE in a destructor).
+            rt->set_receipt_read_hook_for_test({});
+        }
+    };
+
+    yuzu::test::must_return_within(
+        60s * yuzu::test::kSpinScale, "#5550 engine race (launch through both joins)", [&] {
+            Guard guard{sh, mech_ptr, rt_ptr, heart, release};
+            heart = std::thread([&] {
+                try {
+                    engine_race_heartbeat_5550(*engine_ptr, *mech_ptr, *rt_ptr, push_bytes,
+                                               adopted_success, push_lands, sh, rec);
+                } catch (...) {
+                    heart_ex = std::current_exception();
+                }
+                sh.heart_done.store(true);
+            });
+            release = std::thread([&] {
+                try {
+                    // Wait for the heartbeat to be INSIDE the operation's first receipt read.
+                    if (!yuzu::test::spin_until(
+                            [&] {
+                                return sh.hook_reached.load() || sh.abort.load() || sh.heart_done.load();
+                            },
+                            10s)) {
+                        sh.land_timed_out.store(true);
+                        return;
+                    }
+                    if (!sh.hook_reached.load())
+                        return; // the heartbeat ended or aborted first: the case thread reports it
+                    mech_ptr->release_hang();
+                    if (!yuzu::test::spin_until(
+                            [&] {
+                                return rt_ptr->active_backend_op_workers() == 0 &&
+                                       rt_ptr->claim_queue_depth_for_test(key) == 0;
+                            },
+                            10s)) {
+                        sh.land_timed_out.store(true);
+                        return;
+                    }
+                    sh.landed.store(true);
+                } catch (...) {
+                    release_ex = std::current_exception();
+                }
+            });
+            heart.join();
+            release.join();
+        });
+
+    // A harness failure is never counted as a detector observation.
+    REQUIRE(heart_ex == nullptr);
+    REQUIRE(release_ex == nullptr);
+    REQUIRE(sh.hook_reached.load()); // the landing operation did read a receipt
+    REQUIRE_FALSE(sh.hook_timed_out.load());
+    REQUIRE_FALSE(sh.land_timed_out.load());
+    REQUIRE(sh.landed.load());
+    REQUIRE(rec.snapshot_taken);
+    // The landing operation read the receipt BEFORE the outcome landed, so it decided on the
+    // pre-landing state: a tick left the retained receipt stale by design, an identical push was
+    // Suppressed (a Reapply would have started a new application and acknowledged at once). Either
+    // way nothing was acknowledged and the late outcome is already in effect.
+    REQUIRE(rec.landing_obs_taken);
+    CHECK(rec.landing_generation == 0);
+    CHECK(rec.landing_retained == 1);
+    CHECK(rec.landing_live == adopted_success);
+
+    std::string notes;
+    for (const auto& n : rec.notes)
+        notes += n + "; ";
+    INFO("violations: " << notes);
+    CHECK(rec.violations == 0);
+
+    // The pre-repair snapshot: what the loop itself reached, asserted before any helper below.
+    if (adopted_success) {
+        CHECK(rec.snap_generation == kHeldGeneration5459);
+        CHECK(rec.snap_armed == 1);
+        CHECK(rec.snap_watching == 1);
+        // At least one push ran (so "every exit code is 0" is not vacuous), and every one was 0.
+        CHECK(rec.exit_codes.size() >= 1);
+        for (const int code : rec.exit_codes)
+            CHECK(code == 0);
+        r.require_acknowledged_after_arm(); // only confirms
+        r.check_live_correct_subscription(/*expected_watch_calls=*/1);
+        CHECK(mech_ptr->unwatch_completed_count() == 0);
+    } else {
+        CHECK(rec.snap_generation == 0);
+        CHECK(rec.snap_armed == 0);
+        CHECK(rec.snap_watching == 0);
+        CHECK(rec.exit_codes.empty()); // the heartbeat never pushes in (b)
+        CHECK(rt.claim_queue_depth_for_test(key) == 0);
+        r.require_unarmed_and_still_held_after_failure();
+        // The one deliberate recovery push, from the case thread, no actor alive: the failure left
+        // the generation held, so the server's next identical push re-arms on a fresh watch().
+        r.repush_rearms_then_acknowledges(/*expected_watch_calls=*/2);
+    }
+    return EngineRaceResult5550{std::move(rec), sh.site.load()};
+}
+
+} // namespace
+
+TEST_CASE("#5550 the tick and an identical push raced against a real late outcome: an adopted "
+          "success is never acknowledged without a live subscription, a late failure never moves "
+          "the generation",
+          "[spark][guardian][reconcile][ack][5459][5550][5550engine]") {
+    constexpr int kIterations = 3;
+    using Site = yuzu::agent::GuardianSparkRuntime::ReceiptReadSite;
+    const auto run = [&](bool adopted_success, bool push_lands, const char* name) {
+        std::uint64_t violations = 0;
+        std::size_t pushes = 0;
+        int at_first_read = 0; // the landing hook fired at the operation's FIRST read
+        for (int i = 0; i < kIterations; ++i) {
+            INFO("scenario " << name << " iteration " << i);
+            const auto res = engine_race_iteration_5550(adopted_success, push_lands);
+            violations += res.rec.violations;
+            pushes += res.rec.exit_codes.size();
+            if (res.site == static_cast<int>(Site::RecoveryStatus))
+                ++at_first_read;
+        }
+        std::fprintf(stderr,
+                     "[5550engine] scenario=%s iterations=%d first_read_site_RecoveryStatus=%d "
+                     "pushes=%zu violations=%llu\n",
+                     name, kIterations, at_first_read, pushes,
+                     static_cast<unsigned long long>(violations));
+        CHECK(violations == 0);
+        // The landing hook fires at the operation's FIRST receipt read, the recovery scan's
+        // receipt_recovery_status, in every iteration.
+        CHECK(at_first_read == kIterations);
+    };
+    SECTION("(a) adopted success: landing inside the tick") { run(true, false, "a_tick"); }
+    SECTION("(a) adopted success: landing inside the identical push") { run(true, true, "a_push"); }
+    SECTION("(b) late failure: tick race, then one serial recovery push") { run(false, false, "b"); }
+}
+
 
 // ═══════════════════════════════════════════════════════════════════════════
 // #4685 — Guardian's capability filter must key off `boot_inert` alone
@@ -6769,7 +8331,9 @@ TEST_CASE("#4685 AC2 (File, real mechanism): an already-armed rule undergoing a 
         REQUIRE(set_file_test_controls_for_test(*mech, std::move(ctl)));
     }
 
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -6895,7 +8459,9 @@ TEST_CASE("#4685 AC3 (Registry, real mechanism): an already-armed rule undergoin
         REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
     }
 
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -7020,11 +8586,17 @@ TEST_CASE("#4685 AC3 (Registry, real mechanism): an already-armed rule undergoin
 // drive the real engine + a REAL temp file through the fixture's File-typed fake mechanism
 // (the real File mechanism is Windows-only; GuardianStateReader::read_file is not).
 //
-// ARM-TIME EVAL: an accepted arm evaluates the key once itself (the "T_detect ... via=callback-arm"
-// pass inside apply()), so a target that EXISTS when apply() runs is captured before the test
-// can do anything. The failure-path cases (E2/E3/E5/E8) therefore apply against an ABSENT
-// target, break the KV, and only then create the file and evaluate: the capture lands with the
-// store already failing. The explicit evaluate_key calls elsewhere are redundant but harmless.
+// ARM-TIME EVAL: an accepted arm's commit marks the key pending-initial and wakes the
+// convergence scheduler's priority lane, which evaluates the key once ON ITS OWN THREAD.
+// apply() waits for the commit, not for that evaluation, so the evaluation can run after
+// apply() returns, concurrently with whatever the test does next (#9105). A target that
+// EXISTS when apply() runs is therefore captured without the test doing anything. The
+// failure-path cases (E2/E3/E5/E8, E10, #5605 T7) apply against an ABSENT target, break the
+// KV, and only then create the file and evaluate: the capture lands with the store already
+// failing.
+// Because the lane can read the target at any moment, Spark4045Target::write replaces the
+// file atomically (see its comment). The explicit evaluate_key calls elsewhere are
+// redundant but harmless.
 //
 // Waiting discipline: a FORCED persist pass (persist_now_4045) and evaluate_key make the flow
 // synchronous. The background drain worker may ALSO persist after an enqueue wake (its backstop
@@ -7040,10 +8612,31 @@ struct Spark4045Target {
     [[nodiscard]] fs::path file(const std::string& name = "target.txt") const {
         return dir.path / name;
     }
+    // Atomic replace (#9105). Writing the target in place lets a concurrent read (the priority
+    // lane's arm-time evaluation, see the ARM-TIME EVAL note) see the EMPTY file std::ofstream
+    // creates before it flushes, and baseline-on-arm then captures the empty file's hash: E8
+    // failed on exactly that in the 2026-11-30 nightly. Writing a sibling and renaming it over
+    // the target means a read sees no file, the previous content, or the whole new content.
+    // POSIX rename never minds an open reader. On Windows a replacing rename can be refused
+    // while a reader has the target open (the reader's FILE_SHARE_DELETE is necessary but not
+    // sufficient under classic NTFS rename semantics), so the rename is retried, bounded: a
+    // reader holds the target only for the length of one read.
     static void write(const fs::path& p, const std::string& content) {
-        std::ofstream o(p, std::ios::binary | std::ios::trunc);
-        o << content;
-        REQUIRE(o.good());
+        fs::path staged = p;
+        staged += ".yuzu_test_staged";
+        {
+            std::ofstream o(staged, std::ios::binary | std::ios::trunc);
+            o << content;
+            o.close();
+            REQUIRE_FALSE(o.fail());
+        }
+        std::error_code ec;
+        const bool renamed = yuzu::test::spin_until([&] {
+            fs::rename(staged, p, ec);
+            return !ec;
+        });
+        INFO("rename " << staged.string() << " -> " << p.string() << ": " << ec.message());
+        REQUIRE(renamed);
     }
 };
 
@@ -7329,8 +8922,9 @@ TEST_CASE("#4045 E5: the overwrite guard holds on the Spark path (a refusal is c
     REQUIRE(rt != nullptr);
     REQUIRE(yuzu::test::spin_until([&] { return persister->persist_failures() >= 1; }));
     // Parked for good: a late worker cycle must not run the guard between the table coming
-    // back and the direct write below (it could otherwise see the transient stale-schema read
-    // error and degrade to write-anyway, overwriting the record this test sets up).
+    // back and the direct write below: it could read the recreated empty table as Absent and
+    // write and consume the staged capture, or read the record set below and refuse it. (A failed
+    // read, Failed since #9077, writes and consumes nothing, so it would not race.)
     f.engine->drain_worker_for_test()->stop();
 
     // The table returns holding a DIFFERENT well-formed baseline for the same target (as if
@@ -7513,7 +9107,8 @@ TEST_CASE("#4045 E9: the drain worker alone persists a capture (no seam, no appl
     Spark4045Target t;
     SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
     const fs::path target = t.file();
-    Spark4045Target::write(target, "content A"); // PRESENT at apply(): the capture lands inside it
+    // PRESENT at apply(): the arm-time evaluation captures it.
+    Spark4045Target::write(target, "content A");
     const std::string h_a = hash_of_4045(target);
 
     f.apply(make_file_hash_rule("r1", target.string()));
@@ -8236,7 +9831,8 @@ TEST_CASE("#4045 E24: a capture that could not be staged keeps its baseline: a l
     Spark4045Target::write(target, "content A");
     const std::string h_a = hash_of_4045(target);
 
-    rt->fail_next_stage_baseline_for_test(); // consumed by the arm-time evaluation inside apply()
+    // Consumed by the arm-time evaluation (see the ARM-TIME EVAL note).
+    rt->fail_next_stage_baseline_for_test();
     f.apply(make_file_hash_rule("r1", target.string()));
     REQUIRE(yuzu::test::spin_until([&] { return rt->staged_baseline_drops() == 1; }));
     CHECK(rt->staged_baseline_count_for_test() == 0);
@@ -8781,6 +10377,17 @@ TEST_CASE("#4045 E35: stop() persists EVERY staged capture on a healthy store (t
     CHECK(rt->staged_baseline_count_for_test() == 0);
     CHECK(baseline_record_4045(*f.kv, "r0").has_value());
     CHECK(baseline_record_4045(*f.kv, "r199").has_value());
+
+    // A further stop() runs a pass again, over empty staging: no write is attempted (#5641).
+    std::atomic<int> again{0};
+    HookGuard4045 hooks{*f.engine};
+    persister->set_post_write_hook_for_test([&] { ++again; });
+    const auto infos = persister->info_logs_for_test();
+    f.engine->stop();
+    CHECK(again.load() == 0);
+    CHECK(persister->info_logs_for_test() == infos);
+    CHECK(persister->persist_refusals() == 0);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
 }
 
 TEST_CASE("#4045 E36: a pass that attempted nothing (stop predicate true at the first tuple) "
@@ -8994,8 +10601,8 @@ TEST_CASE("#4045 E38: apply_rules holds the ApplyScope for its whole run, and a 
     CHECK(baseline_record_4045(*f.kv, "r9").has_value());
 }
 
-TEST_CASE("#4045 E39: engine stop() runs the Stop pass once, apply_rules runs a Forced pass, and "
-          "a second stop() makes no further attempt",
+TEST_CASE("#4045 E39: engine stop() runs the Stop pass, apply_rules runs a Forced pass, and each "
+          "further stop() makes exactly one more attempt",
           "[spark][guardian][baseline][reconcile]") {
     // Write attempts tell the triggers apart on a failing (fast) store: Forced stops after 3
     // failures, Stop after 1 and a worker pass would be deferred by its backoff.
@@ -9006,6 +10613,7 @@ TEST_CASE("#4045 E39: engine stop() runs the Stop pass once, apply_rules runs a 
     auto* rt = f.engine->spark_runtime_for_test();
     REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister}; // frozen: no real delay can make a later stop() late
     std::atomic<int> writes{0};
     HookGuard4045 hooks{*f.engine};
     persister->set_post_write_hook_for_test([&] { ++writes; });
@@ -9019,7 +10627,11 @@ TEST_CASE("#4045 E39: engine stop() runs the Stop pass once, apply_rules runs a 
     CHECK(writes.load() == 1); // stop(): Stop (RED if it used Forced: 3)
     writes.store(0);
     f.engine->stop(); // what ~GuardianEngine does after an explicit stop()
-    CHECK(writes.load() == 0);
+    CHECK(writes.load() == 1);
+    writes.store(0);
+    f.engine->stop();
+    CHECK(writes.load() == 1);
+    CHECK(persister->persist_failures() == 4); // apply_rules' pass and one per stop()
     CHECK(rt->staged_baseline_count_for_test() == 5);
 }
 
@@ -9119,7 +10731,8 @@ TEST_CASE("#4045 E42: engine stop() marks its start before joining the worker, s
     CHECK(rt->staged_baseline_count_for_test() == 3);
     // The operator-visible ERROR line was emitted from the real stop(), once.
     CHECK(persister->stop_skip_logs_for_test(GuardianBaselinePersister::StopSkip::Stalled) == 1);
-    f.engine->stop(); // what ~GuardianEngine does: no second line
+    f.engine->stop(); // the later pass is late too: no write and no second line
+    CHECK(attempts.load() == 1);
     CHECK(persister->stop_skip_logs_for_test(GuardianBaselinePersister::StopSkip::Stalled) == 1);
 }
 
@@ -9202,18 +10815,39 @@ TEST_CASE("#4045 E44: a clean stop() stages a capture whose staging failed, so t
         CHECK(rt->staged_baseline_count_for_test() == 0);
         CHECK(rt->staged_baseline_drops() == 1); // the stop-time stage succeeded: no new drop
     }
-    SECTION("a second staging failure at stop is counted, not thrown, and loses only that capture") {
+    SECTION("a second staging failure at stop is counted, not thrown, and the next stop() stages "
+            "and saves the capture") {
+        auto* persister = f.engine->baseline_persister_for_test();
+        REQUIRE(persister != nullptr);
+        FakeClock4045 clock{*persister};          // frozen: the second stop() cannot be late
         rt->fail_next_stage_baseline_for_test(2); // the arm-time stage and the stop-time one
         f.apply(make_file_hash_rule("r1", target.string()));
         REQUIRE(yuzu::test::spin_until([&] { return rt->staged_baseline_drops() == 1; }));
         f.engine->stop();
         CHECK(rt->staged_baseline_drops() == 2);
         CHECK_FALSE(baseline_record_4045(*f.kv, "r1").has_value());
-        // The loss has a log line (the drop counter dies with the process): one ERROR line from
-        // the real stop(), and none from the destructor's second stop().
+        // The failure has a log line (the drop counter dies with the process).
         CHECK(f.engine->baseline_stop_unstaged_logs_for_test() == 1);
+        // The next stop() sweeps again and saves the hash committed at arm, not the content the
+        // file holds now. The line is not repeated.
+        Spark4045Target::write(target, "content B, longer");
         f.engine->stop();
         CHECK(f.engine->baseline_stop_unstaged_logs_for_test() == 1);
+        CHECK(rt->staged_baseline_drops() == 2);
+        CHECK(rt->staged_baseline_count_for_test() == 0);
+        const auto rec = baseline_record_4045(*f.kv, "r1");
+        REQUIRE(rec.has_value());
+        CHECK(rec->value("hash", std::string{}) == h_a);
+    }
+    SECTION("a staging failure at every stop() counts each attempt and logs the line once") {
+        rt->fail_next_stage_baseline_for_test(3); // the arm-time stage and two stop-time ones
+        f.apply(make_file_hash_rule("r1", target.string()));
+        REQUIRE(yuzu::test::spin_until([&] { return rt->staged_baseline_drops() == 1; }));
+        f.engine->stop();
+        f.engine->stop();
+        CHECK(rt->staged_baseline_drops() == 3);
+        CHECK(f.engine->baseline_stop_unstaged_logs_for_test() == 1);
+        CHECK_FALSE(baseline_record_4045(*f.kv, "r1").has_value());
     }
     SECTION("a capture that did stage normally is not staged again (no extra drop, one record)") {
         f.apply(make_file_hash_rule("r1", target.string()));
@@ -9347,6 +10981,10 @@ TEST_CASE("#4045 E46: a Stop pass that cannot start inside kBaselineStopLatestSt
         CHECK(rt->staged_baseline_count_for_test() == 3);
         CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 1);
         CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 0);
+        // A second Stop pass is judged from the same mark: skipped again, and no second line.
+        CHECK(persister->persist_staged(*rt, Trig::Stop).skipped_late_start);
+        CHECK(writes.load() == 0);
+        CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 1);
         CHECK(persister->persist_staged(*rt, Trig::Forced).written == 3);
     }
     SECTION("a skipped pass with nothing staged is silent") {
@@ -9398,7 +11036,8 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
     // that each CALL SITE is reached exactly when it should be (a counter beside the log call).
     // spdlog output itself cannot be captured across the agent-core / test-binary image
     // boundary (the same reason as info_logs_for_test), so deleting only the spdlog::error call
-    // inside a site, keeping its counter, is not detected.
+    // inside a site, keeping its counter, is not detected. The counters of the six stop-time loss
+    // lines are also their once-only latches, so each reads 0 or 1.
     using Skip = GuardianBaselinePersister::StopSkip;
     using Trig = GuardianBaselinePersister::Trigger;
     const auto skip_stalled = GuardianBaselinePersister::stop_skip_log_line(Skip::Stalled);
@@ -9407,9 +11046,19 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
     CHECK(skip_stalled != skip_late);
     CHECK(incomplete ==
           "Guardian: the final Spark baseline flush at stop was incomplete (failed=2, "
-          "budget_exhausted=true); staged captures are lost to this process (#4045)");
+          "budget_exhausted=true); staged captures are still unpersisted and are lost if no later "
+          "stop pass saves them (#4045)");
     for (const auto& line : {skip_stalled, skip_late, incomplete})
         CHECK(line.find('\n') == std::string::npos);
+    // A later stop() tries again, so these four do not state a loss as done.
+    for (const auto& line : {incomplete, GuardianBaselinePersister::stop_unstaged_log_line(1),
+                             GuardianBaselinePersister::stop_flush_threw_log_line(),
+                             GuardianBaselinePersister::stop_sweep_threw_log_line()})
+        CHECK(line.find("lost if no later stop pass") != std::string::npos);
+    // A pass skipped as late is skipped again by every later stop(), so the two skip lines do.
+    for (const auto& line : {skip_stalled, skip_late})
+        CHECK(line.find("captures not already saved are lost to this process") !=
+              std::string::npos);
 
     CHECK(skip_stalled.find("skipped the final Spark baseline flush at stop") != std::string::npos);
     CHECK(skip_late.find("skipped the final Spark baseline flush at stop") != std::string::npos);
@@ -9417,17 +11066,19 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
           std::string::npos);
     CHECK(GuardianBaselinePersister::stop_unstaged_log_line(2) ==
           "Guardian: 2 committed Spark baseline capture(s) could not be staged for the final "
-          "flush at stop; they are lost to this process (#4045)");
+          "flush at stop; they are still unpersisted and are lost if no later stop pass stages and "
+          "saves them (#4045)");
     CHECK(GuardianBaselinePersister::stop_unstaged_log_line(1).find('\n') == std::string::npos);
     const auto flush_threw = GuardianBaselinePersister::stop_flush_threw_log_line();
     const auto sweep_threw = GuardianBaselinePersister::stop_sweep_threw_log_line();
     CHECK(flush_threw ==
           "Guardian: the final Spark baseline flush at stop was cut short by an allocation or "
-          "lock failure; captures it had not written are lost to this process (#4045)");
+          "lock failure; captures it had not written are still unpersisted and are lost if no "
+          "later stop pass saves them (#4045)");
     CHECK(sweep_threw ==
           "Guardian: staging the committed Spark baseline captures for the final flush at stop "
-          "failed (an allocation or lock failure); captures that were never staged are lost to "
-          "this process (#4045)");
+          "failed (an allocation or lock failure); captures that were never staged are still "
+          "unpersisted and are lost if no later stop pass stages and saves them (#4045)");
     for (const auto& line : {flush_threw, sweep_threw})
         CHECK(line.find('\n') == std::string::npos);
 
@@ -9449,8 +11100,9 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
         CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 0);
         CHECK(persister->info_logs_for_test() == 2);
     }
-    SECTION("a stop whose pass fails logs the incomplete line once, and not again on the "
-            "destructor's second stop()") {
+    SECTION("a stop whose pass fails logs the incomplete line once, although a second stop() runs "
+            "the pass and fails again") {
+        FakeClock4045 clock{*persister}; // frozen: the second stop() cannot be late
         stage_n_4045(*rt, 2, "e48i");
         fail_baseline_writes_4045(f.db_.path);
         f.engine->stop();
@@ -9458,8 +11110,11 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
         CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 0);
         f.engine->stop();
         CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+        CHECK(persister->persist_failures() == 2);
     }
-    SECTION("a Stop pass cut short by a throw logs the flush-threw line once") {
+    SECTION("a Stop pass cut short by a throw logs the flush-threw line once, and the next stop() "
+            "saves the captures") {
+        FakeClock4045 clock{*persister};
         stage_n_4045(*rt, 2, "e48t");
         const auto before = persister->firewalled_exceptions();
         rt->fail_next_snapshot_for_test();
@@ -9470,6 +11125,34 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
         CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 0);
         f.engine->stop();
         CHECK(f.engine->baseline_stop_flush_threw_logs_for_test() == 1);
+        CHECK(persister->firewalled_exceptions() == before + 1);
+        CHECK(rt->staged_baseline_count_for_test() == 0);
+        CHECK(baseline_record_4045(*f.kv, "r0").has_value());
+        CHECK(baseline_record_4045(*f.kv, "r1").has_value());
+    }
+    SECTION("a Stop pass that throws at every stop() counts each throw and logs the flush-threw "
+            "line once") {
+        FakeClock4045 clock{*persister};
+        stage_n_4045(*rt, 2, "e48t2");
+        const auto before = persister->firewalled_exceptions();
+        rt->fail_next_snapshot_for_test();
+        f.engine->stop();
+        rt->fail_next_snapshot_for_test();
+        f.engine->stop();
+        CHECK(f.engine->baseline_stop_flush_threw_logs_for_test() == 1);
+        CHECK(persister->firewalled_exceptions() == before + 2);
+        CHECK(rt->staged_baseline_count_for_test() == 2);
+    }
+    SECTION("a staging sweep that throws at every stop() counts each throw and logs the "
+            "sweep-threw line once") {
+        FakeClock4045 clock{*persister};
+        const auto before = persister->firewalled_exceptions();
+        rt->fail_next_unstaged_sweep_for_test();
+        f.engine->stop();
+        rt->fail_next_unstaged_sweep_for_test();
+        f.engine->stop();
+        CHECK(f.engine->baseline_stop_sweep_threw_logs_for_test() == 1);
+        CHECK(persister->firewalled_exceptions() == before + 2);
     }
     SECTION("a staging sweep that throws from its lock logs the sweep-threw line once and the "
             "Stop pass still runs") {
@@ -10223,15 +11906,14 @@ TEST_CASE("#5604 stop(): under real SQLITE_BUSY every KV stage is cut at the sto
     // A second connection holds the write lock for the whole stop(): every KV write inside
     // stop() (the loss-ledger write and the Stop pass's baseline write) really waits on a
     // locked database and fails with SQLITE_BUSY.
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
 
     const auto t0 = Clock::now();
     f.engine->stop();
     const auto t1 = Clock::now();
-    sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr);
+    sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr);
 
     const auto ms = [](Clock::time_point a, Clock::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
@@ -10392,12 +12074,11 @@ TEST_CASE("#5604 A1: a worker baseline write cut by stop()'s lowered budget does
         expect_stall_skip = true;
     }
 
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
     const auto release_holder = [&] {
-        sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr);
     };
 
     std::atomic<bool> in_pass{false};
@@ -10498,6 +12179,7 @@ TEST_CASE("#5604 stop(): a lifecycle-journal record that real SQLITE_BUSY keeps 
     REQUIRE(yuzu::test::spin_until([&] { return f.engine->spark_armed_rule_count() == 1; }));
     REQUIRE(yuzu::test::spin_until([&] { return !rt->snapshot_pending().records.empty(); }));
     f.engine->drain_worker_for_test()->stop();
+    FakeClock4045 clock{*persister}; // frozen: the second stop() cannot be late
     HookGuard4045 hooks{*f.engine};
     f.kv->set_busy_timeout(2000ms);
     f.engine->set_stop_busy_timeout_for_test(100ms);
@@ -10509,10 +12191,9 @@ TEST_CASE("#5604 stop(): a lifecycle-journal record that real SQLITE_BUSY keeps 
     Clock::time_point pass_start{};
     persister->set_post_snapshot_hook_for_test([&] { pass_start = Clock::now(); });
 
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
 
     const auto t0 = Clock::now();
     f.engine->stop();
@@ -10538,16 +12219,18 @@ TEST_CASE("#5604 stop(): a lifecycle-journal record that real SQLITE_BUSY keeps 
     }
     CHECK(ms(t0, t1) < 3000.0);
 
-    // The loss is visible: one ERROR line for the pending record(s), the incomplete-flush line
-    // for the lost capture; the destructor's second stop() adds no second journal line.
+    // Both are visible: one ERROR line for the pending record(s) and the incomplete-flush line
+    // for the capture still unpersisted. A second stop() adds no second journal line.
     CHECK(f.engine->journal_stop_pending_logs_for_test() == 1);
     CHECK(rt->pending_journal_depth() >= 1);
     CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
     CHECK(rt->staged_baseline_count_for_test() == 1);
-    // Released first, so the destructor-style second stop() does not spend four more waits.
-    sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr);
+    // Released first, so the second stop() does not wait on the lock again. Its Stop pass saves
+    // the capture the first one could not (#5641).
+    REQUIRE(sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
     f.engine->stop();
     CHECK(f.engine->journal_stop_pending_logs_for_test() == 1);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
 }
 
 TEST_CASE("#5604 the stop-time journal-loss ERROR line names the count and the stage, nothing else",
@@ -10558,16 +12241,15 @@ TEST_CASE("#5604 the stop-time journal-loss ERROR line names the count and the s
     CHECK(line.find("lost when this process exits") != std::string::npos);
 }
 
-TEST_CASE("#5604 stop(): a second stop() after the store healed currently does NOT persist the "
-          "capture the first stop() skipped or failed (the Stop pass runs once per engine, so the "
-          "lateness rule is never consulted again)",
+TEST_CASE("#5641 stop(): a later stop() retries the Stop pass: it saves what an early pass failed "
+          "to write once the store has healed, and a late pass stays skipped (judged from the "
+          "first call's mark)",
           "[spark][guardian][baseline][reconcile][busy]") {
     // run()'s exit ScopeExit calls guardian_->stop() again after AgentImpl::stop() did, and so
-    // does the destructor. begin_stop() is first-call-wins, so a second call would be judged
-    // from the FIRST call's mark if it reached the lateness rule at all; it does not, because
-    // persist_staged_baselines_locked(at_stop) returns at once once baseline_stop_flush_done_
-    // is set. This case pins that outcome, not a design goal: a capture whose first Stop pass
-    // was skipped (or failed) stays unpersisted although the store healed before the second call.
+    // does the destructor. Every call runs the stop-time sweep and a Stop pass. begin_stop() is
+    // first-call-wins, so each later pass is judged for lateness from the FIRST call's mark: a
+    // pass that is late with slow-store evidence makes no write, even on a store that has healed
+    // since.
     using namespace std::chrono_literals;
     using Skip = GuardianBaselinePersister::StopSkip;
     SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
@@ -10577,15 +12259,17 @@ TEST_CASE("#5604 stop(): a second stop() after the store healed currently does N
     REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
     FakeClock4045 clock{*persister};
-    HookGuard4045 hooks{*f.engine};
     f.engine->set_stop_busy_timeout_for_test(100ms); // scaled from 1 s: the lock is real
     stage_n_4045(*rt, 1, "5604b");
 
     // The first stop(): the loss-ledger stage is a real BUSY write that the injected clock
     // counts as one stop busy budget (store trouble), and for the late section the second
-    // journal flush moves the clock to the 18 s latest start.
+    // journal flush moves the clock to the 18 s latest start. The retry_late section moves it
+    // there between the two calls instead.
     bool late_first_stop = false;
+    bool retry_late = false;
     std::atomic<bool> first_stop_running{true};
+    HookGuard4045 hooks{*f.engine}; // after the locals the stage hook captures
     f.engine->set_stop_stage_hook_for_test([&](const char* stage) {
         if (!first_stop_running.load())
             return;
@@ -10597,14 +12281,16 @@ TEST_CASE("#5604 stop(): a second stop() after the store healed currently does N
     SECTION("the first Stop pass was skipped as late with trouble evidence") {
         late_first_stop = true;
     }
+    SECTION("the first Stop pass started early and failed, and the second stop() is late") {
+        retry_late = true;
+    }
     SECTION("control: the first Stop pass started early, ran and failed on the locked store") {
         late_first_stop = false;
     }
 
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
 
     f.engine->stop();
     first_stop_running.store(false);
@@ -10620,17 +12306,1411 @@ TEST_CASE("#5604 stop(): a second stop() after the store healed currently does N
     CHECK(rt->staged_baseline_count_for_test() == 1);
     CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
 
-    // The store heals, and the second stop() (ScopeExit / destructor) runs.
-    REQUIRE(sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
-    const auto skips_late = persister->stop_skip_logs_for_test(Skip::LateStart);
+    // The store heals, and a second stop() runs (in production: run()'s ScopeExit or the destructor).
+    REQUIRE(sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
     const auto failures = persister->persist_failures();
+    if (retry_late) // the first call left the clock 1 s past its mark: this reaches 18 s
+        clock.advance(yuzu::agent::kBaselineStopLatestStart.count() - 1'000);
     f.engine->stop();
 
-    // Currently: the second stop() makes no Stop pass at all. No skip is counted, no write is
-    // attempted, the capture stays staged and unpersisted although the store is healthy.
-    CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == skips_late);
     CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 0);
-    CHECK(persister->persist_failures() == failures);
+    CHECK(persister->persist_failures() == failures); // no new failed pass in any section
+    if (late_first_stop || retry_late) {
+        // Skipped as late. The line is logged once: by the first call in the late section (the
+        // second adds none), by the second call in the retry_late section.
+        CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 1);
+        CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == (retry_late ? 1 : 0));
+        CHECK(rt->staged_baseline_count_for_test() == 1);
+        CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
+    } else {
+        CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 0);
+        CHECK(rt->staged_baseline_count_for_test() == 0);
+        const auto saved = baseline_record_4045(*f.kv, "r0");
+        REQUIRE(saved.has_value());
+        CHECK(saved->value("hash", std::string{}) == std::string(64, 'a'));
+        CHECK(persister->info_logs_for_test() == 1);
+        CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    }
+}
+
+// ── #5641: every stop() call runs the stop-time sweep and a Stop pass ─────────────────────
+TEST_CASE("#5641 stop(): on a store that stays locked each stop() makes one more write attempt, "
+          "keeps the captures staged and logs the incomplete line once",
+          "[spark][guardian][baseline][reconcile][busy]") {
+    using namespace std::chrono_literals;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister}; // frozen: no later stop() can be late
+    std::atomic<int> writes{0};
+    HookGuard4045 hooks{*f.engine};
+    f.engine->set_stop_busy_timeout_for_test(100ms); // scaled from 1 s: the lock is real
+    persister->set_post_write_hook_for_test([&] { ++writes; });
+    stage_n_4045(*rt, 3, "5641n1");
+
+    // Declared after the fixture, so a failing REQUIRE releases the lock before the fixture's
+    // teardown calls stop() again.
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+
+    for (int call = 1; call <= 3; ++call) {
+        INFO("stop() call " << call);
+        f.engine->stop();
+        CHECK(writes.load() == call);
+        CHECK(persister->persist_failures() == static_cast<std::uint64_t>(call));
+        CHECK(rt->staged_baseline_count_for_test() == 3);
+        CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    }
+    REQUIRE(sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
+}
+
+TEST_CASE("#5641 stop(): an early Stop pass's own slow failed write makes later late stop() "
+          "calls skip as stalled",
+          "[spark][guardian][baseline][reconcile]") {
+    // The only slow-store evidence here is the Stop pass's own failed write: the clock moves in
+    // the write hook and by the jump below, so no stop stage is ever slow.
+    using Skip = GuardianBaselinePersister::StopSkip;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    std::atomic<int> writes{0};
+    HookGuard4045 hooks{*f.engine};
+    persister->set_post_write_hook_for_test([&] {
+        ++writes;
+        clock.advance(1'000); // the failed write "took" 1 s, over the 750 ms trouble threshold
+    });
+    fail_baseline_writes_4045(f.db_.path);
+    stage_n_4045(*rt, 1, "5641n8");
+
+    f.engine->stop();
+    f.engine->stop(); // still early: 1 s after the first call's mark
+    CHECK(writes.load() == 2);
+
+    clock.advance(yuzu::agent::kBaselineStopLatestStart.count());
+    heal_baseline_writes_4045(f.db_.path); // a pass that ran now would save the capture
+    f.engine->stop();
+    f.engine->stop();
+
+    CHECK(writes.load() == 2);
+    CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 1);
+    CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 0);
+    CHECK_FALSE(persister->stop_store_trouble_for_test());
+    CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    CHECK(persister->persist_failures() == 2);
     CHECK(rt->staged_baseline_count_for_test() == 1);
     CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
+}
+
+TEST_CASE("#5641 stop(): captures a Stop pass left over its wall budget are written by later "
+          "stop() calls",
+          "[spark][guardian][baseline][reconcile]") {
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+    // Each write takes 600 ms of the injected clock, so the 1 s stop wall ends a pass after two.
+    persister->set_post_write_hook_for_test([&] { clock.advance(600); });
+    stage_n_4045(*rt, 5, "5641n2");
+    const auto saved = [&] {
+        std::string ids;
+        for (int i = 0; i < 5; ++i) {
+            const std::string id = "r" + std::to_string(i);
+            if (baseline_record_4045(*f.kv, id))
+                ids += id + " ";
+        }
+        return ids;
+    };
+
+    f.engine->stop();
+    CHECK(saved() == "r0 r1 ");
+    CHECK(rt->staged_baseline_count_for_test() == 3);
+    CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    f.engine->stop();
+    CHECK(saved() == "r0 r1 r2 r3 ");
+    CHECK(rt->staged_baseline_count_for_test() == 1);
+    CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    f.engine->stop();
+    CHECK(saved() == "r0 r1 r2 r3 r4 ");
+    CHECK(rt->staged_baseline_count_for_test() == 0);
+    CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    CHECK(persister->persist_failures() == 0);
+}
+
+TEST_CASE("#5641 stop(): a capture that fails every time does not starve the others across stop() "
+          "calls",
+          "[spark][guardian][baseline][reconcile]") {
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    fail_baseline_writes_4045(f.db_.path, "baseline:r0");
+    stage_n_4045(*rt, 3, "5641n3");
+
+    f.engine->stop(); // r0 fails and the pass ends on its one failure
+    CHECK(rt->staged_baseline_count_for_test() == 3);
+    CHECK(persister->persist_failures() == 1);
+    f.engine->stop(); // the rotating cursor starts after r0: r1, r2, then r0 again
+    CHECK(rt->staged_baseline_count_for_test() == 1);
+    CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
+    CHECK(baseline_record_4045(*f.kv, "r1").has_value());
+    CHECK(baseline_record_4045(*f.kv, "r2").has_value());
+    CHECK(persister->persist_failures() == 2);
+    heal_baseline_writes_4045(f.db_.path);
+}
+
+TEST_CASE("#5641 ~GuardianEngine: the destructor's stop() saves a capture an earlier stop() could "
+          "not write",
+          "[spark][guardian][baseline][reconcile]") {
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    // Parked first: a live worker would save the staged capture on its own.
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    // A frozen clock that owns its state and has no cleanup object: the persister is destroyed
+    // with the engine below, so nothing may touch it afterwards (FakeClock4045 would).
+    persister->set_clock_for_test(
+        [] { return std::chrono::steady_clock::time_point{} + std::chrono::seconds{1'000}; });
+    fail_baseline_writes_4045(f.db_.path);
+    stage_n_4045(*rt, 1, "5641n4");
+
+    f.engine->stop();
+    heal_baseline_writes_4045(f.db_.path);
+    CHECK(rt->staged_baseline_count_for_test() == 1);
+    CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
+
+    // A test that resets the engine itself skips the fixture destructor's wait for workers.
+    REQUIRE(yuzu::test::spin_until([&] { return f.engine->active_io_workers() == 0; },
+                                   std::chrono::seconds{10}));
+    f.engine.reset(); // ~GuardianEngine calls stop(); the fixture's store outlives the engine
+    CHECK(baseline_record_4045(*f.kv, "r0").has_value());
+}
+
+TEST_CASE("#5641 stop(): two concurrent stop() calls write each staged capture once",
+          "[spark][guardian][baseline][reconcile]") {
+    // A safety case, not a retry check: it also passes when only the first stop() runs the pass.
+    // The threads share only a start flag, so one stop() may finish before the other begins; it
+    // does not prove the two calls overlapped, only that two threads calling stop() write each
+    // capture once and leave nothing staged.
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    std::atomic<int> writes{0};
+    HookGuard4045 hooks{*f.engine};
+    persister->set_post_write_hook_for_test([&] { ++writes; });
+    stage_n_4045(*rt, 3, "5641n5");
+
+    std::atomic<bool> go{false};
+    const auto body = [&] {
+        while (!go.load())
+            std::this_thread::yield();
+        f.engine->stop();
+    };
+    {
+        // Leaving this block releases both threads, then joins them. The order of the
+        // declarations also releases and joins the first one if the second cannot be started.
+        std::thread a;
+        std::thread b;
+        Join4045 join_a{a};
+        Join4045 join_b{b};
+        yuzu::test::ScopeExit start{[&] { go.store(true); }};
+        a = std::thread{body};
+        b = std::thread{body};
+    }
+
+    CHECK(writes.load() == 3);
+    CHECK(persister->info_logs_for_test() == 3);
+    CHECK(persister->persist_refusals() == 0);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
+}
+
+TEST_CASE("#5641 stop(): after a fast failure and no slow-store evidence, a stop() long past the "
+          "latest start still saves the capture",
+          "[spark][guardian][baseline][reconcile]") {
+    // Elapsed time alone does not skip a later pass: the lateness rule needs evidence too.
+    using Skip = GuardianBaselinePersister::StopSkip;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister}; // frozen: the failing write takes no time
+    fail_baseline_writes_4045(f.db_.path);
+    stage_n_4045(*rt, 1, "5641n6");
+
+    f.engine->stop();
+    CHECK(persister->persist_failures() == 1);
+    heal_baseline_writes_4045(f.db_.path);
+    clock.advance(60'000);
+    f.engine->stop();
+
+    CHECK_FALSE(persister->stop_store_trouble_for_test());
+    CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 0);
+    CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 0);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
+    CHECK(baseline_record_4045(*f.kv, "r0").has_value());
+}
+
+TEST_CASE("#5641 stop(): a staged capture whose record is already on file is refused, not "
+          "rewritten",
+          "[spark][guardian][baseline][reconcile]") {
+    // A capture can be saved and still staged (the erase can throw after the write), and a later
+    // stop() pass then meets it. There is no seam for that throw, so this stages the same rule
+    // and path again after the first stop() saved them. The hash differs, so a rewrite would show
+    // in the record.
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    const std::string path = "/yuzu_test_4045_5641n7/0";
+    rt->stage_baseline_for_test("r0", path, std::string(64, 'a'));
+    f.engine->stop();
+    REQUIRE(baseline_record_4045(*f.kv, "r0").has_value());
+    REQUIRE(rt->staged_baseline_count_for_test() == 0);
+    const auto refusals = persister->persist_refusals();
+    rt->stage_baseline_for_test("r0", path, std::string(64, 'b'));
+
+    f.engine->stop();
+
+    CHECK(persister->persist_refusals() == refusals + 1);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
+    const auto rec = baseline_record_4045(*f.kv, "r0");
+    REQUIRE(rec.has_value());
+    CHECK(rec->value("hash", std::string{}) == std::string(64, 'a'));
+}
+
+// ---------------------------------------------------------------------------
+// UP-14: ONE (boot_epoch, emit_seq) sequence across the legacy executor and the Spark
+// runtime. wire_spark_engine() hands the runtime the engine's source; a runtime left on its
+// private epoch-0 source would send Spark lifecycle entries 0/0 and restart the ordinal.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::uint64_t kUp14Epoch = 1'790'000'789ULL;
+
+/// Recording legacy EventSink. Captures `this`: declare it BEFORE the fixture it is wired
+/// into and retire the engine's executor workers (retire_up14_workers) before it destructs.
+struct Up14LegacyCapture {
+    std::mutex mu;
+    std::vector<gpb::GuaranteedStateEvent> events;
+    GuardianEngine::EventSink sink() {
+        return [this](const gpb::GuaranteedStateEvent& ev) {
+            std::lock_guard<std::mutex> lk{mu};
+            events.push_back(ev);
+            return yuzu::agent::LegacySendOutcome::Sent;
+        };
+    }
+    std::vector<gpb::GuaranteedStateEvent> snapshot() {
+        std::lock_guard<std::mutex> lk{mu};
+        return events;
+    }
+};
+
+yuzu::agent::GuardDrift up14_drift(const std::string& rule_id) {
+    yuzu::agent::GuardDrift d;
+    d.guard_type = "service";
+    d.rule_id = rule_id;
+    d.rule_name = rule_id;
+    return d;
+}
+
+/// First sent Spark entry for `rule_id` with lifecycle_kind "armed"; waits for the drain
+/// worker to deliver it.
+OutboxEntry wait_for_sent_armed(SparkReconcileFixture& f, const std::string& rule_id) {
+    REQUIRE(yuzu::test::spin_until([&] {
+        std::lock_guard<std::mutex> lk{f.sent_mu};
+        return std::any_of(f.sent.begin(), f.sent.end(), [&](const OutboxEntry& e) {
+            return e.rule_id == rule_id && e.lifecycle_kind == "armed";
+        });
+    }));
+    std::lock_guard<std::mutex> lk{f.sent_mu};
+    for (const auto& e : f.sent)
+        if (e.rule_id == rule_id && e.lifecycle_kind == "armed")
+            return e;
+    FAIL("armed entry vanished");
+    return {};
+}
+
+/// Every top-level varint field of a serialized event, by FIELD NUMBER, read straight off the
+/// wire - independent of the generated accessor names, so it pins the numbers a server reader
+/// binds to rather than what this build calls them.
+std::map<std::uint32_t, std::uint64_t> wire_varint_fields(const std::string& bytes) {
+    std::map<std::uint32_t, std::uint64_t> out;
+    google::protobuf::io::CodedInputStream in(reinterpret_cast<const std::uint8_t*>(bytes.data()),
+                                              static_cast<int>(bytes.size()));
+    while (true) {
+        const std::uint32_t tag = in.ReadTag();
+        if (tag == 0)
+            break;
+        if (google::protobuf::internal::WireFormatLite::GetTagWireType(tag) ==
+            google::protobuf::internal::WireFormatLite::WIRETYPE_VARINT) {
+            std::uint64_t v = 0;
+            REQUIRE(in.ReadVarint64(&v));
+            out[google::protobuf::internal::WireFormatLite::GetTagFieldNumber(tag)] = v;
+        } else {
+            REQUIRE(google::protobuf::internal::WireFormatLite::SkipField(&in, tag));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("UP-14: legacy a, then a Spark lifecycle entry b, then legacy c draw ONE strictly "
+          "increasing emit_seq under the engine's epoch",
+          "[spark][guardian][reconcile][emit_seq]") {
+    Up14LegacyCapture legacy; // outlives the fixture: its executor worker may still call it
+    SparkReconcileFixture f{0,     std::nullopt,        SparkType::Service,
+                            false, /*wire_first=*/true, kUp14Epoch};
+    yuzu::test::ScopeExit retire([&] {
+        if (f.engine && !f.engine->retire_legacy_sink_workers_for_test(std::chrono::seconds{30}))
+            std::abort(); // a worker still holding `legacy` must not outlive it
+    });
+    f.engine->set_event_sink(legacy.sink());
+
+    yuzu::agent::guardian_emit_drift_for_test(*f.engine, up14_drift("legacy-rule"));
+    REQUIRE(f.engine->flush_legacy_sink_for_test(std::chrono::seconds{5}));
+    f.apply(make_service_rule("r1"));
+    const OutboxEntry b = wait_for_sent_armed(f, "r1");
+    yuzu::agent::guardian_emit_drift_for_test(*f.engine, up14_drift("legacy-rule"));
+    REQUIRE(f.engine->flush_legacy_sink_for_test(std::chrono::seconds{5}));
+
+    const auto evs = legacy.snapshot();
+    REQUIRE(evs.size() == 2);
+    const auto& a = evs[0];
+    const auto& c = evs[1];
+    CHECK(a.boot_epoch() == kUp14Epoch);
+    CHECK(c.boot_epoch() == kUp14Epoch);
+    CHECK(b.boot_epoch == kUp14Epoch); // the runtime drew from the engine's source, not its own
+    REQUIRE(a.emit_seq() > 0);
+    CHECK(b.seq > a.emit_seq());
+    CHECK(c.emit_seq() > b.seq);
+}
+
+TEST_CASE("UP-14: the legacy executor's wire event and a real drained Spark entry carry the "
+          "same emit-pair field numbers (24/25) with the engine's values",
+          "[spark][guardian][reconcile][emit_seq]") {
+    Up14LegacyCapture legacy;
+    SparkReconcileFixture f{0,     std::nullopt,        SparkType::Service,
+                            false, /*wire_first=*/true, kUp14Epoch};
+    yuzu::test::ScopeExit retire([&] {
+        if (f.engine && !f.engine->retire_legacy_sink_workers_for_test(std::chrono::seconds{30}))
+            std::abort();
+    });
+    f.engine->set_event_sink(legacy.sink());
+
+    // Legacy: GuardianEngine::emit_guard_event -> executor offer() -> the captured sink.
+    yuzu::agent::guardian_emit_drift_for_test(*f.engine, up14_drift("legacy-rule"));
+    REQUIRE(f.engine->flush_legacy_sink_for_test(std::chrono::seconds{5}));
+    // Spark: a real runtime entry, drained by the engine's drain worker, mapped by the
+    // production send mapping.
+    f.apply(make_service_rule("r1"));
+    const OutboxEntry entry = wait_for_sent_armed(f, "r1");
+    const auto spark_ev = yuzu::agent::guardian_outbox_entry_to_event(entry, "linux");
+
+    const auto evs = legacy.snapshot();
+    REQUIRE(evs.size() == 1);
+    const auto legacy_fields = wire_varint_fields(evs[0].SerializeAsString());
+    const auto spark_fields = wire_varint_fields(spark_ev.SerializeAsString());
+
+    // Field numbers 24 (boot_epoch) and 25 (emit_seq) on BOTH wire encodings.
+    REQUIRE(legacy_fields.contains(24));
+    REQUIRE(legacy_fields.contains(25));
+    REQUIRE(spark_fields.contains(24));
+    REQUIRE(spark_fields.contains(25));
+    CHECK(legacy_fields.at(24) == kUp14Epoch);
+    CHECK(spark_fields.at(24) == kUp14Epoch);
+    CHECK(legacy_fields.at(25) == evs[0].emit_seq());
+    CHECK(spark_fields.at(25) == entry.seq);
+    CHECK(spark_fields.at(25) > legacy_fields.at(25)); // one sequence: Spark drew second
+}
+
+TEST_CASE("UP-14: the Spark runtime co-owns the engine's emit source and keeps it valid "
+          "after the engine is gone; it is released with the runtime",
+          "[spark][guardian][reconcile][emit_seq]") {
+    std::weak_ptr<yuzu::agent::GuardianEmitSeqSource> weak;
+    {
+        SparkReconcileFixture f{0,     std::nullopt,        SparkType::Service,
+                                false, /*wire_first=*/true, kUp14Epoch};
+        f.apply(make_service_rule("r1")); // runtime present and has drawn at least once
+        std::uint64_t drawn_before = 0;
+        {
+            auto src = f.engine->emit_seq_source_for_test();
+            REQUIRE(src);
+            weak = src;
+            drawn_before = src->last.load();
+            REQUIRE(drawn_before > 0);
+        } // the test keeps no strong reference past here
+
+        // The registered SparkEngine handler owns the runtime (make_handler), so the runtime
+        // outlives the engine - the "detached handler" case the shared_ptr exists for.
+        REQUIRE(f.engine->retire_legacy_sink_workers_for_test(std::chrono::seconds{30}));
+        f.engine.reset();
+        auto still = weak.lock();
+        REQUIRE(still); // alive: only the runtime can be holding it now
+        CHECK(still->boot_epoch == kUp14Epoch);
+        CHECK(still->draw() > drawn_before); // valid memory, still strictly increasing
+        still.reset();
+
+        f.spark_engine.stop(); // drops the registered handler -> the last runtime owner
+        CHECK(weak.expired());
+    }
+    CHECK(weak.expired());
+}
+
+// ── #5605: GuardianEngine::baseline_unpersisted() ─────────────────────────────────────────────
+// The CURRENT staging-map size, read lock-free through the published persister. It is nullopt
+// whenever no persister is published or prefer_spark_ is off (the tag is then omitted), and a
+// present 0 only ever means "no capture waiting at this persister". See the accessor's doc.
+namespace {
+const std::string kHash5605(64, 'a');
+} // namespace
+
+TEST_CASE("#5605 T6: a pass that throws before its first write leaves the backlog visible "
+          "(a pass-end count would read a false 0)",
+          "[spark][guardian][baseline][5605]") {
+    Spark4045Target t; // declared first: outlives the fixture's engine
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop(); // parked: only apply_rules runs a pass
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    REQUIRE(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{0});
+
+    rt->stage_baseline_for_test("r1", "/yuzu_test_5605_t6", kHash5605);
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1});
+
+    // One thrown Forced pass through the engine firewall (apply_rules' drain): the snapshot
+    // throws before any write and staging is untouched.
+    const auto firewalled_before = persister->firewalled_exceptions();
+    rt->fail_next_snapshot_for_test();
+    f.apply(make_file_hash_rule("r2", t.file().string())); // absent target: stages nothing
+    REQUIRE(persister->firewalled_exceptions() == firewalled_before + 1);
+    CHECK(rt->staged_baseline_count_for_test() == 1);
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1});
+}
+
+TEST_CASE("#5605 T7: a failing store holds the gauge at the backlog and a recovered store "
+          "returns it to a present 0",
+          "[spark][guardian][baseline][5605]") {
+    Spark4045Target t;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    const fs::path target = t.file(); // ABSENT at apply(): see the ARM-TIME EVAL note
+    f.engine->drain_worker_for_test()->stop();
+
+    f.apply(make_file_hash_rule("r1", target.string()));
+    fail_baseline_writes_4045(f.db_.path);
+    Spark4045Target::write(target, "content A");
+    eval_initial_4045(*f.engine, target); // staged
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1});
+    const auto failed_pass = persist_now_4045(*f.engine);
+    CHECK(failed_pass.failed == 1);
+    CHECK(f.engine->baseline_persist_failures() >= 1);
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1}); // still waiting
+
+    heal_baseline_writes_4045(f.db_.path);
+    const auto ok_pass = persist_now_4045(*f.engine);
+    CHECK(ok_pass.written == 1);
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{0}); // present, not nullopt
+}
+
+TEST_CASE("#5605 T8: a refused capture leaves the backlog without counting a failure",
+          "[spark][guardian][baseline][5605]") {
+    Spark4045Target t;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    const fs::path target = t.file();
+    f.engine->drain_worker_for_test()->stop();
+    f.apply(make_file_hash_rule("r1", target.string()));
+
+    // A same-fingerprint record already exists: the #4021 overwrite guard refuses the capture.
+    nlohmann::json existing;
+    existing["schema"] = 1;
+    existing["fingerprint"] = baseline_fingerprint_4045(target);
+    existing["hash"] = kHash5605;
+    REQUIRE(f.kv->set(GuardianEngine::kv_namespace(), "baseline:r1", existing.dump()));
+    f.engine->spark_runtime_for_test()->stage_baseline_for_test("r1", target.string(),
+                                                                 std::string(64, 'b'));
+    REQUIRE(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1});
+
+    const auto failures_before = f.engine->baseline_persist_failures();
+    const auto out = persist_now_4045(*f.engine);
+    CHECK(out.refused == 1);
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{0});
+    CHECK(f.engine->baseline_persist_refusals() == 1);
+    CHECK(f.engine->baseline_persist_failures() == failures_before); // cumulative tag unchanged
+}
+
+TEST_CASE("#5605 T9: a re-push that inherits a staged capture does not double-count it",
+          "[spark][guardian][baseline][5605]") {
+    Spark4045Target t;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    const fs::path target = t.file();
+    f.engine->drain_worker_for_test()->stop();
+    fail_baseline_writes_4045(f.db_.path); // rule and journal writes keep succeeding
+    Spark4045Target::write(target, "content A");
+
+    f.apply(make_file_hash_rule("r1", target.string())); // arm-time eval stages the capture
+    // The arm-time evaluation runs on a convergence lane, so the staging is asynchronous to
+    // apply(): bound the wait instead of reading the count once (a 3-in-560 flake otherwise).
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1}; }));
+    f.apply(make_file_hash_rule("r1", target.string())); // same id again: attach_core inherits
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1}); // not 2
+
+    heal_baseline_writes_4045(f.db_.path);
+    (void)persist_now_4045(*f.engine);
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{0});
+}
+
+TEST_CASE("#5605 T10: prefer_spark=false reports nullopt even with a wired, published persister",
+          "[spark][guardian][baseline][5605]") {
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
+    REQUIRE(opened.has_value());
+    KvStore kv{std::move(*opened)};
+    yuzu::agent::SparkEngine spark_engine;
+    REQUIRE(spark_engine.register_mechanism(SparkType::Service,
+                                            std::make_unique<FakeServiceMechanism>())
+                .has_value());
+    spark_engine.start();
+    GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/false};
+    REQUIRE(engine.start_local().has_value());
+    engine.wire_spark_engine(&spark_engine, /*spark_disabled_by_config=*/false,
+                             [](const OutboxEntry&) { return SendResult::Sent; });
+    REQUIRE(engine.spark_availability() == GuardianEngine::SparkAvailability::Available);
+    REQUIRE(engine.baseline_persister_for_test() != nullptr); // the persister IS wired...
+    engine.spark_runtime_for_test()->stage_baseline_for_test("r1", "/yuzu_test_5605_t10", kHash5605);
+    CHECK_FALSE(engine.baseline_unpersisted().has_value()); // ...and the gauge is still dormant
+    engine.stop();
+    spark_engine.stop();
+}
+
+TEST_CASE("#5605 T11: prefer_spark=true reports nullopt before wiring and a present 0 after",
+          "[spark][guardian][baseline][5605]") {
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
+    REQUIRE(opened.has_value());
+    KvStore kv{std::move(*opened)};
+    yuzu::agent::SparkEngine spark_engine;
+    REQUIRE(spark_engine.register_mechanism(SparkType::Service,
+                                            std::make_unique<FakeServiceMechanism>())
+                .has_value());
+    spark_engine.start();
+    GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
+    REQUIRE(engine.start_local().has_value());
+    REQUIRE(engine.spark_availability() == GuardianEngine::SparkAvailability::Unwired);
+    CHECK_FALSE(engine.baseline_unpersisted().has_value());
+
+    engine.wire_spark_engine(&spark_engine, /*spark_disabled_by_config=*/false,
+                             [](const OutboxEntry&) { return SendResult::Sent; });
+    REQUIRE(engine.spark_availability() == GuardianEngine::SparkAvailability::Available);
+    CHECK(engine.baseline_unpersisted() == std::optional<std::uint64_t>{0});
+    engine.stop();
+    spark_engine.stop();
+}
+
+TEST_CASE("#5605 T12: a wiring that fails AFTER the persister was published reads nullopt, "
+          "not a live 0 (Dave's ruling Q1: rollback unpublishes)",
+          "[spark][guardian][baseline][5605]") {
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
+    REQUIRE(opened.has_value());
+    KvStore kv{std::move(*opened)};
+    // A stopped SparkEngine refuses register_consumer ("engine is stopped"), which is the
+    // failure point AFTER the persister is constructed and published and BEFORE the scheduler
+    // and worker exist: the rollback path runs with the persister published.
+    yuzu::agent::SparkEngine spark_engine;
+    spark_engine.start();
+    spark_engine.stop();
+    GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
+    REQUIRE(engine.start_local().has_value());
+    engine.wire_spark_engine(&spark_engine, /*spark_disabled_by_config=*/false,
+                             [](const OutboxEntry&) { return SendResult::Sent; });
+    REQUIRE(engine.spark_availability() == GuardianEngine::SparkAvailability::SparkFailed);
+    // The persister object was constructed (the failure really was after the publish point)
+    // and is still alive for a reader that loaded the pointer before the clear...
+    CHECK(engine.baseline_persister_for_test() != nullptr);
+    // ...but it is no longer published: the gauge is dormant, and the cumulative reader too.
+    CHECK_FALSE(engine.baseline_unpersisted().has_value());
+    CHECK(engine.baseline_persist_failures() == 0);
+}
+
+TEST_CASE("#5605 T12b: a poller reading the heartbeat getters while a wiring fails after the "
+          "publish never sees a value other than nullopt or a present 0",
+          "[spark][guardian][baseline][5605]") {
+    // Written for ThreadSanitizer as much as for the assertions: the getters are lock-free and
+    // read the published persister pointer while wire_spark_engine's rollback clears it.
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
+    REQUIRE(opened.has_value());
+    KvStore kv{std::move(*opened)};
+    yuzu::agent::SparkEngine spark_engine;
+    spark_engine.start();
+    spark_engine.stop(); // register_consumer will refuse: a failure AFTER the publish point
+    GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
+    REQUIRE(engine.start_local().has_value());
+
+    std::atomic<bool> stop_poller{false};
+    std::atomic<bool> bad_value{false};
+    std::atomic<std::uint64_t> reads{0};
+    std::thread poller([&] {
+        while (!stop_poller.load(std::memory_order_acquire)) {
+            const auto v = engine.baseline_unpersisted();
+            if (v && *v != 0) // nothing was ever staged: only nullopt or a present 0 is truthful
+                bad_value.store(true);
+            if (engine.baseline_persist_failures() != 0)
+                bad_value.store(true);
+            reads.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    Join4045 join{poller};
+    // Declared after the join guard so it runs FIRST on any exit, including a REQUIRE that
+    // throws: the poller loops until stop_poller is set, so without this the join would wait
+    // forever. The normal path also stores it (idempotent) before its explicit join below.
+    yuzu::test::ScopeExit stop_on_unwind{
+        [&] { stop_poller.store(true, std::memory_order_release); }};
+    REQUIRE(yuzu::test::spin_until([&] { return reads.load() > 0; })); // the poller is running
+    engine.wire_spark_engine(&spark_engine, /*spark_disabled_by_config=*/false,
+                             [](const OutboxEntry&) { return SendResult::Sent; });
+    const auto reads_at_wire_end = reads.load();
+    REQUIRE(yuzu::test::spin_until([&] { return reads.load() > reads_at_wire_end + 100; }));
+    stop_poller.store(true, std::memory_order_release);
+    poller.join();
+
+    CHECK(engine.spark_availability() == GuardianEngine::SparkAvailability::SparkFailed);
+    CHECK_FALSE(bad_value.load());
+    CHECK_FALSE(engine.baseline_unpersisted().has_value()); // rolled back: dormant, not a live 0
+}
+
+TEST_CASE("#5605 T13: after stop() the residual a failed Stop pass left is still reported, until a "
+          "later stop() saves it",
+          "[spark][guardian][baseline][5605]") {
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister}; // frozen: the second stop() cannot be late
+    fail_baseline_writes_4045(f.db_.path);
+    rt->stage_baseline_for_test("r1", "/yuzu_test_5605_t13", kHash5605);
+    REQUIRE(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1});
+
+    f.engine->stop(); // the Stop pass fails to write it
+    // The persister stays published past stop(), so a heartbeat tick before the thread joins
+    // reports what is still unpersisted.
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1});
+    heal_baseline_writes_4045(f.db_.path);
+    f.engine->stop(); // the later Stop pass saves it (#5641)
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{0});
+}
+
+TEST_CASE("#5605 T13b: baseline_unpersisted() never waits on mtx_",
+          "[spark][guardian][baseline][5605]") {
+    // Probed from another thread while apply_rules holds mtx_ (the post-drain hook runs with
+    // mtx_ held), bounded by spin_until, so a regression to an mtx_-taking getter fails the
+    // CHECK instead of hanging the binary (the E21 shape).
+    Spark4045Target t;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    f.engine->spark_runtime_for_test()->stage_baseline_for_test("r9", "/yuzu_test_5605_t13b",
+                                                                 kHash5605);
+
+    std::atomic<bool> got{false};
+    std::atomic<std::uint64_t> seen{99};
+    std::thread probe;
+    Join4045 join_probe{probe};
+    std::atomic<bool> hook_ok{false};
+    HookGuard4045 hooks{*f.engine};
+    f.engine->set_apply_post_drain_hook_for_test([&] {
+        probe = std::thread([&] {
+            const auto v = f.engine->baseline_unpersisted();
+            seen.store(v ? *v : 1000);
+            got.store(true);
+        });
+        hook_ok.store(yuzu::test::spin_until([&] { return got.load(); }));
+    });
+    f.apply(make_file_hash_rule("r1", t.file().string()));
+    f.engine->set_apply_post_drain_hook_for_test(nullptr);
+    CHECK(hook_ok.load()); // RED if the getter takes mtx_ (it would wait for apply_rules)
+    CHECK(seen.load() <= 1); // r9 may or may not have been drained by apply_rules' own pass
+    if (probe.joinable())
+        probe.join();
+}
+
+// ── #5605: the boot re-arm "no persisted baseline" counter ────────────────────────────────────
+// baseline_rebaselined_at_boot() counts, once per rule per boot, a `file-hash-equals` rule with
+// no authored expected_hash whose boot seed lookup (start_local's walk) found NO record. These
+// pin which read outcomes count, that both backends count once, and that nothing after the
+// walk (apply_rules) does.
+namespace {
+
+/// One restartable incarnation over an existing KV file, with a File mechanism so a
+/// prefer_spark=true engine arms the rule through the real Spark backend. Construction does NOT
+/// wire or start: the test chooses the order.
+struct Boot5605 {
+    std::unique_ptr<KvStore> kv;
+    std::unique_ptr<SparkEngine> spark_engine;
+    FakeServiceMechanism* mechanism{nullptr};
+    std::unique_ptr<GuardianEngine> engine;
+
+    Boot5605(const fs::path& db_path, bool prefer_spark) {
+        auto opened = KvStore::open(db_path);
+        REQUIRE(opened.has_value());
+        kv = std::make_unique<KvStore>(std::move(*opened));
+        spark_engine = std::make_unique<SparkEngine>();
+        auto mech = std::make_unique<FakeServiceMechanism>();
+        mechanism = mech.get();
+        REQUIRE(spark_engine->register_mechanism(SparkType::File, std::move(mech)).has_value());
+        spark_engine->start();
+        engine = std::make_unique<GuardianEngine>(kv.get(), "agent-test", prefer_spark);
+    }
+    Boot5605(const Boot5605&) = delete;
+    Boot5605& operator=(const Boot5605&) = delete;
+    ~Boot5605() {
+        if (mechanism)
+            mechanism->release_all_gates();
+        if (engine &&
+            !yuzu::test::spin_until([this] { return engine->active_io_workers() == 0; },
+                                    std::chrono::seconds{10})) {
+            std::fprintf(stderr, "Boot5605: workers still alive after the bounded wait\n");
+        }
+        engine.reset();
+        spark_engine->stop();
+    }
+    void wire() {
+        engine->wire_spark_engine(spark_engine.get(), /*spark_disabled_by_config=*/false,
+                                  [](const OutboxEntry&) { return SendResult::Sent; });
+        REQUIRE(engine->spark_availability() == GuardianEngine::SparkAvailability::Available);
+    }
+    void put_record(const std::string& rule_id, const std::string& payload) {
+        REQUIRE(kv->set(GuardianEngine::kv_namespace(), "baseline:" + rule_id, payload));
+    }
+    void push(const std::vector<gpb::GuaranteedStateRule>& rules, std::uint64_t generation) {
+        REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(
+                    *engine, push_bytes_5513(rules, generation))
+                    .exit_code == 0);
+    }
+};
+
+/// Phase 1: persist `rules` (full_sync, generation 1) in a throwaway legacy incarnation whose
+/// target is ABSENT, so no baseline is ever captured. Returns the KV path (owned by `rig`).
+fs::path seed_rules_5605(BootRig5513& rig, const std::vector<gpb::GuaranteedStateRule>& rules) {
+    rig.seed(/*prefer_spark=*/false, /*with_spark=*/false, rules, /*generation=*/1);
+    return rig.db_.path;
+}
+
+std::string baseline_json_5605(const std::string& fingerprint, const std::string& hash) {
+    nlohmann::json j;
+    j["schema"] = 1;
+    j["fingerprint"] = fingerprint;
+    j["hash"] = hash;
+    return j.dump();
+}
+
+} // namespace
+
+TEST_CASE("#5605 T14: an Absent record counts exactly once per rule, on the Spark backend and "
+          "on the legacy backend (whose arm seeds a second time)",
+          "[spark][guardian][baseline][boot][5605]") {
+    Spark4045Target t;
+    const fs::path target = t.file(); // never created: nothing can have been captured
+    const auto rule = make_file_hash_rule("r1", target.string());
+    for (const bool prefer_spark : {true, false}) {
+        CAPTURE(prefer_spark);
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(rig, {rule});
+        {
+            // The seed incarnation really left no record, so Absent is what the boot reads.
+            Boot5605 probe{db, false};
+            auto raw = probe.kv->get_entry(GuardianEngine::kv_namespace(), "baseline:r1");
+            REQUIRE(raw.has_value());
+            REQUIRE_FALSE(raw->has_value());
+        }
+        Boot5605 b{db, prefer_spark};
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 0);
+        if (prefer_spark)
+            b.wire(); // the production order: wire BEFORE start_local
+        REQUIRE(b.engine->start_local().has_value());
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 1); // exactly 1, never 2
+    }
+}
+
+TEST_CASE("#5605 T15: a matching persisted record does not count",
+          "[spark][guardian][baseline][boot][5605]") {
+    Spark4045Target t;
+    const fs::path target = t.file();
+    BootRig5513 rig;
+    const fs::path db = seed_rules_5605(rig, {make_file_hash_rule("r1", target.string())});
+    Boot5605 b{db, /*prefer_spark=*/true};
+    b.put_record("r1", baseline_json_5605(baseline_fingerprint_4045(target), kHash5605));
+    b.wire();
+    REQUIRE(b.engine->start_local().has_value());
+    CHECK(b.engine->baseline_rebaselined_at_boot() == 0);
+}
+
+TEST_CASE("#5605 T16: a record for a different target (a retarget) does not count",
+          "[spark][guardian][baseline][boot][5605]") {
+    Spark4045Target t;
+    const fs::path target = t.file();
+    BootRig5513 rig;
+    const fs::path db = seed_rules_5605(rig, {make_file_hash_rule("r1", target.string())});
+    Boot5605 b{db, /*prefer_spark=*/true};
+    b.put_record("r1", baseline_json_5605(baseline_fingerprint_4045(t.file("other.txt")), kHash5605));
+    b.wire();
+    REQUIRE(b.engine->start_local().has_value());
+    CHECK(b.engine->baseline_rebaselined_at_boot() == 0);
+}
+
+namespace {
+
+/// #8019: one boot over a malformed baseline record on BOTH backends (the seed block runs before
+/// the backend fork, so one rule counts exactly once on each). The malformed tally moves, the
+/// Absent tally does not.
+void check_malformed_boot_counts_8019(const std::string& payload) {
+    Spark4045Target t;
+    const fs::path target = t.file();
+    CAPTURE(payload);
+    for (const bool prefer_spark : {true, false}) {
+        CAPTURE(prefer_spark);
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(rig, {make_file_hash_rule("r1", target.string())});
+        Boot5605 b{db, prefer_spark};
+        b.put_record("r1", payload);
+        CHECK(b.engine->baseline_malformed_at_boot() == 0);
+        if (prefer_spark)
+            b.wire(); // the production order: wire BEFORE start_local
+        REQUIRE(b.engine->start_local().has_value());
+        CHECK(b.engine->baseline_malformed_at_boot() == 1); // exactly 1, never 2
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 0); // the Absent tally is untouched
+        CHECK(b.engine->baseline_unreadable_at_boot() == 0);  // #5718: bad data is not a read error
+    }
+}
+
+/// #5718: arm a boot-walk-only READ ERROR for ONE rule's seed lookup. The walk lists the rule
+/// keys up front and reads each rule row just before it re-arms that rule, so dropping the
+/// kv_store table in the re-arm fault hook (after the rule row was read, before the seed read)
+/// makes exactly that seed lookup fail for real ("no such table", KvStore::get_entry returns an
+/// error), and recreating it in the seed-read hook (right after the seed read) lets the rest of
+/// the arm proceed. The hooks capture the path BY VALUE, so no later engine call can reach a
+/// dangling reference. Rules later in key order lose their row with the table, so the ReadError
+/// rule must sort last.
+void arm_seed_read_error_5718(Boot5605& b, const fs::path& db, const std::string& rule_id,
+                              std::shared_ptr<std::atomic<int>> fired) {
+    b.engine->set_rearm_fault_hook_for_test([db, rule_id, fired](const std::string& id) {
+        if (id == rule_id) {
+            drop_kv_store_table_for_test(db);
+            fired->fetch_add(1);
+        }
+    });
+    b.engine->set_seed_read_hook_for_test([db, rule_id, fired](const std::string& id) {
+        if (id == rule_id)
+            recreate_kv_store_table_for_test(db);
+    });
+}
+
+} // namespace
+
+TEST_CASE("#5718: a boot seed READ ERROR counts in the unreadable tally only, once per rule, on "
+          "both backends",
+          "[spark][guardian][baseline][boot][5718]") {
+    Spark4045Target t;
+    const fs::path target = t.file();
+    for (const bool prefer_spark : {true, false}) {
+        CAPTURE(prefer_spark);
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(rig, {make_file_hash_rule("r1", target.string())});
+        Boot5605 b{db, prefer_spark};
+        auto fired = std::make_shared<std::atomic<int>>(0);
+        arm_seed_read_error_5718(b, db, "r1", fired);
+        CHECK(b.engine->baseline_unreadable_at_boot() == 0);
+        if (prefer_spark)
+            b.wire(); // the production order: wire BEFORE start_local
+        REQUIRE(b.engine->start_local().has_value());
+        REQUIRE(fired->load() == 1); // the seam really ran
+        CHECK(b.engine->baseline_unreadable_at_boot() == 1); // exactly 1, never 2
+        CHECK(b.engine->baseline_malformed_at_boot() == 0);   // never double counted
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 0);
+    }
+}
+
+TEST_CASE("#5718: Absent, Malformed and ReadError seed lookups in one boot land in three "
+          "disjoint tallies",
+          "[spark][guardian][baseline][boot][5718]") {
+    Spark4045Target t;
+    for (const bool prefer_spark : {true, false}) {
+        CAPTURE(prefer_spark);
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(
+            rig, {make_file_hash_rule("r1", t.file("a.txt").string()),
+                  make_file_hash_rule("r2", t.file("b.txt").string()),
+                  make_file_hash_rule("r3", t.file("c.txt").string())});
+        Boot5605 b{db, prefer_spark};
+        b.put_record("r2", "{this is not json"); // r1 stays Absent
+        auto fired = std::make_shared<std::atomic<int>>(0);
+        arm_seed_read_error_5718(b, db, "r3", fired); // r3 sorts last: the only read error
+        if (prefer_spark)
+            b.wire();
+        REQUIRE(b.engine->start_local().has_value());
+        REQUIRE(fired->load() == 1);
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 1);
+        CHECK(b.engine->baseline_malformed_at_boot() == 1);
+        CHECK(b.engine->baseline_unreadable_at_boot() == 1);
+    }
+}
+
+TEST_CASE("#5718: a store-wide KV failure at boot leaves the malformed and unreadable tallies "
+          "at 0 (documented limit)",
+          "[spark][guardian][baseline][boot][5718]") {
+    // The boot walk lists the cached rules through KvStore::list(), which returns an empty list
+    // on an error, so a store that is unreadable as a whole presents the walk with ZERO rules and
+    // no seed lookup ever runs: nothing is counted as unreadable. Only a read error for a rule
+    // whose row WAS read in the same walk is counted (the test above). This pins that limit so
+    // a change to it is a deliberate one; the docs say the same.
+    Spark4045Target t;
+    const fs::path target = t.file();
+    for (const bool prefer_spark : {true, false}) {
+        CAPTURE(prefer_spark);
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(rig, {make_file_hash_rule("r1", target.string())});
+        Boot5605 b{db, prefer_spark};
+        if (prefer_spark)
+            b.wire(); // the production order: wire BEFORE start_local
+        drop_kv_store_table_for_test(db); // the whole store fails, before any rule row is read
+        const bool started = b.engine->start_local().has_value();
+        recreate_kv_store_table_for_test(db); // let the teardown flush succeed quietly
+        REQUIRE(started);
+        CHECK(b.engine->baseline_unreadable_at_boot() == 0);
+        CHECK(b.engine->baseline_malformed_at_boot() == 0);
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 0);
+    }
+}
+
+TEST_CASE("#5605 T17a / #8019: a malformed record (bad JSON) counts in the malformed tally, "
+          "not the Absent one, on both backends",
+          "[spark][guardian][baseline][boot][5605][8019]") {
+    check_malformed_boot_counts_8019("{this is not json");
+}
+
+TEST_CASE("#5605 T17b / #8019: a malformed record (wrong schema) counts in the malformed "
+          "tally, not the Absent one, on both backends",
+          "[spark][guardian][baseline][boot][5605][8019]") {
+    Spark4045Target t;
+    nlohmann::json wrong_schema = nlohmann::json::parse(
+        baseline_json_5605(baseline_fingerprint_4045(t.file()), kHash5605));
+    wrong_schema["schema"] = 999;
+    check_malformed_boot_counts_8019(wrong_schema.dump());
+}
+
+TEST_CASE("#8019: an Absent record counts in the Absent tally only, and a matching record or a "
+          "retarget counts in neither",
+          "[spark][guardian][baseline][boot][5605][8019]") {
+    Spark4045Target t;
+    const fs::path target = t.file();
+    for (const bool prefer_spark : {true, false}) {
+        CAPTURE(prefer_spark);
+        { // Absent: the reverse of the malformed cases
+            BootRig5513 rig;
+            const fs::path db = seed_rules_5605(rig, {make_file_hash_rule("r1", target.string())});
+            Boot5605 b{db, prefer_spark};
+            if (prefer_spark)
+                b.wire();
+            REQUIRE(b.engine->start_local().has_value());
+            CHECK(b.engine->baseline_rebaselined_at_boot() == 1);
+            CHECK(b.engine->baseline_malformed_at_boot() == 0);
+            CHECK(b.engine->baseline_unreadable_at_boot() == 0);
+        }
+        { // a matching record (r1) and a retarget, i.e. a fingerprint mismatch (r2)
+            BootRig5513 rig;
+            const fs::path db = seed_rules_5605(
+                rig, {make_file_hash_rule("r1", target.string()),
+                      make_file_hash_rule("r2", t.file("second.txt").string())});
+            Boot5605 b{db, prefer_spark};
+            b.put_record("r1", baseline_json_5605(baseline_fingerprint_4045(target), kHash5605));
+            b.put_record("r2", baseline_json_5605(baseline_fingerprint_4045(t.file("other.txt")),
+                                                  kHash5605));
+            if (prefer_spark)
+                b.wire();
+            REQUIRE(b.engine->start_local().has_value());
+            CHECK(b.engine->baseline_rebaselined_at_boot() == 0);
+            CHECK(b.engine->baseline_malformed_at_boot() == 0);
+            CHECK(b.engine->baseline_unreadable_at_boot() == 0);
+        }
+    }
+}
+
+TEST_CASE("#8019: a malformed record read by an apply_rules push after boot does not count",
+          "[spark][guardian][baseline][boot][5605][8019]") {
+    Spark4045Target t;
+    const auto r1 = make_file_hash_rule("r1", t.file().string());
+    const auto r2 = make_file_hash_rule("r2", t.file("second.txt").string());
+    BootRig5513 rig;
+    const fs::path db = seed_rules_5605(rig, {r1});
+    Boot5605 b{db, /*prefer_spark=*/true};
+    b.wire();
+    REQUIRE(b.engine->start_local().has_value());
+    REQUIRE(b.engine->baseline_malformed_at_boot() == 0);
+    REQUIRE(b.engine->baseline_rebaselined_at_boot() == 1); // r1 was Absent at boot
+    // r2 is new and carries a malformed record: the push reads Malformed in
+    // reconcile_rule_locked, but the boot walk is over, so neither tally moves.
+    b.put_record("r2", "{this is not json");
+    b.push({r1, r2}, 2);
+    CHECK(b.engine->baseline_malformed_at_boot() == 0);
+    CHECK(b.engine->baseline_rebaselined_at_boot() == 1);
+}
+
+TEST_CASE("#5605 T18: an apply_rules push after boot does not count",
+          "[spark][guardian][baseline][boot][5605]") {
+    Spark4045Target t;
+    const auto rule = make_file_hash_rule("r1", t.file().string());
+    BootRig5513 rig;
+    const fs::path db = seed_rules_5605(rig, {rule});
+    Boot5605 b{db, /*prefer_spark=*/true};
+    b.wire();
+    REQUIRE(b.engine->start_local().has_value());
+    REQUIRE(b.engine->baseline_rebaselined_at_boot() == 1);
+    // The same rule again, and a brand-new rule with no record: both read Absent in
+    // reconcile_rule_locked, but the boot walk is over, so neither counts.
+    b.push({rule, make_file_hash_rule("r2", t.file("second.txt").string())}, 2);
+    CHECK(b.engine->baseline_rebaselined_at_boot() == 1);
+}
+
+TEST_CASE("#5605 T19: the count survives an Unwired agent and a throw after the seed read, a "
+          "disabled rule is not counted, and the boot flag is cleared on every exit",
+          "[spark][guardian][baseline][boot][5605]") {
+    Spark4045Target t;
+    const auto rule = make_file_hash_rule("r1", t.file().string());
+
+    SECTION("reversed wiring order: start_local before wire_spark_engine still counts") {
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(rig, {rule});
+        Boot5605 b{db, /*prefer_spark=*/true};
+        REQUIRE(b.engine->start_local().has_value()); // Unwired: the seed read precedes Inert
+        CHECK(b.engine->spark_availability() == GuardianEngine::SparkAvailability::Unwired);
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 1);
+    }
+    SECTION("a disabled rule is never re-armed, so it is not counted") {
+        auto disabled = rule;
+        disabled.set_enabled(false);
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(rig, {disabled});
+        Boot5605 b{db, /*prefer_spark=*/true};
+        b.wire();
+        REQUIRE(b.engine->start_local().has_value());
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 0);
+    }
+    SECTION("a throw AFTER the seed read keeps the count, and the flag is cleared") {
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(rig, {rule});
+        Boot5605 b{db, /*prefer_spark=*/true};
+        b.wire();
+        std::atomic<int> thrown{0};
+        b.engine->set_seed_read_hook_for_test([&](const std::string& rule_id) {
+            if (rule_id == "r1" && thrown.fetch_add(1) == 0)
+                throw std::runtime_error("injected after the seed read"); // boot arm only
+        });
+        REQUIRE(b.engine->start_local().has_value()); // the walk degrades the rule, survives
+        REQUIRE(thrown.load() == 1);
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 1); // counted before the throw
+        // A later push re-reads Absent records for a NEW rule: not counted (the flag is clear).
+        b.push({rule, make_file_hash_rule("r2", t.file("second.txt").string())}, 2);
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 1);
+        b.engine->set_seed_read_hook_for_test(nullptr);
+    }
+}
+
+TEST_CASE("#5605 CH-2 characterisation pin: a retarget followed by a crash moves no boot-scan "
+          "signal, and the next boot silently adopts the target's current content",
+          "[spark][guardian][baseline][boot][5605]") {
+    // This PINS A DOCUMENTED GAP, it does not endorse it. yuzu.guardian_baseline_rebaselined_at_
+    // boot counts only a genuinely ABSENT record. A retarget leaves the OLD target's record in
+    // place (fingerprint mismatch reads as Ok, not counted); if the agent dies before the new
+    // target's capture is persisted, the next boot sees that mismatch and re-baselines from
+    // whatever the new target holds then, with no counter moving. A change that starts counting
+    // the mismatch (or persists the capture earlier) must update this case and the operator
+    // docs together.
+    //
+    // Fault injection: the SQLite trigger the #4045 cases use (baseline writes fail, rule and
+    // journal writes keep succeeding), NOT drop_kv_store_table_for_test: dropping the table
+    // would also drop the cached rules, and the boot would have nothing to re-arm (see T17).
+    // The "crash" is the fixture engine's destruction while the store is still failing: its
+    // stop()-time flush uses the same store and fails, so the staged capture is lost exactly as
+    // it is in a kill (the same outcome as a crash for this store state).
+    Spark4045Target t;
+    const fs::path a = t.file("a.txt");
+    const fs::path b = t.file("b.txt");
+    Spark4045Target::write(a, "content A");
+    Spark4045Target::write(b, "content B as retargeted");
+    const std::string h_b_retargeted = hash_of_4045(b);
+
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop(); // the worker cannot persist behind the test's back
+
+    // Incarnation 1: r1 on A, its capture persisted.
+    f.apply(make_file_hash_rule("r1", a.string()));
+    eval_initial_4045(*f.engine, a);
+    // With the drain worker parked the compliant edge is never sent; the capture is awaited
+    // through the staging count instead.
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1}; }));
+    (void)persist_now_4045(*f.engine);
+    REQUIRE(baseline_record_4045(*f.kv, "r1").has_value());
+    REQUIRE(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{0});
+
+    // The store starts refusing baseline writes; r1 is retargeted to B (the rule write itself
+    // succeeds, so the cached rule now names B). B's capture is staged and cannot be persisted.
+    fail_baseline_writes_4045(f.db_.path);
+    f.apply(make_file_hash_rule("r1", b.string()), /*full_sync=*/false);
+    eval_initial_4045(*f.engine, b);
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1}; }));
+    (void)persist_now_4045(*f.engine); // fails against the injected fault
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1});
+    const auto stale = baseline_record_4045(*f.kv, "r1");
+    REQUIRE(stale.has_value());
+    CHECK(stale->value("fingerprint", std::string{}) == baseline_fingerprint_4045(a)); // OLD target
+
+    // The crash: quiesce the workers (so destruction is orderly), then destroy the engine with
+    // the store still failing. The staged capture for B dies with it.
+    REQUIRE(yuzu::test::spin_until([&] { return f.engine->active_io_workers() == 0; },
+                                   std::chrono::seconds{10}));
+    f.engine.reset();
+    heal_baseline_writes_4045(f.db_.path); // the store is healthy again for the next boot
+    const auto after_crash = baseline_record_4045(*f.kv, "r1");
+    REQUIRE(after_crash.has_value());
+    CHECK(after_crash->value("fingerprint", std::string{}) == baseline_fingerprint_4045(a));
+
+    // While the agent was down, the retargeted file changed. Nothing observed it.
+    Spark4045Target::write(b, "content B as tampered while the agent was down");
+    const std::string h_b_now = hash_of_4045(b);
+    REQUIRE(h_b_now != h_b_retargeted);
+
+    // Incarnation 2 on the same KV file.
+    Boot5605 boot{f.db_.path, /*prefer_spark=*/true};
+    boot.wire();
+    REQUIRE(boot.engine->start_local().has_value());
+    CHECK(boot.engine->baseline_rebaselined_at_boot() == 0); // THE PIN: no signal moved
+
+    // The next baseline is B's CURRENT content, not the capture the agent lost.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            (void)persist_now_4045(*boot.engine);
+            const auto rec = baseline_record_4045(*boot.kv, "r1");
+            return rec && rec->value("fingerprint", std::string{}) == baseline_fingerprint_4045(b);
+        },
+        std::chrono::seconds{10}));
+    const auto adopted = baseline_record_4045(*boot.kv, "r1");
+    REQUIRE(adopted.has_value());
+    CHECK(adopted->value("hash", std::string{}) == h_b_now);
+    CHECK(adopted->value("hash", std::string{}) != h_b_retargeted);
+    CHECK(boot.engine->baseline_rebaselined_at_boot() == 0); // still no signal
+}
+
+// ---------------------------------------------------------------------------
+// #5766 E1: the PRODUCTION `journaled_send` wrapper, its role marker and the sent label.
+//
+// Every other case in this file hands `wire_spark_engine` a send callback and observes the
+// entries it receives, which proves the wiring but not what the production wrapper does
+// around the callback. `GuardianEngine::journaled_send` (the lambda handed to the drain
+// worker) calls the consumer's send inside a detached send-executor worker, and only AFTER the
+// send returns Sent does it call `mark_batch_sent`, the sole place a durable batch gets its
+// `sent` label (`sent_labels_written`). Two properties of that wrapper had no test:
+//   1. the send runs on a thread carrying the `GuardianDetachedWorkerRole` marker (the marker
+//      is what makes a send callback that takes `GuardianEngine::mtx_` abort in debug and
+//      sanitizer builds instead of wedging stop(); the existing death tests cover the
+//      `GuardianIoExecutor` marker, NOT the send executor's, so deleting the send executor's
+//      `GuardianDetachedWorkerRole` left every existing test green);
+//   2. a Sent verdict for a journal-stamped lifecycle entry writes the sent label.
+//
+// Stated limit, deliberately not closed here (#2041): the production send is
+// `AgentImpl::send_guardian_outbox_entry` with its real `stream_write_mu_`; neither is
+// reachable from a unit test. This case pins the wrapper UP TO the callback, not the callback.
+//
+// The case needs no production hook. The marker is read inside the callback, so it is
+// unconditional (no `YUZU_FORCE_WORKER_MUTEX_GUARD` dependency): a spike prototype showed
+// that deleting the role in a release build fails it too (not re-run on this committed case).
+// ---------------------------------------------------------------------------
+namespace {
+
+/// What the E1 send callback saw. Heap-owned and captured BY VALUE (as a shared_ptr) by the
+/// callback: the executor copies the callback into a detached worker that can outlive a
+/// failed assertion's unwind, so it must not borrow a stack frame.
+struct E1SendState5766 {
+    /// One entry the callback was called with (a copy of the fields the assertions read).
+    struct Seen {
+        yuzu::agent::OutboxDomain domain;
+        std::string kind;
+        std::string key;
+        bool last_in_batch;
+        bool link_was_up; ///< the link flag as it read when this call began
+    };
+    std::mutex mu; ///< guards `seen`
+    std::vector<Seen> seen;
+    std::atomic<bool> link_up{false};
+    /// Calls that returned Retain for a STAMPED lifecycle entry (`journal_last_in_batch` and a
+    /// non-empty key): the barrier the test waits on before flipping the link.
+    std::atomic<int> stamped_retains{0};
+    /// -1 unset, else the marker as read inside the call that returned Sent for a stamped
+    /// lifecycle entry (not for whichever entry happens to be sent first).
+    std::atomic<int> marker_on_stamped_sent{-1};
+    /// -1 unset, else 1 if the FIRST Sent lifecycle entry was stamped, 0 if not.
+    std::atomic<int> first_sent_stamped{-1};
+    /// Lifecycle entries the callback has returned Sent for. Incremented INSIDE the callback,
+    /// i.e. before the production wrapper has had a chance to write the label.
+    std::atomic<int> sent_lifecycle{0};
+};
+
+} // namespace
+
+TEST_CASE("#5766 E1: the production journaled_send runs on the role-marked worker and writes "
+          "the sent label",
+          "[spark][guardian][reconcile][drain][5766][5766e1]") {
+    using namespace std::chrono_literals;
+    yuzu::test::TempDbFile db{unique_kv_path()};
+    auto opened = KvStore::open(db.path);
+    REQUIRE(opened.has_value());
+    KvStore kv{std::move(*opened)};
+
+    SparkEngine spark_engine;
+    REQUIRE(spark_engine
+                .register_mechanism(SparkType::Service, std::make_unique<FakeServiceMechanism>())
+                .has_value());
+    spark_engine.start();
+
+    GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
+    // A short periodic bound, so a drain pass runs without waiting for the 5 s backstop
+    // (set before wiring, which is when the worker is built).
+    engine.set_drain_worker_timing_for_test(50);
+    REQUIRE(engine.start_local().has_value());
+
+    auto state = std::make_shared<E1SendState5766>();
+    engine.wire_spark_engine(
+        &spark_engine, /*spark_disabled_by_config=*/false, [state](const OutboxEntry& e) {
+            const bool up = state->link_up.load();
+            const bool lifecycle = e.domain == yuzu::agent::OutboxDomain::Lifecycle;
+            const bool stamped = lifecycle && e.journal_last_in_batch && !e.journal_batch_key.empty();
+            if (up && stamped) {
+                // The marker is true only on a detached send-executor worker. Read it here,
+                // inside the production wrapper's call, on the thread that runs the callback.
+                state->marker_on_stamped_sent.store(
+                    yuzu::agent::on_guardian_detached_worker_thread() ? 1 : 0);
+            }
+            {
+                std::lock_guard<std::mutex> lk{state->mu};
+                state->seen.push_back(
+                    {e.domain, e.lifecycle_kind, e.journal_batch_key, e.journal_last_in_batch, up});
+            }
+            if (!up) {
+                if (stamped)
+                    state->stamped_retains.fetch_add(1);
+                return SendResult::Retain;
+            }
+            if (lifecycle) {
+                int unset = -1;
+                state->first_sent_stamped.compare_exchange_strong(unset, stamped ? 1 : 0);
+                state->sent_lifecycle.fetch_add(1);
+            }
+            return SendResult::Sent;
+        });
+    auto* worker = engine.drain_worker_for_test();
+    REQUIRE(worker != nullptr);
+
+    // One rule through the real push path. No emit_verdicts: the only outbox traffic is the
+    // lifecycle `armed` entry, which is all this case needs.
+    gpb::GuaranteedStatePush push;
+    push.set_full_sync(true);
+    *push.add_rules() = make_service_rule("r1");
+    REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(engine, push.SerializeAsString())
+                .exit_code == 0);
+
+    // The maintenance tick is part of the predicate, not decoration: an io-class arm commits on
+    // a worker and can stage its `armed` record after apply_rules' exit flush has already run,
+    // and from then on only journal_maintenance_tick() persists it (the reconcile fixture's
+    // settle loop ticks for the same reason). The drain worker itself never persists.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            engine.journal_maintenance_tick();
+            return engine.journal_stats().batches_written >= 1 &&
+                   engine.ack_pending_count_for_test() == 0;
+        },
+        10s));
+
+    // Wait until the send has been called with a lifecycle entry that ALREADY carries its batch
+    // stamp (a stamped Retain). The executor copies the entry at launch; a launch taken before
+    // stamp_provenance ran carries an unstamped copy, and if the link came up during that call
+    // it would return Sent with no label ever written. Flipping before this barrier makes the
+    // case red (or green only by luck) for a timing reason.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            engine.journal_maintenance_tick();
+            return state->stamped_retains.load() >= 1;
+        },
+        10s));
+
+    const std::uint64_t labels_before = engine.journal_stats().sent_labels_written;
+    state->link_up.store(true);
+    worker->notify();
+
+    REQUIRE(yuzu::test::spin_until([&] { return state->sent_lifecycle.load() >= 1; }, 10s));
+    // The sink records Sent from INSIDE the callback, before the wrapper's mark_batch_sent has
+    // run, so reading the label counter at this point races it (observed: the stale value in
+    // 100 of 100 plain runs). The send executor reports `running` until the wrapper returns,
+    // i.e. through the label write, so waiting for it to go idle is the barrier. Keep
+    // ticking: the stamped Sent entry is persisted on the same cadence as the armed record.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            engine.journal_maintenance_tick();
+            return !worker->lifecycle_send_exec_for_test().in_flight_snapshot().running &&
+                   state->sent_lifecycle.load() >= 1;
+        },
+        10s));
+
+    // The calls the callback saw, as one INFO so a failure below prints them (a per-line INFO
+    // inside a loop would go out of scope before the assertions run).
+    std::string diagnostics;
+    {
+        std::lock_guard<std::mutex> lk{state->mu};
+        for (const auto& s : state->seen) {
+            diagnostics += "  lifecycle=" +
+                           std::to_string(s.domain == yuzu::agent::OutboxDomain::Lifecycle) +
+                           " kind=" + s.kind + " key=" + s.key +
+                           " last=" + std::to_string(s.last_in_batch) +
+                           " up=" + std::to_string(s.link_was_up) + "\n";
+        }
+    }
+    INFO("send callback calls, in order:\n" << diagnostics);
+    // ENTRY: the entry the wrapper sent is the journal-stamped one.
+    CHECK(state->first_sent_stamped.load() == 1);
+    // EFFECT: the wrapper wrote the sent label. `>=`, not `==`: mark_batch_sent counts every
+    // successful kv write, including a re-sent entry with the same key.
+    CHECK(engine.journal_stats().sent_labels_written >= labels_before + 1);
+    // MARKER: the send ran on a thread carrying GuardianDetachedWorkerRole.
+    CHECK(state->marker_on_stamped_sent.load() == 1);
+
+    engine.stop();
+    spark_engine.stop();
 }

@@ -22,17 +22,25 @@ registry_test_() ->
       {"register and lookup", fun register_and_lookup/0},
       {"lookup missing returns error", fun lookup_missing/0},
       {"deregister removes entry", fun deregister_removes/0},
-      {"monitor auto-cleans on process death", fun monitor_cleanup/0},
       {"re-register same agent_id replaces old", fun reregister_replaces/0},
       {"all_agents returns all ids", fun all_agents_list/0},
       {"agent_count is accurate", fun agent_count_accurate/0},
-      {"pg group membership for plugins", fun pg_plugin_groups/0},
+      {"registered_since counts the registrations at or after a time",
+       fun registered_since_counts_new_registrations/0},
+      {"the registry joins no pg group (the agent process joins its own)",
+       fun no_pg_groups_from_registry/0},
+      {"supersede and deregister-by-id tell the old process it is unrouted",
+       fun old_process_told_unrouted/0},
+      {"local_agent_pids lists only live agent processes",
+       fun local_agent_pids_only_agents/0},
       {"pagination returns correct pages", fun pagination_basic/0},
       {"pagination cursor advances correctly", fun pagination_cursor/0},
       {"deregister non-existent is safe", fun deregister_nonexistent/0},
       {"lookup dead process returns error", fun lookup_dead_process/0},
       %% Pending registration tests
       {"store_pending and take_pending round-trip", fun pending_store_take/0},
+      {"an empty session id is never stored or taken as a pending key",
+       fun pending_empty_key_refused/0},
       {"take_pending returns undefined for unknown session", fun pending_take_unknown/0},
       {"take_pending deletes entry atomically", fun pending_take_deletes/0},
       {"take_pending: exactly one winner under concurrent racers (PR #4299 round 6)",
@@ -66,6 +74,122 @@ cleanup(_) ->
     %% Don't stop the registry — other test suites share it.
     ok.
 
+%% GW-REGISTRY-OWNER-DOWN-001: the registry module's "ETS" and "Cost per
+%% agent" contracts. lookup/1 filters dead PIDs independently of cleanup, so
+%% an error from lookup alone cannot prove the registry handled its DOWN.
+registry_owner_down_lifecycle_test_() ->
+    {setup, fun owner_down_setup/0, fun owner_down_cleanup/1,
+     fun(Fixture) ->
+         {"GW-REGISTRY-OWNER-DOWN-001: remove owned rows, preserve peers, register again",
+          {timeout, 10, fun() -> owner_down_lifecycle(Fixture) end}}
+     end}.
+
+owner_down_setup() ->
+    %% The normal module run may already have a registry. Never replace it or
+    %% claim its resources; the exact-generator run owns the one it starts.
+    Keys = [conn_index, pending_index, max_sessions_per_connection, session_limit_warn],
+    Saved = [{K, persistent_term:get({yuzu_gw_registry, K}, undefined)} || K <- Keys],
+    Stamp = case proplists:get_value(session_limit_warn, Saved) of
+        undefined -> undefined;
+        Ref -> {Ref, atomics:get(Ref, 1)}
+    end,
+    PreviousRegistry = whereis(yuzu_gw_registry),
+    ok = yuzu_gw_test_registry:ensure(),
+    Registry = whereis(yuzu_gw_registry),
+    %% ensure/0 waits out stale ETS owners and replaces leaked mock processes.
+    %% Only stop a replacement linked to this fixture: another concurrent
+    %% setup may have won the shared helper's start race.
+    {links, Links} = process_info(Registry, links),
+    Owned = Registry =/= PreviousRegistry andalso lists:member(self(), Links),
+    Salt = integer_to_binary(erlang:unique_integer([positive, monotonic])),
+    #{registry => Registry, owned => Owned, saved => Saved, stamp => Stamp,
+      actors => [spawn_dummy(), spawn_dummy(), spawn_dummy()],
+      ids => [<<"yuzu_test_owner_down_", Salt/binary>>,
+              <<"yuzu_test_owner_control_", Salt/binary>>],
+      sessions => [<<"yuzu_test_dead_", Salt/binary>>,
+                   <<"yuzu_test_control_", Salt/binary>>,
+                   <<"yuzu_test_replacement_", Salt/binary>>]}.
+
+owner_down_cleanup(#{registry := Registry, owned := Owned, saved := Saved,
+                     stamp := Stamp, actors := Actors, ids := Ids}) ->
+    try
+        %% Unfenced cleanup removes only our unique IDs, even when the test
+        %% failed before its owner-DOWN observation. Await the casts before
+        %% ending the actors, so cleanup does not rely on the tested handler.
+        try
+            [yuzu_gw_registry:deregister_agent(Id) || Id <- Ids],
+            _ = sys:get_state(Registry, 2000)
+        after
+            [owner_down_stop_actor(Pid) || Pid <- Actors]
+        end
+    after
+        case Owned of
+            false -> ok;
+            true ->
+                try gen_server:stop(Registry, normal, 2000)
+                after
+                    [case Value of
+                         undefined -> persistent_term:erase({yuzu_gw_registry, K});
+                         _ -> persistent_term:put({yuzu_gw_registry, K}, Value)
+                     end || {K, Value} <- Saved],
+                    case Stamp of
+                        undefined -> ok;
+                        {Ref, Value} -> atomics:put(Ref, 1, Value)
+                    end
+                end
+        end
+    end.
+
+owner_down_stop_actor(Pid) ->
+    Ref = monitor(process, Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Ref, process, Pid, _} -> ok
+    after 2000 -> demonitor(Ref, [flush]), error({owner_down_actor_did_not_stop, Pid})
+    end.
+
+owner_down_lifecycle(#{registry := Registry, actors := [Victim, Control, Replacement],
+                       ids := [Id, ControlId], sessions := [Session, ControlSession, NewSession]}) ->
+    ?assertEqual(Registry, ets:info(yuzu_gw_agents, owner)),
+    ?assertEqual(Registry, ets:info(yuzu_gw_sessions, owner)),
+    Index = persistent_term:get({yuzu_gw_registry, conn_index}),
+    ?assertEqual(Registry, ets:info(Index, owner)),
+    Request = #{agent_id => Id, hostname => <<"owner-down-host">>},
+    ok = yuzu_gw_registry:register_agent(Id, Victim, Session, [<<"svc">>],
+                                        <<"owner-down-host">>, Request, Victim),
+    ok = yuzu_gw_registry:register_agent(ControlId, Control, ControlSession, [],
+                                        <<"live-control">>, #{}, Control),
+    ?assertMatch({[{Id, Victim, _, Session, [<<"svc">>], _, <<"owner-down-host">>, Request}],
+                  [{Session, Id, Victim, Victim}], [{Victim, Id, Session}]},
+                 owner_down_rows(Id, Session, Victim, Index)),
+    ControlRows = owner_down_rows(ControlId, ControlSession, Control, Index),
+    ?assertMatch({[_], [_], [_]}, ControlRows),
+
+    owner_down_stop_actor(Victim),
+    %% This observes the owner's writes, not a liveness filter. The registry's
+    %% DOWN and our monitor notification are independent, hence the bounded wait.
+    ?assertEqual({[], [], []}, await(fun() ->
+        owner_down_rows(Id, Session, Victim, Index)
+    end, {[], [], []})),
+    ?assertEqual(ControlRows, owner_down_rows(ControlId, ControlSession, Control, Index)),
+    ?assertEqual({ok, Control}, yuzu_gw_registry:lookup(ControlId)),
+
+    ok = yuzu_gw_registry:register_agent(Id, Replacement, NewSession, [<<"svc">>],
+                                        <<"owner-down-host">>, Request, Replacement),
+    ?assertMatch({[{Id, Replacement, _, NewSession, [<<"svc">>], _,
+                   <<"owner-down-host">>, Request}],
+                  [{NewSession, Id, Replacement, Replacement}],
+                  [{Replacement, Id, NewSession}]},
+                 owner_down_rows(Id, NewSession, Replacement, Index)),
+    ?assertEqual([], ets:lookup(yuzu_gw_sessions, Session)),
+    ?assertEqual({ok, Replacement}, yuzu_gw_registry:lookup(Id)),
+    ?assertEqual(Registry, whereis(yuzu_gw_registry)),
+    ?assert(is_process_alive(Registry)),
+    ?assertEqual(ControlRows, owner_down_rows(ControlId, ControlSession, Control, Index)).
+
+owner_down_rows(Id, Session, Connection, Index) ->
+    {ets:lookup(yuzu_gw_agents, Id), ets:lookup(yuzu_gw_sessions, Session),
+     ets:lookup(Index, Connection)}.
+
 %%%===================================================================
 %%% Correctness tests
 %%%===================================================================
@@ -87,14 +211,6 @@ deregister_removes() ->
     registry_barrier(),  %% the deregister cast is async
     ?assertEqual(error, yuzu_gw_registry:lookup(<<"agent-2">>)),
     kill_dummy(Pid).
-
-monitor_cleanup() ->
-    Pid = spawn_dummy(),
-    ok = yuzu_gw_registry:register_agent(<<"agent-3">>, Pid, <<"s">>, [], <<>>),
-    ?assertMatch({ok, _}, yuzu_gw_registry:lookup(<<"agent-3">>)),
-    %% Kill the process — registry should auto-clean via DOWN monitor.
-    kill_dummy(Pid),
-    ?assertEqual(error, await(fun() -> yuzu_gw_registry:lookup(<<"agent-3">>) end, error)).
 
 reregister_replaces() ->
     Pid1 = spawn_dummy(),
@@ -130,14 +246,68 @@ agent_count_accurate() ->
     ?assertEqual(InitialCount,
                  await(fun yuzu_gw_registry:agent_count/0, InitialCount)).
 
-pg_plugin_groups() ->
+registered_since_counts_new_registrations() ->
+    Before = erlang:system_time(millisecond),
+    Old = yuzu_gw_registry:registered_since(Before),
+    Pids = [spawn_dummy() || _ <- lists:seq(1, 4)],
+    Ids = [iolist_to_binary(io_lib:format("since-~b", [I])) || I <- lists:seq(1, 4)],
+    lists:foreach(fun({Id, Pid}) ->
+        ok = yuzu_gw_registry:register_agent(Id, Pid, <<"s">>, [], <<>>)
+    end, lists:zip(Ids, Pids)),
+    After = erlang:system_time(millisecond) + 1,
+    %% the four just registered (plus any a concurrent test registered since)
+    ?assert(yuzu_gw_registry:registered_since(Before) >= Old + 4),
+    %% none registered in the future
+    ?assertEqual(0, yuzu_gw_registry:registered_since(After + 60000)),
+    lists:foreach(fun(Pid) -> kill_dummy(Pid) end, Pids).
+
+no_pg_groups_from_registry() ->
     Pid = spawn_dummy(),
     ok = yuzu_gw_registry:register_agent(<<"pg-agent">>, Pid, <<"s">>, [<<"svc">>, <<"fs">>], <<>>),
-    %% Agent should be in the plugin groups.
-    SvcMembers = pg:get_members(yuzu_gw, {plugin, <<"svc">>}),
-    FsMembers = pg:get_members(yuzu_gw, {plugin, <<"fs">>}),
-    ?assert(lists:member(Pid, SvcMembers)),
-    ?assert(lists:member(Pid, FsMembers)),
+    %% Neither `all_agents', a per-plugin group nor `{agent, Id}': the registry
+    %% makes no pg call (yuzu_gw_registry's module doc).
+    ?assertEqual([], [G || G <- pg:which_groups(yuzu_gw),
+                           lists:member(Pid, pg:get_local_members(yuzu_gw, G))]),
+    ?assertEqual({ok, Pid}, yuzu_gw_registry:lookup(<<"pg-agent">>)),
+    kill_dummy(Pid).
+
+%% The process a registration replaces, and one removed by the unfenced
+%% deregister_agent/1, gets {yuzu_gw_registry, unrouted, AgentId} (so a real
+%% agent leaves `{agent, Id}'); the process that replaced it gets nothing, and a
+%% process re-registering itself is not told.
+old_process_told_unrouted() ->
+    Self = self(),
+    Fwd = fun() -> spawn(fun() -> forward_loop(Self) end) end,
+    Old = Fwd(), New = Fwd(),
+    Id = <<"unrouted-1">>,
+    ok = yuzu_gw_registry:register_agent(Id, Old, <<"u-s1">>, [], <<>>),
+    ok = yuzu_gw_registry:register_agent(Id, Old, <<"u-s1b">>, [], <<>>),
+    ok = yuzu_gw_registry:register_agent(Id, New, <<"u-s2">>, [], <<>>),
+    ?assertEqual({Old, {yuzu_gw_registry, unrouted, Id}}, receive_forwarded()),
+    yuzu_gw_registry:deregister_agent(Id),
+    registry_barrier(),
+    ?assertEqual({New, {yuzu_gw_registry, unrouted, Id}}, receive_forwarded()),
+    ?assertEqual(none, receive_forwarded()),
+    kill_dummy(Old),
+    kill_dummy(New).
+
+forward_loop(To) ->
+    receive
+        stop -> ok;
+        Msg  -> To ! {forwarded, self(), Msg}, forward_loop(To)
+    end.
+
+receive_forwarded() ->
+    receive {forwarded, From, Msg} -> {From, Msg}
+    after 200 -> none
+    end.
+
+%% A routed pid that is not a yuzu_gw_agent process (this stand-in) is left
+%% out: the shutdown drain calls each one and would wait on a stand-in.
+local_agent_pids_only_agents() ->
+    Pid = spawn_dummy(),
+    ok = yuzu_gw_registry:register_agent(<<"lap-1">>, Pid, <<"lap-s">>, [], <<>>),
+    ?assertNot(lists:member(Pid, yuzu_gw_registry:local_agent_pids())),
     kill_dummy(Pid).
 
 pagination_basic() ->
@@ -190,6 +360,15 @@ lookup_dead_process() ->
 %%% Pending registration tests
 %%%===================================================================
 
+pending_empty_key_refused() ->
+    Info = #{agent_id => <<"a-empty">>, agent_info => #{}, peer_addr => <<"1.2.3.4">>},
+    ?assertEqual({error, invalid_session}, yuzu_gw_registry:store_pending(<<>>, Info)),
+    ?assertEqual(undefined, yuzu_gw_registry:take_pending(<<>>)),
+    %% even a row planted directly under <<>> is not handed out
+    ets:insert(yuzu_gw_pending, {<<>>, Info, erlang:monotonic_time(millisecond)}),
+    ?assertEqual(undefined, yuzu_gw_registry:take_pending(<<>>)),
+    ets:delete(yuzu_gw_pending, <<>>).
+
 pending_store_take() ->
     Info = #{agent_id => <<"pending-1">>, peer_addr => <<"1.2.3.4">>},
     ok = yuzu_gw_registry:store_pending(<<"sess-pend-1">>, Info),
@@ -209,8 +388,8 @@ pending_take_deletes() ->
 
 %% Regression pin for the take_pending atomicity fix (PR #4299 round 6).
 %% take_pending is called directly from yuzu_gw_agent_service:subscribe/2, which
-%% grpcbox runs as an independent process per incoming stream, against a `public`
-%% ETS table with no serialization. The old lookup-then-delete let two concurrent
+%% the listener layer (Cowboy) runs as an independent process per incoming
+%% stream, against a `public` ETS table with no serialization. The old lookup-then-delete let two concurrent
 %% Subscribe handlers presenting the SAME session id BOTH consume the one pending
 %% registration, each spawning an agent process and each emitting its own
 %% CONNECTED(S) — a second-CONNECTED-per-session producer that breaks the HA WS-4

@@ -5,6 +5,7 @@
 #include "hard_exit.hpp" // shared TerminateProcess + F3 orphan-drain poll (rung 7.6)
 #include "service_completion.hpp" // #4666 PR-2: service_main/run_service completion handshake
 #include "log_handoff.hpp"        // for drain_log_bounded()
+#include "session_bridge.hpp"     // poke_session_bridge()
 #include "shutdown_deadline_guard.hpp" // kShutdownDeadlineExitCode (shared exit-code taxonomy)
 
 #include <yuzu/agent/agent.hpp>
@@ -85,7 +86,10 @@ void report_status(DWORD current_state, DWORD win32_exit_code = NO_ERROR,
         status.dwCheckPoint = ++g_checkpoint;
         break;
     case SERVICE_RUNNING:
-        status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+        // SESSIONCHANGE: a sign-in, sign-out or unlock wakes the user-session bridge, which would
+        // otherwise find a signed-in user only at its next scheduled look.
+        status.dwControlsAccepted =
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE;
         status.dwCheckPoint = 0;
         g_checkpoint = 0;
         break;
@@ -119,13 +123,19 @@ DWORD WINAPI handler_ex(DWORD control, DWORD /*event_type*/, LPVOID /*event_data
         // the SCM's patience in a worst case.
         //
         // That margin is for ONE watchdog. AgentImpl::stop() and run()'s teardown ScopeExit
-        // each arm their own, independently-budgeted 20s watchdog, and in the worst case the
+        // (and run()'s inline final-teardown block before it) each arm their own, independently-budgeted 20s watchdog, and in the worst case the
         // two compose SEQUENTIALLY in wall-clock time (agent.cpp's kShutdownDeadlineGrace
         // comment has the exact call-graph reasoning) - up to ~40s total, past this 30s hint,
         // with neither individual watchdog firing (external review, PR #3737). In that specific
         // composed-but-neither-fires case the outcome is a CLEAN stop, not a crash: teardown
-        // eventually completes on its own and this handler reaches report_status(SERVICE_STOPPED)
-        // below (line ~260) with its default NO_ERROR exit code. Per SERVICE_FAILURE_ACTIONS_FLAG's
+        // completes and this handler reaches report_status(SERVICE_STOPPED) below (line ~260)
+        // with its default NO_ERROR exit code.
+        //
+        // Neither watchdog covers the command pool's join. The pool destructor waits, with no
+        // bound, for every command still running its plugin to return (#8247, an owner-accepted
+        // residual): a command blocked in the kernel keeps this service in Stopping, with no
+        // reconnect and no restart action, until that call returns. Only a queued ordinary
+        // command is rejected at teardown; a running one is waited for. Per SERVICE_FAILURE_ACTIONS_FLAG's
         // documented semantics, --install-service's SC_ACTION_RESTART recovery actions (main.cpp,
         // #1822) fire ONLY on a process that terminates WITHOUT reporting SERVICE_STOPPED, or one
         // that reports it with a non-zero exit code - a slow-but-clean SERVICE_STOPPED/NO_ERROR
@@ -161,6 +171,13 @@ DWORD WINAPI handler_ex(DWORD control, DWORD /*event_type*/, LPVOID /*event_data
                 g_agent->stop();
         }
         return NO_ERROR;
+    case SERVICE_CONTROL_SESSIONCHANGE: {
+        // Under the agent lock, as STOP is: the bridge lives only as long as the agent does.
+        std::lock_guard<std::mutex> lock(g_agent_mu);
+        if (g_agent)
+            yuzu::agent::poke_session_bridge();
+        return NO_ERROR;
+    }
     case SERVICE_CONTROL_INTERROGATE:
         // The SCM already has our most recent SetServiceStatus report; nothing to
         // resend.
@@ -217,7 +234,7 @@ void WINAPI service_main(DWORD, LPWSTR*) noexcept {
         // No checkpoint-bumping thread runs during this call because it's cheap
         // today (make_agent() in main.cpp: an in-process flag check, one small
         // SQLite open/write, and a trivial in-memory constructor -- the real
-        // startup cost, plugin load and KV/TAR store open, is deliberately deferred
+        // startup cost, plugin load and KV/Echo store open, is deliberately deferred
         // into agent->run() below, past the RUNNING report). If a future change
         // ever moves real work into the factory ahead of run(), this single
         // 30s-hint START_PENDING report stops being long enough and needs either a

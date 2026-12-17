@@ -31,6 +31,8 @@
 #include <libpq-fe.h>
 
 #include <algorithm>
+#include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -142,6 +144,176 @@ TEST_CASE("evaluate_scope: from_result_set is owner-scoped (no cross-operator ta
     }
 }
 
+TEST_CASE("evaluate_scope: LEN/STARTSWITH-wrapped from_result_set atoms get the owner check and "
+          "the same membership as the bare atom",
+          "[pg][scope][result_set][authz]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResultSetStore store(pool);
+    REQUIRE(store.is_open());
+
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    (void)registry.register_agent(info("agent-win"));
+    (void)registry.register_agent(info("agent-lin"));
+
+    CreateRequest cr;
+    cr.owner_principal = "alice";
+    cr.name = "alice-suspects";
+    cr.source_kind = std::string(source_kind::kManualCurate);
+    cr.source_payload = "{}";
+    auto set = store.create_materialized(cr, {"agent-win"});
+    REQUIRE(set.has_value());
+
+    // A collector that matched the raw attribute never saw these references, so none of the
+    // checks below ran: the atom resolved empty for every agent.
+    const std::string wrapped_forms[] = {
+        "LEN(from_result_set:" + set->id + ") == 4",
+        "STARTSWITH(from_result_set:" + set->id + ", \"t\")",
+    };
+    for (const auto& text : wrapped_forms) {
+        INFO("scope expression: " << text);
+        auto expr = yuzu::scope::parse(text);
+        REQUIRE(expr.has_value());
+
+        auto owner = registry.evaluate_scope(*expr, nullptr, nullptr, &store, "alice");
+        REQUIRE(owner.has_value());
+        REQUIRE(owner->size() == 1);
+        CHECK(has(*owner, "agent-win"));
+        CHECK_FALSE(has(*owner, "agent-lin"));
+
+        auto foreign = registry.evaluate_scope(*expr, nullptr, nullptr, &store, "bob");
+        REQUIRE_FALSE(foreign.has_value());
+        CHECK(foreign.error().kind == ScopeEvalError::Kind::OwnerCheckFailed);
+
+        auto no_principal = registry.evaluate_scope(*expr, nullptr, nullptr, &store, "");
+        REQUIRE_FALSE(no_principal.has_value());
+        CHECK(no_principal.error().kind == ScopeEvalError::Kind::PrincipalUnresolved);
+    }
+
+    // NOT over a wrapped atom for an unknown set must abort, never invert to match-all.
+    auto unknown = yuzu::scope::parse("NOT STARTSWITH(from_result_set:rs_does_not_exist, \"t\")");
+    REQUIRE(unknown.has_value());
+    auto aborted = registry.evaluate_scope(*unknown, nullptr, nullptr, &store, "alice");
+    REQUIRE_FALSE(aborted.has_value());
+    CHECK(aborted.error().kind == ScopeEvalError::Kind::OwnerCheckFailed);
+}
+
+// ── A set that is not ready or is incomplete must not be used under NOT ─────
+
+TEST_CASE("evaluate_scope: a result set that is not ready or is incomplete is not used under NOT",
+          "[pg][scope][result_set][incomplete]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResultSetStore store(pool);
+    REQUIRE(store.is_open());
+
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    (void)registry.register_agent(info("agent-win"));
+    (void)registry.register_agent(info("agent-lin"));
+
+    auto async_req = [](const char* name) {
+        CreateRequest r;
+        r.owner_principal = "alice";
+        r.name = name;
+        r.source_kind = std::string(source_kind::kEchoQuery);
+        r.source_payload = R"({"sql":"SELECT 1"})";
+        return r;
+    };
+    auto eval = [&](const std::string& text) {
+        auto expr = yuzu::scope::parse(text);
+        REQUIRE(expr.has_value());
+        return registry.evaluate_scope(*expr, nullptr, nullptr, &store, "alice");
+    };
+    // A pending set may still fill (transient); a failed set, or an incomplete one where a missing
+    // member would match, will not change by retrying (permanent). The detail names the caller's
+    // own set and the cause.
+    auto aborts_unusable = [&](const std::string& text, const std::string& id,
+                               const std::string& cause) {
+        auto r = eval(text);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().kind == (cause == "pending"
+                                     ? ScopeEvalError::Kind::ResultSetUnusable
+                                     : ScopeEvalError::Kind::ResultSetUnusablePermanent));
+        CHECK(r.error().detail == "cause=" + cause + " result_set=" + id);
+    };
+
+    auto pending = store.create_pending(async_req("p"), "exec-p");
+    auto failed = store.create_pending(async_req("f"), "exec-f");
+    auto partial = store.create_pending(async_req("a"), "exec-a");
+    auto timed_out = store.create_pending(async_req("t"), "exec-t");
+    auto complete = store.create_pending(async_req("c"), "exec-c");
+    REQUIRE(pending.has_value());
+    REQUIRE(failed.has_value());
+    REQUIRE(partial.has_value());
+    REQUIRE(timed_out.has_value());
+    REQUIRE(complete.has_value());
+    store.mark_failed(failed->id, "bound exceeded");
+    REQUIRE(store.materialize(partial->id, {"agent-win"}, 1, 0).has_value());
+    REQUIRE(store.materialize(timed_out->id, {"agent-win"}, 0, 3).has_value());
+    REQUIRE(store.materialize(complete->id, {"agent-win"}, 0, 0).has_value());
+
+    SECTION("NOT over a pending, failed, partial or timed-out set aborts") {
+        aborts_unusable("NOT from_result_set:" + pending->id, pending->id, "pending");
+        aborts_unusable("NOT from_result_set:" + failed->id, failed->id, "failed");
+        aborts_unusable("NOT from_result_set:" + partial->id, partial->id, "incomplete");
+        aborts_unusable("NOT from_result_set:" + timed_out->id, timed_out->id, "incomplete");
+    }
+    SECTION("a positive reference to a pending or failed set also aborts (no membership yet)") {
+        aborts_unusable("from_result_set:" + pending->id, pending->id, "pending");
+        aborts_unusable("from_result_set:" + failed->id, failed->id, "failed");
+    }
+    SECTION("NOT over a complete set resolves to the complement") {
+        auto r = eval("NOT from_result_set:" + complete->id);
+        REQUIRE(r.has_value());
+        REQUIRE(r->size() == 1);
+        CHECK(has(*r, "agent-lin"));
+    }
+    SECTION("a positive reference to an incomplete set still resolves (it can only under-match)") {
+        auto r = eval("from_result_set:" + partial->id);
+        REQUIRE(r.has_value());
+        REQUIRE(r->size() == 1);
+        CHECK(has(*r, "agent-win"));
+        auto t = eval("from_result_set:" + timed_out->id);
+        REQUIRE(t.has_value());
+        CHECK(has(*t, "agent-win"));
+    }
+    SECTION("double negation: an even NOT depth is a positive use") {
+        auto r = eval("NOT NOT from_result_set:" + partial->id);
+        REQUIRE(r.has_value());
+        CHECK(has(*r, "agent-win"));
+        aborts_unusable("NOT NOT NOT from_result_set:" + partial->id, partial->id, "incomplete");
+    }
+    SECTION("mixed: A AND NOT incomplete aborts, A AND positive incomplete resolves") {
+        aborts_unusable("ostype != \"x\" AND NOT from_result_set:" + partial->id, partial->id, "incomplete");
+        auto r = eval("hostname != \"x\" AND from_result_set:" + partial->id);
+        REQUIRE(r.has_value());
+    }
+    SECTION("an OR branch does not hide a NOT over an incomplete set") {
+        aborts_unusable("ostype != \"x\" OR NOT from_result_set:" + partial->id, partial->id, "incomplete");
+    }
+    SECTION("the same incomplete set used in both polarities aborts") {
+        aborts_unusable("from_result_set:" + partial->id + " AND NOT from_result_set:" + partial->id,
+                        partial->id, "incomplete");
+    }
+    SECTION("an inverted comparison or a wrapped atom needs a complete set") {
+        aborts_unusable("STARTSWITH(from_result_set:" + partial->id + ", \"r\")", partial->id, "incomplete");
+        aborts_unusable("LEN(from_result_set:" + partial->id + ") == 0", partial->id, "incomplete");
+    }
+    SECTION("a non-owner never learns the state of another operator's pending set") {
+        auto expr = yuzu::scope::parse("NOT from_result_set:" + pending->id);
+        REQUIRE(expr.has_value());
+        auto r = registry.evaluate_scope(*expr, nullptr, nullptr, &store, "bob");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().kind == ScopeEvalError::Kind::OwnerCheckFailed);
+    }
+}
+
 // ── Dispatch-time alias resolution (PR-E) ────────────────────────────────────
 
 TEST_CASE("resolve_scope_aliases: rewrites owner aliases, leaves ids/non-owners",
@@ -187,6 +359,182 @@ TEST_CASE("resolve_scope_aliases: rewrites owner aliases, leaves ids/non-owners"
     SECTION("an alias inside a quoted literal is never rewritten") {
         const std::string e = "hostname == \"from_result_set:alice-suspects\"";
         CHECK(resolve_scope_aliases(e, "alice", &store) == e);
+    }
+}
+
+// Quoted-literal escape handling (#8419). The scanners skip a quoted literal
+// with the engine's read_string escape rule: a backslash followed by the ACTIVE
+// quote or a backslash is an escaped pair; any other backslash is literal. The
+// resolver copies the raw span verbatim (backslashes included).
+TEST_CASE("scope text scanners: escaped quotes in literals follow the engine's escape rule",
+          "[pg][scope][result_set][authz]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResultSetStore store(pool);
+    REQUIRE(store.is_open());
+
+    CreateRequest cr;
+    cr.owner_principal = "alice";
+    cr.name = "alice-suspects";
+    cr.source_kind = std::string(source_kind::kManualCurate);
+    cr.source_payload = "{}";
+    auto set = store.create_materialized(cr, {"agent-win"});
+    REQUIRE(set.has_value());
+    const std::string canonical = "from_result_set:" + set->id;
+    const std::string alias_ref = "from_result_set:alice-suspects";
+    const std::string ghost_ref = "from_result_set:rs_ghost";
+
+    // Resolver: `outside` = the expression text with the ref OUTSIDE any literal,
+    // `inside` = the same shape with the ref INSIDE the literal.
+    auto rewritten = [&](const std::string& e, const std::string& expect_rewritten) {
+        auto r = resolve_scope_aliases(e, "alice", &store);
+        REQUIRE(r.has_value());
+        CHECK(*r == expect_rewritten);
+    };
+    auto unchanged = [&](const std::string& e) { rewritten(e, e); };
+    auto flagged = [&](const std::string& e, size_t n) {
+        auto f = scope_refs_failing_owner_check(e, "alice", &store);
+        REQUIRE(f.has_value());
+        CHECK(f->size() == n);
+        if (n == 1)
+            CHECK((*f)[0] == "rs_ghost");
+    };
+
+    SECTION("issue #8419: an escaped quote does not end the literal, the later ref is rewritten") {
+        const std::string pre = "hostname == \"a\\\" x\" AND ";
+        REQUIRE(yuzu::scope::parse(pre + alias_ref).has_value());
+        rewritten(pre + alias_ref, pre + canonical);
+        flagged(pre + ghost_ref, 1);
+    }
+    SECTION("a ref inside a literal that contains an escaped quote is NOT rewritten or flagged") {
+        const std::string e = "hostname == \"a\\\" " + alias_ref + "\"";
+        REQUIRE(yuzu::scope::parse(e).has_value()); // one string literal
+        unchanged(e);
+        flagged("hostname == \"a\\\" " + ghost_ref + "\"", 0);
+    }
+    SECTION("a backslash before a non-escape char is literal: C:\\temp") {
+        const std::string pre = "hostname == \"C:\\temp\" AND ";
+        REQUIRE(yuzu::scope::parse(pre + alias_ref).has_value());
+        rewritten(pre + alias_ref, pre + canonical);
+        flagged(pre + ghost_ref, 1);
+    }
+    SECTION("trailing backslash before the closing quote: the engine reads \\\" as an escape") {
+        // Deliberate: the engine treats `\"` as an escape, so `"C:\dir\"` has no
+        // closing quote and the literal runs to the end of the input (the engine
+        // reports `unterminated string`). The scanners agree: nothing after it is
+        // outside a literal. Do not "fix" this.
+        const std::string e = "hostname == \"C:\\dir\\\" AND " + alias_ref;
+        CHECK_FALSE(yuzu::scope::parse(e).has_value());
+        unchanged(e);
+        flagged("hostname == \"C:\\dir\\\" AND " + ghost_ref, 0);
+    }
+    SECTION("a backslash before the OTHER quote type is not an escape") {
+        const std::string dq = "hostname == \"a\\' b\" AND ";
+        REQUIRE(yuzu::scope::parse(dq + alias_ref).has_value());
+        rewritten(dq + alias_ref, dq + canonical);
+        flagged(dq + ghost_ref, 1);
+        const std::string sq = "hostname == 'a\\\" b' AND ";
+        REQUIRE(yuzu::scope::parse(sq + alias_ref).has_value());
+        rewritten(sq + alias_ref, sq + canonical);
+        flagged(sq + ghost_ref, 1);
+    }
+    SECTION("single quote as the active quote honours \\' and \\\\") {
+        const std::string pre = "hostname == 'a\\' x' AND ";
+        REQUIRE(yuzu::scope::parse(pre + alias_ref).has_value());
+        rewritten(pre + alias_ref, pre + canonical);
+        flagged(pre + ghost_ref, 1);
+        const std::string inside = "hostname == 'a\\' " + alias_ref + "'";
+        REQUIRE(yuzu::scope::parse(inside).has_value());
+        unchanged(inside);
+        flagged("hostname == 'a\\' " + ghost_ref + "'", 0);
+        const std::string pair = "hostname == 'a\\\\' AND ";
+        REQUIRE(yuzu::scope::parse(pair + alias_ref).has_value());
+        rewritten(pair + alias_ref, pair + canonical);
+    }
+    SECTION("runs of backslashes before a quote: pairs, then an optional escape") {
+        // Two backslashes = one escaped pair, so the quote CLOSES the literal.
+        const std::string even = "hostname == \"a\\\\\" AND ";
+        REQUIRE(yuzu::scope::parse(even + alias_ref).has_value());
+        rewritten(even + alias_ref, even + canonical);
+        flagged(even + ghost_ref, 1);
+        // Three backslashes = a pair plus an escaped quote: the literal runs on.
+        const std::string odd_outside = "hostname == \"a\\\\\\\" x\" AND ";
+        REQUIRE(yuzu::scope::parse(odd_outside + alias_ref).has_value());
+        rewritten(odd_outside + alias_ref, odd_outside + canonical);
+        const std::string odd_inside = "hostname == \"a\\\\\\\" " + alias_ref + "\"";
+        REQUIRE(yuzu::scope::parse(odd_inside).has_value());
+        unchanged(odd_inside);
+        flagged("hostname == \"a\\\\\\\" " + ghost_ref + "\"", 0);
+    }
+    SECTION("a lone trailing backslash and an unterminated literal are bounded") {
+        // The ref precedes the literal; the scanners must stop at the end of the
+        // input without reading past it (the escape check requires a following
+        // character, and the helper returns expr.size() when unterminated).
+        const std::string trailing = " AND hostname == \"abc\\";
+        rewritten(alias_ref + trailing, canonical + trailing);
+        flagged(ghost_ref + trailing, 1);
+        const std::string trailing_pair = " AND hostname == \"abc\\\\";
+        rewritten(alias_ref + trailing_pair, canonical + trailing_pair);
+        const std::string unterminated = " AND hostname == \"abc " + alias_ref;
+        rewritten(alias_ref + unterminated, canonical + unterminated);
+        flagged(ghost_ref + " AND hostname == \"abc " + ghost_ref, 1);
+        // A lone quote as the very last character.
+        const std::string lone_quote = " AND hostname == \"";
+        rewritten(alias_ref + lone_quote, canonical + lone_quote);
+    }
+    SECTION("exact-size heap buffers: no read past the end (ASan-observable)") {
+        // Longer than the SSO threshold and held in an exact-size allocation, so a
+        // one-byte over-read lands in the redzone instead of a NUL terminator.
+        auto exact = [&](const std::string& s) {
+            auto buf = std::make_unique<char[]>(s.size());
+            std::memcpy(buf.get(), s.data(), s.size());
+            return std::pair{std::move(buf), s.size()};
+        };
+        const std::string trailing = alias_ref + " AND hostname == \"abc\\";
+        const std::string unterminated = alias_ref + " AND hostname == \"abcdefgh";
+        const std::string lone_quote = alias_ref + " AND hostname == \"";
+        const std::string ghost_trailing = ghost_ref + " AND hostname == \"abc\\";
+        for (const auto* c : {&trailing, &unterminated, &lone_quote}) {
+            REQUIRE(c->size() > 16);
+            auto [buf, n] = exact(*c);
+            auto r = resolve_scope_aliases(std::string_view{buf.get(), n}, "alice", &store);
+            REQUIRE(r.has_value());
+            CHECK(*r == canonical + c->substr(alias_ref.size()));
+        }
+        auto [gbuf, gn] = exact(ghost_trailing);
+        auto f = scope_refs_failing_owner_check(std::string_view{gbuf.get(), gn}, "alice", &store);
+        REQUIRE(f.has_value());
+        REQUIRE(f->size() == 1);
+        CHECK((*f)[0] == "rs_ghost");
+    }
+    SECTION("1 MiB adversarial literals: both scanners return, output is sane") {
+        constexpr size_t kMiB = 1024 * 1024;
+        // The leading owned ref keeps the scanners from short-circuiting; it is an
+        // rs_ id, so the resolver leaves it as-is and the owner check passes.
+        const std::string head = canonical + " AND hostname == ";
+        std::string alt;
+        for (size_t i = 0; i < kMiB; ++i)
+            alt += (i % 2 == 0) ? '"' : '\'';
+        std::string esc_quotes = "\"";
+        while (esc_quotes.size() < kMiB)
+            esc_quotes += "\\\"";
+        // The backslash run opens with a quote so it is a literal, not bare text.
+        for (const std::string& junk : {"\"" + std::string(kMiB, '\\'), alt, esc_quotes}) {
+            const std::string e = head + junk;
+            auto r = resolve_scope_aliases(e, "alice", &store);
+            REQUIRE(r.has_value());
+            CHECK(*r == e);
+            auto f = scope_refs_failing_owner_check(e, "alice", &store);
+            REQUIRE(f.has_value());
+            CHECK(f->empty());
+        }
+    }
+    SECTION("an expression with escapes and no rewritable alias is byte-identical") {
+        const std::string e = "hostname == \"a\\\\\" AND ostype == \"C:\\temp\" AND NOT hostname == "
+                              "\"q\\\" " + ghost_ref + "\"";
+        unchanged(e);
+        flagged(e, 0);
     }
 }
 

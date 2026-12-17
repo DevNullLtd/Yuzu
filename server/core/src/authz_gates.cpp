@@ -8,7 +8,10 @@
 #include "rest_a4_envelope_http.hpp"
 #include "service_scope_policy.hpp" // authz::kServiceTagKey — #3289 single confinement-key definition
 
-#include <yuzu/metrics.hpp> // MetricsRegistry — #4031 topology-floor-denied counter
+#include <yuzu/log_token.hpp>
+#include <yuzu/metrics.hpp> // MetricsRegistry: #4031 topology-floor-denied counter
+
+#include <spdlog/spdlog.h>
 
 #include <cassert>
 #include <expected>
@@ -17,6 +20,21 @@
 #include <unordered_set>
 
 namespace yuzu::server {
+
+void authz::seed_service_scope_unrestricted_refusal_metrics(yuzu::MetricsRegistry& metrics) {
+    metrics.describe("yuzu_server_authz_service_scope_unrestricted_refused_total",
+                     "Requests refused because a service-scoped session would have been handed "
+                     "unrestricted list authority, by gate (fleet_read, list_read) and site "
+                     "(engine_entry = a corrupted scope_service on an engine credential, "
+                     "refused 403; postcondition = the admit would have been unrestricted, "
+                     "refused 500). Any non-zero value is an authorization invariant violation: "
+                     "investigate the audit trail for the principal.",
+                     "counter");
+    for (const char* gate : {"fleet_read", "list_read"})
+        for (const char* site : {"engine_entry", "postcondition"})
+            metrics.counter("yuzu_server_authz_service_scope_unrestricted_refused_total",
+                            {{"gate", gate}, {"site", site}});
+}
 
 const char* authz::ceiling_degrade_reason(std::string_view read_error) noexcept {
     // Closed label set of yuzu_server_rbac_read_degrade_total for the ceiling read:
@@ -76,9 +94,104 @@ void AuthRoutes::respond_ceiling_degraded(const httplib::Request& req, httplib::
                     "application/json");
 }
 
+ScopedGateOutcome AuthRoutes::service_ceiling_pair(const httplib::Request& req,
+                                                   httplib::Response& res,
+                                                   const auth::Session& session,
+                                                   const std::string& securable_type,
+                                                   const std::string& operation,
+                                                   bool write_response) {
+    if (session.token_scope_service.empty())
+        return ScopedGateOutcome::Admitted;
+    const std::string perm = securable_type + ":" + operation;
+    // No RBAC store is no verdict: refused as an unreadable ceiling, never admitted.
+    const authz::CeilingResult ceiling =
+        rbac_store_ ? authz::service_ceiling_check(*rbac_store_, securable_type, operation)
+                    : authz::CeilingResult{authz::CeilingVerdict::Degraded, "query_error"};
+    if (ceiling.verdict == authz::CeilingVerdict::Admit)
+        return ScopedGateOutcome::Admitted;
+    if (ceiling.verdict == authz::CeilingVerdict::Degraded) {
+        if (write_response)
+            respond_ceiling_degraded(req, res, "auth.scoped_permission_required",
+                                     "service-scoped token blocked: RBAC read degraded resolving "
+                                     "the ITServiceOwner ceiling for the live read's " + perm,
+                                     ceiling);
+        return ScopedGateOutcome::Unavailable;
+    }
+    // Everything that is not an explicit Admit is refused, an out-of-range value included.
+    if (write_response) {
+        audit_log(req, "auth.scoped_permission_required", "denied", "", "",
+                  "service-scoped token blocked: lacks ITServiceOwner permission " + perm +
+                      " for the live read");
+        res.status = 403;
+        // No `.permission` (routed-concern clause 5): no grant of the minter's would admit this
+        // token, only a change to the ITServiceOwner ceiling.
+        detail::A4ErrorOpts opts;
+        opts.reason = "dispatch_denied";
+        res.set_content(detail::a4_denial(res, 403,
+                                          "service-scoped token does not grant " + perm +
+                                              " (the ITServiceOwner ceiling does not hold it); "
+                                              "nothing was sent",
+                                          opts),
+                        "application/json");
+    }
+    return ScopedGateOutcome::Denied;
+}
+
+void AuthRoutes::refuse_service_scoped_unrestricted(const httplib::Request& req,
+                                                    httplib::Response& res,
+                                                    const auth::Session& session,
+                                                    const std::string& perm,
+                                                    authz::UnrestrictedRefusalGate gate,
+                                                    authz::UnrestrictedRefusalSite site) {
+    // Shared by both list gates; each caller still refuses the request itself (fail CLOSED).
+    // Fixed audit text: the scope value is never echoed. Not retryable, so no retry hint. The
+    // postcondition site also covers an admit with no session to check; the audit text is the
+    // same for that case.
+    const bool entry = site == authz::UnrestrictedRefusalSite::kEngineEntry;
+    const bool fleet = gate == authz::UnrestrictedRefusalGate::kFleetRead;
+    if (auto* m = auth_mgr_.metrics_registry()) {
+        m->counter("yuzu_server_authz_service_scope_unrestricted_refused_total",
+                   {{"gate", fleet ? "fleet_read" : "list_read"},
+                    {"site", entry ? "engine_entry" : "postcondition"}})
+            .increment();
+    }
+    spdlog::log(entry ? spdlog::level::err : spdlog::level::critical,
+                "{}: refused service-scoped session principal={} for {} ({})",
+                fleet ? "fleet_read" : "list_read", ::yuzu::log_token(session.username), perm,
+                entry ? "corrupted scope_service on an engine credential"
+                      : "admit would have been unrestricted, or carried no session");
+    audit_log(req, fleet ? "auth.fleet_read_required" : "auth.permission_required",
+              entry ? "denied" : "failure", "", "",
+              entry ? "engine principal denied: corrupted scope_service on engine session"
+                    : "service-scoped session admitted with unrestricted authority: "
+                      "authorization invariant violated");
+    // No `.permission` (routed-concern clause 5): no grant of `perm` admits this caller.
+    res.status = entry ? 403 : 500;
+    res.set_content(detail::a4_denial(res, res.status,
+                                      entry ? "permission denied: " + perm
+                                            : std::string("authorization invariant violated")),
+                    "application/json");
+}
+
+std::expected<authz::ListAuthority, authz::GateFailure>
+AuthRoutes::admit_fleet_read(const httplib::Request& req, httplib::Response& res,
+                             const auth::Session& session, const std::string& perm,
+                             authz::VisibleSet scope) {
+    // The ONLY ListAuthority construction in this gate, so a branch added later cannot hand a
+    // service-scoped session unrestricted authority (the constructor is AuthRoutes-private).
+    if (!authz::service_scope_authority_ok(session, scope)) {
+        refuse_service_scoped_unrestricted(req, res, session, perm,
+                                           authz::UnrestrictedRefusalGate::kFleetRead,
+                                           authz::UnrestrictedRefusalSite::kPostcondition);
+        return std::unexpected(authz::GateFailure::InvariantViolated);
+    }
+    return authz::ListAuthority(std::move(scope));
+}
+
 std::expected<authz::ListAuthority, authz::GateFailure>
 AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& res,
-                               const std::string& securable_type, const std::string& operation) {
+                               const std::string& securable_type, const std::string& operation,
+                               std::optional<auth::Session>* admitted_session) {
     auto session = require_auth(req, res);
     if (!session)
         // require_auth already wrote the 401 response (unaudited — matches
@@ -86,6 +199,9 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
         // trail begins at the first post-authentication decision, not at
         // require_auth itself).
         return std::unexpected(authz::GateFailure::Unauthenticated);
+    // Every decision below is about this one session. Meaningful only when the gate admits.
+    if (admitted_session)
+        *admitted_session = *session;
 
     const std::string perm = securable_type + ":" + operation;
 
@@ -123,21 +239,26 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
     // be denied (the regression the first #3038 fix attempt shipped,
     // closed in require_list_read and mirrored here).
     if (auth::is_elevated(*session) && session->token_scope_service.empty())
-        return authz::ListAuthority(std::nullopt); // TOP — unfiltered
+        return admit_fleet_read(req, res, *session, perm, std::nullopt); // TOP: unfiltered
 
     // Engine principals have NO legacy or service-scoped authority — their
     // only authority is an explicit RBAC assignment (design §4.2
     // default-deny). authorize_list_read's own legacy-open branch would
     // otherwise hand an engine credential fleet-wide read the moment RBAC
     // is disabled (the default) — resolve engine sessions here, RBAC-only,
-    // or deny. Mirrors require_list_read's engine branch, not
-    // require_permission's: this gate has no service-scope allow-list
-    // concept for a belt-and-braces corrupted-row check to guard, since an
-    // engine session never reaches the service axis below (it returns
-    // here). A successful admit stays TOP — "current engine grants are
-    // fleet-wide only" (require_list_read), no per-tag scoping concept
-    // applies to engine principals.
-    if (session->principal_kind == "engine") {
+    // or deny. Mirrors require_list_read's engine branch. A service-scoped
+    // engine session (a corrupted row: minting refuses it) is refused FIRST,
+    // before any store read, so grant and RBAC state do not matter; the
+    // branch order is unchanged. A successful admit stays TOP ("current engine grants are
+    // fleet-wide only", as in require_list_read: no per-tag scoping concept
+    // applies to engine principals).
+    if (session->is_engine()) {
+        if (!session->token_scope_service.empty()) {
+            refuse_service_scoped_unrestricted(req, res, *session, perm,
+                                               authz::UnrestrictedRefusalGate::kFleetRead,
+                                               authz::UnrestrictedRefusalSite::kEngineEntry);
+            return std::unexpected(authz::GateFailure::Forbidden);
+        }
         if (!rbac_store_ || !rbac_store_->is_open()) {
             audit_log(req, "auth.fleet_read_required", "denied", "", "",
                       "engine principal denied: RBAC store unavailable");
@@ -148,8 +269,25 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
                             "application/json");
             return std::unexpected(authz::GateFailure::Degraded);
         }
-        if (!rbac_store_->is_rbac_enabled() ||
-            !rbac_store_->check_permission(session->username, securable_type, operation)) {
+        // The checked read: a failed read is a retryable 503, not the 403 of "no grant".
+        // `engine_grant_checked` also answers a retryable error, not a 403, when the enforcement
+        // state itself cannot be confirmed (a stale cached-disabled view).
+        const auto engine_grant =
+            engine_grant_checked(rbac_store_, session->username, securable_type, operation);
+        if (!engine_grant) {
+            // A fixed token, never the error text (a failed read's text carries libpq output).
+            audit_log(req, "auth.fleet_read_required", "failure", "", "",
+                      (engine_grant.error() == kRbacErrEnforcementUnconfirmed
+                           ? "engine principal: RBAC enforcement state unconfirmed for "
+                           : "engine principal: authorization read failed for ") +
+                          perm);
+            res.status = 503;
+            res.set_content(detail::a4_denial(res, 503, "authorization store unavailable",
+                                              detail::A4ErrorOpts{.retry_after_ms = 5000}),
+                            "application/json");
+            return std::unexpected(authz::GateFailure::Degraded);
+        }
+        if (!*engine_grant) {
             audit_log(req, "auth.fleet_read_required", "denied", "", "",
                       "engine principal denied " + perm);
             res.status = 403;
@@ -158,7 +296,7 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
                             "application/json");
             return std::unexpected(authz::GateFailure::Forbidden);
         }
-        return authz::ListAuthority(std::nullopt); // TOP — fleet-wide only
+        return admit_fleet_read(req, res, *session, perm, std::nullopt); // TOP: fleet-wide only
     }
 
     // MCP-tier tokens: tier policy precedes RBAC (matches
@@ -193,10 +331,8 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
         // own two Degraded branches below (tag-store unavailable/degraded),
         // not the auth_routes.cpp siblings, which don't set it — this
         // branch is Degraded now, so it carries the same retry signal as
-        // every other Degraded branch here. The deliberate DenyAll
-        // weakening (implementation plan §2c) now covers only the
-        // management-group axis's real-deny-vs-in-query-store-error
-        // ambiguity below, not this null-store case.
+        // every other Degraded branch here. The in-query store errors of the
+        // management-group axis below are Degraded too (`read_failed`).
         audit_log(req, "auth.fleet_read_required", "denied", "", "",
                   "fleet read blocked: RBAC store unavailable");
         res.status = 503;
@@ -332,21 +468,14 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
     // Null/not-yet-open management-group store: rbac_store_/tag_store_ each
     // get an explicit pre-check turning "store unavailable" into a retryable
     // 503 before any real decision is attempted; this axis had none.
-    // authorize_list_read's own helpers (resolve_perm_groups/
-    // expand_visible_set) already null-check mgmt_group_store_ internally
-    // and fail closed to DenyAll — never a crash, never a partial admit —
-    // but DenyAll renders as 403 below, indistinguishable from "this caller
-    // genuinely has no grant." A caller doing exponential backoff on 503
-    // would never retry a transient store-construction gap that looks like a
-    // permanent deny (unhappy-path finding UP-1, governance run 2026-08-20).
-    // NOTE: this closes only the null/not-open half — a mid-query degrade
-    // (the store opens fine but a later read fails) still renders as 403
-    // here, because it is indistinguishable from a real DenyAll inside
-    // authorize_list_read's own return value; that is the SAME deliberate
-    // weakening implementation plan §2c accepts for every other
-    // authorize_list_read caller (plugin_config_routes.cpp, the upload-grants
-    // resolver in server.cpp), not a new gap this gate introduces, and fixing
-    // it is a separate, larger change to the shared primitive.
+    // authorize_list_read's own helpers (resolve_perm_groups/expand_visible_set) null-check
+    // mgmt_group_store_ internally and fail closed to DenyAll - never a crash, never a partial
+    // admit. A null/not-open store is answered here as a retryable 503 BEFORE the decision, so
+    // a transient store-construction gap does not look like a permanent deny to a client doing
+    // exponential backoff (unhappy-path finding UP-1, governance run 2026-08-20). A read that
+    // fails MID-query (the store opens fine but a later read errors) is answered below from
+    // `ListReadAuthorization::read_failed`, for the same reason and one more: a caller that read
+    // the 403 as "no grant" could serve a list to someone the check never cleared.
     if (!mgmt_group_store_ || !mgmt_group_store_->is_open()) {
         audit_log(req, "auth.fleet_read_required", "denied", "", "",
                   "fleet read blocked: management-group store unavailable");
@@ -365,6 +494,18 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
     authz::VisibleSet mgmt_scope = authz::deny_all();
     auto mgmt_authz = rbac_store_->authorize_list_read(session->username, securable_type, operation,
                                                        mgmt_group_store_);
+    if (mgmt_authz.read_failed) {
+        // DenyAll because a READ failed, not because the caller holds no grant: retryable.
+        // An outage is not cured by any grant, so the body names no `.permission`; and it is a
+        // `failure`, not a `denied`: no authorization decision was made.
+        audit_log(req, "auth.fleet_read_required", "failure", "", "",
+                  "fleet read blocked: authorization read failed for " + perm);
+        res.status = 503;
+        res.set_content(detail::a4_denial(res, 503, "authorization store unavailable",
+                                          detail::A4ErrorOpts{.retry_after_ms = 5000}),
+                        "application/json");
+        return std::unexpected(authz::GateFailure::Degraded);
+    }
     switch (mgmt_authz.decision) {
     case ListReadDecision::DenyAll:
         audit_log(req, "auth.fleet_read_required", "denied", "", "",
@@ -419,7 +560,7 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
         service_scope = std::unordered_set<std::string>(tagged->begin(), tagged->end());
     }
 
-    return authz::ListAuthority(authz::meet(mgmt_scope, service_scope));
+    return admit_fleet_read(req, res, *session, perm, authz::meet(mgmt_scope, service_scope));
 }
 
 bool AuthRoutes::confine_agent_target(const httplib::Request& req, httplib::Response& res,

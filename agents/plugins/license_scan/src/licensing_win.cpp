@@ -1,6 +1,6 @@
 /**
  * licensing_win.cpp — Windows detection surfaces for the license_scan plugin
- * (SLE roadmap §5 PR1 detection-surface table; ADR-0024 Decisions 2/11).
+ * (SLE roadmap §5 PR1 detection-surface table; ADR-3018 Decisions 2/11).
  *
  * Surfaces (probe_status tokens):
  *   slp_wmi         — WMI SoftwareLicensingProduct via the bounded enumerator
@@ -31,7 +31,7 @@
  * R17: every registry read goes through wide Reg*W APIs +
  * agents/shared/win_str.hpp (never the *A siblings).
  *
- * ADR-0024 D11 (binds the emission): per-user records carry
+ * ADR-3018 D11 (binds the emission): per-user records carry
  * user_scope=user and user_ref=<local profile name>; when the profile name
  * cannot be resolved user_ref stays EMPTY — NEVER a SID. That invariant now
  * belongs to yuzu::profiles::build_profile_list, which every per-user
@@ -54,6 +54,8 @@
 #include <windows.h>
 
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681, R17)
+
+#include <spdlog/spdlog.h>
 
 // Shared per-user profile/hive ladder (#2771). This file's own copy of the
 // ProfileList walk, the privilege enable and the hive mount was the reference
@@ -299,7 +301,7 @@ void run_slp_surface(long long now_epoch, std::vector<LicRecord>& records,
 
     if (result.truncated) {
         // The enumeration did not complete (C-8 row cap) — not a structural
-        // success (ADR-0024 D3). Rows collected so far are still emitted for
+        // success (ADR-3018 D3). Rows collected so far are still emitted for
         // diagnostics; the sync source decides skip semantics off this status.
         outcomes.push_back({"slp_wmi", false, emitted, "row_cap_exceeded"});
     } else {
@@ -412,17 +414,27 @@ void run_per_user_surfaces(std::vector<LicRecord>& records, std::vector<ProbeOut
         outcomes.push_back({"per_user_files", false, 0, "profile_list_unreadable"});
         return;
     }
-    const auto hku_subkeys = yuzu::win::enumerate_hku_subkeys();
+    // A failed or unstable HKEY_USERS listing is not "no hives loaded": classifying every profile
+    // against it would send loaded hives down the offline-mount path. Same shape as the
+    // unreadable ProfileList above.
+    const auto hku = yuzu::win::enumerate_hku_subkeys_checked();
+    if (!hku.error.empty()) {
+        spdlog::warn("license_scan: HKEY_USERS listing incomplete ({})", hku.error);
+        outcomes.push_back({"per_user_hives", false, 0, "hku_list_incomplete"});
+        outcomes.push_back({"per_user_files", false, 0, "hku_list_incomplete"});
+        return;
+    }
     // System SIDs are filtered inside build_profile_list, and the D11
     // never-the-SID rule for profile_name is an invariant of that header —
     // this file no longer restates either.
-    const auto profiles = yuzu::profiles::build_profile_list(raw_profiles, hku_subkeys);
+    const auto profiles = yuzu::profiles::build_profile_list(raw_profiles, hku.names);
 
     WinRegProbeHost fs_host; // filesystem defaults only (per-user file probes)
     std::size_t hive_rows = 0;
     std::size_t file_rows = 0;
     bool hive_unload_failed = false; // any profile's RegUnLoadKeyW failed
     bool privilege_missing = false;  // some profile NEEDED an offline mount and could not
+    bool hive_file_refused = false;  // the default offline guard refused some profile's hive file
 
     for (const auto& profile : profiles) {
         // ── registry hive: loaded HKU\<SID> FIRST, offline NTUSER.DAT as the
@@ -443,9 +455,14 @@ void run_per_user_surfaces(std::vector<LicRecord>& records, std::vector<ProbeOut
             hive_unload_failed = true;
         if (status == yuzu::win::HiveAccessStatus::privilege_missing)
             privilege_missing = true;
+        if (status == yuzu::win::HiveAccessStatus::file_refused) {
+            hive_file_refused = true;
+            spdlog::warn("license_scan: hive file refused for profile sid {} ({})", profile.sid,
+                         report.refusal);
+        }
         // A per-profile load failure (hive corrupt/locked) is still not a
         // surface failure: per-user hives are never a primary surface
-        // (ADR-0024 D3/R15) — the profile is skipped, the cycle proceeds.
+        // (ADR-3018 D3/R15) — the profile is skipped, the cycle proceeds.
         stamp_user_records(records, before, profile.profile_name);
         hive_rows += records.size() - before;
 
@@ -462,29 +479,14 @@ void run_per_user_surfaces(std::vector<LicRecord>& records, std::vector<ProbeOut
     // privilege_missing even when every profile was live-loaded and no
     // offline mount was ever needed. Now it reflects a profile that actually
     // required the fallback and could not get it.
-    if (privilege_missing) {
-        // R15: hardened installs that strip SeBackup/SeRestore surface here
-        // through the live `surfaces` diagnostics. Loaded hives were still
-        // probed (their records ride `list` regardless); offline NTUSER.DAT
-        // hives were unreadable, so availability is honestly degraded.
-        outcomes.push_back({"per_user_hives", false, hive_rows, "privilege_missing"});
-    } else if (hive_unload_failed) {
-        // A RegUnLoadKeyW failure (exotic — the ladder closes every HKEY into
-        // the hive before unloading) leaves that profile's NTUSER.DAT mounted
-        // and locked. The rows probed are still valid (they ride `list`
-        // regardless), but the condition must be visible: ok=false + rows,
-        // the privilege_missing precedent. Never a silent leak of a
-        // system-wide mount. Non-cycle-blocking — per-user hives are never a
-        // primary surface (sync source, ADR-0024 D3/R15).
-        outcomes.push_back({"per_user_hives", false, hive_rows, "hive_unload_failed"});
-    } else if (truncated) {
-        // New with the shared ladder, which caps the walk at kMaxProfiles
-        // where this file's own enumerate_profiles was unbounded. Reported
-        // rather than silently returning a short list.
-        outcomes.push_back({"per_user_hives", false, hive_rows, "profile_list_truncated"});
-    } else {
-        outcomes.push_back({"per_user_hives", true, hive_rows, {}});
-    }
+    // Precedence (per_user_hives_outcome, licensing_parsers.hpp): privilege_missing >
+    // hive_file_refused > hive_unload_failed > profile_list_truncated > ok. Rows probed before
+    // any one profile degraded are carried on every branch (they ride `list` regardless) --
+    // per-user hives are never a primary surface (sync source, ADR-3018 D3/R15). The aggregate
+    // reason names only `hive_file_refused`; the per-profile sid + specific token already went to
+    // the agent log above.
+    outcomes.push_back(per_user_hives_outcome(privilege_missing, hive_file_refused,
+                                              hive_unload_failed, truncated, hive_rows));
     outcomes.push_back({"per_user_files", true, file_rows, {}});
 }
 

@@ -1,0 +1,1 @@
+- An unauthenticated request to `/api/`, `/events`, `/mcp/` or `/metrics` is refused with the A4 error envelope, an `X-Correlation-Id` header carrying the envelope's `correlation_id`, and `WWW-Authenticate: Bearer`, the same shape every route-level `401` carries (#8774).

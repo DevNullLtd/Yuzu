@@ -98,6 +98,10 @@ TEST_CASE("posix_secure_read: file opens never block, follow a leaf link or adop
     CHECK((flags & O_NONBLOCK) == O_NONBLOCK);
     CHECK((flags & O_NOCTTY) == O_NOCTTY);
     CHECK((flags & O_CLOEXEC) == O_CLOEXEC);
+    // O_RDONLY is 0, so no bit test above can see a write flag added beside it: read the access mode out.
+    // MUTATION: adding O_RDWR or O_WRONLY to either set fails here.
+    CHECK((flags & O_ACCMODE) == O_RDONLY);
+    CHECK((detail::kDirFlags & O_ACCMODE) == O_RDONLY);
 }
 
 TEST_CASE("posix_secure_read: path forms refuse an embedded NUL and a trailing slash or dot",
@@ -144,6 +148,31 @@ TEST_CASE("posix_secure_read: ScopedDir is move-only and move-assign releases th
     a.dir = std::move(b.dir);  // closes a's old directory, takes b's
     CHECK(a.dir.fd() == b_fd);
     CHECK(b.dir.fd() < 0);
+    const int closed_rc = ::fcntl(a_fd, F_GETFD);
+    const int closed_errno = errno;
+    CHECK(closed_rc == -1);
+    CHECK(closed_errno == EBADF);
+}
+
+TEST_CASE("posix_secure_read: ScopedFile is move-only and move-assign releases the old descriptor",
+          "[shared][posix_secure_read]") {
+    static_assert(!std::is_copy_constructible_v<ScopedFile>);
+    static_assert(!std::is_copy_assignable_v<ScopedFile>);
+    yuzu::test::TempDir tmp{"yuzu_test_psr_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    write_file(tmp.path / "a", "a");
+    write_file(tmp.path / "b", "b");
+    auto root = open_dir_no_follow(tmp.path.string());
+    REQUIRE(root.opened());
+    auto a = open_file_no_follow_at(root.dir.fd(), "a");
+    auto b = open_file_no_follow_at(root.dir.fd(), "b");
+    REQUIRE(a.opened());
+    REQUIRE(b.opened());
+    const int a_fd = a.file.fd();
+    const int b_fd = b.file.fd();
+    a.file = std::move(b.file); // closes a's old descriptor, takes b's
+    CHECK(a.file.fd() == b_fd);
+    CHECK(b.file.fd() < 0);
     const int closed_rc = ::fcntl(a_fd, F_GETFD);
     const int closed_errno = errno;
     CHECK(closed_rc == -1);
@@ -322,6 +351,142 @@ TEST_CASE("posix_secure_read: unreadable file reports EACCES", "[shared][posix_s
     CHECK(r.err == EACCES);
 }
 
+TEST_CASE("posix_secure_read: Leaf::follow follows a link, still refuses non-regular targets and maps a loop to io",
+          "[shared][posix_secure_read]") {
+    yuzu::test::TempDir tmp{"yuzu_test_psr_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    write_file(tmp.path / "real", "body");
+    fs::create_symlink("real", tmp.path / "link");
+    fs::create_symlink("loop", tmp.path / "loop");
+    fs::create_symlink("nowhere", tmp.path / "dangling");
+    REQUIRE(fs::create_directory(tmp.path / "d"));
+    write_file(tmp.path / "d" / "f", "in-d");
+    fs::create_directory_symlink("d", tmp.path / "dlink");
+    REQUIRE(::mkfifo((tmp.path / "fifo").c_str(), 0600) == 0);
+    fs::create_symlink("fifo", tmp.path / "fifolink");
+
+    const auto link = (tmp.path / "link").string();
+    CHECK(read_file(link, 64, Leaf::follow).data == "body");
+    CHECK(read_file(link, 64, Leaf::no_follow).error == ReadError::symlink_refused);
+
+    const auto loop = read_file((tmp.path / "loop").string(), 64, Leaf::follow);
+    CHECK(loop.error == ReadError::io);
+    CHECK(loop.err == ELOOP);
+    const auto dangling = read_file((tmp.path / "dangling").string(), 64, Leaf::follow);
+    CHECK(dangling.error == ReadError::io);
+    CHECK(dangling.err == ENOENT);
+    CHECK(read_file((tmp.path / "fifolink").string(), 64, Leaf::follow).error == ReadError::not_regular);
+    CHECK(read_file(link, 3, Leaf::follow).error == ReadError::oversized);
+    CHECK(read_file(link + "/", 64, Leaf::follow).err == EINVAL); // plain-leaf guard holds in both modes
+
+    auto d = open_dir((tmp.path / "dlink").string(), Leaf::follow);
+    REQUIRE(d.opened());
+    CHECK(read_file_at(d.dir.fd(), "f", 64, Leaf::follow).data == "in-d");
+    CHECK(read_file_at(d.dir.fd(), "a/b", 64, Leaf::follow).err == EINVAL); // single-component guard holds
+}
+
+TEST_CASE("posix_secure_read: open_file_no_follow_at hands back an owned descriptor with the file's size and time",
+          "[shared][posix_secure_read]") {
+    yuzu::test::TempDir tmp{"yuzu_test_psr_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    write_file(tmp.path / "f", "hello");
+
+    auto root = open_dir_no_follow(tmp.path.string());
+    REQUIRE(root.opened());
+
+    int raw = -1;
+    {
+        auto f = open_file_no_follow_at(root.dir.fd(), "f");
+        REQUIRE(f.opened());
+        CHECK(f.error == ReadError::none);
+        CHECK(f.err == 0);
+        CHECK(f.size == 5);
+        CHECK(f.mtime.tv_sec > 0);
+        raw = f.file.fd();
+        CHECK((::fcntl(raw, F_GETFD) & FD_CLOEXEC) == FD_CLOEXEC);
+
+        // The descriptor serves ranged reads: nothing is read until the caller asks.
+        char buf[8]{};
+        CHECK(::pread(raw, buf, sizeof buf, 1) == 4);
+        CHECK(std::string(buf, 4) == "ello");
+
+        // Moving the owner transfers the descriptor; the moved-from handle no longer owns it.
+        ScopedFile moved{std::move(f.file)};
+        CHECK(moved.fd() == raw);
+        CHECK(f.file.fd() < 0);
+        CHECK_FALSE(f.opened());
+    }
+    // The only owner went out of scope, so the descriptor is closed.
+    const int closed_rc = ::fcntl(raw, F_GETFD);
+    const int closed_errno = errno;
+    CHECK(closed_rc == -1);
+    CHECK(closed_errno == EBADF);
+
+    // A file larger than any read cap still opens: there is no cap here.
+    write_file(tmp.path / "big", std::string(100000, 'z'));
+    auto big = open_file_no_follow_at(root.dir.fd(), "big");
+    REQUIRE(big.opened());
+    CHECK(big.size == 100000);
+}
+
+TEST_CASE("posix_secure_read: open_file_no_follow_at refuses a symlink, a directory and a FIFO",
+          "[shared][posix_secure_read]") {
+    // MUTATION: dropping O_NOFOLLOW from the open follows the link; dropping the by-descriptor
+    // S_ISREG check hands a directory or FIFO to a caller that preads it.
+    yuzu::test::TempDir tmp{"yuzu_test_psr_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    write_file(tmp.path / "real", "x");
+    fs::create_symlink(tmp.path / "real", tmp.path / "link");
+    fs::create_directory(tmp.path / "dir");
+    fs::create_directory_symlink(tmp.path / "dir", tmp.path / "dirlink");
+    REQUIRE(::mkfifo((tmp.path / "fifo").c_str(), 0600) == 0);
+
+    auto root = open_dir_no_follow(tmp.path.string());
+    REQUIRE(root.opened());
+    const int fd = root.dir.fd();
+
+    for (const char* name : {"link", "dirlink"}) {
+        INFO("name=" << name);
+        const auto link = open_file_no_follow_at(fd, name);
+        CHECK_FALSE(link.opened());
+        CHECK(link.error == ReadError::symlink_refused);
+        CHECK(link.err == ELOOP);
+    }
+    // O_NONBLOCK: a FIFO with no writer must not hang the open.
+    const auto fifo = open_file_no_follow_at(fd, "fifo");
+    CHECK_FALSE(fifo.opened());
+    CHECK(fifo.error == ReadError::not_regular);
+    const auto dir = open_file_no_follow_at(fd, "dir");
+    CHECK_FALSE(dir.opened());
+    CHECK(dir.error == ReadError::not_regular);
+
+    const auto missing = open_file_no_follow_at(fd, "nope");
+    CHECK_FALSE(missing.opened());
+    CHECK(missing.error == ReadError::io);
+    CHECK(missing.err == ENOENT);
+}
+
+TEST_CASE("posix_secure_read: open_file_no_follow_at keeps the single-component contract",
+          "[shared][posix_secure_read]") {
+    yuzu::test::TempDir tmp{"yuzu_test_psr_"};
+    REQUIRE(fs::create_directories(tmp.path / "sub" / "inner"));
+    write_file(tmp.path / "sub" / "inner" / "f", "x");
+    write_file(tmp.path / "marker", "secret");
+
+    auto sub = open_dir_no_follow((tmp.path / "sub").string());
+    REQUIRE(sub.opened());
+    for (const char* bad : {"inner/f", "..", "../marker", "/etc/hosts", "", "."}) {
+        INFO("name=\"" << bad << "\"");
+        const auto f = open_file_no_follow_at(sub.dir.fd(), bad);
+        CHECK_FALSE(f.opened());
+        CHECK(f.error == ReadError::io);
+        CHECK(f.err == EINVAL);
+    }
+    const auto null_name = open_file_no_follow_at(sub.dir.fd(), nullptr);
+    CHECK_FALSE(null_name.opened());
+    CHECK(null_name.err == EINVAL);
+}
+
 TEST_CASE("posix_secure_read: fdopendir failure closes its descriptor",
           "[shared][posix_secure_read]") {
     yuzu::test::TempDir tmp{"yuzu_test_psr_"};
@@ -339,6 +504,33 @@ TEST_CASE("posix_secure_read: fdopendir failure closes its descriptor",
     CHECK(result.err == ENOTDIR);
     CHECK(state == -1);
     CHECK(state_errno == EBADF);
+}
+
+TEST_CASE("posix_secure_read: directory_identity_no_follow names a plain directory and refuses a link at any hop",
+          "[shared][posix_secure_read]") {
+    yuzu::test::TempDir tmp{"yuzu_test_psr_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    // canonical form: the temp root itself may sit behind a link (macOS /var, /tmp)
+    const fs::path root = fs::canonical(tmp.path);
+    REQUIRE(fs::create_directories(root / "real" / "inner"));
+    fs::create_directory_symlink(root / "real", root / "alias");
+    write_file(root / "file.txt", "x");
+
+    const auto direct = directory_identity_no_follow((root / "real" / "inner").string());
+    REQUIRE(direct.has_value());
+    struct stat st {};
+    REQUIRE(::stat((root / "real" / "inner").c_str(), &st) == 0);
+    CHECK(direct->first == st.st_dev);
+    CHECK(direct->second == st.st_ino);
+
+    // a link as the leaf, as an intermediate hop, a plain file, a missing path and a relative path are all refused
+    CHECK_FALSE(directory_identity_no_follow((root / "alias").string()).has_value());
+    CHECK_FALSE(directory_identity_no_follow((root / "alias" / "inner").string()).has_value());
+    CHECK_FALSE(directory_identity_no_follow((root / "file.txt").string()).has_value());
+    CHECK_FALSE(directory_identity_no_follow((root / "missing").string()).has_value());
+    CHECK_FALSE(directory_identity_no_follow("real/inner").has_value());
+    // the root is a directory with an identity of its own
+    CHECK(directory_identity_no_follow("/").has_value());
 }
 
 #endif // !_WIN32

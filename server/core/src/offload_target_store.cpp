@@ -1,5 +1,11 @@
 #include "offload_target_store.hpp"
 
+#include "delivery_pool_metrics.hpp"
+
+#include "outbound_destination_guard.hpp"
+#include "outbound_http_client.hpp"
+#include "outbound_url_policy.hpp"
+
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -345,16 +351,26 @@ OffloadTargetStore::~OffloadTargetStore() {
 
 void OffloadTargetStore::set_metrics(yuzu::MetricsRegistry* metrics) { metrics_ = metrics; }
 
-void OffloadTargetStore::log_dropped_delivery(const std::string& target_url) {
-    spdlog::warn("OffloadTargetStore: dropped delivery to {} - worker pool queue full or "
-                 "server shutting down",
-                 target_url);
+void OffloadTargetStore::log_dropped_delivery(const std::string& target_url,
+                                              StoreWorkerPool::SubmitResult why) {
+    const char* reason = StoreWorkerPool::drop_reason(why);
+    spdlog::warn("OffloadTargetStore: dropped delivery to {} - the delivery worker pool refused it "
+                 "({})",
+                 url_log_host(target_url), reason);
     if (metrics_)
-        metrics_->counter("yuzu_server_offload_delivery_dropped_total").increment();
+        metrics_->counter(kOffloadDeliveryDroppedMetric, {{"reason", reason}}).increment();
 }
 
 bool OffloadTargetStore::quiesce(std::chrono::milliseconds timeout) {
     return delivery_pool_.quiesce(timeout);
+}
+
+std::size_t OffloadTargetStore::delivery_pool_pending() const {
+    return delivery_pool_.pending();
+}
+
+std::size_t OffloadTargetStore::delivery_pool_capacity() const noexcept {
+    return delivery_pool_.capacity();
 }
 
 // ── CRUD ────────────────────────────────────────────────────────────────────
@@ -370,11 +386,12 @@ std::expected<int64_t, OffloadWriteError> OffloadTargetStore::create_target(
         return std::unexpected(OffloadWriteError::invalid_input);
     }
     if (!url.starts_with("http://") && !url.starts_with("https://")) {
-        spdlog::warn("OffloadTargetStore: rejected target with invalid URL scheme: {}", url);
+        spdlog::warn("OffloadTargetStore: rejected target with invalid URL scheme");
         return std::unexpected(OffloadWriteError::invalid_input);
     }
-    if (batch_size < 1) {
-        spdlog::warn("OffloadTargetStore: batch_size must be >= 1, got {}", batch_size);
+    if (batch_size < 1 || batch_size > kMaxOffloadBatchSize) {
+        spdlog::warn("OffloadTargetStore: batch_size must be 1..{}, got {}", kMaxOffloadBatchSize,
+                     batch_size);
         return std::unexpected(OffloadWriteError::invalid_input);
     }
     // Reject control characters in operator-supplied free-text fields.
@@ -383,20 +400,16 @@ std::expected<int64_t, OffloadWriteError> OffloadTargetStore::create_target(
     //   would inject a second header and smuggle a request through any
     //   HTTP-aware proxy. Basic is base64'd, HMAC is hex; the guard
     //   fires for all auth_types as defence-in-depth.
-    // - name, url: both are emitted verbatim into the DELETE audit-row
-    //   `detail` field as `name=<n> url=<u>`. A control byte (CR/LF/NUL)
+    // - name, url: both reach the audit-row `detail` field (the name made
+    //   audit-safe, the URL as scheme+host and a fingerprint), and the log lines. A control byte (CR/LF/NUL)
     //   in either field would line-split the audit row and forge a
     //   downstream event in any SIEM that parses log lines individually.
     // - event_types: rides a libpq text-format parameter verbatim; a NUL
     //   byte would silently truncate at the C-string boundary rather than
     //   erroring, and CR/LF has the same log/audit-injection shape as name.
-    auto has_control_byte = [](const std::string& s) {
-        for (char c : s) {
-            if (static_cast<unsigned char>(c) < 0x20)
-                return true;
-        }
-        return false;
-    };
+    // One definition shared with the webhook store (outbound_url_policy.hpp):
+    // bytes below 0x20 and DEL.
+    auto has_control_byte = [](const std::string& s) { return url_has_control_bytes(s); };
     if (has_control_byte(auth_credential)) {
         spdlog::warn(
             "OffloadTargetStore: rejected target with control bytes in auth_credential: {}",
@@ -413,10 +426,24 @@ std::expected<int64_t, OffloadWriteError> OffloadTargetStore::create_target(
             name);
         return std::unexpected(OffloadWriteError::invalid_input);
     }
+    if (url_has_userinfo(url)) {
+        spdlog::warn("OffloadTargetStore: rejected target with userinfo in url (target name: {})",
+                     name);
+        return std::unexpected(OffloadWriteError::invalid_input);
+    }
     if (has_control_byte(event_types)) {
         spdlog::warn(
             "OffloadTargetStore: rejected target with control bytes in event_types: {}", name);
         return std::unexpected(OffloadWriteError::invalid_input);
+    }
+    // A LITERAL link-local / metadata / unspecified / multicast / reserved destination is refused
+    // here (#4816); names are vetted at delivery (outbound_destination_guard.hpp).
+    if (url_literal_destination_refused(url)) {
+        spdlog::warn("OffloadTargetStore: rejected target whose url host is a link-local, metadata, "
+                     "unspecified, multicast or reserved address or a numeric spelling of one "
+                     "(target name: {})",
+                     name);
+        return std::unexpected(OffloadWriteError::destination_refused);
     }
 
     // Serial-PK allocate-before-encrypt (ADR-0010 Amendment): reserve the
@@ -513,7 +540,7 @@ std::expected<int64_t, OffloadWriteError> OffloadTargetStore::create_target(
             return std::unexpected(OffloadWriteError::invalid_input);
         }
         spdlog::error("OffloadTargetStore::create_target: insert failed: {}",
-                      PQresultErrorMessage(res.get()));
+                      first_line(PQresultErrorMessage(res.get())));
         return std::unexpected(OffloadWriteError::db_error);
     }
     return id;
@@ -637,12 +664,17 @@ std::expected<bool, OffloadWriteError> OffloadTargetStore::delete_target(int64_t
 
 std::vector<OffloadDelivery> OffloadTargetStore::get_deliveries(int64_t target_id,
                                                                 int limit) const {
+    return get_deliveries_checked(target_id, limit).value_or(std::vector<OffloadDelivery>{});
+}
+
+std::optional<std::vector<OffloadDelivery>>
+OffloadTargetStore::get_deliveries_checked(int64_t target_id, int limit) const {
     std::vector<OffloadDelivery> results;
     if (!open_)
-        return results;
+        return std::nullopt;
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
-        return results;
+        return std::nullopt;
 
     pg::PgResult res = pg::exec_params(
         lease.get(),
@@ -653,7 +685,7 @@ std::vector<OffloadDelivery> OffloadTargetStore::get_deliveries(int64_t target_i
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("OffloadTargetStore::get_deliveries: query failed: {}",
                       PQresultErrorMessage(res.get()));
-        return results;
+        return std::nullopt;
     }
 
     const int rows = PQntuples(res.get());
@@ -757,7 +789,7 @@ void OffloadTargetStore::deliver_single(const OffloadDeliveryTarget& tgt,
     // it in /deliveries.
     if (!tgt.url.starts_with("http://") && !tgt.url.starts_with("https://")) {
         record_delivery(tgt.id, event_type, event_count, payload_body, 0, "invalid_scheme");
-        spdlog::warn("OffloadTargetStore: refused dispatch with non-http(s) URL: {}", tgt.url);
+        spdlog::warn("OffloadTargetStore: refused dispatch of target {} with a non-http(s) URL", tgt.id);
         if (metrics_)
             metrics_->counter("yuzu_server_offload_delivery_failed_total").increment();
         return;
@@ -780,6 +812,31 @@ void OffloadTargetStore::deliver_single(const OffloadDeliveryTarget& tgt,
         return;
     }
 
+    // Vet the destination before the credential is decrypted or a socket opened (#4816). A name is
+    // resolved ONCE (through the delivery resolver pool) and the connects below go only to addresses
+    // that were judged; link-local/metadata, unspecified, multicast and reserved addresses, an
+    // unresolvable name and a busy resolver all decline the delivery, record why, and are counted
+    // under `refused_total{cause}` (NOT delivery_failed_total). Loopback and private ranges are
+    // deliberately NOT refused (outbound_destination_guard.hpp; the opt-in policy is #4816's
+    // separate setting).
+    const VettedDestination vetted = vet_delivery_destination(
+        tgt.url, DestinationPolicy::legacy_delivery(), std::chrono::seconds(3), lookup_for_test_);
+    if (vetted.verdict != DestinationVerdict::Allow) {
+        const char* cause = destination_cause(vetted.verdict);
+        record_delivery(tgt.id, event_type, event_count, payload_body, 0, cause);
+        if (metrics_)
+            metrics_->counter("yuzu_server_offload_delivery_refused_total", {{"cause", cause}})
+                .increment();
+        if (refusal_throttle_.admit(tgt.id)) {
+            spdlog::warn("OffloadTargetStore: delivery to {} (target {}) declined - {}{}{}",
+                         url_log_host(tgt.url), tgt.id, cause,
+                         *vetted.refused_class != '\0' ? ": " : "", vetted.refused_class);
+            if (refused_sink_)
+                refused_sink_(tgt.id, cause, vetted.refused_class, url_audit_detail(tgt.url));
+        }
+        return;
+    }
+
     // Decrypt-on-use at the dispatch site, right before the credential is
     // needed for the auth header/signature — never cached/batched across
     // this target's flush lifetime (ADR-0010 §Consequences permits caching
@@ -797,9 +854,9 @@ void OffloadTargetStore::deliver_single(const OffloadDeliveryTarget& tgt,
             // Fail closed — never fire unsigned/unauthenticated when a
             // credential was configured (ADR-0010 §1). No HTTP call is
             // made at all.
-            spdlog::warn("OffloadTargetStore: delivery to {} skipped - credential unavailable "
-                         "({})",
-                         tgt.url, pg::SecretCodec::to_external_error());
+            spdlog::warn("OffloadTargetStore: delivery to {} (target {}) skipped - credential "
+                         "unavailable ({})",
+                         url_log_host(tgt.url), tgt.id, pg::SecretCodec::to_external_error());
             if (metrics_)
                 metrics_->counter("yuzu_server_offload_delivery_credential_unavailable_total")
                     .increment();
@@ -814,30 +871,8 @@ void OffloadTargetStore::deliver_single(const OffloadDeliveryTarget& tgt,
     std::string error;
 
     try {
-        std::string url = tgt.url;
-        std::string scheme = "http";
-        std::string host_port;
-        std::string path = "/";
-
-        if (url.starts_with("https://")) {
-            scheme = "https";
-            url = url.substr(8);
-        } else if (url.starts_with("http://")) {
-            url = url.substr(7);
-        }
-
-        auto path_pos = url.find('/');
-        if (path_pos != std::string::npos) {
-            host_port = url.substr(0, path_pos);
-            path = url.substr(path_pos);
-        } else {
-            host_port = url;
-        }
-
-        httplib::Client cli(scheme + "://" + host_port);
-        cli.set_connection_timeout(5);
-        cli.set_read_timeout(10);
-        cli.set_write_timeout(10);
+        // One parser for validation and delivery (outbound_url_policy.hpp).
+        const auto [scheme, host_port, path] = url_delivery_parts(tgt.url);
 
         httplib::Headers headers;
         headers.emplace("Content-Type", "application/json");
@@ -878,16 +913,56 @@ void OffloadTargetStore::deliver_single(const OffloadDeliveryTarget& tgt,
             break;
         }
 
-        auto result = cli.Post(path, headers, payload_body, "application/json");
-        if (result) {
-            status_code = result->status;
+        // A resolved name keeps its dual-stack fallback: each vetted address (IPv4 first) is tried
+        // in turn, every one of them judged above. A literal host has nothing to pin.
+        std::vector<std::string> targets =
+            vetted.pinned_ips.empty() ? std::vector<std::string>{std::string{}} : vetted.pinned_ips;
+        if (targets.size() > kMaxDeliveryConnectAddresses) { // PERF-1: bounded fallback
+            spdlog::warn("OffloadTargetStore: {} vetted addresses for {}, trying the first {} only",
+                         targets.size(), url_log_host(tgt.url), kMaxDeliveryConnectAddresses);
+            if (metrics_)
+                metrics_->counter("yuzu_server_delivery_connect_addresses_truncated_total").increment();
+            targets.resize(kMaxDeliveryConnectAddresses);
+        }
+        StatusOnlyOutcome outcome;
+        for (const auto& ip : targets) {
+            httplib::Client cli(scheme + "://" + host_port);
+            harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
+            if (!ip.empty())
+                cli.set_hostname_addr_map({{vetted.host, ip}});
+            cli.set_connection_timeout(5);
+            cli.set_read_timeout(10);
+            cli.set_write_timeout(10);
+            outcome = post_status_only(cli, path, headers, payload_body, "application/json");
+            if (outcome.error == httplib::Error::Success)
+                break;
+            // Move to the next vetted address ONLY when no connection was made (the connect failed or
+            // the CONNECT timed out: nothing was sent): once the POST may have reached the receiver
+            // (a read or write error or timeout) a second POST to another address would deliver the
+            // event twice.
+            if (outcome.error != httplib::Error::Connection &&
+                outcome.error != httplib::Error::ConnectionTimeout)
+                break;
+        }
+        if (outcome.status != 0) {
+            // The status came from the response head; an answer body over the cap is discarded and
+            // does not turn an accepted delivery into a failed one.
+            status_code = outcome.status;
+            if (outcome.body_discarded)
+                spdlog::warn("OffloadTargetStore: delivery to {} (target {}): status {} received, response "
+                             "body discarded (over the {} byte cap, or the read failed): {}",
+                             url_log_host(tgt.url), tgt.id, outcome.status,
+                             static_cast<std::size_t>(OutboundBodyCap::StatusOnly),
+                             httplib::to_string(outcome.error));
         } else {
             error = "connection_failed";
-            spdlog::warn("OffloadTargetStore: delivery to {} failed: connection error", tgt.url);
+            spdlog::warn("OffloadTargetStore: delivery to {} (target {}) failed: {}",
+                         url_log_host(tgt.url), tgt.id, httplib::to_string(outcome.error));
         }
     } catch (const std::exception& ex) {
         error = ex.what();
-        spdlog::warn("OffloadTargetStore: delivery to {} failed: {}", tgt.url, error);
+        spdlog::warn("OffloadTargetStore: delivery to {} (target {}) failed: {}",
+                     url_log_host(tgt.url), tgt.id, error);
     }
 
     if (metrics_) {
@@ -970,11 +1045,11 @@ void OffloadTargetStore::fire_event(const std::string& event_type,
     // delivery (logged + counted) rather than spawning an unbounded thread.
     for (auto& tgt : matching) {
         if (tgt.batch_size <= 1) {
-            const bool queued = delivery_pool_.submit([this, tgt, event_type, payload_json]() {
+            const auto queued = delivery_pool_.try_submit([this, tgt, event_type, payload_json]() {
                 deliver_single(tgt, event_type, /*event_count=*/1, payload_json);
             });
-            if (!queued)
-                log_dropped_delivery(tgt.url);
+            if (queued != StoreWorkerPool::SubmitResult::kQueued)
+                log_dropped_delivery(tgt.url, queued);
             continue;
         }
 
@@ -992,11 +1067,11 @@ void OffloadTargetStore::fire_event(const std::string& event_type,
         if (!to_flush.empty()) {
             auto body = build_batch_body(to_flush, tgt.id);
             int count = static_cast<int>(to_flush.size());
-            const bool queued = delivery_pool_.submit([this, tgt, event_type, count, body]() {
+            const auto queued = delivery_pool_.try_submit([this, tgt, event_type, count, body]() {
                 deliver_single(tgt, event_type, count, body);
             });
-            if (!queued)
-                log_dropped_delivery(tgt.url);
+            if (queued != StoreWorkerPool::SubmitResult::kQueued)
+                log_dropped_delivery(tgt.url, queued);
         }
     }
 }
@@ -1049,11 +1124,11 @@ void OffloadTargetStore::flush_all() {
         auto event_type = events.front().event_type; // representative
         auto body = build_batch_body(events, target_id);
         int count = static_cast<int>(events.size());
-        const bool queued = delivery_pool_.submit([this, tgt, event_type, count, body]() {
+        const auto queued = delivery_pool_.try_submit([this, tgt, event_type, count, body]() {
             deliver_single(tgt, event_type, count, body);
         });
-        if (!queued)
-            log_dropped_delivery(tgt.url);
+        if (queued != StoreWorkerPool::SubmitResult::kQueued)
+            log_dropped_delivery(tgt.url, queued);
     }
 }
 

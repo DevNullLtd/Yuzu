@@ -3,29 +3,42 @@
  * its three per-OS leg TUs.
  *
  * Holds (a) the per-OS entry-point declarations, (b) the pure row formatters,
- * and (c) the degradation reporters. Modelled on
+ * (c) the degradation reporters, and (d) the pure Windows input mappers (a
+ * STORAGE_BUS_TYPE value to Bus, a seek-penalty answer to Media). Modelled on
  * filesystem_posture_legs.hpp, which is the most recent plugin to establish
  * this shape.
  *
- * ROW SCHEMAS. Both are fixed-width: every row of a given kind carries the
+ * ROW SCHEMAS. All are fixed-width: every row of a given kind carries the
  * same field count, with "-" where a value is inapplicable. A consumer keying
  * on position must never have to guess which shape it received.
  *
  *   smart|<device>|<model>|<bus>|<media>|<health>|<pct_used>|<spare_pct>|<detail>
  *   volume|<volume>|<mount_points>|<device>|<fstype>|<total_bytes>|<detail>
+ *   partition|<disk>|<partition>|<size_bytes>|<type>|<mount_points>|<detail>
+ *   topology|<kind>|<name>|<uuid>|<members>|<detail>
+ *
+ * `partitions` is read on Windows (disk_actions_partitions.hpp builds its rows), on macOS and on
+ * Linux, and `topology` on macOS and Linux (disk_actions_macos_parsers.hpp and
+ * disk_actions_linux_parsers.hpp build the rows); `topology` on Windows is PLANNED: until its leg
+ * lands it answers one
+ * `status|<action>|unsupported|<os>:planned` row (agents/shared/planned_leg.hpp). The columns are
+ * declared in content/definitions/disk_actions.yaml.
  *
  * `health`, `bus` and `media` are FIXED vocabularies emitted verbatim (they are
  * derived from enums, never from parsed text); every other field is untrusted
  * OS-supplied text and goes through yuzu::util::safe_output_field.
  *
  * THE EMPTY-RESULT PLACEHOLDER, and how a consumer tells it from a real row.
- * When a leg finds nothing it still emits one row rather than silence, so a
- * consumer never reads zero rows and infers "this host has no disks". A smart
- * placeholder is typed: `health` is `unsupported`, a value no real drive row
- * carries. A volume placeholder has NO such column, so it is identified by its
- * `volume` field being "-": a real volume always has a name, and "-" in that
- * position is reserved for the placeholder. Both are accompanied by an
- * UNAVAILABLE result status, which is the authoritative signal.
+ * A leg that writes one emits it rather than silence, so a consumer never reads
+ * zero rows and infers "this host has no disks". A smart placeholder is typed:
+ * `health` is `unsupported`, a value no real drive row carries. A volume
+ * placeholder has NO such column, so it is identified by its `volume` field
+ * being "-": a real volume always has a name, and "-" in that position is
+ * reserved for the placeholder. Both are accompanied by an UNAVAILABLE result
+ * status, which is the authoritative signal. The placeholder belongs to the legs
+ * that write it: the Linux volumes leg writes none, and answers UNAVAILABLE or
+ * CONSTRAINED through the typed result status with the rows it has, possibly
+ * none; a consumer reads that status, never the row count alone.
  */
 #pragma once
 
@@ -49,6 +62,8 @@ namespace yuzu::disk_actions {
 
 int emit_smart(yuzu::CommandContext& ctx);
 int emit_volumes(yuzu::CommandContext& ctx);
+int emit_partitions(yuzu::CommandContext& ctx);
+int emit_topology(yuzu::CommandContext& ctx);
 
 // ── fixed vocabularies ──────────────────────────────────────────────────
 
@@ -83,6 +98,21 @@ constexpr std::string_view bus_token(Bus b) noexcept {
     return "unknown";
 }
 
+/// A Windows STORAGE_BUS_TYPE value to Bus. It takes the integer so every host's unit suite can
+/// test it; disk_actions_win.cpp static_asserts the SDK names through it.
+constexpr Bus bus_from_storage_type(std::uint32_t bus_type) noexcept {
+    switch (bus_type) {
+    case 17: return Bus::Nvme;
+    case 3:             // ATA
+    case 11: return Bus::Sata;
+    case 7:  return Bus::Usb;
+    case 10: return Bus::Sas;
+    case 14:            // virtual
+    case 15: return Bus::Virtual; // file-backed virtual
+    default: return Bus::Unknown;
+    }
+}
+
 enum class Media { Ssd, Hdd, Unknown };
 
 constexpr std::string_view media_token(Media m) noexcept {
@@ -92,6 +122,13 @@ constexpr std::string_view media_token(Media m) noexcept {
     case Media::Unknown: return "unknown";
     }
     return "unknown";
+}
+
+/// A drive's seek-penalty answer to Media; nullopt (it would not answer) is unknown, never a guess.
+constexpr Media media_from_seek_penalty(std::optional<bool> seek_penalty) noexcept {
+    if (!seek_penalty)
+        return Media::Unknown;
+    return *seek_penalty ? Media::Hdd : Media::Ssd;
 }
 
 namespace detail {

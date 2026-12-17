@@ -1,0 +1,13 @@
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-16 · interactive user (elevated) · leg-hash a4739f4dab72
+== action=configure
+setting|enabled|true
+setting|tags_enabled|true
+setting|budget_bytes|4294967296
+setting|free_disk_floor_bytes|1073741824
+setting|excluded_dirs|[]
+indexing|state|active
+store|data_bytes|86016
+store|physical_bytes|176688
+store|entries|0
+[result_status] OK / FULL / 
+

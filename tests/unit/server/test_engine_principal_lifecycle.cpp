@@ -33,10 +33,13 @@
 #include "rbac_store.hpp"
 #include "rest_api_v1.hpp"
 #include "settings_routes.hpp"
+#include "test_identity_revoke_fault.hpp" // IdentityRevokeFault, shared with test_mcp_server.cpp
+#include "test_principal_lock_gate.hpp" // SqlFault: a REAL table moved aside in the throwaway DB
 #include "test_route_sink.hpp"
 
 #include "../test_helpers.hpp"
 
+#include <algorithm>
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/auto_approve.hpp>
@@ -53,6 +56,8 @@
 #include <libpq-fe.h>
 
 #include <chrono>
+#include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -89,10 +94,13 @@ yuzu::test::PgTestTemplate engine_principal_lifecycle_template{
 // between tests instead of a fresh CREATE DATABASE + new pool per test (the
 // dominant Windows [pg]-shard cost, #2354 — see test_software_inventory_store
 // .cpp's SwinvShared, the reference conversion). Built lazily; at testRunEnded
-// the pool is drained and the clone dropped (keep_until_run_end). Every test
-// in this file is CRUD-only against the store (the fail-closed arms build
-// their own garbage-DSN pools and never touch the shared clone), so there are
-// no per-case-database carve-outs.
+// the pool is drained and the clone dropped (keep_until_run_end). Almost every
+// test in this file is CRUD-only against the store (the fail-closed arms build
+// their own garbage-DSN pools and never touch the shared clone). The one DDL
+// carve-out is `IdentityRevokeFault`, which installs a trigger on this shared
+// engine clone: it removes it on every exit path (including a failed
+// construction) and never throws from its destructor, so a failed case cannot
+// leave the trigger armed for the cases after it.
 struct EpLcShared {
     yuzu::test::PostgresTestDb db{engine_principal_lifecycle_template};
     std::optional<yuzu::server::pg::PgPool> pool;
@@ -108,6 +116,8 @@ EpLcShared& ep_lc_shared() {
     static EpLcShared s;
     return s;
 }
+
+using IdentityRevokeFault = yuzu::server::test::IdentityRevokeFault;
 
 /// Same call-site interface as before; now a fresh store per fixture over the
 /// file-wide shared clone/pool, TRUNCATE-restored at construction (the ctor's
@@ -231,7 +241,14 @@ struct RestEngineHarness {
     std::optional<yuzu::server::pg::PgPool> rbac_pool;
 
     EnginePrincipalStorePg engine_store;
-    yuzu::test::ApiTokenStorePgShared token_store;
+    // The token store is the process-wide shared clone by default (CRUD-only cases). A case that
+    // runs DDL against it (a saboteur trigger or a column rename) asks for its OWN clone with
+    // `RestEngineHarness h{true}`: DDL on the shared clone poisons every later case
+    // (test_api_token_pg_helper.hpp), and a hard abort between arming and undoing would leave it
+    // poisoned. `token_store` points at whichever store is in use.
+    std::optional<yuzu::test::ApiTokenStorePgShared> shared_token_;
+    std::optional<yuzu::test::ApiTokenStorePg> dedicated_token_;
+    yuzu::server::ApiTokenStore* token_store = nullptr;
     std::unique_ptr<RbacStore> rbac_store;
 
     yuzu::server::test::TestRouteSink sink;
@@ -256,10 +273,19 @@ struct RestEngineHarness {
 
     std::vector<AuditCall> audit_log;
 
-    RestEngineHarness() {
-        // By this point every member above (engine_store, in particular) has
-        // already constructed, so the "PG DSN unset -> SKIP" gate has already
-        // fired if needed — no separate guard required here.
+    /// Connection string of the DEDICATED token clone (only valid when constructed with true).
+    [[nodiscard]] std::string token_dsn() const { return dedicated_token_->dsn(); }
+
+    explicit RestEngineHarness(bool dedicated_token_db = false) {
+        // engine_store has already constructed, so the "PG DSN unset -> SKIP" gate has already
+        // fired if needed; the token store below SKIPs the same way.
+        if (dedicated_token_db) {
+            dedicated_token_.emplace();
+            token_store = dedicated_token_->get();
+        } else {
+            shared_token_.emplace();
+            token_store = shared_token_->get();
+        }
         rbac_db.emplace(rbac_store_lifecycle_template);
         INFO("[RestEngineHarness] rbac db status (blank == database came up OK): "
              << rbac_db->error());
@@ -326,7 +352,7 @@ struct RestEngineHarness {
         // Every other store is nullptr — every engine-principal handler
         // null-checks its own dependencies and 503s cleanly if hit.
         api.register_routes(sink, auth_fn, perm_fn, audit_fn, rbac_store.get(),
-                            /*mgmt_store=*/nullptr, token_store.get(),
+                            /*mgmt_store=*/nullptr, token_store,
                             /*quarantine_store=*/nullptr,
                             /*response_store=*/nullptr,
                             /*instruction_store=*/nullptr,
@@ -335,7 +361,6 @@ struct RestEngineHarness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,
@@ -769,9 +794,965 @@ TEST_CASE("Engine-principal REST: rotate with an overlap window under the 24h "
     CHECK(res->body.find("24h floor") != std::string::npos);
 }
 
+TEST_CASE("Engine-principal REST: rotate reads overlap_secs strictly and rejects a malformed or "
+          "non-object body, the default applies only to a blank body or an absent key (#4644)",
+          "[pg][rest][engine_principal][rotation]") {
+    RestEngineHarness h;
+    int n = 0;
+    // Every probe is a 400 and rotates nothing: the principal keeps exactly its one credential
+    // (a rotation would add a second, overlapping one). Before, a wrong type threw (bare 500), a
+    // float was truncated, 4294967297 / 18446744073709551615 wrapped, and a truncated or
+    // non-object body silently rotated with the 7-day default.
+    for (const char* bad :
+         {R"({"overlap_secs":"86400"})", R"({"overlap_secs":86400.5})", R"({"overlap_secs":1e5})",
+          R"({"overlap_secs":true})", R"({"overlap_secs":null})", R"({"overlap_secs":[]})",
+          R"({"overlap_secs":4294967297})", R"({"overlap_secs":9223372036854775808})",
+          R"({"overlap_secs":18446744073709551615})", R"({"overlap_secs":-1})",
+          R"({"overlap_secs":0})", R"({"overlap_secs":86400)", "[]", "5", R"("x")", "null",
+          "not json"}) {
+        INFO(bad);
+        auto [principal_id, raw] = h.create_and_mint("rotate-strict-" + std::to_string(n++));
+        (void)raw;
+        auto res = h.sink.Post("/api/v1/engine-principals/" + principal_id +
+                                    "/credentials/rotate",
+                                bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(h.token_store->list_active_for_principal(principal_id).size() == 1);
+    }
+
+    // The default still applies to a blank body and to an object without the key; an in-range
+    // integer is honoured (the existing happy-path cases cover 86400).
+    for (const char* ok : {"", "  \r\n\t ", "{}"}) {
+        INFO("body size " << std::strlen(ok));
+        auto [principal_id, raw] = h.create_and_mint("rotate-default-" + std::to_string(n++));
+        (void)raw;
+        auto res = h.sink.Post("/api/v1/engine-principals/" + principal_id +
+                                    "/credentials/rotate",
+                                ok);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h.token_store->list_active_for_principal(principal_id).size() == 2);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Degraded token-store reads on the credential mint and rotate routes.
+//
+// The degraded read is produced by holding every lease of the shared token
+// pool, so the store's bounded read gives up (a pool-lease timeout) while every
+// other store keeps working. No schema is touched, so the shared clone stays
+// clean. Each held-pool read waits one read timeout (1.5 s).
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+using TokenPoolLease = decltype(yuzu::test::detail::api_token_shared_bundle().pool->acquire());
+
+/// Takes every lease of the shared token pool; they return on destruction.
+std::vector<TokenPoolLease> hold_all_token_pool_leases() {
+    auto& pool = *yuzu::test::detail::api_token_shared_bundle().pool;
+    std::vector<TokenPoolLease> held;
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+        held.push_back(pool.acquire());
+        REQUIRE(held.back());
+    }
+    return held;
+}
+
+/// Takes every lease of the engine-principal store's pool, so its roster read cannot answer. In
+/// production that pool IS the token store's pool; holding both here reproduces its exhaustion.
+std::vector<TokenPoolLease> hold_all_engine_pool_leases() {
+    auto& pool = *ep_lc_shared().pool;
+    std::vector<TokenPoolLease> held;
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+        held.push_back(pool.acquire());
+        REQUIRE(held.back());
+    }
+    return held;
+}
+} // namespace
+
+TEST_CASE("Engine-principal REST: mint fails closed with 503 when the active-credential guard "
+          "cannot read and a retry after recovery mints exactly one credential",
+          "[pg][rest][engine_principal][mint][degraded]") {
+    RestEngineHarness h;
+    auto cres = h.create("mint-degraded");
+    REQUIRE(cres);
+    REQUIRE(cres->status == 201);
+    auto pid = nlohmann::json::parse(cres->body)["data"]["principal_id"].get<std::string>();
+
+    {
+        auto held = hold_all_token_pool_leases();
+        auto res = h.mint(pid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        CHECK(res->body.find("\"token\"") == std::string::npos);
+        REQUIRE(!h.audit_log.empty());
+        CHECK(h.audit_log.back().action == "engine_principal.credential.mint");
+        CHECK(h.audit_log.back().result == "failure");
+        // The checked read's own string, not the generic create_token one ("database
+        // unavailable - try again"): this pins that the 503 came from the guard read.
+        CHECK(h.audit_log.back().detail == "pool lease timed out");
+        // A4: the retry hint is machine metadata in the body, not only a header.
+        CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"].get<int>() == 2000);
+    }
+
+    // Nothing was minted while the read could not answer ...
+    CHECK(h.token_store->list_active_for_principal(pid).empty());
+    // ... and the retry now succeeds, creating the one credential.
+    auto retry = h.mint(pid);
+    REQUIRE(retry);
+    CHECK(retry->status == 201);
+    CHECK(h.token_store->list_active_for_principal(pid).size() == 1);
+    // A further mint is the ordinary 409, not a second secret.
+    auto again = h.mint(pid);
+    REQUIRE(again);
+    CHECK(again->status == 409);
+}
+
+TEST_CASE("Engine-principal REST: GET list and GET one answer 503, not zero credentials, when "
+          "the credential read cannot answer",
+          "[pg][rest][engine_principal][read][degraded]") {
+    RestEngineHarness h;
+    auto [pid, raw] = h.create_and_mint("read-degraded");
+    (void)raw;
+
+    {
+        auto held = hold_all_token_pool_leases();
+
+        auto list = h.list();
+        REQUIRE(list);
+        CHECK(list->status == 503);
+        CHECK(list->get_header_value("Retry-After") == "2");
+        // No principal row, so no "0" count, was served.
+        CHECK(list->body.find("active_credential_count") == std::string::npos);
+        CHECK(nlohmann::json::parse(list->body)["error"]["retry_after_ms"].get<int>() == 2000);
+        REQUIRE(!h.audit_log.empty());
+        CHECK(h.audit_log.back().action == "engine_principal.list");
+        CHECK(h.audit_log.back().result == "failure");
+        CHECK(h.audit_log.back().detail == "pool lease timed out");
+
+        auto one = h.get(pid);
+        REQUIRE(one);
+        CHECK(one->status == 503);
+        CHECK(one->get_header_value("Retry-After") == "2");
+        CHECK(one->body.find("active_credentials") == std::string::npos);
+        CHECK(nlohmann::json::parse(one->body)["error"]["retry_after_ms"].get<int>() == 2000);
+        CHECK(h.audit_log.back().action == "engine_principal.get");
+        CHECK(h.audit_log.back().result == "failure");
+        CHECK(h.audit_log.back().detail == "pool lease timed out");
+
+        // A failure row whose own write drops still sets the header on the data-less 503.
+        h.audit_allow = false;
+        auto list_dropped = h.list();
+        REQUIRE(list_dropped);
+        CHECK(list_dropped->status == 503);
+        CHECK(list_dropped->get_header_value("Sec-Audit-Failed") == "true");
+        auto one_dropped = h.get(pid);
+        REQUIRE(one_dropped);
+        CHECK(one_dropped->status == 503);
+        CHECK(one_dropped->get_header_value("Sec-Audit-Failed") == "true");
+        h.audit_allow = true;
+    }
+
+    // The leases are back: the same reads now report the credential that was there all along.
+    auto list = h.list();
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    bool found = false;
+    for (const auto& row : nlohmann::json::parse(list->body)["data"]) {
+        if (row["principal_id"] == pid) {
+            found = true;
+            CHECK(row["active_credential_count"].get<int>() == 1);
+        }
+    }
+    CHECK(found);
+    auto one = h.get(pid);
+    REQUIRE(one);
+    REQUIRE(one->status == 200);
+    CHECK(nlohmann::json::parse(one->body)["data"]["active_credentials"].size() == 1);
+}
+
+TEST_CASE("Engine-principal REST: GET list answers 503, not an empty 200, when the principal "
+          "roster cannot be read (the shared-pool exhaustion case)",
+          "[pg][rest][engine_principal][read][degraded]") {
+    RestEngineHarness h;
+    auto [pid, raw] = h.create_and_mint("roster-degraded");
+    (void)raw;
+
+    {
+        // In production both stores draw from ONE pool, so exhaustion denies the roster read
+        // first. The harness gives them separate pools, so holding the engine store's pool is the
+        // equivalent: the roster read is the one that fails, before any credential read.
+        auto held_engine = hold_all_engine_pool_leases();
+        auto list = h.list();
+        REQUIRE(list);
+        CHECK(list->status == 503);
+        CHECK(list->get_header_value("Retry-After") == "2");
+        CHECK(list->body.find("\"data\"") == std::string::npos);
+        CHECK(nlohmann::json::parse(list->body)["error"]["retry_after_ms"].get<int>() == 2000);
+        // The store's own error text (driver text) never reaches the response.
+        CHECK(list->body.find("database unavailable") == std::string::npos);
+        CHECK(list->body.find("pool lease") == std::string::npos);
+        REQUIRE(!h.audit_log.empty());
+        CHECK(h.audit_log.back().action == "engine_principal.list");
+        CHECK(h.audit_log.back().result == "failure");
+        // A fixed string: the store's own error can carry database driver text.
+        CHECK(h.audit_log.back().detail == "engine principal roster could not be read");
+        // No success row was written for the failed read.
+        for (const auto& a : h.audit_log)
+            CHECK_FALSE((a.action == "engine_principal.list" && a.result == "success"));
+    }
+
+    // A failure row whose own write drops still sets the header on the (data-less) 503.
+    {
+        auto held_engine = hold_all_engine_pool_leases();
+        h.audit_allow = false;
+        auto list = h.list();
+        REQUIRE(list);
+        CHECK(list->status == 503);
+        CHECK(list->get_header_value("Sec-Audit-Failed") == "true");
+        h.audit_allow = true;
+    }
+
+    auto list = h.list();
+    REQUIRE(list);
+    CHECK(list->status == 200);
+    CHECK(nlohmann::json::parse(list->body)["data"].size() == 1);
+}
+
+TEST_CASE("Engine-principal REST: rotate withholds the secret with 503 and a partial audit when "
+          "the successor read-back cannot answer and a retry re-serves the same secret",
+          "[pg][rest][engine_principal][rotation][degraded]") {
+    RestEngineHarness h;
+    auto [pid, raw1] = h.create_and_mint("rotate-degraded");
+    (void)raw1;
+
+    std::vector<TokenPoolLease> held;
+    // Fires after the rotate commits and before the store caches the secret,
+    // so the successor exists when the route's own read-back runs dry.
+    h.token_store->test_hook_before_store_rotation_raw_ = [&held] {
+        held = hold_all_token_pool_leases();
+    };
+    auto res = h.rotate(pid);
+    h.token_store->test_hook_before_store_rotation_raw_ = nullptr;
+    held.clear();
+
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "2");
+    CHECK(res->body.find("\"token\"") == std::string::npos);
+    CHECK(res->body.find("token_id") == std::string::npos); // nothing to pin was disclosed
+    CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"].get<int>() == 2000);
+
+    // The audit row matches the database: a successor exists, so the outcome
+    // is partial and no reveal was recorded.
+    REQUIRE(!h.audit_log.empty());
+    CHECK(h.audit_log.back().action == "engine_principal.credential.rotate");
+    CHECK(h.audit_log.back().result == "partial");
+    for (const auto& row : h.audit_log)
+        CHECK(row.action != "engine_principal.credential.reveal");
+    CHECK(h.token_store->list_active_for_principal(pid).size() == 2);
+
+    // The same operator's retry inside the grace window re-serves the same
+    // successor with a usable token_id, and records its own reveal. This rests on
+    // the store caching the secret even though its own pending check could not
+    // read: that check fails open by contract (successor_rotation_still_pending).
+    auto retry = h.rotate(pid);
+    REQUIRE(retry);
+    REQUIRE(retry->status == 200);
+    auto data = nlohmann::json::parse(retry->body)["data"];
+    CHECK(!data["token"].get<std::string>().empty());
+    CHECK(!data["token_id"].get<std::string>().empty());
+    CHECK(h.audit_log.back().action == "engine_principal.credential.reveal");
+    CHECK(h.audit_log.back().result == "success");
+
+    // The re-served token_id is the NEWER active row (the one that links back to the
+    // predecessor), and the retry minted nothing: the pair is still exactly two.
+    const auto active = h.token_store->list_active_for_principal(pid);
+    REQUIRE(active.size() == 2);
+    std::string linked;
+    for (const auto& t : active)
+        if (!t.supersedes_token_id.empty())
+            linked = t.token_id;
+    CHECK(data["token_id"].get<std::string>() == linked);
+}
+
+namespace {
+// DDL / DML on a DEDICATED token clone (RestEngineHarness h{true}); never the shared one.
+void token_clone_exec(const std::string& dsn, const char* sql) {
+    pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    auto r = pg::exec_params(conn.get(), sql, std::vector<std::string>{});
+    INFO(PQresultErrorMessage(r.get()));
+    REQUIRE(r.status() == PGRES_COMMAND_OK);
+}
+} // namespace
+
+TEST_CASE("Engine-principal REST: mint withholds the secret with 503 and a partial audit when "
+          "the read-back after the insert cannot answer, and rotate recovers a usable secret",
+          "[pg][rest][engine_principal][mint][degraded]") {
+    RestEngineHarness h{/*dedicated_token_db=*/true};
+    auto cres = h.create("mint-readback-degraded");
+    REQUIRE(cres);
+    REQUIRE(cres->status == 201);
+    auto pid = nlohmann::json::parse(cres->body)["data"]["principal_id"].get<std::string>();
+
+    // create_token has no post-insert test seam, so a DEFERRED constraint trigger renames a
+    // column at COMMIT of the mint's own INSERT: the credential commits and the read-back's
+    // SELECT then fails. The clone is this case's own, so nothing needs putting back.
+    token_clone_exec(h.token_dsn().c_str(),
+                     "CREATE FUNCTION api_token_store.mint_readback_sabotage() RETURNS trigger "
+                     "LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'ALTER TABLE api_token_store.api_tokens "
+                     "RENAME COLUMN name TO mint_readback_gone'; RETURN NULL; END $$");
+    token_clone_exec(h.token_dsn().c_str(),
+                     "CREATE CONSTRAINT TRIGGER mint_readback_sabotage AFTER INSERT ON "
+                     "api_token_store.api_tokens DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+                     "EXECUTE FUNCTION api_token_store.mint_readback_sabotage()");
+    auto res = h.mint(pid);
+    token_clone_exec(h.token_dsn().c_str(),
+                     "DROP TRIGGER mint_readback_sabotage ON api_token_store.api_tokens");
+
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("\"token\"") == std::string::npos);
+    CHECK(res->get_header_value("Retry-After").empty()); // retrying the mint cannot help
+    REQUIRE(!h.audit_log.empty());
+    CHECK(h.audit_log.back().action == "engine_principal.credential.mint");
+    CHECK(h.audit_log.back().result == "partial");
+    for (const auto& a : h.audit_log)
+        CHECK_FALSE((a.action == "engine_principal.credential.mint" && a.result == "success"));
+
+    // Put the column back, then check the database agrees with the audit row: the credential
+    // exists, a second mint is refused, and rotating the sole credential yields a secret.
+    token_clone_exec(h.token_dsn().c_str(),
+                     "ALTER TABLE api_token_store.api_tokens RENAME COLUMN mint_readback_gone "
+                     "TO name");
+    CHECK(h.token_store->list_active_for_principal(pid).size() == 1);
+    auto again = h.mint(pid);
+    REQUIRE(again);
+    CHECK(again->status == 409);
+    auto rot = h.rotate(pid);
+    REQUIRE(rot);
+    REQUIRE(rot->status == 200);
+    CHECK(!nlohmann::json::parse(rot->body)["data"]["token"].get<std::string>().empty());
+}
+
+TEST_CASE("Engine-principal REST: mint withholds the secret with 503 and a partial audit when "
+          "the read-back ANSWERS but the new credential is no longer active",
+          "[pg][rest][engine_principal][mint][degraded]") {
+    RestEngineHarness h{/*dedicated_token_db=*/true};
+    auto cres = h.create("mint-readback-gone");
+    REQUIRE(cres);
+    REQUIRE(cres->status == 201);
+    auto pid = nlohmann::json::parse(cres->body)["data"]["principal_id"].get<std::string>();
+
+    // A DEFERRED constraint trigger revokes the new row at COMMIT of the mint's own INSERT, as if
+    // the credential were revoked out of band between create_token and the read-back. The read
+    // answers with no active row: it used to deliver the secret with token_id "" under a success
+    // row for an already-dead credential.
+    token_clone_exec(h.token_dsn().c_str(),
+                     "CREATE FUNCTION api_token_store.mint_revoke_sabotage() RETURNS trigger "
+                     "LANGUAGE plpgsql AS $$ BEGIN UPDATE api_token_store.api_tokens SET revoked = "
+                     "TRUE WHERE token_id = NEW.token_id; RETURN NULL; END $$");
+    token_clone_exec(h.token_dsn().c_str(),
+                     "CREATE CONSTRAINT TRIGGER mint_revoke_sabotage AFTER INSERT ON "
+                     "api_token_store.api_tokens DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+                     "EXECUTE FUNCTION api_token_store.mint_revoke_sabotage()");
+    auto res = h.mint(pid);
+
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("\"token\"") == std::string::npos);
+    CHECK(res->get_header_value("Retry-After").empty());
+    CHECK(res->body.find("no active credential was found on read-back") != std::string::npos);
+    REQUIRE(!h.audit_log.empty());
+    CHECK(h.audit_log.back().action == "engine_principal.credential.mint");
+    CHECK(h.audit_log.back().result == "partial");
+    CHECK(h.audit_log.back().detail.find("no active credential row was found") !=
+          std::string::npos);
+    for (const auto& a : h.audit_log)
+        CHECK_FALSE((a.action == "engine_principal.credential.mint" && a.result == "success"));
+    CHECK(h.token_store->list_active_for_principal(pid).empty());
+
+    // The same arm with the audit store degraded as well: still withheld, and the lost audit
+    // write is signalled to the caller.
+    h.audit_allow = false;
+    auto dropped = h.mint(pid);
+    h.audit_allow = true;
+    REQUIRE(dropped);
+    CHECK(dropped->status == 503);
+    CHECK(dropped->has_header("Sec-Audit-Failed"));
+    CHECK(dropped->body.find("\"token\"") == std::string::npos);
+
+    // With the saboteur gone a retry mints exactly one usable credential.
+    token_clone_exec(h.token_dsn().c_str(),
+                     "DROP TRIGGER mint_revoke_sabotage ON api_token_store.api_tokens");
+    auto retry = h.mint(pid);
+    REQUIRE(retry);
+    CHECK(retry->status == 201);
+    CHECK(!nlohmann::json::parse(retry->body)["data"]["token_id"].get<std::string>().empty());
+}
+
+TEST_CASE("Engine-principal REST: rotate withholds the secret with 503 and a partial audit when "
+          "the successor was revoked between the commit and the read-back",
+          "[pg][rest][engine_principal][rotation][degraded]") {
+    RestEngineHarness h;
+    auto [pid, raw1] = h.create_and_mint("rotate-successor-gone");
+    (void)raw1;
+
+    // The read ANSWERS, but no active credential links to a predecessor any more: it used
+    // to hand the secret out with token_id "" and a reveal row for a revoked credential.
+    h.token_store->test_hook_before_store_rotation_raw_ = [&] {
+        for (const auto& t : h.token_store->list_active_for_principal(pid))
+            if (!t.supersedes_token_id.empty())
+                REQUIRE(h.token_store->revoke_token(t.token_id).has_value());
+    };
+    auto res = h.rotate(pid);
+    h.token_store->test_hook_before_store_rotation_raw_ = nullptr;
+
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    // No retry hint: the pair is gone, so a retry would not re-serve anything, it would perform
+    // a NEW rotation the caller did not ask for. The message says to look first.
+    CHECK(res->get_header_value("Retry-After").empty());
+    {
+        const auto err = nlohmann::json::parse(res->body)["error"];
+        CHECK((!err.contains("retry_after_ms") || err["retry_after_ms"].is_null()));
+    }
+    CHECK(res->body.find("re-serve") == std::string::npos);
+    CHECK(res->body.find("A successor may exist; inspect the principal's credentials") !=
+          std::string::npos);
+    CHECK(res->body.find("\"token\"") == std::string::npos);
+    REQUIRE(!h.audit_log.empty());
+    CHECK(h.audit_log.back().action == "engine_principal.credential.rotate");
+    CHECK(h.audit_log.back().result == "partial");
+    for (const auto& a : h.audit_log)
+        CHECK(a.action != "engine_principal.credential.reveal");
+}
+
+TEST_CASE("Engine-principal REST: a partial rotate whose audit write also drops still withholds the "
+          "secret and signals Sec-Audit-Failed",
+          "[pg][rest][engine_principal][rotation][degraded]") {
+    RestEngineHarness h;
+    auto [pid, raw1] = h.create_and_mint("rotate-partial-audit-drop");
+    (void)raw1;
+    h.token_store->test_hook_before_store_rotation_raw_ = [&] {
+        for (const auto& t : h.token_store->list_active_for_principal(pid))
+            if (!t.supersedes_token_id.empty())
+                REQUIRE(h.token_store->revoke_token(t.token_id).has_value());
+    };
+    h.audit_allow = false; // the audit store is degraded as well
+    auto res = h.rotate(pid);
+    h.token_store->test_hook_before_store_rotation_raw_ = nullptr;
+
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->has_header("Sec-Audit-Failed"));
+    CHECK(res->body.find("\"token\"") == std::string::npos);
+    REQUIRE(!h.audit_log.empty());
+    CHECK(h.audit_log.back().result == "partial"); // the attempt to record it was made
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Retry hints on the engine credential rotate / confirm and principal revoke
+// routes (#6716). A retryable 503 carries Retry-After and the A4 retry_after_ms;
+// a terminal state, or a 503 where state already changed, carries neither.
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+/// True when the response carries no retry hint at all: no Retry-After header and a null
+/// `retry_after_ms` in the A4 body.
+bool has_no_retry_hint(const httplib::Response& res) {
+    const auto body = nlohmann::json::parse(res.body, nullptr, false);
+    return !res.has_header("Retry-After") && body.is_object() && body.contains("error") &&
+           body["error"].contains("retry_after_ms") && body["error"]["retry_after_ms"].is_null();
+}
+
+bool has_retry_hint(const httplib::Response& res) {
+    const auto body = nlohmann::json::parse(res.body, nullptr, false);
+    return res.get_header_value("Retry-After") == "2" && body.is_object() &&
+           body.contains("error") && body["error"].contains("retry_after_ms") &&
+           body["error"]["retry_after_ms"].is_number_integer() &&
+           body["error"]["retry_after_ms"].get<int>() == 2000;
+}
+} // namespace
+
+TEST_CASE("Engine-principal REST: rotate, confirm and DELETE answer 503 with a retry hint when "
+          "the stores are not open (no Postgres needed)",
+          "[rest][engine_principal][retry_hint][degraded]") {
+    // An engine store that never opened plus an unwired token store: every one of the three
+    // routes stops at its store-open guard. Needs no live database.
+    yuzu::server::pg::PgPool broken_pool{
+        {.conninfo = "host=127.0.0.1 port=1 connect_timeout=1", .size = 1}};
+    EnginePrincipalStore broken_store{broken_pool};
+    REQUIRE_FALSE(broken_store.is_open());
+
+    yuzu::MetricsRegistry metrics;
+    RestApiV1 api;
+    yuzu::server::test::TestRouteSink sink; // after `api`: its handlers capture the owner
+    auth::Session session;
+    session.username = "alice";
+    session.role = auth::Role::admin;
+    auto auth_fn = [&session](const httplib::Request&,
+                              httplib::Response&) -> std::optional<auth::Session> {
+        return session;
+    };
+    auto perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                      const std::string&) -> bool { return true; };
+    auto audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
+                       const std::string&, const std::string&, const std::string&) -> bool {
+        return true;
+    };
+    api.set_engine_principal_store(&broken_store);
+    api.register_routes(sink, auth_fn, perm_fn, audit_fn, /*rbac_store=*/nullptr,
+                        /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
+                        /*quarantine_store=*/nullptr,
+                        /*response_store=*/nullptr,
+                        /*instruction_store=*/nullptr,
+                        /*execution_tracker=*/nullptr,
+                        /*schedule_engine=*/nullptr,
+                        /*approval_manager=*/nullptr,
+                        /*tag_store=*/nullptr,
+                        /*audit_store=*/nullptr,
+                        /*tag_push_fn=*/{},
+                        /*inventory_store=*/nullptr,
+                        /*product_pack_store=*/nullptr,
+                        /*sw_deploy_store=*/nullptr,
+                        /*device_token_store=*/nullptr,
+                        /*license_store=*/nullptr,
+                        /*guaranteed_state_store=*/nullptr,
+                        /*metrics_registry=*/&metrics,
+                        /*session_revoke_fn=*/{},
+                        /*execution_event_bus=*/nullptr,
+                        /*result_set_store=*/nullptr,
+                        /*command_dispatch_fn=*/{});
+
+    const std::string pid = "engine:retry-hint";
+    auto rotate = sink.Post("/api/v1/engine-principals/" + pid + "/credentials/rotate", "{}");
+    REQUIRE(rotate);
+    CHECK(rotate->status == 503);
+    CHECK(has_retry_hint(*rotate));
+
+    auto confirm = sink.Post("/api/v1/engine-principals/" + pid + "/credentials/confirm", "{}");
+    REQUIRE(confirm);
+    CHECK(confirm->status == 503);
+    CHECK(has_retry_hint(*confirm));
+
+    auto del = sink.dispatch("DELETE", "/api/v1/engine-principals/" + pid, "{}");
+    REQUIRE(del);
+    CHECK(del->status == 503);
+    CHECK(has_retry_hint(*del));
+}
+
+TEST_CASE("Engine-principal REST: rotate carries a retry hint on a transient store fault and none "
+          "on a terminal conflict",
+          "[pg][rest][engine_principal][rotation][retry_hint][degraded]") {
+    RestEngineHarness h;
+    auto [pid, raw1] = h.create_and_mint("rotate-retry-hint");
+    (void)raw1;
+
+    {
+        auto held = hold_all_token_pool_leases();
+        auto res = h.rotate(pid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(has_retry_hint(*res));
+    }
+
+    // Terminal: a second operator re-serving the first operator's rotation is a 409.
+    h.session_user = "alice";
+    auto r1 = h.rotate(pid);
+    REQUIRE(r1);
+    REQUIRE(r1->status == 200);
+    h.session_user = "bob";
+    auto r2 = h.rotate(pid);
+    REQUIRE(r2);
+    CHECK(r2->status == 409);
+    CHECK(has_no_retry_hint(*r2));
+}
+
+TEST_CASE("Engine-principal REST: confirm carries a retry hint on a transient store fault and none "
+          "on a terminal state or a post-commit audit failure",
+          "[pg][rest][engine_principal][confirm][retry_hint][degraded]") {
+    RestEngineHarness h;
+    auto [pid, raw1] = h.create_and_mint("confirm-retry-hint");
+    (void)raw1;
+    h.session_user = "alice";
+    auto rot = h.rotate(pid);
+    REQUIRE(rot);
+    REQUIRE(rot->status == 200);
+    const auto data = nlohmann::json::parse(rot->body)["data"];
+    const auto token_id = data["token_id"].get<std::string>();
+    const auto secret = data["token"].get<std::string>();
+
+    {
+        auto held = hold_all_token_pool_leases();
+        auto res = h.confirm(pid, token_id, secret);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(has_retry_hint(*res));
+    }
+
+    // The confirm commits but its audit row drops: 503, state changed, so no hint (the
+    // client must reconcile, not repeat the confirm).
+    h.audit_allow = false;
+    auto audit_dropped = h.confirm(pid, token_id, secret);
+    REQUIRE(audit_dropped);
+    CHECK(audit_dropped->status == 503);
+    CHECK(has_no_retry_hint(*audit_dropped));
+    h.audit_allow = true;
+
+    // Terminal: the replay of a resolved rotation is a 409.
+    auto replay = h.confirm(pid, token_id, secret);
+    REQUIRE(replay);
+    CHECK(replay->status == 409);
+    CHECK(has_no_retry_hint(*replay));
+}
+
+TEST_CASE("Engine-principal REST: DELETE carries a retry hint where nothing has changed yet and "
+          "none once the revoke committed",
+          "[pg][rest][engine_principal][revoke][retry_hint][degraded]") {
+    RestEngineHarness h;
+    auto [pid, raw1] = h.create_and_mint("revoke-retry-hint");
+    (void)raw1;
+
+    {
+        // (b) the identity read cannot answer.
+        auto held = hold_all_engine_pool_leases();
+        auto res = h.revoke(pid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(has_retry_hint(*res));
+    }
+    {
+        // (c) the credential revoke cannot persist; the identity is untouched.
+        auto held = hold_all_token_pool_leases();
+        auto res = h.revoke(pid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(has_retry_hint(*res));
+    }
+    // The identity was never touched (credentials are revoked first).
+    {
+        auto got = h.get(pid);
+        REQUIRE(got);
+        REQUIRE(got->status == 200);
+        CHECK(nlohmann::json::parse(got->body)["data"]["lifecycle_state"].get<std::string>() !=
+              "revoked");
+    }
+
+    // 404 is terminal.
+    auto missing = h.revoke("engine:retry-hint-missing");
+    REQUIRE(missing);
+    CHECK(missing->status == 404);
+    CHECK(has_no_retry_hint(*missing));
+
+    // (f) the revoke commits, then its audit row drops: 503, state changed, no hint.
+    h.audit_allow = false;
+    auto audit_dropped = h.revoke(pid);
+    REQUIRE(audit_dropped);
+    CHECK(audit_dropped->status == 503);
+    CHECK(has_no_retry_hint(*audit_dropped));
+    h.audit_allow = true;
+    auto got = h.get(pid);
+    REQUIRE(got);
+    REQUIRE(got->status == 200);
+    CHECK(nlohmann::json::parse(got->body)["data"]["lifecycle_state"].get<std::string>() ==
+          "revoked");
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // No-admin auditor query (§4.2).
 // ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+/// The most recent audit row for `action`, or nullptr.
+const AuditCall* last_audit_for(const std::vector<AuditCall>& log, const std::string& action) {
+    for (auto it = log.rbegin(); it != log.rend(); ++it)
+        if (it->action == action)
+            return &*it;
+    return nullptr;
+}
+
+/// The `action` rows appended at or after index `from`: what ONE call wrote.
+std::vector<AuditCall> audit_rows_since(const std::vector<AuditCall>& log, std::size_t from,
+                                        const std::string& action) {
+    std::vector<AuditCall> rows;
+    for (std::size_t i = from; i < log.size(); ++i)
+        if (log[i].action == action)
+            rows.push_back(log[i]);
+    return rows;
+}
+
+std::size_t audit_count_for(const std::vector<AuditCall>& log, const std::string& action,
+                            const std::string& result) {
+    return static_cast<std::size_t>(
+        std::count_if(log.begin(), log.end(), [&](const AuditCall& a) {
+            return a.action == action && a.result == result;
+        }));
+}
+} // namespace
+
+TEST_CASE("Engine-principal REST: DELETE retries after the credentials are revoked but the "
+          "identity revoke fails or changes nothing",
+          "[pg][rest][engine_principal][revoke][retry_hint]") {
+    RestEngineHarness h;
+    const auto identity_state = [&h](const std::string& pid) {
+        auto got = h.get(pid);
+        REQUIRE(got);
+        REQUIRE(got->status == 200);
+        return nlohmann::json::parse(got->body)["data"];
+    };
+
+    {
+        // (d) the identity revoke errors after the credentials were revoked: 503 with a hint,
+        // and repeating the call finishes the revoke.
+        auto [pid, raw] = h.create_and_mint("revoke-fault-raise");
+        (void)raw;
+        IdentityRevokeFault fault{*ep_lc_shared().pool, IdentityRevokeFault::Mode::Raise};
+        const std::size_t rows_before = h.audit_log.size();
+        auto res = h.revoke(pid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(has_retry_hint(*res));
+        // The faulted call wrote exactly one revoke row, and it is the failure row.
+        const auto faulted_rows =
+            audit_rows_since(h.audit_log, rows_before, "engine_principal.revoke");
+        REQUIRE(faulted_rows.size() == 1);
+        CHECK(faulted_rows.front().result == "failure");
+        // Half done: the credential is gone, the identity is still active.
+        const auto mid = identity_state(pid);
+        CHECK(mid["lifecycle_state"].get<std::string>() == "active");
+        CHECK(mid["active_credentials"].empty());
+        // The failure row records how many credentials were already revoked: the repeat call
+        // revokes none, so this row is the only place the count survives.
+        const auto* failure = last_audit_for(h.audit_log, "engine_principal.revoke");
+        REQUIRE(failure != nullptr);
+        CHECK(failure->result == "failure");
+        CHECK(failure->detail.find("credentials_revoked=1") != std::string::npos);
+        CHECK(failure->detail.find("yuzu_test identity revoke fault") != std::string::npos);
+        // A libpq error text ends with a newline: the count must not land on its own line, so
+        // the detail is one line and still ends with the count.
+        CHECK(failure->detail.find('\n') == std::string::npos);
+        CHECK(failure->detail.find('\r') == std::string::npos);
+        CHECK(failure->detail.ends_with("; credentials_revoked=1"));
+        fault.remove();
+        auto again = h.revoke(pid);
+        REQUIRE(again);
+        CHECK(again->status == 200);
+        CHECK(identity_state(pid)["lifecycle_state"].get<std::string>() == "revoked");
+        const auto* success = last_audit_for(h.audit_log, "engine_principal.revoke");
+        REQUIRE(success != nullptr);
+        CHECK(success->result == "success");
+        CHECK(success->detail.find("credentials_revoked=0") != std::string::npos);
+    }
+    {
+        // (e) the identity revoke reports it changed nothing and the principal is still active:
+        // 503 with the same hint as (d) (same state), and repeating the call after the cause is
+        // gone completes the revoke.
+        auto [pid, raw] = h.create_and_mint("revoke-fault-skip");
+        (void)raw;
+        IdentityRevokeFault fault{*ep_lc_shared().pool, IdentityRevokeFault::Mode::Skip};
+        const std::size_t rows_before = h.audit_log.size();
+        auto res = h.revoke(pid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(has_retry_hint(*res));
+        // The faulted call wrote exactly one revoke row, and it is the failure row.
+        const auto faulted_rows =
+            audit_rows_since(h.audit_log, rows_before, "engine_principal.revoke");
+        REQUIRE(faulted_rows.size() == 1);
+        CHECK(faulted_rows.front().result == "failure");
+        const auto mid = identity_state(pid);
+        CHECK(mid["lifecycle_state"].get<std::string>() == "active");
+        CHECK(mid["active_credentials"].empty());
+        const auto* failure = last_audit_for(h.audit_log, "engine_principal.revoke");
+        REQUIRE(failure != nullptr);
+        CHECK(failure->result == "failure");
+        CHECK(failure->detail.find("credentials_revoked=1") != std::string::npos);
+        CHECK(failure->detail.find("still active") != std::string::npos);
+        fault.remove();
+        auto again = h.revoke(pid);
+        REQUIRE(again);
+        CHECK(again->status == 200);
+        CHECK(identity_state(pid)["lifecycle_state"].get<std::string>() == "revoked");
+    }
+}
+
+TEST_CASE("Engine-principal REST: DELETE answers 200 idempotent, not 503, when a concurrent "
+          "revoke wins between the handler's read and its write",
+          "[pg][rest][engine_principal][revoke][retry_hint]") {
+    RestEngineHarness h;
+    auto [pid, raw] = h.create_and_mint("revoke-race");
+    (void)raw;
+    const std::size_t failures_before = audit_count_for(h.audit_log, "engine_principal.revoke",
+                                                        "failure");
+
+    IdentityRevokeFault fault{*ep_lc_shared().pool, IdentityRevokeFault::Mode::Race};
+    auto res = h.revoke(pid, "engine:race-successor");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(res->has_header("Retry-After"));
+    CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    const auto data = nlohmann::json::parse(res->body)["data"];
+    CHECK(data["revoked"].get<bool>() == true);
+    CHECK(data["credentials_revoked"].get<int64_t>() == 1);
+
+    // One success row carrying the count, no failure row for the same call.
+    const auto* row = last_audit_for(h.audit_log, "engine_principal.revoke");
+    REQUIRE(row != nullptr);
+    CHECK(row->result == "success");
+    // The winner's write stands: the caller's superseded_by was not persisted, and the row must
+    // not claim it was.
+    CHECK(row->detail ==
+          "credentials_revoked=1; revoked_by_concurrent_request; superseded_by_not_persisted");
+    CHECK(row->detail.find("superseded_by=") == std::string::npos);
+    CHECK(audit_count_for(h.audit_log, "engine_principal.revoke", "failure") == failures_before);
+
+    // Without a superseded_by the race row carries only the count and the race marker.
+    auto [pid2, raw2] = h.create_and_mint("revoke-race-nosup");
+    (void)raw2;
+    auto res2 = h.revoke(pid2);
+    REQUIRE(res2);
+    CHECK(res2->status == 200);
+    const auto* row2 = last_audit_for(h.audit_log, "engine_principal.revoke");
+    REQUIRE(row2 != nullptr);
+    CHECK(row2->result == "success");
+    CHECK(row2->detail == "credentials_revoked=1; revoked_by_concurrent_request");
+
+    auto got = h.get(pid);
+    REQUIRE(got);
+    REQUIRE(got->status == 200);
+    const auto state = nlohmann::json::parse(got->body)["data"];
+    CHECK(state["lifecycle_state"].get<std::string>() == "revoked");
+    CHECK(state["active_credentials"].empty());
+}
+
+TEST_CASE("Engine-principal REST: a credential minted between a faulted DELETE and its repeat is "
+          "revoked by the repeat",
+          "[pg][rest][engine_principal][revoke][retry_hint]") {
+    RestEngineHarness h;
+    auto [pid, raw] = h.create_and_mint("revoke-fault-then-mint");
+    (void)raw;
+
+    IdentityRevokeFault fault{*ep_lc_shared().pool, IdentityRevokeFault::Mode::Raise};
+    auto first = h.revoke(pid);
+    REQUIRE(first);
+    CHECK(first->status == 503);
+    CHECK(has_retry_hint(*first));
+
+    // The identity is still active with zero credentials, so a mint is allowed.
+    auto minted = h.mint(pid);
+    REQUIRE(minted);
+    REQUIRE(minted->status == 201);
+    const auto minted_raw = nlohmann::json::parse(minted->body)["data"]["token"].get<std::string>();
+    CHECK(h.token_store->list_active_for_principal(pid).size() == 1);
+    // The late credential really authenticates until the repeat runs.
+    CHECK(h.token_store->validate_token(minted_raw).has_value());
+
+    fault.remove();
+    auto repeat = h.revoke(pid);
+    REQUIRE(repeat);
+    CHECK(repeat->status == 200);
+    CHECK(nlohmann::json::parse(repeat->body)["data"]["credentials_revoked"].get<int64_t>() == 1);
+
+    // The principal ends revoked and the late credential no longer authenticates.
+    auto got = h.get(pid);
+    REQUIRE(got);
+    REQUIRE(got->status == 200);
+    const auto state = nlohmann::json::parse(got->body)["data"];
+    CHECK(state["lifecycle_state"].get<std::string>() == "revoked");
+    CHECK(state["active_credentials"].empty());
+    CHECK(h.token_store->list_active_for_principal(pid).empty());
+    // The secret that was minted in between no longer authenticates.
+    CHECK_FALSE(h.token_store->validate_token(minted_raw).has_value());
+}
+
+TEST_CASE("Engine-principal REST: a confirm whose audit row drops is not hinted, the replay is a "
+          "409, and no hinted response carries Sec-Audit-Failed",
+          "[pg][rest][engine_principal][confirm][retry_hint][degraded]") {
+    RestEngineHarness h;
+    auto [pid, raw1] = h.create_and_mint("confirm-audit-drop");
+    (void)raw1;
+    h.session_user = "alice";
+
+    // Hinted pre-commit 503s (audit available) never carry Sec-Audit-Failed.
+    {
+        auto held = hold_all_token_pool_leases();
+        auto res = h.rotate(pid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(has_retry_hint(*res));
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    }
+    auto rot = h.rotate(pid);
+    REQUIRE(rot);
+    REQUIRE(rot->status == 200);
+    const auto data = nlohmann::json::parse(rot->body)["data"];
+    const auto token_id = data["token_id"].get<std::string>();
+    const auto secret = data["token"].get<std::string>();
+    {
+        auto held = hold_all_token_pool_leases();
+        auto res = h.confirm(pid, token_id, secret);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(has_retry_hint(*res));
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+        auto del = h.revoke(pid);
+        REQUIRE(del);
+        CHECK(del->status == 503);
+        CHECK(has_retry_hint(*del));
+        CHECK_FALSE(del->has_header("Sec-Audit-Failed"));
+    }
+
+    // The confirm commits and then its audit row drops: 503, no hint, flagged.
+    h.audit_allow = false;
+    auto dropped = h.confirm(pid, token_id, secret);
+    REQUIRE(dropped);
+    CHECK(dropped->status == 503);
+    CHECK(has_no_retry_hint(*dropped));
+    CHECK(dropped->has_header("Sec-Audit-Failed"));
+    h.audit_allow = true;
+
+    // The rotation was resolved, so the repeat is a terminal 409 with no hint.
+    auto repeat = h.confirm(pid, token_id, secret);
+    REQUIRE(repeat);
+    CHECK(repeat->status == 409);
+    CHECK(has_no_retry_hint(*repeat));
+    CHECK_FALSE(repeat->has_header("Sec-Audit-Failed"));
+}
+
+TEST_CASE("Engine-principal REST: confirm on a malformed two-credential pair is a 409 with no "
+          "retry hint",
+          "[pg][rest][engine_principal][confirm][retry_hint]") {
+    RestEngineHarness h;
+    auto cres = h.create("confirm-malformed");
+    REQUIRE(cres);
+    REQUIRE(cres->status == 201);
+    const auto pid = nlohmann::json::parse(cres->body)["data"]["principal_id"].get<std::string>();
+
+    // Two active credentials no rotation linked together: a positive read of a malformed pair.
+    const auto expiry = static_cast<int64_t>(std::time(nullptr)) + 30 * 24 * 3600;
+    REQUIRE(h.token_store->create_token("svc-a", pid, expiry, "", "readonly", "engine")
+                .has_value());
+    REQUIRE(h.token_store->create_token("svc-b", pid, expiry, "", "readonly", "engine")
+                .has_value());
+    const auto active = h.token_store->list_active_for_principal(pid);
+    REQUIRE(active.size() == 2);
+
+    auto res = h.confirm(pid, active.at(0).token_id, "irrelevant-secret");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(has_no_retry_hint(*res));
+    CHECK(res->body.find("rotation pair is malformed") != std::string::npos);
+    // The confirm outcome counter files it under conflict, not transient.
+    CHECK(h.metrics
+              .counter("yuzu_engine_principal_confirm_total",
+                       {{"surface", "rest"}, {"result", "conflict"}})
+              .value() == 1.0);
+}
 
 TEST_CASE("Engine-principal REST: no-admin auditor query returns clean for a "
           "normally-permissioned engine principal",
@@ -885,6 +1866,10 @@ TEST_CASE("Engine-principal REST: no-admin auditor fails CLOSED (503) when the "
     // {"data":{"ok":true,...}} success envelope.
     CHECK(res->body.find("\"ok\":true") == std::string::npos);
     CHECK(res->body.find("cannot verify") != std::string::npos);
+    // Same retry hint as the checked-read arm (header and A4 body), so a client can treat the
+    // two 503s alike.
+    CHECK(res->get_header_value("Retry-After") == "2");
+    CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"].get<int>() == 2000);
 
     bool found_failure = false;
     for (const auto& a : h.audit_log) {
@@ -893,6 +1878,296 @@ TEST_CASE("Engine-principal REST: no-admin auditor fails CLOSED (503) when the "
             found_failure = true;
     }
     CHECK(found_failure);
+}
+
+namespace {
+
+/// Grant `role` every (securable, operation) pair of the CURRENT grid, as a custom (non-system)
+/// role. Returns the number of pairs granted.
+std::size_t grant_full_grid(RbacStore& store, const std::string& role) {
+    std::size_t n = 0;
+    for (const auto& s : store.list_securable_types())
+        for (const auto& o : store.list_operations()) {
+            REQUIRE(store.set_permission({role, s, o, "allow"}).has_value());
+            ++n;
+        }
+    return n;
+}
+
+bool has_audit(const std::vector<AuditCall>& log, const std::string& action,
+               const std::string& result) {
+    for (const auto& a : log)
+        if (a.action == action && a.result == result)
+            return true;
+    return false;
+}
+
+/// The three tables the shared auditor reads through CHECKED accessors, with the SQL that moves
+/// each one aside and back. (securable_types/operations are the fail-soft reference reads,
+/// covered by the empty-table case above.)
+struct AuditReadTable {
+    const char* label;
+    const char* apply;
+    const char* undo;
+};
+const AuditReadTable kAuditReadTables[] = {
+    {"principal_roles", "ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone",
+     "ALTER TABLE rbac_store.principal_roles_gone RENAME TO principal_roles"},
+    {"roles", "ALTER TABLE rbac_store.roles RENAME TO roles_gone",
+     "ALTER TABLE rbac_store.roles_gone RENAME TO roles"},
+    {"role_permissions", "ALTER TABLE rbac_store.role_permissions RENAME TO role_permissions_gone",
+     "ALTER TABLE rbac_store.role_permissions_gone RENAME TO role_permissions"},
+};
+
+} // namespace
+
+TEST_CASE("Engine-principal REST: no-admin auditor fails CLOSED (503, no ok:true, no success "
+          "audit row) when ANY checked read degrades",
+          "[pg][rest][engine_principal][no_admin][fail_closed][degraded]") {
+    // The auditor is the only control over a wildcard custom role (ruling 2026-10-23, #2485).
+    // A degraded read used to collapse to an empty vector and certify {"ok":true} over a
+    // deployment that DID hold a violation. Seed a real violation (a custom role covering the
+    // whole grid) so the unfixed route answers 200 here, then break each read in turn.
+    RestEngineHarness h;
+    REQUIRE(h.rbac_store->create_role({.name = "WildRole", .description = "d"}).has_value());
+    grant_full_grid(*h.rbac_store, "WildRole");
+    auto [principal_id, raw] = h.create_and_mint("audit-degraded");
+    (void)raw;
+    REQUIRE(h.rbac_store->assign_role({"engine", principal_id, "WildRole"}).has_value());
+
+    // Control: healthy, the violation is reported.
+    {
+        auto ok = h.no_admin_audit();
+        REQUIRE(ok);
+        REQUIRE(ok->status == 200);
+        REQUIRE(nlohmann::json::parse(ok->body)["data"]["violations"].size() == 1);
+    }
+
+    for (const auto& t : kAuditReadTables) {
+        INFO("read broken: " << t.label);
+        h.audit_log.clear();
+        yuzu::test::SqlFault fault(*h.rbac_pool, t.apply, t.undo);
+        fault.arm();
+
+        auto res = h.no_admin_audit();
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        CHECK(res->body.find("\"ok\":true") == std::string::npos);
+        CHECK(res->body.find("\"violations\"") == std::string::npos); // no partial list
+        CHECK(res->body.find("rbac resolution unavailable - cannot verify") != std::string::npos);
+        CHECK(has_audit(h.audit_log, "engine_principal.audit.no_admin", "failure"));
+        // The fixed detail only: never the store's own error text.
+        for (const auto& a : h.audit_log)
+            if (a.action == "engine_principal.audit.no_admin" && a.result == "failure")
+                CHECK(a.detail == "rbac_resolution_failed");
+        // A run that could not verify leaves NO evidence-shaped success row.
+        CHECK_FALSE(has_audit(h.audit_log, "engine_principal.audit.no_admin", "success"));
+
+        fault.repair();
+        auto healed = h.no_admin_audit();
+        REQUIRE(healed);
+        CHECK(healed->status == 200);
+    }
+}
+
+TEST_CASE("Engine-principal REST: no-admin auditor success row names the detected principals",
+          "[pg][rest][engine_principal][no_admin]") {
+    RestEngineHarness h;
+    REQUIRE(h.rbac_store->create_role({.name = "WildRole", .description = "d"}).has_value());
+    grant_full_grid(*h.rbac_store, "WildRole");
+    auto [principal_id, raw] = h.create_and_mint("audit-detail");
+    (void)raw;
+    REQUIRE(h.rbac_store->assign_role({"engine", principal_id, "WildRole"}).has_value());
+
+    auto res = h.no_admin_audit();
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    std::string detail;
+    for (const auto& a : h.audit_log)
+        if (a.action == "engine_principal.audit.no_admin" && a.result == "success")
+            detail = a.detail;
+    CHECK(detail == "violations=1 scope=all sample=" + principal_id + ":wildcard_grant");
+}
+
+// ── The wildcard ruling (maintainer, 2026-10-23, #2485): a custom role covering the whole grid
+// is PERMITTED at assignment and DETECTED afterwards. Administrator and built-ins stay refused.
+
+TEST_CASE("Engine-principal REST: a custom full-grid role is assignable and the auditor lists it "
+          "as wildcard_grant under its role NAME",
+          "[pg][rest][engine_principal][no_admin][wildcard]") {
+    RestEngineHarness h;
+    REQUIRE(h.rbac_store->create_role({.name = "WildRole", .description = "d"}).has_value());
+    grant_full_grid(*h.rbac_store, "WildRole");
+    auto [principal_id, raw] = h.create_and_mint("wildcard-named");
+    (void)raw;
+    REQUIRE(h.rbac_store->assign_role({"engine", principal_id, "WildRole"}).has_value());
+
+    auto res = h.no_admin_audit();
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    CHECK(body["data"]["ok"].get<bool>() == false);
+    REQUIRE(body["data"]["violations"].size() == 1);
+    CHECK(body["data"]["violations"][0]["principal_id"].get<std::string>() == principal_id);
+    CHECK(body["data"]["violations"][0]["role"].get<std::string>() == "WildRole");
+    CHECK(body["data"]["violations"][0]["reason"].get<std::string>() == "wildcard_grant");
+}
+
+TEST_CASE("Engine-principal REST: a role edited to the full grid AFTER assignment is still "
+          "caught on the next run",
+          "[pg][rest][engine_principal][no_admin][wildcard]") {
+    RestEngineHarness h;
+    REQUIRE(h.rbac_store->create_role({.name = "LaterWild", .description = "d"}).has_value());
+    REQUIRE(h.rbac_store->set_permission({"LaterWild", "Inventory", "Read", "allow"}).has_value());
+    auto [principal_id, raw] = h.create_and_mint("wildcard-later");
+    (void)raw;
+    REQUIRE(h.rbac_store->assign_role({"engine", principal_id, "LaterWild"}).has_value());
+
+    {
+        auto before = h.no_admin_audit();
+        REQUIRE(before);
+        CHECK(nlohmann::json::parse(before->body)["data"]["ok"].get<bool>() == true);
+    }
+    grant_full_grid(*h.rbac_store, "LaterWild"); // edited after the assignment succeeded
+    auto after = h.no_admin_audit();
+    REQUIRE(after);
+    auto body = nlohmann::json::parse(after->body);
+    CHECK(body["data"]["ok"].get<bool>() == false);
+    REQUIRE(body["data"]["violations"].size() == 1);
+    CHECK(body["data"]["violations"][0]["role"].get<std::string>() == "LaterWild");
+}
+
+TEST_CASE("Engine-principal REST: a role granting every pair but one is not reported, and "
+          "Administrator plus built-in roles are still refused at assignment",
+          "[pg][rest][engine_principal][no_admin][wildcard]") {
+    RestEngineHarness h;
+    REQUIRE(h.rbac_store->create_role({.name = "AlmostAll", .description = "d"}).has_value());
+    const auto securables = h.rbac_store->list_securable_types();
+    const auto operations = h.rbac_store->list_operations();
+    REQUIRE(!securables.empty());
+    REQUIRE(!operations.empty());
+    bool skipped = false;
+    for (const auto& s : securables)
+        for (const auto& o : operations) {
+            if (!skipped) {
+                skipped = true; // withhold exactly one pair
+                continue;
+            }
+            REQUIRE(h.rbac_store->set_permission({"AlmostAll", s, o, "allow"}).has_value());
+        }
+    auto [principal_id, raw] = h.create_and_mint("almost-all");
+    (void)raw;
+    REQUIRE(h.rbac_store->assign_role({"engine", principal_id, "AlmostAll"}).has_value());
+
+    auto res = h.no_admin_audit();
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    CHECK(body["data"]["ok"].get<bool>() == true); // the documented limit of the check
+
+    // The name-based and built-in bars are unchanged by the ruling.
+    CHECK_FALSE(h.rbac_store->assign_role({"engine", principal_id, "Administrator"}).has_value());
+    CHECK_FALSE(h.rbac_store->assign_role({"engine", principal_id, "admin"}).has_value());
+    for (const auto& role : h.rbac_store->list_roles()) {
+        if (!role.is_system)
+            continue;
+        INFO("built-in role " << role.name);
+        CHECK_FALSE(h.rbac_store->assign_role({"engine", principal_id, role.name}).has_value());
+    }
+}
+
+TEST_CASE("Engine-principal REST: a stuck rotation pair is recovered by revoking the SUCCESSOR "
+          "through DELETE /api/v1/tokens/{id}, then rotating from the sole credential",
+          "[pg][rest][engine_principal][rotation][recovery]") {
+    // The documented recovery (docs/user-manual/engine-principals.md, "If the secret is lost"):
+    // the successor's secret is gone, so the pair cannot be confirmed. Revoke the SUCCESSOR with
+    // the per-credential route (never the principal, which is terminal), after which the
+    // predecessor must survive as a standalone credential and rotate again from there.
+    RestEngineHarness h;
+    auto [pid, raw1] = h.create_and_mint("rotation-recovery");
+    (void)raw1;
+
+    auto r1 = h.rotate(pid);
+    REQUIRE(r1);
+    REQUIRE(r1->status == 200);
+    const auto successor_id = nlohmann::json::parse(r1->body)["data"]["token_id"].get<std::string>();
+    REQUIRE(!successor_id.empty());
+
+    // Stuck: once the grace window lapses the pair cannot be re-served (same advanced-`now`
+    // technique as the lapsed-grace case above), and both credentials are still active.
+    auto lapsed =
+        h.token_store->rotate_engine_credential(pid, 86400, now_epoch() + 10 * 60, "alice");
+    REQUIRE_FALSE(lapsed.has_value());
+    CHECK(lapsed.error().find("grace window elapsed") != std::string::npos);
+
+    std::string predecessor_id;
+    {
+        const auto active = h.token_store->list_active_for_principal(pid);
+        REQUIRE(active.size() == 2);
+        for (const auto& t : active) {
+            CHECK(!t.rotation_group.empty());
+            if (t.token_id != successor_id)
+                predecessor_id = t.token_id;
+        }
+        REQUIRE(!predecessor_id.empty());
+    }
+
+    // The per-credential route is owner-or-admin: a non-admin caller who does not own the
+    // engine credential is refused with the same 404 as an unknown id, and the successor stays
+    // active (the recovery is not reachable by anyone who merely holds ApiToken:Delete).
+    h.session_role = auth::Role::user;
+    {
+        auto refused = h.sink.dispatch("DELETE", "/api/v1/tokens/" + successor_id, "");
+        REQUIRE(refused);
+        CHECK(refused->status == 404);
+        CHECK(refused->body.find("token not found") != std::string::npos);
+        const auto active = h.token_store->list_active_for_principal(pid);
+        CHECK(active.size() == 2);
+        CHECK(std::any_of(active.begin(), active.end(),
+                          [&](const auto& t) { return t.token_id == successor_id; }));
+    }
+
+    // Recovery step 2: revoke the successor as an effective administrator.
+    h.session_role = auth::Role::admin;
+    auto del = h.sink.dispatch("DELETE", "/api/v1/tokens/" + successor_id, "");
+    REQUIRE(del);
+    CHECK(del->status == 200);
+    CHECK(nlohmann::json::parse(del->body)["data"]["revoked"].get<bool>() == true);
+
+    // The predecessor survives as the SOLE credential, resolved to a standalone row (no
+    // rotation stamp left for the sweep to act on), and was not revoked to zero credentials.
+    {
+        const auto active = h.token_store->list_active_for_principal(pid);
+        REQUIRE(active.size() == 1);
+        CHECK(active[0].token_id == predecessor_id);
+        CHECK(active[0].rotation_group.empty());
+        CHECK(active[0].supersedes_token_id.empty());
+        CHECK(active[0].overlap_expires_at == 0);
+    }
+
+    // The maintenance sweep must not touch the survivor either: it is a standalone credential
+    // with no rotation stamp, so a sweep leaves it active. The sweep decides eligibility from
+    // PostgreSQL's own now(); the `now` passed here is only a plausibility check, so it does NOT
+    // advance the sweep clock. This guards the predicate (a stamped survivor would be a
+    // candidate), not the timing.
+    {
+        const auto swept = h.token_store->sweep_expired_rotations(now_epoch() + 3 * 86400);
+        CHECK(swept.outcome == ApiTokenStore::SweepOutcome::Ok);
+        CHECK(swept.revoked.empty());
+        const auto active = h.token_store->list_active_for_principal(pid);
+        REQUIRE(active.size() == 1);
+        CHECK(active[0].token_id == predecessor_id);
+    }
+
+    // Recovery step 3: rotating from the sole credential succeeds with a fresh secret.
+    auto r2 = h.rotate(pid);
+    REQUIRE(r2);
+    REQUIRE(r2->status == 200);
+    const auto data = nlohmann::json::parse(r2->body)["data"];
+    CHECK(!data["token"].get<std::string>().empty());
+    CHECK(data["token_id"].get<std::string>() != successor_id);
+    CHECK(data["token_id"].get<std::string>() != predecessor_id);
+    CHECK(h.token_store->list_active_for_principal(pid).size() == 2);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -907,12 +2182,18 @@ TEST_CASE("Engine-principal REST: DELETE revokes both the identity AND every "
     (void)raw;
     REQUIRE(h.token_store->list_active_for_principal(principal_id).size() == 1);
 
-    auto res = h.revoke(principal_id);
+    auto res = h.revoke(principal_id, "engine:revoke-cascade-successor");
     REQUIRE(res);
     CHECK(res->status == 200);
     auto body = nlohmann::json::parse(res->body);
     CHECK(body["data"]["revoked"].get<bool>() == true);
     CHECK(body["data"]["credentials_revoked"].get<int64_t>() == 1);
+    // A revoke that did not race records the caller's superseded_by as persisted.
+    const auto* first_row = last_audit_for(h.audit_log, "engine_principal.revoke");
+    REQUIRE(first_row != nullptr);
+    CHECK(first_row->result == "success");
+    CHECK(first_row->detail ==
+          "credentials_revoked=1; superseded_by=engine:revoke-cascade-successor");
 
     // Identity: lifecycle_state flips to revoked (GET-by-id still returns
     // the row — revoke is soft-retain, never a hard delete).
@@ -930,6 +2211,37 @@ TEST_CASE("Engine-principal REST: DELETE revokes both the identity AND every "
     auto res2 = h.revoke(principal_id);
     REQUIRE(res2);
     CHECK(res2->status == 200);
+    CHECK(nlohmann::json::parse(res2->body)["data"]["credentials_revoked"].get<int64_t>() == 0);
+    // The principal was already terminal before the repeat: nothing raced, so its row is a plain
+    // success and must not claim a concurrent revoke.
+    const auto* second_row = last_audit_for(h.audit_log, "engine_principal.revoke");
+    REQUIRE(second_row != nullptr);
+    CHECK(second_row->result == "success");
+    CHECK(second_row->detail == "credentials_revoked=0");
+    CHECK(second_row->detail.find("revoked_by_concurrent_request") == std::string::npos);
+}
+
+TEST_CASE("Engine-principal REST: a hostile superseded_by cannot forge a second key=value "
+          "token in the revoke success audit row",
+          "[pg][rest][engine_principal][revoke]") {
+    RestEngineHarness h;
+    auto [principal_id, raw] = h.create_and_mint("revoke-hostile-successor");
+    (void)raw;
+
+    // Spaces and '=' are the delimiters a forged token needs; audit_token maps both to '_'.
+    // ';' and ':' are not mapped, so they survive.
+    auto res = h.revoke(principal_id, "x; credentials_revoked=9; revoked_by_concurrent_request");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(nlohmann::json::parse(res->body)["data"]["credentials_revoked"].get<int64_t>() == 1);
+
+    const auto* row = last_audit_for(h.audit_log, "engine_principal.revoke");
+    REQUIRE(row != nullptr);
+    CHECK(row->result == "success");
+    CHECK(row->detail == "credentials_revoked=1; superseded_by="
+                         "x;_credentials_revoked_9;_revoked_by_concurrent_request");
+    // The only `credentials_revoked=` in the row is the real count.
+    CHECK(row->detail.find("credentials_revoked=", 1) == std::string::npos);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1252,6 +2564,82 @@ TEST_CASE("Engine-principal REST: transfer-owner 200 success path (previously "
 // [audit_failclose] cases.)
 // ═══════════════════════════════════════════════════════════════════════════
 
+TEST_CASE("Engine-principal REST: mint reads ttl_days strictly, the default applies only when the "
+          "key is ABSENT (#4644)",
+          "[pg][rest][engine_principal]") {
+    RestEngineHarness h;
+    const auto post_mint = [&h](const std::string& principal_id, const std::string& body) {
+        return h.sink.Post("/api/v1/engine-principals/" + principal_id + "/credentials", body);
+    };
+    const auto fresh_principal = [&h](const std::string& slug) {
+        auto cres = h.create(slug);
+        REQUIRE(cres);
+        REQUIRE(cres->status == 201);
+        return nlohmann::json::parse(cres->body)["data"]["principal_id"].get<std::string>();
+    };
+
+    // A wrong-typed, fractional or out-of-range value used to throw a nlohmann type error, truncate
+    // (5.5 -> 5) or wrap (4294967297); each is a 400 and mints nothing. A fresh principal per body:
+    // a successful mint would otherwise turn the next probe into a 409.
+    int n = 0;
+    for (const char* bad : {R"({"ttl_days":"7"})", R"({"ttl_days":5.5})", R"({"ttl_days":true})",
+                            R"({"ttl_days":null})", R"({"ttl_days":0})", R"({"ttl_days":91})",
+                            R"({"ttl_days":-1})", R"({"ttl_days":4294967297})",
+                            R"({"ttl_days":18446744073709551615})"}) {
+        INFO(bad);
+        const auto pid = fresh_principal("ttl-strict-" + std::to_string(n++));
+        auto res = post_mint(pid, bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(h.token_store->list_active_for_principal(pid).empty());
+    }
+
+    // A non-empty body that is not a JSON object is NOT "no ttl_days": a truncated document, an
+    // array, a number, a string and null each answer 400 and mint nothing, instead of silently
+    // minting the default 90-day credential.
+    for (const char* bad : {R"({"ttl_days":7)", "[]", "5", R"("x")", "null", "not json"}) {
+        INFO(bad);
+        const auto pid = fresh_principal("ttl-strict-body-" + std::to_string(n++));
+        auto res = post_mint(pid, bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>().find(
+                  "JSON object") != std::string::npos);
+        CHECK(h.token_store->list_active_for_principal(pid).empty());
+    }
+
+    // The ABSENT paths keep working: an empty body, a whitespace-only body and an empty object
+    // each mint the 90-day default, and an in-range integer is honoured.
+    const auto expect_days = [&h](const std::string& pid, int64_t days, int64_t t0) {
+        const auto rows = h.token_store->list_active_for_principal(pid);
+        REQUIRE(rows.size() == 1);
+        const int64_t t1 = static_cast<int64_t>(std::time(nullptr));
+        CHECK(rows[0].expires_at >= t0 + days * 24 * 3600);
+        CHECK(rows[0].expires_at <= t1 + days * 24 * 3600);
+    };
+    for (const char* blank : {"", "  \r\n\t "}) {
+        INFO("blank body size " << std::strlen(blank));
+        const auto pid = fresh_principal("ttl-strict-blank-" + std::to_string(n++));
+        const int64_t t0 = static_cast<int64_t>(std::time(nullptr));
+        auto res = post_mint(pid, blank);
+        REQUIRE(res);
+        CHECK(res->status == 201);
+        expect_days(pid, 90, t0);
+    }
+
+    const auto absent = fresh_principal("ttl-strict-absent");
+    const int64_t t0_absent = static_cast<int64_t>(std::time(nullptr));
+    auto res_absent = post_mint(absent, "{}");
+    REQUIRE(res_absent);
+    CHECK(res_absent->status == 201);
+    expect_days(absent, 90, t0_absent);
+
+    const auto seven = fresh_principal("ttl-strict-seven");
+    auto res_seven = post_mint(seven, R"({"ttl_days":7})");
+    REQUIRE(res_seven);
+    CHECK(res_seven->status == 201);
+}
+
 TEST_CASE("Engine-principal REST: a mutation whose audit write drops fails CLOSED "
           "(503 + Sec-Audit-Failed)",
           "[pg][rest][engine_principal][audit_failclose]") {
@@ -1438,7 +2826,8 @@ struct SettingsOwnerDeleteHarness {
 
     std::vector<AuditCall> audit_calls;
 
-    explicit SettingsOwnerDeleteHarness(EnginePrincipalStore* engine_store) {
+    explicit SettingsOwnerDeleteHarness(EnginePrincipalStore* engine_store,
+                                        bool wire_token_store = true) {
         cfg.auth_config_path = tmp.path / "auth.cfg";
         auth_mgr.load_config(cfg.auth_config_path);
         REQUIRE(auth_mgr.upsert_user("admin", "adminpassword1", auth::Role::admin));
@@ -1454,6 +2843,7 @@ struct SettingsOwnerDeleteHarness {
             auth::Session s;
             s.username = session_user;
             s.role = session_role;
+            s.auth_source = "api_token"; // a token caller is exempt from the same-site gate
             return s;
         };
         auto admin_fn = [this](const httplib::Request&, httplib::Response& res) {
@@ -1475,7 +2865,7 @@ struct SettingsOwnerDeleteHarness {
         auto agents_json_fn = []() -> std::string { return "[]"; };
 
         routes.register_routes(sink, auth_fn, admin_fn, perm_fn, audit_fn, cfg, auth_mgr,
-                               auto_approve, token_store.get(),
+                               auto_approve, wire_token_store ? token_store.get() : nullptr,
                                /*mgmt_group_store=*/nullptr,
                                /*tag_store=*/nullptr,
                                /*update_registry=*/nullptr,
@@ -1491,6 +2881,127 @@ struct SettingsOwnerDeleteHarness {
 };
 
 } // namespace
+
+TEST_CASE("SettingsRoutes engine-principals fragment: a credential read that cannot answer "
+          "says unavailable and offers neither Mint nor Rotate",
+          "[pg][settings][engine_principal][read][degraded]") {
+    EnginePrincipalStorePg engine_store;
+    REQUIRE(engine_store->create("Vuln Sync", "bob", "j", "internal", "admin", "engine:panel-deg")
+                .has_value());
+    // A second principal with NO credential, so the recovery phase pins the Mint form too.
+    REQUIRE(engine_store->create("Idle", "bob", "j", "internal", "admin", "engine:panel-none")
+                .has_value());
+    // A revoked principal: its "Detail (earliest retained record):" cell is the revoke-detail
+    // audit lookup, which is skipped once a credential read has failed. (No audit store is wired
+    // in this harness, so a healthy render says "(not recorded)" and a skipped one says
+    // "(unavailable)".)
+    REQUIRE(engine_store->create("Gone", "bob", "j", "internal", "admin", "engine:panel-gone")
+                .has_value());
+    REQUIRE(engine_store->revoke("engine:panel-gone").value_or(false));
+    SettingsOwnerDeleteHarness h(engine_store.get());
+    // One live credential on the first principal, so a "0" with a Mint button would be false.
+    h.token_store->set_engine_referent_check(
+        [](const std::string&) { return yuzu::server::EngineLookupStatus::Active; });
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    REQUIRE(h.token_store
+                ->create_token("Vuln Sync", "engine:panel-deg", now + 90 * 24 * 3600, "",
+                               "readonly", "engine")
+                .has_value());
+
+    SECTION("a credential read that cannot answer") {
+        {
+            auto held = hold_all_token_pool_leases();
+            auto res = h.sink.Get("/fragments/settings/engine-principals");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            // Both the cell and the row hint, asserted as their own markup.
+            // All three principals' cells (the revoked one too) are marked after one failed read.
+            std::size_t cells = 0;
+            for (auto pos = res->body.find("<span class=\"muted\">unavailable</span>");
+                 pos != std::string::npos;
+                 pos = res->body.find("<span class=\"muted\">unavailable</span>", pos + 1))
+                ++cells;
+            CHECK(cells == 3);
+            CHECK(res->body.find("Credential state unavailable") != std::string::npos);
+            // The in-page retry, not a page reload that would discard a displayed secret.
+            CHECK(res->body.find(
+                      "onclick=\"htmx.trigger(document.body,'refreshEnginePrincipals')\"") !=
+                  std::string::npos);
+            CHECK(res->body.find("use Retry below") != std::string::npos);
+            CHECK(res->body.find("data-engine-action=\"mint\"") == std::string::npos);
+            CHECK(res->body.find("data-engine-action=\"rotate\"") == std::string::npos);
+            // The principal rows, read from the principal store, are still shown.
+            CHECK(res->body.find("engine:panel-deg") != std::string::npos);
+            CHECK(res->body.find("engine:panel-none") != std::string::npos);
+            // The revoked row's detail cell carries the not-looked-up label (this harness wires
+            // no audit store, so the label, not the absence of the query, is what is pinned).
+            CHECK(res->body.find("Detail (earliest retained record): (unavailable)") !=
+                  std::string::npos);
+            CHECK(res->body.find("Detail (earliest retained record): (not recorded)") ==
+                  std::string::npos);
+        }
+        auto res = h.sink.Get("/fragments/settings/engine-principals");
+        REQUIRE(res);
+        CHECK(res->body.find("Detail (earliest retained record): (not recorded)") !=
+              std::string::npos);
+        CHECK(res->body.find("unavailable") == std::string::npos);
+        CHECK(res->body.find("data-engine-action=\"rotate\"") != std::string::npos);
+        CHECK(res->body.find("data-engine-action=\"mint\"") != std::string::npos);
+    }
+
+    SECTION("a roster that cannot be read") {
+        {
+            auto held = hold_all_engine_pool_leases();
+            auto res = h.sink.Get("/fragments/settings/engine-principals");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(res->body.find("Engine principals unavailable") != std::string::npos);
+            CHECK(res->body.find("refreshEnginePrincipals") != std::string::npos);
+            // The store's own error text never reaches the HTML.
+            CHECK(res->body.find("database unavailable") == std::string::npos);
+            // Not the empty-table text that reads as "no engine principals exist".
+            CHECK(res->body.find("No engine principals") == std::string::npos);
+            CHECK(res->body.find("<table") == std::string::npos);
+        }
+        auto res = h.sink.Get("/fragments/settings/engine-principals");
+        REQUIRE(res);
+        CHECK(res->body.find("Engine principals unavailable") == std::string::npos);
+        CHECK(res->body.find("engine:panel-deg") != std::string::npos);
+    }
+}
+
+TEST_CASE("SettingsRoutes engine-principals fragment: a token store that was never wired reads "
+          "as unavailable, not as 0 credentials with a Mint button",
+          "[pg][settings][engine_principal][read][degraded]") {
+    EnginePrincipalStorePg engine_store;
+    REQUIRE(engine_store->create("Vuln Sync", "bob", "j", "internal", "admin", "engine:panel-null")
+                .has_value());
+    SettingsOwnerDeleteHarness h(engine_store.get(), /*wire_token_store=*/false);
+
+    auto res = h.sink.Get("/fragments/settings/engine-principals");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find("engine:panel-null") != std::string::npos);
+    CHECK(res->body.find("<span class=\"muted\">unavailable</span>") != std::string::npos);
+    CHECK(res->body.find("data-engine-action=\"mint\"") == std::string::npos);
+    CHECK(res->body.find("data-engine-action=\"rotate\"") == std::string::npos);
+    // The row hint points at a Retry control, so the control must exist.
+    CHECK(res->body.find("use Retry below") != std::string::npos);
+    CHECK(res->body.find("refreshEnginePrincipals") != std::string::npos);
+}
+
+TEST_CASE("SettingsRoutes engine-principals fragment: no engine principals and no token store "
+          "says so without a Retry control that cannot help",
+          "[pg][settings][engine_principal][read][degraded]") {
+    EnginePrincipalStorePg engine_store;
+    SettingsOwnerDeleteHarness h(engine_store.get(), /*wire_token_store=*/false);
+
+    auto res = h.sink.Get("/fragments/settings/engine-principals");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find("No engine principals") != std::string::npos);
+    CHECK(res->body.find("refreshEnginePrincipals") == std::string::npos);
+}
 
 TEST_CASE("SettingsRoutes owner-delete guard: blocks deleting a user who owns an "
           "active engine principal (409)",
@@ -1754,4 +3265,48 @@ TEST_CASE("ApiTokenStore::list_rotations_nearing_expiry_unused: flags an unused 
     REQUIRE(validated.has_value());
     auto nearing_after_use = tokens->list_rotations_nearing_expiry_unused(24 * 3600 + 10);
     CHECK(nearing_after_use.pairs.empty());
+}
+
+TEST_CASE("Engine-principal REST: rotate answers 409 with no secret and no retry hint when the "
+          "sole surviving credential still carries stale rotation linkage (#6716 UP-6)",
+          "[pg][rest][engine_principal][rotation][retry_hint]") {
+    RestEngineHarness h{/*dedicated_token_db=*/true};
+    auto [pid, raw1] = h.create_and_mint("rotate-stale-survivor");
+    (void)raw1;
+
+    auto r1 = h.rotate(pid);
+    REQUIRE(r1);
+    REQUIRE(r1->status == 200);
+    std::string predecessor_id, successor_id;
+    for (const auto& t : h.token_store->list_active_for_principal(pid)) {
+        if (t.supersedes_token_id.empty())
+            predecessor_id = t.token_id;
+        else
+            successor_id = t.token_id;
+    }
+    REQUIRE_FALSE(predecessor_id.empty());
+    REQUIRE_FALSE(successor_id.empty());
+
+    // Out-of-band revoke of the predecessor with the pair-resolve step skipped (direct SQL), so
+    // the survivor keeps its linkage: the durable state a failed best-effort resolve leaves.
+    {
+        pg::PgConn conn{PQconnectdb(h.token_dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult r = pg::exec_params(
+            conn.get(), "UPDATE api_token_store.api_tokens SET revoked = TRUE WHERE token_id = $1",
+            std::vector<std::string>{predecessor_id});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    REQUIRE(h.token_store->list_active_for_principal(pid).size() == 1);
+
+    auto res = h.rotate(pid);
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(has_no_retry_hint(*res));
+    CHECK(res->body.find("unresolved rotation metadata") != std::string::npos);
+    CHECK(res->body.find("\"token\"") == std::string::npos); // no secret disclosed
+    // Nothing was minted: the survivor is still the only active credential.
+    auto active = h.token_store->list_active_for_principal(pid);
+    REQUIRE(active.size() == 1);
+    CHECK(active[0].token_id == successor_id);
 }

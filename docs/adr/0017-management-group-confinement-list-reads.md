@@ -10,6 +10,13 @@ context-refs: #1634 (response-reader ruling), PR #1711 (per-row filter foundatio
 
 # 0017 — Management-group confinement applies to list/fan-out reads: the admit-then-filter list gate
 
+> **Update (2026-11-14, against dev @ 2c49b4ea0) — currency notes.** (1) References to `rbac.db` are
+> from the SQLite era: RBAC now lives in the Postgres `rbac_store` schema (ADR-0041), which fails
+> closed on a degraded read. The rule each passage states is unchanged. (2) The `file:line` cites in
+> this ADR (notably the `server.cpp:NNNN` ones) record where each site was when the passage was
+> written. `server.cpp` has since grown several-fold and they no longer point at the named code;
+> find each site by the function or route it names.
+
 > **Update (2026-07-24) — #1715 resolved; PR-A foundation landed.** The global↔management-group
 > deny-precedence lattice the "Combining algorithm" section below left *undecided* has been decided:
 > **cross-boundary combining is additive/OR; deny-overrides applies only within a single group's
@@ -35,9 +42,20 @@ context-refs: #1634 (response-reader ruling), PR #1711 (per-row filter foundatio
 > replacing it, which does not compose (`require_permission`'s RBAC branch never consults
 > `ManagementGroupStore`); the corrected wiring (`369643caf`) replaced both with the single
 > `require_list_read` gate this ADR anticipated. This landed independently of the PR-B…E
-> enumeration below (which still tracks `responses`/device-list/inventory/audit-log/DEX/TAR) —
+> enumeration below (which still tracks `responses`/device-list/inventory/audit-log/DEX/Echo) —
 > update that list's own status per-surface as each one actually switches, don't infer this
 > route's completion applies to any of them.
+>
+> **Update (2026-12, #7858): a group role row of a role the store refuses at group scope grants
+> nothing, but its denies still apply.** The store's refused list (`kRefusedGroupScopedRoles`: every
+> seeded built-in role except `Operator` and `Viewer`) is applied in two places.
+> `get_visible_agents`, which is allow-only, skips such a `management_group_roles` row in SQL. The
+> INV-7 resolver receives every row from `get_assignments_for_principal` and counts no allow from
+> such a row (`ManagementGroupStore::role_refused_at_group_scope`), while a deny on its role still
+> enters the deny set, so it overrides an allow held through another group role as before. Custom roles
+> are not on the list. The listing reads (`get_group_roles_checked`, the group delete's grant read,
+> the access review export) are unfiltered, so a leftover row stays visible and removable. There is
+> one list, the one `assign_role` refuses from; INV-7 stays one resolver.
 
 ## Context
 
@@ -50,7 +68,7 @@ caller who holds the permission either **globally** (step 1, the global `check_p
 `management_group_roles` table). A single `agent_id` is available, so the scoped check can serve as
 the gate.
 
-For **list / fan-out** reads (responses, the device list, inventory, audit-log, DEX/TAR list
+For **list / fan-out** reads (responses, the device list, inventory, audit-log, DEX/Echo list
 surfaces) there is no single `agent_id` to gate on. These routes instead gate on the **global**
 `require_permission` / `perm_fn` (e.g. `dashboard_routes.cpp:203`, `rest_api_v1.cpp:3479`,
 `mcp_server.cpp:1217`, `server.cpp:5307`) and then — where a filter exists at all — drop out-of-scope
@@ -64,7 +82,7 @@ attempts, all failed:
   step 1 returns true for **every** agent → the per-row filter is a no-op → sees the whole fleet.
   *(UAT: admin saw agent-1 + agent-2.)*
 - **Confined operator** (`Operator@G1`): the global gate is `check_permission`, which consults only
-  `principal_roles` (user) ∪ RBAC `group_members` (`collect_roles_locked`, `rbac_store.cpp:930-952`)
+  `principal_roles` (user) ∪ RBAC `group_members` (`collect_roles_locked`, `rbac_store.cpp:930-952`; since renamed `collect_roles_accounted`, which counts a failed role query as a read degrade, #4990)
   — **never** the management-group `GroupRoleAssignment`s. So the confined operator is **403'd at the
   gate** and never reaches the filter. *(UAT: opA → 403 on `/api/responses/*`, `/api/agents`,
   `/fragments/devices/list`.)*
@@ -164,7 +182,7 @@ RbacStore::authorize_list_read(user, securable, op) -> DenyAll | AdmitAll | Admi
   403 / audit envelope: `AuthRoutes::require_list_read` (REST, sibling to `require_scoped_permission`
   and to the `rest_audit.hpp` #1647 chokepoint precedent), the MCP equivalent, the dashboard
   equivalent.
-- `DenyAll` → 403 (REST) / empty (dashboard). `AdmitAll` → unfiltered read (global holder).
+- `DenyAll` → 403 (REST) / empty (dashboard); since 2026-10-24 a `DenyAll` carrying `read_failed` (a read inside the check failed) is a retryable 503 on the shared gates (see the CA bullet below). `AdmitAll` → unfiltered read (global holder).
   `AdmitScoped(set)` → the route reads **only** `set` (preferably pushed into SQL `WHERE agent_id IN
   (...)`).
 - For **aggregates** (`aggregate_responses`) and **paginated** reads (#1550), the visible set MUST be
@@ -272,13 +290,17 @@ gate.
   replaced with an HTTP 200 note (`data-denied="true"` for a 403, `data-degraded="gate"` for a 503;
   a 401 passes through), because the dashboard drops 4xx/5xx bodies; the REST and MCP twins keep the
   real 403/503. The fragment suppresses the owner disjunct for service-scoped sessions
-  (a service-scoped token's session username is its minter); the other execution read surfaces still show
-  a minter's executions to a service-scoped token (#5557). The fragment pushes the scope into SQL
+  (a service-scoped token's session username is its minter); since #5557 every other execution read
+  surface does too, through the ownership key `execution_owner_key(session)`, so a service-scoped
+  token sees an execution only once an agent in its service scope has a status row for it. The per-target list, `GET /api/v1/executions/{id}/targets` and the MCP tool `get_execution_targets`, also admits it on a target row of an in-scope agent (a device dispatch never reached has a target row and no status row) and serves only the rows of in-scope agents. The fragment pushes the scope into SQL
   before its LIMIT and bounds the agent-status read to the visible agents; MCP's first gate stays a
   plain `Infrastructure:Read`. **NOT covered, disclosed:** `summarize_working_set` `kind=fleet` and
   `kind=result_set` return the whole-registry agent count from `agents_fn()` (#4753, checklist still
-  open), as does `kind=execution`/`kind=agent` with an empty id; REST
-  `GET /api/v1/execution-statistics/agents` (#3526).
+  open), as does `kind=execution`/`kind=agent` with an empty id. (REST
+  `GET /api/v1/execution-statistics/agents` and MCP `get_execution_statistics_by_agent`, formerly
+  listed here under #3526, are now confined on the same chokepoint, effective only with RBAC
+  enforcement on: see the Execution-statistics
+  per-agent rollup paragraph in `docs/auth-architecture.md`.)
 - **Executions (legacy pre-v1 routes)** — `GET /api/executions` (list), `/{id}` (detail),
   `/{id}/summary`, `/{id}/agents`, `/{id}/children`, `POST /{id}/rerun`, `POST /{id}/cancel`
   (`execution_routes.cpp` as of #2542 PR-7, extracted from `server.cpp`) — absent from every prior version of this coverage map; found during #1634's own
@@ -288,7 +310,8 @@ gate.
   migration (#3789)". The LIST route's confinement predicate is pushed into SQL before `LIMIT`
   (INV-3) via a correlated `EXISTS` over `agent_exec_status` plus an owner disjunct — a real
   visible-agent intersection, not the own-dispatches-only shortcut MCP `list_executions` still uses
-  (`docs/auth-architecture.md`'s Third migration paragraph). The two mutating routes keep `require_permission(Execution, Execute)` ahead of
+  for a management-group-confined caller (a service-scoped caller has used the agent-evidence rule
+  since #5557; `docs/auth-architecture.md`'s Third migration paragraph). The two mutating routes keep `require_permission(Execution, Execute)` ahead of
   `require_fleet_read(..., "Read")` (the fleet gate is structurally Read-only, INV — see
   `authz_gates.cpp`) and apply a stricter complete-cohort-in-scope rule, not bare visibility, before
   allowing a rerun/cancel. Coverage: `tests/unit/server/test_legacy_executions_scope_authz.cpp`.
@@ -315,11 +338,25 @@ gate.
     alternative and are out of scope). It **MUST NOT** be left on the flipped gate, or it becomes an
     INV-3 cross-group count leak. The UI scope caveat is *not* the safeguard (it shows only to
     operators who already hold global read); this ADR entry is.
+  - **Update (2026-11-09, SAM-17):** the list routes `GET /api/v1/inventory/software` and
+    `GET /api/v1/inventory/software/components` return a `totals` block (install rows or
+    instances, distinct devices) that reads the same shape of fleet-wide aggregate. It is served
+    **only** when the gate admitted the caller unfiltered (`ListReadDecision::AdmitAll`, an
+    unfiltered `FleetReadGate` scope) **and** the request is an exact-name lookup with at most one
+    version filter. A confined caller (`AdmitScoped`) gets its scoped rows and `totals: null` with
+    `totals_omitted: "scope"`; distinct counts are not additive across groups, so no confined
+    total can be derived from a fleet one. `null` documents "not shown", never zero. The
+    components figures come from a new fleet-wide rollup (`component_rollup`) that falls under
+    the same rule. For the same reason the `version_min` / `version_max` range is resolved
+    over the caller's own scope (the gate's `VisibleSet` pushed into the distinct-version read,
+    an unfiltered caller reading the fleet): a fleet-wide cut would make the range refusal a
+    fact about devices the caller cannot see, so a confined caller is answered for a title with
+    2000 versions outside its scope exactly as for an unknown title (ADR-0016 "Version range").
 - **Audit-log** — `AuditLog:Read` reads (`server.cpp:5848`); audit rows carry `agent_id`, so a
   confined auditor must see only in-scope events. (Classified here per Gate-2/Gate-3 review; it is
   also a no-per-agent-filter reader, so it is in the fail-closed ship-now fix below.)
-- **DEX / TAR list surfaces** — the DEX `VisibleSetFn` seam (`server.cpp:7888` def, `:8386` wiring,
-  `dex_routes.hpp:311`) + remaining TAR/dashboard list fragments.
+- **DEX / Echo list surfaces** — the DEX `VisibleSetFn` seam (`server.cpp:7888` def, `:8386` wiring,
+  `dex_routes.hpp:311`) + remaining Echo/dashboard list fragments.
   - **Update (2026-09-28, WS-A4 PR-1):** `GET /api/v1/dex/signals/{obs_type}`, `GET /api/v1/dex/app`, and `GET
     /api/v1/dex/overview` (REST + MCP) stay pinned to a GLOBAL-only `GuaranteedState:Read` permission
     check — the same bare gate they had before this PR, never migrated onto `require_fleet_read`.
@@ -337,6 +374,20 @@ gate.
     permission-agnostic `Infrastructure:Read` `visible_set_fn` (a DIFFERENT securable from this
     row's `GuaranteedState:Read` gate) — tracked for the dashboard-rewire follow-up (PR-2), which
     also owns deciding whether that narrowing is correct or itself a bug.
+  - **Update (2026-10-15, DEX Apps stability read):** `GET /api/v1/dex/apps` and its MCP twin
+    `list_dex_apps` (per-application and per-version stability, an inherited `GuaranteedState:Read`
+    surface from #4035) are in the same class as the three resources above: the same bare global
+    `GuaranteedState:Read` gate plus the service-scoped refusal, a group-only operator refused `403`
+    (the opposite of a confined-caller leak), and a query-time `GROUP BY` over agent-attributed
+    `guardian_observations` rows (the per-application and per-version top-N membership) that is
+    **not yet confined per-caller**. It publishes only distinct-device COUNTs, never an `agent_id`.
+    The per-caller SQL slice is the same work item, tracked as #5090.
+- **CA issued-certificate reads** (`GET /api/v1/ca/issued` both forms, MCP `list_issued_certs`, the
+  `/crypto` drill, the Settings certificate panel's inventory): see the ADR-0070 Update
+  (2026-10-24). These are the exception to the "Out of scope" paragraph below, which lists CA
+  routes as global-gated. A read failure inside the check is answered 503 through
+  `ListReadAuthorization::read_failed`, so INV-1 and INV-5 hold; a caller with no grant is refused.
+  (The 2026-10-23 exception, tracked as #6382, is closed by that Update.)
 
 ### Out of scope (global by design)
 
@@ -351,7 +402,7 @@ definitive-out-of-scope) is exactly how a per-agent reader hides forever (audit-
 Two corrections are needed whether A or B is chosen and should ship independently of the gate work:
 
 - **Doc honesty.** The docs/comments that *claim* effective list-view scoping today are false-as-
-  shipped: `docs/user-manual/tar.md:302` ("scoped to your management-group visibility"), the
+  shipped: `docs/user-manual/echo.md:302` ("scoped to your management-group visibility"), the
   inventory/MCP "out-of-scope devices omitted" strings (`mcp_server.cpp:255/1436`,
   `mcp_server.hpp:96`, `rest_api_v1.cpp:3235`, `rest_api_v1.hpp:116/129`, `docs/user-manual/inventory.md:106/141`,
   `docs/rest-api.md:2659`, `docs/mcp-server.md:45`). **Highest priority:**
@@ -499,7 +550,7 @@ ahead of PR-A.)
    + json — consider splitting REST vs dashboard.
 4. **PR-D — inventory.** `query_installed_software` + `GET /api/v1/inventory/software` —
    **DONE (#3290)**. The `/software` devices expansion (`/fragments/inventory/software/devices`) is **DONE** (M.9 PR-3, see above).
-5. **PR-E — DEX / TAR / audit-log.** The DEX `VisibleSetFn` seam + remaining dashboard fragments +
+5. **PR-E — DEX / Echo / audit-log.** The DEX `VisibleSetFn` seam + remaining dashboard fragments +
    the `AuditLog:Read` surface.
 
 Gate-independent, shippable now (not on this ladder): the doc corrections + the ADR-0016 Update note,

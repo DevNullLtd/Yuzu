@@ -1,0 +1,1 @@
+- A test now pins that a stale grype `ubuntu` provider refuses each of the four chisel images in the release image gate. (#8415, #9224)

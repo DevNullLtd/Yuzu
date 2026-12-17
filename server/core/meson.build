@@ -102,7 +102,7 @@ echarts_embed = custom_target(
   input: 'vendor/echarts.min.js',
   output: 'echarts_js_bundle.cpp',
   command: [
-    find_program('python3', 'python'),
+    yuzu_python,
     files('scripts/embed_js.py'),
     '@INPUT@',
     '@OUTPUT@',
@@ -122,7 +122,7 @@ three_embed = custom_target(
   input: 'vendor/three.module.min.js',
   output: 'three_js_bundle.cpp',
   command: [
-    find_program('python3', 'python'),
+    yuzu_python,
     files('scripts/embed_js.py'),
     '@INPUT@',
     '@OUTPUT@',
@@ -135,7 +135,7 @@ three_orbit_embed = custom_target(
   input: 'vendor/three-orbit-controls.js',
   output: 'three_orbit_controls_js_bundle.cpp',
   command: [
-    find_program('python3', 'python'),
+    yuzu_python,
     files('scripts/embed_js.py'),
     '@INPUT@',
     '@OUTPUT@',
@@ -153,11 +153,41 @@ yuzu_viz_js_embed = custom_target(
   input: 'static/yuzu-viz.js',
   output: 'yuzu_viz_js_bundle.cpp',
   command: [
-    find_program('python3', 'python'),
+    yuzu_python,
     files('scripts/embed_js.py'),
     '@INPUT@',
     '@OUTPUT@',
     'YuzuVizJs',
+  ],
+)
+
+# Page script for the System > Integrations page (/static/yuzu-integrations.js).
+# Symbol: kYuzuIntegrationsJs (std::string). Routed in integrations_routes.cpp.
+yuzu_integrations_js_embed = custom_target(
+  'yuzu_integrations_js_bundle',
+  input: 'static/yuzu-integrations.js',
+  output: 'yuzu_integrations_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuIntegrationsJs',
+  ],
+)
+
+# System pages (SYS-5): controller for the Integrations webhook / offload /
+# directory-sync panels. Symbol: kYuzuIntegrationsSyncJs (std::string).
+yuzu_integrations_sync_js_embed = custom_target(
+  'yuzu_integrations_sync_js_bundle',
+  input: 'static/yuzu-integrations-sync.js',
+  output: 'yuzu_integrations_sync_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuIntegrationsSyncJs',
   ],
 )
 
@@ -173,11 +203,80 @@ yuzu_viz_host_js_embed = custom_target(
   input: 'static/yuzu-viz-host.js',
   output: 'yuzu_viz_host_js_bundle.cpp',
   command: [
-    find_program('python3', 'python'),
+    yuzu_python,
     files('scripts/embed_js.py'),
     '@INPUT@',
     '@OUTPUT@',
     'YuzuVizHostJs',
+  ],
+)
+
+# Shared modal dialog + request helper (window.YuzuDialog). Symbol: kYuzuDialogJs
+# (std::string). First consumer: the Operate action dialogs.
+yuzu_dialog_js_embed = custom_target(
+  'yuzu_dialog_js_bundle',
+  input: 'static/yuzu-dialog.js',
+  output: 'yuzu_dialog_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuDialogJs',
+  ],
+)
+
+# Access pages (Phase 2): client glue for /access/*. Symbol: kYuzuAccessJs (std::string).
+yuzu_access_js_embed = custom_target(
+  'yuzu_access_js_bundle',
+  input: 'static/yuzu-access.js',
+  output: 'yuzu_access_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuAccessJs',
+  ],
+)
+
+# Tokens and principals page (Phase 2): client glue. Symbol: kYuzuTokensJs (std::string).
+yuzu_tokens_js_embed = custom_target(
+  'yuzu_tokens_js_bundle',
+  input: 'static/yuzu-tokens.js',
+  output: 'yuzu_tokens_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuTokensJs',
+  ],
+)
+yuzu_tokens_actions_js_embed = custom_target(
+  'yuzu_tokens_actions_js_bundle',
+  input: 'static/yuzu-tokens-actions.js',
+  output: 'yuzu_tokens_actions_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuTokensActionsJs',
+  ],
+)
+
+# Audit and reviews page (Phase 2): client glue. Symbol: kYuzuAuditJs (std::string).
+yuzu_audit_js_embed = custom_target(
+  'yuzu_audit_js_bundle',
+  input: 'static/yuzu-audit.js',
+  output: 'yuzu_audit_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuAuditJs',
   ],
 )
 
@@ -188,11 +287,125 @@ yuzu_operate_js_embed = custom_target(
   input: 'static/yuzu-operate.js',
   output: 'yuzu_operate_js_bundle.cpp',
   command: [
-    find_program('python3', 'python'),
+    yuzu_python,
     files('scripts/embed_js.py'),
     '@INPUT@',
     '@OUTPUT@',
     'YuzuOperateJs',
+  ],
+)
+
+# Operate extras page controllers (Instructions, Dashboard, Result sets). Served at
+# /static/yuzu-operate-extras.js with no-cache, like the other operate scripts.
+yuzu_operate_extras_js_embed = custom_target(
+  'yuzu_operate_extras_js_bundle',
+  input: 'static/yuzu-operate-extras.js',
+  output: 'yuzu_operate_extras_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuOperateExtrasJs',
+  ],
+)
+
+# Device containment / estate controls (window-level delegated listener). Symbol: kYuzuEstateJs.
+yuzu_estate_js_embed = custom_target(
+  'yuzu_estate_js_bundle',
+  input: 'static/yuzu-estate.js',
+  output: 'yuzu_estate_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuEstateJs',
+  ],
+)
+
+# Echo retention tier defaults (checked-in mirror of the agent's schema registry,
+# drift-tested in the echo suite). Symbol: kEchoRetentionTiersTsv.
+echo_retention_tiers_tsv_embed = custom_target(
+  'echo_retention_tiers_tsv',
+  input: files('../../docs/capability-registries/echo_retention_tiers.tsv'),
+  output: 'echo_retention_tiers_tsv.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'EchoRetentionTiersTsv',
+  ],
+)
+
+# Echo timeline page (hidden; /static/yuzu-echo-timeline.js). Symbol: kYuzuEchoTimelineJs.
+yuzu_echo_timeline_js_embed = custom_target(
+  'yuzu_echo_timeline_js_bundle',
+  input: 'static/yuzu-echo-timeline.js',
+  output: 'yuzu_echo_timeline_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuEchoTimelineJs',
+  ],
+)
+
+# Hardware record "Tags and properties" lens controls. Symbol: kYuzuDeviceDataJs.
+yuzu_device_data_js_embed = custom_target(
+  'yuzu_device_data_js_bundle',
+  input: 'static/yuzu-device-data.js',
+  output: 'yuzu_device_data_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuDeviceDataJs',
+  ],
+)
+
+# Groups and enrolment page: client glue for /groups. Symbol: kYuzuGroupsJs (std::string).
+yuzu_groups_js_embed = custom_target(
+  'yuzu_groups_js_bundle',
+  input: 'static/yuzu-groups.js',
+  output: 'yuzu_groups_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuGroupsJs',
+  ],
+)
+
+# System pages write controllers: the shared helper (window.YuzuSystem) and one controller per
+# page. Each is served no-cache beside the markup it binds.
+yuzu_system_js_embed = custom_target(
+  'yuzu_system_js_bundle',
+  input: 'static/yuzu-system.js',
+  output: 'yuzu_system_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuSystemJs',
+  ],
+)
+
+yuzu_developer_js_embed = custom_target(
+  'yuzu_developer_js_bundle',
+  input: 'static/yuzu-developer.js',
+  output: 'yuzu_developer_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuDeveloperJs',
   ],
 )
 
@@ -201,7 +414,7 @@ cytoscape_js_embed = custom_target(
   input: 'static/cytoscape.min.js',
   output: 'cytoscape_js_bundle.cpp',
   command: [
-    find_program('python3', 'python'),
+    yuzu_python,
     files('scripts/embed_js.py'),
     '@INPUT@',
     '@OUTPUT@',
@@ -219,7 +432,7 @@ yuzu_css_embed = custom_target(
   input: 'static/yuzu.css',
   output: 'yuzu_css_bundle.cpp',
   command: [
-    find_program('python3', 'python'),
+    yuzu_python,
     files('scripts/embed_js.py'),
     '@INPUT@',
     '@OUTPUT@',
@@ -245,7 +458,7 @@ foreach symbol, file : plex_fonts
     input: 'vendor/ibm-plex/' + file,
     output: symbol.to_lower() + '_bundle.cpp',
     command: [
-      find_program('python3', 'python'),
+      yuzu_python,
       files('scripts/embed_binary.py'),
       '@INPUT@',
       '@OUTPUT@',
@@ -265,7 +478,7 @@ endforeach
 # filesystem fallback at runtime), so a missing PyYAML used to silently
 # produce a binary with an empty Instructions tab. Probe at configure
 # time so the failure surfaces here rather than mid-compile.
-embed_python = find_program('python3', 'python')
+embed_python = yuzu_python
 _yaml_probe = run_command(embed_python, '-c', 'import yaml', check: false)
 if _yaml_probe.returncode() != 0
   error(
@@ -295,7 +508,7 @@ content_embed = custom_target(
 
 # Build-time embed of the curated CPE map (PR 3, ADR-0018). Lives under
 # content/cpe-map/ deliberately — embed_content.py above globs ONLY
-# content/{definitions,packs}/**/*.yaml and content/plugin-docs/*.json, so
+# content/{definitions,packs}/**/*.yaml, content/packs/**/*.json and content/plugin-docs/*.json, so
 # this CSV is NOT swept into the
 # Instruction-Engine bundle; it is embedded on its own as a std::string_view
 # (kCuratedCpeMap) that CpeIdentityResolver parses at construction.
@@ -349,6 +562,37 @@ cpe_map_embed = custom_target(
   ],
 )
 
+# SAM.4 provisional software-title alias pack (content/software-normalization/aliases.csv)
+# embedded as kSoftwareNormalizationSeed; the runtime parser is the authoritative floor.
+software_normalization_seed_embed = custom_target(
+  'software_normalization_seed',
+  input: files('../../content/software-normalization/aliases.csv'),
+  output: 'software_normalization_seed.cpp',
+  command: [
+    embed_python,
+    files('scripts/embed_binary.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'SoftwareNormalizationSeed',
+  ],
+)
+
+# SAM-23 shipped software lifecycle rules (content/software-lifecycle/rules.csv) embedded as
+# kSoftwareLifecycleSeed; the runtime parser is the authoritative floor and the server refuses to
+# start on a seed it cannot parse or load.
+software_lifecycle_seed_embed = custom_target(
+  'software_lifecycle_seed',
+  input: files('../../content/software-lifecycle/rules.csv'),
+  output: 'software_lifecycle_seed.cpp',
+  command: [
+    embed_python,
+    files('scripts/embed_binary.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'SoftwareLifecycleSeed',
+  ],
+)
+
 # Vendored Nayuki QR-Code-generator (MIT, pinned v1.8.0; see
 # server/core/vendor/qrcodegen/qrcodegen-NOTICE.txt). Built as its own
 # static lib with warnings off so third-party source does not trip our
@@ -381,22 +625,94 @@ yuzu_key_provider_lib = static_library(
   'yuzu_key_provider',
   files('src/key_provider.cpp'),
   dependencies: [spdlog_dep, openssl_dep],
+  # log_token.hpp (F54): header-only, no link edge.
+  include_directories: include_directories('../../common/include'),
 )
 yuzu_key_provider_dep = declare_dependency(
   link_with: yuzu_key_provider_lib,
   dependencies: [openssl_dep],
 )
 
+# yuzu_server_core is built as TWO static libraries because a single MSVC
+# /GL (LTO) archive of every server TU passed the 4 GiB COFF archive limit:
+# the Windows release job failed with "LNK1248: image size (1000F160B) exceeds
+# maximum allowable size (FFFFFFFF)". This is a lib.exe size cut, NOT the
+# ADR-0031 presentation/core boundary. LTO is unchanged: /LTCG runs at the
+# final exe/test link over the IR of both archives.
+#
+# yuzu_server_routes_lib holds server.cpp, rest_api_v1.cpp, mcp_server.cpp,
+# mcp_tools_discovery.cpp and the *_routes / *_ui handlers EXCEPT auth_routes,
+# home_ui and login_ui, which core-lib files call. yuzu_server_core_lib holds
+# everything else.
+#
+# Which lib does a new TU belong in? Handlers and page renderers (*_routes,
+# *_ui) go in routes, unless a core-lib TU calls them: auth_routes, home_ui and
+# login_ui are the three that stayed in core for that reason. Everything else
+# (models, stores, API seams, mcp_* helpers) defaults to core; it goes in routes
+# only if it includes or calls something defined in server.cpp, rest_api_v1.cpp,
+# mcp_server.cpp or a *_routes / *_ui TU (mcp_tools_discovery.cpp is the one such
+# case). Keep the edge ONE-WAY: nothing in yuzu_server_core_lib may reference a
+# symbol defined in yuzu_server_routes_lib, so the cut stays movable. Nothing
+# enforces that at link time (both libs are always linked together, and the MSVC
+# linker, GNU ld under start-group and ld64 do not reject a cycle). On
+# Linux/macOS, `nm` over the two libs' .a.p object dirs shows a violation (an
+# undefined symbol in a core object that only a routes object defines); on a
+# -Db_lto build use gcc-nm or `nm --plugin`, because plain nm reads LTO objects
+# as empty and the check would pass vacuously. check_core_presentation_link.py
+# covers only the enrolled families, not this.
+# Routes-lib static initialisers (shell::bake in the *_ui TUs) call into core,
+# so keep core free of order-sensitive namespace-scope dynamic initialisation.
+#
+# Re-split trigger: split again along the REST/MCP handler layer (rest_api_v1,
+# mcp_*) when either archive passes about 3.2 GiB (80% of the 4 GiB cap) in the
+# Windows release+LTO job.
+#
+# Both targets MUST use the SAME cpp_args and dependencies: CPPHTTPLIB_*
+# defines change httplib class layout, and a mismatch is an ODR violation the
+# linker folds silently (see yuzu_server_core_dep below).
+yuzu_server_core_cpp_args = https_cpp_args + ['-DCPPHTTPLIB_LISTEN_BACKLOG=128'] + (cxx.get_id() == 'msvc' ? ['/bigobj'] : []) + switch_werror_args
+yuzu_server_core_incs = include_directories('include', '../../common/include')
+# libxlsxwriter (SAM-36b, `format=xlsx` of the installed-software export), used by ONE translation
+# unit (software_export_xlsx.cpp). pkg-config only: the vcpkg port installs `xlsxwriter.pc` and NO
+# CMake package, so a cmake lookup could never succeed. minizip is a direct dependency of that same
+# translation unit: after workbook_close it reads the finished workbook back through minizip's
+# unzip API (`xlsx_verify_workbook`), because the library does not report a failed write of its
+# temporary files. The .pc also lists `zlib minizip` as public requirements, so the static link
+# would carry minizip through it anyway; it is declared on its own because this code calls it, and
+# the server tests read workbooks back through it too. Both are server-feature ports (vcpkg.json),
+# absent from the agent-only Windows and macOS installs, and this file is only processed when the
+# server is built (Linux, ADR-0035).
+xlsxwriter_dep = dependency('xlsxwriter', method: 'pkg-config', required: true, include_type: 'system')
+minizip_dep = dependency('minizip', method: 'pkg-config', required: true, include_type: 'system')
+
+yuzu_server_core_deps = [yuzu_sdk_dep, yuzu_proto_dep, spdlog_dep, httplib_dep,
+                         sqlite3_dep, nlohmann_json_dep, re2_dep, qrcodegen_dep,
+                         libpq_dep, yuzu_key_provider_dep, xlsxwriter_dep, minizip_dep]
+yuzu_server_core_deps += auth_crypto_deps
+yuzu_server_core_deps += https_deps
+yuzu_server_core_deps += saml_deps
+
 yuzu_server_core_lib = static_library(
   'yuzu_server_core',
   [echarts_embed, three_embed, three_orbit_embed, yuzu_viz_js_embed,
-   yuzu_viz_host_js_embed, cytoscape_js_embed, yuzu_operate_js_embed,
+   yuzu_viz_host_js_embed, yuzu_access_js_embed, yuzu_tokens_js_embed,
+   yuzu_tokens_actions_js_embed, yuzu_audit_js_embed,
+   cytoscape_js_embed, yuzu_operate_js_embed,
+   yuzu_dialog_js_embed, yuzu_integrations_js_embed,
+   yuzu_integrations_sync_js_embed, yuzu_operate_extras_js_embed,
+   yuzu_estate_js_embed, yuzu_device_data_js_embed,
+   yuzu_groups_js_embed,
+   yuzu_system_js_embed,
+   yuzu_developer_js_embed,
+   yuzu_echo_timeline_js_embed,
+   echo_retention_tiers_tsv_embed,
    yuzu_css_embed, plex_embeds, content_embed, cpe_map_embed,
+   software_normalization_seed_embed,
+   software_lifecycle_seed_embed,
   files(
     'src/config_secret_keys.cpp',
     'src/runtime_config_store.cpp',
     'src/runtime_config_view.cpp',
-    'src/server.cpp',
     'src/agent_registry.cpp',
     'src/agent_service_impl.cpp',
     'src/gateway_service_impl.cpp',
@@ -408,17 +724,34 @@ yuzu_server_core_lib = static_library(
     'src/auth_db.cpp',
     'src/enrollment_cfg_import.cpp', # WS-6 6.2: one-time legacy enrollment .cfg -> Postgres import
     'src/auth_routes.cpp',
+    'src/rest_a4_envelope.cpp', # A4 error envelope + correlation id (moved out of rest_api_v1.cpp: lib-split back edge)
     'src/authz_gates.cpp',
     'src/mfa_step_up.cpp',
+    'src/post_read_stage.cpp', # per-server post-read stage (body cap + step-up) the HttplibRouteSink wraps handlers with
+    'src/http_response_policy.cpp', # HEAD refusal on dynamic routes + measured-quality brotli, composed into HttplibRouteSink::wrap
+    'src/route_inventory.cpp', # process-wide record of HttplibRouteSink registrations (boot-time step-up sweep)
+    'src/step_up_gate.cpp', # MFA step-up decide/render split + request chokepoint (policy table: src/step_up_policy.hpp)
     'src/mfa_qr.cpp',
     'src/totp.cpp',
     'src/auto_approve.cpp',
     'src/cidr_match.cpp',
-    'src/dashboard_ui.cpp',
+    'src/outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser for vendor responses and pack data (pure leaf; callers: response evaluator, pack loader)
+    'src/outbound_request_definition.cpp', # outbound REST engine (PR 1.1b): request definition validation (pure leaf; callers: response evaluator, pack loader, request renderer, credential injector)
+    'src/outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer and variable digest bytes (pure leaf, no caller yet)
+    'src/outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date reading, horizon (pure leaf, no caller yet)
+    'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
+    'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
+    'src/outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write validation (pure; caller: the connection store)
     'src/app_shell.cpp',
+    'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
+    'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers
+    'src/integrations_render.cpp', # System Integrations: pure MCP/Gateway panels + MCP form parser
+    'src/access_render.cpp', # Access pages (Phase 2): pure HTML renderers for /access/users
+    'src/access_tokens_render.cpp', # Tokens and principals page: pure renderers
+    'src/access_audit_render.cpp', # Audit and reviews page: pure renderers (log, sample, retention)
+    'src/access_reviews_render.cpp', # Audit and reviews page: Access reviews renderers
     'src/login_ui.cpp',
-    'src/settings_ui.cpp',
-    'src/settings_routes.cpp',
+    'src/settings_security_render.cpp', # pure SSO / 2FA / HTTPS / mTLS panel renderers
     'src/settings_model.cpp', # #4028 — shared REST/fragment Settings read-twin builders
     'src/plugin_signing_helpers.cpp',
     'src/nvd_db.cpp',
@@ -429,7 +762,7 @@ yuzu_server_core_lib = static_library(
     'src/ota_signature_sidecar.cpp',
     'src/update_registry.cpp',
     'src/response_store.cpp',
-    'src/response_routes.cpp',
+    'src/forensics_visibility.cpp', # #4990: ForensicsVisibilityFn + the production resolver
     'src/response_query_model.cpp', # #2146 A2-R2: shared REST v1 + MCP builder for the
                                      # instruction/command-ID-keyed response query/aggregate/export surface
     'src/bundle_service.cpp',
@@ -437,8 +770,9 @@ yuzu_server_core_lib = static_library(
     'src/audit_store.cpp',
     'src/credential_change_owner.cpp', # #5342: ADR-0012 §3 query owner — one-transaction
                                        # local credential change (auth + session_store + audit_store)
+    'src/mfa_disable_owner.cpp', # #6079 PR 2c: ADR-0012 §3 query owner, one-transaction
+                                 # MFA factor clear + session end + outcome audit row
     'src/tag_store.cpp',
-    'src/tag_routes.cpp',
     'src/scope_engine.cpp',
     'src/scope_preview.cpp', # #2146 Batch B2: shared REST v1 + MCP scope-preview builder
     'src/yaml_scan.cpp',
@@ -449,13 +783,14 @@ yuzu_server_core_lib = static_library(
     'src/instruction_store.cpp',
     'src/instruction_yaml.cpp',
     'src/instruction_definition_model.cpp', # #4029: shared REST v1 + MCP builder
-    'src/instruction_routes.cpp',
+    'src/instruction_referrers.cpp', # #2146 UP-6: what still references a definition (delete guard)
     'src/execution_tracker.cpp',
     'src/execution_model.cpp',
-    'src/execution_routes.cpp',
-    'src/health_routes.cpp',
+    'src/healthcheck_probe.cpp', # #5906: yuzu-server --healthcheck transport
+    'src/home_panels_render.cpp',
     'src/leader_elector.cpp',
     'src/pg_reachability_probe.cpp', # HA WS-8: runtime Postgres-reachability signal for /readyz
+    'src/pg_collation_recheck.cpp', # hourly repeat of the collation version check (ReplicaSafe)
     'src/command_outbox_store.cpp',
     'src/command_delivery_finalization_owner.cpp', # #4982 round 5: ADR-0012 §3 cross-schema owner
     'src/command_outbox_delivery.cpp',
@@ -466,18 +801,15 @@ yuzu_server_core_lib = static_library(
     'src/approval_manager.cpp',
     'src/approval_model.cpp',
     'src/schedule_engine.cpp',
-    'src/schedule_routes.cpp',
     'src/schedule_runner.cpp',
     'src/schedule_model.cpp', # ADR-0031 WS-A4: seventh per-family seam, pure JSON row builder
     'src/schedule_api.cpp', # ADR-0031 WS-A4: the seventh per-family in-process API seam
-    'src/help_ui.cpp',
-    'src/instruction_ui.cpp',
-    'src/tar_page_ui.cpp',
-    'src/result_sets_ui.cpp',
+    'src/home_ui.cpp',     # Home (/home): the sign-in landing page, rendered per request
+    'src/home_render.cpp', # Dashboard panels: pure value structs + renderers
+    'src/result_set_extras_render.cpp',
     'src/approvals_page_render.cpp', # Operate O1: the Approvals page's pure list renderer
-    'src/approvals_ui.cpp',
     'src/executions_page_render.cpp', # Operate O1: the Executions page's pure list and panel renderers
-    'src/executions_ui.cpp',
+    'src/workflows_page_render.cpp', # Operate WF-A: the Workflows page's pure definitions and schedules renderers
     'src/rbac_store.cpp',
     'src/rbac_admin_authority_owner.cpp',
     'src/oidc_provider.cpp',
@@ -489,25 +821,25 @@ yuzu_server_core_lib = static_library(
     'src/legacy_shim.cpp',
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
+    'src/token_issuance_gate.cpp', # pre-lock principal-state gate for API-token issuance
     'src/engine_principal_store.cpp',
+    'src/access_review_grant_owner.cpp',
+    'src/collection_settings_orphan_owner.cpp', # #7274: ADR-0012 s3 owner reaping a deleted group's collection settings + history
     'src/access_review_model.cpp',
     'src/access_review_store.cpp',
     'src/session_store.cpp',
     'src/plugin_config_store.cpp',
-    'src/plugin_config_routes.cpp',
+    'src/enablement_store.cpp', # ADR-3006: durable enablement store + continuity anchor
     'src/upload_grant_store.cpp',
-    'src/file_retrieval_routes.cpp',
     'src/secure_random.cpp',
     'src/scim_store.cpp',
     'src/scim_json.cpp',
-    'src/scim_routes.cpp',
     'src/sso_boot_guard.cpp',
     'src/deprovision_revoke.cpp',
     'src/quarantine_store.cpp',
     'src/quarantine_reapply.cpp',
     'src/quarantine_containment_reconciler.cpp',
     'src/result_set_store.cpp',
-    'src/result_set_routes.cpp',
     'src/result_set_matcher.cpp',
     'src/result_set_model.cpp', # #2146 Batch B2: shared REST v1 + MCP builder
     'src/policy_store.cpp',
@@ -518,29 +850,31 @@ yuzu_server_core_lib = static_library(
     'src/guardian_ingest.cpp',
     'src/guardian_resilience_schema.cpp',
     'src/guardian_rule_spec.cpp',
+    'src/guardian_rule_scope.cpp',
     'src/guardian_schema_registry.cpp',
     'src/guardian_form_render.cpp',
     'src/guardian_model.cpp',
+    'src/guardian_baseline_model.cpp', # pure shared Baseline read model (GuardianApi baseline reads)
     'src/guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam
     'src/dex_alert_router.cpp',
     'src/dex_blast_radius.cpp',
     'src/custom_properties_store.cpp',
-    'src/custom_properties_routes.cpp',
-    'src/mcp_server.cpp',
+    'src/device_data_render.cpp',
     'src/mcp_input_schema.cpp',
     'src/instruction_param_schema.cpp',
     'src/mcp_orientation.cpp',
     'src/mcp_session.cpp',
     'src/mcp_stream.cpp',
     'src/mcp_stream_bridge.cpp',
+    'src/stream_revalidate.cpp', # #7815: neutral per-tick credential grace machine (moved from mcp_stream)
+    'src/stream_authority_api.cpp', # #7815: StreamAuthorityApi seam, shared stream-closed close helper, production recheck/audit adapters
+    'src/mcp_tools_hardware.cpp',
+    'src/mcp_tools_containment.cpp',
+    'src/mcp_tools_crypto.cpp',
+    'src/mcp_tools_dex.cpp',
     'src/mcp_transport.cpp',
-    'src/rest_api_v1.cpp',
     'src/compliance_model.cpp',
     'src/compliance_api.cpp', # ADR-0031 WS-A4: the third per-family in-process API seam
-    'src/compliance_routes.cpp',
-    'src/policy_admin_routes.cpp', # ADR-0031 WS-A4 Task B: policy/fragment mutator routes (no public twin — outside the seam)
-    'src/guardian_routes.cpp',
-    'src/dex_routes.cpp',
     'src/dex_read_model.cpp',
     'src/dex_types.cpp', # ADR-0031 WS-A4 PR-1 F1 fix: pure catalogue/health computation, relocated out of dex_routes.cpp
     'src/dex_window.cpp', # ADR-0031 WS-A4 PR-1 F1 fix: pure window/OS-filter resolvers, relocated out of dex_routes.cpp
@@ -551,70 +885,62 @@ yuzu_server_core_lib = static_library(
     'src/license_model.cpp', # #2146 Batch B5 -- shared REST+MCP builder (Rule 1)
     'src/software_deployment_model.cpp', # #2146 Batch B5 -- shared REST+MCP builder (Rule 1)
     'src/dex_perf_model.cpp',
+    'src/live_model.cpp', # #2146 -- live-read kind table + parsers hoisted out of device_routes.cpp (pure, device seam family)
+    'src/live_result_json.cpp', # per-device live read: the ONE `data` JSON builder shared by REST and MCP (pure, device seam family)
+    'src/live_read_poll.cpp', # per-device live read: the shared response-store poll + the pure row reducer (REST and MCP)
     'src/dex_app_perf_model.cpp',
-    'src/dex_app_perf_ui.cpp',
-    'src/dex_perf_ui.cpp',
     'src/network_perf_model.cpp',
     'src/network_api.cpp', # ADR-0031 WS-A4: the first per-family in-process API seam pilot
-    'src/network_routes.cpp',
-    'src/network_ui.cpp',
+    'src/discovered_devices_model.cpp',
+    'src/discovered_devices_reader.cpp',
     'src/device_api.cpp', # ADR-0031 WS-A4: the fourth per-family in-process API seam
-    'src/device_routes.cpp',
-    'src/device_lens_routes.cpp', # ADR-0031 WS-A4 wave 2: DEX/Guardian device lenses (no public twin — outside the seam)
-    'src/device_ui.cpp',
     'src/group_agent_count_preview.cpp',
-    'src/inventory_routes.cpp',
-    'src/inventory_ui.cpp',
     'src/inventory_ci_join.cpp',
     'src/hardware_list_model.cpp',
-    'src/hardware_routes.cpp',
-    'src/hardware_ui.cpp',
-    'src/hardware_actions_ui.cpp',
-    'src/sle_routes.cpp',
+    'src/hardware_section_integrity.cpp', # #7159: section-integrity counter + sampled WARN (the pure model stays metrics-free)
+    'src/hardware_ci_page_model.cpp', # bulk device-CI keyset page (GET /api/v1/hardware-ci + MCP twin)
+    'src/device_removals_page_model.cpp', # device removals keyset page (GET /api/v1/inventory/removals + MCP twin)
+    'src/device_containment_render.cpp',
+    'src/device_estate_render.cpp',
     'src/software_catalog_rollup.cpp',
+    'src/software_normalization_job.cpp',
+    'src/software_title_dimension.cpp',
     'src/software_catalogue_model.cpp',
-    'src/preflight_routes.cpp',
-    'src/preflight_ui.cpp',
+    'src/software_list_model.cpp',
+    'src/software_hosts_model.cpp',
+    'src/software_changes_model.cpp',
+    'src/software_plugin_health_model.cpp',
+    'src/software_read_api.cpp', # SAM-35: transport-neutral body shared by the REST routes and the MCP twins
+    'src/software_collection_settings_api.cpp', # SAM-35: transport-neutral body shared by the REST routes and the MCP twins
+    'src/software_lifecycle_api.cpp', # SAM-29: transport-neutral body shared by the REST routes and the MCP twins
+    'src/crypto_cbom.cpp',    # /crypto CBOM export: pure CycloneDX 1.7 shaper
+    'src/crypto_library_model.cpp', # /crypto slice 1: pure curated table + shared REST/MCP model
+    'src/crypto_api.cpp',     # /crypto slice 1: store-backed CryptoApi seam impl
+    'src/crypto_widget_catalogue.cpp', # /crypto widgets: pure catalogue + D13 windows + JSON shapers
+    'src/crypto_dashboard_layout_store.cpp', # /crypto widgets: per-operator layout (born-on-PG)
+    'src/revocation_source_store.cpp',   # R1 (slice 2b-1a): registered CRL sources (born-on-PG)
+    'src/revocation_source_service.cpp', # R1: shared REST+MCP validation, egress check, JSON views
     'src/preflight_eval.cpp',
     'src/preflight_run_store.cpp',
     'src/preflight_runner.cpp',
-    'src/verify_routes.cpp',
-    'src/verify_ui.cpp',
+    'src/file_search_job_store.cpp',
+    'src/file_search_job_runner.cpp',
+    'src/file_search_job_routes.cpp', # file search job REST routes (create with approval mint and spend, status, cancel)
     'src/verify_api.cpp', # ADR-0031 WS-A4: the second per-family in-process API seam
     'src/dex_api.cpp', # ADR-0031 WS-A4: the fifth per-family in-process API seam (DEX signals)
     'src/dex_perf_api.cpp', # ADR-0031 WS-A4: the sixth per-family in-process API seam (DEX app-perf-over-time)
-    'src/deployment_routes.cpp',
-    'src/deployment_ui.cpp',
+    'src/deployments_render.cpp',
     'src/deployment_run_store.cpp',
     'src/deployment_engine.cpp',
-    'src/tar_process_tree.cpp',
-    'src/tar_tree_routes.cpp',
-    'src/dashboard_routes.cpp',
-    'src/workflow_routes.cpp',
-    'src/notification_routes.cpp',
-    'src/command_routes.cpp',
-    'src/page_routes.cpp',
-    'src/dashboard_api_routes.cpp',
-    'src/nvd_routes.cpp',
-    'src/approval_routes.cpp',
-    'src/config_routes.cpp', # #2542 PR-12: the 2-route Runtime Configuration API (7.3), extracted onto the HttpRouteSink seam
-    'src/diagnostics_routes.cpp', # #2542 PR-12: the 5-route Chargen + Procfetch diagnostic API, extracted onto the HttpRouteSink seam
-    'src/legacy_events_routes.cpp', # #2542 PR-12: the legacy GET /events SSE stream, extracted onto the HttpRouteSink seam
-    'src/instruction_fragment_routes.cpp', # #2542 PR-12: the 2-route Instructions HTMX fragment pair, extracted onto the HttpRouteSink seam
-    'src/approvals_fragment_routes.cpp', # #2542 PR-12: the Approvals HTMX fragment, extracted onto the HttpRouteSink seam
-    'src/mcp_disabled_routes.cpp', # #2542 PR-12: the 3-route MCP-disabled stub triple, extracted onto the HttpRouteSink seam
-    'src/webhook_routes.cpp',
-    'src/offload_routes.cpp',
-    'src/discovery_routes.cpp',
-    'src/discover_routes.cpp', # A2 discovery surface: /api/v1/discover/* (Issue 17.1)
+    'src/echo_process_tree.cpp',
+    'src/echo_timeline_render.cpp',
+    'src/instruction_execute.cpp', # the transport-free core shared by the v1 REST and MCP instruction-definition execute twins (#2146)
+    'src/instruction_execute_ports.cpp', # production store bindings for the shared core
+    'src/config_write.cpp', # the transport-free core shared by the config routes (legacy + v1) and the MCP get/set_runtime_config tools
+    'src/instruction_extras_render.cpp', # Instructions extras: YAML-save merge + library fragment helpers
+    'src/integrations_sync_render.cpp', # SYS-5: pure webhook / offload / directory-sync panel renderers
+    'src/developer_render.cpp', # System > Developer and API: pure renderers (SYS-4)
     'src/enrollment_directory_model.cpp', # #4031: shared row builders — directory/enrollment/OIDC-config read twins
-    'src/enrollment_directory_routes.cpp', # #4031: REST v1 read twins — /api/v1/{directory,enrollment,settings/oidc}
-    'src/viz_routes.cpp',
-    'src/viz_page_ui.cpp',
-    'src/viz_host_page_ui.cpp',
-    'src/compliance_ui.cpp',
-    'src/guardian_ui.cpp',
-    'src/guardian_page_ui.cpp',
     'src/cel_eval.cpp',
     'src/compliance_eval.cpp',
     'src/list_keyset.cpp', # pure keyset cursor/int primitives (workflow-execution list)
@@ -622,6 +948,8 @@ yuzu_server_core_lib = static_library(
     'src/workflow_model.cpp',
     'src/workflow_execution_list_model.cpp', # shared REST+MCP parser/row builder for the run list
     'src/workflow_api.cpp', # ADR-0031 WS-A4: the eighth per-family in-process API seam
+    'src/workflow_execute.cpp', # #2146 batch B: the shared workflow-execute sequence (REST v1 + MCP)
+    'src/workflow_execute_routes.cpp', # #2146 batch B: POST /api/v1/workflows/{id}/execute
     'src/product_pack_store.cpp',
     'src/product_pack_model.cpp', # #4029: shared REST v1 + MCP builder
     'src/app_perf_daily_store.cpp',
@@ -631,18 +959,26 @@ yuzu_server_core_lib = static_library(
     'src/app_perf_cohort_reader.cpp',
     'src/app_perf_ingestion.cpp',
     'src/app_perf_rollup.cpp',
+    'src/dex_app_usage_owner.cpp',
+    'src/dex_usage_json.cpp',
+    'src/dex_app_version_failures_owner.cpp',
     'src/inventory_ingestion.cpp',
     'src/inventory_store.cpp',
-    'src/data_inventory_routes.cpp',
+    'src/inventory_model.cpp', # pure shared generic-inventory read model (REST v1, legacy and MCP reads)
     'src/software_inventory_store.cpp',
     'src/vuln_finding_store.cpp',
     'src/product_normalize.cpp',
     'src/product_registry_store.cpp',
+    'src/software_collection_settings_store.cpp',
+    'src/collection_settings_push.cpp', # heartbeat-driven settings push: borrows the settings, group and kill-switch stores
+    'src/software_lifecycle_store.cpp',
+    'src/software_normalization_pack.cpp',
     'src/software_licensing_store.cpp',
     'src/software_licensing_ingestion.cpp',
     'src/app_usage_store.cpp',           # Wave 7b PR7b.2
+    'src/certificate_inventory_store.cpp',      # slice-2 PR 2a-2a
+    'src/certificate_inventory_ingestion.cpp',  # slice-2 PR 2a-2a
     'src/app_usage_ingestion.cpp',       # Wave 7b PR7b.2
-    'src/app_usage_routes.cpp',          # Wave 7b PR7b.2
     'src/app_usage_read_model.cpp',      # Wave 7b PR7b.2 (Rule 1 shared builder)
     'src/device_ci_ingestion.cpp',
     'src/device_inventory_store.cpp',
@@ -650,7 +986,9 @@ yuzu_server_core_lib = static_library(
     'src/offline_endpoint_store.cpp',
     'src/notification_store.cpp',
     'src/webhook_store.cpp',
+    'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
     'src/offload_target_store.cpp',
+    'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)
     'src/directory_sync.cpp',
     'src/patch_manager.cpp',
     'src/deployment_store.cpp',
@@ -675,6 +1013,7 @@ yuzu_server_core_lib = static_library(
     'src/pg/pg_pool.cpp',
     'src/pg/pg_migration_runner.cpp',
     'src/pg/pg_retention_guard.cpp',
+    'src/pg/pg_collation_check.cpp', # collation version check, at start and then repeated; logs and exports a gauge, never stops the server
     'src/pg/multi_host_dsn.cpp', # HA WS-8: multi-host DSN must use target_session_attrs=read-write
     # SecretCodec (ADR-0010, #1320 PR 4): app-side envelope encryption for
     # secret columns. Depends on the yuzu_key_provider leaf target above.
@@ -690,39 +1029,172 @@ yuzu_server_core_lib = static_library(
     'src/ca_store.cpp',
     'src/crl_publisher.cpp',
     'src/default_certs.cpp',
-    'src/ca_routes.cpp',
-    'src/kek_routes.cpp',
+    'src/ca_panel_render.cpp',
+    'src/plugin_page_model.cpp',
+    'src/kek_panel_render.cpp',
     'src/security_headers.cpp',
   )],
-  include_directories: ['include', '../../common/include'],
-  cpp_args: https_cpp_args + ['-DCPPHTTPLIB_LISTEN_BACKLOG=128'] + (cxx.get_id() == 'msvc' ? ['/bigobj'] : []) + switch_werror_args,
-  dependencies: [yuzu_sdk_dep, yuzu_proto_dep, spdlog_dep, httplib_dep,
-                 sqlite3_dep, nlohmann_json_dep, re2_dep, qrcodegen_dep,
-                 libpq_dep, yuzu_key_provider_dep] + auth_crypto_deps + https_deps
-               + saml_deps,
+  include_directories: yuzu_server_core_incs,
+  cpp_args: yuzu_server_core_cpp_args,
+  dependencies: yuzu_server_core_deps,
+)
+
+# Upper half of the server core (see the split comment above). Depends on
+# yuzu_server_core_lib; the reverse is forbidden.
+yuzu_server_routes_lib = static_library(
+  'yuzu_server_routes',
+  files(
+    'src/server.cpp',
+    'src/dashboard_ui.cpp',
+    'src/groups_ui.cpp', # Groups and enrolment page: the page template
+    'src/groups_routes.cpp', # Groups and enrolment page: /groups + static glue
+    'src/integrations_routes.cpp',
+    'src/integrations_ui.cpp',
+    'src/access_ui.cpp', # Access pages: the Users page template
+    'src/access_routes.cpp', # Access pages: /access/users + its two fragments + static glue
+    'src/access_tokens_ui.cpp', # Tokens and principals page: template
+    'src/access_tokens_routes.cpp', # Tokens and principals page: /access/tokens + fragments + glue
+    'src/access_audit_ui.cpp', # Audit and reviews page: template
+    'src/access_audit_routes.cpp', # Audit and reviews page: /access/audit + fragments + glue
+    'src/access_reviews_routes.cpp', # Audit and reviews page: Access reviews fragments
+    'src/settings_ui.cpp',
+    'src/settings_security_ui.cpp',  # Security and sign-in page (System group)
+    'src/settings_routes.cpp',
+    'src/settings_general_routes.cpp', # System "General and appearance": page + 2 UI fragments
+    'src/settings_general_ui.cpp',
+    'src/response_routes.cpp',
+    'src/tag_routes.cpp',
+    'src/instruction_routes.cpp',
+    'src/execution_routes.cpp',
+    'src/health_routes.cpp',
+    'src/home_panels_routes.cpp',
+    'src/schedule_routes.cpp',
+    'src/help_ui.cpp',
+    'src/swagger_page_ui.cpp',
+    'src/home_routes.cpp', # Dashboard: GET /fragments/dashboard/summary over injected seams
+    'src/instruction_ui.cpp',
+    'src/echo_page_ui.cpp',
+    'src/echo_timeline_page_ui.cpp', # hidden Echo timeline page shell (flag-gated route)
+    'src/result_sets_ui.cpp',
+    'src/approvals_ui.cpp',
+    'src/executions_ui.cpp',
+    'src/workflows_ui.cpp',
+    'src/plugin_config_routes.cpp',
+    'src/file_retrieval_routes.cpp',
+    'src/scim_routes.cpp',
+    'src/result_set_routes.cpp',
+    'src/custom_properties_routes.cpp',
+    'src/device_data_routes.cpp',
+    'src/mcp_server.cpp',
+    'src/mcp_tools_discovery.cpp',
+    'src/rest_api_v1.cpp',
+    'src/compliance_routes.cpp',
+    'src/policy_admin_routes.cpp', # ADR-0031 WS-A4 Task B: policy/fragment mutator routes (no public twin — outside the seam)
+    'src/guardian_routes.cpp',
+    'src/dex_routes.cpp',
+    'src/dex_app_perf_ui.cpp',
+    'src/dex_apps_ui.cpp',
+    'src/dex_perf_ui.cpp',
+    'src/network_routes.cpp',
+    'src/network_ui.cpp',
+    'src/device_routes.cpp',
+    'src/device_lens_routes.cpp', # ADR-0031 WS-A4 wave 2: DEX/Guardian device lenses (no public twin — outside the seam)
+    'src/device_ui.cpp',
+    'src/inventory_routes.cpp',
+    'src/software_curation_routes.cpp',
+    'src/software_curation_api.cpp', # SAM-29: shared body of the curation routes and the MCP twins; routes lib because it calls the curation_keys codecs defined in software_curation_routes.cpp
+    'src/software_collection_settings_routes.cpp',
+    'src/software_lifecycle_routes.cpp',
+    'src/software_read_routes.cpp',
+    'src/software_export_routes.cpp',
+    'src/software_export_xlsx.cpp', # SAM-36b: the only TU that includes libxlsxwriter
+    'src/inventory_ui.cpp',
+    'src/device_containment_routes.cpp',
+    'src/device_estate_routes.cpp',
+    'src/hardware_routes.cpp',
+    'src/hardware_ui.cpp',
+    'src/hardware_actions_model.cpp',
+    'src/hardware_actions_ui.cpp',
+    'src/sle_routes.cpp',
+    'src/crypto_routes.cpp',  # /crypto slice 1: page + fragments + REST v1 route owner
+    'src/crypto_ui.cpp',      # /crypto slice 1: pure HTML renderers
+    'src/revocation_source_routes.cpp',  # R1: /api/v1/crypto/revocation-sources REST twins
+    'src/preflight_routes.cpp',
+    'src/preflight_ui.cpp',
+    'src/verify_routes.cpp',
+    'src/verify_ui.cpp',
+    'src/deployment_routes.cpp',
+    'src/deployment_ui.cpp',
+    'src/echo_tree_routes.cpp',
+    'src/dashboard_routes.cpp',
+    'src/workflow_routes.cpp',
+    'src/notification_routes.cpp',
+    'src/command_routes.cpp',
+    'src/page_routes.cpp',
+    'src/dashboard_api_routes.cpp',
+    'src/nvd_routes.cpp',
+    'src/approval_routes.cpp',
+    'src/config_routes.cpp', # #2542 PR-12: the 2-route Runtime Configuration API (7.3), extracted onto the HttpRouteSink seam
+    'src/diagnostics_routes.cpp', # #2542 PR-12: the 5-route Chargen + Procfetch diagnostic API, extracted onto the HttpRouteSink seam
+    'src/legacy_events_routes.cpp', # #2542 PR-12: the legacy GET /events SSE stream, extracted onto the HttpRouteSink seam
+    'src/instruction_fragment_routes.cpp', # #2542 PR-12: the 2-route Instructions HTMX fragment pair, extracted onto the HttpRouteSink seam
+    'src/approvals_fragment_routes.cpp', # #2542 PR-12: the Approvals HTMX fragment, extracted onto the HttpRouteSink seam
+    'src/mcp_disabled_routes.cpp', # #2542 PR-12: the 3-route MCP-disabled stub triple, extracted onto the HttpRouteSink seam
+    'src/webhook_routes.cpp',
+    'src/offload_routes.cpp',
+    'src/integrations_sync_routes.cpp', # SYS-5: the six Integrations read fragments + controller JS route
+    'src/discovery_routes.cpp',
+    'src/discover_routes.cpp', # A2 discovery surface: /api/v1/discover/* (Issue 17.1)
+    'src/settings_data_ui.cpp', # System > Data and retention page template (SYS-4)
+    'src/developer_routes.cpp', # System > Developer and API: page + fragments (SYS-4)
+    'src/developer_ui.cpp', # System > Developer and API page template (SYS-4)
+    'src/enrollment_directory_routes.cpp', # #4031: REST v1 read twins — /api/v1/{directory,enrollment,settings/oidc}
+    'src/viz_routes.cpp',
+    'src/viz_page_ui.cpp',
+    'src/viz_host_page_ui.cpp',
+    'src/compliance_ui.cpp',
+    'src/guardian_ui.cpp',
+    'src/guardian_page_ui.cpp',
+    'src/data_inventory_routes.cpp',
+    'src/app_usage_routes.cpp',          # Wave 7b PR7b.2
+    'src/ca_routes.cpp',
+    'src/kek_routes.cpp',
+    'src/settings_plugins_routes.cpp',
+    'src/settings_plugins_ui.cpp',
+    'src/pki_routes.cpp',
+    'src/settings_pki_ui.cpp',
+    'src/execution_mutation.cpp', # cancel/rerun REST v1 + MCP twins: one admit-audit-effect sequence
+    'src/mcp_instruction_execute.cpp', # MCP twin of POST /api/instructions/{id}/execute: bounds + JSON-RPC rendering over instruction_execute
+    'src/mcp_file_search_job.cpp', # MCP twins of the four file search job routes: gate order + audit rows over the routes' ports
+    'src/mcp_instruction_authoring.cpp', # MCP twins of the instruction-definition / instruction-set authoring routes (#2146 batch C): store sequences + JSON-RPC rendering
+    'src/command_v1_routes.cpp', # POST /api/v1/commands: the REST v1 twin of /api/command + MCP execute_instruction (#2146)
+    'src/instruction_execute_routes.cpp', # POST /api/v1/instructions/{id}/execute
+    'src/instruction_authoring_routes.cpp', # v1 definition + instruction-set authoring twins (#2146 batch C)
+  ),
+  include_directories: yuzu_server_core_incs,
+  cpp_args: yuzu_server_core_cpp_args,
+  dependencies: yuzu_server_core_deps,
 )
 
 yuzu_server_core_dep = declare_dependency(
-  link_with: yuzu_server_core_lib,
+  link_with: [yuzu_server_routes_lib, yuzu_server_core_lib],
   include_directories: [include_directories('include'), include_directories('../../common/include')],
   # CPPHTTPLIB_OPENSSL_SUPPORT gates real data members on httplib::ClientImpl/
   # SSLClient (header-only, inline definitions) — every consumer TU must define
-  # it identically to yuzu_server_core_lib's own cpp_args, or the linker folds
-  # mismatched-layout definitions of the same class into one symbol (ODR
-  # violation). main.cpp transitively includes <httplib.h> via scim_routes.hpp
-  # without this propagated, which corrupted httplib::Client objects on first
-  # use (SIGSEGV in NvdClient::fetch_paginated's first request).
+  # it identically to yuzu_server_core_cpp_args (shared by both server-core
+  # libs), or the linker folds mismatched-layout definitions of the same class
+  # into one symbol (ODR violation). main.cpp transitively includes
+  # <httplib.h> via scim_routes.hpp without this propagated, which corrupted
+  # httplib::Client objects on first use (SIGSEGV in
+  # NvdClient::fetch_paginated's first request).
   # CPPHTTPLIB_LISTEN_BACKLOG doesn't affect class layout (no ODR hazard), but
   # is propagated for the same reason: without it, a consumer TU falls back to
   # httplib's default listen() backlog of 5 instead of the intended 128.
   compile_args: https_cpp_args + ['-DCPPHTTPLIB_LISTEN_BACKLOG=128'],
-  dependencies: [yuzu_sdk_dep, yuzu_proto_dep, spdlog_dep, httplib_dep,
-                 sqlite3_dep, nlohmann_json_dep, re2_dep, qrcodegen_dep,
-                 libpq_dep, yuzu_key_provider_dep] + auth_crypto_deps + https_deps
-               + saml_deps,
+  dependencies: yuzu_server_core_deps,
 )
 
-executable(
+yuzu_server_exe = executable(
   'yuzu-server',
   files('src/main.cpp'),
   dependencies: [yuzu_server_core_dep, cli11_dep] + auth_crypto_deps,
@@ -737,10 +1209,11 @@ executable(
 # TARGET stays: the CI link-provenance assertions on all four Tier-1 legs
 # (ldd/otool/dumpbin in ci.yml) inspect this binary path. Do not remove or
 # rename without updating those workflow steps.
-executable(
+pg_canary_exe = executable(
   'yuzu_pg_canary',
   files('src/pg/canary_main.cpp'),
   dependencies: [libpq_dep],
+  include_directories: include_directories('../../common/include'), # pg_raii.hpp -> log_token.hpp
   install: false,
 )
 

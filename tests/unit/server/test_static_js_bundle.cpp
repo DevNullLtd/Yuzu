@@ -5,10 +5,12 @@
  * Two embed pipelines feed this file:
  *
  *   * Hand-written: `server/core/src/static_js_bundle.cpp` carries `kHtmxJs`
- *     (HTMX 2.0.4 minified, 50918 bytes) and `kSseJs` (htmx-ext-sse 2.2.2,
- *     8897 bytes) as raw-string-literal chunks. Update the file by hand
- *     when bumping HTMX / SSE; update the pinned-size constants below in
- *     lock-step.
+ *     (HTMX 2.0.4 minified, 50918 bytes) and `kSseJs` (htmx-ext-sse,
+ *     8897 bytes: upstream sse.js plus one trailing newline; sse.js is
+ *     identical in 2.2.2 and 2.2.3, so the version is unresolved in
+ *     server/core/vendored-components.json) as raw-string-literal chunks.
+ *     Update the file by hand when bumping HTMX / SSE; update the
+ *     pinned-size constants below in lock-step.
  *
  *   * Build-time codegen via `server/core/scripts/embed_js.py` (and
  *     `embed_binary.py` for woff2): the source files live under
@@ -37,6 +39,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <regex>
 #include <string>
 #include <string_view>
 
@@ -67,6 +73,7 @@ extern const std::string kYuzuChartsJs;
 // yuzu::server like the JS bundles).
 extern const char* const kVizFleetPageHtml;
 extern const char* const kVizHostPageHtml;
+extern const char* const kSettingsGeneralHtml;
 
 using Catch::Matchers::ContainsSubstring;
 
@@ -87,6 +94,9 @@ constexpr std::size_t kYuzuChartsMinBytes = 6'000; // ≥6 KB adapter floor
 // any change here must coincide with a deliberate vendor refresh.
 constexpr std::size_t kExpectedThreeJsBytes = 685'408;
 constexpr std::size_t kExpectedThreeOrbitJsBytes = 32'134;
+// Cytoscape.js 3.33.3 ESM minified (static/cytoscape.min.js), pinned to the npm
+// tarball's dist/cytoscape.esm.min.mjs; the SHA-256 is in static/cytoscape-NOTICE.txt.
+constexpr std::size_t kExpectedCytoscapeJsBytes = 432'844;
 } // namespace
 
 // ── HTMX core ───────────────────────────────────────────────────────────────
@@ -138,8 +148,8 @@ TEST_CASE("static_js_bundle: kHtmxJs has no embedded NULs or unexpected delimite
 TEST_CASE("static_js_bundle: kHtmxJs has no leading whitespace", "[static-js][htmx]") {
     // Regression guard: an earlier draft preserved a `\n` at byte 0
     // because `R"HTMXEOF(` was followed by a newline before the payload.
-    // The reassembled bundle should be byte-identical to upstream, which
-    // begins with `var` directly.
+    // The reassembled bundle is upstream dist/htmx.min.js plus one trailing
+    // newline, so it begins with `var` directly, as upstream does.
     REQUIRE_FALSE(kHtmxJs.empty());
     CHECK(kHtmxJs.front() == 'v');
     CHECK(kHtmxJs.front() != '\n');
@@ -357,11 +367,58 @@ TEST_CASE("static_js_bundle: kYuzuVizJs declares per-OS palette for linux/darwin
     CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("darwin:"));
     CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("windows:"));
     CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("pickOsColor"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("linux:   '#2dd4bf'"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("darwin:  '#f5c542'"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("macos:   '#f5c542'"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("windows: '#4c9aff'"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("default: '#9aa2ae'"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("linux:   cssToken('--c2', '#2dd4bf')"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("darwin:  cssToken('--c3', '#f5c542')"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("macos:   cssToken('--c3', '#f5c542')"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("windows: cssToken('--c1', '#4c9aff')"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("default: cssToken('--mut', '#9aa2ae')"));
+}
+
+TEST_CASE("static_js_bundle: kYuzuVizJs pins the listener coral, talking-socket blue and local edge",
+          "[static-js][viz]") {
+    // Reverting the listener sphere to yellow (or the :port label away from the coral chart
+    // token) must fail loud: the invariants doc and the legend both name these colours.
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("color: 0xff6b7a"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("ctx.fillStyle = cssToken('--c4', '#ff6b7a')"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("TALKING_SOCKET_COLOR = 0x7ab6ff"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("color: 0xe9ecf0"));
+}
+
+TEST_CASE("static_js_bundle: kYuzuVizJs label plates and text read the colour-scheme tokens",
+          "[static-js][viz]") {
+    // A dark rgba plate under --ink2 text (dark on the light schemes) is unreadable: plate and
+    // text must both follow the scheme. Removing the token reads, or re-adding the literal plate
+    // colour, fails here.
+    const std::string_view js = yuzu::server::kYuzuVizJs;
+    CHECK_THAT(std::string(js), !ContainsSubstring("rgba(20,23,28"));
+    // The helper itself: a root-element read with a fallback, not an unconditional fallback.
+    CHECK_THAT(std::string(js),
+               ContainsSubstring("return (getComputedStyle(document.documentElement).getPropertyValue(name) || '').trim() || fallback;"));
+    // One contiguous block per plate: backdrop token, alpha, reset, font, then the text token.
+    CHECK_THAT(std::string(js),
+               ContainsSubstring("ctx.fillStyle = cssToken('--bg', '#14171c');\n"
+                                 "  ctx.globalAlpha = 0.6;\n"
+                                 "  ctx.fillRect(0, 0, canvas.width, canvas.height);\n"
+                                 "  ctx.globalAlpha = 1;\n"
+                                 "  ctx.font = '500 24px ' + MONO_FONT;\n"
+                                 "  ctx.fillStyle = cssToken('--ink2', '#c4cad3');"));
+    CHECK_THAT(std::string(js),
+               ContainsSubstring("ctx.fillStyle = cssToken('--bg', '#14171c');\n"
+                                 "  ctx.globalAlpha = 0.7;\n"
+                                 "  ctx.fillRect(0, 0, canvas.width, canvas.height);\n"
+                                 "  ctx.globalAlpha = 1;\n"
+                                 "  ctx.font = '500 22px ' + MONO_FONT;\n"
+                                 "  ctx.fillStyle = cssToken('--c4', '#ff6b7a');"));
+}
+
+TEST_CASE("static_js_bundle: the Fleet page keeps its error banner and the Host page its Refresh button",
+          "[static-js][viz][page]") {
+    REQUIRE(kVizFleetPageHtml != nullptr);
+    REQUIRE(kVizHostPageHtml != nullptr);
+    const std::string fleet(kVizFleetPageHtml);
+    CHECK_THAT(fleet, ContainsSubstring("id=\"viz-error\" role=\"alert\""));
+    CHECK_THAT(fleet, ContainsSubstring("#viz-error.shown { display: flex; }"));
+    CHECK_THAT(std::string(kVizHostPageHtml), ContainsSubstring("id=\"refresh-btn\""));
 }
 
 TEST_CASE("static_js_bundle: kYuzuVizJs leaves the stage backdrop to the page CSS",
@@ -689,12 +746,12 @@ TEST_CASE("static_js_bundle: kYuzuVizJs declares CATEGORY_PALETTE for the six ca
     // or recolours a category fails this test loud.
     CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("CATEGORY_PALETTE"));
     CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("pickCategoryColor"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("system:   '#9aa2ae'"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("browser:  '#4c9aff'"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("database: '#f5c542'"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("web:      '#2dd4bf'"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("runtime:  '#a78bfa'"));
-    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("other:    '#9199a6'"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("system:   cssToken('--mut', '#9aa2ae')"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("browser:  cssToken('--c1', '#4c9aff')"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("database: cssToken('--c3', '#f5c542')"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("web:      cssToken('--c2', '#2dd4bf')"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("runtime:  cssToken('--c5', '#a78bfa')"));
+    CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("other:    cssToken('--faint', '#9199a6')"));
 }
 
 TEST_CASE("static_js_bundle: kYuzuVizJs lays processes out on hash(pid|ppid)-mod-bucket grid",
@@ -1101,6 +1158,201 @@ TEST_CASE("static_js_bundle: kYuzuCss carries the design-system token layer",
     CHECK_THAT(yuzu::server::kYuzuCss, ContainsSubstring("'IBM Plex Mono'"));
 }
 
+TEST_CASE("static_js_bundle: kYuzuCss ships the five alternate colour schemes",
+          "[static-js][yuzu-css][theme]") {
+    // Each scheme is a self-contained html[data-theme] block (same element as :root, so the
+    // short-name aliases re-resolve) that redefines the minimal token set. The picker
+    // (settings_general_ui.cpp) and the boot script name the same six.
+    const std::string_view css = yuzu::server::kYuzuCss;
+    auto block = [&](const std::string& t) {
+        const std::string selector = "html[data-theme=\"" + t + "\"] {";
+        const auto at = css.find(selector);
+        REQUIRE(at != std::string_view::npos);
+        const auto end = css.find('}', at);
+        REQUIRE(end != std::string_view::npos);
+        return std::string(css.substr(at, end - at));
+    };
+    for (const char* t : {"navy", "jade", "light", "light-baby", "light-hot"}) {
+        const auto b = block(t);
+        for (const char* tok :
+             {"color-scheme:", "--mds-color-theme-background-canvas:",
+              "--mds-color-theme-background-solid-primary:", "--mds-color-theme-text-primary:",
+              "--mds-color-theme-text-tertiary:", "--mds-color-theme-accent-primary-normal:",
+              "--mds-color-text-on-accent:", "--raise:", "--faint:", "--hl:", "--focus:",
+              "--mds-color-theme-indicator-error:", "--mds-color-indicator-error-bright:",
+              "--mds-elevation-2:", "--mds-elevation-3:"})
+            CHECK_THAT(b, ContainsSubstring(tok));
+    }
+    // The light family flips the UA colour scheme and puts white on the action colour; the dark
+    // ones keep dark. Slate is the :root and has no block.
+    for (const char* t : {"light", "light-baby", "light-hot"}) {
+        CHECK_THAT(block(t), ContainsSubstring("color-scheme: light;"));
+        CHECK_THAT(block(t), ContainsSubstring("--mds-color-text-on-accent: #ffffff;"));
+    }
+    for (const char* t : {"navy", "jade"})
+        CHECK_THAT(block(t), ContainsSubstring("color-scheme: dark;"));
+    CHECK_THAT(std::string(css), !ContainsSubstring("html[data-theme=\"slate\"]"));
+    // Chart cards lift through one token; slate's value is the :root default.
+    CHECK_THAT(std::string(css), ContainsSubstring("--mds-elevation-2: 0 6px 18px rgba(0,0,0,.35);"));
+}
+
+TEST_CASE("static_js_bundle: the Appearance swatches show each scheme's real colours",
+          "[static-js][yuzu-css][theme]") {
+    // The picker draws six palettes at once, so its swatches carry inline hex (the live tokens
+    // can only show the current one). They are checked against the CSS so they cannot drift.
+    const std::string_view css = yuzu::server::kYuzuCss;
+    const std::string page = kSettingsGeneralHtml;
+    auto decl = [](const std::string& hay, const std::string& name) {
+        const auto at = hay.find(name + ":");
+        REQUIRE(at != std::string::npos);
+        const auto from = hay.find('#', at);
+        return hay.substr(from, 7);
+    };
+    for (const char* t : {"navy", "jade", "light", "light-baby", "light-hot"}) {
+        const auto cs = css.find(std::string("html[data-theme=\"") + t + "\"] {");
+        REQUIRE(cs != std::string_view::npos);
+        const std::string blk(css.substr(cs, css.find('}', cs) - cs));
+        const auto card = page.find(std::string("name=\"theme\" value=\"") + t + "\"");
+        REQUIRE(card != std::string::npos);
+        const std::string row = page.substr(card, page.find("</span></span>", card) - card);
+        CHECK(decl(row, "--bg") == decl(blk, "--mds-color-theme-background-canvas"));
+        CHECK(decl(row, "--surface") == decl(blk, "--mds-color-theme-background-solid-primary"));
+        CHECK(decl(row, "--raise") == decl(blk, "--raise"));
+        CHECK(decl(row, "--primary") == decl(blk, "--mds-color-theme-accent-primary-normal"));
+        CHECK(decl(row, "--hl") == decl(blk, "--hl"));
+        CHECK(decl(row, "--ok") == decl(blk, "--mds-color-theme-indicator-success"));
+    }
+}
+
+// ── Colour-scheme contrast (WCAG 2.x) ───────────────────────────────────────
+// Pure: reads only the embedded stylesheet. A scheme's tokens are :root with the
+// html[data-theme] block laid over it; the short-name aliases (--ink, --surface, --c1 ...)
+// are resolved against that merged map, exactly as the browser resolves them on <html>.
+namespace {
+
+using WcagTokens = std::map<std::string, std::string>;
+
+struct WcagRgb {
+    double r, g, b;
+};
+
+std::string wcag_trim(std::string s) {
+    const auto b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos)
+        return {};
+    const auto e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+// The custom properties declared in the first block that follows `selector`.
+WcagTokens wcag_block(std::string_view css, std::string_view selector) {
+    const auto at = css.find(selector);
+    REQUIRE(at != std::string_view::npos);
+    const auto open = css.find('{', at);
+    const auto close = css.find('}', open);
+    REQUIRE(open != std::string_view::npos);
+    REQUIRE(close != std::string_view::npos);
+    std::string body(css.substr(open + 1, close - open - 1));
+    for (auto c = body.find("/*"); c != std::string::npos; c = body.find("/*")) {
+        const auto e = body.find("*/", c);
+        REQUIRE(e != std::string::npos);
+        body.erase(c, e + 2 - c);
+    }
+    WcagTokens out;
+    for (std::size_t pos = 0;;) {
+        const auto semi = body.find(';', pos);
+        if (semi == std::string::npos)
+            break;
+        const auto decl = body.substr(pos, semi - pos);
+        pos = semi + 1;
+        const auto colon = decl.find(':');
+        if (colon == std::string::npos)
+            continue;
+        const auto name = wcag_trim(decl.substr(0, colon));
+        if (name.starts_with("--"))
+            out[name] = wcag_trim(decl.substr(colon + 1));
+    }
+    return out;
+}
+
+WcagTokens wcag_scheme(std::string_view css, std::string_view scheme) {
+    auto tokens = wcag_block(css, "\n:root {");
+    if (scheme != "slate")
+        for (auto& [k, v] : wcag_block(css, "html[data-theme=\"" + std::string(scheme) + "\"] {"))
+            tokens[k] = std::move(v);
+    return tokens;
+}
+
+WcagRgb wcag_resolve(const WcagTokens& tokens, const std::string& name, int depth = 0) {
+    REQUIRE(depth < 8);
+    const auto it = tokens.find(name);
+    REQUIRE(it != tokens.end());
+    const std::string& v = it->second;
+    if (v.starts_with("var(--")) { // an alias: follow it
+        const auto close = v.find(')');
+        REQUIRE(close != std::string::npos);
+        return wcag_resolve(tokens, v.substr(4, close - 4), depth + 1);
+    }
+    REQUIRE(v.size() == 7); // a literal #rrggbb
+    REQUIRE(v[0] == '#');
+    auto byte = [&](std::size_t i) { return static_cast<double>(std::stoi(v.substr(i, 2), nullptr, 16)); };
+    return {byte(1), byte(3), byte(5)};
+}
+
+double wcag_luminance(const WcagRgb& c) {
+    auto lin = [](double v) {
+        v /= 255.0;
+        return v <= 0.03928 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+}
+
+double wcag_contrast(const WcagRgb& a, const WcagRgb& b) {
+    const double la = wcag_luminance(a), lb = wcag_luminance(b);
+    return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+}
+
+} // namespace
+
+TEST_CASE("static_js_bundle: the contrast calculator matches the WCAG reference values",
+          "[static-js][yuzu-css][theme][contrast]") {
+    CHECK(std::abs(wcag_contrast({0, 0, 0}, {255, 255, 255}) - 21.0) < 1e-9);
+    CHECK(std::abs(wcag_contrast({255, 255, 255}, {255, 255, 255}) - 1.0) < 1e-9);
+    // #767676 on white is the documented 4.54:1 boundary.
+    CHECK(std::abs(wcag_contrast({0x76, 0x76, 0x76}, {255, 255, 255}) - 4.54) < 0.01);
+}
+
+TEST_CASE("static_js_bundle: every colour scheme keeps text; action and heading colours legible",
+          "[static-js][yuzu-css][theme][contrast]") {
+    const std::string_view css = yuzu::server::kYuzuCss;
+    for (const std::string_view scheme : {"slate", "navy", "jade", "light", "light-baby", "light-hot"}) {
+        const auto tokens = wcag_scheme(css, scheme);
+        const bool light = scheme.starts_with("light");
+        auto ratio = [&](const char* fg, const char* bg) {
+            return wcag_contrast(wcag_resolve(tokens, fg), wcag_resolve(tokens, bg));
+        };
+        // Body, secondary, tertiary and hint text on every surface they sit on.
+        for (const char* bg : {"--bg", "--surface", "--surface2", "--raise"})
+            for (const char* fg : {"--ink", "--ink2", "--mut", "--faint"}) {
+                INFO(scheme << ": " << fg << " on " << bg);
+                CHECK(ratio(fg, bg) >= 4.5);
+            }
+        // Link text on the canvas, and the label on a solid action button.
+        INFO(scheme << ": --primary on --bg");
+        CHECK(ratio("--primary", "--bg") >= 4.5);
+        INFO(scheme << ": --on-primary on --primary");
+        CHECK(ratio("--on-primary", "--primary") >= 4.5);
+        // Chart hues 1-5 colour Home's family headings and tile icons and the Trends line, so
+        // they are text on the light schemes (4.5:1); the unchanged dark ones keep the 3:1
+        // non-text minimum.
+        for (const char* fg : {"--c1", "--c2", "--c3", "--c4", "--c5"})
+            for (const char* bg : {"--bg", "--surface"}) {
+                INFO(scheme << ": " << fg << " on " << bg);
+                CHECK(ratio(fg, bg) >= (light ? 4.5 : 3.0));
+            }
+    }
+}
+
 TEST_CASE("static_js_bundle: kYuzuCss variant hovers set an explicit colour and keep a page recolour",
           "[static-js][yuzu-css]") {
     // The variant hover rules (0,4,0) outrank a page's own one-class recolour
@@ -1140,6 +1392,19 @@ TEST_CASE("static_js_bundle: kYuzuCss variant hovers set an explicit colour and 
     // hover's filter.
     const std::string armed = block(".btn-confirming.btn-confirming:hover:not(:disabled) {");
     CHECK_THAT(armed, ContainsSubstring("filter: none"));
+}
+
+TEST_CASE("static_js_bundle: kYuzuCss has no unscoped .scope rule", "[static-js][yuzu-css]") {
+    // The DEX trends OS cards (dex_routes.cpp) carry a bare `.scope` element and
+    // style it themselves (`.gp-oscard .scope`, guardian_page_ui.cpp). A bare
+    // `.scope` selector in the shared sheet reaches that element on every page
+    // that loads it: the old `@media (max-width: 1440px) { .scope { width: 220px
+    // !important } }` pinned the card line to 220 px below 1440 px. The dashboard
+    // panel is `.scope-panel`; `.scope-*` classes are different tokens and stay.
+    // A selector starts after the sheet start, `{`, `}`, `,` or a comment end; `.scope` followed
+    // by `-` or a word character is another class and does not match.
+    const std::regex bare_scope(R"((^|[{},/])\s*\.scope(?![-\w]))");
+    CHECK_FALSE(std::regex_search(yuzu::server::kYuzuCss, bare_scope));
 }
 
 TEST_CASE("static_js_bundle: kYuzuCss has no embedded NULs", "[static-js][yuzu-css]") {
@@ -1259,11 +1524,11 @@ TEST_CASE("static_js_bundle: kVizHostPageHtml renders IPC graph mount point", "[
     CHECK_THAT(html, ContainsSubstring("id=\"ipc-graph\""));
 }
 
-TEST_CASE("static_js_bundle: kVizHostPageHtml renders TAR tree mount point", "[viz-host][page]") {
+TEST_CASE("static_js_bundle: kVizHostPageHtml renders Echo tree mount point", "[viz-host][page]") {
     std::string html(kVizHostPageHtml);
-    CHECK_THAT(html, ContainsSubstring("id=\"tar-tree\""));
+    CHECK_THAT(html, ContainsSubstring("id=\"echo-tree\""));
     // The pane fills itself over htmx on load; losing either attribute leaves it empty.
-    CHECK_THAT(html, ContainsSubstring("hx-get=\"/fragments/tar/process-tree?device={{AGENT_ID}}\""));
+    CHECK_THAT(html, ContainsSubstring("hx-get=\"/fragments/echo/process-tree?device={{AGENT_ID}}\""));
     CHECK_THAT(html, ContainsSubstring("hx-trigger=\"load\""));
 }
 
@@ -1290,6 +1555,12 @@ namespace yuzu::server {
 extern const std::string kYuzuVizHostJs;
 extern const std::string kCytoscapeJs;
 } // namespace yuzu::server
+
+TEST_CASE("static_js_bundle: kCytoscapeJs has expected pinned size", "[static-js][viz-host]") {
+    // A vendor refresh updates this constant and the hash in static/cytoscape-NOTICE.txt
+    // together.
+    CHECK(yuzu::server::kCytoscapeJs.size() == kExpectedCytoscapeJsBytes);
+}
 
 TEST_CASE("static_js_bundle: kYuzuVizHostJs imports cytoscape", "[static-js][viz-host]") {
     CHECK_THAT(yuzu::server::kYuzuVizHostJs, ContainsSubstring("cytoscape"));
@@ -1431,14 +1702,14 @@ TEST_CASE("static_js_bundle: kYuzuVizHostJs dispatches process-select CustomEven
     // Slice 4 invariant: clicking a process node in the IPC graph dispatches
     // a 'yuzu:select-process' CustomEvent carrying the pid; the page-shell
     // listens for it and scrolls/highlights the matching <details data-pid>
-    // in the TAR tree below. One-way (IPC graph → TAR tree) for v1.
+    // in the Echo tree below. One-way (IPC graph → Echo tree) for v1.
     CHECK_THAT(yuzu::server::kYuzuVizHostJs, ContainsSubstring("yuzu:select-process"));
     CHECK_THAT(yuzu::server::kYuzuVizHostJs, ContainsSubstring("CustomEvent"));
 }
 
 TEST_CASE("static_js_bundle: kVizHostPageHtml listens for process-select CustomEvent",
           "[viz-host][page][sync]") {
-    // The receiver side lives inline in the page-shell HTML so the TAR
+    // The receiver side lives inline in the page-shell HTML so the Echo
     // fragment's <details data-pid> can be reached after HTMX swap.
     std::string html(kVizHostPageHtml);
     CHECK_THAT(html, ContainsSubstring("yuzu:select-process"));
@@ -1447,9 +1718,9 @@ TEST_CASE("static_js_bundle: kVizHostPageHtml listens for process-select CustomE
 
 TEST_CASE("static_js_bundle: kVizHostPageHtml has a resizable splitter persisted in localStorage",
           "[viz-host][page][splitter]") {
-    // The splitter between #ipc-graph and #tar-tree is draggable; the
+    // The splitter between #ipc-graph and #echo-tree is draggable; the
     // ratio persists across reloads via localStorage so an operator's
-    // preferred layout sticks. Default 60/40 (IPC top, TAR bottom) per
+    // preferred layout sticks. Default 60/40 (IPC top, Echo bottom) per
     // the grilling decisions.
     std::string html(kVizHostPageHtml);
     CHECK_THAT(html, ContainsSubstring("yuzuVizHostSplitRatio"));
@@ -1480,4 +1751,25 @@ TEST_CASE("static_js_bundle: kVizHostPageHtml does not reference any CDN",
     CHECK(html.find("cdn.") == std::string::npos);
     CHECK(html.find("unpkg.") == std::string::npos);
     CHECK(html.find("jsdelivr.") == std::string::npos);
+}
+
+// ── Shared dialog module (yuzu-dialog.js) ───────────────────────────────────
+
+namespace yuzu::server {
+extern const std::string kYuzuDialogJs;
+} // namespace yuzu::server
+
+TEST_CASE("static_js_bundle: kYuzuDialogJs exposes YuzuDialog and carries no markup sink",
+          "[static-js][dialog][security]") {
+    const std::string& js = yuzu::server::kYuzuDialogJs;
+    CHECK(js.size() >= 4000);
+    CHECK(js.find('\0') == std::string::npos);
+    CHECK_THAT(js, ContainsSubstring("window.YuzuDialog"));
+    CHECK_THAT(js, ContainsSubstring("showModal"));
+    CHECK_THAT(js, ContainsSubstring("AbortSignal.timeout(prep.timeoutMs)"));
+    CHECK(js.find("innerHTML") == std::string::npos);
+    CHECK(js.find("insertAdjacentHTML") == std::string::npos);
+    CHECK(js.find("eval(") == std::string::npos);
+    CHECK(js.find("new Function") == std::string::npos);
+    CHECK(js.find("document.write") == std::string::npos);
 }

@@ -8,10 +8,15 @@
 //    in every test-database name; the threshold is far beyond a server-
 //    suite job's lifetime, so a live concurrent suite on the shared
 //    instance can never be swept.
+//    Then enable PgDeferredDropper: from here on ~PostgresTestDb hands its
+//    DROP DATABASE to a background thread instead of running it inline.
 //  - testRunEnded: drain the shared-DB + TRUNCATE fixtures' persistent pools,
 //    then drop their per-file clones and this process's template databases
-//    while libpq's TLS stack is still alive. PgTestTemplate::Registry's static
-//    dtor is only a backstop: its __cxa_atexit slot is claimed when the first
+//    while libpq's TLS stack is still alive, and finally drain the deferred
+//    per-test drops (last, so the few shared clones and templates are not
+//    starved of meson's 0.5 s SIGTERM-to-SIGKILL grace on a timeout kill).
+//    PgTestTemplate::Registry's static dtor is only a backstop: its
+//    __cxa_atexit slot is claimed when the first
 //    [pg] fixture runs, so on Catch2-filtered runs OpenSSL's own atexit cleanup
 //    can land AFTER it and the exit-time PQconnectdb fails (see
 //    PgTestTemplate::drop_all_built in test_helpers.hpp). Both the shared pools'
@@ -27,11 +32,13 @@
 #if defined(YUZU_TEST_ENABLE_PG)
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/reporters/catch_reporter_event_listener.hpp>
@@ -42,6 +49,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 
+#include "../scoped_env.hpp"
 #include "../test_helpers.hpp"
 
 namespace {
@@ -52,15 +60,23 @@ public:
 
     void testRunStarting(Catch::TestRunInfo const& /*info*/) override {
         const char* dsn = yuzu::test::pg_admin_dsn_env();
-        if (dsn != nullptr)
+        if (dsn != nullptr) {
             yuzu::test::sweep_stale_test_databases(dsn);
+            // Per-test databases are dropped in the background from here
+            // until testRunEnded drains it (PgDeferredDropper).
+            yuzu::test::PgDeferredDropper::enable();
+        }
     }
 
     void testRunEnded(Catch::TestRunStats const& /*stats*/) override {
         // The shared cleanup primitive drains every persistent pool BEFORE it
-        // drops any clone. All libpq work runs here, while TLS is alive.
+        // drops any clone. All libpq work runs here, while TLS is alive. The
+        // deferred per-test drops go last: they are independent of the shared
+        // clones and templates, and up to 16 of them per process should not
+        // use up a timeout kill's grace before those few are dropped.
         yuzu::test::SharedPgDbRegistry::cleanup_all_shared();
         yuzu::test::PgTestTemplate::drop_all_built();
+        yuzu::test::PgDeferredDropper::drain();
     }
 };
 
@@ -199,6 +215,71 @@ TEST_CASE("test_db_is_stale: name-embedded epoch + staleness window", "[template
         // accumulation, not wrap into a bogus epoch (UB)
         CHECK_FALSE(yuzu::test::test_db_is_stale("yuzu_test_99999999999999999999999_x", now));
     }
+}
+
+TEST_CASE("parse_pg_clone_strategy: A/B knob accepts exactly two strategies", "[template]") {
+    using yuzu::test::parse_pg_clone_strategy;
+    SECTION("unset or empty adds nothing (SQL byte-identical to no knob)") {
+        for (const char* raw : {static_cast<const char*>(nullptr), ""}) {
+            const auto s = parse_pg_clone_strategy(raw);
+            CHECK(s.ok);
+            CHECK(s.clause.empty());
+            CHECK(s.error.empty());
+        }
+    }
+    SECTION("both strategies, any case") {
+        CHECK(parse_pg_clone_strategy("wal_log").clause == " STRATEGY WAL_LOG");
+        CHECK(parse_pg_clone_strategy("WAL_LOG").clause == " STRATEGY WAL_LOG");
+        CHECK(parse_pg_clone_strategy("file_copy").clause == " STRATEGY FILE_COPY");
+        CHECK(parse_pg_clone_strategy("File_Copy").clause == " STRATEGY FILE_COPY");
+    }
+    SECTION("anything else fails loudly, naming the variable and the value") {
+        for (const char* raw : {"filecopy", "wal-log", " wal_log", "file_copy;DROP", "1"}) {
+            const auto s = parse_pg_clone_strategy(raw);
+            CHECK_FALSE(s.ok);
+            CHECK(s.clause.empty());
+            CHECK(s.error.find("YUZU_TEST_PG_CLONE_STRATEGY") != std::string::npos);
+            CHECK(s.error.find(raw) != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("PostgresTestDb: each YUZU_TEST_PG_CLONE_STRATEGY value is accepted by the "
+          "server; an invalid value fails the fixture",
+          "[pg][template]") {
+    if (yuzu::test::pg_admin_dsn_env() == nullptr) {
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+    }
+    // The parser test above proves which clause is chosen; this proves the
+    // server ACCEPTS it on a real template clone (STRATEGY needs PostgreSQL
+    // 15+) and that an invalid value fails the fixture rather than being
+    // ignored.
+    const std::string key = "cs" + probe_salt(); // salted: shared-instance safe
+    yuzu::test::PgTestTemplate tpl{key, &probe_setup};
+
+    SECTION("file_copy: the clone comes up") {
+        yuzu::test::ScopedEnv strategy{"YUZU_TEST_PG_CLONE_STRATEGY", "file_copy"};
+        yuzu::test::PostgresTestDb db{tpl};
+        INFO("clone error: " << db.error());
+        CHECK(db.available());
+        CHECK(db.error().empty());
+    }
+
+    SECTION("wal_log: the clone comes up") {
+        yuzu::test::ScopedEnv strategy{"YUZU_TEST_PG_CLONE_STRATEGY", "wal_log"};
+        yuzu::test::PostgresTestDb db{tpl};
+        INFO("clone error: " << db.error());
+        CHECK(db.available());
+    }
+
+    SECTION("an invalid value fails the fixture, naming the variable") {
+        yuzu::test::ScopedEnv strategy{"YUZU_TEST_PG_CLONE_STRATEGY", "filecopy"};
+        yuzu::test::PostgresTestDb db{tpl};
+        CHECK_FALSE(db.available());
+        CHECK(db.error().find("YUZU_TEST_PG_CLONE_STRATEGY") != std::string::npos);
+    }
+
+    yuzu::test::PgTestTemplate::drop_built(key);
 }
 
 TEST_CASE("PgTestTemplate: build, shared-key replay verification, scoped drop", "[pg][template]") {
@@ -341,6 +422,60 @@ TEST_CASE("SharedPgDbRegistry drains the pool before dropping its shared clone",
     CHECK_FALSE(state->pool.has_value());
     CHECK_FALSE(database_exists(admin, db_name));
     yuzu::test::PgTestTemplate::drop_built(key);
+}
+
+TEST_CASE("PgDeferredDropper: a per-test database is gone once deferred drops are flushed",
+          "[pg][template]") {
+    if (yuzu::test::pg_admin_dsn_env() == nullptr) {
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+    }
+    const std::string admin = yuzu::test::pg_admin_dsn_env();
+    // Holds with deferral on (the listener enabled it at testRunStarting) and
+    // off (YUZU_TEST_PG_DEFERRED_DROP=0: the destructor drops synchronously
+    // and flush() returns at once). A destructor that neither drops nor
+    // hands the drop over leaves the database behind and fails here.
+    const char* knob = std::getenv("YUZU_TEST_PG_DEFERRED_DROP");
+    if (knob == nullptr || std::string_view(knob) != "0") {
+        // The listener's testRunStarting must have enabled deferral: without
+        // this, a lost enable() call would leave every drop synchronous and
+        // this test green while the speed-up silently disappears.
+        CHECK(yuzu::test::PgDeferredDropper::active());
+    }
+    std::string name;
+    {
+        yuzu::test::PostgresTestDb db;
+        INFO("fixture error: " << db.error());
+        REQUIRE(db.available());
+        name = db.db_name();
+        CHECK(database_exists(admin, name));
+    }
+    yuzu::test::PgDeferredDropper::flush();
+    CHECK_FALSE(database_exists(admin, name));
+}
+
+TEST_CASE("PostgresTestDb::drop_now drops synchronously even while drops are deferred",
+          "[pg][template]") {
+    if (yuzu::test::pg_admin_dsn_env() == nullptr) {
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+    }
+    const std::string admin = yuzu::test::pg_admin_dsn_env();
+    yuzu::test::PostgresTestDb db;
+    INFO("fixture error: " << db.error());
+    REQUIRE(db.available());
+    const std::string name = db.db_name();
+    yuzu::server::pg::PgConn victim{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(victim.get()) == CONNECTION_OK);
+
+    db.drop_now();
+
+    // No flush(): the database must be gone, and the open connection on it
+    // terminated, by the time drop_now() returns. This is what the
+    // drop-out-from-under-a-store tests rely on.
+    CHECK_FALSE(database_exists(admin, name));
+    CHECK_FALSE(db.available());
+    CHECK(db.db_name().empty());
+    yuzu::server::pg::PgResult res{PQexec(victim.get(), "SELECT 1")};
+    CHECK_FALSE(res.ok());
 }
 
 TEST_CASE("sweep_stale_test_databases: end-to-end against a live instance", "[pg][template]") {

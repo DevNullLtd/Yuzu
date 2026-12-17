@@ -1,6 +1,6 @@
 # Handover — feat/viz-engine governance + hardening round + PR — 2026-05-14
 
-**Branch:** `feat/viz-engine`, worktree `/Users/nathan/Yuzu-viz`.
+**Branch:** `feat/viz-engine`, worktree `/Users/<user>/Yuzu-viz`.
 **HEAD:** `94a4075`, **pushed**, in sync with `origin/feat/viz-engine`.
 **State:** PR raised, **CI in flight**. Read this first on pickup.
 
@@ -64,7 +64,7 @@ The branch is governance-clean and visually verified:
 
 ## Verification performed (`94a4075`)
 
-- Server build clean (macOS); C++ server/agent/tar Catch2 suites all pass.
+- Server build clean (macOS); C++ server/agent/echo Catch2 suites all pass.
 - Gateway: `rebar3 compile` + `rebar3 dialyzer` clean; eunit 135 pass / 0 fail.
   (Note: a pre-existing `yuzu_gw_circuit_breaker_nf_tests:backoff_capped`
   timeout/`cancelled` is a known flake, unrelated — present in the baseline run

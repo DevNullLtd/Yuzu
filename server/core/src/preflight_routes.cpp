@@ -14,6 +14,7 @@
 /// (created_by) so one operator can't open another's run.
 
 #include "preflight_routes.hpp"
+#include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "app_shell.hpp"
 #include "preflight_eval.hpp"       // collect/applicable/dispatch_params/check_*/config_*/checks_from_json
@@ -89,15 +90,41 @@ std::int64_t now_ms() {
         .count();
 }
 
-preflight::PreflightConfig config_from_req(const httplib::Request& req) {
+/// A whole-number form field. Absent or EMPTY (a cleared `type=number` input) keeps `dflt`;
+/// anything else must be ONE base-10 integer (nullopt otherwise). `preflight::parse_i64` read
+/// "junk" as 0, so a typo in the disk threshold became "no minimum" and passed every device.
+std::optional<std::int64_t> form_int(const httplib::Request& req, const char* key,
+                                     std::int64_t dflt) {
+    if (!req.has_param(key))
+        return dflt;
+    const std::string raw = req.get_param_value(key);
+    if (raw.empty())
+        return dflt;
+    return yuzu::server::parse_query_int<std::int64_t>(raw);
+}
+
+/// nullopt when `min_gib` is present but malformed or negative, or when a version threshold
+/// (`app_min`, `app_max`, `os_min`) is non-empty and not a dotted-numeric version with an optional
+/// pre-release suffix, or `volume` is a UNC/device spelling or holds a control byte (the caller answers 400). An EMPTY version field means "no threshold" (the
+/// form always submits it): a malformed one used to compare as version 0, so a floor of `abc`
+/// passed every device.
+std::optional<preflight::PreflightConfig> config_from_req(const httplib::Request& req) {
     preflight::PreflightConfig c;
     c.app_name = param(req, "app_name");
     c.app_min_version = param(req, "app_min");
     c.app_max_version = param(req, "app_max");
     c.os_min_version = param(req, "os_min");
+    for (const auto* v : {&c.app_min_version, &c.app_max_version, &c.os_min_version})
+        if (!v->empty() && !preflight::is_valid_version_threshold(*v))
+            return std::nullopt;
     c.req_arch = param(req, "arch");
-    c.min_free_gib = preflight::parse_i64(param(req, "min_gib"));
+    const auto min_gib = form_int(req, "min_gib", 0);
+    if (!min_gib || *min_gib < 0)
+        return std::nullopt;
+    c.min_free_gib = *min_gib;
     c.volume = param(req, "volume");
+    if (!preflight::is_valid_volume(c.volume)) // UNC / device spelling: refused (400)
+        return std::nullopt;
     c.reboot_block = param(req, "reboot") != "warn"; // default block
     return c;
 }
@@ -142,19 +169,25 @@ std::string config_summary(const preflight::PreflightConfig& cfg) {
 // Operator-visible devices in `group_id` (empty → all visible), narrowed by OS
 // family (empty/"any" → no OS narrowing). IDOR-safe: always devices_fn(user) ∩
 // group, never a raw fleet read.
-std::vector<DeviceRow> resolve_targets(const PreflightRoutes::DevicesFn& devices_fn,
-                                       const PreflightRoutes::GroupMembersFn& members_fn,
-                                       const std::string& username, const std::string& group_id,
-                                       const std::string& os_filter) {
+// `nullopt` = the group's members could not be read (a degraded store): the caller refuses the
+// run rather than treating the cohort as empty.
+std::optional<std::vector<DeviceRow>>
+resolve_targets(const PreflightRoutes::DevicesFn& devices_fn,
+                const PreflightRoutes::GroupMembersFn& members_fn, const std::string& username,
+                const std::string& group_id, const std::string& os_filter) {
     auto visible = devices_fn ? devices_fn(username) : std::vector<DeviceRow>{};
     std::vector<DeviceRow> scoped;
     if (group_id.empty()) {
         scoped = std::move(visible);
     } else {
         std::unordered_set<std::string> members;
-        if (members_fn)
-            for (const auto& m : members_fn(group_id))
+        if (members_fn) {
+            const auto read = members_fn(group_id);
+            if (!read)
+                return std::nullopt;
+            for (const auto& m : *read)
                 members.insert(m);
+        }
         for (const auto& d : visible)
             if (members.count(d.agent_id))
                 scoped.push_back(d);
@@ -176,9 +209,10 @@ std::string scope_label(const PreflightRoutes::GroupsFn& groups_fn, const std::s
     } else {
         base = group_id;
         if (groups_fn)
-            for (const auto& [id, name] : groups_fn())
-                if (id == group_id)
-                    base = name;
+            if (const auto listed = groups_fn())
+                for (const auto& [id, name] : *listed)
+                    if (id == group_id)
+                        base = name;
     }
     if (!os_filter.empty() && os_filter != "any")
         base += " \xC2\xB7 " + os_filter;
@@ -312,9 +346,15 @@ void PreflightRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
         if (!perm_fn_ || !perm_fn_(req, res, "Infrastructure", "Read"))
             return;
         std::vector<std::pair<std::string, std::string>> groups;
-        if (groups_fn_)
-            groups = groups_fn_();
-        res.set_content(render_auto_config(groups, recent_runs(run_store_, session->username)),
+        bool groups_unreadable = false;
+        if (groups_fn_) {
+            if (auto listed = groups_fn_())
+                groups = std::move(*listed);
+            else
+                groups_unreadable = true;
+        }
+        res.set_content(render_auto_config(groups, recent_runs(run_store_, session->username),
+                                           groups_unreadable),
                         "text/html; charset=utf-8");
     });
 
@@ -409,16 +449,42 @@ void PreflightRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
                             "text/html; charset=utf-8");
             return;
         }
-        const auto cfg = config_from_req(req);
+        // A malformed (or, for the disk threshold, negative) number, or a malformed version
+        // threshold, is a 400 with nothing dispatched: it used to read as 0, i.e. "no minimum
+        // free disk" / the default window / version 0 (every device passes).
+        const auto parsed_cfg = config_from_req(req);
+        const auto parsed_window = form_int(req, "window", 0);
+        if (!parsed_cfg || !parsed_window) {
+            res.status = 400;
+            res.set_header("HX-Trigger",
+                           R"({"showToast":{"message":"Pre-flight thresholds must be whole numbers, and versions dotted numbers such as 4.2.0","level":"error"}})");
+            res.set_content(detail::a4_error(res, "invalid threshold parameter"),
+                            "application/json");
+            return;
+        }
+        const auto& cfg = *parsed_cfg;
         const std::string group_id = param(req, "group");
         const std::string os_filter = param(req, "os_filter");
-        int window_min = static_cast<int>(preflight::parse_i64(param(req, "window")));
-        if (window_min <= 0)
-            window_min = 30;
-        window_min = std::clamp(window_min, kMinWindowMin, kMaxWindowMin);
+        // Narrow only AFTER the 64-bit clamp: a wrapped cast must not pick the window.
+        int window_min = *parsed_window <= 0
+                             ? 30
+                             : static_cast<int>(std::clamp<std::int64_t>(
+                                   *parsed_window, kMinWindowMin, kMaxWindowMin));
 
-        auto targets =
+        auto resolved =
             resolve_targets(devices_fn_, group_members_fn_, session->username, group_id, os_filter);
+        if (!resolved) {
+            // The group's members could not be read: refuse, never run against an empty cohort
+            // (a go/no-go over "no devices" would read as nothing to check). 200 with words, as
+            // the dashboard's htmx config drops a 4xx body.
+            if (audit_fn_)
+                audit_fn_(req, "preflight.run", "members_unreadable", "Scope", group_id, "");
+            res.set_content(render_auto_note("That group's members could not be read just now. "
+                                             "Nothing was run. Try again."),
+                            "text/html; charset=utf-8");
+            return;
+        }
+        auto targets = std::move(*resolved);
         if (targets.empty()) {
             // Audit the no-op attempt too (matches the dex no_agents pattern), so
             // an empty-scope run isn't an unrecorded gap (#governance consistency).
@@ -526,7 +592,7 @@ void PreflightRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
     // /fragments/auto's saved-runs-rail HALF only. The config-options half
     // (`groups_fn_`, the management-group catalogue for the scope dropdown)
     // is DELIBERATELY NOT duplicated here: `groups_fn_` is wired from
-    // server.cpp to `mgmt_group_store_->list_groups()` — byte-identical to
+    // server.cpp to `mgmt_group_store_->list_groups_checked()` — the same list as
     // what `GET /api/v1/management-groups` (ManagementGroup:Read) and the
     // `list_management_groups` MCP tool already serve. Folding it into this
     // response would (a) violate the shared-builder Rule 1 by giving the same
@@ -586,7 +652,7 @@ void PreflightRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
         int64_t limit = 12;
         if (req.has_param("limit")) {
             try {
-                limit = std::clamp<int64_t>(std::stoll(req.get_param_value("limit")), 1, 100);
+                limit = std::clamp<int64_t>(yuzu::server::strict_stoll(req.get_param_value("limit")), 1, 100);
             } catch (...) {
                 res.status = 400;
                 res.set_content(detail::a4_error(res, "invalid limit"), "application/json");

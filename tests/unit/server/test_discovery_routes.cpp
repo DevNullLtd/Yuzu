@@ -28,6 +28,7 @@
 #include "instruction_param_schema.hpp"
 #include "instruction_store.hpp"
 #include "mcp_input_schema.hpp"
+#include "openapi_spec_access.hpp"
 #include "pg/pg_pool.hpp"
 #include "rbac_store.hpp"
 #include "scope_engine.hpp"
@@ -47,8 +48,11 @@
 #include "agent.pb.h"
 
 #include <algorithm>
+#include <cctype>
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -105,6 +109,9 @@ struct DiscoverHarness {
     // null store/registry pointer, exercising the 503 degrade branch.
     explicit DiscoverHarness(bool wire_rbac = true, bool wire_instr = true,
                              bool wire_registry = true, bool grant_instr_read = false) {
+        // WP06 F31: the served catalogue is filtered by the capability catalogue in production;
+        // these route tests register arbitrary plugin names, so the filter admits everything.
+        registry.set_catalogue_filter([](std::string_view, std::string_view) { return true; });
         // Manual equivalent of YUZU_REQUIRE_PG_DB_TPL (test_helpers.hpp) — the
         // macro declares a local, non-movable PostgresTestDb, so it can't be
         // used directly to populate a data member; emplace() constructs
@@ -1031,6 +1038,87 @@ TEST_CASE("discover.routes: subsets the OpenAPI document, honesty fields present
     CHECK(h.last_securable_type == "Infrastructure");
 }
 
+TEST_CASE("discover.routes: the three approval reads describe the read tier, owner admission and "
+          "the 503 behaviour, not the old bare Approval:Read gate (#4654 C3)",
+          "[discovery][routes][approvals][read_tier]") {
+    const auto doc =
+        nlohmann::json::parse(yuzu::server::build_routes_catalog(yuzu::server::openapi_spec_json()).json);
+    std::map<std::string, std::string> desc;
+    for (const auto& r : doc.at("routes")) {
+        if (r.at("method") == "GET")
+            desc[r.at("path").get<std::string>()] = r.at("description").get<std::string>();
+    }
+    for (const char* path : {"/api/v1/approvals/{id}", "/api/v1/approvals",
+                             "/api/v1/approvals/pending/count"}) {
+        INFO(path);
+        REQUIRE(desc.contains(path));
+        const auto& d = desc[path];
+        CHECK(d.find("owner admission") != std::string::npos);
+        CHECK(d.find("503") != std::string::npos);
+        // The pre-tier wording: every Approval:Read holder reads everything, the bare gate.
+        CHECK(d.find("Requires Approval:Read, as") == std::string::npos);
+        CHECK(d.find("under the same Approval:Read permission") == std::string::npos);
+    }
+    CHECK(desc["/api/v1/approvals"].find("reduced") != std::string::npos);
+    CHECK(desc["/api/v1/approvals/{id}"].find("reduced row") != std::string::npos);
+    CHECK(desc["/api/v1/approvals/{id}"].find("never a false 404") != std::string::npos);
+    CHECK(desc["/api/v1/approvals/pending/count"].find("their own pending count") !=
+          std::string::npos);
+}
+
+TEST_CASE("discover.routes: an operation marked unavailable carries the marker into the catalog",
+          "[discovery][routes][unavailable]") {
+    const std::string spec = R"({"paths":{"/served":{"get":{"summary":"s","tags":["T"],
+        "description":"d"}},"/shelved":{"post":{"summary":"p","tags":["U"],"description":"e",
+        "x-yuzu-unavailable":"Not served by this build."},"get":{"summary":"g","tags":["U"],
+        "description":"f","x-yuzu-unavailable":42}}}})";
+    const auto doc = nlohmann::json::parse(yuzu::server::build_routes_catalog(spec).json);
+    REQUIRE(doc.at("count") == 3);
+    std::map<std::string, nlohmann::json> by_key;
+    for (const auto& r : doc.at("routes"))
+        by_key[r.at("method").get<std::string>() + " " + r.at("path").get<std::string>()] = r;
+
+    REQUIRE(by_key.contains("GET /api/v1/served"));
+    CHECK_FALSE(by_key["GET /api/v1/served"].contains("unavailable"));
+
+    REQUIRE(by_key.contains("POST /api/v1/shelved"));
+    REQUIRE(by_key["POST /api/v1/shelved"].contains("unavailable"));
+    CHECK(by_key["POST /api/v1/shelved"]["unavailable"] == "Not served by this build.");
+
+    // A marker that is not a string is not carried, so the field's type never varies.
+    REQUIRE(by_key.contains("GET /api/v1/shelved"));
+    CHECK_FALSE(by_key["GET /api/v1/shelved"].contains("unavailable"));
+}
+
+TEST_CASE("discover.routes: the real catalog marks the same operations as the document",
+          "[discovery][routes][unavailable]") {
+    const auto spec = nlohmann::json::parse(yuzu::server::openapi_spec_json());
+    std::set<std::string> in_document;
+    for (const auto& [path, item] : spec.at("paths").items()) {
+        for (const auto& [method, op] : item.items()) {
+            if (op.is_object() && op.contains("x-yuzu-unavailable"))
+                in_document.insert("/api/v1" + path + " " + method);
+        }
+    }
+    // The set itself is pinned in test_openapi_spec_completeness.cpp (kExpected); this case only
+    // ties the catalogue to whatever the document marks.
+    REQUIRE_FALSE(in_document.empty());
+
+    const auto doc = nlohmann::json::parse(
+        yuzu::server::build_routes_catalog(yuzu::server::openapi_spec_json()).json);
+    std::set<std::string> in_catalog;
+    for (const auto& r : doc.at("routes")) {
+        if (!r.contains("unavailable"))
+            continue;
+        CHECK(r["unavailable"].is_string());
+        auto method = r.at("method").get<std::string>();
+        std::transform(method.begin(), method.end(), method.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        in_catalog.insert(r.at("path").get<std::string>() + " " + method);
+    }
+    CHECK(in_catalog == in_document);
+}
+
 // ── /discover/scope-kinds ────────────────────────────────────────────────────
 
 TEST_CASE("discover.scope-kinds: static catalog shape", "[discovery][scope_kinds][pg]") {
@@ -1088,6 +1176,7 @@ TEST_CASE("CROSS-CHECK: scope_kind_catalog entries are honored by evaluate_scope
     EventBus bus;
     yuzu::MetricsRegistry metrics;
     AgentRegistry registry(bus, metrics);
+    registry.set_catalogue_filter([](std::string_view, std::string_view) { return true; });
     auto info = make_agent_info("agent-1", "windows", "WIN-TESTBOX");
     (*info.mutable_scopable_tags())["department"] = "finance";
     (void)registry.register_agent(info);

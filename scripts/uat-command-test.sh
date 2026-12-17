@@ -79,6 +79,7 @@ dispatch_and_poll() {
     local resp
     resp=$(curl -s -m 10 -b "$COOKIES" \
         -X POST "$BASE_URL/api/command" \
+        -H "Origin: $BASE_URL" \
         -H "Content-Type: application/json" \
         -d "$body" 2>/dev/null)
 
@@ -305,7 +306,7 @@ dispatch_and_poll firewall state
 dispatch_and_poll firewall rules
 dispatch_and_poll bitlocker state
 dispatch_and_poll certificates list
-dispatch_and_poll quarantine status
+dispatch_and_poll firewall quarantine_status
 echo ""
 
 # ── Group 10: Windows Updates ───────────────────────────────────────────
@@ -397,11 +398,11 @@ echo -e "${BOLD}[Content Distribution]${NC}"
 dispatch_and_poll content_dist list_staged
 echo ""
 
-# ── Group 20: TAR (read-only) ───────────────────────────────────────────
-echo -e "${BOLD}[TAR (Telemetry & Response)]${NC}"
-dispatch_and_poll tar status
-dispatch_and_poll tar query '{"limit":"5"}'
-dispatch_and_poll tar export '{"type":"all","limit":"5"}'
+# ── Group 20: Echo (read-only) ───────────────────────────────────────────
+echo -e "${BOLD}[Echo (Telemetry & Response)]${NC}"
+dispatch_and_poll echo status
+dispatch_and_poll echo query '{"limit":"5"}'
+dispatch_and_poll echo export '{"type":"all","limit":"5"}'
 echo ""
 
 # ── Group 21: Vulnerability Scanning ────────────────────────────────────
@@ -443,6 +444,8 @@ dispatch_and_poll asset_tags get
 dispatch_and_poll asset_tags changes
 echo ""
 
+# The loopback targets below (and `wol check` further down) need the UAT agent started with
+# --allow-loopback-destinations (scripts/start-UAT.sh, scripts/win-start-UAT.sh pass it; #8277).
 # ── Group 27: Network Actions ─────────────────────────────────────────
 echo -e "${BOLD}[Network Actions]${NC}"
 dispatch_and_poll network_actions ping '{"host":"127.0.0.1"}'
@@ -467,11 +470,11 @@ dispatch_and_poll tags count
 dispatch_and_poll tags delete '{"key":"uat_env"}'
 echo ""
 
-# ── Group 30: TAR Extended (Telemetry & Response) ─────────────────────
-echo -e "${BOLD}[TAR Extended]${NC}"
-dispatch_and_poll tar status
-dispatch_and_poll tar sql '{"query":"SELECT count(*) as cnt FROM events LIMIT 1"}'
-dispatch_and_poll tar configure '{"interval":"60"}'
+# ── Group 30: Echo Extended (Telemetry & Response) ─────────────────────
+echo -e "${BOLD}[Echo Extended]${NC}"
+dispatch_and_poll echo status
+dispatch_and_poll echo sql '{"query":"SELECT count(*) as cnt FROM events LIMIT 1"}'
+dispatch_and_poll echo configure '{"interval":"60"}'
 echo ""
 
 # ── Group 31: Vulnerability Scanning Extended ─────────────────────────

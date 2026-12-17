@@ -1,7 +1,7 @@
 // Fleet Visualization page (PR 5 of feat/viz-engine ladder).
 //
 // Compiled in its own TU to keep the long raw string literal away from
-// server.cpp brace matching, mirroring tar_page_ui.cpp.
+// server.cpp brace matching, mirroring echo_page_ui.cpp.
 //
 // The page hosts a persistent <div id="viz-root"> + <canvas id="viz-canvas">
 // + <div id="viz-overlay-panel"> structure. The renderer JS (yuzu-viz.js,
@@ -96,6 +96,7 @@ const char* const kVizFleetPageTemplate = R"HTM(<!DOCTYPE html>
       margin-right: 6px;
       border-radius: 2px;
       vertical-align: -1px;
+      forced-color-adjust: none; /* the swatch is the legend: keep it in forced-colors */
     }
     /* The stage paints the canvas backdrop (the WebGL scene is transparent),
        so it follows the theme without a JS read. */

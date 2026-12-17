@@ -19,7 +19,7 @@
 %% cert-mint helpers shared with yuzu_gw_authz_rpc_tests and the
 %% connection-binding transport tests
 -export([setup_certs/0, setup_certs/1, cleanup_certs/1, der/2,
-         certs_unavailable/2]).
+         certs_unavailable/2, openssl/1]).
 
 %%%-------------------------------------------------------------------
 %%% Fixture
@@ -27,7 +27,7 @@
 
 authz_test_() ->
     {setup,
-     fun setup_certs/0,
+     fun setup_published/0,
      fun cleanup_certs/1,
      fun(Certs) ->
         case Certs of
@@ -65,6 +65,55 @@ authz_test_() ->
         end
      end}.
 
+certificate_paths_test_() ->
+    case os:find_executable("openssl") of
+        false -> certs_unavailable("certificate path fixture", openssl_missing);
+        _ -> certificate_paths_case()
+    end.
+
+certificate_paths_case() ->
+    {timeout, 30, fun() ->
+        Salt = binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8))),
+        Base = filename:join(temp_base(),
+                             "yuzu_test_cert_paths_" ++ Salt ++ " with ' quote"),
+        try
+            Certs = setup_certs(Base),
+            try
+                ?assertMatch(#{srv_pem := _}, Certs),
+                ?assert(byte_size(der(Certs, srv_pem)) > 0),
+                spki_matches_openssl(Certs)
+            after cleanup_certs(Certs)
+            end,
+            ?assertNot(filelib:is_dir(maps:get(dir, Certs)))
+        after
+            _ = file:del_dir_r(Base)
+        end
+    end}.
+
+openssl_exit_status_test_() ->
+    case os:find_executable("openssl") of
+        false -> certs_unavailable("OpenSSL exit status fixture", openssl_missing);
+        _ -> fun() ->
+            Args = ["req", "-yuzu-test-invalid-option"],
+            {error, {openssl_failed, Status, Args, Output}} = openssl(Args),
+            ?assert(Status =/= 0),
+            ?assert(byte_size(Output) > 0)
+        end
+    end.
+
+missing_openssl_cleans_fixture_test() ->
+    SavedPath = os:getenv("PATH"),
+    Salt = binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8))),
+    Base = filename:join(temp_base(), "yuzu_test_missing_openssl_" ++ Salt),
+    try
+        true = os:putenv("PATH", ""),
+        ?assertEqual({error, openssl_missing}, setup_certs(Base)),
+        ?assertEqual({ok, []}, file:list_dir(Base))
+    after
+        case SavedPath of false -> os:unsetenv("PATH"); _ -> os:putenv("PATH", SavedPath) end,
+        _ = file:del_dir_r(Base)
+    end.
+
 %%%-------------------------------------------------------------------
 %%% Cases
 %%%-------------------------------------------------------------------
@@ -86,11 +135,14 @@ accept_hex_pin(Certs) ->
 
 %% Empirically validates the plain-decode → der_encode SPKI round trip
 %% against openssl's own extraction of the same certificate's public key.
-spki_matches_openssl(#{srv_pem := SrvPem} = Certs) ->
+spki_matches_openssl(#{srv_pem := SrvPem, dir := Dir} = Certs) ->
     {ok, Spki} = yuzu_gw_authz:spki_sha256(der(Certs, srv_pem)),
-    Out = os:cmd("openssl x509 -in '" ++ SrvPem ++ "' -pubkey -noout"
-                 " | openssl pkey -pubin -outform DER"
-                 " | openssl dgst -sha256 -hex"),
+    Pub = filename:join(Dir, "spki-public.pem"),
+    SpkiFile = filename:join(Dir, "spki-public.der"),
+    {ok, _} = openssl(["x509", "-in", SrvPem, "-pubkey", "-noout", "-out", Pub]),
+    {ok, _} = openssl(["pkey", "-pubin", "-in", Pub, "-outform", "DER", "-out", SpkiFile]),
+    {ok, Output} = openssl(["dgst", "-sha256", "-hex", SpkiFile]),
+    Out = binary_to_list(Output),
     %% output shape: "SHA2-256(stdin)= <hex>\n" (tool-version dependent
     %% prefix) — take the last whitespace-separated token.
     OpensslHex = lists:last(string:lexemes(string:trim(Out), " =\n")),
@@ -159,15 +211,21 @@ rotation_overlap(#{srv_pem := SrvPem} = Certs) ->
 
 file_pin_rotation(#{dir := Dir, srv_pem := SrvPem, gw_pem := GwPem} = Certs) ->
     %% Pin path starts as a copy of srv; after the file is replaced (new
-    %% mtime), the pin must follow the NEW cert without a process restart.
+    %% mtime), the pin must follow the NEW cert without a process restart --
+    %% from the watcher's next refresh (yuzu_gw_mgmt_pins), which is what makes
+    %% it visible to the check: until then the OLD key is still the pin.
     Rotating = filename:join(Dir, "rotating.pem"),
     {ok, _} = file:copy(SrvPem, Rotating),
     ok = file:change_time(Rotating, {{2020, 1, 1}, {0, 0, 0}}),
     Pins = [{cert_file, Rotating}],
+    ok = yuzu_gw_mgmt_pins:refresh(Pins),
     ?assertEqual({true, <<"yuzu-server">>},
                  yuzu_gw_authz:check_peer(der(Certs, srv_pem), Pins)),
     {ok, _} = file:copy(GwPem, Rotating),
     ok = file:change_time(Rotating, {{2021, 1, 1}, {0, 0, 0}}),
+    %% not yet refreshed: the new leaf is refused (fail closed)
+    ?assertEqual(false, yuzu_gw_authz:check_peer(der(Certs, gw_pem), Pins)),
+    ok = yuzu_gw_mgmt_pins:refresh(Pins),
     ?assertEqual({true, <<"yuzu-server">>},
                  yuzu_gw_authz:check_peer(der(Certs, gw_pem), Pins)),
     ?assertEqual(false,
@@ -194,7 +252,26 @@ app_env_entry_point(#{srv_pem := SrvPem} = Certs) ->
 %%%-------------------------------------------------------------------
 
 setup_certs() ->
-    setup_certs("/tmp").
+    setup_certs(temp_base()).
+
+temp_base() ->
+    case [V || Name <- ["TMPDIR", "TEMP", "TMP"],
+               V <- [os:getenv(Name)], V =/= false, V =/= ""] of
+        [Base | _] -> Base;
+        [] -> filename:basedir(user_cache, "yuzu_test")
+    end.
+
+%% setup_certs/0, then publish the srv leaf's file pin the way the running
+%% gateway's watcher (yuzu_gw_mgmt_pins) would, so the cases that pin
+%% `{cert_file, SrvPem}' find it: the check itself never reads the file.
+setup_published() ->
+    case setup_certs() of
+        #{srv_pem := SrvPem} = Certs ->
+            ok = yuzu_gw_mgmt_pins:refresh([{cert_file, SrvPem}]),
+            Certs;
+        Error ->
+            Error
+    end.
 
 %% BaseDir is where the per-run 0700 directory is created, so a caller can
 %% keep the files off a shared /tmp (for example under $TMPDIR).
@@ -203,9 +280,16 @@ setup_certs() ->
 %% `{error, _}' has nothing to clean up (cleanup_certs/1 on an error is a no-op).
 setup_certs(BaseDir) ->
     Rand = binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12))),
-    Dir = filename:join([BaseDir, "yuzu_gw_authz_" ++ Rand]),
+    Dir = filename:join([filename:absname(BaseDir), "yuzu_test_authz_" ++ Rand]),
     ok = filelib:ensure_dir(filename:join(Dir, "x")),
     _ = file:change_mode(Dir, 8#700),
+    try create_certs(Dir)
+    catch Class:Reason:Stack ->
+        cleanup_certs(#{dir => Dir}),
+        erlang:raise(Class, Reason, Stack)
+    end.
+
+create_certs(Dir) ->
     CaK = filename:join(Dir, "ca.key"),
     Ca  = filename:join(Dir, "ca.pem"),
     SrvExt = ext_file(Dir, "srv.ext",
@@ -217,23 +301,22 @@ setup_certs(BaseDir) ->
           "extendedKeyUsage=clientAuth\n"
           "basicConstraints=CA:FALSE\n">>),
     Cmds =
-        [["openssl ecparam -name secp384r1 -genkey -noout -out ", q(CaK)],
-         ["openssl req -x509 -new -key ", q(CaK), " -sha384 -days 1 ",
-          "-subj /CN=Yuzu-Test-CA ",
-          "-addext basicConstraints=critical,CA:TRUE ",
-          "-addext keyUsage=critical,keyCertSign,cRLSign ",
-          "-out ", q(Ca)]]
-        ++ leaf_cmds(Dir, "srv", "'/O=Yuzu/CN=Yuzu Default server'", SrvExt, Ca, CaK)
-        ++ leaf_cmds(Dir, "gw", "'/O=Yuzu/CN=Yuzu Default gateway'", SrvExt, Ca, CaK)
-        ++ leaf_cmds(Dir, "agent", "'/O=Yuzu/CN=agent-123'", AgentExt, Ca, CaK)
-        ++ leaf_cmds(Dir, "collide", "'/O=Yuzu/CN=Yuzu Default server'", AgentExt, Ca, CaK)
+        [["ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", CaK],
+         ["req", "-x509", "-new", "-key", CaK, "-sha384", "-days", "1",
+          "-subj", "/CN=Yuzu-Test-CA",
+          "-addext", "basicConstraints=critical,CA:TRUE",
+          "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", Ca]]
+        ++ leaf_cmds(Dir, "srv", "/O=Yuzu/CN=Yuzu Default server", SrvExt, Ca, CaK)
+        ++ leaf_cmds(Dir, "gw", "/O=Yuzu/CN=Yuzu Default gateway", SrvExt, Ca, CaK)
+        ++ leaf_cmds(Dir, "agent", "/O=Yuzu/CN=agent-123", AgentExt, Ca, CaK)
+        ++ leaf_cmds(Dir, "collide", "/O=Yuzu/CN=Yuzu Default server", AgentExt, Ca, CaK)
         %% self-signed: not CA-issued at all (`req -x509` takes -addext, not -extfile)
-        ++ [["openssl ecparam -name prime256v1 -genkey -noout -out ",
-             q(filename:join(Dir, "selfs.key"))],
-            ["openssl req -x509 -new -key ", q(filename:join(Dir, "selfs.key")),
-             " -sha256 -days 1 -subj '/O=Yuzu/CN=Yuzu Default server' ",
-             "-addext extendedKeyUsage=serverAuth -addext basicConstraints=CA:FALSE ",
-             "-out ", q(filename:join(Dir, "selfs.pem"))]],
+        ++ [["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out",
+             filename:join(Dir, "selfs.key")],
+            ["req", "-x509", "-new", "-key", filename:join(Dir, "selfs.key"),
+             "-sha256", "-days", "1", "-subj", "/O=Yuzu/CN=Yuzu Default server",
+             "-addext", "extendedKeyUsage=serverAuth", "-addext", "basicConstraints=CA:FALSE",
+             "-out", filename:join(Dir, "selfs.pem")]],
     Out = #{dir => Dir,
             ca => Ca,
             srv_pem => filename:join(Dir, "srv.pem"),
@@ -254,7 +337,7 @@ setup_certs(BaseDir) ->
             E
     end,
     case Result of
-        {error, _} -> _ = os:cmd("rm -rf " ++ q(Dir)), Result;
+        {error, _} -> cleanup_certs(#{dir => Dir}), Result;
         _          -> Result
     end.
 
@@ -283,31 +366,56 @@ leaf_cmds(Dir, Name, Subj, Ext, Ca, CaK) ->
     Key = filename:join(Dir, Name ++ ".key"),
     Csr = filename:join(Dir, Name ++ ".csr"),
     Pem = filename:join(Dir, Name ++ ".pem"),
-    [["openssl ecparam -name prime256v1 -genkey -noout -out ", q(Key)],
-     ["openssl req -new -key ", q(Key), " -subj ", Subj, " -out ", q(Csr)],
-     ["openssl x509 -req -in ", q(Csr), " -CA ", q(Ca), " -CAkey ", q(CaK),
-      " -CAcreateserial -days 1 -sha256 -extfile ", q(Ext), " -out ", q(Pem)]].
+    [["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", Key],
+     ["req", "-new", "-key", Key, "-subj", Subj, "-out", Csr],
+     ["x509", "-req", "-in", Csr, "-CA", Ca, "-CAkey", CaK,
+      "-CAcreateserial", "-days", "1", "-sha256", "-extfile", Ext, "-out", Pem]].
 
 ext_file(Dir, Name, Content) ->
     Path = filename:join(Dir, Name),
     ok = file:write_file(Path, Content),
     Path.
 
-cleanup_certs(#{dir := Dir}) -> os:cmd("rm -rf '" ++ Dir ++ "'"), ok;
+cleanup_certs(#{dir := Dir}) ->
+    case file:del_dir_r(Dir) of
+        ok -> ok;
+        {error, enoent} -> ok;
+        {error, Why} -> error({certificate_cleanup_failed, Dir, Why})
+    end;
 cleanup_certs(_) -> ok.
 
-q(S) -> "'" ++ S ++ "'".
-
 run_all([]) -> ok;
-run_all([Cmd | Rest]) ->
-    Flat = lists:flatten(Cmd) ++ " 2>&1",
-    Out = os:cmd(Flat),
-    %% openssl prints status noise on success; hard failure is detected by
-    %% the artifact-existence check in setup_certs (mirrors yuzu_gw_mtls_tests)
-    %% — here we only bail if openssl is entirely absent.
-    case string:find(Out, "not found") of
-        nomatch -> run_all(Rest);
-        _ -> {error, {openssl_missing, Out}}
+run_all([Args | Rest]) ->
+    case openssl(Args) of
+        {ok, _} -> run_all(Rest);
+        {error, _} = Error -> Error
+    end.
+
+%% Native argv preserves spaces, quotes and /CN subjects on every host. Never
+%% return success based only on output text or on an artifact from an earlier command.
+openssl(Args) ->
+    case os:find_executable("openssl") of
+        false -> {error, openssl_missing};
+        Exe ->
+            try open_port({spawn_executable, Exe},
+                          [binary, use_stdio, stderr_to_stdout, exit_status, hide, {args, Args}]) of
+                Port -> collect_openssl(Port, Args, [])
+            catch error:Why -> {error, {openssl_start_failed, Args, Why}}
+            end
+    end.
+
+%% This synchronous fixture has no independent timeout: closing a port does
+%% not guarantee termination of the OS child. Run it under the gateway runner's
+%% existing process-tree deadline, rather than returning while OpenSSL lives on.
+collect_openssl(Port, Args, Output) ->
+    receive
+        {Port, {data, Data}} -> collect_openssl(Port, Args, [Data | Output]);
+        {Port, {exit_status, Status}} ->
+            Text = iolist_to_binary(lists:reverse(Output)),
+            case Status of
+                0 -> {ok, Text};
+                _ -> {error, {openssl_failed, Status, Args, Text}}
+            end
     end.
 
 %% @private DER of the (first) certificate in the named PEM.
@@ -332,7 +440,7 @@ openssl_available_canary_test() ->
 %% > 255 — a pasted Unicode lookalike) must be SKIPPED like any other
 %% malformed pin, never abort the pin walk and reject every peer.
 badarg_class_pin_is_skipped_test_() ->
-    {setup, fun setup_certs/0, fun cleanup_certs/1,
+    {setup, fun setup_published/0, fun cleanup_certs/1,
      fun(Certs) ->
         case Certs of
             #{srv_pem := SrvPem} ->
@@ -364,7 +472,7 @@ telemetry_counter_test_() ->
         {ok, Started2} = application:ensure_all_started(telemetry),
         catch telemetry:detach(yuzu_gw_prometheus),
         ok = yuzu_gw_telemetry:setup(),
-        Certs = setup_certs(),
+        Certs = setup_published(),
         {Certs, Started ++ Started2}
      end,
      fun({Certs, _}) ->
@@ -402,6 +510,8 @@ telemetry_counter_test_() ->
                                                    [Label]))
                       end, Cases)
                   end},
+                 {"N4: one log line per reason per interval, every rejection counted",
+                  fun() -> rejection_log_is_rate_limited(Certs, SrvPem) end},
                  {"unresolved configured pin bumps pin_unresolved",
                   fun() ->
                       Der = der(Certs, srv_pem),
@@ -417,6 +527,57 @@ telemetry_counter_test_() ->
             _ -> []
         end
      end}.
+
+%% N4: any holder of an install-CA certificate that reaches :50063 can make the
+%% gateway refuse a stream, as often as it likes. The refusal is counted every
+%% time, but logged at most once per reason per interval (the shared
+%% yuzu_gw_safe_call limiter), and the next line says how many were not logged.
+%% The stamp is held quiet around the burst so the interval cannot pass in the
+%% middle of it: the counts are exact.
+rejection_log_is_rate_limited(Certs, SrvPem) ->
+    Der = der(Certs, srv_pem),
+    GwDer = der(Certs, gw_pem),
+    Kind = {mgmt_peer_rejected, no_pins_configured},
+    %% Earlier cases in this module were limited too: one logged rejection of
+    %% each reason takes any count they left, so the burst below starts at 0.
+    _ = yuzu_gw_test_logs:capture(notice, fun() ->
+        ok = yuzu_gw_safe_call:expire_limit(Kind),
+        ok = yuzu_gw_safe_call:expire_limit({mgmt_peer_rejected, pin_mismatch}),
+        false = yuzu_gw_authz:check_peer(Der, []),
+        false = yuzu_gw_authz:check_peer(GwDer, [{cert_file, SrvPem}])
+    end),
+    ok = yuzu_gw_safe_call:expire_limit(Kind),
+    ok = yuzu_gw_safe_call:expire_limit({mgmt_peer_rejected, pin_mismatch}),
+    Before = counter_val(yuzu_gw_mgmt_auth_rejected_total, [<<"no_pins_configured">>]),
+    Lines = fun(Out) -> [L || L <- Out, binary:match(L, <<"peer rejected">>) =/= nomatch] end,
+    First = Lines(yuzu_gw_test_logs:capture(notice, fun() ->
+        ?assertEqual(false, yuzu_gw_authz:check_peer(Der, [])),
+        ok = yuzu_gw_safe_call:hold_limit(Kind),
+        [?assertEqual(false, yuzu_gw_authz:check_peer(Der, [])) || _ <- lists:seq(1, 50)],
+        %% another reason is limited on its own: its first line still logs
+        ?assertEqual(false, yuzu_gw_authz:check_peer(GwDer, [{cert_file, SrvPem}]))
+    end)),
+    ?assertMatch([_, _], First),
+    [NoPins, Mismatch] = First,
+    ?assertNotEqual(nomatch, binary:match(NoPins, <<"no_pins_configured">>)),
+    ?assertEqual(nomatch, binary:match(NoPins, <<"suppressed">>)),
+    ?assertNotEqual(nomatch, binary:match(Mismatch, <<"pin_mismatch">>)),
+    %% the counter saw all 51
+    ?assertEqual(Before + 51,
+                 counter_val(yuzu_gw_mgmt_auth_rejected_total, [<<"no_pins_configured">>])),
+    %% the interval passes: the next line carries the count, and takes it
+    ok = yuzu_gw_safe_call:expire_limit(Kind),
+    Next = Lines(yuzu_gw_test_logs:capture(notice, fun() ->
+        ?assertEqual(false, yuzu_gw_authz:check_peer(Der, []))
+    end)),
+    ?assertMatch([_], Next),
+    ?assertNotEqual(nomatch, binary:match(hd(Next), <<"(50 similar line(s) suppressed">>)),
+    ok = yuzu_gw_safe_call:expire_limit(Kind),
+    Last = Lines(yuzu_gw_test_logs:capture(notice, fun() ->
+        ?assertEqual(false, yuzu_gw_authz:check_peer(Der, []))
+    end)),
+    ?assertMatch([_], Last),
+    ?assertEqual(nomatch, binary:match(hd(Last), <<"suppressed">>)).
 
 counter_val(Name, Labels) ->
     case prometheus_counter:value(Name, Labels) of

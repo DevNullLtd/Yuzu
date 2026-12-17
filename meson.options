@@ -1,7 +1,9 @@
 option('build_agent',    type: 'boolean', value: true,  description: 'Build the agent daemon')
-option('build_server',   type: 'boolean', value: true,  description: 'Build the server daemon')
-option('build_examples', type: 'boolean', value: true,  description: 'Build the demo example plugins (example, chargen, procfetch, netprobe) -- every other plugin builds regardless of this flag')
+option('server',         type: 'feature', value: 'auto', description: 'Build the server daemon. The server runs on Linux only (ADR-0035): auto builds it on a Linux target and skips it on any other; enabled on a non-Linux target is a configure error')
+option('build_server',   type: 'boolean', value: true,  deprecated: true, description: 'DEPRECATED, use -Dserver. Still honoured: false turns the server off. Kept only because build dirs and branches from before ADR-0035 step 3 store or pass it; deleting it later needs those build dirs deleted or renamed, since --wipe replays stored options (ADR-0035 step 4)')
+option('build_examples', type: 'boolean', value: true,  description: 'Build the three demo example plugins (example, chargen, procfetch) and netprobe, which is not a demo: it is a network-measurement capability that the Windows installer installs with its Network component. Every other plugin builds regardless of this flag')
 option('build_tests',    type: 'boolean', value: false, description: 'Build unit and integration tests')
+option('build_contract_tests', type: 'boolean', value: false, description: 'Register required migration pilots (live PostgreSQL and isolated gateway build required)')
 option('build_fuzzers',  type: 'boolean', value: false,
        description: 'Build the libFuzzer harnesses in tests/fuzz/ (requires clang; '
                   + 'links -fsanitize=fuzzer,address,undefined). Mirrored by '
@@ -24,6 +26,14 @@ option('require_gateway', type: 'boolean', value: false,
                   + 'tests were registered (scripts/ci/assert-gateway-tests.py), because a '
                   + 'non-default option stored in a persistent CI build dir breaks '
                   + 'reconfigures from older branches (#4841).')
+option('macos_session_peer_identity', type: 'string', value: '',
+       description: 'macOS only: the helper the agent daemon accepts as its user-session helper. '
+                  + 'A 10-character Apple Team ID (upper-case letters and digits) accepts only the '
+                  + 'Developer ID signed helper of that team (release builds). The word adhoc '
+                  + 'accepts a helper signed with the identifier com.yuzu.session-helper by any '
+                  + 'means (development and CI builds only; a release build never passes it). '
+                  + 'Empty (the default) refuses every helper, so the interaction actions that '
+                  + 'need the user session answer not_reachable.')
 # Sanitizers, LTO: use Meson built-ins instead of custom options:
 #   -Db_lto=true                       Link-time optimisation
 #   -Db_sanitize=address,undefined     AddressSanitizer + UBSan

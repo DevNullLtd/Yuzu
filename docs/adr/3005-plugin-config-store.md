@@ -11,7 +11,8 @@ context-refs: ["#2568", "#2580", "docs/postgres-store-playbook.md"]
 
 # 3005 — Plugin config/secret plane + per-action kill switch
 
-> **Amendment pending: ADR-3006 (plugin management, proposed 2026-10-06).** ADR-3006 sets
+> **Amendment pending delivery: ADR-3006 (plugin management, 2026-10-06; accepted, status
+> reconciled 2026-11-14).** ADR-3006 sets
 > the direction that the kill switch described here becomes one layer of a wider enablement
 > model: enforced on the endpoint as well as at dispatch, targetable beyond operating system,
 > no longer seeded off for any plugin on new installations, and changed under a permission of
@@ -46,9 +47,10 @@ Three tables, one schema:
 
 - **`configs`** — `(plugin, key)` unique, plain `value` TEXT. Freely readable.
 - **`secrets`** — `(plugin, key)` unique, `sealed_value` BYTEA (a `SecretCodec` v1 envelope).
-  **Write-only**: no method on `PluginConfigStore`, anywhere, returns a secret's plaintext.
+  **Write-only on the REST and MCP surface**: no route or tool returns a secret. One store method,
+  `open_secret_for_dispatch`, returns plaintext, to the dispatch chokepoint only (ADR-3011).
   `set_secret`'s own return value (`SecretMeta`) has no `value` field — the write-only contract
-  is structural, not a discipline every call site has to remember.
+  of the REST and MCP plane is structural, not a discipline every call site has to remember.
 - **`kill_switches`** — one row per `<plugin>` (whole-plugin) or `<plugin>.<action>` switch that
   an operator has EXPLICITLY flipped at least once, keyed by a canonical `scope_key` TEXT column.
   Absence of a row means "enabled" (not killed) — the table only grows when something is thrown.
@@ -145,7 +147,7 @@ rule push (`/api/v1/guaranteed-state/push`, Baseline deploy, and the reconcile r
 caller saw a normal `202 {"queued":true,"agents":0}` response and audit row — `agents=0` was technically
 present, but indistinguishable from any other ordinary zero-match case (no agents in scope, none online),
 so nothing identified a kill switch as the cause.
-`tar.fleet_snapshot` and `asset_tags.sync`, the other two `system_reserved` capabilities, were
+`echo.fleet_snapshot` and `asset_tags.sync`, the other two `system_reserved` capabilities, were
 unaffected (neither plugin name starts with `_`).
 
 The fix restores `action_allowed`'s documented default: with no kill-switch row for
@@ -170,6 +172,18 @@ delivery is disabling or removing the rules (state-only: the agent disarms them 
 reconcile). Refusing a kill-switch write for a protective pair is deferred until ADR-3006 D3's
 enablement catalogue replaces the kill-switch write surface; until then a stored row is
 informational only.
+
+### Update (2026-11-13) — the firewall plugin's four containment actions are protective
+
+`firewall.quarantine`, `firewall.release`, `firewall.quarantine_status` and
+`firewall.quarantine_allow` join the protective set on the owner's decision of 2026-11-12, as a CLOSED
+four-action predicate (`is_firewall_control_plugin`) behind the single `is_protective_action`:
+`firewall.release` is the way out of a firewall containment, so no enablement gate may refuse it.
+The other firewall actions (`state`, `rules`) stay ordinary, so a plugin-level `firewall` kill-switch
+row is labelled `protective_exempt=partial` (not `true`, which means a complete exemption) because it still gates them. Authorization is unchanged (the
+catalogue rows keep their permission and approval gates). The containment-gate exemption
+is the same predicate (`is_firewall_control_plugin`), so a firewall containment is reachable for
+release even while the quarantine store cannot be read.
 
 ### Update (2026-10-03, #5294) — per-OS kill-switch rows
 
@@ -230,6 +244,147 @@ is already on.
   plugin kill switch rows (#5294)").
 - **Scope.** This is the mechanism only; no plugin is wired to a per-OS seed here.
 
+### Update (2026-10-17, ADR-3006) — enablement tables (schema v3)
+
+Schema v3 adds the durable half of the enablement model to the same schema. It is purely
+additive (v1 and v2 are untouched) and the rows are read and written by `EnablementStore`
+(`enablement_store.hpp`), a sibling accessor; `PluginConfigStore` owns the migration only. The
+tables ride the existing dump; the continuity anchor file (below) is the one extra artefact to
+keep with a backup. The store has no operator surface yet: rules are authored by a later release
+(ADR-3006 D10/D14).
+
+- **Three tables.** `enablement_rules` (persisted rules), `enablement_endpoints` (one row per
+  registered endpoint: identity, the registration-order guard, `input_gen`, `resolved_version`,
+  desired and reported `(epoch, counter, hash)`) and `enablement_meta`. `enablement_meta` is ONE
+  typed row (`id = 1`) holding `store_id`, `epoch`, `counter`, `rules_version`, `overlay_hash`,
+  `job_cursor`, `issuer_epoch` (the highest leader epoch that has issued a batch) and the
+  regression declaration. One row, so every writer that must serialise (counter reservation, the
+  freeze, the `rules_version` bump, the rule-count cap) locks the same row. `enablement_endpoints`
+  is created with `fillfactor = 80`: measured at 2M rows, the hourly report write stays HOT
+  instead of landing 30-40% HOT, and the choice is free because v3 is new; making it later would need a table rewrite.
+- **Posture.** Authoritative (ADR-0012 s1); every read is a typed `std::expected`, and every
+  acquire is bounded (`try_acquire_for` / `with_txn_for`, plus `SET LOCAL statement_timeout` on the
+  batch write: about 20 s worst case per batch, never unbounded).
+- **Caps at the boundary.** Rules (1000 active, 64 units per rule, id as `is_valid_identifier`,
+  selector 4096 bytes and `audit_ref` 128 bytes, neither with a control byte), the registration
+  identity (hostname 256 bytes, OS and arch 32, agent version 64, no control byte), the agent id
+  (256 bytes, no control byte), report fields (non-negative epoch and counter, hash empty or 64
+  lowercase hex), a batch (at most 2000 rows, because it holds the meta-row lock for its whole
+  transaction) and the anchor file (512 bytes).
+- **Provenance spellings are frozen** by the first persisted row: `operator`, `carried_over`,
+  `system` (a `CHECK` constraint and `to_wire` / `parse_provenance`).
+- **Write on change.** An identical report inside an hour writes nothing; a re-resolution that
+  reaches the stored hash re-stamps the row without touching `desired_*`; a re-registration of an
+  unchanged identity moves only the registration-order columns.
+- **Registration-order guard.** The identity is written by `upsert_on_registration`, which carries
+  `(boot_id, seq)`. The registration observer that wires it in (a later change; `AgentRegistry`
+  assigns no such field today) must assign `seq` under the registry's mutex in the critical
+  section that installs the session, so that within a process it IS install order. The upsert is
+  conditioned on it, so an older registration that completes late matches zero rows and cannot
+  overwrite a newer registration's identity or `input_gen`. A different `boot_id` always wins: across processes the
+  write is last-writer, the per-replica registry's status quo (a cross-replica order needs a
+  shared presence seam, not this store).
+- **`input_gen` invalidation.** A registration that CHANGES the identity (hostname, OS, arch or
+  agent version) bumps `input_gen` and clears `resolved_version`, so the row is re-resolved, never
+  erased; an identical re-registration (a reconnect) changes neither, so a reconnect storm does
+  not re-stale the fleet. Whether unchanged rows are restamped at all after a `rules_version`
+  bump is the resolver-job change's decision (a restamp rewrites every row once, and
+  `resolved_version` is indexed, so at fleet scale it is a large write). A mixed-version window
+  (a rolling upgrade or a rollback) flips the overlay hash at each old-version replica's restart
+  and re-stales the fleet each time; that is bounded by the rollout and accepted, because a
+  release ordinal would make a rollback's hash lose and leave the overlay recorded wrongly.
+- **`record_report` is one conditional `UPDATE`.** The `CASE` that clears `pending_since` and the
+  `WHERE` that suppresses a duplicate are evaluated against the row's current version under its
+  row lock, so a report equal to the PREVIOUS desired state never clears `pending_since` for a
+  state issued in between. An exact acknowledgement clears `pending_since`; a report BEHIND the
+  row's issued `(epoch, counter)` reopens it (keeping the original age while still pending), so
+  pending-with-age holds whenever the endpoint is behind. A report above the store's highest
+  `(epoch, counter)` is flagged (`report_ahead`) and counted, never declared here.
+- **The epoch fence at the batch write.** `(epoch, counter)` is issued only inside
+  `set_desired_batch`, by the leader. Its first data statement is one `UPDATE` of the meta row
+  that reserves the counter range, requires `regressed_at IS NULL` and embeds
+  `LeaderElector::epoch_fence_sql`, in a READ COMMITTED transaction (ADR-2002 s3 and s6, the
+  command outbox's idiom). A paused ex-leader's batch matches zero rows and is rejected; a
+  declaration committed before the statement is seen, and one committing concurrently blocks on
+  the row lock and is re-checked. The fence's `leader_state` subquery is read under the statement
+  snapshot and is not re-run when the `UPDATE` waited on the row lock (verified on PostgreSQL 18),
+  so the meta row's own columns carry the second check, which IS re-evaluated after the wait:
+  `issuer_epoch` (the statement requires `issuer_epoch <= $epoch` and sets it) rejects a leader a
+  successor has already superseded, and `rules_version = $planned` rejects a batch planned before
+  a rule or overlay write moved it. Zero rows is `Regressed`, `Fenced` (leadership lost) or `StalePlan` (the rules moved while the
+  epoch still stands), and the job re-plans. A
+  stamp of an unchanged row holds only while the row still carries the `desired_hash` the planner
+  observed, so a row rewritten in between is re-resolved, never marked current. The residual is a
+  handover committing between the statement's snapshot and its row-lock acquisition with no other
+  holder of the lock, the same narrow effectively-once window the command outbox accepts.
+  (`FOR KEY SHARE` on the `leader_state` row would not close it: the elector's epoch update is a
+  non-key update, which `FOR KEY SHARE` does not block; `FOR SHARE` would.)
+- **The continuity anchor.** `<data_dir>/enablement-anchor` (three lines: store id, epoch, counter)
+  is this host's witness of the highest `(epoch, counter)` it has seen. A PRESENT anchor that names
+  another store (with a counter above 0 on either side), is ahead of the store, or holds bytes
+  that are not an anchor declares the store
+  regressed (`regressed_at` is set, issuing freezes, `/readyz` reports it; this store has no way to
+  clear it, because accepting a regressed state starts a new ordering of states, ADR-3006 D14,
+  which the operator flow that follows owns). An anchor that EXISTS but cannot be read
+  (permissions, descriptors, a directory in its place) is an I/O fault, not evidence about the
+  store: boot refuses to start with the cause logged, and `write_anchor` returns `Failed`
+  (counted); nothing is declared, because a declaration has no way back in the product. A MISSING
+  anchor is only unwitnessed: counted, latched on `/readyz` for that boot and then written, so
+  every later restore on the host is witnessed. An agent reporting above the store's highest
+  (`ReportAhead`) is the second witness: counted and surfaced here, declared by the later change
+  that issues desired state. The anchor is NEVER lowered: `write_anchor` reads the file and then
+  `enablement_meta` on every write (in that order, under a process-wide mutex, so a concurrent
+  advance never reads as a file ahead of the store), refuses while regressed, and declares a
+  regression instead of lowering a file that is ahead of the store (a dump restored under a running
+  server). The anchor is per host and outside the dump: one persistent data directory per replica,
+  never shared or cloned; a lagging replica or a failed-over leader has a weaker witness; one
+  replica's declaration is cluster-wide through the database while the other replicas' `/readyz`
+  stays stale until they restart in this release; an ephemeral data directory makes the
+  mechanism inert (every boot is unwitnessed). The contents are fsynced before the rename, so a crash can
+  never leave a torn anchor (which would read as a false regression); the directory entry is
+  best-effort, so a crash right after the rename may leave the previous anchor, which is at or
+  below the store (Ok on restart). This change writes the anchor on an unwitnessed boot and never
+  lowers it; rewriting it after each batch arrives with the resolver job, and a crash between a
+  batch commit and that write leaves the file below the store, also Ok.
+- **Departure from ADR-3006 D14 (recorded 2026-10-18).** D14 says a store that has been restored
+  or rebuilt starts as regressed unless continuity with the last ordering it issued is shown. For
+  a missing anchor file the rule is: a missing anchor is unwitnessed only, counted, latched on
+  /readyz, then written. So a dump restored
+  onto a host with no anchor file is not regressed by the file; `ReportAhead` is the second witness
+  that covers it once the change that issues desired state declares from it. A PRESENT anchor that
+  disagrees still regresses, with the narrowing recorded next.
+- **Narrowing of the store-id mismatch trigger (recorded 2026-10-18).** A `store_id_mismatch`
+  regresses only when the anchor's counter or the store's counter is above 0. When both are 0
+  nothing was ever issued, so there is no ordering to have lost: the verdict is Unwitnessed
+  (counted through `yuzu_server_enablement_anchor_unwitnessed_total`, latched on `/readyz` as
+  `anchor_unwitnessed_at_boot`), one warning names the old and new store id, and the existing
+  unwitnessed-path write rewrites the anchor with the current store id; `write_anchor` does not
+  re-declare in that case either. A restore-then-re-upgrade at counter 0 therefore no longer pages.
+  A garbled or unparseable anchor still regresses (`anchor_unparseable`), and a resource or
+  permission error stays the retryable Unavailable path. Genuine regressions (`store_behind`, or a
+  mismatch with a counter above 0) keep the support-guided exit. This narrows the ADR-3006 recovery
+  rule alongside the missing-anchor rule above.
+- **Overlay changes.** A release that changes the unit overlay (a unit, its OS bits or a
+  requirement edge) bumps `rules_version` at boot (`sync_overlay_hash`), so every row becomes stale.
+- **The loader's two duties** (`make_persisted_rule`, `enablement_resolver.hpp`): a rule refused at
+  load is quarantined, counted (`yuzu_server_enablement_rules_rejected_total{reason}`), logged (one
+  line per refused rule per load, with a neutralised id and the label only) and listed, never
+  silently omitted; and the unit names
+  rules reference that this release does not know are computed at load with `resolve()`'s own
+  predicate, gauged (`yuzu_server_enablement_unresolved_units`) and alerted. The count of refused
+  rules is also a gauge (`yuzu_server_enablement_rules_quarantined`), because a refused rule is a
+  standing condition (its unit stays on) that a counter's `increase()` forgets within the hour.
+- **Not here.** The resolver job that issues desired state, the registration observer and the
+  durable plugin inventory, tag and property invalidation, delivery and the regression declaration
+  from agent reports, REST and MCP authoring and audit, the dispatch cutover that consumes the
+  inventory, purging retired rows (nothing is ever deleted automatically) and cross-replica
+  registration ordering. `enablement_endpoints` holds hostname and agent version per agent but is
+  not yet in the agent decommission cascade (`agent_decommission.hpp`'s standing rule: a new
+  per-agent store is registered there with its list, count and blast-radius docs). The table holds
+  no row until the registration observer lands, so nothing is retained in this release; adding
+  `delete_agent` and the cascade membership is a binding prerequisite of the registration-observer
+  change, not an option.
+
 ### REST authorization — existing operations only
 
 Every route gates on `PluginConfig` or `PluginSecret` with an operation drawn **only** from
@@ -246,13 +401,16 @@ Every route gates on `PluginConfig` or `PluginSecret` with an operation drawn **
 | `GET /api/v1/plugin-config/:plugin/kill-switch` | `PluginConfig:Read` |
 | `PUT /api/v1/plugin-config/:plugin/kill-switch` | `PluginConfig:Write` |
 
-There is **deliberately no `Suspend` operation** and no `PluginSecret:Read` operation. A new
+There is **deliberately no `Suspend` operation**. A new
 `Operation` enumerator would force a change to `rbac_store.cpp`'s `ops[]` array and collide with
 the in-flight #2703 RbacStore-to-Postgres migration; the kill-switch flip is expressed as a
 `PluginConfig:Write` instead, which is both sufficient (an operator who can write plugin config
-can also throw its kill switch) and avoids the collision entirely. The secret plane exposes only
-`set`/`delete` (write operations) — **no GET or list route for secrets exists at all** — so no
-`PluginSecret:Read` is declared; a write-only plane needs no read operation to gate. `set_secret`'s
+can also throw its kill switch) and avoids the collision entirely. The secret plane's REST and MCP
+surface exposes only `set`/`delete` (write operations) — **no GET or list route for secrets exists
+at all**. `PluginSecret:Read` exists as an operation and is seeded for `PlatformEngineer`
+(`rbac_store.cpp`); it is not checked by any route here. Delivery of a secret to a plugin is
+authorised at dispatch by `PluginSecret:Read` through the parameter-escalation mechanism
+(ADR-3011). `set_secret`'s
 response body (`SecretMeta`) is the surface a caller uses to learn "was my secret accepted, and
 when" without ever exposing its value.
 
@@ -294,8 +452,9 @@ validation failure never first burns an audit row it turns out not to need; `plu
 and `plugin_secret.delete` additionally treat "target already absent" specially — the config route
 pre-checks existence via `get_config` (a read, not a mutation) so a double-delete/retry still
 answers 404 with no audit row at all, matching the pre-reorder behaviour for that case exactly; the
-secret route has no equivalent existence check available (the secret plane is write-only by
-design, with no GET route or store method to ask "does this exist"), so a delete of an
+secret route has no equivalent existence check available (the REST and MCP secret plane is
+write-only by design, with no GET route to ask "does this exist"; the dispatch reader of ADR-3011
+is not an existence check a route may use), so a delete of an
 already-absent secret key records an audit row for the attempt before discovering that. The
 residual gap this reordering does NOT close: a mutation can still rarely fail *after* a successful
 pre-mutation audit (a lease timeout, a concurrent-delete race, an encrypt failure) — that gap is
@@ -319,15 +478,12 @@ into the generalized `kek_ops_.{rotate,rewrap,status}` seam
 (`ServerImpl::kek_enrolled_codecs()`) alongside `auth_secret_codec_`. No residual gap remains on
 this item.
 
-**Agent-side secret delivery does not exist.** `yuzu_ctx_get_secret`
-(`agents/core/src/agent.cpp:463`) is a hard-coded `nullptr` stub. This package is **server-side
-only**: it stores and seals secret values and exposes a write-only REST surface, but nothing
-delivers a decrypted secret to a running plugin instance on an agent. Wiring that path needs a
-secret-delivery threat model — how a secret crosses the server/agent boundary, what proves the
-requesting agent/plugin is who it claims to be, and what the blast radius of a compromised agent
-is — that does not exist yet and is out of scope for this package. Any later PR wiring
-`yuzu_ctx_get_secret` must write that threat model first; it must not bridge this store's sealed
-values to an agent by simply calling `SecretCodec::decrypt` from a request handler without one.
+**Agent-side secret delivery — CLOSED by ADR-3011.** The threat model this item required (how a
+secret crosses the server and agent boundary, what proves the agent and the plugin, the blast
+radius of a compromised agent) is ADR-3011, which also defines the delivery path: a secret reaches
+`yuzu_ctx_get_secret` per command, over a direct, identity-bound agent stream, opened through
+`PluginConfigStore::open_secret_for_dispatch`. The REST and MCP surface of this store stays
+write-only.
 
 ## Consequences
 

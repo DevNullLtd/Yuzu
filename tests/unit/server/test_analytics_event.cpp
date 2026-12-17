@@ -13,6 +13,7 @@
  */
 
 #include "analytics_event.hpp"
+#include "analytics_event_redaction.hpp"
 #include "analytics_event_store.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -26,6 +27,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -48,7 +51,9 @@ public:
             received_.push_back(e);
         }
         ++send_count_;
-        return should_succeed_;
+        const bool ok = should_succeed_;
+        received_cv_.notify_all();
+        return ok;
     }
 
     std::string name() const override { return "mock"; }
@@ -65,8 +70,17 @@ public:
 
     void set_should_succeed(bool v) { should_succeed_ = v; }
 
+    /// Blocks until at least `n` events have been received, or `timeout` passes.
+    /// True when the count was reached. Wakes on the send itself, never on a
+    /// polling interval, so the real drain thread's cadence does not matter.
+    bool wait_for_received(std::size_t n, std::chrono::milliseconds timeout) {
+        std::unique_lock lock(mu_);
+        return received_cv_.wait_for(lock, timeout, [&] { return received_.size() >= n; });
+    }
+
 private:
     mutable std::mutex mu_;
+    std::condition_variable received_cv_;
     std::vector<AnalyticsEvent> received_;
     int send_count_{0};
     bool should_succeed_{true};
@@ -336,9 +350,12 @@ TEST_CASE("AnalyticsEventStore: drain to mock sink", "[pg][analytics_store][drai
     REQUIRE(pending.has_value());
     CHECK(*pending == 3);
 
+    // The one case that keeps the real drain thread (so start_drain/stop_drain
+    // stay covered): wait on the sink receiving the batch, not on a fixed sleep.
+    // stop_drain() joins the thread, which finishes the in-flight pass (including
+    // the claim finalisation) before it returns.
     store.start_drain();
-    // Wait for drain cycle
-    std::this_thread::sleep_for(std::chrono::seconds(3));
+    REQUIRE(sink_ptr->wait_for_received(3, std::chrono::seconds(10)));
     store.stop_drain();
 
     auto received = sink_ptr->received();
@@ -362,13 +379,15 @@ TEST_CASE("AnalyticsEventStore: drained events not re-sent", "[pg][analytics_sto
     event.event_type = "test.once";
     store.emit(event);
 
-    store.start_drain();
-    std::this_thread::sleep_for(std::chrono::seconds(3));
-    store.stop_drain();
+    // Two synchronous passes: the second must find nothing to claim, so the event
+    // is sent exactly once however many passes run.
+    store.drain_once_for_test();
+    store.drain_once_for_test();
 
     // Should have been sent exactly once
     auto received = sink_ptr->received();
     REQUIRE(received.size() == 1);
+    CHECK(sink_ptr->send_count() == 1);
     CHECK(received[0].event_type == "test.once");
 
     // Total emitted is still 1
@@ -394,13 +413,11 @@ TEST_CASE("AnalyticsEventStore: sink failure reverts claim, event stays pending"
     event.event_type = "test.fail";
     store.emit(event);
 
-    store.start_drain();
-    std::this_thread::sleep_for(std::chrono::seconds(3));
-    store.stop_drain();
+    store.drain_once_for_test();
 
     // Sink received the batch but failed — phase C reverts the claim, so the
     // event is still pending for the next tick to retry.
-    CHECK(sink_ptr->send_count() > 0);
+    CHECK(sink_ptr->send_count() == 1);
     auto pending = store.pending_count();
     REQUIRE(pending.has_value());
     CHECK(*pending == 1);
@@ -438,9 +455,7 @@ TEST_CASE("AnalyticsEventStore: a batch row with unparseable JSON drains once an
     exec_sql(db.dsn(), "UPDATE analytics_event_store.analytics_buffer SET event_json = "
                        "'{not valid json' WHERE event_json LIKE '%test.poison%'");
 
-    store.start_drain();
-    std::this_thread::sleep_for(std::chrono::seconds(3));
-    store.stop_drain();
+    store.drain_once_for_test();
 
     auto received = sink_ptr->received();
     REQUIRE(received.size() == 1);
@@ -483,9 +498,7 @@ TEST_CASE("AnalyticsEventStore: drain skips quietly when a sibling holds the adv
         REQUIRE(lock.status() == PGRES_TUPLES_OK);
     }
 
-    store.start_drain();
-    std::this_thread::sleep_for(std::chrono::seconds(3));
-    store.stop_drain();
+    store.drain_once_for_test();
 
     CHECK(sink_ptr->send_count() == 0); // never reached phase B — the lock was held
     auto pending = store.pending_count();
@@ -699,9 +712,137 @@ TEST_CASE("AnalyticsEventStore: stop_drain() latches shutdown -- emit/start_drai
     // a fresh drain thread against a pool the owner may already be tearing
     // down. Deliberately never called start_drain() before stop_drain()
     // above (keeps this deterministic instead of racing a real drain
-    // cycle) — so the sink must still be empty: completing this call
-    // without hanging/crashing plus zero sink activity is the guard.
+    // cycle) — so no drain thread may be running afterward and the sink must
+    // still be empty: the latch is asserted directly rather than by waiting out
+    // a drain interval for the thread to (not) deliver the pending event.
     store.start_drain();
-    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    CHECK_FALSE(store.drain_running_for_test());
     CHECK(sink_ptr->received().empty());
+}
+
+// ── Withholding approval review content on read-back (#4654, "strip on read") ──────────────────
+//
+// The approval routes never write the reviewer's comment (`attributes.comment`) or the approval id
+// (`payload.approval_id`) into an event. As a further guard, every read-back path strips them through
+// ONE helper; these tests store events that carry them and check that the keys do not come back.
+
+namespace {
+
+// An approval.rejected event carrying the review fields: attrs {reviewer, comment},
+// payload {approval_id}.
+AnalyticsEvent carrying_rejected_event() {
+    AnalyticsEvent e;
+    e.event_type = "approval.rejected";
+    e.principal = "alice";
+    e.correlation_id = "keep-corr";
+    e.attributes = {{"reviewer", "alice"}, {"comment", "secret rationale"}};
+    e.payload = {{"approval_id", "0123abcd"}, {"definition", "keep-me"}};
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("withhold_approval_review_fields: strips only the review comment and approval id of an "
+          "approval.* event",
+          "[analytics_event][redaction]") {
+    auto e = carrying_rejected_event();
+    e.attributes["review_comment"] = "also secret";
+    withhold_approval_review_fields(e);
+    CHECK_FALSE(e.attributes.contains("comment"));
+    CHECK_FALSE(e.attributes.contains("review_comment"));
+    CHECK_FALSE(e.payload.contains("approval_id"));
+    // Everything else is kept.
+    CHECK(e.attributes["reviewer"] == "alice");
+    CHECK(e.payload["definition"] == "keep-me");
+    CHECK(e.event_type == "approval.rejected");
+    CHECK(e.principal == "alice");
+    CHECK(e.correlation_id == "keep-corr");
+
+    // An approved event that carries the id too: reviewer only in attributes, the id in payload.
+    AnalyticsEvent a;
+    a.event_type = "approval.approved";
+    a.attributes = {{"reviewer", "bob"}};
+    a.payload = {{"approval_id", "ffff"}};
+    withhold_approval_review_fields(a);
+    CHECK(a.attributes["reviewer"] == "bob");
+    CHECK_FALSE(a.payload.contains("approval_id"));
+}
+
+TEST_CASE("withhold_approval_review_fields: leaves every other event type alone, and tolerates "
+          "non-object sections",
+          "[analytics_event][redaction]") {
+    AnalyticsEvent other;
+    other.event_type = "instruction.executed"; // not approval.*
+    other.attributes = {{"comment", "kept"}};
+    other.payload = {{"approval_id", "kept"}};
+    withhold_approval_review_fields(other);
+    CHECK(other.attributes["comment"] == "kept");
+    CHECK(other.payload["approval_id"] == "kept");
+
+    AnalyticsEvent lookalike; // a prefix match must be on the dot: "approvals.x" is not "approval."
+    lookalike.event_type = "approvals.count";
+    lookalike.attributes = {{"comment", "kept"}};
+    withhold_approval_review_fields(lookalike);
+    CHECK(lookalike.attributes["comment"] == "kept");
+
+    AnalyticsEvent odd;
+    odd.event_type = "approval.rejected";
+    odd.attributes = nlohmann::json::array();
+    odd.payload = nullptr;
+    withhold_approval_review_fields(odd); // must not throw
+    CHECK(odd.attributes.is_array());
+}
+
+TEST_CASE("AnalyticsEventStore: a stored approval event carrying review fields is stripped on query_recent and "
+          "on the drain to a sink, and the stored row is not rewritten",
+          "[pg][analytics_store][redaction]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, analytics_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AnalyticsEventStore store(pool, /*drain_interval=*/1, /*batch_size=*/100);
+    REQUIRE(store.is_open());
+    auto sink = std::make_unique<MockSink>();
+    auto* sink_ptr = sink.get();
+    store.add_sink(std::move(sink));
+
+    store.emit(carrying_rejected_event()); // emit() stores it exactly as given
+    AnalyticsEvent other;
+    other.event_type = "instruction.executed";
+    other.attributes = {{"comment", "kept"}};
+    store.emit(other);
+
+    // Read-back path 1: query_recent.
+    auto recent = store.query_recent(10);
+    REQUIRE(recent.has_value());
+    REQUIRE(recent->size() == 2);
+    for (const auto& e : *recent) {
+        if (e.event_type == "approval.rejected") {
+            CHECK_FALSE(e.attributes.contains("comment"));
+            CHECK_FALSE(e.payload.contains("approval_id"));
+            CHECK(e.attributes["reviewer"] == "alice");
+            CHECK(e.payload["definition"] == "keep-me");
+        } else {
+            CHECK(e.attributes["comment"] == "kept");
+        }
+    }
+
+    // Read-back path 2: the drain, which is what the JSONL and ClickHouse sinks receive.
+    store.drain_once_for_test();
+    const auto received = sink_ptr->received();
+    REQUIRE(received.size() == 2);
+    for (const auto& e : received) {
+        if (e.event_type == "approval.rejected") {
+            CHECK_FALSE(e.attributes.contains("comment"));
+            CHECK_FALSE(e.payload.contains("approval_id"));
+            CHECK(e.attributes["reviewer"] == "alice");
+        }
+    }
+
+    // The strip does not modify the stored row.
+    PgConn conn{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult raw{PQexec(conn.get(),
+                        "SELECT count(*) FROM analytics_event_store.analytics_buffer "
+                        "WHERE event_json LIKE '%secret rationale%' AND event_json LIKE '%0123abcd%'")};
+    REQUIRE(raw.ok());
+    CHECK(std::string(PQgetvalue(raw.get(), 0, 0)) == "1");
 }

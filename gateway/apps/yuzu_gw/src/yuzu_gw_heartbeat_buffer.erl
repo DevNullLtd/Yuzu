@@ -43,7 +43,7 @@
 %%% under the server's receive limit: nothing here relies on the sender being well
 %%% behaved (the gateway puts no inbound size limit on a Heartbeat).
 %%%
-%%% Flushing calls do_flush/2 which sends BatchHeartbeat RPCs via grpcbox.
+%%% Flushing calls do_flush/2 which sends BatchHeartbeat RPCs via yuzu_grpc_client.
 %%% The buffer is split into chunks, oldest entry first, each estimated under
 %%% 3 MiB, and a flush (the timer's, or flush_sync/0) sends at most
 %%% ?MAX_CHUNKS_PER_FLUSH of them (about 24 MiB): the rest stays buffered for
@@ -67,15 +67,17 @@
 %%% Heartbeat verdict (#1197): a successful BatchHeartbeatResponse may
 %%% list sessions the server does not know (unknown_session_ids), typically
 %%% after a server restart. Each successful chunk hands that list to
-%%% yuzu_gw_upstream:replay_sessions/1, which re-proxies exactly those
-%%% sessions. The buffer only validates the ids and counts what it drops as
+%%% yuzu_gw_upstream:replay_sessions/2, which re-proxies exactly those
+%%% sessions, with the chunk's size and the truncated flag: when the server
+%%% does not know most of a chunk (its directory-unknown count), the upstream replays
+%%% every agent (#5695). The buffer only validates the ids and counts what it drops as
 %%% malformed; every other decision (which are local, which are already
 %%% queued, the breaker, the queue cap) belongs to the upstream. Flush results
 %%% never feed the circuit breaker, and the only coupling to the upstream is
 %%% one cast per successful chunk (plus a look at its mailbox length first): a
 %%% cast returns at once, so the handoff adds no wait to the flush (the
 %%% BatchHeartbeat RPC itself is still a synchronous unary call under
-%%% grpcbox's default deadline). A cast to an upstream that is not running is
+%%% yuzu_grpc_client's default 5 s call timeout). A cast to an upstream that is not running is
 %%% a no-op, never a flush failure. While the upstream's mailbox holds more
 %%% than 100 messages the cast is skipped and counted (queue_full), so the
 %%% cast rate cannot outrun the drip whatever the flush interval is.
@@ -90,7 +92,7 @@
 -module(yuzu_gw_heartbeat_buffer).
 -behaviour(gen_server).
 
--include_lib("grpcbox/include/grpcbox.hrl").
+-include("yuzu_grpc_client.hrl").
 
 %% API
 -export([start_link/0, queue_heartbeat/1, flush_sync/0]).
@@ -342,27 +344,28 @@ redact_log(_Other)                 -> [].
 
 %% @doc Send one BatchHeartbeat RPC (a chunk of N heartbeats) to the upstream
 %% C++ server. A success returns the decoded response untouched; flush_chunks/2
-%% consumes its verdict. This calls grpcbox_client directly, never through
+%% consumes its verdict. This calls yuzu_grpc_client directly, never through
 %% yuzu_gw_upstream, so a flush result can not feed the circuit breaker.
 -spec do_flush(map(), non_neg_integer()) -> {ok, term()} | {error, term()}.
 do_flush(BatchReq, N) ->
     InputType = ?BATCH_REQUEST,
     OutputType = 'yuzu.gateway.v1.BatchHeartbeatResponse',
-    Def = #grpcbox_def{
-        service       = 'yuzu.gateway.v1.GatewayUpstream',
-        message_type  = atom_to_binary(InputType, utf8),
-        marshal_fun   = fun(Msg) -> gateway_pb:encode_msg(Msg, InputType) end,
-        unmarshal_fun = fun(Bin) -> gateway_pb:decode_msg(Bin, OutputType) end
-    },
+    Def = #{marshal   => fun(Msg) -> gateway_pb:encode_msg(Msg, InputType) end,
+            unmarshal => fun(Bin) -> gateway_pb:decode_msg(Bin, OutputType) end},
     Path = <<"/yuzu.gateway.v1.GatewayUpstream/BatchHeartbeat">>,
     StartTime = erlang:monotonic_time(millisecond),
     %% The marshal fun runs inside the call, so an invalid heartbeat raises here
     %% (error), and the HTTP/2 connection can exit under it (an exit that
-    %% grpcbox_client does not catch). Neither may end this process, which holds
+    %% yuzu_grpc_client does not catch). Neither may end this process, which holds
     %% every buffered heartbeat: only the class is kept, never the reason (it
     %% can hold the request).
-    Result = try grpcbox_client:unary(ctx:background(), Path, BatchReq, Def,
-                                      #{channel => default_channel})
+    %% The endpoints whose breaker is not closed are avoided (#5648): round-robin
+    %% onto a hung endpoint would stall every other chunk of this serial flush by
+    %% the call timeout and starve the healthy replica's lease renewals. The flush
+    %% reports no result to the breaker and so never takes a probe.
+    Result = try yuzu_grpc_client:unary(#{}, Path, BatchReq, Def,
+                                        #{channel => default_channel,
+                                          avoid => avoid_set()})
              catch
                  Caught:_ -> {caught, Caught}
              end,
@@ -382,11 +385,13 @@ do_flush(BatchReq, N) ->
             {ok, Response};
         {error, {Status, Message}, _Trailers} ->
             %% HA WS-4 4.4 review fix (F3, mirrors yuzu_gw_upstream:do_rpc/4's
-            %% identical bug): grpcbox_client:unary/5's REAL error shape for a
+            %% identical bug): yuzu_grpc_client:unary/5's error shape for a
             %% genuine (non-transport) grpc status is a 3-ELEMENT tuple —
-            %% `error`, the `{Status, Message}` pair, and the trailers map —
-            %% not the 2-element `{error, {Status, Message, Trailers}}` this
-            %% clause used to match, which grpcbox never actually returns. A
+            %% `error`, the `{Status, Message}` pair, and the trailers map (the
+            %% shape its predecessor grpcbox_client defined, kept so these
+            %% clauses did not change) — not the 2-element
+            %% `{error, {Status, Message, Trailers}}` this clause used to
+            %% match, which was never returned. A
             %% real grpc-status error on BatchHeartbeat (e.g. RESOURCE_EXHAUSTED
             %% on an oversized batch) previously matched NEITHER this clause
             %% nor the transport-level `{error, Reason}` one below, crashing
@@ -402,7 +407,7 @@ do_flush(BatchReq, N) ->
             %% HA WS-4 4.4 round-2 review fix (consistency-auditor c-1 /
             %% chaos-injector CH-2), mirrors yuzu_gw_upstream:do_rpc/4's
             %% identical fix — see that clause's comment for the full
-            %% rationale (a fourth real grpcbox_client:unary/5 return shape
+            %% rationale (a fourth real unary/5 return shape
             %% this file's classifier didn't cover either).
             telemetry:execute([yuzu, gw, upstream, rpc_error],
                               #{count => 1},
@@ -427,6 +432,13 @@ do_flush(BatchReq, N) ->
             logger:warning("BatchHeartbeat failed (~b in chunk): ~p",
                            [N, Reason]),
             {error, {internal, Reason}}
+    end.
+
+%% The endpoints the flush leaves alone (yuzu_gw_upstream:avoid_set/0); none when
+%% the upstream process is not running.
+avoid_set() ->
+    try yuzu_gw_upstream:avoid_set()
+    catch _:_ -> []
     end.
 
 %% @doc Queue one heartbeat: drop it when it can never be sent (screen/1), else
@@ -741,7 +753,7 @@ flush_loop([Chunk | Rest], State, #acc{rpcs = Rpcs} = Acc) ->
     Acc1 = Acc#acc{rpcs = Rpcs + 1},
     case do_flush(BatchReq, length(Chunk)) of
         {ok, Response} ->
-            State1 = consume_verdict(Response, State),
+            State1 = consume_verdict(Response, length(Chunk), State),
             {State2, Bytes} = remove_chunk(Chunk, State1),
             flush_loop(Rest, State2,
                        Acc1#acc{sent     = Acc1#acc.sent + length(Chunk),
@@ -751,14 +763,14 @@ flush_loop([Chunk | Rest], State, #acc{rpcs = Rpcs} = Acc) ->
             failed(classify(Error), Error, Chunk, Rest, State, Acc1)
     end.
 
-%% How a failed RPC is handled. The status of a gRPC error is the binary grpcbox
-%% returns (<<"8">> is RESOURCE_EXHAUSTED, <<"3">> INVALID_ARGUMENT); the server
+%% How a failed RPC is handled. The status of a gRPC error is the binary
+%% yuzu_grpc_client returns (<<"8">> is RESOURCE_EXHAUSTED, <<"3">> INVALID_ARGUMENT); the server
 %% refusing a request this way will refuse the same request again, so retrying
 %% it every cycle would hold back everything behind it. Any other failure,
 %% including a status this module does not know, is transient: the data stays.
 -spec classify(term()) -> refused | raised | transient.
-classify({Status, _Message}) when Status =:= ?GRPC_STATUS_RESOURCE_EXHAUSTED;
-                                  Status =:= ?GRPC_STATUS_INVALID_ARGUMENT ->
+classify({Status, _Message}) when Status =:= ?GRPC_STATUS_BIN_RESOURCE_EXHAUSTED;
+                                  Status =:= ?GRPC_STATUS_BIN_INVALID_ARGUMENT ->
     refused;
 classify({exception, error}) ->
     raised;
@@ -846,12 +858,12 @@ flushed(#acc{sent = Sent, nchunks = NChunks}) ->
 %% ?TRUNC_WARN_INTERVAL_MS; the warning says how many were suppressed since the
 %% last one. The timestamps live in the returned state.
 %%
-%% A body that is not a map is no verdict (grpcbox returns {ok, <<>>, Trailers}
+%% A body that is not a map is no verdict (yuzu_grpc_client returns {ok, <<>>, Meta}
 %% for an OK with trailers and no DATA frame): nothing is cast or counted and
 %% the flush still succeeds. A key of the wrong type is treated as absent. A
 %% crash here would take this process, and every heartbeat it buffers, with it.
--spec consume_verdict(term(), #state{}) -> #state{}.
-consume_verdict(Response, State) when is_map(Response) ->
+-spec consume_verdict(term(), non_neg_integer(), #state{}) -> #state{}.
+consume_verdict(Response, Batch, State) when is_map(Response) ->
     Listed = listed_ids(maps:get(unknown_session_ids, Response, [])),
     {Kept, Malformed} = lists:partition(fun is_session_id/1, Listed),
     Ids = lists:sublist(lists:usort(Kept), ?MAX_VERDICT_IDS),
@@ -870,7 +882,8 @@ consume_verdict(Response, State) when is_map(Response) ->
                               #{count => length(Malformed)},
                               #{reason => malformed})
     end,
-    State1 = case maps:get(unknown_session_ids_truncated, Response, false) of
+    Truncated = maps:get(unknown_session_ids_truncated, Response, false) =:= true,
+    State1 = case Truncated of
         true ->
             telemetry:execute([yuzu, gw, heartbeat, unknown_truncated],
                               #{count => 1}, #{}),
@@ -880,18 +893,31 @@ consume_verdict(Response, State) when is_map(Response) ->
     end,
     case Ids of
         [] -> ok;
-        _  -> cast_replay(Ids)
+        _  -> cast_replay(Ids, #{batch => Batch, truncated => Truncated,
+                                 unknown => directory_unknown(Response)})
     end,
     State1;
-consume_verdict(_NotAMap, State) ->
+consume_verdict(_NotAMap, _Batch, State) ->
     logger:debug("Heartbeat verdict: response body is not a message; no verdict"),
     State.
+
+%% @doc How many of the listed ids the server did not find in its route
+%% directory (directory_unknown_session_count, #9214): the only evidence that it
+%% lost its state. The rest of the list is replay-only (a session the directory
+%% knows, listed so this gateway replays ProxyRegister for it), routine with
+%% several upstream servers. Absent or not a non-negative integer is 0.
+-spec directory_unknown(map()) -> non_neg_integer().
+directory_unknown(Response) ->
+    case maps:get(directory_unknown_session_count, Response, 0) of
+        N when is_integer(N), N >= 0 -> N;
+        _ -> 0
+    end.
 
 %% @doc Cast Ids to the upstream replay unless its mailbox is already long.
 %% No upstream process (or one that died since the lookup) has no queue to
 %% protect: the cast is a no-op then, exactly as before.
--spec cast_replay([binary()]) -> ok.
-cast_replay(Ids) ->
+-spec cast_replay([binary()], map()) -> ok.
+cast_replay(Ids, Verdict) ->
     case upstream_queue_len() of
         Len when is_integer(Len), Len > ?UPSTREAM_QUEUE_MAX ->
             telemetry:execute([yuzu, gw, heartbeat, verdict_dropped],
@@ -901,7 +927,7 @@ cast_replay(Ids) ->
                          "~b session id(s) not cast", [Len, length(Ids)]),
             ok;
         _ ->
-            yuzu_gw_upstream:replay_sessions(Ids)
+            yuzu_gw_upstream:replay_sessions(Ids, Verdict)
     end.
 
 -spec upstream_queue_len() -> non_neg_integer() | undefined.

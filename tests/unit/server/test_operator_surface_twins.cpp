@@ -48,6 +48,7 @@
 #include "capability_decls/core_dispatch_capabilities.hpp"
 #include "capability_decls/plugin_action_catalogue_a.hpp"
 #include "command_capability.hpp"
+#include "dispatch_denial_text.hpp"
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
 #include "mcp_server_testonly.hpp"
@@ -58,6 +59,7 @@
 #include "schedule_engine.hpp"
 #include "schedule_runner.hpp"
 #include "test_auth_db_pg_helper.hpp" // AuthDbPg — the last-admin guard's auth.users JOIN (BLOCKING #1)
+#include "test_expected_twins.hpp"
 
 #include "../test_helpers.hpp"
 
@@ -65,6 +67,8 @@
 #include <libpq-fe.h>
 
 #include <algorithm>
+#include <chrono>
+#include <expected>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -91,8 +95,13 @@ namespace {
 // read unchanged.
 bool compose_arming_check(const CommandCapabilityRegistry& registry, const RbacStore* rbac,
                           const std::string& principal, const std::string& plugin,
-                          const std::string& action) {
-    return yuzu::server::schedule_arming_permitted(registry, rbac, principal, plugin, action);
+                          const std::string& action, bool legacy_admin = true,
+                          const std::unordered_map<std::string, std::string>& parameters = {}) {
+    return yuzu::server::schedule_arming_permitted(registry, rbac, principal, plugin, action, parameters,
+                                                   [legacy_admin]() -> ArmingResult {
+                                                       return legacy_admin;
+                                                   })
+        .value_or(false);
 }
 
 } // namespace
@@ -135,6 +144,7 @@ yuzu::test::PgTestTemplate twins_instr_tpl{"optwinsinstr", [](const std::string&
     yuzu::server::pg::PgPool twins_pool_fx_{{.conninfo = twins_db_fx_.dsn(), .size = 4}};          \
     REQUIRE(twins_pool_fx_.valid());                                                               \
     RbacStore store_var{twins_pool_fx_};                                                           \
+    store_var.use_no_session_store_for_test(); /* no session_store schema in this fixture */       \
     REQUIRE(store_var.is_open())
 
 #define TWINS_INSTR(pool_var)                                                                      \
@@ -172,14 +182,14 @@ TEST_CASE("arming_check composition: a system_reserved capability is refused to 
     // through `command_dispatch_fn`, which dispatches as
     // `DispatchCaller{.system = true}`; the chokepoint's system_reserved
     // guard only refuses NON-system callers, so without this denial an
-    // operator could schedule `tar.fleet_snapshot` — a definition that ships
+    // operator could schedule `echo.fleet_snapshot` — a definition that ships
     // operator-referencable — and reach the fleet under system authority.
     //
     // The registry is composed over BOTH fragments deliberately:
     // `plugin_action_catalogue_a()` declares no system_reserved row at all
     // (see its header note), so a registry built from it alone cannot
     // express this case — which is part of why the old mirror never covered
-    // it. `tar.fleet_snapshot` is declared by the core fragment.
+    // it. `echo.fleet_snapshot` is declared by the core fragment.
     CommandCapabilityRegistry registry{capdecls::core_dispatch_capabilities(),
                                        capdecls::plugin_action_catalogue_a()};
 
@@ -189,20 +199,243 @@ TEST_CASE("arming_check composition: a system_reserved capability is refused to 
     // would ADMIT — the denial has to come from the system_reserved branch,
     // not from a missing grant. That is what makes this a real test of it.
     REQUIRE(rbac.assign_role(PrincipalRole{"user", "alice", "Administrator"}).has_value());
-    CHECK_FALSE(compose_arming_check(registry, &rbac, "alice", "tar", "fleet_snapshot"));
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "alice", "echo", "fleet_snapshot"));
 
     // Legacy-open RBAC does not rescue it either: the reserved check runs
     // BEFORE the enforcement-in-effect early-return. Reuse the SAME store,
     // toggled open — a second clone would double the fixture cost for no
     // additional coverage, and the toggle is itself the production lever.
     rbac.set_rbac_enabled(false);
-    CHECK_FALSE(compose_arming_check(registry, &rbac, "alice", "tar", "fleet_snapshot"));
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "alice", "echo", "fleet_snapshot"));
     rbac.set_rbac_enabled(true);
 
     // Sanity: a non-reserved row in the same composed registry still admits,
     // so the denial above is specific to system_reserved and not the
     // composition failing wholesale.
     CHECK(compose_arming_check(registry, &rbac, "alice", "filesystem", "exists"));
+}
+
+TEST_CASE("arming_check composition: RBAC off arms for a human but never for an engine principal "
+          "(#6204)",
+          "[server][routes][mcp][pg]") {
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    TWINS_RBAC(rbac);
+    rbac.set_rbac_enabled(false);
+    REQUIRE_FALSE(rbac.is_rbac_enabled());
+    CHECK(compose_arming_check(registry, &rbac, "alice", "filesystem", "exists"));
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "engine:vuln", "filesystem", "exists"));
+}
+
+TEST_CASE("arming_check composition: RBAC off, a creator who is no longer admin cannot arm a "
+          "non-Read pair, but still arms a Read pair (WP06 F53)",
+          "[server][routes][mcp][pg]") {
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    TWINS_RBAC(rbac);
+    rbac.set_rbac_enabled(false);
+    REQUIRE_FALSE(rbac.is_rbac_enabled());
+    // filesystem.create_temp is a Write-class pair; filesystem.exists is Read.
+    CHECK(compose_arming_check(registry, &rbac, "alice", "filesystem", "create_temp",
+                               /*legacy_admin=*/true));
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "alice", "filesystem", "create_temp",
+                                     /*legacy_admin=*/false));
+    CHECK(compose_arming_check(registry, &rbac, "alice", "filesystem", "exists",
+                               /*legacy_admin=*/false));
+    // An engine principal is never armed under legacy-open, admin bit or not.
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "engine:vuln", "filesystem", "exists",
+                                     /*legacy_admin=*/true));
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "engine:vuln", "filesystem", "create_temp",
+                                     /*legacy_admin=*/true));
+}
+
+TEST_CASE("arming_check composition: tri-state - an auth-store fault is UNAVAILABLE, and the "
+          "admin lookup is lazy (WP06 F53)",
+          "[server][routes][mcp][pg]") {
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    TWINS_RBAC(rbac);
+    rbac.set_rbac_enabled(false);
+    int lookups = 0;
+    auto fault = [&]() -> ArmingResult {
+        ++lookups;
+        return std::unexpected(std::string("auth store error"));
+    };
+    // Non-Read pair, RBAC off: the lookup runs and its fault is reported as UNAVAILABLE.
+    auto r = schedule_arming_permitted(registry, &rbac, "alice", "filesystem", "create_temp", {}, fault);
+    CHECK_FALSE(r.has_value());
+    CHECK(lookups == 1);
+    // Read pair: never consults the auth store.
+    auto rd = schedule_arming_permitted(registry, &rbac, "alice", "filesystem", "exists", {}, fault);
+    REQUIRE(rd.has_value());
+    CHECK(*rd);
+    CHECK(lookups == 1);
+    // Engine principal: denied without a lookup.
+    auto en = schedule_arming_permitted(registry, &rbac, "engine:x", "filesystem", "create_temp", {}, fault);
+    REQUIRE(en.has_value());
+    CHECK_FALSE(*en);
+    CHECK(lookups == 1);
+    // RBAC enforced: the legacy lookup is not consulted at all.
+    rbac.set_rbac_enabled(true);
+    (void)schedule_arming_permitted(registry, &rbac, "alice", "filesystem", "create_temp", {}, fault);
+    CHECK(lookups == 1);
+}
+
+TEST_CASE("arming_check composition: enforced RBAC with an unreadable grant store is UNAVAILABLE "
+          "(held), never DENIED; a null or unopened store is UNAVAILABLE too (WP06 F53)",
+          "[server][routes][mcp][pg]") {
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    TWINS_RBAC(rbac);
+    rbac.set_rbac_enabled(true);
+    REQUIRE(rbac.assign_role(PrincipalRole{"user", "alice", "Administrator"}).has_value());
+    auto never = []() -> ArmingResult { return false; };
+    // Healthy: a definitive answer either way.
+    auto granted = schedule_arming_permitted(registry, &rbac, "alice", "filesystem", "exists", {}, never);
+    REQUIRE(granted.has_value());
+    CHECK(*granted);
+    auto denied = schedule_arming_permitted(registry, &rbac, "nobody", "filesystem", "exists", {}, never);
+    REQUIRE(denied.has_value());
+    CHECK_FALSE(*denied);
+    // The role table cannot be read: the question has no answer, so it is not a denial.
+    {
+        yuzu::server::pg::PgConn c{PQconnectdb(twins_db_fx_.dsn().c_str())};
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult dr{PQexec(c.get(), "DROP TABLE rbac_store.principal_roles CASCADE")};
+        REQUIRE(dr.ok());
+    }
+    auto faulted = schedule_arming_permitted(registry, &rbac, "bob", "filesystem", "exists", {}, never);
+    CHECK_FALSE(faulted.has_value());
+    // No store wired: also unavailable (held), not a recorded denial.
+    auto none = schedule_arming_permitted(registry, nullptr, "alice", "filesystem", "exists", {}, never);
+    CHECK_FALSE(none.has_value());
+}
+
+TEST_CASE("arming_check composition: an unconfirmed enforcement view permits a held grant, and no "
+          "grant is UNAVAILABLE, never DENIED",
+          "[server][routes][mcp][pg]") {
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    TWINS_RBAC(rbac);
+    REQUIRE_FALSE(rbac.is_rbac_enabled());
+    REQUIRE(rbac.assign_role(PrincipalRole{"user", "alice", "Administrator"}).has_value());
+    auto never = []() -> ArmingResult { return false; };
+    const auto ask = [&](const char* who) {
+        return schedule_arming_permitted(registry, &rbac, who, "filesystem", "exists", {}, never);
+    };
+    // A fresh view, RBAC off: the legacy rule, whatever the grants say.
+    CHECK(ask("nobody").value());
+    CHECK_FALSE(ask("engine:vuln").value());
+    // The grants still read, but the flag cannot be confirmed past the stale-serve bound.
+    {
+        yuzu::server::pg::PgConn c{PQconnectdb(twins_db_fx_.dsn().c_str())};
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult dr{
+            PQexec(c.get(), "DELETE FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled'")};
+        REQUIRE(dr.ok());
+    }
+    rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+    REQUIRE(rbac_enforcement_label(&rbac) == RbacEnforcementLabel::kDegraded);
+    for (const char* who : {"nobody", "engine:vuln"}) {
+        INFO("principal " << who);
+        const auto answer = ask(who);
+        REQUIRE_FALSE(answer.has_value());
+        CHECK(std::string_view{answer.error()} == kRbacErrEnforcementUnconfirmed);
+    }
+    CHECK(ask("alice").value());
+}
+
+TEST_CASE("arming_check composition: a creator the auth store can never resolve is DENIED, an "
+          "auth-store fault is UNAVAILABLE (WP06 F53)",
+          "[server][routes][mcp]") {
+    using yuzu::server::AuthDBError;
+    using yuzu::server::legacy_admin_lookup_failure;
+    for (auto e : {AuthDBError::UserNotFound, AuthDBError::InvalidUsername}) {
+        auto r = legacy_admin_lookup_failure(e);
+        REQUIRE(r.has_value()); // a definitive answer: the caller audits the denial and advances
+        CHECK_FALSE(*r);
+    }
+    CHECK_FALSE(legacy_admin_lookup_failure(AuthDBError::QueryFailed).has_value());
+}
+
+TEST_CASE("stored_creator_is_admin: one answer for the arming check, the dispatch caller and the "
+          "file search job tick (#9239)",
+          "[server][routes][mcp]") {
+    using yuzu::server::ArmingResult;
+    using yuzu::server::AuthDBError;
+    using yuzu::server::StoredUserRead;
+    using yuzu::server::stored_creator_is_admin;
+    const auto reads = [](yuzu::server::auth::Role role) -> StoredUserRead {
+        return [role](const std::string& name) -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+            yuzu::server::auth::UserEntry user;
+            user.username = name;
+            user.role = role;
+            return user;
+        };
+    };
+    const auto fails = [](AuthDBError e) -> StoredUserRead {
+        return [e](const std::string&) -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+            return std::unexpected(e);
+        };
+    };
+    const ArmingResult denied{false};
+    const ArmingResult held{std::unexpected(std::string("auth store not wired"))};
+
+    // The role decides: an administrator is true, any other role is false.
+    CHECK(stored_creator_is_admin("alice", reads(yuzu::server::auth::Role::admin), denied).value());
+    CHECK_FALSE(stored_creator_is_admin("alice", reads(yuzu::server::auth::Role::user), denied).value());
+    // An account the store will never resolve is a definite denial; any other fault is unavailable.
+    CHECK_FALSE(stored_creator_is_admin("ghost", fails(AuthDBError::UserNotFound), held).value());
+    CHECK_FALSE(stored_creator_is_admin("bad name", fails(AuthDBError::InvalidUsername), held).value());
+    CHECK_FALSE(stored_creator_is_admin("alice", fails(AuthDBError::QueryFailed), denied).has_value());
+    // No auth store wired answers whatever the caller supplied: denial for arming, unavailable for the tick.
+    CHECK_FALSE(stored_creator_is_admin("alice", {}, denied).value());
+    CHECK_FALSE(stored_creator_is_admin("alice", {}, held).has_value());
+    // An empty name is a denial and reads nothing.
+    bool read_called = false;
+    const StoredUserRead spy = [&read_called](const std::string&)
+        -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+        read_called = true;
+        return std::unexpected(AuthDBError::QueryFailed);
+    };
+    CHECK_FALSE(stored_creator_is_admin("", spy, held).value());
+    CHECK_FALSE(read_called);
+}
+
+TEST_CASE("stored_creator_exists: an account that resolves exists whatever its role, and a store "
+          "fault is unavailable",
+          "[server][routes][mcp]") {
+    using yuzu::server::ArmingResult;
+    using yuzu::server::AuthDBError;
+    using yuzu::server::StoredUserRead;
+    using yuzu::server::stored_creator_exists;
+    const auto fails = [](AuthDBError e) -> StoredUserRead {
+        return [e](const std::string&) -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+            return std::unexpected(e);
+        };
+    };
+    const ArmingResult denied{false};
+    const ArmingResult held{std::unexpected(std::string("auth store not wired"))};
+
+    for (const auto role : {yuzu::server::auth::Role::admin, yuzu::server::auth::Role::user}) {
+        const StoredUserRead reads = [role](const std::string& name)
+            -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+            yuzu::server::auth::UserEntry user;
+            user.username = name;
+            user.role = role;
+            return user;
+        };
+        CHECK(stored_creator_exists("alice", reads, denied).value());
+    }
+    CHECK_FALSE(stored_creator_exists("ghost", fails(AuthDBError::UserNotFound), held).value());
+    CHECK_FALSE(stored_creator_exists("bad name", fails(AuthDBError::InvalidUsername), held).value());
+    CHECK_FALSE(stored_creator_exists("alice", fails(AuthDBError::QueryFailed), denied).has_value());
+    CHECK_FALSE(stored_creator_exists("alice", {}, denied).value());
+    CHECK_FALSE(stored_creator_exists("alice", {}, held).has_value());
+    // An empty name is false and reads nothing.
+    bool read_called = false;
+    const StoredUserRead spy = [&read_called](const std::string&)
+        -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+        read_called = true;
+        return std::unexpected(AuthDBError::QueryFailed);
+    };
+    CHECK_FALSE(stored_creator_exists("", spy, held).value());
+    CHECK_FALSE(read_called);
 }
 
 TEST_CASE("arming_check composition: RBAC legacy-open (disabled) admits regardless of grant",
@@ -231,7 +464,7 @@ TEST_CASE("arming_check composition: RBAC enabled + ungranted principal denies",
     CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
     TWINS_RBAC(rbac);
     rbac.set_rbac_enabled(true);
-    // "bob" holds no role at all -> check_permission's collect_roles_locked
+    // "bob" holds no role at all -> check_permission's collect_roles
     // returns empty -> false.
     CHECK_FALSE(compose_arming_check(registry, &rbac, "bob", "filesystem", "exists"));
 }
@@ -287,9 +520,19 @@ struct Harness {
                   },
               .arming_check =
                   [this](const std::string& principal, const std::string& plugin,
-                        const std::string& action) {
-                      return compose_arming_check(registry, &rbac, principal, plugin, action);
+                        const std::string& action, const std::unordered_map<std::string, std::string>& parameters) {
+                      return compose_arming_check(registry, &rbac, principal, plugin, action,
+                                                  /*legacy_admin=*/true, parameters);
                   },
+              // #6096: the outbox spent-ticket ledger. This harness's enqueue_fn writes no
+              // outbox row, so the ledger is empty and no occurrence has run.
+              .outbox_occurrences_fn = [](const std::string&)
+                  -> std::expected<std::vector<std::string>, std::string> {
+                  return std::vector<std::string>{};
+              },
+              .outbox_exists_fn = [](const std::string&) -> std::expected<bool, std::string> {
+                  return false;
+              },
           }) {
         tracker.create_tables();
         approvals.create_tables();
@@ -352,6 +595,7 @@ TEST_CASE("arming_check (auto path): a schedule whose creator lost the required 
     yuzu::test::AuthDbPg twins_auth_fx_;
     RbacStore rbac{twins_auth_fx_.pool()};
     REQUIRE(rbac.is_open());
+    rbac.use_no_session_store_for_test(); // no session_store schema in this fixture
     TWINS_INSTR(instr_pool);
     Harness h{instr_pool, rbac};
     // A second Administrator holder so unassigning carol's grant below doesn't
@@ -394,6 +638,7 @@ TEST_CASE("arming_check (approval path): a schedule whose creator lost the requi
     yuzu::test::AuthDbPg twins_auth_fx_;
     RbacStore rbac{twins_auth_fx_.pool()};
     REQUIRE(rbac.is_open());
+    rbac.use_no_session_store_for_test(); // no session_store schema in this fixture
     TWINS_INSTR(instr_pool);
     Harness h{instr_pool, rbac};
     // A second Administrator holder — see the identical comment in the
@@ -429,190 +674,7 @@ TEST_CASE("arming_check (approval path): a schedule whose creator lost the requi
 // MCP/REST twin parity — same securable, same operation, per pair
 // ═════════════════════════════════════════════════════════════════════════
 
-namespace {
-
-struct TwinRow {
-    std::string_view tool;
-    std::string_view securable;
-    std::string_view operation;
-    bool is_read;
-};
-
-// Pinned against plugin_config_routes.hpp's / file_retrieval_routes.hpp's
-// documented REST route tables — the SAME (securable, operation) each REST
-// handler gates on (see those headers' file-header route tables).
-constexpr TwinRow kExpectedTwins[] = {
-    {"get_plugin_config", "PluginConfig", "Read", true},
-    {"list_plugin_config", "PluginConfig", "Read", true},
-    {"set_plugin_config", "PluginConfig", "Write", false},
-    {"delete_plugin_config", "PluginConfig", "Delete", false},
-    {"set_plugin_secret", "PluginSecret", "Write", false},
-    {"delete_plugin_secret", "PluginSecret", "Delete", false},
-    {"get_plugin_kill_switch", "PluginConfig", "Read", true},
-    {"set_plugin_kill_switch", "PluginConfig", "Write", false},
-    {"mint_upload_grant", "UploadGrant", "Write", false},
-    {"list_upload_grants", "UploadGrant", "Read", true},
-    {"revoke_upload_grant", "UploadGrant", "Delete", false},
-    // #4036 (api-parity Batch A) — pinned against preflight_routes.cpp's /
-    // deployment_routes.cpp's new GET /api/v1/preflight/runs / GET
-    // /api/v1/deployments/preview handlers (same (securable, operation) each
-    // REST twin gates on).
-    {"list_preflight_runs", "Infrastructure", "Read", true},
-    {"get_deployment_preview", "SoftwareDeployment", "Read", true},
-    // #4030: executions/workflows/schedules read-twin programme.
-    {"list_workflows", "Workflow", "Read", true},
-    {"get_workflow", "Workflow", "Read", true},
-    {"get_workflow_execution", "Workflow", "Read", true},
-    {"list_workflow_executions", "Workflow", "Read", true},
-    // #2146 A2-R1 - pinned against the new GET /api/v1/executions/{id}/children
-    // (rest_api_v1.cpp) and legacy GET /api/executions/{id}/children
-    // (execution_routes.cpp) handlers' shared (securable, operation) gate.
-    {"get_execution_children", "Execution", "Read", true},
-    // #4029 (api-parity Batch A content/catalog half): instruction-definition
-    // read twins, pinned against instruction_definition_model.hpp / the new
-    // GET /api/v1/instructions* routes (rest_api_v1.cpp).
-    {"list_definitions", "InstructionDefinition", "Read", true},
-    {"get_definition", "InstructionDefinition", "Read", true},
-    {"export_definition", "InstructionDefinition", "Read", true},
-    // #4029: product-pack read twins, pinned against product_pack_model.hpp /
-    // the new GET /api/v1/product-packs* routes.
-    {"list_product_packs", "ProductPack", "Read", true},
-    {"get_product_pack", "ProductPack", "Read", true},
-    // #4027 — TAR process-tree/capture-sources/retention-paused read twins.
-    // Same Infrastructure:Read gate as GET /fragments/tar/process-tree,
-    // .../capture-sources, .../retention-paused (tar_tree_routes.cpp /
-    // dashboard_routes.cpp).
-    {"list_tar_process_tree_devices", "Infrastructure", "Read", true},
-    {"list_tar_capture_sources_devices", "Infrastructure", "Read", true},
-    {"list_tar_retention_paused", "Infrastructure", "Read", true},
-    // #4031: directory-sync (AD/Entra) read twin — parity with GET
-    // /api/v1/directory/users. The OIDC-config, auto-approve-rules, and
-    // pending-agents read twins are REST-only per #520 (see
-    // docs/mcp-server.md) and so carry no MCP tool, no row here.
-    //
-    // get_directory_status (the /directory/status twin) is deliberately NOT
-    // listed here even though it shares Directory:Read: it takes no input
-    // parameters, so its schema is the honest, bounded
-    // {"type":"object","properties":{}} shape — same precedent as
-    // get_guardian_schemas above, also absent from this array for the same
-    // reason (the A5 sweep below asserts every LISTED tool's schema differs
-    // from that literal, which is correct for this curated list but not a
-    // universal rule; validate_tool_security_registration's boot-time check
-    // is what proves get_directory_status's own table entries are
-    // consistent, and test_mcp_server.cpp exercises its dispatch directly).
-    {"list_directory_users", "Directory", "Read", true},
-    // #4033 (#2146 Batch A) — pinned against
-    // /fragments/create-group-form's own ManagementGroup:Write gate
-    // (dashboard_routes.cpp) and its REST twin GET /api/v1/management-groups/
-    // agent-count-preview (rest_api_v1.cpp).
-    {"preview_management_group_agent_count", "ManagementGroup", "Write", false},
-    // #4034 — compliance/policy REST v1 read twins.
-    {"get_policy", "Policy", "Read", true},
-    {"list_policy_fragments", "Policy", "Read", true},
-    {"get_policy_agent_statuses", "Policy", "Read", true},
-    // #4035 (api-parity #2146 Batch A): MCP-only gaps closing the REST-only
-    // twins for /fragments/device/dex and /fragments/dex/device/app-perf —
-    // see docs/api-twin-recipe.md §6/§7/§8, which directs a twin PR to extend
-    // this array (not only the plugin-config/upload-grant families the
-    // header comment above was originally pinned against).
-    {"get_dex_device_score", "GuaranteedState", "Read", true},
-    {"get_dex_device_app_perf", "GuaranteedState", "Read", true},
-    // #4035: the 8 genuinely-new REST+MCP twins from the same issue.
-    {"get_dex_app", "GuaranteedState", "Read", true},
-    {"list_dex_apps", "GuaranteedState", "Read", true},
-    // ADR-0031 WS-A4 PR-1: the Catalogue View 1 REST+MCP
-    // twin, pinned against GET /api/v1/dex/catalogue (rest_api_v1.cpp).
-    {"get_dex_catalogue", "GuaranteedState", "Read", true},
-    {"get_dex_catalogue_group", "GuaranteedState", "Read", true},
-    {"get_dex_device_history", "GuaranteedState", "Read", true},
-    {"get_dex_observation", "GuaranteedState", "Read", true},
-    {"get_dex_health", "GuaranteedState", "Read", true},
-    {"get_dex_trends", "GuaranteedState", "Read", true},
-    {"get_dex_overview", "GuaranteedState", "Read", true},
-    // #4037 — Guardian read twins (api-parity #2146 Batch A). Pinned against
-    // rest_api_v1.cpp's /api/v1/guaranteed-state/{status,rules,events,
-    // rules/{id}/status,agents/{id}/rules} routes.
-    {"get_guardian_status", "GuaranteedState", "Read", true},
-    {"list_guardian_rules", "GuaranteedState", "Read", true},
-    {"list_guardian_events", "GuaranteedState", "Read", true},
-    {"get_guardian_rule_status", "GuaranteedState", "Read", true},
-    {"get_guardian_device_guards", "GuaranteedState", "Read", true},
-    // #2146 Batch B2 — result-set MCP twins, pinned against rest_api_v1.cpp's
-    // 12-operation REST v1 result-set API (docs/scope-walking-design.md).
-    // The three async dispatch producers + reevaluate share
-    // execute_instruction's own Execution:Execute pair; the rest are owner-
-    // scoped, no RBAC gate in the handler (Infrastructure:Read/Write/Delete
-    // drive MCP tier classification only, matching validate_scope's own
-    // precedent of a registered pair with no backing perm_fn call).
-    //
-    // create_result_set_from_inventory_query is DELIBERATELY NOT listed here:
-    // its real RBAC gate is a genuine perm_fn(Inventory, Read) call (matching
-    // the REST twin exactly — see that tool's own permission-denied test),
-    // but its kToolSecurityRows/kWriteTools registration is Inventory:WRITE,
-    // because the tool genuinely creates a new result set (a write) and
-    // readOnlyHint/kWriteTools classification must stay truthful regardless
-    // of which permission happens to gate the read half of the work. This
-    // array's contract ("REST and MCP gate on the SAME securable/operation")
-    // does not hold for this one tool by design, so pinning it here would
-    // assert something false in one direction or fail in the other.
-    {"list_result_sets", "Infrastructure", "Read", true},
-    {"create_result_set", "Infrastructure", "Write", false},
-    {"create_result_set_from_tar_query", "Execution", "Execute", false},
-    {"create_result_set_from_instruction_result", "Execution", "Execute", false},
-    {"reevaluate_result_set", "Execution", "Execute", false},
-    {"get_result_set", "Infrastructure", "Read", true},
-    {"get_result_set_members", "Infrastructure", "Read", true},
-    {"get_result_set_lineage", "Infrastructure", "Read", true},
-    {"pin_result_set", "Infrastructure", "Write", false},
-    {"unpin_result_set", "Infrastructure", "Write", false},
-    {"delete_result_set", "Infrastructure", "Delete", false},
-    // #2146 Batch B3 (api-parity programme) — execution/fleet statistics +
-    // fleet visualization read twins. Pinned against rest_api_v1.cpp's
-    // GET /api/v1/execution-statistics{,/agents,/definitions} + GET
-    // /api/v1/statistics, and viz_routes.cpp's GET /api/v1/viz/fleet/topology
-    // + GET /api/v1/viz/host/{id}/topology — the SAME (securable, operation)
-    // each REST twin gates on.
-    {"get_execution_statistics", "Execution", "Read", true},
-    {"get_execution_statistics_by_agent", "Execution", "Read", true},
-    {"get_execution_statistics_by_definition", "Execution", "Read", true},
-    {"get_fleet_statistics", "Infrastructure", "Read", true},
-    {"get_fleet_topology", "Response", "Read", true},
-    {"get_host_topology", "Response", "Read", true},
-    // #2146 Batch B5 - offload targets, CA root-CSR export/subordinate-chain
-    // import, platform license, and software deployments. Pinned against
-    // offload_routes.cpp / ca_routes.cpp / rest_api_v1.cpp's own gates.
-    {"list_offload_targets", "Infrastructure", "Read", true},
-    {"create_offload_target", "Infrastructure", "Write", false},
-    {"get_offload_target", "Infrastructure", "Read", true},
-    {"delete_offload_target", "Infrastructure", "Write", false},
-    {"list_offload_target_deliveries", "Infrastructure", "Read", true},
-    {"export_ca_root_csr", "Security", "Read", true},
-    {"import_ca_chain", "Security", "Write", false},
-    {"get_platform_license", "License", "Read", true},
-    {"activate_platform_license", "License", "Write", false},
-    {"list_license_alerts", "License", "Read", true},
-    {"list_software_deployments", "SoftwareDeployment", "Read", true},
-    {"create_software_deployment", "SoftwareDeployment", "Execute", false},
-    {"rollback_software_deployment", "SoftwareDeployment", "Execute", false},
-    {"cancel_software_deployment", "SoftwareDeployment", "Execute", false},
-    // Wave 7 PR7.2 — app-usage read surface. Pinned against
-    // app_usage_routes.cpp's own gate (GET /api/v1/forensics/agents/{id}/
-    // app-usage), same (securable, operation) the MCP twin enforces.
-    {"get_agent_app_usage", "Forensics", "Read", true},
-    // #2146 A2-R4 (review finding, PR #4656) — approval-review read twins.
-    // Pinned against rest_api_v1.cpp's GET /api/v1/approvals and GET
-    // /api/v1/approvals/pending/count, same Approval:Read gate the MCP
-    // twins' tier_allows/perm_fn calls enforce.
-    {"list_pending_approvals", "Approval", "Read", true},
-    {"get_pending_approval_count", "Approval", "Read", true},
-    // M.9 software catalogue twins, pinned against
-    // GET /api/v1/inventory/software/catalogue{,/versions} (rest_api_v1.cpp): the same
-    // Inventory:Read gate the REST routes take through require_fleet_read.
-    {"query_software_catalogue", "Inventory", "Read", true},
-    {"get_software_versions", "Inventory", "Read", true},
-};
-
-} // namespace
+using yuzu::server::twin_table::kExpectedTwins;
 
 TEST_CASE("operator surface MCP twins: securable/operation parity with the REST routes",
           "[server][routes][mcp]") {
@@ -666,19 +728,29 @@ TEST_CASE("operator surface MCP twins: every tool satisfies the A5 contract",
         // would be the free-form-object footgun the spec forbids for any
         // tool that DOES take an argument — the original 11 rows here all
         // do. A tool that genuinely takes ZERO arguments (#4027's three
-        // list_tar_* tools, same shape as list_agents; #4037's
+        // list_echo_* tools, same shape as list_agents; #4037's
         // get_guardian_status/list_guardian_rules — the same "{}" shape
         // get_guardian_schemas already uses, outside this array) is not a
         // footgun; "{}" correctly documents "no arguments," it isn't a
         // lazily-typed free-form object. Exempted explicitly so the check
         // stays a real signal for every tool that DOES take arguments.
         static const std::unordered_set<std::string_view> kNoArgTools = {
-            "list_tar_process_tree_devices",
-            "list_tar_capture_sources_devices",
-            "list_tar_retention_paused",
+            "list_echo_process_tree_devices",
+            "list_echo_capture_sources_devices",
+            "list_echo_retention_paused",
             "get_guardian_status",
             "list_guardian_rules",
+            "get_guardian_policy_generation",
             "get_pending_approval_count",
+            "list_crypto_widgets",
+            "get_crypto_dashboard_layout",
+            "get_crypto_ca_stats",
+            "get_dex_score_policy",
+            "get_me",
+            // Inert for this tool: the check below rejects only the exact literal
+            // {"type":"object","properties":{}}, and get_rbac_enforcement's input schema also
+            // carries additionalProperties:false, so it passes with or without this entry.
+            "get_rbac_enforcement",
         };
         if (!kNoArgTools.contains(expected.tool))
             CHECK(schema_it->schema_json != R"({"type":"object","properties":{}})");
@@ -713,5 +785,101 @@ TEST_CASE("operator surface MCP twins: no MCP tool exists for any agent-authenti
         CHECK(name.find("commit_upload") == std::string::npos);
         CHECK(name.find("cancel_upload") == std::string::npos);
         CHECK(name.find("open_upload") == std::string::npos);
+    }
+}
+
+// ── #6065 PR-Q: the shared dispatch-denial wording ────────────────────────
+//
+// `describe_dispatch_denial` (dispatch_denial_text.hpp) is the ONE helper both
+// POST /api/v1/quarantine (kRest) and MCP's pre-dispatch dry run (kMcp) render
+// a chokepoint denial through. Today the surface argument is accepted and
+// unused, so the two surfaces must agree byte for byte; a later change that
+// differentiates the wording must update this pin deliberately.
+
+namespace {
+
+constexpr detail::DispatchDenialReason kAllDenialReasons[] = {
+    detail::DispatchDenialReason::Unclassified,      detail::DispatchDenialReason::Ambiguous,
+    detail::DispatchDenialReason::AnonymousOperator, detail::DispatchDenialReason::Forbidden,
+    detail::DispatchDenialReason::ApprovalRequired,  detail::DispatchDenialReason::KillSwitched,
+};
+
+detail::DispatchDenial denial_for(detail::DispatchDenialReason reason) {
+    return detail::DispatchDenial{reason, "Security", authz::Operation::Execute};
+}
+
+} // namespace
+
+TEST_CASE("describe_dispatch_denial: REST and MCP wording is byte-identical for every reason "
+          "(#6065 PR-Q)",
+          "[server][routes][mcp][quarantine]") {
+    for (const auto reason : kAllDenialReasons) {
+        CAPTURE(detail::to_string(reason));
+        const auto denial = denial_for(reason);
+        const auto rest = describe_dispatch_denial(reason, "firewall", "quarantine", denial,
+                                                   DenialSurface::kRest);
+        const auto mcp = describe_dispatch_denial(reason, "firewall", "quarantine", denial,
+                                                  DenialSurface::kMcp);
+        CHECK(rest.cls == mcp.cls);
+        CHECK(rest.message == mcp.message);
+        CHECK(rest.remediation == mcp.remediation);
+        CHECK_FALSE(rest.message.empty());
+    }
+}
+
+// Pure-move pin: the six strings below are the ones the helper carried while it was an
+// anonymous-namespace local of mcp_server.cpp (origin/dev), copied from THAT source and not
+// from dispatch_denial_text.hpp, so a drift introduced by the move shows up here.
+TEST_CASE("describe_dispatch_denial: the six pre-existing MCP strings are preserved verbatim "
+          "(#6065 PR-Q pure move)",
+          "[server][routes][mcp][quarantine]") {
+    using Reason = detail::DispatchDenialReason;
+    const auto text = [](Reason reason) {
+        return describe_dispatch_denial(reason, "firewall", "quarantine", denial_for(reason),
+                                        DenialSurface::kMcp);
+    };
+
+    for (const auto reason : {Reason::Unclassified, Reason::Ambiguous}) {
+        CAPTURE(detail::to_string(reason));
+        const auto t = text(reason);
+        CHECK(t.cls == DispatchDenialClass::kInvalidParams);
+        CHECK(t.message == "unknown or ambiguous plugin.action");
+        CHECK(t.remediation == "confirm the plugin/action name via discover_plugins or "
+                               "discover_instructions and re-call");
+    }
+    {
+        const auto t = text(Reason::AnonymousOperator);
+        CHECK(t.cls == DispatchDenialClass::kPermissionDenied);
+        CHECK(t.message ==
+              "dispatch denied: the caller has no resolved identity for Security:Execute");
+        CHECK(t.remediation == "this indicates a server-side identity-derivation fault, not a "
+                               "caller mistake; contact an administrator");
+    }
+    {
+        const auto t = text(Reason::Forbidden);
+        CHECK(t.cls == DispatchDenialClass::kPermissionDenied);
+        CHECK(t.message == "permission denied: Security:Execute");
+        CHECK(t.remediation == "the dispatching caller lacks this grant; request it, or dispatch "
+                               "as a caller who holds it");
+    }
+    {
+        const auto t = text(Reason::ApprovalRequired);
+        CHECK(t.cls == DispatchDenialClass::kPermissionDenied);
+        // The em dash (U+2014, UTF-8 E2 80 94) is part of the pre-existing wire string.
+        CHECK(t.message == "approval required for firewall.quarantine \xE2\x80\x94 this action "
+                           "requires either an admin caller or a redeemed approval ticket that "
+                           "this dispatch does not carry");
+        CHECK(t.remediation == "re-call using a supervised-tier MCP token, which mints and polls "
+                               "an approval ticket for this class of call, or dispatch as an "
+                               "admin caller");
+    }
+    {
+        const auto t = text(Reason::KillSwitched);
+        CHECK(t.cls == DispatchDenialClass::kPermissionDenied);
+        CHECK(t.message ==
+              "dispatch denied: the per-action kill switch is OFF for firewall.quarantine");
+        CHECK(t.remediation == "an operator has thrown an emergency stop for this plugin.action "
+                               "(set_plugin_kill_switch / PUT .../kill-switch); it must be "
+                               "re-enabled before this call can dispatch");
     }
 }

@@ -229,8 +229,10 @@ parse_kill_switch_scope(std::string_view plugin_raw, std::string_view action_raw
 /// action (`yuzu/protective_actions.hpp`): an action-level row for a protective
 /// pair, or a plugin-level row for a plugin that owns protective actions. Such
 /// a row never stops the protective actions and still gates any non-protective
-/// action the plugin declares (none today: `quarantine` declares exactly the
-/// four protective actions and `__guard__` dispatches only `push_rules`). The
+/// action the plugin declares: `firewall` is the first plugin with both kinds (a
+/// plugin-level `firewall` row never stops its four containment actions and still
+/// stops `firewall.state` and `firewall.rules`; `__guard__` dispatches only
+/// `push_rules`). The
 /// write surfaces use it to label the audit evidence so a stored OFF row is
 /// never read as proof of a stop. One list: both predicates come from the
 /// shared header.
@@ -240,15 +242,70 @@ parse_kill_switch_scope(std::string_view plugin_raw, std::string_view action_raw
     return yuzu::protective::is_protective_action(scope.plugin, scope.action);
 }
 
+/// Reason cap — an operator-entered free-text explanation for a kill-switch
+/// flip. Capped so a pathological submission can't bloat the audit/kill-
+/// switch row indefinitely; control characters other than tab rejected (it renders in an
+/// operator UI and lands in an audit `detail` string verbatim).
+inline constexpr std::size_t kMaxReasonBytes = 512;
+
+/// The most rows `PluginConfigStore::list_config` materialises (the REST and MCP lists truncate
+/// at it, and the System > Plugins panel says "First N shown"). One definition, so the store, the
+/// page and its caption cannot drift apart.
+inline constexpr std::size_t kListRowCap = 5000;
+
 /// The `plugin_config.kill_switch.set` audit detail: `enabled=<bool>`, plus
 /// `, protective_exempt=true` when the row covers a protective action (stored
-/// but never gating dispatch). One definition for the REST and MCP write
-/// surfaces so the documented evidence format cannot drift between them.
-[[nodiscard]] inline std::string kill_switch_set_detail(const KillSwitchScope& scope,
-                                                        bool enabled) {
+/// but never gating the protective actions), or `, protective_exempt=partial` for a
+/// plugin-level `firewall` row (it exempts the protective actions but still gates that plugin's
+/// ordinary ones, `state` and `rules`), plus `, reason="<text>"` when the operator gave one. The
+/// reason survives on the live row only until the next flip, so without
+/// it here the audit trail cannot answer "why was this switched off". It is
+/// already validated (<= 512 bytes, no control characters but tab) by
+/// `is_valid_reason`; this re-bounds it anyway so the evidence format never
+/// depends on a caller having validated, flattens tab to a space and backslash-
+/// escapes `\` and `"` so the quoted value cannot be confused with the fields
+/// around it. The cut never lands inside a multi-byte UTF-8 sequence (it backs up
+/// to the previous code point boundary) and a cut reason is flagged with a trailing
+/// `, reason_truncated=true`, so a shortened reason is never read as the whole one.
+/// One definition for the REST and MCP write surfaces so the documented evidence
+/// format cannot drift between them.
+[[nodiscard]] inline std::string kill_switch_set_detail(const KillSwitchScope& scope, bool enabled,
+                                                        std::string_view reason = {}) {
     std::string detail = enabled ? "enabled=true" : "enabled=false";
-    if (kill_switch_row_covers_protective(scope))
-        detail += ", protective_exempt=true";
+    if (kill_switch_row_covers_protective(scope)) {
+        // A plugin-level row (at any OS layer) for a plugin that also declares ordinary actions
+        // (today only `firewall`: `state`, `rules`) exempts the protective ones yet still gates
+        // the rest: `partial`, so a post-mortem cannot read it as a complete exemption.
+        // `__guard__` declares only protective actions, and an action-level row
+        // is exact: both stay `true`.
+        const bool partial =
+            scope.action.empty() &&
+            yuzu::protective::plugin_mixes_protective_and_ordinary_actions(scope.plugin);
+        detail += partial ? ", protective_exempt=partial" : ", protective_exempt=true";
+    }
+    if (!reason.empty()) {
+        std::size_t keep = reason.size() < kMaxReasonBytes ? reason.size() : kMaxReasonBytes;
+        // A continuation byte (10xxxxxx) at the cut means the cut tears a sequence: back up.
+        while (keep > 0 && keep < reason.size() &&
+               (static_cast<unsigned char>(reason[keep]) & 0xC0) == 0x80)
+            --keep;
+        const bool truncated = keep < reason.size();
+        detail += ", reason=\"";
+        for (const char c : reason.substr(0, keep)) {
+            const auto u = static_cast<unsigned char>(c);
+            if (c == '\\' || c == '"') {
+                detail += '\\';
+                detail += c;
+            } else if (u < 0x20 || u == 0x7F) {
+                detail += ' ';
+            } else {
+                detail += c;
+            }
+        }
+        detail += '"';
+        if (truncated)
+            detail += ", reason_truncated=true";
+    }
     return detail;
 }
 
@@ -287,12 +344,6 @@ resolve_kill_switch(std::string_view action, std::span<const KillSwitchRowView> 
     }
     return off;
 }
-
-/// Reason cap — an operator-entered free-text explanation for a kill-switch
-/// flip. Capped so a pathological submission can't bloat the audit/kill-
-/// switch row indefinitely; control characters rejected (it renders in an
-/// operator UI and lands in an audit `detail` string verbatim).
-inline constexpr std::size_t kMaxReasonBytes = 512;
 
 [[nodiscard]] inline bool is_valid_reason(std::string_view reason) {
     if (reason.size() > kMaxReasonBytes)

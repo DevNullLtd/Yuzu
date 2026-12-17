@@ -41,10 +41,14 @@
 /// `device_lens_routes.{hpp,cpp}` — deliberately outside that enforced set, see
 /// that file's own banner for why.
 
+#include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 
 #include "device_api.hpp"      // DeviceApi, DeviceListRow, DeviceDetail, DeviceReadError (ADR-0031 WS-A4)
 #include "dex_view_types.hpp"  // DexDispatchFn/DexResponsesFn/DexAuditFn/DexAgentResponse (store-free)
+#include "live_model.hpp"      // Live* row models + the live kind table/parsers (pure; #2146)
+#include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
+#include "response_provenance.hpp"  // CommandRecordLookupFn: the dispatch record of a command id
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -65,8 +69,8 @@ class HttpRouteSink;
 // ── Shared builders (REST-only today; #4033/#2146 Batch A) ─────────────────
 // PURE JSON builders — no httplib.h, no mcp_jsonrpc.hpp — used TODAY only by
 // REST's GET /api/v1/devices[/{id}]. MCP's pre-existing list_agents/
-// get_agent_details tools independently build an IDENTICAL 5-field shape
-// inline (mcp_server.cpp) — they are NOT refactored onto these by this PR
+// get_agent_details tools independently build the SAME 6-field shape (the 5 registry
+// fields plus `guardian_backend`, #2240) inline (mcp_server.cpp) — they are NOT refactored onto these by this PR
 // (out of scope; see #4033), so this pair does NOT yet satisfy the twin
 // recipe's Rule 1 (docs/api-twin-recipe.md §1: REST, MCP, and the dashboard
 // fragment must call the SAME function so no two transports can drift).
@@ -74,21 +78,25 @@ class HttpRouteSink;
 // comment claimed Rule 1 was already satisfied across REST+MCP — false; the
 // ledger's `twinned` status for these rows reflects the ledger's own
 // weaker, verified capability-level definition (docs/api-parity-ledger.md:
-// "a twin exists and is verified against the current source" — the 5-field
-// shape IS byte-identical across REST/MCP today), not Rule-1 same-function
-// conformance. Built from `DeviceApi`'s own typed rows (ADR-0031 WS-A4 wave 2
+// "a twin exists and is verified against the current source" — the key SET and
+// values match across REST/MCP; key ORDER does not, see below), not Rule-1
+// same-function conformance. Built from `DeviceApi`'s own typed rows (ADR-0031 WS-A4 wave 2
 // rewire — previously a raw `AgentRegistry` JSON entry; the served field set
-// is unchanged: agent_id/hostname/os/arch/agent_version) — deliberately NOT
+// is agent_id/hostname/os/arch/agent_version plus `guardian_backend`) — deliberately NOT
 // `DeviceRow` (the dashboard-fragment-only richer shape with online/tags/
 // dex_score; see this file's header). The builders exist so the NEW REST
-// routes match those tools' served shape byte-for-byte from day one, and so
+// routes match those tools' served shape from day one, and so
 // a future refactor of the MCP handlers has a function to call instead of a
 // third inline copy.
 
-/// PURE: one device row — `agent_id`/`hostname`/`os`/`arch`/`agent_version`,
-/// straight off `DeviceApi::DeviceListRow`'s fields (already defensively
-/// extracted at the seam — see `device_api.hpp`). Mirrors MCP
-/// `list_agents`'s inline row-building exactly.
+/// PURE: one device row: `agent_id`/`hostname`/`os`/`arch`/`agent_version`
+/// and `guardian_backend`, straight off `DeviceApi::DeviceListRow`'s fields (already
+/// defensively extracted at the seam, see `device_api.hpp`). `guardian_backend` is ALWAYS
+/// present (#2240): one of "legacy" | "spark" | "spark_failed" | "unwired", or JSON null when the
+/// device has not reported the heartbeat tag (never "legacy"; see
+/// `guardian_backend_fleet_tags.hpp`). MCP `list_agents` / `get_agent_details` mirror this by
+/// hand in `JObj` (same key set, same values, same null semantics; the key ORDER differs, so
+/// REST/MCP parity is semantic, not byte-identical).
 nlohmann::json device_agent_row_json(const DeviceListRow& row);
 
 /// PURE: the device DETAIL object — `device_agent_row_json`'s fields plus a
@@ -168,6 +176,8 @@ struct DeviceGuardRow {
     std::string name;       ///< the Guard's human name
     std::string state;      ///< "compliant" | "drifted" | "errored"
     std::string updated_at; ///< ISO of the evaluation that set it
+    bool order_uncertain{false};    ///< ordering of the persisted verdict cannot be proven
+    bool projection_pending{false}; ///< a retained event for this guard is not yet reflected
 };
 
 /// PURE: the DEX lens for one device — the per-device score + its signal summary
@@ -179,23 +189,27 @@ std::string render_device_dex_lens(const std::string& agent_id, int score,
 
 /// PURE: the Guardian lens for one device — compliance summary + per-guard state.
 /// `tabs=false` suppresses the own 3-chip bar (see render_device_lens_placeholder).
+///
+/// `unrepresented_pending` / `unrepresented_ids` are the device's retained pending events that
+/// have NO census row yet (#7217: the count is exact, the id list is capped by the store and the
+/// ids are agent-reported identifiers). When the count is above zero the lens renders a notice and
+/// NEVER the clean tile state: the tile uses the same warn tone and "ordering uncertain" wording as
+/// an order-uncertain guard, and an empty `guards` list is not rendered as "No guards evaluated"
+/// (the device has evidence the census does not show). Defaults of 0 / empty are not a no-op for the
+/// tile label: a lens with every guard compliant (100%) and either `uncertain>0` (a guard whose
+/// ordering is uncertain or whose retained event is unreflected) or a nonzero `unrepresented_pending`
+/// now labels the tile "Compliant, ordering uncertain" in the warn tone, where it used to read
+/// "Compliant"; every other input renders as before.
 std::string render_device_guardian_lens(const std::string& agent_id,
-                                        const std::vector<DeviceGuardRow>& guards, bool tabs = true);
+                                        const std::vector<DeviceGuardRow>& guards, bool tabs = true,
+                                        std::int64_t unrepresented_pending = 0,
+                                        const std::vector<std::string>& unrepresented_ids = {});
 
 /// PURE: the "Get live info" snapshot SHELL — a header + one auto-loading panel per
 /// live instruction (each div hx-gets /fragments/device/live/run?kind=…, which
 /// dispatches a real plugin instruction to the device and polls for the result).
 /// Live = queried on the agent NOW (no 30s heartbeat wait).
 std::string render_device_live_shell(const std::string& agent_id);
-
-/// One live process row: PID + name + the SHA-256 of its on-disk image + the
-/// resolved executable path (hash/path empty when unresolved).
-struct LiveProcess {
-    int pid = 0;
-    std::string name;
-    std::string sha256; ///< lowercase hex; "" if unresolved / too large / gone
-    std::string path;   ///< resolved exe path; "" if unresolved
-};
 
 /// PURE: render the live `processes/list_hashed` result — a PID/name/SHA-256
 /// table. The full list renders into the DOM but only the first 10 rows show;
@@ -205,53 +219,16 @@ std::string render_device_live_processes(const std::vector<LiveProcess>& procs);
 /// PURE: render a simple key/value live result (e.g. os_info/uptime) as a tile.
 std::string render_device_live_value(const std::string& label, const std::string& value);
 
-// ── Live snapshot v2: TAR-styled collapsible cards (feat/device-live-snapshot) ──
+// ── Live snapshot v2: Echo-styled collapsible cards (feat/device-live-snapshot) ──
 // Each card is fed by ONE live plugin action (process_tree joins a second), parsed
-// in device_routes.cpp and rendered by the typed PURE renderers below. All agent
-// fields are HTML-escaped at render. Mockup: docs/mockups/device-live-snapshot.html.
-
-/// One node of the live process tree (processes/list_tree → proc|pid|ppid|name|sha256|path).
-struct LiveProcNode {
-    std::uint32_t pid = 0;
-    std::uint32_t ppid = 0;
-    std::string name;
-    std::string sha256; ///< lowercase hex; "" if unresolved
-    std::string path;   ///< resolved exe path; "" if unresolved
-};
-
-/// One live TCP entry joined to a tree node by pid (network_diag/connections, Windows
-/// emits the owning pid). `listening` rows have no remote endpoint.
-struct LiveConn {
-    std::uint32_t pid = 0;
-    std::string remote_addr; ///< "" for a listener
-    int remote_port = 0;
-    int local_port = 0;
-    bool listening = false;
-};
-
-struct LiveArpEntry { std::string iface, ip, mac, type; };
-struct LiveDnsEntry { std::string name, record_type; };
-struct LiveListen { std::string proto, ip; int port = 0; long long pid = 0; };
-struct LiveConnRow { std::string proto, local, remote, state; };
-struct LiveService { std::string name, display, status, startup; };
-struct LiveUserRow { std::string user, host, logon_type, session; };
-struct LiveNetAddr { std::string adapter, ip; int prefix = 0; std::string gateway; };
-/// One volume's capacity reading (disk_space/free → disk|<path>|<total>|<free>|<percent_used>).
-struct LiveDiskVolume { std::string path; long long total = 0, free = 0; int percent_used = 0; };
-/// One TAR capture source's local state (tar/status → config|<src>_enabled / _live_rows).
-/// `dollar`/`category` are server-side presentation metadata (the agent schema registry
-/// is not linked into the server, so the source list is hand-held in device_routes.cpp;
-/// only sources the agent actually reports are rendered).
-struct LiveCaptureSource {
-    std::string name, dollar, category;
-    bool enabled = false;
-    long long live_rows = -1; ///< -1 = unknown (no count reported)
-};
+// by live_model.hpp (the typed Live* rows) and rendered by the typed PURE renderers
+// below. All agent fields are HTML-escaped at render. Mockup:
+// docs/mockups/device-live-snapshot.html.
 
 /// PURE renderers — one `.ls-tbl`/tree per card body, dark-theme, CSP-safe.
 /// render_device_live_tree reconstructs a parent→child tree from the flat node set
 /// (cycle/cap guarded) and joins `conns` by pid for the inline `tt-net` summary,
-/// mirroring the /tar process-tree viewer.
+/// mirroring the /echo process-tree viewer.
 std::string render_device_live_tree(const std::vector<LiveProcNode>& nodes,
                                     const std::vector<LiveConn>& conns);
 std::string render_device_live_arp(const std::vector<LiveArpEntry>& rows);
@@ -268,9 +245,9 @@ std::string render_device_live_capture_sources(const std::vector<LiveCaptureSour
 /// hardware-detail live kinds (disks/memory/processors/drivers/battery/thermal/smart/
 /// volumes/adapters/wifi) whose wire format is a flat `<row_prefix>|field1|field2|...`
 /// table with no bespoke typed-row struct. `columns` is the ordered raw column-name
-/// list from live_kinds.hpp's LiveKind::columns (drives both the table header labels
+/// list from live_model.hpp's LiveKind::columns (drives both the table header labels
 /// and each row's expected width); `rows` are the already-split, already-padded field
-/// vectors (device_routes.cpp render_live_result, one per matched line, prefix token
+/// vectors (live::parse_generic_rows, one per matched line, prefix token
 /// dropped). `raw_rows` are lines that did NOT match the row_prefix, preserved
 /// verbatim (full original line text) instead of being silently dropped -- each
 /// renders as its own full-width diagnostic row at the end of the table.
@@ -278,6 +255,12 @@ std::string render_device_live_capture_sources(const std::vector<LiveCaptureSour
 std::string render_device_live_generic(const std::vector<std::string>& columns,
                                        const std::vector<std::vector<std::string>>& rows,
                                        const std::vector<std::string>& raw_rows);
+
+/// PURE: the display header for a raw table column name, shared by every dashboard table that
+/// shows the same columns (the live generic panels above and the Hardware record's stored
+/// sections), so one column carries one header on every page. An unrecognised name is returned
+/// unchanged and UNESCAPED: the caller escapes it. Defined in device_ui.cpp.
+std::string device_column_label(const std::string& raw);
 
 /// PURE: honest not-found body (unknown / never-enrolled agent_id).
 std::string render_device_not_found(const std::string& agent_id);
@@ -315,7 +298,7 @@ public:
     /// `nullopt` = sees the whole fleet (global Infrastructure:Read grant, or
     /// RBAC enforcement is off); a present set = exactly those agent_ids (a
     /// present-EMPTY set on a degraded confinement read, fail-closed —
-    /// ADR-0042). Applied via `authz::in_scope` against `DeviceApi::list_devices()`'s
+    /// ADR-0042). Applied via `authz::in_scope` against `DeviceApi::list_devices_basic()`'s
     /// UNSCOPED rows — ADR-0031 WS-A4 wave 2 replaces the old pre-scoped
     /// `DevicesFn` provider with "unscoped API read + this seam's own filter",
     /// matching the REST/MCP siblings' pattern. An unwired closure is treated
@@ -339,9 +322,45 @@ public:
     using ResponsesFn = DexResponsesFn;
     using AuditFn = DexAuditFn;
 
+    /// The service-token ceiling over the pairs a "Get live info" card dispatches (the SAME function
+    /// the REST live read and the MCP `get_device_live` hold: `AuthRoutes::service_ceiling_pair`,
+    /// live_service_ceiling.hpp). The card dispatches as the system, so a service-scoped session
+    /// (`token_scope_service` non-empty) is held to the ITServiceOwner ceiling here BEFORE anything
+    /// is dispatched. UNWIRED means a service-scoped session is refused; a session that is not
+    /// service-scoped never reaches it and sees nothing different.
+    void set_service_ceiling_fn(live::ServiceCeilingFn fn) { service_ceiling_fn_ = std::move(fn); }
+
+    /// The server's own dispatch record of a command id (`ExecutionTracker::lookup_command_record`:
+    /// the plugin AND action the server dispatched it as, and the operator who dispatched it,
+    /// authored at the dispatch chokepoint and never taken from the id a caller supplies). The
+    /// "Get live info" result poll reads a stored row for a command id only when this record binds
+    /// BOTH the plugin and the action of the kind being polled AND is owned by the polling session
+    /// (`set_record_owner_admits_fn`), so a caller who knows another command's id (same plugin,
+    /// other action, or another operator's) cannot read its output through a kind it holds. Fails
+    /// CLOSED: UNWIRED (the poll answers "unavailable"), a miss, a degraded read, a record with no
+    /// action (written before the action was recorded), a record with no owner or another
+    /// operator's, or any mismatch reads no row. Set it BEFORE `register_routes`, like the ceiling
+    /// fn above.
+    void set_command_record_fn(CommandRecordLookupFn fn) { command_record_fn_ = std::move(fn); }
+
+    /// The owner-admits closure of the result poll (#9163): `(session, record)`, true only when the
+    /// record names the polling session as the operator who dispatched it. server.cpp builds ONE
+    /// (`execution_owner_key(session).owns(record)`) and injects the same object here and into the
+    /// other polls that bind an owner, so this route names no owner type. UNWIRED fails CLOSED: no
+    /// poll renders a result (the helper refuses an empty predicate), never "no owner check".
+    void set_record_owner_admits_fn(SessionRecordOwnerAdmitsFn fn) {
+        record_owner_admits_fn_ = std::move(fn);
+    }
+
+    /// The metrics registry the "Get live info" card counts two bounded signals on (no per-id
+    /// label, `live_outcome.hpp`): `yuzu_server_live_ceiling_no_verdict_total{surface="dashboard"}`
+    /// and `yuzu_server_live_result_record_lookup_degraded_total{reason}`. Borrowed, may be null
+    /// (no counting); the registry must outlive the routes. Set it before the first request.
+    void set_metrics(yuzu::MetricsRegistry* metrics) { metrics_ = metrics; }
+
     /// `api` is the store-free `DeviceApi` seam (identity/list data — ADR-0031
     /// WS-A4 wave 2); `visible_set_fn` is this route's OWN confinement filter
-    /// over `api->list_devices()`'s unscoped rows; `dex_score_fn` backs the
+    /// over `api->list_devices_basic()`'s unscoped rows; `dex_score_fn` backs the
     /// per-row/per-page DEX score; `dispatch_fn`/`responses_fn`/`audit_fn` back
     /// the live-info instruction dispatch (all borrowed/may be empty/null →
     /// graceful placeholder).
@@ -369,6 +388,10 @@ private:
     DispatchFn dispatch_fn_;
     ResponsesFn responses_fn_;
     AuditFn audit_fn_;
+    live::ServiceCeilingFn service_ceiling_fn_; // see set_service_ceiling_fn
+    CommandRecordLookupFn command_record_fn_;   // see set_command_record_fn
+    SessionRecordOwnerAdmitsFn record_owner_admits_fn_; // see set_record_owner_admits_fn
+    yuzu::MetricsRegistry* metrics_ = nullptr;  // see set_metrics
 };
 
 } // namespace yuzu::server

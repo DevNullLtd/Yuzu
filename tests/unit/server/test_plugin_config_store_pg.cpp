@@ -12,6 +12,7 @@
 
 #include "agent_registry.hpp"
 #include "capability_decls/core_dispatch_capabilities.hpp"
+#include "collection_settings_resolve.hpp"
 #include "command_capability.hpp"
 #include "dispatch_caller.hpp"
 #include "key_provider.hpp"
@@ -28,16 +29,21 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
+#include <map>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -331,6 +337,119 @@ TEST_CASE("A set secret decrypts under the deterministic scope_key AAD — the r
     CHECK(decrypt_stored("email", "smtp.password") == "second-value");
 }
 
+// ── open_secret_for_dispatch (ADR-3011): the one plaintext reader ────────
+
+namespace {
+std::string as_string(const yuzu::server::SecureBuffer& b) {
+    return std::string(reinterpret_cast<const char*>(b.data()), b.size());
+}
+} // namespace
+
+TEST_CASE("[pg][plugin_config][secret_open] set then open returns the exact bytes",
+          "[pg][store][plugin_config][secret_open]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    REQUIRE(w.store.set_secret("example", "it_a", "first-0123456789", "alice").has_value());
+    auto got = w.store.open_secret_for_dispatch("example", "it_a");
+    REQUIRE(got.has_value());
+    CHECK(as_string(*got) == "first-0123456789");
+
+    // A rotation is read at the next open: no cache.
+    REQUIRE(w.store.set_secret("example", "it_a", "second", "alice").has_value());
+    auto again = w.store.open_secret_for_dispatch("example", "it_a");
+    REQUIRE(again.has_value());
+    CHECK(as_string(*again) == "second");
+}
+
+TEST_CASE("[pg][plugin_config][secret_open] a key never set, a deleted key and another plugin's key "
+          "are NotFound",
+          "[pg][store][plugin_config][secret_open]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    auto missing = w.store.open_secret_for_dispatch("example", "never_set");
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error() == PluginConfigStore::Error::NotFound);
+
+    // Scoping: the same key name under another plugin is a different secret.
+    REQUIRE(w.store.set_secret("status", "it_a", "status-only", "alice").has_value());
+    auto other = w.store.open_secret_for_dispatch("example", "it_a");
+    REQUIRE_FALSE(other.has_value());
+    CHECK(other.error() == PluginConfigStore::Error::NotFound);
+
+    REQUIRE(w.store.delete_secret("status", "it_a").has_value());
+    auto deleted = w.store.open_secret_for_dispatch("status", "it_a");
+    REQUIRE_FALSE(deleted.has_value());
+    CHECK(deleted.error() == PluginConfigStore::Error::NotFound);
+
+    auto bad = w.store.open_secret_for_dispatch("Bad Plugin", "it_a");
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error() == PluginConfigStore::Error::InvalidInput);
+}
+
+TEST_CASE("[pg][plugin_config][secret_open] a row with an emptied sealed value is an error, never "
+          "NotFound or an empty secret",
+          "[pg][store][plugin_config][secret_open]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    REQUIRE(w.store.set_secret("example", "it_a", "value", "alice").has_value());
+    exec_sql(db.dsn(), "UPDATE plugin_config_store.secrets SET sealed_value = ''::bytea "
+                       "WHERE plugin = 'example' AND key = 'it_a'");
+    auto got = w.store.open_secret_for_dispatch("example", "it_a");
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == PluginConfigStore::Error::SecretUnavailable);
+}
+
+TEST_CASE("[pg][plugin_config][secret_open] a tampered blob fails, is counted and fires the audit hook",
+          "[pg][store][plugin_config][secret_open]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    std::vector<std::string> verbs;
+    w.codec.set_audit_hook(
+        [&verbs](std::string_view verb, const std::string&) { verbs.emplace_back(verb); });
+    REQUIRE(w.store.set_secret("example", "it_a", "value-to-tamper", "alice").has_value());
+    exec_sql(db.dsn(),
+             "UPDATE plugin_config_store.secrets "
+             "SET sealed_value = set_byte(sealed_value, length(sealed_value) - 1, "
+             "get_byte(sealed_value, length(sealed_value) - 1) # 255) "
+             "WHERE plugin = 'example' AND key = 'it_a'");
+    auto got = w.store.open_secret_for_dispatch("example", "it_a");
+    w.codec.set_audit_hook({}); // the hook captures a local: clear it before it goes away
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == PluginConfigStore::Error::SecretUnavailable);
+    CHECK_FALSE(w.codec.decrypt_failure_counts().empty());
+    CHECK(std::find(verbs.begin(), verbs.end(), "secret.decrypt_failure") != verbs.end());
+}
+
+TEST_CASE("[pg][plugin_config][secret_open] a closed store and an exhausted lease are Unavailable, "
+          "never NotFound",
+          "[pg][store][plugin_config][secret_open]") {
+    {
+        PgPool bad_pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nonexistent connect_timeout=1",
+                         .size = 1,
+                         .connect_timeout_s = 1}};
+        yuzu::test::TempDir keys{"yuzu_test_keys_"};
+        FileKeyProvider provider(keys.path);
+        SecretCodec codec(provider);
+        PluginConfigStore closed{bad_pool, codec};
+        REQUIRE_FALSE(closed.is_open());
+        auto got = closed.open_secret_for_dispatch("example", "it_a");
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error() == PluginConfigStore::Error::Unavailable);
+    }
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    REQUIRE(w.store.set_secret("example", "it_a", "value", "alice").has_value());
+    std::vector<PgPool::Lease> held;
+    for (std::size_t i = 0; i < w.pool.size(); ++i) {
+        auto lease = w.pool.try_acquire_for(std::chrono::milliseconds{1000});
+        REQUIRE(lease);
+        held.push_back(std::move(lease));
+    }
+    auto got = w.store.open_secret_for_dispatch("example", "it_a");
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == PluginConfigStore::Error::Unavailable);
+}
+
 TEST_CASE("set_secret rejects an empty or oversized plaintext as InvalidInput",
           "[pg][store][plugin_config][secrets]") {
     YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
@@ -551,6 +670,215 @@ TEST_CASE("Wave 8: ServerImpl's boot sequence actually calls "
     CHECK(block.find("Refusing to start") != std::string::npos);
 }
 
+TEST_CASE("Wave 11: ServerImpl's boot sequence actually calls "
+          "seed_kill_switch_default_off(\"remote_access_audit\", ...) and fails the boot "
+          "closed on a seed error — source tripwire against server.cpp, since a full "
+          "ServerImpl construction is not practical at the unit level",
+          "[server][killswitch][source_tripwire]") {
+    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(input.is_open());
+    const std::string source{std::istreambuf_iterator<char>(input),
+                             std::istreambuf_iterator<char>()};
+
+    const auto marker = source.find("seed_kill_switch_default_off(\n                    \"remote_access_audit\"");
+    REQUIRE(marker != std::string::npos);
+    const auto block_end = source.find("\n        }\n", marker);
+    REQUIRE(block_end != std::string::npos);
+    const auto block = source.substr(marker, block_end - marker);
+
+    CHECK(block.find("\"remote_access_audit\"") != std::string::npos);
+
+    // The call is gated on the store existing and the boot not already
+    // having failed — never unconditional.
+    const auto guard_start = source.rfind("if (plugin_config_store_ && !startup_failed_)",
+                                          marker);
+    REQUIRE(guard_start != std::string::npos);
+    CHECK(guard_start < marker);
+    // The guard must be this call's own, not an earlier seed's.
+    CHECK(source.substr(guard_start, marker - guard_start).find("seed_kill_switch_default_off") ==
+          std::string::npos);
+
+    CHECK(block.find("startup_failed_ = true;") != std::string::npos);
+    CHECK(block.find("Refusing to start") != std::string::npos);
+
+    // The seed reason is public (it is stored and shown to an operator): the exact text, split
+    // across two source literals, and no roadmap-wave wording.
+    CHECK(block.find("\"default-off: forensics class; enable per PUT \"") != std::string::npos);
+    CHECK(block.find("\"/api/v1/plugin-config/remote_access_audit/kill-switch\"") !=
+          std::string::npos);
+    CHECK(block.find("Wave 11") == std::string::npos);
+}
+
+namespace {
+
+// What the two kill readers answer for the component keys, through the fold they both call.
+std::map<std::string, bool> component_killed(PluginConfigStore& store) {
+    auto killed = yuzu::server::collection_settings::fold_kill_switches(
+        [&store](std::string_view plugin, std::string_view action) {
+            return store.get_kill_switch(plugin, action);
+        });
+    REQUIRE(killed.has_value());
+    std::erase_if(*killed,
+                  [](const auto& kv) { return !kv.first.starts_with("components"); });
+    return *killed;
+}
+
+} // namespace
+
+TEST_CASE("component kill switches: precedence of the plugin row and the action rows",
+          "[pg][store][plugin_config][killswitch]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+
+    SECTION("no row: every key reads on") {
+        for (const auto& [key, off] : component_killed(w.store))
+            CHECK_FALSE(off);
+    }
+
+    SECTION("a plugin-wide off beside an operator's enabled native row") {
+        REQUIRE(w.store.set_kill_switch("components", "", false, "off", "bob").has_value());
+        REQUIRE(w.store.set_kill_switch("components", "native", true, "on", "bob")
+                    .has_value());
+        const auto killed = component_killed(w.store);
+        CHECK(killed.at("components"));
+        CHECK(killed.at("components_java"));
+        CHECK(killed.at("components_python"));
+        CHECK(killed.at("components_node"));
+        CHECK_FALSE(killed.at("components_native"));
+    }
+
+    SECTION("a plugin-wide off with no action row: all five read off") {
+        REQUIRE(w.store.set_kill_switch("components", "", false, "off", "bob").has_value());
+        const auto killed = component_killed(w.store);
+        CHECK(killed.size() == 5);
+        for (const auto& [key, off] : killed)
+            CHECK(off);
+    }
+
+    SECTION("an action=native off row alone reads only native off") {
+        REQUIRE(w.store.set_kill_switch("components", "native", false, "off", "bob")
+                    .has_value());
+        for (const auto& [key, off] : component_killed(w.store))
+            CHECK(off == (key == "components_native"));
+    }
+
+    SECTION("an action=sweep off row alone reads the collector off and every kind on") {
+        REQUIRE(w.store.set_kill_switch("components", "sweep", false, "off", "bob")
+                    .has_value());
+        for (const auto& [key, off] : component_killed(w.store))
+            CHECK(off == (key == "components"));
+    }
+
+    SECTION("a plugin-wide off beside an enabled sweep row still reads the collector off") {
+        REQUIRE(w.store.set_kill_switch("components", "", false, "off", "bob").has_value());
+        REQUIRE(w.store.set_kill_switch("components", "sweep", true, "on", "bob")
+                    .has_value());
+        CHECK(component_killed(w.store).at("components"));
+    }
+
+    SECTION("an enabled sweep row alone changes nothing") {
+        REQUIRE(w.store.set_kill_switch("components", "sweep", true, "on", "bob")
+                    .has_value());
+        for (const auto& [key, off] : component_killed(w.store))
+            CHECK_FALSE(off);
+    }
+}
+
+TEST_CASE("ServerImpl's boot sequence seeds no components kill switch, at either level "
+          "— source tripwire against server.cpp, since a full ServerImpl construction is not "
+          "practical at the unit level",
+          "[server][killswitch][source_tripwire]") {
+    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(input.is_open());
+    const std::string source{std::istreambuf_iterator<char>(input),
+                             std::istreambuf_iterator<char>()};
+
+    CHECK(source.find(std::string{"seed_action_kill_"} + "switch_default_off") == std::string::npos);
+    CHECK(source.find("seed_kill_switch_default_off(\n                    \"components\"") ==
+          std::string::npos);
+}
+
+TEST_CASE("ServerImpl's boot sequence actually calls "
+          "seed_kill_switch_default_off(\"process_introspect\", ...) and fails the boot "
+          "closed on a seed error — source tripwire against server.cpp, since a full "
+          "ServerImpl construction is not practical at the unit level",
+          "[server][killswitch][source_tripwire]") {
+    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(input.is_open());
+    const std::string source{std::istreambuf_iterator<char>(input),
+                             std::istreambuf_iterator<char>()};
+
+    const auto marker = source.find("seed_kill_switch_default_off(\n                    \"process_introspect\"");
+    REQUIRE(marker != std::string::npos);
+    const auto block_end = source.find("\n        }\n", marker);
+    REQUIRE(block_end != std::string::npos);
+    const auto block = source.substr(marker, block_end - marker);
+
+    // The call is gated on the store existing and the boot not already
+    // having failed — never unconditional.
+    const auto guard_start = source.rfind("if (plugin_config_store_ && !startup_failed_)",
+                                          marker);
+    REQUIRE(guard_start != std::string::npos);
+    CHECK(guard_start < marker);
+    // The guard must be this call's own, not an earlier seed's.
+    CHECK(source.substr(guard_start, marker - guard_start).find("seed_kill_switch_default_off") ==
+          std::string::npos);
+
+    CHECK(block.find("startup_failed_ = true;") != std::string::npos);
+    CHECK(block.find("Refusing to start") != std::string::npos);
+
+    // The seed reason is public (it is stored and shown to an operator): the exact text, split
+    // across two source literals, and no roadmap-wave wording.
+    CHECK(block.find("\"default-off: forensics class; enable per PUT \"") != std::string::npos);
+    CHECK(block.find("\"/api/v1/plugin-config/process_introspect/kill-switch\"") !=
+          std::string::npos);
+    CHECK(block.find("Wave ") == std::string::npos);
+}
+
+TEST_CASE("ServerImpl's boot sequence seeds NO default-off kill switch for file_search, and the five "
+          "remaining plugin-level seeds are still present and still fail the boot closed — source "
+          "tripwire against server.cpp, since a full ServerImpl construction is not practical at the "
+          "unit level",
+          "[server][killswitch][source_tripwire]") {
+    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(input.is_open());
+    const std::string source{std::istreambuf_iterator<char>(input),
+                             std::istreambuf_iterator<char>()};
+
+    // Every plugin-level seed call, by its first argument (a string literal on the line after the
+    // opening parenthesis), with the text of the block it sits in.
+    constexpr std::string_view kCall = "seed_kill_switch_default_off(";
+    std::map<std::string, std::string> seeded;
+    for (auto at = source.find(kCall); at != std::string::npos; at = source.find(kCall, at + 1)) {
+        auto quote = source.find_first_not_of(" \n", at + kCall.size());
+        REQUIRE(quote != std::string::npos);
+        if (source[quote] != '"')
+            continue; // the declaration or a non-literal use is not a seed of a named plugin
+        const auto name_end = source.find('"', quote + 1);
+        REQUIRE(name_end != std::string::npos);
+        const auto block_end = source.find("\n        }\n", at);
+        REQUIRE(block_end != std::string::npos);
+        seeded[source.substr(quote + 1, name_end - quote - 1)] = source.substr(at, block_end - at);
+    }
+
+    // file_search ships ON: a seed that is added back fails this case. An OFF row exists only when
+    // an operator sets it, and nothing here turns one on.
+    CHECK(seeded.find("file_search") == seeded.end());
+
+    // The five plugins that still start off, each failing the boot closed on a seed error.
+    const std::set<std::string> still_off = {"execution_artifacts", "browser_inventory", "privacy_permissions",
+                                             "remote_access_audit", "process_introspect"};
+    std::set<std::string> present;
+    for (const auto& [name, block] : seeded) {
+        present.insert(name);
+        INFO(name);
+        CHECK(block.find("startup_failed_ = true;") != std::string::npos);
+        CHECK(block.find("Refusing to start") != std::string::npos);
+        CHECK(block.find("/api/v1/plugin-config/" + name + "/kill-switch") != std::string::npos);
+    }
+    CHECK(present == still_off);
+}
+
 TEST_CASE("set_kill_switch rejects an invalid reason as InvalidInput",
           "[pg][store][plugin_config][killswitch]") {
     YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
@@ -671,7 +999,7 @@ TEST_CASE("#3265: a stored kill-switch row for __guard__.push_rules is informati
 
 TEST_CASE("A degraded/unopened store makes action_allowed return false, never true",
           "[server][config][killswitch]") {
-    PgPool bad_pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nonexistent",
+    PgPool bad_pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nonexistent connect_timeout=1",
                      .size = 1,
                      .connect_timeout_s = 1}};
     yuzu::test::TempDir keys{"yuzu_test_keys_"};
@@ -706,11 +1034,9 @@ TEST_CASE("list_config caps at kListRowCap rows and only flags truncated past th
     YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
     Wired w{db.dsn()};
 
-    // Mirrors plugin_config_store.cpp's anonymous-namespace `kListRowCap`.
-    // Not exposed via the header (deliberately internal/defensive, see the
-    // .cpp's comment) — hardcoded here, so this MUST track that constant if
-    // it ever changes.
-    constexpr int kListRowCap = 5000;
+    // The store's own cap, read from the one shared constant (the Plugins and updates panel's
+    // `row_cap` reads it too), so this test cannot drift from what the store enforces.
+    constexpr int kListRowCap = static_cast<int>(yuzu::server::plugin_config::kListRowCap);
 
     // Bulk-seed exactly kListRowCap rows for one plugin via a single
     // server-side INSERT ... SELECT FROM generate_series, straight through
@@ -887,6 +1213,10 @@ TEST_CASE("PluginConfigStore: a per-OS ON row never widens an OFF plugin row, an
     REQUIRE(w.store.set_kill_switch("p", "", true, "R1", "ops", "windows").has_value());
 
     CHECK_FALSE(w.store.kill_switch_decision("p", "a").has_value());
+    // Off for every OS by a row that was read: a value, holding nullopt.
+    const auto checked = w.store.kill_switch_decision_checked("p", "a");
+    REQUIRE(checked.has_value());
+    CHECK_FALSE(checked->has_value());
     auto e = w.store.get_kill_switch("p", "", "windows");
     REQUIRE(e.has_value());
     CHECK_FALSE(e->enabled);
@@ -921,8 +1251,14 @@ TEST_CASE("PluginConfigStore: with no per-OS rows no OS is withheld; an action@o
     REQUIRE(w.store.set_kill_switch("p", "a", true, "x", "ops").has_value());
     CHECK(w.store.kill_switch_decision("p", "a")->empty());
     CHECK(w.store.kill_switch_decision("p", "b")->empty());
+    const auto allowed = w.store.kill_switch_decision_checked("p", "b");
+    REQUIRE(allowed.has_value());
+    REQUIRE(allowed->has_value());
+    CHECK((*allowed)->empty());
 
     REQUIRE(w.store.seed_kill_switch_default_off("p", "off", "darwin"));
+    CHECK(w.store.kill_switch_decision_checked("p", "b").value() ==
+          std::unordered_set<std::string>{"darwin"});
     CHECK(*w.store.kill_switch_decision("p", "b") == std::unordered_set<std::string>{"darwin"});
     REQUIRE(w.store.set_kill_switch("p", "b", true, "act", "ops", "darwin").has_value());
     CHECK(w.store.kill_switch_decision("p", "b")->empty());
@@ -944,7 +1280,7 @@ TEST_CASE("PluginConfigStore: an invalid os is refused and writes no row",
 
 TEST_CASE("PluginConfigStore: a degraded store yields no kill-switch decision (fail closed)",
           "[server][config][killswitch]") {
-    PgPool bad_pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nonexistent",
+    PgPool bad_pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nonexistent connect_timeout=1",
                      .size = 1,
                      .connect_timeout_s = 1}};
     yuzu::test::TempDir keys{"yuzu_test_keys_"};
@@ -954,6 +1290,9 @@ TEST_CASE("PluginConfigStore: a degraded store yields no kill-switch decision (f
     REQUIRE_FALSE(store.is_open());
     CHECK_FALSE(store.kill_switch_decision("firewall", "block").has_value());
     CHECK_FALSE(store.action_allowed("firewall", "block"));
+    const auto checked = store.kill_switch_decision_checked("firewall", "block");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::Unavailable);
 }
 
 // An OPEN store whose read fails must collapse to "no decision" too, never to an
@@ -975,8 +1314,11 @@ TEST_CASE("PluginConfigStore: an exhausted lease yields no kill-switch decision 
     }
     REQUIRE(w.store.is_open());
     // action_allowed is kill_switch_decision(...).has_value(): not re-asserted
-    // here, it would cost a second deterministic 300 ms wait.
+    // here, it would cost a further deterministic 300 ms wait.
     CHECK_FALSE(w.store.kill_switch_decision("p", "a").has_value());
+    const auto checked = w.store.kill_switch_decision_checked("p", "a");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::Unavailable);
 }
 
 TEST_CASE("PluginConfigStore: a failed kill-switch query yields no decision (fail closed)",
@@ -987,4 +1329,17 @@ TEST_CASE("PluginConfigStore: a failed kill-switch query yields no decision (fai
     REQUIRE(w.store.is_open());
     CHECK_FALSE(w.store.kill_switch_decision("p", "a").has_value());
     CHECK_FALSE(w.store.action_allowed("p", "a"));
+    const auto checked = w.store.kill_switch_decision_checked("p", "a");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::Unavailable);
+}
+
+TEST_CASE("PluginConfigStore: an unparseable kill-switch scope is InvalidInput, never allowed",
+          "[pg][store][plugin_config][killswitch]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    const auto checked = w.store.kill_switch_decision_checked("Not A Plugin", "a");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::InvalidInput);
+    CHECK_FALSE(w.store.kill_switch_decision("Not A Plugin", "a").has_value());
 }

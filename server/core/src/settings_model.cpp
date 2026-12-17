@@ -4,7 +4,21 @@
 
 #include "settings_model.hpp"
 
+#include "plural.hpp"
+#include "web_utils.hpp"
+
+#include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+
+#include <spdlog/spdlog.h>
+
+namespace yuzu::server {
+extern const std::string kEchoRetentionTiersTsv; // docs/capability-registries/echo_retention_tiers.tsv
+}
 
 namespace yuzu::server::settings_model {
 
@@ -77,7 +91,7 @@ std::string sanitize_url_userinfo(std::string_view url) {
     //         the authority boundary to the end of the string.
     //
     //   Round 3's own scheme scan shipped one further defect (CDX-01, found
-    //   by adversarial review of round 3 itself, /home/dgr/advrev-4028):
+    //   by adversarial review of round 3 itself, /home/<user>/advrev-4028):
     //   it accepted a DIGIT (or '+'/'-'/'.') as the FIRST scheme byte,
     //   contrary to the RFC 3986 grammar it claimed to implement (scheme
     //   requires ALPHA first). A schemeless credential URL whose "username"
@@ -179,13 +193,16 @@ nlohmann::json build_gateway_settings(const Config& cfg, bool gateway_enabled,
     return j;
 }
 
-nlohmann::json build_server_config_settings(const Config& cfg) {
+nlohmann::json build_server_config_settings(const Config& cfg,
+                                            std::int64_t session_absolute_lifetime_seconds) {
     nlohmann::json j;
     j["agent_grpc_address"] = cfg.listen_address;
     j["management_grpc_address"] = cfg.management_address;
     j["web_address"] = cfg.web_address;
     j["web_port"] = cfg.web_port;
     j["session_timeout_seconds"] = static_cast<std::int64_t>(cfg.session_timeout.count());
+    j["session_inactivity_seconds"] = static_cast<std::int64_t>(cfg.session_inactivity_secs);
+    j["session_absolute_lifetime_seconds"] = session_absolute_lifetime_seconds;
     j["max_agents"] = static_cast<std::int64_t>(cfg.max_agents);
     j["auth_config_path"] = cfg.auth_config_path.string();
     j["rate_limit_per_ip"] = cfg.rate_limit;
@@ -216,11 +233,227 @@ nlohmann::json build_mcp_settings(const Config& cfg) {
     return j;
 }
 
-nlohmann::json build_data_retention_settings(const Config& cfg) {
+const std::vector<echo_retention::EchoRetentionTier>* embedded_echo_retention_tiers() {
+    static const auto parsed = [] {
+        auto p = echo_retention::parse_echo_retention_tiers(kEchoRetentionTiersTsv);
+        if (!p)
+            spdlog::error("embedded Echo retention tier table is unreadable: {}", p.error());
+        return p;
+    }();
+    return parsed ? &*parsed : nullptr;
+}
+
+nlohmann::json build_data_retention_settings(
+    const Config& cfg, const RetentionEnforced& enforced,
+    const std::vector<echo_retention::EchoRetentionTier>* tiers) {
+    const auto opt = [](const std::optional<int>& v) {
+        return v ? nlohmann::json(*v) : nlohmann::json(nullptr);
+    };
     nlohmann::json j;
-    j["response_retention_days"] = cfg.response_retention_days;
-    j["audit_retention_days"] = cfg.audit_retention_days;
+    j["response_retention_days"] = cfg.response_retention_days.get();
+    j["audit_retention_days"] = cfg.audit_retention_days.get();
+    j["guardian_event_retention_days"] = cfg.guardian_event_retention_days.get();
+    j["enforced"] = {{"response_retention_days", opt(enforced.response_retention_days)},
+                     {"audit_retention_days", opt(enforced.audit_retention_days)},
+                     {"guardian_event_retention_days", opt(enforced.guardian_event_retention_days)}};
+    if (!tiers) {
+        j["echo"] = nullptr;
+    } else {
+        auto rows = nlohmann::json::array();
+        for (const auto& t : *tiers) {
+            const auto depth = echo_retention::guaranteed_depth_seconds(t);
+            rows.push_back({{"source", t.source},
+                            {"tier", t.tier},
+                            {"limit_kind", t.row_count ? "rows" : "seconds"},
+                            {"limit", t.limit},
+                            {"bucket_seconds", echo_retention::bucket_seconds(t.tier)},
+                            {"guaranteed_depth_seconds",
+                             depth ? nlohmann::json(*depth) : nlohmann::json(nullptr)},
+                            {"budget_dependent", echo_retention::budget_dependent(t.tier)}});
+        }
+        j["echo"] = {{"tick_seconds", echo_retention::kEchoRetentionTickSeconds},
+                     {"db_budget_bytes", yuzu::kEchoDbBudgetBytesDefault},
+                     {"tiers", rows}};
+    }
     return j;
+}
+
+namespace {
+
+std::string days_text(int n) {
+    if (n <= 0)
+        return "No expiry";
+    return plural_count(n, "day", "days");
+}
+
+std::string with_thousands(std::int64_t n) {
+    // Unsigned magnitude: negating INT64_MIN as a signed value is undefined.
+    const std::uint64_t mag = n < 0 ? 0 - static_cast<std::uint64_t>(n) : static_cast<std::uint64_t>(n);
+    std::string d = std::to_string(mag);
+    std::string out;
+    for (std::size_t i = 0; i < d.size(); ++i) {
+        if (i != 0 && (d.size() - i) % 3 == 0)
+            out += ',';
+        out += d[i];
+    }
+    return n < 0 ? "-" + out : out;
+}
+
+} // namespace
+
+std::string echo_duration_text(std::int64_t seconds) {
+    constexpr std::int64_t kDay = 86400;
+    if (seconds < 3600)
+        return "Under an hour";
+    if (seconds < kDay)
+        return plural_count(seconds / 3600, "hour", "hours");
+    const std::int64_t days = seconds / kDay;
+    if (days < 14)
+        return plural_count(days, "day", "days");
+    if (days < 60)
+        return days % 7 == 0 ? plural_count(days / 7, "week", "weeks") : plural_count(days, "day", "days");
+    return plural_count(days / 30, "month", "months");
+}
+
+namespace {
+
+constexpr std::array<std::string_view, 4> kTierCols{"hourly", "daily", "monthly", "boot"};
+
+std::string render_echo_tiers(const nlohmann::json& echo) {
+    struct SourceRow {
+        std::string source;
+        std::array<std::string, 4> cell;
+        std::optional<std::int64_t> depth;
+        bool budget_dependent = false;
+    };
+    std::vector<SourceRow> rows;
+    const auto tiers = echo.value("tiers", nlohmann::json::array());
+    if (tiers.is_array()) {
+        for (const auto& t : tiers) {
+            if (!t.is_object() || !t.contains("source") || !t.at("source").is_string() ||
+                !t.contains("limit") || !t.at("limit").is_number_integer())
+                continue;
+            const auto src = t.at("source").get<std::string>();
+            auto it = std::find_if(rows.begin(), rows.end(),
+                                   [&](const SourceRow& r) { return r.source == src; });
+            if (it == rows.end()) {
+                rows.push_back({src, {}, std::nullopt});
+                it = rows.end() - 1;
+            }
+            const auto tier = t.value("tier", std::string{});
+            const auto kind = t.value("limit_kind", std::string{});
+            const auto limit = t.at("limit").get<std::int64_t>();
+            const auto col_it = std::find(kTierCols.begin(), kTierCols.end(), tier);
+            if (col_it != kTierCols.end()) {
+                auto& cell = it->cell[static_cast<std::size_t>(col_it - kTierCols.begin())];
+                if (kind == "rows")
+                    cell = with_thousands(limit) + (limit == 1 ? " row" : " rows");
+                else if (kind == "seconds")
+                    cell = echo_duration_text(limit);
+            }
+            if (tier == "hourly" && t.value("budget_dependent", false))
+                it->budget_dependent = true;
+            if (kind == "seconds" && t.contains("guaranteed_depth_seconds") &&
+                t.at("guaranteed_depth_seconds").is_number_integer()) {
+                const auto d = t.at("guaranteed_depth_seconds").get<std::int64_t>();
+                it->depth = it->depth ? std::max(*it->depth, d) : d;
+            }
+        }
+    }
+    std::string html = "<div class=\"tw echo-tiers\">";
+    if (echo.contains("db_budget_bytes") && echo.at("db_budget_bytes").is_number_integer()) {
+        // Both figures come from the payload: the budget is configurable, so no default is
+        // quoted here. MiB is rounded to the nearest whole number (no `bytes + half` overflow).
+        const auto bytes = echo.at("db_budget_bytes").get<std::int64_t>();
+        constexpr std::int64_t kMiB = 1048576;
+        const auto mib = bytes / kMiB + (bytes % kMiB >= kMiB / 2 ? 1 : 0);
+        html += "<p class=\"hint\" style=\"padding:12px 16px 0\">Byte budget per "
+                "device: " +
+                with_thousands(bytes) + " bytes (" + with_thousands(mib) +
+                " MiB); hourly history is kept while the device is within it.</p>";
+    }
+    html +=
+        "<table><caption>Echo capture sources</caption><thead><tr>"
+        "<th>Source</th><th>Hourly</th><th>Daily</th><th>Monthly</th><th>Boot</th>"
+        "<th>Look again after</th></tr></thead><tbody>";
+    for (const auto& r : rows) {
+        html += "<tr><td class=\"mono\">" + html_escape(r.source) + "</td>";
+        for (std::size_t i = 0; i < r.cell.size(); ++i)
+            html += "<td>" + r.cell[i] +
+                    (i == 0 && r.budget_dependent ? " <span class=\"pill info\">budget-dependent</span>"
+                                                  : "") +
+                    "</td>";
+        html += "<td class=\"look\">";
+        html += r.depth ? echo_duration_text(*r.depth)
+                        : "<span class=\"hint\">No guarantee: budget-dependent</span>";
+        html += "</td></tr>";
+    }
+    html += "</tbody></table></div>"
+            "<p class=\"hint\" style=\"padding:12px 16px 14px\">Look again after is the depth "
+            "held while the device is within its byte budget, counted from the start of the "
+            "bucket on the agent's clock; it is the deepest guaranteed tier. A device over budget "
+            "removes hourly rows older than 48 hours (5 days for per-process performance). Daily "
+            "rows are kept for the time shown in the Daily column. ";
+    const auto tick = echo.value("tick_seconds", 0);
+    if (tick > 0)
+        html += "Old rows are pruned every " + std::to_string(tick) +
+                " s, so a row can outlive its window by about one tick, more under a "
+                "backlog. ";
+    html += "A paused or errored source is never pruned. An agent offline past a tier's catch-up "
+            "window leaves a gap in that tier, not a deeper tier. These are this release's agent "
+            "defaults, not per-device readings.</p>";
+    return html;
+}
+
+} // namespace
+
+std::string render_retention_table(const nlohmann::json& v) {
+    struct Row {
+        const char* label;
+        const char* key;
+        const char* flag;
+    };
+    static constexpr Row kRows[] = {
+        {"Instruction responses", "response_retention_days", "--response-retention-days"},
+        {"Audit log", "audit_retention_days", "--audit-retention-days"},
+        {"Guardian events", "guardian_event_retention_days", "--guardian-event-retention-days"},
+    };
+    const auto& enforced = v.contains("enforced") ? v.at("enforced") : nlohmann::json::object();
+
+    std::string html =
+        "<div class=\"tw\"><table><thead><tr><th>Data</th><th>Kept for</th><th>Set with</th>"
+        "</tr></thead><tbody>";
+    for (const auto& r : kRows) {
+        html += "<tr><td>";
+        html += r.label;
+        html += "</td><td>";
+        const bool known = enforced.contains(r.key) && enforced.at(r.key).is_number_integer();
+        if (!known) {
+            html += "<span class=\"pill idle\">Unknown</span>";
+        } else {
+            const int in_force = enforced.at(r.key).get<int>();
+            html += days_text(in_force);
+            const int stored = v.value(r.key, in_force);
+            if (stored != in_force) {
+                html += " <span class=\"pill warn\">Stored value " + days_text(stored) +
+                        " is not in force</span><div class=\"hint\">Restarting does not apply it. "
+                        "Set the startup option to " +
+                        std::to_string(stored) + " and restart, or set the stored value back to " +
+                        std::to_string(in_force) + ".</div>";
+            }
+        }
+        html += "</td><td class=\"mono\">";
+        html += r.flag;
+        html += "</td></tr>";
+    }
+    html += "</tbody></table></div>"
+            "<p class=\"hint\" style=\"padding:12px 16px 14px\">A shorter window applies to rows "
+            "written after the change; existing rows keep the window they were written with. Audit "
+            "entries are removed at most 25,000 per cleanup pass, so the audit window is a minimum."
+            "</p>";
+    if (v.contains("echo") && v.at("echo").is_object())
+        html += render_echo_tiers(v.at("echo"));
+    return html;
 }
 
 nlohmann::json build_analytics_settings(const Config& cfg) {
