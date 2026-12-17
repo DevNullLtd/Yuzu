@@ -316,6 +316,8 @@ List and query running processes. Demonstrates multi-row results and aggregation
 | `query` | `crossplatform.process.query` | Search processes by name substring |
 | `detail` | `crossplatform.process.detail` | Owner, start time, state, CPU, memory, threads, handles and I/O per process, then a summary row that says whether the answer is whole; optional `pid`, `name`, `user` and `min_age` filters |
 
+`list`, `list_hashed`, `list_tree` and `query` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
+
 #### Python: Check if a Process is Running Across the Fleet
 
 ```python
