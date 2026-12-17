@@ -44,6 +44,9 @@ spec:
         description: >
           Only processes whose name contains this text, compared without
           regard to ASCII case, e.g. "svchost". Unset lists every process.
+          On Linux and macOS a name of 15 bytes or more may have been cut
+          by the kernel: a process whose name is the start of this text is
+          left out and makes the answer partial.
         validation:
           maxLength: 256
 
@@ -212,7 +215,9 @@ spec:
         displayName: Process Name Filter
         description: >
           Only processes whose name contains this text, compared without
-          regard to ASCII case, e.g. "sshd".
+          regard to ASCII case, e.g. "sshd". On Linux and macOS a name of 15
+          bytes or more may have been cut by the kernel: a process whose name
+          is the start of this text is left out and counted as unevaluated.
         validation:
           maxLength: 256
       user:
@@ -245,7 +250,7 @@ spec:
       - name: row_kind
         type: string
         discriminator: true
-        description: 'Row shape discriminator (the wire row''s leading tag). Values: process (one per process that passed the filters), summary (exactly one, always last). Both kinds have every column: a process row leaves the summary columns empty and the summary row leaves the process columns empty, so the summary row is a data row to column matchers, with empty process columns.'
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: process (one per process that passed the filters), summary (exactly one, always last, in an answer that was not refused). Both kinds have every column: a process row leaves the summary columns empty and the summary row leaves the process columns empty, so the summary row is a data row to column matchers, with empty process columns.'
         values: [process, summary]
         example: "process"
         platforms: [windows, linux, darwin]
@@ -266,7 +271,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: owner_id
         type: string
-        description: 'process rows: the id of the account the process runs as: the effective uid on Linux and macOS, the SID of the process tokens user on Windows. Values: a decimal uid or an S-1-... SID, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        description: 'process rows: the id of the account the process runs as: the effective uid on Linux and macOS, the SID of the user of the process token on Windows. Values: a decimal uid or an S-1-... SID, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
         example: "1000"
         platforms: [windows, linux, darwin]
       - name: owner_name
@@ -276,7 +281,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: owner_name_status
         type: string
-        description: 'process rows: why owner_name has or lacks a value. Values: ok, not_found (no account has the id), lookup_failed, oversized, invalid_id, not_attempted (no lookup was made: no owner id, past the id limit or past the time budget), or the name reads own cause when it did not complete: deadline_exceeded, call_in_progress, abandoned_call_pending.'
+        description: 'process rows: why owner_name has or lacks a value. Values: ok, not_found (no account has the id), lookup_failed, oversized, invalid_id, not_attempted (no lookup was made: no owner id, past the id limit or past the time budget), or the cause of the name read when it did not complete: deadline_exceeded, call_in_progress, abandoned_call_pending.'
         example: "ok"
         platforms: [windows, linux, darwin]
       - name: real_uid
@@ -296,7 +301,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: state
         type: string
-        description: 'process rows: the scheduler state. Values: running, sleeping, uninterruptible, idle, stopped, traced, zombie, dead, unknown, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. Windows answers running, sleeping or stopped, from the states of the processs threads.'
+        description: 'process rows: the scheduler state. Values: running, sleeping, uninterruptible, idle, stopped, traced, zombie, dead, unknown, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. Windows answers running, sleeping or stopped, from the states of the threads of the process.'
         example: "sleeping"
         platforms: [windows, linux, darwin]
       - name: cpu_time_100ns
@@ -371,7 +376,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: list_causes
         type: string
-        description: 'summary row: why the answer is partial or not listed, comma-joined; empty when complete and on process rows. Values: row_cap, cut_time_budget, byte_budget, filter_unevaluated, permission_denied, unidentified, owner_names_capped, owner_names_cut_time_budget, owner_names_unread, owner_names:<cause>, and for not_listed os_error_<code>, empty, malformed, over_ceiling, exception, deadline_exceeded, call_in_progress, abandoned_call_pending.'
+        description: 'summary row: why the answer is partial or not listed, comma-joined; empty when complete and on process rows. Values: row_cap, cut_time_budget, torn (a pid changed hands and has no row), byte_budget, filter_unevaluated, the cause of any field of a matched process that was not read (permission_denied, resource_exhausted, oversized, budget_exhausted, unreadable), unidentified, owner_names_capped, owner_names_cut_time_budget, owner_names_unread, owner_names:<cause>, and for not_listed os_error_<code>, empty, malformed, over_ceiling, exception, deadline_exceeded, call_in_progress, abandoned_call_pending.'
         example: "permission_denied"
         platforms: [windows, linux, darwin]
       - name: rows_read
