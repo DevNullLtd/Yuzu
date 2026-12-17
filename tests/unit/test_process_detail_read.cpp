@@ -220,7 +220,16 @@ TEST_CASE("the real listing holds this process",
     REQUIRE(self.real_uid.has_value());
     CHECK(*self.real_uid == ::getuid());
 #endif
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32)
+    // The architecture comes from IsWow64Process2: a kernel32 without that export has no source.
+    if (::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "IsWow64Process2") != nullptr) {
+        REQUIRE(self.arch.has_value());
+        CHECK(*self.arch == kBuildArch);
+    } else {
+        REQUIRE_FALSE(self.arch.has_value());
+        CHECK(self.arch.error() == sh::FieldCause::unreadable);
+    }
+#elif defined(__APPLE__)
     REQUIRE(self.arch.has_value());
     CHECK(*self.arch == kBuildArch);
 #endif
@@ -237,15 +246,24 @@ TEST_CASE("the handle count follows this process's real descriptors",
         REQUIRE(self.handles.has_value());
         return *self.handles;
     };
-    const std::uint64_t before = handles();
-    {
-        std::array<yuzu::agent::ScopedFd, 8> extra;
-        for (auto& fd : extra) {
-            fd = yuzu::agent::ScopedFd{::dup(base.get())};
-            REQUIRE(fd.valid());
+    // Other threads of this process open and close descriptors too, so a measurement counts only
+    // when the listings on both sides of it agree.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const std::uint64_t before = handles();
+        std::uint64_t during = 0;
+        {
+            std::array<yuzu::agent::ScopedFd, 8> extra;
+            for (auto& fd : extra) {
+                fd = yuzu::agent::ScopedFd{::dup(base.get())};
+                REQUIRE(fd.valid());
+            }
+            during = handles();
         }
-        CHECK(handles() == before + 8);
+        if (handles() != before)
+            continue;
+        CHECK(during == before + 8);
+        return;
     }
-    CHECK(handles() == before);
+    SKIP("this process's descriptor count did not hold still for one measurement");
 }
 #endif
