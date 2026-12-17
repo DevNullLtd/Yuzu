@@ -30,6 +30,8 @@ namespace sp = yuzu::shared::sysproc;
 
 namespace {
 
+const std::function<bool()> never = [] { return false; };
+
 constexpr std::uint64_t kBase = 0x10000;
 constexpr std::int64_t kEpoch = 116'444'736'000'000'000; // 1970-01-01 as a FILETIME
 constexpr std::int64_t kCreated = kEpoch + 12'345 * 10'000;
@@ -212,20 +214,21 @@ TEST_CASE("windows list: row cap is truncated, end of list is not, malformed has
     const auto buf = snapshot({{.pid = 1}, {.pid = 2}});
     const auto facts = [](std::uint32_t) { return good_facts(); };
 
-    const auto capped = yuzu::shared::assemble_windows_list(walk(buf, 1), facts);
+    const auto capped = yuzu::shared::assemble_windows_list(walk(buf, 1), never, facts);
     CHECK(capped.listed);
     CHECK(capped.fault == ListFault::none);
     CHECK(capped.truncated);
     CHECK(capped.rows.size() == 1);
 
-    const auto whole = yuzu::shared::assemble_windows_list(walk(buf), facts);
+    const auto whole = yuzu::shared::assemble_windows_list(walk(buf), never, facts);
+    CHECK_FALSE(whole.cut_time_budget);
     CHECK(whole.listed);
     CHECK_FALSE(whole.truncated);
     CHECK(whole.rows.size() == 2);
 
     auto cut = buf;
     cut.resize(cut.size() - 1);
-    const auto bad = yuzu::shared::assemble_windows_list(walk(cut), facts);
+    const auto bad = yuzu::shared::assemble_windows_list(walk(cut), never, facts);
     CHECK_FALSE(bad.listed);
     CHECK(bad.fault == ListFault::malformed);
     CHECK(bad.list_error == 13);
@@ -250,7 +253,7 @@ TEST_CASE("windows list: the empty buffer a refused snapshot leaves is not liste
           "[process_detail][agent]") {
     const std::vector<unsigned char> none;
     const auto list = yuzu::shared::assemble_windows_list(
-        yuzu::shared::parse_system_process_buffer(none, 0, 8),
+        yuzu::shared::parse_system_process_buffer(none, 0, 8), never,
         [](std::uint32_t) { return good_facts(); });
     CHECK_FALSE(list.listed);
     CHECK(list.fault == ListFault::malformed);
@@ -261,7 +264,7 @@ TEST_CASE("windows list: the empty buffer a refused snapshot leaves is not liste
 TEST_CASE("windows list: a snapshot holding only the Idle entry is not a listing",
           "[process_detail][agent]") {
     std::size_t asked = 0;
-    const auto list = yuzu::shared::assemble_windows_list(walk(snapshot({{.pid = 0}})),
+    const auto list = yuzu::shared::assemble_windows_list(walk(snapshot({{.pid = 0}})), never,
                                                           [&](std::uint32_t) {
                                                               ++asked;
                                                               return good_facts();
@@ -345,18 +348,43 @@ TEST_CASE("snapshot fetch: a failing query keeps its code, and spent attempts ke
     CHECK(spent.bytes.empty());
 }
 
+TEST_CASE("list: a spent time budget keeps the rows read and opens no further process",
+          "[process_detail][agent]") {
+    const auto buf = snapshot({{.pid = 0}, {.pid = 10}, {.pid = 11}, {.pid = 12}});
+    int asked = 0;
+    std::vector<std::uint32_t> opened;
+    const auto facts = [&](std::uint32_t pid) {
+        opened.push_back(pid);
+        return good_facts();
+    };
+    const auto list =
+        yuzu::shared::assemble_windows_list(walk(buf), [&] { return ++asked > 2; }, facts);
+    CHECK(list.listed);
+    CHECK(list.fault == ListFault::none);
+    CHECK(list.cut_time_budget);
+    CHECK(list.rows.size() == 2);
+    CHECK(opened == std::vector<std::uint32_t>{10, 11}); // the Idle entry asks for no time
+
+    // Spent before the first process: cut, and not taken for a snapshot that holds no process.
+    const auto none = yuzu::shared::assemble_windows_list(walk(buf), [] { return true; }, facts);
+    CHECK(none.listed);
+    CHECK(none.cut_time_budget);
+    CHECK(none.fault == ListFault::none);
+    CHECK(none.rows.empty());
+}
+
 TEST_CASE("windows list: a failed fetch is not listed and carries its fault and code",
           "[process_detail][agent]") {
     const auto facts = [](std::uint32_t) { return good_facts(); };
     const auto refused = yuzu::shared::assemble_windows_list(
-        yuzu::shared::SnapshotFetch{ListFault::os_error, 5, {}}, facts);
+        yuzu::shared::SnapshotFetch{ListFault::os_error, 5, {}}, never, facts);
     CHECK_FALSE(refused.listed);
     CHECK(refused.fault == ListFault::os_error);
     CHECK(refused.list_error == 5);
     CHECK(refused.rows.empty());
 
     const auto large = yuzu::shared::assemble_windows_list(
-        yuzu::shared::SnapshotFetch{ListFault::over_ceiling, 0, {}}, facts);
+        yuzu::shared::SnapshotFetch{ListFault::over_ceiling, 0, {}}, never, facts);
     CHECK_FALSE(large.listed);
     CHECK(large.fault == ListFault::over_ceiling);
     CHECK(large.rows.empty());
@@ -366,7 +394,7 @@ TEST_CASE("windows list: pid 0 is skipped and facts are read once per row with a
           "[process_detail][agent]") {
     const auto buf = snapshot({{.pid = 0}, {.pid = 1, .created = 0}, {.pid = 2}});
     std::vector<std::uint32_t> asked;
-    const auto list = yuzu::shared::assemble_windows_list(walk(buf), [&](std::uint32_t pid) {
+    const auto list = yuzu::shared::assemble_windows_list(walk(buf), never, [&](std::uint32_t pid) {
         asked.push_back(pid);
         return good_facts();
     });
@@ -609,7 +637,7 @@ TEST_CASE("format_sid: bytes that are not exactly one SID are refused", "[proces
 TEST_CASE("windows list: each row keeps its own owner or cause, and refusals are summed",
           "[process_detail][agent]") {
     const auto buf = snapshot({{.pid = 10}, {.pid = 11}, {.pid = 12}, {.pid = 13}});
-    const auto list = yuzu::shared::assemble_windows_list(walk(buf), [](std::uint32_t pid) {
+    const auto list = yuzu::shared::assemble_windows_list(walk(buf), never, [](std::uint32_t pid) {
         auto facts = good_facts();
         if (pid == 11)
             set_owner(facts, sid_bytes(5, {21, 1111111111, 2222222222u, 3333333333u, 1001}));

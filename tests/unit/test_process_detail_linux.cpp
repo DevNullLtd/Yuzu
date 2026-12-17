@@ -48,6 +48,7 @@ const std::string kStat = "4242 (bash) S 4200 4242 4100 34816 4242 4194304 100 0
 const std::string kStatus = "Name:\tbash\nUid:\t1000\t1001\t1000\t1000\nRssAnon:\t     512 kB\n";
 const std::string kIo = "rchar: 9\nread_bytes: 4096\nwrite_bytes: 0\ncancelled_write_bytes: 7\n";
 const LinuxHostFacts kHost{100, 4096, std::int64_t{1'700'000'000'000}};
+const std::function<bool()> never = [] { return false; };
 
 std::string replaced(std::string text, const std::string& from, const std::string& to) {
     text.replace(text.find(from), from.size(), to);
@@ -486,7 +487,7 @@ TEST_CASE("a default-constructed row has no field with a value", "[process_detai
 TEST_CASE("list: a failed enumeration is not listed and has no rows", "[process_detail][agent]") {
     const PidEnumeration pids{.pids = {1, 2}, .error = EIO};
     const auto list = yuzu::shared::assemble_posix_list(
-        pids, [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
+        pids, never, [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
     CHECK_FALSE(list.listed);
     CHECK(list.fault == ListFault::os_error);
     CHECK(list.list_error == EIO);
@@ -495,7 +496,7 @@ TEST_CASE("list: a failed enumeration is not listed and has no rows", "[process_
 
 TEST_CASE("list: an enumeration with no pid is not a listing", "[process_detail][agent]") {
     const auto list = yuzu::shared::assemble_posix_list(
-        PidEnumeration{},
+        PidEnumeration{}, never,
         [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
     CHECK_FALSE(list.listed);
     CHECK(list.fault == ListFault::empty);
@@ -503,11 +504,35 @@ TEST_CASE("list: an enumeration with no pid is not a listing", "[process_detail]
     CHECK(list.rows.empty());
 }
 
+TEST_CASE("list: a spent time budget keeps the rows read and takes no further process",
+          "[process_detail][agent]") {
+    const PidEnumeration pids{.pids = {1, 2, 3, 4}};
+    int asked = 0, taken = 0;
+    const auto row_of = [&](std::uint32_t pid, ProcessDetail& row, ProcAccessTally&) {
+        ++taken;
+        row.pid = pid;
+        return RowOutcome::row;
+    };
+    const auto list = yuzu::shared::assemble_posix_list(pids, [&] { return ++asked > 2; }, row_of);
+    CHECK(list.listed);
+    CHECK(list.fault == ListFault::none);
+    CHECK(list.cut_time_budget);
+    CHECK_FALSE(list.truncated);
+    CHECK(taken == 2);
+    REQUIRE(list.rows.size() == 2);
+    CHECK(list.rows.back().pid == 2);
+
+    const auto none = yuzu::shared::assemble_posix_list(pids, [] { return true; }, row_of);
+    CHECK(none.listed);
+    CHECK(none.cut_time_budget);
+    CHECK(none.rows.empty());
+}
+
 TEST_CASE("list: the row cap is listed and truncated; outcomes are kept or counted",
           "[process_detail][agent]") {
     const PidEnumeration pids{.pids = {1, 2, 3}, .more = true};
     const auto list = yuzu::shared::assemble_posix_list(
-        pids, [](std::uint32_t pid, ProcessDetail& row, ProcAccessTally& tally) {
+        pids, never, [](std::uint32_t pid, ProcessDetail& row, ProcAccessTally& tally) {
             row.pid = pid;
             if (pid == 2) {
                 tally.note(EACCES);
@@ -579,7 +604,7 @@ TEST_CASE("enumerate_proc_pids: a readdir that fails part-way leaves no listing"
     });
     CHECK(pids.error == EIO);
     const auto list = yuzu::shared::assemble_posix_list(
-        pids, [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
+        pids, never, [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
     CHECK_FALSE(list.listed);
     CHECK(list.fault == ListFault::os_error);
     CHECK(list.rows.empty());

@@ -388,10 +388,11 @@ inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* fa
         row.arch = windows_arch(facts->process_machine, facts->native_machine, facts->machine_info);
 }
 
-/// The list over a walk: `facts` is called once for each row that has a create time. A malformed
-/// walk answers not listed with NO rows; the row cap keeps its rows and sets `truncated`.
+/// The list over a walk: `facts` is called once for each row that has a create time, and
+/// `out_of_time` is asked before each process. A malformed walk answers not listed with NO rows; the
+/// row cap keeps its rows and sets `truncated`.
 inline ProcessDetailList
-assemble_windows_list(const SysProcWalk& walk,
+assemble_windows_list(const SysProcWalk& walk, const std::function<bool()>& out_of_time,
                       const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
     ProcessDetailList out;
     if (walk.end == WalkEnd::malformed) {
@@ -406,6 +407,10 @@ assemble_windows_list(const SysProcWalk& walk,
     for (const SysProcRow& entry : walk.rows) {
         if (entry.pid == 0)
             continue; // the Idle entry is not a process
+        if (out_of_time()) {
+            out.cut_time_budget = true;
+            break;
+        }
         ProcessDetail row;
         if (entry.create_time_100ns != 0) {
             const WinHandleFacts read = facts(entry.pid);
@@ -415,7 +420,7 @@ assemble_windows_list(const SysProcWalk& walk,
         }
         out.rows.push_back(std::move(row));
     }
-    if (out.rows.empty()) { // the Idle entry alone: a real snapshot holds the caller
+    if (out.rows.empty() && !out.cut_time_budget) { // the Idle entry alone: a real one holds the caller
         out = {};
         out.fault = ListFault::empty;
         return out;
@@ -426,7 +431,7 @@ assemble_windows_list(const SysProcWalk& walk,
 
 /// The list over a fetch: a failed fetch is not listed and carries its own fault and code.
 inline ProcessDetailList
-assemble_windows_list(const SnapshotFetch& fetch,
+assemble_windows_list(const SnapshotFetch& fetch, const std::function<bool()>& out_of_time,
                       const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
     if (fetch.fault != ListFault::none) {
         ProcessDetailList out;
@@ -437,7 +442,7 @@ assemble_windows_list(const SnapshotFetch& fetch,
     return assemble_windows_list(
         parse_system_process_buffer(fetch.bytes, reinterpret_cast<std::uintptr_t>(fetch.bytes.data()),
                                     kMaxProcessDetailRows),
-        facts);
+        out_of_time, facts);
 }
 
 #if defined(_WIN32)

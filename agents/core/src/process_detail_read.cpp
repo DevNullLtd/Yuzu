@@ -173,8 +173,9 @@ sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
     return facts;
 }
 
-sh::ProcessDetailList read_all() {
-    return sh::assemble_windows_list(sh::fetch_process_snapshot(), read_handle_facts);
+sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
+    return sh::assemble_windows_list(sh::fetch_process_snapshot(), out_of_time,
+                                     read_handle_facts);
 }
 
 #elif defined(__APPLE__)
@@ -275,7 +276,7 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
     return source;
 }
 
-sh::ProcessDetailList read_all() {
+sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
     // One call, no size probe: a full buffer is then exactly the row cap.
     std::vector<int> pids(sh::kMaxProcessDetailRows + 1);
     errno = 0;
@@ -291,14 +292,15 @@ sh::ProcessDetailList read_all() {
     std::vector<proc_fdinfo> descriptors;
     const sh::MacProcSource source = bind_libproc(descriptors);
     return sh::assemble_posix_list(
-        listed, [&](std::uint32_t pid, sh::ProcessDetail& row, sh::ProcAccessTally& tally) {
+        listed, out_of_time,
+        [&](std::uint32_t pid, sh::ProcessDetail& row, sh::ProcAccessTally& tally) {
             return sh::assemble_macos_row(pid, source, host, row, tally);
         });
 }
 
 #else // Linux
 
-sh::ProcessDetailList read_all() {
+sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
     const sh::DirOpen proc = sh::open_dir_no_follow("/proc");
     if (!proc.opened()) {
         sh::ProcessDetailList failed;
@@ -318,7 +320,8 @@ sh::ProcessDetailList read_all() {
                             (real.tv_nsec - boot.tv_nsec) / 1'000'000;
 
     return sh::assemble_posix_list(
-        listed, [&](std::uint32_t pid, sh::ProcessDetail& row, sh::ProcAccessTally& tally) {
+        listed, out_of_time,
+        [&](std::uint32_t pid, sh::ProcessDetail& row, sh::ProcAccessTally& tally) {
             // Everything below is read through this one descriptor, so a recycled pid cannot mix in.
             const sh::DirOpen dir =
                 sh::open_dir_no_follow_at(proc.dir.fd(), std::to_string(pid).c_str());
@@ -351,7 +354,14 @@ ProcessDetailRead run(std::chrono::milliseconds deadline,
 } // namespace
 
 ProcessDetailRead read_process_details(std::chrono::milliseconds deadline) {
-    return run(deadline, [] { return read_all(); });
+    // Read on the calling thread, so the wait for the slot counts against the budget as it does
+    // against the deadline. The worker captures both values: it can outlive this frame.
+    const auto started = std::chrono::steady_clock::now();
+    return run(deadline, [started, deadline] {
+        return read_all([started, deadline] {
+            return sh::time_budget_spent(started, deadline, std::chrono::steady_clock::now());
+        });
+    });
 }
 
 ProcessDetailRead

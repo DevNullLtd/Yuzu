@@ -38,7 +38,8 @@
  * `listed` is true only when the OS enumeration ran to its end or stopped at the row cap, and it held
  * at least one process (a real listing holds the caller); otherwise there are NO rows, `fault` says
  * why and `list_error` is the OS error code where a call failed (the errno on Linux and macOS, 13 on
- * Windows). `truncated` is set only by the row cap.
+ * Windows). `truncated` is set only by the row cap, and `cut_time_budget` only by the time budget: a
+ * listing that was cut is listed, with the rows read before the cut.
  *
  * A /proc mounted with hidepid=2 or above, read without CAP_SYS_PTRACE, gives a shorter list with
  * nothing refused: that cannot be flagged.
@@ -134,6 +135,7 @@ struct ProcessDetailList {
     ListFault fault{ListFault::none};
     int list_error{0};
     bool truncated{false};
+    bool cut_time_budget{false}; ///< out_of_time ended the read: processes were not taken
     std::size_t exited{0};  ///< listed pids that were gone: no row
     std::size_t torn{0};    ///< pids that changed identity during the read: no row
     std::size_t refused{0}; ///< reads the OS refused
@@ -206,10 +208,11 @@ inline RowOutcome settle_unidentified(std::uint32_t pid, FieldCause cause, Proce
     return RowOutcome::row;
 }
 
-/// The list over an enumeration: `row_of` fills one row per pid. A failed enumeration, or one that
-/// holds no pid, answers not listed with NO rows, whatever pids it returned first.
+/// The list over an enumeration: `row_of` fills one row per pid, and `out_of_time` is asked before
+/// each. A failed enumeration, or one that holds no pid, answers not listed with NO rows, whatever
+/// pids it returned first.
 inline ProcessDetailList assemble_posix_list(
-    const PidEnumeration& pids,
+    const PidEnumeration& pids, const std::function<bool()>& out_of_time,
     const std::function<RowOutcome(std::uint32_t, ProcessDetail&, ProcAccessTally&)>& row_of) {
     ProcessDetailList out;
     // A real listing always holds the caller: an enumeration with no pid is not a listing.
@@ -223,6 +226,10 @@ inline ProcessDetailList assemble_posix_list(
     ProcAccessTally tally;
     out.rows.reserve(pids.pids.size());
     for (const std::uint32_t pid : pids.pids) {
+        if (out_of_time()) {
+            out.cut_time_budget = true;
+            break;
+        }
         ProcessDetail row;
         switch (row_of(pid, row, tally)) {
         case RowOutcome::row:

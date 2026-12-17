@@ -10,7 +10,8 @@
  * is not Completed the list is empty and list_error is 0. When it is Completed and the OS
  * enumeration did not finish or held no process, listed is false, fault says why and there are NO
  * rows. truncated means the row cap (kMaxProcessDetailRows) was reached and the rows are only the
- * first of them. refused counts reads the OS refused. None of these is an empty success.
+ * first of them. cut_time_budget means three quarters of the deadline passed: the rows are those
+ * read before that. refused counts reads the OS refused. None of these is an empty success.
  */
 
 #include <chrono>

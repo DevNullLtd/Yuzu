@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -116,6 +117,22 @@ TEST_CASE("a reader that throws is a completed read with fault exception and no 
     CHECK_FALSE(read.list.listed);
     CHECK(read.list.fault == sh::ListFault::exception);
     CHECK(read.list.rows.empty());
+}
+
+// The driver's spent-budget rule holds through the seam too: no worker, so no reader.
+TEST_CASE("a spent deadline through the seam runs no reader and keeps the slot free",
+          "[process_detail][bounded_os_call][agent]") {
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto spent = read_process_details_for_test(0ms, [calls] {
+        ++*calls;
+        return sh::ProcessDetailList{};
+    });
+    CHECK(spent.status == BoundedStatus::TimedOut);
+    CHECK_FALSE(spent.list.listed);
+    CHECK(read_process_details_for_test(kProcessDetailDeadline, [] {
+              return sh::ProcessDetailList{};
+          }).status == BoundedStatus::Completed);
+    CHECK(calls->load() == 0);
 }
 
 TEST_CASE("a reader that stalls times out, the slot is then abandoned, and recovers on return",
