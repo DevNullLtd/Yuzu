@@ -456,9 +456,11 @@ TEST_CASE("files plugin: replace refuses a result over 100 MB without building i
     }
     CHECK(g_write_calls == 0);
 
-    // A format string that expands one match past the limit is refused inside the expansion.
+    // A format string that expands one match past the limit is refused inside the expansion. The match is
+    // short: libstdc++ recurses per matched character and overflows its stack on a long one (#3866).
+    g_text.assign(256, 'a');
     std::string expanding;
-    for (int i = 0; i < 2000; ++i)
+    for (int i = 0; i < 409'601; ++i) // 256 x 409,601 bytes: the first count past 100 MB
         expanding += "$&";
     const std::array<YuzuParam, 4> params{
         {{"path", path.c_str()}, {"search", "a+"}, {"replacement", expanding.c_str()}, {"regex", "true"}}};
