@@ -12794,7 +12794,7 @@ starts, and a restart does not overwrite a choice an operator has made. Turn one
 `enabled` set to `true`.
 
 **Errors:** `400` (invalid JSON, missing or non-boolean `enabled`, non-string `reason`, invalid
-plugin/action/os/reason, or `?os=` present but empty), `413`, `500` (the store write failed and may or
+plugin/action/os/reason, a plugin or action no capability row names, or `?os=` present but empty), `413`, `500` (the store write failed and may or
 may not have been applied: see "After a `500`" below), `503` (store unavailable, or the audit row could not be saved).
 
 **After a `500`.** The write may or may not have been applied, and the `GET` cannot always tell. Read
