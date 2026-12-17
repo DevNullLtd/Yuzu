@@ -267,7 +267,7 @@ flowchart LR
 | `error\|partial`, `bytes_appended\|<n>` | `append`: that many bytes reached the file and then it failed. |
 | `error\|deadline_exceeded` | No answer within the deadline, or the call could not start. A `warning\|outcome_unknown:...` row means the write is still blocked and says what the target may hold (the old or the new content, an absent or complete new file, some or all appended bytes, a temporary entry left behind): look before repeating. |
 | `error\|call_in_progress` | Another write holds the agent's one write slot; nothing was started. Repeat. |
-| `error\|abandoned_call_pending` | An earlier write is still blocked past its deadline; no write starts until it returns. |
+| `error\|abandoned_call_pending` | An earlier write is still blocked past its deadline; no write starts until it returns. If it never returns (a dead volume), restart the agent. |
 | `error\|link`, `not_found`, `not_regular`, `mount_refused`, `permission_denied`, `invalid`, `io`, `unsupported` | The write was refused or failed for that reason. |
 
 **`get_acl` by OS.**

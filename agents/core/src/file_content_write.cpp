@@ -275,7 +275,9 @@ FileWrite write_file_content(FileWriteRequest request, std::chrono::milliseconds
     FileWrite out = flight.value ? std::move(*flight.value) : FileWrite{};
     out.status = flight.status;
     if (flight.status == BoundedStatus::TimedOut) // never the path or the bytes
-        spdlog::warn("file_write: no answer (deadline {} ms)", deadline.count());
+        spdlog::warn("file_write: no answer (deadline {} ms); no other write starts until this one returns, and if "
+                     "it never does, restart the agent",
+                     deadline.count());
     return out;
 }
 
