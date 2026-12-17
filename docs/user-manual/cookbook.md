@@ -1025,7 +1025,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `crossplatform.files.list_dir` | list_dir | Q | WLM | path:string (req), base_dir:string | entry_name:string, entry_type:string, size:int64 |
 | `crossplatform.files.file_hash` | file_hash | Q | WLM | path:string (req), algorithm:string | hash:string, algorithm:string, size:int64 |
 | `crossplatform.files.read` | read | Q | WLM | path:string (req), base_dir:string, max_bytes:int32 | content:clob, size:int64 |
-| `crossplatform.files.search_content` | search | Q | WLM | path:string (req), pattern:string (req), base_dir:string | total_matches:int32, line:int32, text:string |
+| `crossplatform.files.search_content` | search_content | Q | WLM | path:string (req), pattern:string (req), base_dir:string | total_matches:int32, line:int32, text:string |
 | `crossplatform.files.replace` | replace | A | WLM | path:string (req), search:string (req), replace:string (req) | replacements_made:int32 |
 | `crossplatform.files.write_content` | write_content | A | WLM | path:string (req), content:string (req) | status:string, bytes_written:int64 |
 | `crossplatform.files.create_temp` | create_temp | Q | WLM | prefix:string | path:string |
