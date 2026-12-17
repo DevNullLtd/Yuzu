@@ -3586,8 +3586,9 @@ jobs:
           echo "**${{ matrix.check }}: not built** — $why" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
   # ── CI canary (PR-8 of overhaul plan) ─────────────────────────────────
-  # Detects whether a PR (or a push to main) touches CI infrastructure
-  # (workflows / actions / CI helper scripts). If it does, the canary leg
+  # Detects whether a PR (or a push to main or dev) touches CI infrastructure
+  # (workflows / actions / CI helper scripts) or a file the canary's vcpkg
+  # cache key hashes. If it does, the canary leg
   # runs the linux build on GHA-hosted ubuntu-24.04 — a fresh-disk runner
   # with no warm caches and no self-hosted assumptions — so workflow
   # regressions are caught against a vanilla environment BEFORE the
@@ -3610,9 +3611,11 @@ jobs:
   #
   # The canary cache key hashes vcpkg.json / vcpkg-configuration.json /
   # triplets/x64-linux.cmake, and the `ci-infrastructure` path class matches
-  # the same files, so a manifest or baseline bump merged to dev re-warms the
-  # new key itself. Add an input to one, add it to the other
-  # (tests/shell/test_detect_code_change.sh pins the list).
+  # the same files, so a change to one of them merged to dev runs the canary,
+  # which warms the new key once its vcpkg install completes. If that run is
+  # replaced while queued, or fails first, the key stays cold until the next
+  # canary run on dev. Add an input to one list, add it to the other
+  # (tests/shell/test_detect_code_change.sh compares them).
   detect-ci-changes:
     name: "Detect CI infrastructure changes"
     needs: [trusted_inputs]
