@@ -191,9 +191,10 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             rest_error(res, 413, "request body too large");
             return std::nullopt;
         }
-        // Known residual: `req.body` is the HTTP library's buffer and holds the plaintext credential
-        // until the request ends. It is not wiped here (the library owns it), and the parser may
-        // have copied it. parse_connection_body zeroes the parsed credential strings it builds.
+        // Known residual: `req.body` is the HTTP library's buffer and holds the plaintext
+        // credential until the request ends. It is not wiped here (the library owns it), and the
+        // parser may have copied it. parse_connection_body zeroes the parsed credential strings it
+        // builds.
         auto parsed = ob::parse_connection_body(req.body, mode);
         if (!parsed) {
             refuse(req, res, action, target, "bad_body", {}, 400, parsed.error().message, true,
