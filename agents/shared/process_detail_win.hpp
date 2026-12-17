@@ -121,8 +121,19 @@ inline constexpr std::size_t kNextEntryOffset = 0, kNumberOfThreads = 4, kCreate
                              kWriteTransferCount = 240, kHeaderSize = 256;
 } // namespace sysproc
 
+/// x64 SYSTEM_THREAD_INFORMATION: an entry's header is followed by one for each of its threads.
+/// The values are KTHREAD_STATE's and KWAIT_REASON's.
+namespace systhread {
+inline constexpr std::size_t kSize = 80, kState = 68, kWaitReason = 72;
+inline constexpr std::uint32_t kReady = 1, kRunning = 2, kStandby = 3, kWaiting = 5,
+                               kDeferredReady = 7;
+inline constexpr std::uint32_t kSuspended = 5, kWrSuspended = 12;
+} // namespace systhread
+
 struct SysProcRow {
     std::uint32_t pid{0}, ppid{0}, threads{0}, handles{0}, session{0};
+    /// Of `threads`: ready or on a processor, and waiting because they are suspended.
+    std::uint32_t runnable_threads{0}, suspended_threads{0};
     std::int64_t create_time_100ns{0};
     std::uint64_t cpu_100ns{0}, working_set{0}, private_bytes{0}, io_read_bytes{0},
         io_write_bytes{0};
@@ -177,6 +188,24 @@ inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> bu
         row.io_read_bytes = load_at<std::uint64_t>(entry, sysproc::kReadTransferCount);
         row.io_write_bytes = load_at<std::uint64_t>(entry, sysproc::kWriteTransferCount);
 
+        // The thread array lies between the header and the next entry, or the end of the buffer.
+        const std::size_t next = load_at<std::uint32_t>(entry, sysproc::kNextEntryOffset);
+        const std::size_t extent =
+            next >= sysproc::kHeaderSize && next <= entry.size() ? next : entry.size();
+        if (row.threads > (extent - sysproc::kHeaderSize) / systhread::kSize)
+            return out;
+        for (std::size_t i = 0; i < row.threads; ++i) {
+            const std::size_t at = sysproc::kHeaderSize + i * systhread::kSize;
+            const auto state = load_at<std::uint32_t>(entry, at + systhread::kState);
+            const auto reason = load_at<std::uint32_t>(entry, at + systhread::kWaitReason);
+            if (state == systhread::kReady || state == systhread::kRunning ||
+                state == systhread::kStandby || state == systhread::kDeferredReady)
+                ++row.runnable_threads;
+            else if (state == systhread::kWaiting &&
+                     (reason == systhread::kSuspended || reason == systhread::kWrSuspended))
+                ++row.suspended_threads;
+        }
+
         // The name is copied only when its whole (pointer, length) span lies inside the buffer.
         const auto length = load_at<std::uint16_t>(entry, sysproc::kImageNameLength);
         const auto pointer = load_at<std::uint64_t>(entry, sysproc::kImageNameBuffer);
@@ -187,7 +216,6 @@ inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> bu
         }
         out.rows.push_back(std::move(row));
 
-        const std::size_t next = load_at<std::uint32_t>(entry, sysproc::kNextEntryOffset);
         if (next == 0) {
             out.end = WalkEnd::end_of_list;
             return out;
@@ -494,6 +522,9 @@ static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, UniqueProcessId) == sysproc::
 static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, HandleCount) == sysproc::kHandleCount);
 static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, SessionId) == sysproc::kSessionId);
 static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, PrivatePageCount) == sysproc::kPrivatePageCount);
+static_assert(sizeof(SYSTEM_THREAD_INFORMATION) == systhread::kSize);
+static_assert(offsetof(SYSTEM_THREAD_INFORMATION, ThreadState) == systhread::kState);
+static_assert(offsetof(SYSTEM_THREAD_INFORMATION, WaitReason) == systhread::kWaitReason);
 #if defined(__MINGW32__) // mingw's winternl.h (the syntax check) names the same members otherwise
 static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, VirtualMemoryCounters) +
                   offsetof(VM_COUNTERS, WorkingSetSize) ==

@@ -50,34 +50,50 @@ constexpr std::uint64_t kBase = 0x10000;
 constexpr std::int64_t kEpoch = 116'444'736'000'000'000; // 1970-01-01 as a FILETIME
 constexpr std::int64_t kCreated = kEpoch + 12'345 * 10'000;
 
+namespace st = yuzu::shared::systhread;
+
+struct Thread {
+    std::uint32_t state{st::kWaiting};
+    std::uint32_t wait_reason{6}; // UserRequest
+};
+
 struct Entry {
     std::uint32_t pid{0};
     std::int64_t created{kCreated};
     std::u16string name;
+    std::vector<Thread> threads = std::vector<Thread>(11);
 };
 
 template <typename T> void put(std::vector<unsigned char>& buf, std::size_t off, T value) {
     std::memcpy(buf.data() + off, &value, sizeof value);
 }
 
-/// Each entry is its header, then its name padded to 8 bytes; the last one ends the list.
+/// Each entry is its header, its thread array, then its name padded to 8 bytes; the last one ends
+/// the list.
 std::vector<unsigned char> snapshot(const std::vector<Entry>& entries) {
     std::vector<unsigned char> buf;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const Entry& e = entries[i];
         const std::size_t at = buf.size();
         const std::size_t name_bytes = e.name.size() * 2;
-        const std::size_t total = sp::kHeaderSize + (name_bytes + 7) / 8 * 8;
+        const std::size_t name_at = sp::kHeaderSize + e.threads.size() * st::kSize;
+        const std::size_t total = name_at + (name_bytes + 7) / 8 * 8;
         buf.resize(at + total, 0);
+        for (std::size_t t = 0; t < e.threads.size(); ++t) {
+            const std::size_t thread_at = at + sp::kHeaderSize + t * st::kSize;
+            put<std::uint32_t>(buf, thread_at + st::kState, e.threads[t].state);
+            put<std::uint32_t>(buf, thread_at + st::kWaitReason, e.threads[t].wait_reason);
+        }
         put<std::uint32_t>(buf, at + sp::kNextEntryOffset,
                            i + 1 == entries.size() ? 0 : static_cast<std::uint32_t>(total));
-        put<std::uint32_t>(buf, at + sp::kNumberOfThreads, 11);
+        put<std::uint32_t>(buf, at + sp::kNumberOfThreads,
+                           static_cast<std::uint32_t>(e.threads.size()));
         put<std::int64_t>(buf, at + sp::kCreateTime, e.created);
         put<std::uint64_t>(buf, at + sp::kUserTime, 300);
         put<std::uint64_t>(buf, at + sp::kKernelTime, 40);
         put<std::uint16_t>(buf, at + sp::kImageNameLength,
                            static_cast<std::uint16_t>(name_bytes));
-        put<std::uint64_t>(buf, at + sp::kImageNameBuffer, kBase + at + sp::kHeaderSize);
+        put<std::uint64_t>(buf, at + sp::kImageNameBuffer, kBase + at + name_at);
         put<std::uint64_t>(buf, at + sp::kUniqueProcessId, e.pid);
         put<std::uint64_t>(buf, at + sp::kParentProcessId, 4);
         put<std::uint32_t>(buf, at + sp::kHandleCount, 77);
@@ -86,7 +102,7 @@ std::vector<unsigned char> snapshot(const std::vector<Entry>& entries) {
         put<std::uint64_t>(buf, at + sp::kPrivatePageCount, 4096);
         put<std::uint64_t>(buf, at + sp::kReadTransferCount, 500);
         put<std::uint64_t>(buf, at + sp::kWriteTransferCount, 600);
-        std::memcpy(buf.data() + at + sp::kHeaderSize, e.name.data(), name_bytes);
+        std::memcpy(buf.data() + at + name_at, e.name.data(), name_bytes);
     }
     return buf;
 }
@@ -176,7 +192,7 @@ TEST_CASE("walk: a two-entry buffer yields every field and ends at the last entr
 
 TEST_CASE("walk: a header that straddles the end is malformed and keeps earlier rows",
           "[process_detail][agent]") {
-    auto buf = snapshot({{.pid = 1}, {.pid = 2}});
+    auto buf = snapshot({{.pid = 1, .threads = {}}, {.pid = 2, .threads = {}}});
     buf.resize(buf.size() - 1);
     const auto w = walk(buf);
     CHECK(w.end == WalkEnd::malformed);
@@ -199,7 +215,7 @@ TEST_CASE("walk: a name outside the buffer or of odd length is empty and the row
     // The last pointer lies inside the buffer, and its length runs past the end.
     for (const std::uint64_t pointer :
          {kBase - 2, kBase + 100'000, kBase + sp::kHeaderSize + 8}) {
-        auto buf = snapshot({{.pid = 1, .name = u"x.exe"}});
+        auto buf = snapshot({{.pid = 1, .name = u"x.exe", .threads = {}}});
         put<std::uint64_t>(buf, sp::kImageNameBuffer, pointer);
         const auto w = walk(buf);
         REQUIRE(w.rows.size() == 1);
@@ -210,6 +226,44 @@ TEST_CASE("walk: a name outside the buffer or of odd length is empty and the row
     const auto w = walk(odd);
     REQUIRE(w.rows.size() == 1);
     CHECK(w.rows[0].name.empty());
+}
+
+TEST_CASE("walk: each thread's state and wait reason are counted", "[process_detail][agent]") {
+    const auto w = walk(snapshot(
+        {{.pid = 1,
+          .name = u"a.exe",
+          .threads = {{st::kRunning, 0}, {st::kReady, 0}, {st::kStandby, 0}, {st::kDeferredReady, 0},
+                      {st::kWaiting, st::kSuspended}, {st::kWaiting, st::kWrSuspended},
+                      {st::kWaiting, 6}, {4, st::kSuspended}}},
+         {.pid = 2, .threads = {}}}));
+    CHECK(w.end == WalkEnd::end_of_list);
+    REQUIRE(w.rows.size() == 2);
+    CHECK(w.rows[0].threads == 8u);
+    CHECK(w.rows[0].runnable_threads == 4u);
+    CHECK(w.rows[0].suspended_threads == 2u); // a terminated thread's reason is not read
+    CHECK(w.rows[0].name == u"a.exe");
+    CHECK(w.rows[1].threads == 0u);
+    CHECK(w.rows[1].runnable_threads == 0u);
+}
+
+TEST_CASE("walk: a thread array that does not fit its entry is malformed",
+          "[process_detail][agent]") {
+    // The first entry claims one more thread than lies before the next entry.
+    auto inner = snapshot({{.pid = 1, .threads = {{}, {}}}, {.pid = 2}});
+    put<std::uint32_t>(inner, sp::kNumberOfThreads, 3);
+    CHECK(walk(inner).end == WalkEnd::malformed);
+    CHECK(walk(inner).rows.empty());
+
+    // The last entry's array runs past the end of the buffer.
+    auto last = snapshot({{.pid = 1, .threads = {}}, {.pid = 2, .threads = {{}, {}}}});
+    last.resize(last.size() - 1);
+    CHECK(walk(last).end == WalkEnd::malformed);
+    CHECK(walk(last).rows.size() == 1);
+
+    // A count whose byte size would wrap.
+    auto huge = snapshot({{.pid = 1, .threads = {}}});
+    put<std::uint32_t>(huge, sp::kNumberOfThreads, 0xFFFFFFFFu);
+    CHECK(walk(huge).end == WalkEnd::malformed);
 }
 
 TEST_CASE("walk: the row cap is not malformed input", "[process_detail][agent]") {
