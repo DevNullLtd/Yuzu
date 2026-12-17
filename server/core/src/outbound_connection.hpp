@@ -70,7 +70,7 @@ struct Connection {
     std::int64_t id = 0;
     ConnectionSpec spec; ///< a store read returns `allowed` sorted by pack, then id
     bool paused = false;
-    std::int64_t revision = 0; ///< moves with every update; update takes the one the caller read
+    std::int64_t revision = 0;   ///< moves with every update; update takes the one the caller read
     std::int64_t created_at = 0; ///< seconds since the epoch, written by the database
     std::int64_t updated_at = 0;
 
@@ -105,7 +105,8 @@ enum class ConnectionError : std::uint8_t {
     SlugImmutable,
     TooManyConnections,
     NotFound,
-    Changed, ///< the stored row differs from what the caller read
+    Changed, ///< an update committed since the caller read the row (its revision moved); pause and
+             ///< resume also change the row but do not move the revision
     StoreUnavailable,
     DbError,
     kCount,

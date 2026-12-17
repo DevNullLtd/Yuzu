@@ -5456,7 +5456,10 @@ advisory lock (`secrets_kek_op`), non-blocking. A second concurrent attempt
 gets `409` on REST ("another KEK operation is in progress") or a retryable
 MCP error with an honest `retry_after_ms` — that is expected behaviour under
 contention, not a fault. Wait for the in-flight operation to finish and
-retry. **`GET /status` deliberately never takes this lock** — a status poll
+retry. The same lock is taken, shared, by a write of an outbound connection credential (create or
+update with a credential): such a write is refused (`store_unavailable`) while a rotation or
+re-wrap runs, and a rotation or re-wrap asked for while one is being written gets the same `409`.
+**`GET /status` deliberately never takes this lock** — a status poll
 during a long-running rotation would otherwise itself be blocked, which is
 the opposite of what a diagnostic endpoint is for; see "Diagnosing a stuck
 KEK op lock" below for how `/status` observes lock state without taking it.
