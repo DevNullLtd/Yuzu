@@ -236,7 +236,8 @@ inline std::optional<std::string> format_sid(std::span<const unsigned char> sid)
 // ── handle facts and the list ───────────────────────────────────────────────
 
 /// What the handle reads of one pid answered. Every *_err is that call's own GetLastError
-/// (0 = success).
+/// (0 = success), except that owner_err is kWinInvalidSid when the query answered bytes that do not
+/// hold one SID.
 struct WinHandleFacts {
     std::uint32_t open_err{0};
     std::uint32_t times_err{0};
