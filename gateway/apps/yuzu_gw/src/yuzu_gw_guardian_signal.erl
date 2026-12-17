@@ -9,7 +9,7 @@
 %%%
 %%% SECURITY (plan 3.11). These are the ONLY two commands the gateway originates. Both
 %%% are built here from the closed atom, with no parameter, no payload and no argument
-%%% that any request, upstream answer or agent can influence: `command/1' has two
+%%% that any request, upstream answer or agent can influence: `command/2' has two
 %%% clauses and no other, so a third command is a new function clause that a reviewer
 %%% sees, not a value that arrives. They go only to an agent the gateway itself holds a
 %%% live session for (the registry's local table), by the agent id the gateway
@@ -17,7 +17,9 @@
 %%% is load-bearing: a reply to a command with an empty id is read as a Guardian event
 %%% and forwarded to the server (yuzu_gw_guardian:is_guardian_frame/1), so an old agent
 %%% that answers "unknown __guard__ action" would send that answer upstream as an
-%%% event. With the id it is dropped in the session (`is_signal_reply/1') and counted.
+%%% event. With the id it is read in the session (`is_signal_reply/1'), applied to the row when
+%%% it answers the row's current signal, counted dropped when it changes nothing, and never
+%%% forwarded upstream.
 %%%
 %%% == When they are sent (plan v2 3.2, 3.4) ==
 %%%
@@ -179,7 +181,8 @@ field(Key, Frame) ->
     maps:get(atom_to_binary(Key, utf8), Frame, maps:get(Key, Frame, undefined)).
 
 %% @doc Whether a command id is one the gateway minted for a signal: a reply carrying it
-%% is the agent's answer to a signal (an old agent's "unknown action") and is dropped.
+%% is the agent's answer to a signal (held, done, busy, or a failure such as an old agent's
+%% "unknown action"), read in the session and never forwarded to the server.
 -spec is_signal_reply(term()) -> boolean().
 is_signal_reply(<<"gwg-", _/binary>>) -> true;
 is_signal_reply(_)                    -> false.

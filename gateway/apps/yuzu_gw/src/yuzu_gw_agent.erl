@@ -797,10 +797,11 @@ streaming(cast, {guardian_signal, Signal, _Id, _Resent, RowSession},
 
 streaming(cast, {guardian_signal, Signal, Id, Resent, _RowSession}, #data{stream_pid = StreamPid})
   when Signal =:= hold orelse Signal =:= replay, is_pid(StreamPid) ->
-    %% The gateway's own command to its agent (plan v2 3.3): built from the closed atom
-    %% (yuzu_gw_guardian_signal:command/1), written like any command but with NO pending
-    %% entry (nobody waits for an answer: a new agent writes none, an old one answers
-    %% "unknown __guard__ action", which handle_stream_response/2 drops by its id).
+    %% The gateway's own command to its agent: built from the closed atom
+    %% (yuzu_gw_guardian_signal:command/2), written like any command but with NO pending
+    %% entry (nobody waits for a reply: the answer, held, done, busy or a failure, is read by
+    %% handle_stream_response/2 by its id and applied to the row by guardian_reply/2; an agent
+    %% build that keeps no copy answers "unknown __guard__ action", which ends all asking).
     StreamPid ! {send_command, yuzu_gw_guardian_signal:command(Signal, Id)},
     telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
                       #{signal => Signal, resent => Resent}),
@@ -1194,8 +1195,8 @@ do_cleanup(#data{agent_id = AgentId, session_id = SessionId, owner_key = Key} = 
     announce_disconnected(Data, normal).
 
 %% The session ended for good: the gateway no longer owes this agent a replay on this
-%% session, and a reconnect resends the agent's own copy (plan v2 3.2), so the owed row
-%% goes, which is what lets the owed gauges fall. Fenced like the deregistration above:
+%% session, and a reconnect is when an agent build that keeps its own copy resends it, so the
+%% owed row goes, which is what lets the owed gauges fall. Fenced like the deregistration above:
 %% a session that a newer one of the same agent superseded ends later than the newer
 %% one starts, and its row (the agent's, marked for the live session) is not its to
 %% delete. Called after the deregistration, so a session of this agent that the registry

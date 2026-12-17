@@ -98,8 +98,9 @@
 %%% the ask's id and Gen). The agent's answers apply by that id: `done/4' settles the round if
 %%% no report was given up meanwhile and otherwise returns the row to `owed' with a longer
 %%% backoff, `release_ask/3' returns it (`busy', a session not streaming), `ask_timeout/3' is
-%%% the tick's timeout (Unanswered + 1, never a delete) and `no_custody/1' ends all asking for
-%%% an agent that keeps no copy. `stamp_hold/3' and `ack_hold/2' keep the current hold id and
+%%% the tick's timeout (Unanswered + 1, never a delete) and `no_custody/3' ends all asking for
+%%% an agent that keeps no copy, only on a failure that names the row's current hold or ask id
+%%% (`no_custody/1' is the unconditional form, for a test). `stamp_hold/3' and `ack_hold/2' keep the current hold id and
 %%% whether the agent answered it. A delivered report does NOT touch Rounds (plan v3 3.3, UP-18:
 %%% the reset let a partial admission pin the backoff at its first step); Rounds is forgotten only
 %%% when a `settled' row is swept. `sweep_owed/1' deletes a `settled' row whose last round is 30 minutes
@@ -116,11 +117,12 @@
 %%%                                memory limit the memory shedder reads, when that is
 %%%                                known, but never below 8 MiB (a warning is logged
 %%%                                when the floor decides); an explicit value is never
-%%%                                clamped, and one below 8 MiB is invalid and falls back
-%%%                                to that default
+%%%                                clamped, and one below 8 MiB is raised to 8 MiB with a
+%%%                                warning (floored_env/5), not replaced by the default
 %%%   guardian_hold_max_per_agent  entries per agent         512      (384 .. 10000)
-%%%                                the lowest is one replay tail: a lower value is refused at
-%%%                                start with a warning and the default is used (plan v3 hp-5)
+%%%                                the lowest is one replay tail: a lower value is raised to 384
+%%%                                at start with a warning (floored_env/5), not replaced by the
+%%%                                default
 %%%   guardian_hold_ttl_ms         hold time to live         600000   (10000 .. 600000)
 %%%   guardian_hold_peer_divisor   one address's share: 1/N   4        (1 .. 16; 1 = no bound)
 %%%
@@ -195,7 +197,7 @@
 %% 10 minutes late once the server is back). The constants are yuzu_gw_guardian_constants'.
 -define(BACKOFF_BASE_MS, yuzu_gw_guardian_constants:backoff_base_ms()).
 -define(BACKOFF_MAX_MS, yuzu_gw_guardian_constants:backoff_max_ms()).
-%% An `asked' row whose last round is this old is deleted by sweep_owed/1.
+%% A `settled' row whose last round began this long ago is deleted by sweep_owed/1.
 -define(SETTLED_IDLE_MS, 1800000).                %% 30 minutes
 %% The next ask after a timeout is never more than this far off (row 8).
 -define(TIMEOUT_BACKOFF_MAX_MS, 300000).
@@ -227,7 +229,8 @@
 %% A row as the table holds it; only this module reads inside it.
 -opaque owed_tuple() :: tuple().
 %% `unavailable' is returned when the table does not exist (the supervisor has not
-%% created it); the caller gives it up like any other refusal (counted lost).
+%% created it); the caller gives it up like any other refusal: `unavailable' is counted lost, and
+%% every other refusal here is counted returned (yuzu_gw_guardian:give_up/4).
 -type refusal() :: queue_full | bytes_full | agent_full | peer_full | too_large | unavailable.
 %% The bucket of a peer address: IPv4 as it is, IPv6 cut to its /64, `none' when it has none.
 -type peer_key() :: none | {v4, {byte(), byte(), byte(), byte()}}
@@ -1113,9 +1116,11 @@ frame_bytes(Frame) -> erlang:external_size(Frame).
 %% @doc The bucket of a peer address as the session stamps it on an entry (the text of the
 %% address the gateway attributes to the connection, never a field of a frame): IPv4 as it is,
 %% IPv6 cut to its /64, an IPv4-mapped IPv6 address the IPv4 host it names. `none' for anything
-%% else (the placeholder for an unknown address, text that is not an address, a zone id, a value
-%% that is not text): such an agent is not bucketed, because a bucket for "unknown" would put
-%% every agent behind one proxy into one share.
+%% else (the placeholder for an unknown address, text that is not an address, a value that is not
+%% text): such an agent is not bucketed, because a bucket for "unknown" would put every agent
+%% behind one proxy into one share. A zone id parses (inet:parse_address/1 accepts fe80::1%eth0)
+%% and its address is bucketed like any other, so every address of one /64, link-local ones and
+%% the loopback ::1 included, shares one bucket: the whole of an IPv6 subnet is one peer.
 -spec peer_key(term()) -> peer_key().
 peer_key(Peer) when is_binary(Peer), byte_size(Peer) =< 255 ->
     try inet:parse_address(binary_to_list(Peer)) of

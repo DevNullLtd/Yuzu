@@ -225,7 +225,7 @@ custody_reason(false) -> no_custody_refused.
 %% session, exactly as that session's own refusal would owe it (the row is replaced, a first hold
 %% goes to the live session). "Live" is the registry's session for the agent on this node; with
 %% none, or another one, the row is left as it is (a session that is neither is not reachable, and
-%% its agent resends its copy when it connects), and a mark never waits for the registry.
+%% an agent build that keeps its own copy resends it when it connects), and a mark never waits for the registry.
 owe(AgentId, Origin) ->
     owe(AgentId, Origin, yuzu_gw_guardian_signal:new_id()).
 

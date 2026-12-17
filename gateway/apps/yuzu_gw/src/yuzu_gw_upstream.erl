@@ -72,15 +72,17 @@
 %%%       (the decoder reads an absent field as false, so only a test double can
 %%%       reach the classifier with no field; every server success path must set it)
 %%%     INVALID_ARGUMENT (status 3) or a local encode
-%%%       error                                             lost, reason rejected
-%%%       (ONLY these: see "The server contract (PR 3)" below)
+%%%       error                                             lost, reason rejected; while the
+%%%       (ONLY these: see "The server contract (PR 3)" below)  brake is ON (yuzu_gw_guardian_brake)
+%%%                                                         an INVALID_ARGUMENT report is returned
+%%%                                                         (server_rejecting, three times at most)
 %%%     transport failure (refused, lost connection,
 %%%       stream limit, UNAVAILABLE, RESOURCE_EXHAUSTED)    held again; TTL only
 %%%     a timeout (DEADLINE_EXCEEDED), or an answered
 %%%       error (INTERNAL, UNKNOWN, and NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION and
 %%%       OUT_OF_RANGE, which this call is never to answer),
 %%%       or acknowledged=false                             held again; after 8 such
-%%%       tries returned (attempts); a try counts only while some upstream call (a heartbeat,
+%%%       tries returned (attempts, or poison, see below); a try counts only while some upstream call (a heartbeat,
 %%%       a notify, a registration or a forward) succeeded in the last 30 s AND either
 %%%       another agent's forward was delivered after this entry's first failed try or
 %%%       no other agent has a failing head; otherwise TTL only
@@ -123,11 +125,14 @@
 %%%   failure on it) does not halve it: that endpoint's breaker owns it.
 %%%   Counters: every end other than delivery is a give-up, counted by
 %%%   yuzu_gw_guardian:give_up/2 on the counter its reason has in the give-up table
-%%%   (yuzu_gw_guardian): `returned' (ttl, attempts, poison, crashed, and the refusals
-%%%   queue_full, bytes_full, agent_full, peer_full: handed back to the agent, which sends it again only if it keeps its own copy) or
-%%%   `lost' (rejected, too_large, unavailable). accepted (admitted) =
-%%%   delivered + held + the give-ups after acceptance (ttl, attempts, poison, crashed
-%%%   returned; rejected lost). A refused admission is counted too but was never accepted.
+%%%   (yuzu_gw_guardian): `returned' (ttl, attempts, poison, server_rejecting, crashed, and the
+%%%   refusals queue_full, bytes_full, agent_full, peer_full: handed back to the agent, which
+%%%   sends it again only if it keeps its own copy) or `lost' (rejected, too_large, unavailable,
+%%%   and no_custody, no_custody_refused for an agent that proved it keeps no copy). accepted
+%%%   (admitted) = delivered + held + the give-ups after acceptance (ttl, attempts, poison,
+%%%   server_rejecting, crashed returned; rejected, no_custody lost). A refused admission
+%%%   (queue_full, bytes_full, agent_full, peer_full, too_large, unavailable, no_custody_refused)
+%%%   is counted too but was never accepted.
 %%%   `poison' is the retirement label of an entry the fleet shows to be the problem (see
 %%%   guardian_retry/8); it is the gateway's inference, so it is returned and owed, never lost.
 %%%   init/1 rebuilds the index from the table (recovery): an entry that was in
@@ -4900,13 +4905,25 @@ entry_origin(Seq) ->
 %%%  7. The TTL is absolute: an entry is expired when it has been held for the TTL
 %%%     since admission, whatever its attempts, its agent or the breaker state (a
 %%%     retry does not reset it; recovery keeps the stamp).
-%%% The owed rows (yuzu_gw_guardian_store) are swept on the same clock and by the same
-%%% reasoning, every 30 s from the tick: a `replayed' row nothing has touched for 30
-%%% minutes (its last replay, a mark, or a delivery from its agent) is deleted. Only
-%%% monotonic readings are compared, in this VM; nothing is persisted, so a node
-%%% restart empties the rows and their stamps together, and a row is bounded by the
-%%% number of agents (one per agent), so no cap on the pass is needed. An `owed' row
-%%% is never swept: the agent still has reports to send.
+%%% The owed rows (yuzu_gw_guardian_store) follow the same disposition: only monotonic readings
+%%% are compared, in this VM, nothing is persisted (a node restart empties the rows and their
+%%% stamps together), and a pass is bounded by the number of agents (one row per agent), so no
+%%% cap on a pass is needed. Four things delete or end a row, each recorded in
+%%% docs/clock-guarded-retention.md:
+%%%   - every 30 s from the tick, sweep_owed/1 deletes a `settled' row whose last round began 30
+%%%     minutes ago (backoff memory; no other state is swept);
+%%%   - every second, the signal tick (yuzu_gw_guardian_signal) deletes an `owed' or `no_custody'
+%%%     row, acknowledged or not, whose agent has had no session on this node for 120 s, unbroken
+%%%     (the clock is the tick's own, the registry's answer `unavailable' is no evidence and clears
+%%%     it); an `asked' row reaches this by its own timeout first, 60 to 180 s after its replay;
+%%%   - the ask timeout (60 s with no reply and no admitted report of the agent, 180 s at most) and
+%%%     the hold renewal (60 s) are retry clocks: they delete nothing and change a row only to
+%%%     `owed', never because of silence from a live session;
+%%%   - the brake (yuzu_gw_guardian_brake, memory only) keeps each agent's latest INVALID_ARGUMENT
+%%%     or delivered answer for 30 to 60 s (two generations of half a window) and a report's return
+%%%     count for 30 to 60 minutes after its last return, then forgets it; its map is bounded (see the module).
+%%% A row of a LIVE session is never deleted because of time or silence: it ends with a `done',
+%%% the session's end, a re-registration, or the settled sweep.
 %%% Single writer: not a concern; this process is the only deleter by sweep, and the
 %%% table's delete/1 frees each bound exactly once.
 %%%-------------------------------------------------------------------

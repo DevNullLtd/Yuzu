@@ -1133,7 +1133,7 @@ metric_specs() ->
             {labels, []},
             {help, "Guardian drift-event forwards admitted to the gateway's hold. "
                    "Each ends as delivered, returned (ttl, attempts, poison, server_rejecting, crashed), lost "
-                   "(rejected) or is still held: accepted = delivered + held + "
+                   "(rejected, no_custody) or is still held: accepted = delivered + held + "
                    "returned + lost over those reasons. A refusal at admission is "
                    "counted too, but was never accepted"}]},
         {counter, [
@@ -1157,11 +1157,12 @@ metric_specs() ->
                    "agent has a failing head), poison (the same eight counted failures "
                    "while other agents' forwards were delivered after the entry's first "
                    "failed try: the gateway's inference that the report itself is the "
-                   "problem, never a loss by itself), server_rejecting (the server answered INVALID_ARGUMENT "
-                   "to at least three agents and a quarter of those that answered in the last "
-                   "minute, which is read as a fault of the server and not of the reports; while "
-                   "that lasts such answers are returned, at most three times in a row for one "
-                   "agent) and crashed (the send's worker died, or "
+                   "problem; the agent is owed, so it is not a loss by itself, but for an agent "
+                   "that keeps no copy it is as gone as any returned report), server_rejecting "
+                   "(the server answered INVALID_ARGUMENT to at least three agents and a quarter of "
+                   "those that answered in the last minute, which is read as a fault of the server "
+                   "and not of the reports; while that lasts such an answer is returned, at most "
+                   "three times for one report of one agent, and then lost as rejected) and crashed (the send's worker died, or "
                    "this process restarted with the send in flight, twice over), which "
                    "ended an accepted forward; and queue_full, bytes_full, agent_full and peer_full "
                    "(one agent's entries or its share of the bytes; one source address's share "
@@ -1199,10 +1200,9 @@ metric_specs() ->
             {name, yuzu_gw_guardian_signal_sent_total},
             {labels, [signal]},
             {help, "Commands the gateway wrote to an agent's stream about the Guardian "
-                   "reports it gave up on, by signal: hold (keep your own copy; sent when "
-                   "the agent is first owed a replay, then every 60 seconds while it has "
-                   "not answered held; an agent that can be replayed at once is sent "
-                   "replay and no hold) and replay (send your copy again; sent when the server is "
+                   "reports it gave up on, by signal: hold (keep your own copy; sent by the "
+                   "give-up that makes the agent owed, then every 60 seconds while it has "
+                   "not answered held) and replay (send your copy again; sent when the server is "
                    "reachable and the hold has room). A sent signal is not an answered "
                    "one: the down channel has no acknowledgement"}]},
         {counter, [
@@ -1222,16 +1222,18 @@ metric_specs() ->
             {name, yuzu_gw_guardian_signal_not_sent_total},
             {labels, [reason]},
             {help, "Signals that were not written to an agent's stream, by reason: "
-                   "not_streaming (the session was not yet or no longer streaming), which the "
-                   "gateway sends again, and no_session (this node holds no live session "
-                   "for the agent), which it does not: the row is deleted"}]},
+                   "not_streaming (the session was not yet or no longer streaming, or its owner "
+                   "process is restarting), which the gateway sends again, and no_session (this "
+                   "node holds no live session for the agent), which it does not: the row is kept "
+                   "and deleted only after 120 seconds without a session"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_replies_dropped_total},
             {labels, []},
-            {help, "Agents' answers to a hold or replay, dropped in the session and never "
-                   "forwarded upstream. Only an agent that does not know the signals "
-                   "answers (unknown __guard__ action): a build before the agent keeps "
-                   "its own copy of the reports"}]},
+            {help, "Agents' answers to a hold or replay that changed nothing, never "
+                   "forwarded upstream: an answer to a signal the row has since replaced, a "
+                   "success with another word, and a failure that does not say the agent keeps "
+                   "no copy (a failure for the row's current signal that does, an unknown action "
+                   "or no guardian engine, is counted in no_custody_total instead)"}]},
         {counter, [
             {name, yuzu_gw_guardian_holds_acked_total},
             {labels, []},
@@ -1243,9 +1245,10 @@ metric_specs() ->
             {labels, [reason]},
             {help, "Owed rows the gateway deleted because they no longer belong to a session, "
                    "by reason: absent (no live session for the agent for 120 seconds, "
-                   "unbroken) and stale_session (a signal, or a session entering streaming, "
-                   "found the row naming an older session of the agent). The agent resends "
-                   "its own copy on a new session"}]},
+                   "unbroken; an owed row, acknowledged or not, or a no_custody row) and "
+                   "stale_session (a signal, or a session entering streaming, found the row "
+                   "naming an older session of the agent). An agent build that keeps its own "
+                   "copy resends it on a new session"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_unanswered_total},
             {labels, []},
@@ -1263,9 +1266,11 @@ metric_specs() ->
         {counter, [
             {name, yuzu_gw_guardian_no_custody_total},
             {labels, []},
-            {help, "Agents that answered a hold or replay with a failure: an older agent "
-                   "build that keeps no copy of its reports for the gateway to ask for. "
-                   "The gateway stops sending that agent signals for the session"}]},
+            {help, "Agents that answered the current hold or replay of their row with a "
+                   "failure that says they keep no copy (an unknown __guard__ action, or no "
+                   "guardian engine): an older agent build that keeps no copy of its reports "
+                   "for the gateway to ask for. The gateway stops sending that agent signals "
+                   "for the session"}]},
         {gauge, [
             {name, yuzu_gw_guardian_replay_reserved},
             {labels, []},
