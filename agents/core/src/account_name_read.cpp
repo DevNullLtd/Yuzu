@@ -32,8 +32,6 @@
 
 #include <pwd.h>
 #include <sys/types.h>
-
-#include <yuzu/agent/passwd_lookup.hpp> // classify_getpwnam_rc
 #endif
 
 namespace yuzu::agent {
@@ -55,6 +53,10 @@ sh::AccountName without_name(sh::AccountNameCause cause, int os_error = 0) {
 
 bool id_is_valid(const std::string& id) { return sh::parse_sid_text(id).has_value(); }
 
+static_assert(sh::kWin32ErrorNoneMapped == static_cast<unsigned long>(ERROR_NONE_MAPPED));
+static_assert(sh::kWin32ErrorInsufficientBuffer ==
+              static_cast<unsigned long>(ERROR_INSUFFICIENT_BUFFER));
+
 /// `DOMAIN\name` in UTF-8, or the name alone where the OS answers no domain.
 sh::AccountName look_up(const std::string& id) {
     auto sid = sh::parse_sid_text(id);
@@ -69,11 +71,10 @@ sh::AccountName look_up(const std::string& id) {
     if (!::LookupAccountSidW(nullptr, sid->data(), name, &name_length, domain, &domain_length,
                              &use)) {
         const DWORD error = ::GetLastError();
-        if (error == ERROR_NONE_MAPPED)
-            return without_name(sh::AccountNameCause::not_found);
-        if (error == ERROR_INSUFFICIENT_BUFFER)
-            return without_name(sh::AccountNameCause::oversized);
-        return without_name(sh::AccountNameCause::lookup_failed, static_cast<int>(error));
+        const auto cause = sh::account_name_cause_of_win32(error);
+        return without_name(cause, cause == sh::AccountNameCause::lookup_failed
+                                       ? static_cast<int>(error)
+                                       : 0);
     }
     // After a success the lengths exclude the terminator.
     if (name_length >= std::size(name) || domain_length >= std::size(domain))
@@ -99,16 +100,10 @@ sh::AccountName look_up(const std::string& id) {
     passwd entry{};
     passwd* found = nullptr;
     const int rc = ::getpwuid_r(uid, &entry, buffer.data(), buffer.size(), &found);
-    if (rc == ERANGE)
-        return without_name(sh::AccountNameCause::oversized);
-    switch (classify_getpwnam_rc(rc, found != nullptr)) {
-    case PasswdLookupStatus::kOk:
+    const auto cause = sh::account_name_cause_of_getpwuid(rc, found != nullptr);
+    if (!cause)
         return {std::string(found->pw_name), 0};
-    case PasswdLookupStatus::kNotFound:
-        return without_name(sh::AccountNameCause::not_found);
-    default:
-        return without_name(sh::AccountNameCause::lookup_failed, rc);
-    }
+    return without_name(*cause, *cause == sh::AccountNameCause::lookup_failed ? rc : 0);
 }
 
 #endif

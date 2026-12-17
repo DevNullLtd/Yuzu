@@ -53,9 +53,13 @@ PINS = {
         r"std::vector<char>\s+buffer\s*\(\s*kMaxPasswdBufferBytes\s*\)\s*;\s*"
         r"passwd\s+entry\s*\{\s*\}\s*;\s*passwd\s*\*\s*found\s*=\s*nullptr\s*;\s*"
         r"const\s+int\s+rc\s*=\s*::getpwuid_r\s*\(",
-    "a passwd buffer too small is not retried":
-        r"&found\s*\)\s*;\s*if\s*\(\s*rc\s*==\s*ERANGE\s*\)\s*"
-        r"return\s+without_name\(\s*sh::AccountNameCause::oversized\s*\)\s*;",
+    "the passwd answer is classified, and not retried":
+        r"&found\s*\)\s*;\s*const\s+auto\s+cause\s*=\s*"
+        r"sh::account_name_cause_of_getpwuid\s*\(\s*rc\s*,\s*found\s*!=\s*nullptr\s*\)\s*;\s*"
+        r"if\s*\(\s*!cause\s*\)\s*return\s*\{\s*std::string\(found->pw_name\)\s*,\s*0\s*\}\s*;\s*"
+        r"return\s+without_name\(",
+    "the SID lookup's error is classified":
+        r"\bconst\s+auto\s+cause\s*=\s*sh::account_name_cause_of_win32\s*\(\s*error\s*\)\s*;",
     "LookupAccountSidW and its buffers":
         r"::LookupAccountSidW\s*\(\s*nullptr\s*,\s*sid->data\(\)\s*,\s*name\s*,\s*&name_length\s*,"
         r"\s*domain\s*,\s*&domain_length\s*,\s*&use\s*\)",
@@ -147,10 +151,18 @@ def self_check(files: dict[str, str]) -> list[str]:
          "one passwd lookup, in no loop"),
         ("a smaller first passwd buffer", swapped(TU, "buffer(kMaxPasswdBufferBytes)", "buffer(1024)"),
          "one passwd lookup, in no loop"),
-        ("a second lookup after ERANGE",
-         swapped(TU, "return without_name(sh::AccountNameCause::oversized);\n    switch",
-                 "return look_up(id);\n    switch"),
-         "too small is not retried"),
+        ("a second lookup after a failure",
+         swapped(TU, "    if (!cause)\n        return {std::string(found->pw_name), 0};",
+                 "    if (rc == ERANGE)\n        return look_up(id);\n"
+                 "    if (!cause)\n        return {std::string(found->pw_name), 0};"),
+         "classified, and not retried"),
+        ("an unclassified passwd answer",
+         swapped(TU, "sh::account_name_cause_of_getpwuid(rc, found != nullptr)",
+                 "std::optional(sh::AccountNameCause::not_found)"),
+         "classified, and not retried"),
+        ("an unclassified SID error",
+         swapped(TU, "sh::account_name_cause_of_win32(error)", "sh::AccountNameCause::not_found"),
+         "error is classified"),
         ("another SID", swapped(TU, "sid->data(), name", "other, name"),
          "LookupAccountSidW and its buffers"),
         ("a shorter name buffer", swapped(TU, "wchar_t name[sh::kMaxAccountNameBytes + 1]",

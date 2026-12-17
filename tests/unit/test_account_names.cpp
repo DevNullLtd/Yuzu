@@ -1,6 +1,6 @@
 /**
- * test_account_names.cpp -- the two id parsers of the account-name lookup and its closed cause
- * tokens. Pure: no OS call, so it runs on every host.
+ * test_account_names.cpp -- the two id parsers of the account-name lookup, the cause each OS answer
+ * without a name is given, and the closed cause tokens. Pure: no OS call, so it runs on every host.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -8,6 +8,7 @@
 #include <account_names.hpp>
 #include <process_detail_win.hpp> // format_sid
 
+#include <cerrno>
 #include <set>
 #include <string>
 #include <string_view>
@@ -71,6 +72,39 @@ TEST_CASE("parse_uid_text: decimal digits from 0 to 2^32-1 only", "[account_name
          {"", "4294967296", "-1", "+1", " 1", "1 ", "1a", "0x10", "S-1-5-18"}) {
         CAPTURE(text);
         CHECK_FALSE(parse_uid_text(text).has_value());
+    }
+}
+
+TEST_CASE("a failed SID lookup: only ERROR_NONE_MAPPED says that no account has the id",
+          "[account_names][agent]") {
+    using C = AccountNameCause;
+    struct Row {
+        unsigned long error;
+        C cause;
+    };
+    for (const Row row : {Row{1332, C::not_found},       // ERROR_NONE_MAPPED
+                          Row{122, C::oversized},        // ERROR_INSUFFICIENT_BUFFER
+                          Row{0, C::lookup_failed},      // no code
+                          Row{5, C::lookup_failed},      // ERROR_ACCESS_DENIED
+                          Row{1722, C::lookup_failed},   // RPC_S_SERVER_UNAVAILABLE
+                          Row{1789, C::lookup_failed}}) { // ERROR_TRUSTED_RELATIONSHIP_FAILURE
+        CAPTURE(row.error);
+        CHECK(yuzu::shared::account_name_cause_of_win32(row.error) == row.cause);
+    }
+}
+
+TEST_CASE("a passwd lookup: only an absent entry says that no account has the id",
+          "[account_names][agent]") {
+    using C = AccountNameCause;
+    using yuzu::shared::account_name_cause_of_getpwuid;
+    CHECK_FALSE(account_name_cause_of_getpwuid(0, true).has_value());
+    CHECK(account_name_cause_of_getpwuid(0, false) == C::not_found);
+    CHECK(account_name_cause_of_getpwuid(ENOENT, false) == C::not_found);
+    CHECK(account_name_cause_of_getpwuid(ESRCH, false) == C::not_found);
+    CHECK(account_name_cause_of_getpwuid(ERANGE, false) == C::oversized);
+    for (const int rc : {EIO, EINTR, EMFILE, ENFILE, ENOMEM, EBADF, EPERM}) {
+        CAPTURE(rc);
+        CHECK(account_name_cause_of_getpwuid(rc, false) == C::lookup_failed);
     }
 }
 

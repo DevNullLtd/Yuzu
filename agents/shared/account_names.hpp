@@ -1,11 +1,13 @@
 #pragma once
 
 /**
- * account_names.hpp -- the answer of an account-name lookup by id, and the parsers of the two id
- * texts a lookup takes: a decimal uid (Linux, macOS) and an `S-1-...` SID (Windows). No OS call; the
- * lookup itself is agent core's `read_account_names`.
+ * account_names.hpp -- the answer of an account-name lookup by id, the cause an OS answer without a
+ * name is given, and the parsers of the two id texts a lookup takes: a decimal uid (Linux, macOS)
+ * and an `S-1-...` SID (Windows). No OS call; the lookup itself is agent core's
+ * `read_account_names`.
  */
 
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +19,8 @@
 #include <vector>
 
 #include <proc_perf.hpp> // parse_number
+
+#include <yuzu/agent/passwd_lookup.hpp> // classify_getpwnam_rc
 
 namespace yuzu::shared {
 
@@ -46,6 +50,36 @@ constexpr std::string_view account_name_cause_token(AccountNameCause cause) {
         return "lookup_failed";
     }
     return "lookup_failed";
+}
+
+/// The two `LookupAccountSidW` codes with a cause of their own, spelled here so that the
+/// classifier runs on every host. The Windows lookup asserts them against the SDK.
+inline constexpr unsigned long kWin32ErrorInsufficientBuffer = 122;
+inline constexpr unsigned long kWin32ErrorNoneMapped = 1332;
+
+/// Why a failed `LookupAccountSidW` gave no name, from its `GetLastError` code.
+constexpr AccountNameCause account_name_cause_of_win32(unsigned long error) {
+    if (error == kWin32ErrorNoneMapped)
+        return AccountNameCause::not_found;
+    if (error == kWin32ErrorInsufficientBuffer)
+        return AccountNameCause::oversized;
+    return AccountNameCause::lookup_failed;
+}
+
+/// Why a `getpwuid_r` call gave no name, from its return code and whether it answered an entry, or
+/// nothing when it gave one. The return codes mean what they mean for `getpwnam_r`; ERANGE is an
+/// entry that does not fit the buffer.
+inline std::optional<AccountNameCause> account_name_cause_of_getpwuid(int rc, bool have_entry) {
+    if (rc == ERANGE)
+        return AccountNameCause::oversized;
+    switch (yuzu::agent::classify_getpwnam_rc(rc, have_entry)) {
+    case yuzu::agent::PasswdLookupStatus::kOk:
+        return std::nullopt;
+    case yuzu::agent::PasswdLookupStatus::kNotFound:
+        return AccountNameCause::not_found;
+    default:
+        return AccountNameCause::lookup_failed;
+    }
 }
 
 /// One id's answer. A default one was never looked up.
