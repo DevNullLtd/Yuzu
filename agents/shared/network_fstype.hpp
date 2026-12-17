@@ -48,6 +48,7 @@
 // report the table unreadable itself.
 #pragma once
 
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -155,11 +156,19 @@ namespace detail {
 /// user makes is listed under the path it was made at.
 inline constexpr std::string_view kMacosDataVolume = "/System/Volumes/Data";
 
+/// True when `path` is the Data volume's mount point or lies below it, the fixed ASCII prefix compared without regard
+/// to case (the volume is case-insensitive, so a mount can be listed under any spelling of it).
+[[nodiscard]] inline bool on_macos_data_volume(std::string_view path) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    const std::size_t n = kMacosDataVolume.size();
+    return path.size() >= n && std::ranges::equal(path.substr(0, n), kMacosDataVolume, {}, lower, lower) &&
+           (path.size() == n || path[n] == '/');
+}
+
 /// The root-relative spelling of a path that lives under the Data volume (`/System/Volumes/Data/home` is
 /// `/home`); nullopt for any other path, for the volume's own mount point and for it spelled with a trailing slash.
 [[nodiscard]] inline std::optional<std::string> macos_data_volume_alias(std::string_view path) {
-    if (path.size() > kMacosDataVolume.size() + 1 && path.substr(0, kMacosDataVolume.size()) == kMacosDataVolume &&
-        path[kMacosDataVolume.size()] == '/')
+    if (path.size() > kMacosDataVolume.size() + 1 && on_macos_data_volume(path))
         return std::string{path.substr(kMacosDataVolume.size())};
     return std::nullopt;
 }
@@ -173,9 +182,7 @@ inline void add_macos_data_volume_aliases(std::vector<std::string>& mounts) {
     for (const std::string_view m : mounts) {
         if (m.size() < 2 || m.front() != '/')
             continue;
-        const bool on_data_volume = m.starts_with(kMacosDataVolume) &&
-                                    (m.size() == kMacosDataVolume.size() || m[kMacosDataVolume.size()] == '/');
-        if (!on_data_volume)
+        if (!on_macos_data_volume(m))
             aliases.push_back(std::string{kMacosDataVolume} + std::string{m});
         else if (auto stripped = macos_data_volume_alias(m))
             aliases.push_back(std::move(*stripped));
@@ -203,8 +210,10 @@ inline void add_macos_data_volume_aliases(std::vector<std::string>& mounts) {
 /// FUSE subtypes known to be LOCAL (a file-backed or in-kernel-adjacent view, no remote server): the
 /// strict reading of `fuse.<suffix>` treats every other FUSE mount as network-capable.
 [[nodiscard]] inline bool is_known_local_fuse_suffix(std::string_view suffix) noexcept {
-    constexpr std::string_view kLocal[] = {"portal",  "gvfsd-fuse", "lxcfs",   "snapfuse", "squashfuse",
-                                           "ntfs-3g", "ntfs3g",     "fuseiso", "archivemount", "encfs"};
+    // gvfsd-fuse (it exports SMB, SFTP and WebDAV backends) and encfs (it layers over any backing directory, a
+    // network mount included) are not here: either can be network-backed, so the strict reading keeps them out.
+    constexpr std::string_view kLocal[] = {"portal",  "lxcfs",  "snapfuse", "squashfuse",
+                                           "ntfs-3g", "ntfs3g", "fuseiso",  "archivemount"};
     for (const auto s : kLocal)
         if (suffix == s)
             return true;
@@ -287,15 +296,64 @@ struct MountEntry {
     std::string source;
     std::uint32_t dev_major{0};
     std::uint32_t dev_minor{0};
-    /// The options after the source, as written (`ro,relatime,lowerdir=...`): mount_entries fills them for the one
-    /// rule that reads them (StrictNetworkMounts). A reader that keeps a table drops them (keep_mounts).
+    /// The options after the source, as written (`ro,relatime,lowerdir=...`): mount_entries fills them for the rules
+    /// that read them (StrictNetworkMounts, overlay_backing). A reader that keeps a table drops them (keep_mounts),
+    /// except those of an overlay mounted at `/`.
     std::string super_options;
+    /// macOS only, from the kernel's mount flags (macos_mount_entries): the kernel marks the volume removable
+    /// (MNT_REMOVABLE: removable media, and every attached disk image measured), and keeps it out of the user's
+    /// view (MNT_DONTBROWSE: the system-role volumes). Both false from every other reader.
+    bool removable{false};
+    bool hidden{false};
+};
+
+/// One firmlink of macOS (a line of /usr/share/firmlinks): a directory of the system volume and the directory of the
+/// Data volume it is the same directory as. `system` is absolute; `data` is relative to the Data volume's root.
+struct Firmlink {
+    std::string system;
+    std::string data;
+    bool operator==(const Firmlink&) const = default;
 };
 
 struct MountTable {
     std::vector<MountEntry> entries;
     std::size_t malformed{0}; ///< non-blank lines that yielded no entry
+    /// The firmlinks of macOS that were read AND verified (verified_firmlinks), set only by a reader that made that
+    /// bounded read; absent otherwise. Absent is never "no firmlinks": the plan reads it as "not known".
+    std::optional<std::vector<Firmlink>> firmlinks;
 };
+
+namespace detail {
+
+/// True when a lowerdir, upperdir or workdir named in an overlay's super-options lies on or under one of `mounts`
+/// (colon-separated list, each path unescaped, compared on a component boundary).
+[[nodiscard]] inline bool overlay_layer_on_mount(std::string_view options, std::span<const std::string> mounts) {
+    for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
+        const auto value = option_value(options, key);
+        std::size_t p = 0;
+        while (!value.empty() && p <= value.size()) {
+            const auto colon = value.find(':', p);
+            const auto dir = unescape_mountinfo(
+                value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
+            for (const auto& m : mounts)
+                if (path_on_or_under(dir, m))
+                    return true;
+            if (colon == std::string_view::npos)
+                break;
+            p = colon + 1;
+        }
+    }
+    return false;
+}
+
+} // namespace detail
+
+/// The strict reading of one filesystem type: a listed network type, a bare `fuse`, or a `fuse.<suffix>` whose suffix is
+/// not a known-local one (an unlisted FUSE client can be network-backed).
+[[nodiscard]] inline bool is_strict_network_fstype(std::string_view fstype) {
+    return is_network_fstype(fstype) || fstype == "fuse" ||
+           (fstype.starts_with("fuse.") && !is_known_local_fuse_suffix(fstype.substr(5)));
+}
 
 /// The strict reading of a mount table (the path guard's, and the certificates discover, scan and protocols reads on
 /// Linux), as a rule over parsed mounts.
@@ -309,43 +367,17 @@ class StrictNetworkMounts {
 public:
     /// One parsed mount, in table order. `m.mount_point` is decoded; `m.super_options` is read only for an overlay.
     void add(const MountEntry& m) {
-        bool network = is_network_fstype(m.fstype);
-        if (!network) {
-            if (m.fstype == "fuse")
-                network = true;
-            else if (m.fstype.starts_with("fuse."))
-                network = !is_known_local_fuse_suffix(std::string_view{m.fstype}.substr(5));
-            else if (m.fstype == "overlay")
-                overlays_.push_back({m.mount_point, m.super_options});
-        }
-        if (network)
+        if (is_strict_network_fstype(m.fstype))
             out_.push_back(m.mount_point);
+        else if (m.fstype == "overlay")
+            overlays_.push_back({m.mount_point, m.super_options});
     }
 
     /// The mount points in table order, then the overlays over a network mount. Ends the rule: call it once.
     [[nodiscard]] std::vector<std::string> finish() {
-        for (const auto& ov : overlays_) {
-            bool over_network = false;
-            for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
-                const auto value = detail::option_value(ov.options, key);
-                std::size_t p = 0;
-                while (!value.empty() && p <= value.size() && !over_network) {
-                    const auto colon = value.find(':', p);
-                    const auto dir = unescape_mountinfo(
-                        value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
-                    for (const auto& m : out_)
-                        if (detail::path_on_or_under(dir, m)) {
-                            over_network = true;
-                            break;
-                        }
-                    if (colon == std::string_view::npos)
-                        break;
-                    p = colon + 1;
-                }
-            }
-            if (over_network)
+        for (const auto& ov : overlays_)
+            if (detail::overlay_layer_on_mount(ov.options, out_))
                 out_.push_back(ov.mount_point);
-        }
         overlays_.clear();
         return std::move(out_);
     }
@@ -449,6 +481,198 @@ namespace detail {
     return table;
 }
 
+/// The bounds of a firmlink list: the system's own has 19 lines of under 100 bytes each.
+inline constexpr std::size_t kMaxFirmlinkLines = 256;
+inline constexpr std::size_t kMaxFirmlinkLineBytes = 1024;
+
+namespace detail {
+
+/// A path of `/`-separated components with none empty, `.` or `..` and no control byte; absolute when `absolute`, else
+/// relative (no leading slash). A bare `/` has no component and is refused.
+[[nodiscard]] inline bool is_plain_firmlink_path(std::string_view path, bool absolute) noexcept {
+    if (path.empty() || (path.front() == '/') != absolute)
+        return false;
+    if (absolute)
+        path.remove_prefix(1);
+    for (;;) {
+        const auto slash = path.find('/');
+        const std::string_view part = path.substr(0, slash);
+        if (part.empty() || part == "." || part == "..")
+            return false;
+        for (const char c : part)
+            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
+                return false;
+        if (slash == std::string_view::npos)
+            return true;
+        path.remove_prefix(slash + 1);
+    }
+}
+
+} // namespace detail
+
+/// What the layers of an overlay mount rest on, judged from the mount table alone (overlay_backing).
+enum class OverlayBacking {
+    local,    ///< every layer is a plain absolute directory and none is on or under a network or strict-network mount of the table
+    network,  ///< a lowerdir, upperdir or workdir is on or under a network or strict-network mount of the table
+    unjudged, ///< a layer cannot be judged from its spelling: no lowerdir, or a layer that is not a plain absolute path
+};
+
+/// Whether the overlay `overlay` (an entry whose super_options the reader kept) is backed by local directories. A
+/// layer is judged by its spelling in the options, unescaped, on a component boundary against every network-type
+/// mount point (is_network_mount_fstype) and every strict-network one (is_strict_network_fstype: a bare `fuse`, an
+/// unlisted `fuse.<suffix>`) of `table`, wherever the mount is listed. A layer that is relative, holds an
+/// empty, `.` or `..` component, a control byte, or is the data-only separator of a layer list (an empty entry) cannot
+/// be placed on a mount by its text, and an overlay with no lowerdir has no layer to judge: both are `unjudged`, and an
+/// unjudged overlay is never read as local. A layer on a network mount makes the overlay `network` even when another
+/// layer is unjudged. A layer whose own mount (the longest one holding it) is another overlay takes that overlay's
+/// answer (to a depth of four), so an overlay over an overlay over a network mount is `network` and one whose backing
+/// overlay is unjudged is `unjudged`. The spelling is not resolved: a layer reached through a link is judged as the
+/// options name it.
+[[nodiscard]] inline OverlayBacking overlay_backing(const MountEntry& overlay, const MountTable& table, int depth = 0) {
+    if (detail::option_value(overlay.super_options, "lowerdir").empty())
+        return OverlayBacking::unjudged;
+    // The strict reading: a bare `fuse` mount and a `fuse.<suffix>` the local list does not name can be network-backed.
+    std::vector<std::string> network;
+    for (const MountEntry& e : table.entries)
+        if (is_network_mount_fstype(e.fstype) || is_strict_network_fstype(e.fstype)) // the macOS names are on the first list only
+            network.push_back(e.mount_point);
+    // A layer on a network mount is network whatever the other layers read: a positive match wins over unjudged.
+    bool unjudged = false;
+    std::vector<std::string> plain;
+    for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
+        const auto value = detail::option_value(overlay.super_options, key);
+        std::size_t p = 0;
+        while (!value.empty() && p <= value.size()) {
+            const auto colon = value.find(':', p);
+            auto layer = unescape_mountinfo(
+                value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
+            if (!detail::is_plain_firmlink_path(layer, true))
+                unjudged = true;
+            else
+                plain.push_back(std::move(layer));
+            if (colon == std::string_view::npos)
+                break;
+            p = colon + 1;
+        }
+    }
+    for (const std::string& layer : plain)
+        for (const std::string& m : network)
+            if (detail::path_on_or_under(layer, m))
+                return OverlayBacking::network;
+    // A layer whose own mount (the longest one holding it) is another overlay rests on what that overlay rests on.
+    // Every layer is judged before unjudged is answered, each holder once.
+    std::vector<const MountEntry*> judged;
+    for (const std::string& layer : plain) {
+        const MountEntry* holder = nullptr;
+        for (const MountEntry& e : table.entries)
+            if (detail::path_on_or_under(layer, e.mount_point) && (holder == nullptr || e.mount_point.size() > holder->mount_point.size()))
+                holder = &e;
+        if (holder == nullptr || holder->fstype != "overlay" || holder->mount_point == overlay.mount_point ||
+            std::find(judged.begin(), judged.end(), holder) != judged.end())
+            continue;
+        judged.push_back(holder);
+        const OverlayBacking below = depth < 4 ? overlay_backing(*holder, table, depth + 1) : OverlayBacking::unjudged;
+        if (below == OverlayBacking::network)
+            return below;
+        unjudged = unjudged || below == OverlayBacking::unjudged;
+    }
+    return unjudged ? OverlayBacking::unjudged : OverlayBacking::local;
+}
+
+/// The firmlinks of the text of /usr/share/firmlinks: one `<absolute system path><TAB><relative data path>` per line.
+/// A line that is too long, has no tab or two, or holds a path that is not plain (detail::is_plain_firmlink_path), too
+/// many lines, or no line at all drops the WHOLE list: nullopt, never the pairs that did parse.
+[[nodiscard]] inline std::optional<std::vector<Firmlink>> parse_firmlinks(std::string_view text) {
+    std::vector<Firmlink> out;
+    while (!text.empty()) {
+        const auto newline = text.find('\n');
+        const std::string_view line = text.substr(0, newline);
+        text = newline == std::string_view::npos ? std::string_view{} : text.substr(newline + 1);
+        const auto tab = line.find('\t');
+        if (out.size() >= kMaxFirmlinkLines || line.size() > kMaxFirmlinkLineBytes || tab == std::string_view::npos ||
+            line.find('\t', tab + 1) != std::string_view::npos)
+            return std::nullopt;
+        const std::string_view system = line.substr(0, tab);
+        const std::string_view data = line.substr(tab + 1);
+        if (!detail::is_plain_firmlink_path(system, true) || !detail::is_plain_firmlink_path(data, false))
+            return std::nullopt;
+        out.push_back({std::string{system}, std::string{data}});
+    }
+    if (out.empty())
+        return std::nullopt;
+    return out;
+}
+
+/// The data side of `link` as a path of the running system: under the Data volume's mount point.
+[[nodiscard]] inline std::string firmlink_data_path(const Firmlink& link) {
+    return std::string{kMacosDataVolume} + '/' + link.data;
+}
+
+/// A macOS mount path as the plan and the firmlink probe compare it: trailing slashes dropped (`/` stays) and ASCII
+/// letters lower-cased, because the default APFS and HFS+ volumes are case-insensitive (`/Volumes/NAS` is
+/// `/volumes/nas`). On Apple builds macos_mount_fold (macos_name_fold.hpp) adds the NFC-plus-case fold, the rule the
+/// checked file read judges a refused mount by.
+[[nodiscard]] inline std::string macos_mount_spelling(std::string_view path) {
+    while (path.size() > 1 && path.back() == '/')
+        path.remove_suffix(1);
+    std::string out(path);
+    for (char& c : out)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
+/// How a macOS mount path is compared: macos_mount_spelling, or macos_mount_fold (macos_name_fold.hpp) on Apple builds.
+using MountSpell = std::string (*)(std::string_view);
+
+namespace detail {
+
+/// The longest of `mounts` at or above `path`, both in `spell`; empty when none is.
+[[nodiscard]] inline std::string longest_mount_above(std::string_view path, std::span<const std::string> mounts,
+                                                     MountSpell spell) {
+    const std::string spelled = spell(path);
+    std::string best;
+    for (const std::string& listed : mounts)
+        if (std::string m = spell(listed); path_on_or_under(spelled, m) && m.size() > best.size())
+            best = std::move(m);
+    return best;
+}
+
+} // namespace detail
+
+/// True when the system's firmlink list lies on the root mount: a list under any other mount (a share or a disk
+/// mounted over its directory) is never read.
+[[nodiscard]] inline bool firmlink_list_on_root(std::span<const std::string> mount_points, MountSpell spell) {
+    return detail::longest_mount_above("/usr/share/firmlinks", mount_points, spell) == "/";
+}
+
+/// The pairs of `pairs` worth looking up: the longest mount point at or above the system side is `/` and the longest
+/// at or above the data side is the Data volume, on component boundaries and in `spell`, so a mount
+/// listed with a trailing slash or in another case is still the mount. A side that is, or lies under, any other
+/// mount (a network mount, an autofs home) is never looked up, so the verification never opens a directory on one.
+[[nodiscard]] inline std::vector<Firmlink> probeable_firmlinks(const std::vector<Firmlink>& pairs,
+                                                               std::span<const std::string> mount_points,
+                                                               MountSpell spell = &macos_mount_spelling) {
+    const std::string data_volume = spell(kMacosDataVolume);
+    std::vector<Firmlink> out;
+    for (const Firmlink& link : pairs)
+        if (detail::longest_mount_above(link.system, mount_points, spell) == "/" &&
+            detail::longest_mount_above(firmlink_data_path(link), mount_points, spell) == data_volume)
+            out.push_back(link);
+    return out;
+}
+
+/// The pairs of `pairs` whose two sides are one directory: `same_dir(system path, data path)` is the caller's identity
+/// test (the device and inode of each side, opened without following a link at any hop). Order is kept.
+template <typename SameDir>
+[[nodiscard]] inline std::vector<Firmlink> verified_firmlinks(const std::vector<Firmlink>& pairs, SameDir&& same_dir) {
+    std::vector<Firmlink> out;
+    for (const Firmlink& link : pairs)
+        if (same_dir(link.system, firmlink_data_path(link)))
+            out.push_back(link);
+    return out;
+}
+
 /// Exact, case-sensitive allow-list of local filesystem names a search may enter. Everything
 /// else (vfat, ntfs, fuseblk, fuse, overlay, squashfs, tmpfs, network types, "") is false.
 [[nodiscard]] inline bool is_searchable_local_fstype(std::string_view fstype) noexcept {
@@ -458,6 +682,72 @@ namespace detail {
         if (fstype == s) return true;
     }
     return false;
+}
+
+/// What the source of an APFS mount names: `/dev/disk<C>s<V>` is volume V of container C, `/dev/disk<C>s<V>s<S>` is
+/// snapshot S of that volume, and `<name>@<device>` is the named snapshot of the volume the device part names. An
+/// identity is bound only when a device part parsed; container 0 is a value (disk0s1), so `bound` is the flag, never
+/// the number. A `@` whose device part is unreadable is a snapshot with no identity: the caller declines it and
+/// never searches it beside its base volume.
+struct ApfsSource {
+    bool bound{false};
+    std::uint32_t container{0};
+    std::uint32_t volume{0};
+    bool snapshot{false};
+};
+
+namespace detail {
+
+/// The digits of `s` at `pos` as a number, and the position after them; false when there is no digit or the number
+/// does not fit.
+[[nodiscard]] inline bool take_number(std::string_view s, std::size_t& pos, std::uint32_t& out) noexcept {
+    const char* const first = s.data() + pos;
+    const char* const last = s.data() + s.size();
+    const auto r = std::from_chars(first, last, out);
+    if (r.ec != std::errc{}) // no digit (an unsigned read takes no sign) or too many
+        return false;
+    pos = static_cast<std::size_t>(r.ptr - s.data());
+    return true;
+}
+
+/// `/dev/disk<C>s<V>` or `/dev/disk<C>s<V>s<S>`; nullopt for any other spelling.
+[[nodiscard]] inline std::optional<ApfsSource> parse_apfs_device(std::string_view device) noexcept {
+    constexpr std::string_view kPrefix = "/dev/disk";
+    if (!device.starts_with(kPrefix))
+        return std::nullopt;
+    std::size_t pos = kPrefix.size();
+    ApfsSource out;
+    out.bound = true;
+    if (!take_number(device, pos, out.container) || pos >= device.size() || device[pos] != 's')
+        return std::nullopt;
+    ++pos;
+    if (!take_number(device, pos, out.volume))
+        return std::nullopt;
+    if (pos == device.size())
+        return out;
+    std::uint32_t snapshot = 0;
+    if (device[pos] != 's')
+        return std::nullopt;
+    ++pos;
+    if (!take_number(device, pos, snapshot) || pos != device.size())
+        return std::nullopt;
+    out.snapshot = true;
+    return out;
+}
+
+} // namespace detail
+
+/// The container, volume and snapshot of an APFS mount source; nullopt when the source is neither a device nor a
+/// named snapshot (disk0, a path, an empty string).
+[[nodiscard]] inline std::optional<ApfsSource> parse_apfs_source(std::string_view source) noexcept {
+    const auto at = source.find('@');
+    if (at == std::string_view::npos)
+        return detail::parse_apfs_device(source);
+    auto device = detail::parse_apfs_device(source.substr(at + 1));
+    if (!device)
+        return ApfsSource{.snapshot = true}; // a snapshot with no identity
+    device->snapshot = true;
+    return device;
 }
 
 } // namespace yuzu::shared

@@ -8,6 +8,7 @@
 #include "http_route_sink.hpp"
 #include "mcp_input_bounds.hpp"     // kExecInstr* bounds + check_exec_instruction_shape
 #include "mcp_jsonrpc.hpp"          // mcp::json_exceeds_depth / kMcpMaxJsonDepth (#2437 depth guard)
+#include "request_credential_pin.hpp" // request_pin::refused_principal
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial / ensure_correlation_id
 #include "rest_audit.hpp"           // detail::emit_behavioral_audit
 #include "sensitive_instruction_params.hpp" // redact_sensitive_instruction_params
@@ -130,6 +131,32 @@ void count_dispatch_threw(yuzu::MetricsRegistry* metrics) {
     };
 }
 
+/// The 401 and the `denied` row for a request that carried a second account's credential.
+void refuse_principal_changed(const Deps& d, const auth::Session& first, const std::string& other,
+                              const httplib::Request& req, httplib::Response& res,
+                              const std::string& cid) {
+    res.status = 401;
+    res.set_content(error_body(res, 401, "the authenticated principal changed during the request",
+                               "principal_changed", {.remediation = "retry the request"}),
+                    "application/json");
+    const auto audit_first = bind_audit(d, first);
+    (void)detail::emit_behavioral_audit(
+        audit_first, req, res, "command.dispatch", "denied", "command", "",
+        "reason=principal_changed now=" + audit_token(other) + " correlation_id=" + cid);
+}
+
+/// For a gate or a second lookup that answered 401 because the request pin refused another
+/// account's credential (`request_credential_pin.hpp`): the same answer as the comparison in
+/// `handle_post` would have given.
+void refuse_pinned_out_principal(const Deps& d, const auth::Session& first,
+                                 const httplib::Request& req, httplib::Response& res) {
+    const std::string& other = request_pin::refused_principal();
+    if (res.status != 401 || other.empty())
+        return;
+    refuse_principal_changed(d, first, other, req, res,
+                             ::yuzu::log_token(detail::ensure_correlation_id(res)));
+}
+
 /// Everything after the gate. `first` is the session the route authenticated at entry.
 void handle_post(const Deps& d, const auth::Session& first, const httplib::Request& req,
                  httplib::Response& res) {
@@ -142,19 +169,13 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
     // resolve to two principals was gated as one and would be attributed to, and dispatched as, the
     // other.
     auto resolved = d.auth_fn(req, res);
-    if (!resolved)
+    if (!resolved) {
+        refuse_pinned_out_principal(d, first, req, res);
         return;
+    }
     const auth::Session& session = *resolved;
     if (session.username != first.username) {
-        res.status = 401;
-        res.set_content(error_body(res, 401, "the authenticated principal changed during the request",
-                                   "principal_changed", {.remediation = "retry the request"}),
-                        "application/json");
-        const auto audit_first = bind_audit(d, first);
-        (void)detail::emit_behavioral_audit(
-            audit_first, req, res, "command.dispatch", "denied", "command", "",
-            "reason=principal_changed now=" + audit_token(session.username) +
-                " correlation_id=" + cid);
+        refuse_principal_changed(d, first, session.username, req, res, cid);
         return;
     }
     const Deps::AuditFn audit = bind_audit(d, session);
@@ -852,8 +873,10 @@ void register_command_v1_routes(HttpRouteSink& sink, Deps deps) {
         const auto first = deps.auth_fn(req, res);
         if (!first)
             return;
-        if (!deps.perm_fn(req, res, "Execution", "Execute"))
+        if (!deps.perm_fn(req, res, "Execution", "Execute")) {
+            refuse_pinned_out_principal(deps, *first, req, res);
             return;
+        }
         if (!deps.dispatch_fn) {
             res.status = 503;
             res.set_content(error_body(res, 503, "command dispatch unavailable", "dispatch_unavailable",

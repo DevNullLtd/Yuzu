@@ -8,6 +8,7 @@
  */
 
 #include <chrono>
+#include <cstddef>
 #include <functional>
 
 #include <yuzu/agent/open_descriptor_read.hpp>
@@ -17,5 +18,11 @@ namespace yuzu::agent {
 YUZU_EXPORT OpenDescriptorRead read_open_descriptors_for_test(
     std::chrono::milliseconds deadline,
     const std::function<yuzu::shared::OpenDescriptorList()>& reader);
+
+#ifdef _WIN32
+/// Waits up to `wait` for no probe thread, live or parked, and returns how many remain. A parked
+/// one holds a duplicated handle, so the real-listing test counts handles only at zero.
+YUZU_EXPORT std::size_t parked_descriptor_probes_for_test(std::chrono::milliseconds wait);
+#endif
 
 } // namespace yuzu::agent

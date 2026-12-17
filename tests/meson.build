@@ -694,6 +694,7 @@ agent_test_exe = executable(
     'unit/test_installed_apps_registry_walk.cpp', # #4711: Uninstall-hive walk against a process-suffixed scratch key: ok/absent/failed/mixed (Windows-only; no-op TU elsewhere)
     'unit/test_bundle_id_read.cpp',            # #4710: agent-core bounded bundle-id pass driver (portable; the CF reader is injected)
     'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded process snapshot driver (portable; the reader is injected; one real-API case on Windows)
+    'unit/test_macos_firmlinks_read.cpp',      # agent-core bounded read of the verified macOS firmlinks (portable; the reader is injected)
     'unit/test_process_detail_linux.cpp',      # process detail read: /proc parsers, row assembly over an injected source, pid list (agents/shared/process_detail.hpp), fixtures; [process_detail][agent]
     'unit/test_process_detail_win.cpp',        # process detail read: Windows snapshot walk, handle-facts settle and list over fixture buffers (agents/shared/process_detail_win.hpp), portable; [process_detail][agent]
     'unit/test_process_detail_macos.cpp',      # process detail read: libproc record mapping, rusage bracket, descriptor count and pid list over plain mirrors (agents/shared/process_detail.hpp), portable; [process_detail][agent]
@@ -701,8 +702,11 @@ agent_test_exe = executable(
     'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors.hpp), portable; [open_descriptors][agent]
     'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors.hpp), portable; [open_descriptors][agent]
     'unit/test_open_descriptor_read.cpp',      # open descriptors: the bounded call (agents/core open_descriptor_read.hpp), a stalled reader through the test seam, and one real listing of this process, a held-unreaped child and a pid that cannot exist; [open_descriptors][bounded_os_call][agent]
+    'unit/test_open_descriptors_win.cpp',      # open descriptors: the Windows handle snapshot, per-handle facts, owner-pid tables and one process's assembly over fixtures (agents/shared/open_descriptors_win.hpp), portable; [open_descriptors][agent]
+    'unit/test_open_descriptor_probe_lane.cpp', # open descriptors: the probe lane (agents/core/src/open_descriptor_probe_lane.hpp) over an injected job: ownership, release order, thread lifetime; portable; [open_descriptors][bounded_os_call][agent]
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
     'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
+    'unit/test_walk_read.cpp',                 # agent-core bounded walk reads: a stalled worker and the stop flag; [walk_read][bounded_os_call][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_account_sid.cpp',            # agent-core bounded account-name to SID lookup (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_session_task.cpp',           # agent-core bounded Task Scheduler calls for the session helper (injected runner on every OS; one real-API case on a task nobody registered)
@@ -833,6 +837,11 @@ agent_test_exe = executable(
     'unit/test_san_inventory_local_dispatcher.cpp',   # san_inventory: real plugin via LocalDispatcher + execute seam, unguarded on every OS
     'unit/test_imprint_budget.cpp',                   # imprint: the pure byte-budget decisions (ceilings, admission target, floor, coalescing choice); portable
     'unit/test_imprint_db.cpp',                       # imprint: the store (open path, quarantine, schema v1, budget, eviction, coalescing, trim) over real temp files
+    'unit/test_imprint_exclusions.cpp',               # imprint: the baseline's exclusion rules (operator list, wire spelling, component-boundary match, own store directory); pure, portable
+    'unit/test_imprint_volumes.cpp',                  # imprint: the volume plan (POSIX mount table, device-independent key, unsupported volumes, incomplete reads); pure, portable
+    'unit/test_imprint_baseline.cpp',                 # imprint: the baseline's mappings (walk gap to coverage, stamp to row, hash answer to verdict) and its slice and batch steps over a fake tree, clock and temp store
+    'unit/test_imprint_fs_posix.cpp',                 # imprint: the POSIX shell over a real temp directory (stamps, pruned mounts, the disk-priority scope); body POSIX-only
+    'unit/test_imprint_fs_win.cpp',                   # imprint: the Windows shell over a real temp directory (stamps, links, placeholders, the thread scope); body Windows-only
     'unit/test_virtualization_runtime_parsers.cpp',  # virtualization runtime_posture: pure verb table/endpoint decision/JSON readers/field allow-lists/row formatters over labelled fixtures; portable
     'unit/test_virtualization_runtime_legs.cpp',    # virtualization runtime_posture: OS-free runtime_posture_linux seam over injected fakes (recording transport, fake clock); portable
     'unit/test_virtualization_wsl_parsers.cpp',     # virtualization wsl: Ops-faked Lxss walk + fake hive-access seam (live and offline outcomes) + budget + decide_wsl + row formatters, portable
@@ -943,6 +952,9 @@ agent_test_exe = executable(
     '../agents/plugins/file_search/src/file_search_extents_linux.cpp',  # file search plugin: FIEMAP shell (self-gated to __linux__, empty elsewhere)
     '../agents/plugins/file_search/src/file_search_extents_macos.cpp',  # file search plugin: F_LOG2PHYS_EXT shell (self-gated to __APPLE__, empty elsewhere)
     '../agents/plugins/imprint/src/imprint_db.cpp',                      # imprint plugin: the store (self-contained; the plugin's own TUs are not linked here)
+    '../agents/plugins/imprint/src/imprint_baseline.cpp',                # imprint plugin: the baseline's slice and batch steps over an injected boundary
+    '../agents/plugins/imprint/src/imprint_fs_posix.cpp',                # imprint plugin: the POSIX shell (self-gated to non-Windows, empty on Windows)
+    '../agents/plugins/imprint/src/imprint_fs_win.cpp',                  # imprint plugin: the Windows shell (self-gated to Windows, empty elsewhere)
     '../agents/plugins/imprint/src/imprint_maintenance.cpp',             # imprint plugin: the worker thread and the tick (joined in its destructor)
   ),
   include_directories: [
@@ -2208,6 +2220,13 @@ if build_server
       'unit/server/test_execution_owner_rest_v1.cpp', # #5557: REST v1 execution reads and /api/v1/events exact-set cases under service-scoped credentials
       'unit/server/test_execution_owner_dashboard.cpp', # #5557: dashboard execution fragments and /sse/executions exact-set cases under service-scoped credentials
       'unit/server/test_service_scope_refusal.cpp', # #5557: service-scoped refusal counter seed + plugin-config list-read consumer (corrupted engine row)
+      'unit/server/test_stream_authority_watch.cpp', # #7815: StreamAuthorityWatch state machine (injected clock, no store, no sleeps)
+      'unit/server/test_stream_authority.cpp', # #7815: AuthRoutes::stream_authority (credential + fleet-read scope of a held-open stream), no idle slide, no audit row, injection cannot leak
+      'unit/server/test_stream_authority_api.cpp', # #7815: StreamAuthorityApi seam + the shared close helper (frame bytes, audit policy, counters), production adapters on the real-gate rig
+      'unit/server/test_stream_events_api.cpp', # #7815: GET /api/v1/events stream authority recheck (unwired seam is 503; recheck cases follow)
+      'unit/server/test_stream_executions_sse.cpp', # #7815: GET /sse/executions/{id} stream authority recheck (unwired seam is 503; recheck cases follow)
+      'unit/server/test_request_credential_pin.cpp',   # #7815: one credential per HTTP request
+      'unit/server/test_stream_legacy_events.cpp', # #7815: legacy GET /events stream authority recheck (unwired seam is 503; recheck cases follow)
       'unit/server/test_execution_mutation_owner_key.cpp', # #5557: cancel/rerun admission keys on ExecutionOwnerKey; username stays the audit principal
       'unit/server/test_workflow_executions_list_authz.cpp', # #3526: /fragments/executions real fleet-read confinement
       'unit/server/test_workflow_executions_real_gate_authz.cpp', # GET /api/v1/workflow-executions real fleet-read confinement
@@ -2229,6 +2248,9 @@ if build_server
       'unit/server/test_outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date forms, horizon (pure, no PG)
       'unit/server/test_outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response rules, unmatched tables, A3 (pure, no PG)
       'unit/server/test_outbound_extraction.cpp', # outbound REST engine (PR 1.1c-2): value and header extraction (pure, no PG)
+      'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)
+      'unit/server/test_outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write rules (pure, no PG)
+      'unit/server/test_outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store, [pg][outbound_connection] (one case needs no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
       'unit/server/test_bounded_resolver.cpp', # bounded resolver + resolver error classifier
@@ -2643,6 +2665,7 @@ if build_server
       'unit/server/test_rest_visualization.cpp',
       'unit/server/test_rest_executions_v1_twins.cpp',
       'unit/server/test_rest_executions_v1_targets.cpp', # GET /api/v1/executions/{id}/targets: per-target list incl. never-reached devices ([pg])
+      'unit/server/test_execution_targets_twin.cpp', # get_execution_targets: the shared page body builder and the argument parser (pure, no PG)
       'unit/server/test_execution_cancel_rerun_twins.cpp', # #2146 batch B: cancel/rerun REST v1 + shared sequence, no Postgres
       'unit/server/test_rest_responses_v1_twins.cpp', # #2146 A2-R2: GET /api/v1/responses{,/aggregate,/export}
       'unit/server/test_response_templates_engine.cpp',
@@ -4498,6 +4521,24 @@ test('executions drawer script behaviour',
   timeout: 60,
 )
 
+# #7815: the Executions console's live-stream retry and stream-closed handling, run under node
+# against the real server/core/static/yuzu-operate.js; skips (77) without node.
+test('operate console live retry behaviour',
+  _python3_test,
+  args: [files('test_operate_live_retry_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
+# #7815: the dashboard's re-read after `events-dropped`, run under node against the real
+# server/core/src/dashboard_ui.cpp; skips (77) without node.
+test('dashboard gap re-read behaviour',
+  _python3_test,
+  args: [files('test_dashboard_gap_reread_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
 # Tokens page Rotate dialogs: runs the real server/core/static/yuzu-tokens-actions.js under node
 # against a fake DOM and a recording YuzuDialog, and asserts the overlap periods each dialog lists
 # (finite life, never-expires "0", the principal detail's server clock); skips (77) without node.
@@ -5506,9 +5547,10 @@ test('imprint source tripwire',
   timeout: 30,
 )
 
-# The full-listing process detail reader looks at every process: one limited open, a token query,
-# a libproc flavour allow-list, the no-follow /proc route and no plugin include are pinned in source
-# text. Lexical; carries its own mutation self-test.
+# The full-listing process detail reader looks at every process: one limited open, three token queries
+# (integrity level, elevation, user) on that process's own token, no account lookup, a libproc
+# flavour allow-list, the no-follow /proc route and no plugin include are pinned in source text.
+# Lexical; carries its own mutation self-test.
 test('process detail reader lexical gate',
   _python3_test,
   args: [files('test_process_detail_read_lexical.py')],
@@ -5518,9 +5560,10 @@ test('process detail reader lexical gate',
 
 # The open-descriptor reader (agent core) describes what a process has open and never reads it: the
 # libproc flavours on macOS, the held-descriptor /proc route with one readlinkat and one statx on
-# Linux, no process or file call on Windows, one bounded read on its own slot, the public header's
-# six includes and no seam, and no plugin naming the test seam are pinned in source text. Lexical;
-# carries its own mutation self-test.
+# Linux, the two process rights, the access-free duplicate and the three queries of the Windows
+# listing, one bounded read on its own slot, the public header's six includes and no seam, and no
+# plugin naming the test seam are pinned in source text. Lexical; carries its own mutation
+# self-test.
 test('open descriptor reader lexical gate',
   _python3_test,
   args: [files('test_open_descriptors_lexical.py')],
@@ -7193,6 +7236,56 @@ test('session account gate wiring (#7223)',
   args: [files('test_session_account_gate_wiring.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# #7815: the stream-recheck session injection in auth_routes.cpp stays one function wide: the marker
+# is set in one place, the injected session has one reader and one writer, the scope type stays
+# file-local. Best-effort lexical tripwire plus a selftest that mutates the sources in memory.
+test('stream authority injection lexical (#7815)',
+  _python3_test,
+  args: [files('test_stream_authority_injection_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('stream authority injection lexical selftest (#7815)',
+  _python3_test,
+  args: [files('test_stream_authority_injection_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# #7815: the three SSE execution streams stay wired to the stream authority seam: each route block
+# opens with the fail-closed seam check (before the gate, the lease and the subscription), server.cpp
+# builds the seam once and passes it at all three sites, the close frame has no id: line. The
+# per-surface "contains the watch call" check is enabled by WATCH_CHECKED_SURFACES in the script.
+# Best-effort lexical tripwire plus a selftest that mutates the sources in memory.
+test('stream wiring lexical (#7815)',
+  _python3_test,
+  args: [files('test_stream_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('stream wiring lexical selftest (#7815)',
+  _python3_test,
+  args: [files('test_stream_wiring_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
+)
+
+# #7815: every server-rendered legacy `/events` htmx SSE consumer carries sse-close="stream-closed",
+# so the htmx SSE extension stops at the server's final frame instead of retrying a closed stream
+# forever (backing off to once a minute). Best-effort lexical tripwire plus a selftest.
+test('legacy events sse-close lexical (#7815)',
+  _python3_test,
+  args: [files('test_legacy_events_sse_close_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('legacy events sse-close lexical selftest (#7815)',
+  _python3_test,
+  args: [files('test_legacy_events_sse_close_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # #4665 lockstep: the #4606-pinned format_arm_committed_line shape

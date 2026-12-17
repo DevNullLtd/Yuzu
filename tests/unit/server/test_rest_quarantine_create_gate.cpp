@@ -71,6 +71,7 @@
 #include "rbac_store.hpp"
 #include "response_store.hpp"
 #include "rest_api_v1.hpp"
+#include "request_credential_pin.hpp"
 
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -86,6 +87,7 @@
 #include <yuzu/protective_actions.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
 #include <cctype>
@@ -200,6 +202,10 @@ struct Rig {
     // does the same for a live JIT elevation on that call's session.
     std::deque<std::string> auth_user_queue;
     std::deque<bool> auth_elevated_queue;
+    // The fake resolver (and, with `gate_resolves_other`, the scoped gate) holds the request to
+    // one credential, as `resolve_session` does.
+    bool pinned{false};
+    bool gate_resolves_other{false};
     bool wire_audit_as_session{true};
 
     std::int64_t command_seq{0};
@@ -338,7 +344,12 @@ struct Rig {
                     elevated = auth_elevated_queue.front();
                     auth_elevated_queue.pop_front();
                 }
-                return make_session(user, elevated);
+                auto s = make_session(user, elevated);
+                if (pinned && !yuzu::server::request_pin::admits(s)) {
+                    res.status = 401;
+                    return std::nullopt;
+                }
+                return s;
             }
             return make_session();
         };
@@ -375,6 +386,11 @@ struct Rig {
         RestApiV1::ScopedPermFn scoped_gate_stub =
             [this](const httplib::Request&, httplib::Response& res, const std::string& securable,
                    const std::string& operation, const std::string& agent_id) -> bool {
+            if (pinned && gate_resolves_other &&
+                !yuzu::server::request_pin::admits(make_session("bob", false))) {
+                res.status = 401;
+                return false;
+            }
             if (!rbac_enforcement_in_effect(&rbac))
                 return true;
             if (rbac.check_scoped_permission(session_user, securable, operation, agent_id, &mgmt))
@@ -1295,6 +1311,33 @@ TEST_CASE("quarantine audit identity (k): every row the quarantine routes write 
         CHECK(rig.every_audit_names("alice"));
         REQUIRE(rig.leader_tick());
         CHECK(rig.drain().empty());
+    }
+
+    SECTION("the second account refused by the request pin, at the gate or at the second look-up: "
+            "the same 401 and the same row on both routes") {
+        const bool at_gate = GENERATE(false, true);
+        INFO("refused at the gate: " << at_gate);
+        {
+            auto created = rig.post();
+            REQUIRE(created);
+            REQUIRE(created->status == 201);
+        }
+        rig.clear_audits();
+        rig.pinned = true;
+        rig.gate_resolves_other = at_gate;
+        for (const bool release : {false, true}) {
+            INFO("release: " << release);
+            rig.auth_user_queue = {"alice", at_gate ? "alice" : "bob"};
+            auto res = release ? rig.del() : rig.post();
+            REQUIRE(res);
+            CHECK(res->status == 401);
+            CHECK(res->body.find("the authenticated principal changed") != std::string::npos);
+            const std::string verb = release ? "quarantine.disable" : "quarantine.enable";
+            CHECK(rig.audit_detail(verb + "/denied") ==
+                  "authenticated principal changed during the request now=bob");
+        }
+        CHECK(rig.quarantined_count() == 1);
+        CHECK(rig.every_audit_names("alice"));
     }
 
     SECTION("DELETE: the same, and the record stays active") {

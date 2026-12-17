@@ -29,6 +29,7 @@
 #include "capability_fragments.hpp"
 #include "command_capability.hpp"
 #include "command_v1_routes.hpp"
+#include "request_credential_pin.hpp"
 #include "dispatch_denial_text.hpp"
 #include "dispatch_destructive_gate.hpp"
 #include "dispatch_scope_ladder.hpp"
@@ -45,6 +46,7 @@
 #include <yuzu/metrics.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -98,6 +100,10 @@ struct Rig {
     std::vector<std::string> perm_calls;
     bool engine_has_grant = false;
     bool principal_flips = false; // the second auth_fn call names a different user
+    /// The fake resolver holds the request to one credential, as `resolve_session` does.
+    bool pinned{false};
+    /// With `pinned`, the permission gate meets the other account first.
+    bool gate_resolves_other{false};
     int auth_calls = 0;
 
     // ---- exec_visible facts (decided by the real compose_exec_visible) ----
@@ -168,18 +174,30 @@ struct Rig {
         }
         cv1::Deps d;
         d.auth_fn = [this](const httplib::Request&,
-                           httplib::Response&) -> std::optional<auth::Session> {
+                           httplib::Response& res) -> std::optional<auth::Session> {
             ++auth_calls;
             if (session_gone)
                 return std::nullopt;
             auto s = session;
             if (principal_flips && auth_calls >= 2)
                 s.username = "mallory";
+            if (pinned && !yuzu::server::request_pin::admits(s)) {
+                res.status = 401;
+                return std::nullopt;
+            }
             return s;
         };
         d.perm_fn = [this](const httplib::Request&, httplib::Response& res, const std::string& sec,
                            const std::string& op) -> bool {
             perm_calls.push_back(sec + ":" + op);
+            if (pinned && gate_resolves_other) {
+                auto other = session;
+                other.username = "mallory";
+                if (!yuzu::server::request_pin::admits(other)) {
+                    res.status = 401;
+                    return false;
+                }
+            }
             // The REAL service-scope rule: kServiceScopeGlobalSafe is empty, so a service-scoped
             // token clears no pair.
             if (!admit_service_scoped && !session.token_scope_service.empty() &&
@@ -1705,6 +1723,28 @@ TEST_CASE("command_v1: a params key with a NUL or control byte is refused 400 pa
               .counter("yuzu_server_dispatch_target_rejected_total",
                        {{"route", "command_v1"}, {"reason", "param_key_invalid"}})
               .value() == 2.0);
+}
+
+// #7815: with one credential per request the second account is refused inside the resolver or the
+// gate, before the route's own comparison. The route still answers and records it the same way.
+TEST_CASE("command_v1: a second account refused by the request pin is 401 principal_changed with "
+          "its row",
+          "[server][command_v1][dispatch][security][7815]") {
+    const bool at_gate = GENERATE(false, true);
+    INFO("refused at the gate: " << at_gate);
+    Rig rig;
+    rig.facts = {.legacy_open = true};
+    rig.pinned = true;
+    rig.principal_flips = !at_gate;
+    rig.gate_resolves_other = at_gate;
+    const auto res = rig.post(kRead);
+    CHECK(res->status == 401);
+    CHECK(reason_of(res) == "principal_changed");
+    CHECK(rig.dispatch_calls == 0);
+    REQUIRE(rig.audits.size() == 1);
+    CHECK(rig.audits[0].action == "command.dispatch");
+    CHECK(rig.audits[0].result == "denied");
+    CHECK(rig.audits[0].detail.find("reason=principal_changed now=mallory") == 0);
 }
 
 TEST_CASE("command_v1: a literal typed into a secret-reference field is refused before any record "

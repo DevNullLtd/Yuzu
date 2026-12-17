@@ -76,6 +76,8 @@
 #include <utility>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 namespace fs = std::filesystem;
 using namespace yuzu::server;
 
@@ -964,7 +966,7 @@ TEST_CASE("POST /login/mfa/stepup from a SAML session returns the 400 'no step-u
     const auto token = h.auth_mgr.create_saml_session("saml.user@example.com",
                                                       "https://idp.example.com/metadata");
     REQUIRE_FALSE(token.empty());
-    const auto session = h.auth_mgr.validate_session(token);
+    const auto session = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     REQUIRE(session->auth_source == "saml");
 
@@ -2395,7 +2397,7 @@ TEST_CASE("AuthRoutes::durable_mfa_proof_for reads the request's own local sessi
 
     httplib::Request req;
     req.set_header("Cookie", cookie);
-    const auto session = h.auth_mgr.validate_session(token);
+    const auto session = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
 
     SECTION("a local cookie session answers its stored, bound proof") {
@@ -2437,7 +2439,7 @@ TEST_CASE("a latched rebind guard makes the local proof read unavailable and lea
     const std::string token = cookie.substr(std::string("yuzu_session=").size());
     httplib::Request req;
     req.set_header("Cookie", cookie);
-    const auto session = h.auth_mgr.validate_session(token);
+    const auto session = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
 
     // Production-shaped read, as server.cpp binds it: an OIDC session reads the row directly, a
@@ -2517,7 +2519,7 @@ TEST_CASE("an inconclusive rebind-guard validation refuses that one local proof 
     const std::string token = cookie.substr(std::string("yuzu_session=").size());
     httplib::Request req;
     req.set_header("Cookie", cookie);
-    const auto session = h.auth_mgr.validate_session(token);
+    const auto session = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
 
     auto fx_for = [&](bool oidc_arm) {
