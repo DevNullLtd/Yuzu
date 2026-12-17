@@ -729,6 +729,10 @@ command, because it cannot check who may send it. In a test with the network to 
 in-scope agent"). If you get that answer for devices that are connected, check the database first. Devices
 that are contained already are not released by an outage.
 
+A database that is frozen but still acknowledges network traffic is worse: the request gets no answer. In a
+test there was none after 60 s, and a server told to stop was still running after 180 s. The shipped systemd
+unit ends it after 210 s (`TimeoutStopSec`). Fail over or restart the database first.
+
 ### The whitelist (read this before quarantining a dual-stack host)
 
 The whitelist is a comma-separated list of **bare IPv4 or IPv6 addresses, at most 32 and at most 512
