@@ -4919,7 +4919,7 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = Firs
 %% up as crashed, because a frame that kills this process on every attempt must end.
 recover_guardian(#state{gq = Q0} = State) ->
     Now = erlang:monotonic_time(millisecond),
-    Entries = try yuzu_gw_guardian_store:scan()
+    Entries = try yuzu_gw_guardian_store:scan_index()
               catch error:badarg -> []
               end,
     {Q, Recovered, Lost} =

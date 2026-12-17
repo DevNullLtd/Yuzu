@@ -151,6 +151,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun the_entry_carries_its_sessions_origin/0}},
       {"the refusal at admission marks the agent owed (agent_full, bytes_full, queue_full) but not too_large",
        {timeout, 30, fun owed_at_the_admission_site/0}},
+      {"plan v3 row 10 (sec-4, erl-5): the restart index rebuild reads no frame body: it never calls scan/0, and every entry is indexed again",
+       {timeout, 30, fun recovery_reads_no_frame_body/0}},
       {"CH-22 (plan v3 row 7): 64 agent ids at one address hold at most the peer share; the refused are returned, owed and none lost; an agent at another address is admitted; the peer is the session's, never a frame's",
        {timeout, 30, fun ch22_a_peer_share_through_the_session_origin/0}},
       {"a forward ended at dequeue marks owed for ttl and crashed, not for rejected",
@@ -2149,6 +2151,32 @@ owed_at_the_recovery_site() ->
         ?assertMatch(#{state := _}, owed(agent(1))),
         release_blocked()
     end).
+
+%% Plan v3 row 10 (sec-4, erl-5). A restarted upstream process indexes what it finds in the hold
+%% table by its sequence number, agent, attempts, in-flight flag, session and peer: it never needs a
+%% frame, and scan/0 copies every held frame to the process heap (1.3 s of one process at 240,000
+%% entries). The rebuild reads scan_index/0, which projects those fields inside the table. Three
+%% entries (one of them in flight at the kill) are indexed again, in admission order, and no
+%% scan/0 call is made.
+recovery_reads_no_frame_body() ->
+    block_workers(),
+    restart_upstream([]),
+    [ok = yuzu_gw_upstream:forward_guardian_message(agent(I), frame(I),
+                                                    #{session => <<"s">>, peer => <<"10.0.0.1">>})
+     || I <- [1, 2, 3]],
+    _ = entered(),
+    exit(whereis(yuzu_gw_upstream), kill),
+    await(fun() -> whereis(yuzu_gw_upstream) =:= undefined end),
+    meck:new(yuzu_gw_guardian_store, [passthrough, no_link]),
+    try
+        start_upstream(),
+        await(fun() -> c(forward_recovered) =:= 3 end),
+        ?assertEqual(0, meck:num_calls(yuzu_gw_guardian_store, scan, '_')),
+        ?assertEqual(3, held())
+    after
+        meck:unload(yuzu_gw_guardian_store),
+        release_blocked()
+    end.
 
 %% CH-22 through the real admission site (plan v3 row 7, sec8-4). The peer an entry is bucketed by
 %% is the one the SESSION stamps in its origin, never a field of the frame: a frame that names

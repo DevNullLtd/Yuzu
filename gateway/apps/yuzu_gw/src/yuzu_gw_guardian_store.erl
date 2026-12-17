@@ -142,7 +142,7 @@
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
-         scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
+         scan/0, scan_index/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0, owed_state/0, owed_row/0, owed_tuple/0, origin/0]).
 
@@ -944,6 +944,21 @@ scan() ->
     Rows = ets:select(?TABLE, [{{'$1', '_', '_', '_', '_', '_', '_', '_', '_'},
                                 [{is_integer, '$1'}], ['$_']}]),
     [row_entry(R) || R <- lists:keysort(1, Rows)].
+
+%% @doc Every held entry in admission order as scan/0 reads it, WITHOUT its frame, size or
+%% admission time (plan v3 row 10, sec-4 and erl-5): the restart rebuild of the upstream process
+%% indexes entries by sequence number, agent, attempts, in-flight flag, session and peer and reads
+%% no frame, so the table projects those six fields and nothing else is copied to the caller's
+%% heap. An entry admitted or deleted while it runs is seen or not, as with scan/0.
+-spec scan_index() -> [#{seq := pos_integer(), agent := term(), attempts := non_neg_integer(),
+                         in_flight := boolean(), session := term(), peer := term()}].
+scan_index() ->
+    Rows = ets:select(?TABLE, [{{'$1', '$2', '_', '_', '_', '$3', '$4', '$5', '$6'},
+                                [{is_integer, '$1'}],
+                                [{{'$1', '$2', '$3', '$4', '$5', '$6'}}]}]),
+    [#{seq => Seq, agent => AgentId, attempts => Attempts, in_flight => InFlight,
+       session => Session, peer => Peer}
+     || {Seq, AgentId, Attempts, InFlight, Session, Peer} <- lists:keysort(1, Rows)].
 
 %% @doc The oldest held entry (the lowest sequence number) without its frame:
 %% `{Seq, AgentId, AdmittedMs, InFlight}', or `none' when nothing is held. For the

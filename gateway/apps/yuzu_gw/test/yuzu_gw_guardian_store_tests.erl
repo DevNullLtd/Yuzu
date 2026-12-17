@@ -128,6 +128,28 @@ ensure_table_is_idempotent_test() ->
         ?assertEqual([Seq], [maps:get(seq, E) || E <- yuzu_gw_guardian_store:scan()])
     end).
 
+%% Plan v3 row 10 (sec-4, erl-5): the index the restart rebuild reads. Every entry in admission
+%% order, each with only what the rebuild needs (seq, agent, attempts, in_flight, session, peer) and
+%% never the frame, its size or its admission time; the values are scan/0's, entry for entry.
+scan_index_is_scan_without_the_frames_test() ->
+    with_store([], fun() ->
+        S1 = admit_ok(a, frame(1)),
+        {ok, S2} = yuzu_gw_guardian_store:admit(b, frame(2), #{session => <<"s-b">>, peer => <<"10.0.0.2">>}, 5),
+        S3 = admit_ok(a, frame(3)),
+        _ = yuzu_gw_guardian_store:take(S2),
+        _ = yuzu_gw_guardian_store:release(S3, 4),
+        Index = yuzu_gw_guardian_store:scan_index(),
+        ?assertEqual([S1, S2, S3], [maps:get(seq, E) || E <- Index]),
+        [?assertEqual([agent, attempts, in_flight, peer, seq, session], lists:sort(maps:keys(E)))
+         || E <- Index],
+        ?assertEqual([maps:with([seq, agent, attempts, in_flight, session, peer], E)
+                      || E <- yuzu_gw_guardian_store:scan()], Index),
+        ?assertMatch([_, #{session := <<"s-b">>, peer := <<"10.0.0.2">>, in_flight := true},
+                      #{attempts := 4, in_flight := false}], Index)
+    end),
+    %% no table: nothing, as scan/0 (the caller is a restart that may find none)
+    ?assertEqual([], try yuzu_gw_guardian_store:scan_index() catch error:badarg -> [] end).
+
 %% Plan v3 3.1 condition 3: the heartbeat buffer's success stamp. "Never" is its own value, not 0
 %% (a monotonic reading is usually negative, so 0 would read as a recent success), the stamp only
 %% moves forward, it survives ensure_table/0 being called again, and without a table it is
