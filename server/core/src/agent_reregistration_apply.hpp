@@ -239,8 +239,8 @@ inline void count_reenrol_token_no_leaf(yuzu::MetricsRegistry* metrics, std::str
 [[nodiscard]] inline ReregistrationVerdict
 apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks* hooks,
                           std::string_view path, const std::string& agent_id,
-                          const std::string& safe_agent_id, const ReregistrationEvidence& ev,
-                          yuzu::MetricsRegistry* metrics,
+                          const std::string& safe_agent_id, ReregistrationEvidence ev,
+                          const std::string& csr_pem, yuzu::MetricsRegistry* metrics,
                           const ReregistrationAuditSink& audit = {},
                           std::string_view source = {}) {
     if (mode == ReregistrationProofMode::Off || hooks == nullptr || !hooks->leaf_state)
@@ -252,7 +252,19 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
     } catch (...) {
         leaf = std::unexpected(std::string("leaf_state threw"));
     }
-    const auto outcome = decide_reregistration(leaf, ev);
+    auto outcome = decide_reregistration(leaf, ev);
+    // Only a claim that is otherwise unproven is worth the extra read: a first enrolment, a
+    // presented leaf, a revoked identity and a listener that cannot witness never ask.
+    if ((outcome == ReregistrationOutcome::ViaToken ||
+         outcome == ReregistrationOutcome::RefuseNoProof) &&
+        !csr_pem.empty() && hooks->csr_key_proves) {
+        try {
+            ev.csr_key_proves_identity = hooks->csr_key_proves(csr_pem, agent_id);
+        } catch (...) {
+            ev.csr_key_proves_identity = false; // a throw is no proof
+        }
+        outcome = decide_reregistration(leaf, ev);
+    }
     if (metrics) {
         metrics
             ->counter("yuzu_register_reregistration_total",

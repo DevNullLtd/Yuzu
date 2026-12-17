@@ -82,6 +82,18 @@ def run(texts):
     check("rev.revocation_reason != kRevokeReasonReenrolled" in server,
           "sign_agent_csr's HIGH-2 guard must skip a leaf revoked as 'reenrolled'")
 
+    # 1b. a repeated CSR after a lost answer: the gate's evidence is wired, and the signer looks for the
+    #     recorded leaf AFTER the revocation guard (a withdrawn identity gets nothing) and BEFORE the
+    #     issuance limit (which would answer the retry without a certificate).
+    check(server.count("hooks->csr_key_proves = ") == 1, "server.cpp must wire hooks->csr_key_proves once")
+    sign = server.find("sign_agent_csr(const std::string& csr_pem")
+    guard = server.find("rev.revocation_reason != kRevokeReasonReenrolled", sign)
+    resend = server.find("recent_leaf_for_csr(csr_pem, agent_id)", sign)
+    limit = server.find("kCsrIssueMinInterval = ", sign)
+    check(0 < sign < guard < resend < limit,
+          "sign_agent_csr must look for the recorded leaf after the revocation guard and before the "
+          "issuance limit")
+
     # 2. both handlers apply the gate before the jump
     for name, text, label in (("agent_service_impl.cpp", direct, "enrolled"),
                               ("gateway_service_impl.cpp", gateway, "gw_enrolled")):

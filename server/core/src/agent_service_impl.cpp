@@ -532,7 +532,7 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                 .cert_proves_identity = cert_proves_identity,
                 .token_presented = !request->enrollment_token().empty(),
                 .transport_can_prove = true},
-            &metrics_,
+            request->csr_pem(), &metrics_,
             yuzu::server::make_reregistration_audit_sink(
                 audit_store_, "direct", info.agent_id(),
                 context ? extract_peer_ip(context->peer()) : std::string{}, nullptr,

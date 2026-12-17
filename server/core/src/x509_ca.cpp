@@ -1006,6 +1006,25 @@ bool cert_matches_key(std::string_view cert_pem, std::string_view key_pem) {
     return rc == 1;
 }
 
+bool csr_proves_cert_key(std::string_view csr_pem, std::string_view cert_pem) {
+    if (csr_pem.empty() || csr_pem.size() > kMaxCsrPemBytes || cert_pem.empty())
+        return false;
+    X509_REQ_ptr req = load_csr(csr_pem);
+    X509_ptr cert = load_cert(cert_pem);
+    if (!req || !cert) {
+        ERR_clear_error(); // caller input: nothing may stay queued for the next OpenSSL user
+        return false;
+    }
+    EVP_PKEY* req_pub = X509_REQ_get0_pubkey(req.get());  // borrowed
+    EVP_PKEY* cert_pub = X509_get0_pubkey(cert.get());    // borrowed
+    // The cheap key comparison first: the signature is checked only for a key that matches.
+    const bool ok = req_pub && cert_pub && EVP_PKEY_eq(req_pub, cert_pub) == 1 &&
+                    X509_REQ_verify(req.get(), req_pub) == 1;
+    if (!ok)
+        ERR_clear_error();
+    return ok;
+}
+
 bool cert_is_ca(std::string_view cert_pem) {
     X509_ptr cert = load_cert(cert_pem);
     if (!cert) {

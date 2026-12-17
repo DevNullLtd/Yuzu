@@ -2379,6 +2379,37 @@ TEST_CASE("CaStore::live_agent_serials lists only active, unexpired AGENT leaves
     CHECK(*serials == std::vector<std::string>{"E1", "E2"});
 }
 
+TEST_CASE("CaStore::recent_agent_leaf_pems lists only live AGENT leaves of that id inside the window",
+          "[ca_store][pg][wp01][agent_leaf_state]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, ca_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    CaStore store{pool};
+    REQUIRE(store.is_open());
+    const auto future = now_s() + 30 * 86400;
+    const auto add = [&](const std::string& serial, const std::string& id, int64_t not_after,
+                         int64_t issued_at, const std::string& purpose = "agent") {
+        auto r = agent_leaf(serial, id, not_after, purpose);
+        r.issued_at = issued_at;
+        r.cert_pem = "PEM-" + serial;
+        REQUIRE(store.record_issued(r).has_value());
+    };
+    add("B1", "agent-x", future, now_s() - 60);
+    add("B2", "agent-x", future, now_s() - 30);
+    add("B3", "agent-x", future, now_s() - 2 * 3600);       // outside the window
+    add("B4", "agent-x", now_s() - 10, now_s() - 20);       // expired
+    add("B5", "agent-x", future, now_s() - 20, "code-signing");
+    add("B6", "agent-x", future, now_s() - 20);             // revoked below
+    add("B7", "agent-y", future, now_s() - 20);             // another agent
+    REQUIRE(store.revoke("B6", "compromised").value_or(false));
+
+    auto pems = store.recent_agent_leaf_pems("agent-x", std::chrono::hours{1});
+    REQUIRE(pems.has_value());
+    CHECK(*pems == std::vector<std::string>{"PEM-B2", "PEM-B1"}); // newest first
+    auto none = store.recent_agent_leaf_pems("nobody", std::chrono::hours{1});
+    REQUIRE(none.has_value());
+    CHECK(none->empty());
+}
+
 TEST_CASE("CaStore: kRevokeReasonReenrolled is a system marker an operator cannot write",
           "[ca_store][pg][wp01]") {
     YUZU_REQUIRE_PG_DB_TPL(db, ca_store_tpl);

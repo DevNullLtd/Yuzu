@@ -17,6 +17,9 @@
 /// not a proof. It is admitted only when the caller
 ///   - presents the current leaf (direct: the mTLS peer certificate; gateway: the certificate the
 ///     gateway WITNESSED, `RegisterRequest.gateway_attested_peer_cert_pem`), or
+///   - repeats a CSR made with the private key of a live leaf this server issued to the id within
+///     `kLostAnswerWindow` (the answer to that Register never reached the agent, so it holds the
+///     key and not the certificate; the signer then sends the SAME certificate again), or
 ///   - presents a fresh SINGLE-USE enrollment token (the lost-key recovery; the handler enforces the
 ///     single-use bound and supersedes the older leaf after issuing the new one).
 /// A revoked, unexpired agent identity with no live leaf is refused outright, token or no token
@@ -36,6 +39,7 @@
 /// token. The refusal happens BEFORE `registry_.register_agent` (which replaces the live session
 /// and revokes device tokens), so a refused impostor cannot kick the real agent.
 
+#include <chrono>
 #include <expected>
 #include <functional>
 #include <optional>
@@ -47,6 +51,11 @@
 namespace yuzu::server {
 
 enum class ReregistrationProofMode { Off, Audit, Enforce };
+
+/// How long after the issuance a repeated CSR still proves the id. An agent that missed the answer
+/// retries at most 300 s apart, so it needs minutes; the bound exists because a CSR carries no
+/// nonce: a copy of one is worth nothing once the window has passed.
+inline constexpr std::chrono::hours kLostAnswerWindow{24};
 
 [[nodiscard]] constexpr std::string_view to_string(ReregistrationProofMode m) {
     switch (m) {
@@ -84,11 +93,16 @@ struct ReregistrationEvidence {
     /// (`gateway_attests_peer_cert`). Always true on the direct path, where the server sees the
     /// transport itself.
     bool transport_can_prove{true};
+    /// The request's CSR is signed with the private key of a live leaf issued to THIS id within
+    /// `kLostAnswerWindow`. Set by `apply_reregistration_gate` (it costs a store read, so it is
+    /// asked only when the decision depends on it), never by a handler.
+    bool csr_key_proves_identity{false};
 };
 
 enum class ReregistrationOutcome {
     NoLeafOnRecord,        ///< No live and no revoked leaf: not this gate's business (admit).
     ProvenByLeaf,          ///< The current leaf was shown (admit).
+    ProvenByCsrKey,        ///< The CSR is signed with the key of a recently issued live leaf (admit).
     ViaToken,              ///< No cert proof, a token was presented: route to the token block.
     RefuseNoProof,         ///< Live leaf, no cert proof, no token.
     RefuseUnattested,      ///< As above, and the gateway could not witness (its listener cannot witness).
@@ -102,6 +116,8 @@ enum class ReregistrationOutcome {
         return "no_leaf_on_record";
     case ReregistrationOutcome::ProvenByLeaf:
         return "proven_by_leaf";
+    case ReregistrationOutcome::ProvenByCsrKey:
+        return "proven_by_csr_key";
     case ReregistrationOutcome::ViaToken:
         return "via_token";
     case ReregistrationOutcome::RefuseNoProof:
@@ -139,6 +155,10 @@ decide_reregistration(const std::expected<AgentLeafState, std::string>& leaf,
         // treats as healthy) when the real fault is the listener.
         if (!ev.transport_can_prove)
             return ReregistrationOutcome::RefuseUnattested;
+        // Before the token: a retry after a lost answer must not spend a single-use token.
+        // After the listener check: a CSR sent in the clear could have been copied.
+        if (ev.csr_key_proves_identity)
+            return ReregistrationOutcome::ProvenByCsrKey;
         if (ev.token_presented)
             return ReregistrationOutcome::ViaToken;
         return ReregistrationOutcome::RefuseNoProof;
@@ -156,7 +176,7 @@ decide_reregistration(const std::expected<AgentLeafState, std::string>& leaf,
 }
 
 /// Server-side hooks both services receive from `server.cpp`, set once before the gRPC servers
-/// start and cleared at shutdown (the lifetime contract of `set_agent_cert_signer`). All three are
+/// start and cleared at shutdown (the lifetime contract of `set_agent_cert_signer`). All of them are
 /// wired only when this install has its OWN issuing CA; an unset bundle makes the gate inert.
 struct AgentIdentityHooks {
     /// `CaStore::agent_leaf_state` (DB clock, one indexed read).
@@ -166,6 +186,10 @@ struct AgentIdentityHooks {
     /// within its validity window, unrevoked, CN equal to `agent_id`, size-bounded.
     std::function<bool(const std::string& cert_pem, const std::string& agent_id)>
         attested_leaf_proves;
+    /// Is `csr_pem` signed with the private key of a live leaf issued to `agent_id` within
+    /// `kLostAnswerWindow`? A failed read answers false (no proof), never true.
+    std::function<bool(const std::string& csr_pem, const std::string& agent_id)>
+        csr_key_proves;
     /// After a token re-enrolment issued `new_cert_pem`: revoke the agent's OTHER live leaves
     /// (`kRevokeReasonReenrolled`). Best effort, logged and audited by the implementation.
     /// Returns false when the older leaves could NOT be revoked (the agent already holds a good new

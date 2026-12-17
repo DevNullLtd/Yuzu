@@ -778,7 +778,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                 .cert_proves_identity = cert_proves,
                 .token_presented = !request->enrollment_token().empty(),
                 .transport_can_prove = attests},
-            metrics_,
+            request->csr_pem(), metrics_,
             yuzu::server::make_reregistration_audit_sink(
                 audit_store_, "gateway_proxy", info.agent_id(), agent_source_ip,
                 [&](std::string& d) { append_origin_detail(d); /* #1064 */ },

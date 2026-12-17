@@ -19,6 +19,8 @@ MUTATIONS = [
     ("server", "gateway_service_->set_reregistration_proof_mode(proof_mode)", "set the mode on the gateway"),
     ("server", "agent_service_.set_agent_identity_hooks(nullptr)", "clear the hooks at shutdown"),
     ("server", "rev.revocation_reason != kRevokeReasonReenrolled", "HIGH-2 reenrolled exemption"),
+    ("server", "hooks->csr_key_proves = ", "wire the repeated-CSR evidence"),
+    ("server", "recent_leaf_for_csr(csr_pem, agent_id))", "resend the recorded leaf from the signer"),
     ("direct", "apply_reregistration_gate(", "direct handler applies the gate"),
     ("gateway", "apply_reregistration_gate(", "gateway handler applies the gate"),
     ("direct", "if (!prior || *prior == auth::PendingStatus::pending)", "direct absent/pending-row gate"),
