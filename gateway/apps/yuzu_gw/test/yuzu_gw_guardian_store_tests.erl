@@ -29,7 +29,8 @@ with_store(Env, Fun) ->
 %% 8 MiB minimum and the real 128 KiB + 4 KiB frame bound.
 with_store(Env, MemFun, Fun) ->
     %% the whole-frame bound is lifted too, so these tests can hold frames of any size
-    with_store(Env, MemFun, #{min_max_bytes => ?MIB, max_frame_bytes => 64 * ?MIB}, Fun).
+    with_store(Env, MemFun, #{min_max_bytes => ?MIB, max_frame_bytes => 64 * ?MIB,
+                              min_max_per_agent => 16}, Fun).
 
 with_production_store(Env, MemFun, Fun) ->
     with_store(Env, MemFun, #{}, Fun).
@@ -88,15 +89,15 @@ defaults_test() ->
 
 environment_keys_are_read_test() ->
     with_production_store([{guardian_hold_max, 2000}, {guardian_hold_max_bytes, 100 * ?MIB},
-                {guardian_hold_max_per_agent, 20}, {guardian_hold_ttl_ms, 30000}], fun() -> undefined end, fun() ->
-        ?assertEqual(#{max => 2000, max_bytes => 100 * ?MIB, max_per_agent => 20,
+                {guardian_hold_max_per_agent, 400}, {guardian_hold_ttl_ms, 30000}], fun() -> undefined end, fun() ->
+        ?assertEqual(#{max => 2000, max_bytes => 100 * ?MIB, max_per_agent => 400,
                        ttl_ms => 30000}, yuzu_gw_guardian_store:limits())
     end).
 
 values_outside_the_valid_range_fall_back_to_the_default_test() ->
     %% 8 MiB less one byte is invalid (and so is the old lowest value, 1 MiB)
     with_production_store([{guardian_hold_max, 999}, {guardian_hold_max_bytes, 8 * ?MIB - 1},
-                {guardian_hold_max_per_agent, 15}, {guardian_hold_ttl_ms, 600001}], fun() -> undefined end, fun() ->
+                {guardian_hold_max_per_agent, 383}, {guardian_hold_ttl_ms, 600001}], fun() -> undefined end, fun() ->
         ?assertEqual(#{max => 250000, max_bytes => 268435456, max_per_agent => 512,
                        ttl_ms => 600000}, yuzu_gw_guardian_store:limits())
     end),
@@ -108,8 +109,8 @@ values_outside_the_valid_range_fall_back_to_the_default_test() ->
 
 the_range_ends_are_accepted_test() ->
     with_production_store([{guardian_hold_max, 1000}, {guardian_hold_max_bytes, 8 * ?MIB},
-                {guardian_hold_max_per_agent, 16}, {guardian_hold_ttl_ms, 10000}], fun() -> undefined end, fun() ->
-        ?assertEqual(#{max => 1000, max_bytes => 8 * ?MIB, max_per_agent => 16,
+                {guardian_hold_max_per_agent, 384}, {guardian_hold_ttl_ms, 10000}], fun() -> undefined end, fun() ->
+        ?assertEqual(#{max => 1000, max_bytes => 8 * ?MIB, max_per_agent => 384,
                        ttl_ms => 10000}, yuzu_gw_guardian_store:limits())
     end),
     with_production_store([{guardian_hold_max, 1000000}, {guardian_hold_max_bytes, 1073741824},
@@ -887,13 +888,17 @@ owed_rows_are_invisible_to_the_entry_reads_test() ->
         ?assertEqual(2, yuzu_gw_guardian_store:owed_count())
     end).
 
-%% The backoff arithmetic: 30 s * 2^Rounds, capped at 30 minutes (the shift is bounded,
-%% so a huge Rounds is the cap and not a huge integer).
+%% The backoff arithmetic: 30 s * 2^Rounds, capped at 10 minutes (plan v3 3.3, row 6; it was 30,
+%% which sits on the OwedTooLong threshold; the shift is bounded, so a huge Rounds is the cap and
+%% not a huge integer). It climbs at every round up to the cap.
 backoff_arithmetic_test() ->
     B = fun yuzu_gw_guardian_store:backoff_ms/1,
-    ?assertEqual([30000, 60000, 120000, 240000, 480000, 960000, 1800000, 1800000],
+    ?assertEqual([30000, 60000, 120000, 240000, 480000, 600000, 600000, 600000],
                  [B(R) || R <- lists:seq(0, 7)]),
-    ?assertEqual(1800000, B(100000)).
+    ?assertEqual(600000, B(100000)),
+    Climb = [B(R) || R <- lists:seq(0, 5)],
+    ?assertEqual(Climb, lists:usort(Climb)),
+    ?assertEqual(length(Climb), length(lists:usort(Climb))).
 
 %% A round that ended (`done', clean) leaves a `settled' row; a new give-up within 20 minutes
 %% of the round is in the same episode: Rounds + 1, held back by the backoff of the NEW
@@ -1053,28 +1058,65 @@ no_custody_stops_the_asking_test() ->
         ?assertEqual(Before, yuzu_gw_guardian_store:owed(a))
     end).
 
-%% A delivered report resets Rounds (the row is changed by a swap like any other); an
-%% agent with no row gets none.
-a_delivery_resets_the_rounds_test() ->
+%% FLIPPED (plan v3 row 6, UP-18): a delivered report no longer resets Rounds. The reset let a
+%% partial admission pin the backoff at its first step (a frame of the agent got through in every
+%% round, so every round started again at 60 s), which is what eight replays in a few minutes
+%% needed. `note_delivered/2' is gone; Rounds is forgotten only when a settled row is swept, and
+%% the backoff of the unclean rounds strictly climbs to its cap.
+the_rounds_are_not_reset_by_a_delivery_test() ->
+    {module, yuzu_gw_guardian_store} = code:ensure_loaded(yuzu_gw_guardian_store),
+    ?assertNot(erlang:function_exported(yuzu_gw_guardian_store, note_delivered, 2)),
     with_store([], fun() ->
-        ok = yuzu_gw_guardian_store:note_delivered(nobody, 5),
-        ?assertEqual(none, yuzu_gw_guardian_store:owed(nobody)),
-        ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
         ok = yuzu_gw_guardian_store:mark_owed(a, 0),
-        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-r1">>, 10),
-        ok = yuzu_gw_guardian_store:mark_owed(a, 20),
-        {ok, #{rounds := 1}} = yuzu_gw_guardian_store:done(a, <<"gwg-r1">>, 25, <<"gwg-h">>),
-        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-r2">>, 30),
-        ok = yuzu_gw_guardian_store:mark_owed(a, 40),
-        {ok, #{rounds := 2}} = yuzu_gw_guardian_store:done(a, <<"gwg-r2">>, 45, <<"gwg-h">>),
-        ?assertMatch(#{rounds := 2}, yuzu_gw_guardian_store:owed(a)),
-        ok = yuzu_gw_guardian_store:note_delivered(a, 500),
-        ?assertMatch(#{rounds := 0, state := owed}, yuzu_gw_guardian_store:owed(a)),
-        %% the next failed round starts the backoff from the beginning
-        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-r3">>, 600),
-        ok = yuzu_gw_guardian_store:mark_owed(a, 700),
-        ?assertMatch({ok, #{rounds := 1, not_before_ms := 800 + 60000}},
-                     yuzu_gw_guardian_store:done(a, <<"gwg-r3">>, 800, <<"gwg-h">>))
+        Round = fun(N, Now) ->
+                    Id = <<"gwg-r", (integer_to_binary(N))/binary>>,
+                    {ok, _} = yuzu_gw_guardian_store:ask(a, Id, Now),
+                    ok = yuzu_gw_guardian_store:mark_owed(a, Now + 1),
+                    {ok, #{rounds := N, not_before_ms := NB}} =
+                        yuzu_gw_guardian_store:done(a, Id, Now + 2, <<"gwg-h">>),
+                    NB - (Now + 2)
+                end,
+        Deltas = [Round(N, N * 1000000) || N <- lists:seq(1, 7)],
+        ?assertEqual([60000, 120000, 240000, 480000, 600000, 600000, 600000], Deltas),
+        ?assertMatch(#{rounds := 7, state := owed}, yuzu_gw_guardian_store:owed(a))
+    end).
+
+%% CH-20 (plan v3 row 6; UP-18, hp-5): a per-agent cap below the replay tail is refused at
+%% start: the value is not used, the default is, and the log line names the key, the value, the
+%% tail and the default. 384 itself and the top of the range are accepted.
+the_per_agent_cap_below_the_replay_tail_is_refused_at_start_test() ->
+    [begin
+         Lines = capture_logs(fun() ->
+             with_production_store([{guardian_hold_max_per_agent, Cap}], fun() -> undefined end, fun() ->
+                 ?assertEqual(512, maps:get(max_per_agent, yuzu_gw_guardian_store:limits()))
+             end)
+         end),
+         Mine = [T || {warning, T} <- Lines,
+                      string:find(T, "guardian_hold_max_per_agent") =/= nomatch,
+                      string:find(T, integer_to_list(Cap)) =/= nomatch,
+                      string:find(T, "384") =/= nomatch],
+         ?assertMatch([_], Mine)
+     end || Cap <- [16, 100, 383]],
+    [with_production_store([{guardian_hold_max_per_agent, Cap}], fun() -> undefined end, fun() ->
+         ?assertEqual(Cap, maps:get(max_per_agent, yuzu_gw_guardian_store:limits()))
+     end) || Cap <- [384, 512, 10000]],
+    %% unset: the default, with no warning
+    Quiet = capture_logs(fun() ->
+        with_production_store([], fun() -> undefined end, fun() -> ok end)
+    end),
+    ?assertEqual([], [T || {warning, T} <- Quiet,
+                           string:find(T, "guardian_hold_max_per_agent") =/= nomatch]),
+    with_production_store([], fun() -> undefined end, fun() ->
+        ?assertEqual(512, maps:get(max_per_agent, yuzu_gw_guardian_store:limits()))
+    end).
+
+%% CH-20, the other half: at the lowest accepted cap a whole tail is admitted, so one replay
+%% round can complete; one more is refused as `agent_full'.
+a_whole_tail_fits_at_the_lowest_cap_test() ->
+    with_production_store([{guardian_hold_max_per_agent, 384}], fun() -> undefined end, fun() ->
+        [{ok, _} = yuzu_gw_guardian_store:admit(a, frame(N), 0) || N <- lists:seq(1, 384)],
+        ?assertEqual({error, agent_full}, yuzu_gw_guardian_store:admit(a, frame(385), 0)),
+        ?assertEqual(384, yuzu_gw_guardian_store:agent_count(a))
     end).
 
 %% ask asks an owed agent once: the row becomes `asked' stamped with the round time, the id
@@ -1252,7 +1294,6 @@ owed_calls_without_a_table_are_harmless_test() ->
     ?assertEqual([], yuzu_gw_guardian_store:owed_rows()),
     ?assertEqual([], yuzu_gw_guardian_store:asked_rows()),
     ?assertEqual(0, yuzu_gw_guardian_store:last_seq()),
-    ?assertEqual(ok, yuzu_gw_guardian_store:note_delivered(a, 1)),
     ?assertEqual(none, yuzu_gw_guardian_store:owed(a)),
     ?assertEqual([0, 0, 0, 0], [yuzu_gw_guardian_store:owed_count(),
                                 yuzu_gw_guardian_store:asked_count(),

@@ -1,0 +1,61 @@
+%%%-------------------------------------------------------------------
+%%% @doc Pins the custody constants the gateway and the agent mirror (plan v3 section 10 row 6,
+%%% section 8 "Mirrored constants").
+%%%
+%%% The values are written out here as literals, on purpose: a change to a constant must be a
+%%% change to this test, in the same commit as the change to the agent's twin of it. The agent
+%%% side (PR 4) has its own pin of the same numbers; neither side can drift alone without one of
+%%% the two tests failing. Every module that uses a constant must read it through
+%%% yuzu_gw_guardian_constants, never carry a literal of its own: the second half of the test.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(yuzu_gw_guardian_constants_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+
+the_values_are_pinned_test() ->
+    C = yuzu_gw_guardian_constants,
+    ?assertEqual(131072, C:report_cap_bytes()),
+    ?assertEqual(4096, C:frame_allowance_bytes()),
+    ?assertEqual(384, C:tail_entries()),
+    ?assertEqual(786432, C:tail_bytes()),
+    ?assertEqual(600000, C:hold_ttl_ms()),
+    ?assertEqual(384, C:min_per_agent_entries()),
+    ?assertEqual(600000, C:backoff_max_ms()),
+    ?assertEqual(30000, C:backoff_base_ms()),
+    ?assertEqual(<<"gwg-">>, C:id_prefix()),
+    ?assertEqual({<<"held">>, <<"done">>, <<"busy">>}, C:reply_words()),
+    ?assertEqual({<<"hold">>, <<"replay">>}, C:signal_actions()).
+
+%% The tail is a count and a size that agree: 384 entries of the report cap would be far over
+%% the byte tail, so the byte figure is its own number (768 KiB), and the per-agent minimum is
+%% the tail so one replay round always fits.
+the_tail_and_the_cap_agree_test() ->
+    C = yuzu_gw_guardian_constants,
+    ?assertEqual(C:tail_entries(), C:min_per_agent_entries()),
+    ?assertEqual(768 * 1024, C:tail_bytes()),
+    ?assert(C:tail_bytes() =< 1024 * 1024).
+
+%% The modules that carry a constant agree with the module that owns it.
+the_users_read_the_owner_test() ->
+    C = yuzu_gw_guardian_constants,
+    ?assertEqual(C:report_cap_bytes(), yuzu_gw_guardian_store:max_payload_bytes()),
+    ?assertEqual(C:report_cap_bytes() + C:frame_allowance_bytes(),
+                 yuzu_gw_guardian_store:max_frame_bytes()),
+    ?assertEqual(C:hold_ttl_ms(), maps:get(ttl_ms, yuzu_gw_guardian_store:limits())),
+    ?assertEqual(C:backoff_max_ms(), yuzu_gw_guardian_store:backoff_ms(1000)),
+    ?assertEqual(C:backoff_base_ms(), yuzu_gw_guardian_store:backoff_ms(0)),
+    ?assertEqual(C:tail_entries(), yuzu_gw_guardian_signal:reserve_entries()),
+    ?assertEqual(C:tail_bytes(), yuzu_gw_guardian_signal:reserve_bytes()),
+    Id = yuzu_gw_guardian_signal:new_id(),
+    ?assertMatch(<<"gwg-", _/binary>>, Id),
+    ?assertEqual(C:id_prefix(), binary:part(Id, 0, byte_size(C:id_prefix()))),
+    {HeldW, DoneW, BusyW} = C:reply_words(),
+    [?assertEqual({W, Id}, begin
+                               {Tag, Id1} = yuzu_gw_guardian_signal:reply(
+                                              #{status => 'SUCCESS', output => W, command_id => Id}),
+                               {atom_to_binary(Tag, utf8), Id1}
+                           end) || W <- [HeldW, DoneW, BusyW]],
+    {HoldA, ReplayA} = C:signal_actions(),
+    ?assertMatch(#{action := HoldA}, yuzu_gw_guardian_signal:command(hold)),
+    ?assertMatch(#{action := ReplayA}, yuzu_gw_guardian_signal:command(replay)).

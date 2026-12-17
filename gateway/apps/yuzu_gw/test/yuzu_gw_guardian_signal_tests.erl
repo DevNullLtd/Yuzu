@@ -77,6 +77,8 @@ guardian_signal_test_() ->
        fun no_custody_is_sent_nothing/0},
       {"S2 (reduced): hundreds of owed agents replay through the reservation without the hold ever passing the mark",
        {timeout, 120, fun s2_many_agents_replay_under_the_mark/0}},
+      {"CH-20 (plan v3 row 6): at the lowest per-agent cap (one tail) a whole replay round is admitted and settles; the backoff of the rounds before it did not shrink",
+       fun ch20_a_whole_round_completes_at_the_lowest_cap/0},
       {"a frame of an agent with no replay in the air changes nothing",
        fun note_frame_is_free_for_other_agents/0},
       {"CH-15 (i): a row re-marked after the timeout pass read it keeps its round, and the timeout is not applied",
@@ -761,6 +763,39 @@ note_frame_is_free_for_other_agents() ->
 %%% S2 at reduced scale (plan v2 section 5)
 %%%===================================================================
 
+%% CH-20 (plan v3 row 6; UP-18, hp-5). With guardian_hold_max_per_agent at its lowest valid value,
+%% 384, the agent's whole tail (384 reports) is admitted by the round the tick asks for, none
+%% refused as agent_full, and the round settles at once: the model agent's answer `done' ends it
+%% clean (Rounds 0). An agent still holding one of its own reports is not asked (it would not fit
+%% on top): it waits a tick and is asked when that frame is gone.
+ch20_a_whole_round_completes_at_the_lowest_cap() ->
+    application:set_env(yuzu_gw, guardian_hold_max_per_agent, 384),
+    yuzu_gw_guardian_store:delete_table(),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    ?assertEqual(384, maps:get(max_per_agent, yuzu_gw_guardian_store:limits())),
+    A = agent(1),
+    session(A),
+    Frame = fun(N) -> #{plugin => <<"__guard__">>, action => <<"event">>, payload => <<N:32>>} end,
+    {ok, Seq0} = yuzu_gw_guardian_store:admit(A, Frame(0), 0),
+    ok = yuzu_gw_guardian_store:mark_owed(A, 0),
+    S0 = yuzu_gw_guardian_signal:new(),
+    %% one of its own frames is still held: 1 + 384 does not fit in 384, so it waits
+    S1 = tick(61 * ?SEC, open(), S0),
+    ?assertEqual([{A, hold, false}], signals()),
+    ?assertEqual(owed, state_of(A)),
+    ok = yuzu_gw_guardian_store:delete(Seq0),
+    S2 = tick(62 * ?SEC, open(), S1),
+    ?assertEqual([{A, replay, false}], signals()),
+    #{ask_id := AskId} = owed(A),
+    %% the agent sends its whole tail again, then answers `done'
+    Admitted = [yuzu_gw_guardian_store:admit(A, Frame(N), 62 * ?SEC) || N <- lists:seq(1, 384)],
+    ?assertEqual({384, 0}, {length([ok || {ok, _} <- Admitted]),
+                            length([x || {error, _} <- Admitted])}),
+    ?assertMatch({ok, #{state := settled, rounds := 0}},
+                 yuzu_gw_guardian_store:done(A, AskId, 63 * ?SEC, <<"gwg-h">>)),
+    _ = S2,
+    ?assertEqual(384, yuzu_gw_guardian_store:agent_count(A)).
+
 %% Many agents owed at once, the server back: every one replays and sends its frames,
 %% the hold never passes half of its bounds counting the reservations, no frame is
 %% refused (no queue_full, no bytes_full), and the owed count reaches 0. The frames are
@@ -887,10 +922,16 @@ only_the_signal_module_builds_or_sends_signals_test() ->
               binary:match(Bin, Needle) =/= nomatch
           end,
     Allowed = fun(Names) -> lists:sort(Names) end,
-    ?assertEqual(Allowed(["yuzu_gw_guardian_signal.erl"]),
+    %% FLIPPED (plan v3 row 6): the two literals now live in the custody constants module, which
+    %% the signal module reads (its patterns keep the literal, pinned against it by
+    %% yuzu_gw_guardian_constants_tests). Nothing else may write them, and nothing else may ask the
+    %% constants module for the prefix or the actions.
+    ?assertEqual(Allowed(["yuzu_gw_guardian_constants.erl", "yuzu_gw_guardian_signal.erl"]),
                  Allowed([F || F <- Erl, Has(F, <<"<<\"gwg-\"">>)])),
-    ?assertEqual(Allowed(["yuzu_gw_guardian_signal.erl"]),
+    ?assertEqual(Allowed(["yuzu_gw_guardian_constants.erl", "yuzu_gw_guardian_signal.erl"]),
                  Allowed([F || F <- Erl, Has(F, <<"<<\"replay\">>">>)])),
+    ?assertEqual(["yuzu_gw_guardian_signal.erl"],
+                 [F || F <- Erl, Has(F, <<"yuzu_gw_guardian_constants:id_prefix(">>)]),
     %% the tick is called from the upstream process only
     ?assertEqual(["yuzu_gw_upstream.erl"],
                  [F || F <- Erl, Has(F, <<"yuzu_gw_guardian_signal:tick(">>)]),

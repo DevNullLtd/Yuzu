@@ -4601,8 +4601,6 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
     case classify_guardian_result(Result) of
         delivered ->
             telemetry:execute([yuzu, gw, guardian, forward_delivered], #{count => 1}, #{}),
-            %% A report of this agent got through: its replay backoff starts again.
-            ok = yuzu_gw_guardian_store:note_delivered(AgentId, Now),
             State1 = guardian_leave(AgentId, Seq, delivered, State),
             State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1),
                          gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv)};

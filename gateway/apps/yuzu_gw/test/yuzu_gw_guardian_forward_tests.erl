@@ -161,8 +161,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun owed_at_the_sweep_site/0}},
       {"the recovery of an entry in flight at two restarts marks the agent owed",
        {timeout, 30, fun owed_at_the_recovery_site/0}},
-      {"a delivered report resets the agent's rounds",
-       {timeout, 30, fun a_delivery_resets_the_owed_rounds/0}},
+      {"FLIPPED (plan v3 row 6): a delivered report does not reset the agent's rounds",
+       {timeout, 30, fun a_delivery_does_not_reset_the_owed_rounds/0}},
       {"the tick sweeps idle replayed rows every 30 s and reports the owed gauges",
        {timeout, 30, fun the_tick_sweeps_owed_rows_and_reports_the_gauges/0}},
       {"plan 3.4: a replay goes only while the process runs, the breaker is closed, an upstream call succeeded in the last 30 s and no agent has a failing head; a hold goes meanwhile",
@@ -1498,7 +1498,7 @@ refusals_are_lost_not_accepted() ->
     ok = persistent_term:put({?MODULE, noop}, ok),
     yuzu_gw_guardian_store:delete_table(),
     application:set_env(yuzu_gw, guardian_hold_max_per_agent, 16),
-    ok = yuzu_gw_guardian_store:ensure_table(),
+    ok = ensure_small_cap_table(),
     [fwd(Agent, N) || N <- lists:seq(1, 16)],
     Before = yuzu_gw_guardian_store:scan(),
     [fwd(Agent, N) || N <- lists:seq(17, 22)],
@@ -1861,7 +1861,7 @@ owed_at_the_admission_site() ->
         restart_upstream([]),
         yuzu_gw_guardian_store:delete_table(),
         application:set_env(yuzu_gw, guardian_hold_max_per_agent, 16),
-        ok = yuzu_gw_guardian_store:ensure_table(),
+        ok = ensure_small_cap_table(),
         [fwd(agent(1), N) || N <- lists:seq(1, 16)],
         ?assertEqual(none, owed(agent(1))),
         fwd(agent(1), 17),
@@ -2067,9 +2067,11 @@ owed_at_the_recovery_site() ->
         release_blocked()
     end).
 
-%% The row survives a replay that did not settle the agent, and a delivery from the agent
-%% starts its backoff again.
-a_delivery_resets_the_owed_rounds() ->
+%% FLIPPED (plan v3 row 6, UP-18): the row survives a replay that did not settle the agent, and
+%% a delivery from the agent no longer starts its backoff again. The reset let a partial admission
+%% (a frame of the agent got through in every round) pin the backoff at its first step. The
+%% `rounds' of an unclean round stay, whatever the agent delivers afterwards.
+a_delivery_does_not_reset_the_owed_rounds() ->
     Now = erlang:monotonic_time(millisecond),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), Now),
     {ok, _} = yuzu_gw_guardian_store:ask(agent(1), <<"gwg-test-ask">>, Now),
@@ -2077,13 +2079,19 @@ a_delivery_resets_the_owed_rounds() ->
     %% the round ends after that give-up: not clean, so the backoff starts
     {ok, _} = yuzu_gw_guardian_store:done(agent(1), <<"gwg-test-ask">>, Now + 2, <<"gwg-h">>),
     ?assertMatch(#{rounds := 1}, owed(agent(1))),
+    #{not_before_ms := NotBefore} = owed(agent(1)),
     fwd(agent(1), 1),
     await(fun() -> c(forward_delivered) =:= 1 end),
-    ?assertMatch(#{rounds := 0, state := owed}, owed(agent(1))),
+    ?assertMatch(#{rounds := 1, state := owed, not_before_ms := NotBefore}, owed(agent(1))),
     %% an agent with no row gets none by delivering
     fwd(agent(2), 2),
     await(fun() -> c(forward_delivered) =:= 2 end),
     ?assertEqual(none, owed(agent(2))).
+
+%% The per-agent bound the tests lower to 16 (the valid range starts at 384, plan v3 row 6; the
+%% test seam of ensure_table/2 lowers its minimum, as it does the byte budget's).
+ensure_small_cap_table() ->
+    yuzu_gw_guardian_store:ensure_table(fun() -> undefined end, #{min_max_per_agent => 16}).
 
 the_tick_sweeps_owed_rows_and_reports_the_gauges() ->
     %% (plan v3 row 10: only a settled row is swept.) sessions for the agents: the signal tick clears the row of an agent with none

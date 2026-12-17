@@ -93,8 +93,9 @@
 %%% backoff, `release_ask/3' returns it (`busy', a session not streaming), `ask_timeout/3' is
 %%% the tick's timeout (Unanswered + 1, never a delete) and `no_custody/1' ends all asking for
 %%% an agent that keeps no copy. `stamp_hold/3' and `ack_hold/2' keep the current hold id and
-%%% whether the agent answered it. `note_delivered/2' resets Rounds when a report of the agent
-%%% is delivered, and `sweep_owed/1' deletes a `settled' row whose last round is 30 minutes
+%%% whether the agent answered it. A delivered report does NOT touch Rounds (plan v3 3.3, UP-18:
+%%% the reset let a partial admission pin the backoff at its first step); Rounds is forgotten only
+%%% when a `settled' row is swept. `sweep_owed/1' deletes a `settled' row whose last round is 30 minutes
 %%% old. The gauges' counts (`owed_count/0' is owed + asked, `asked_count/0' is the
 %%% reservation) are read from the rows. All times are the caller's monotonic milliseconds,
 %%% so a wall clock step cannot move a row.
@@ -110,7 +111,9 @@
 %%%                                when the floor decides); an explicit value is never
 %%%                                clamped, and one below 8 MiB is invalid and falls back
 %%%                                to that default
-%%%   guardian_hold_max_per_agent  entries per agent         512      (16 .. 10000)
+%%%   guardian_hold_max_per_agent  entries per agent         512      (384 .. 10000)
+%%%                                the lowest is one replay tail: a lower value is refused at
+%%%                                start with a warning and the default is used (plan v3 hp-5)
 %%%   guardian_hold_ttl_ms         hold time to live         600000   (10000 .. 600000)
 %%%
 %%% Table layout (an `ordered_set', so the lowest sequence number, the oldest held
@@ -126,7 +129,7 @@
 
 -export([ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
-         ask_timeout/3, no_custody/1, delete_owed/1, note_delivered/2, owed/1,
+         ask_timeout/3, no_custody/1, delete_owed/1, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
@@ -143,10 +146,10 @@
 -define(MIN_MAX_BYTES, 8388608).
 %% The largest payload a frame may carry (128 KiB), the same bound and unit as the
 %% agent's resend tail. Above it a frame is refused as `too_large'.
--define(MAX_PAYLOAD_BYTES, 131072).
+-define(MAX_PAYLOAD_BYTES, yuzu_gw_guardian_constants:report_cap_bytes()).
 %% The whole encoded frame may be this much over the payload cap (4 KiB): the wrapper of a
 %% real frame is 168 bytes (measured), so a frame at the payload cap always fits.
--define(FRAME_ALLOWANCE_BYTES, 4096).
+-define(FRAME_ALLOWANCE_BYTES, yuzu_gw_guardian_constants:frame_allowance_bytes()).
 %% Where a test's replacement of the whole-frame bound lives (see ensure_table/2).
 -define(FRAME_KEY, {?MODULE, max_frame_bytes}).
 %% One agent's share of the byte budget is 1/16 of it, never below 1 MiB (eight frames of
@@ -158,7 +161,7 @@
 %% The default byte budget is at most this fraction of the memory limit, so the hold
 %% cannot alone take the memory the shedder's high-water mark (0.75) is measured from.
 -define(MEMORY_FRACTION, 0.15).
--define(DEFAULT_TTL_MS, 600000).
+-define(DEFAULT_TTL_MS, yuzu_gw_guardian_constants:hold_ttl_ms()).
 
 -define(I_COUNT, 1).
 -define(I_BYTES, 2).
@@ -174,9 +177,11 @@
 %% A re-mark within this long of the last replay is the same episode: the replay did
 %% not settle the agent, so the backoff grows.
 -define(OWED_EPISODE_MS, 1200000).                %% 20 minutes
-%% The backoff after Rounds failed replays is 30 s * 2^Rounds, never over 30 minutes.
--define(BACKOFF_BASE_MS, 30000).
--define(BACKOFF_MAX_MS, 1800000).
+%% The backoff after Rounds failed replays is 30 s * 2^Rounds, never over 10 minutes (the
+%% cap is lower than the 30 minutes it was: plan v3 3.3, a device that climbed is asked at most
+%% 10 minutes late once the server is back). The constants are yuzu_gw_guardian_constants'.
+-define(BACKOFF_BASE_MS, yuzu_gw_guardian_constants:backoff_base_ms()).
+-define(BACKOFF_MAX_MS, yuzu_gw_guardian_constants:backoff_max_ms()).
 %% An `asked' row whose last round is this old is deleted by sweep_owed/1.
 -define(SETTLED_IDLE_MS, 1800000).                %% 30 minutes
 %% The next ask after a timeout is never more than this far off (row 8).
@@ -234,12 +239,16 @@ ensure_table(MemoryFun) when is_function(MemoryFun, 0) ->
 
 %% @doc ensure_table/1 with Options, a seam for tests; production never passes any.
 %% `min_max_bytes' replaces the 8 MiB lowest valid byte budget, so a test can fill a small
-%% budget; `max_frame_bytes' replaces the whole-frame bound (128 KiB plus 4 KiB), so a test
+%% budget; `min_max_per_agent' replaces the 384 lowest valid per-agent cap (one replay tail);
+%% `max_frame_bytes' replaces the whole-frame bound (128 KiB plus 4 KiB), so a test
 %% of the byte bounds can hold large frames. delete_table/0 removes the second one.
 -spec ensure_table(fun(() -> non_neg_integer() | undefined),
-                   #{min_max_bytes => pos_integer(), max_frame_bytes => pos_integer()}) -> ok.
+                   #{min_max_bytes => pos_integer(), min_max_per_agent => pos_integer(),
+                     max_frame_bytes => pos_integer()}) -> ok.
 ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options) ->
     MinBytes = maps:get(min_max_bytes, Options, ?MIN_MAX_BYTES),
+    MinPerAgent = maps:get(min_max_per_agent, Options,
+                           yuzu_gw_guardian_constants:min_per_agent_entries()),
     case maps:find(max_frame_bytes, Options) of
         {ok, FrameMax} -> persistent_term:put(?FRAME_KEY, FrameMax);
         error          -> ok
@@ -256,13 +265,30 @@ ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options)
             %% explicit value escapes the clamp.
             MaxBytes = yuzu_gw_env:env_int(guardian_hold_max_bytes, Default,
                                            MinBytes, 1073741824),
-            PerAgent = yuzu_gw_env:env_int(guardian_hold_max_per_agent, ?DEFAULT_MAX_PER_AGENT,
-                                           16, 10000),
+            PerAgent = per_agent_limit(MinPerAgent),
             Ttl = yuzu_gw_env:env_int(guardian_hold_ttl_ms, ?DEFAULT_TTL_MS, 10000, 600000),
             true = ets:insert(?TABLE, {meta, Atomics, Max, MaxBytes, PerAgent, Ttl}),
             ok;
         _ ->
             ok
+    end.
+
+%% The per-agent entry cap: an integer in MinPerAgent..10000, else the default. A value below the
+%% minimum (one replay tail) is refused with its own line: with it a replay round could not be
+%% admitted whole, the agent would be asked again and again, and the newest reports (the ones that
+%% never land) are the ones that matter (plan v3 hp-5, UP-18). Anything else out of range is
+%% env_int/4's generic refusal.
+per_agent_limit(MinPerAgent) ->
+    case application:get_env(yuzu_gw, guardian_hold_max_per_agent, ?DEFAULT_MAX_PER_AGENT) of
+        Low when is_integer(Low), Low >= 1, Low < MinPerAgent ->
+            logger:warning("Invalid guardian_hold_max_per_agent value ~b: it is below the "
+                           "replay tail of ~b entries, so a replay of an agent's reports could "
+                           "never be admitted whole (expected an integer in ~b..10000); using ~b",
+                           [Low, MinPerAgent, MinPerAgent, ?DEFAULT_MAX_PER_AGENT]),
+            ?DEFAULT_MAX_PER_AGENT;
+        _ ->
+            yuzu_gw_env:env_int(guardian_hold_max_per_agent, ?DEFAULT_MAX_PER_AGENT,
+                                MinPerAgent, 10000)
     end.
 
 %% @doc The byte budget used when the operator sets none, for a memory limit of
@@ -538,10 +564,10 @@ marked(#{state := settled, gen := Gen, since_ms := Since, rounds := Rounds,
 marked(#{state := no_custody}, _NowMs, _HoldId) ->
     ignored.
 
-%% @doc The backoff after Rounds failed replays: 30 s * 2^Rounds, at most 30 minutes.
+%% @doc The backoff after Rounds failed replays: 30 s * 2^Rounds, at most 10 minutes.
 -spec backoff_ms(non_neg_integer()) -> pos_integer().
 backoff_ms(Rounds) when is_integer(Rounds), Rounds >= 0 ->
-    %% The shift is bounded: 2^6 * 30 s is already past the cap.
+    %% The shift is bounded: 2^6 * 30 s is already past the cap (it is reached at Rounds 5).
     min(?BACKOFF_MAX_MS, ?BACKOFF_BASE_MS bsl min(Rounds, 6)).
 
 %% @doc The agent is asked to replay, with id AskId, as of NowMs: an `owed' row becomes
@@ -677,20 +703,6 @@ delete_owed(Tuple) when is_tuple(Tuple) ->
     try ets:select_delete(?TABLE, [{Tuple, [], [true]}]) =:= 1
     catch error:badarg -> false
     end.
-
-%% @doc A report from AgentId was delivered: its Rounds go back to 0, and the last round
-%% of an `asked' row is stamped, so the backoff of an agent whose other reports get
-%% through stays short and its `asked' row is not swept while it is delivering. A cheap
-%% call for an agent with no row (the common case): one lookup.
--spec note_delivered(term(), integer()) -> ok.
-note_delivered(AgentId, NowMs) when is_integer(NowMs) ->
-    _ = update(AgentId, fun(#{state := asked} = Row) -> {write, Row#{rounds := 0, last_round_ms := NowMs}};
-                           (#{state := owed, rounds := Rounds} = Row) when Rounds =/= 0 ->
-                                {write, Row#{rounds := 0}};
-                           (_Row) ->
-                                keep
-                        end),
-    ok.
 
 %% The one way a row changes: read it, decide, swap the whole old row for the new one. A
 %% swap that lost its race reads again and decides again. `gone' without a row, `keep'

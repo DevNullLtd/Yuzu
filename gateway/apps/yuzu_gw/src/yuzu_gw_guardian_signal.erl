@@ -107,12 +107,12 @@
 -define(REPLAYS_PER_TICK, 200).
 %% One replaying agent reserves a full tail: 384 entries (256 rule reports and 128 DEX
 %% observations, the agent's copy) and 768 KiB.
--define(RESERVE_ENTRIES, 384).
--define(RESERVE_BYTES, 786432).
+-define(RESERVE_ENTRIES, yuzu_gw_guardian_constants:tail_entries()).
+-define(RESERVE_BYTES, yuzu_gw_guardian_constants:tail_bytes()).
 
 %% The prefix of every command id the gateway mints for a signal. A real command id is
 %% never taken for one: the session looks its pending commands up first.
--define(ID_PREFIX, <<"gwg-">>).
+-define(ID_PREFIX, yuzu_gw_guardian_constants:id_prefix()).
 
 %% @doc The two signals, in the order the telemetry labels list them.
 -spec signals() -> [signal()].
@@ -163,7 +163,7 @@ is_signal_reply(_)                    -> false.
 %% @doc A fresh gateway id for a signal: `gwg-' and 16 lower-case hex digits.
 -spec new_id() -> binary().
 new_id() ->
-    <<?ID_PREFIX/binary, (string:lowercase(binary:encode_hex(crypto:strong_rand_bytes(8))))/binary>>.
+    <<(?ID_PREFIX)/binary, (string:lowercase(binary:encode_hex(crypto:strong_rand_bytes(8))))/binary>>.
 
 %%--------------------------------------------------------------------
 %% The tick

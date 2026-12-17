@@ -1722,7 +1722,7 @@ client at start, except `upstream_call_timeout_ms` and `upstream_rpc_timeout_ms`
 | `upstream_idle_probe` | true | `true` / `false` | With several upstream endpoints, whether the gateway probes a half-open endpoint itself, with an empty `BatchHeartbeat`, whenever no probe of that endpoint is out. `false` leaves a recovered endpoint half open until a call that reports its result reaches it (a quiet fleet may never send one). Ignored with one endpoint. Read when the probe is due. Not present in any shipped `sys.config` |
 | `guardian_hold_max` | 250000 | 1000 to 1000000 | Guardian events the hold keeps for the whole node. Read once at start (a change needs a restart). See "Guardian forward hold" |
 | `guardian_hold_max_bytes` | 256 MiB, clamped to 0.15 of the memory limit when unset, never below 8 MiB | 8 MiB to 1 GiB | Encoded bytes of Guardian frames the hold keeps; also sets each agent's byte share (1/16, at least 1 MiB). A value below 8 MiB is invalid and falls back to the default. Read once at start. See "Guardian forward hold", "Memory" |
-| `guardian_hold_max_per_agent` | 512 | 16 to 10000 | Guardian events the hold keeps for one agent. Read once at start |
+| `guardian_hold_max_per_agent` | 512 | 384 to 10000 | Guardian events the hold keeps for one agent. 384 is one replay tail: a lower value cannot admit a whole replay and is refused at start (a warning names the key, the value and the tail, and 512 is used). Read once at start |
 | `guardian_hold_ttl_ms` | 600000 | 10000 to 600000 | How long a held Guardian event waits before it is lost as `ttl`. Read once at start |
 | `guardian_forward_max_inflight` | 50 | 1 to 50 | Guardian forwards in flight at most (it can only lower the limit). Read once at start |
 | `notify_unacked_retry_base_ms` | 1000 | 10 to 60000 | The first backoff before a notification the server refused (`acknowledged=false`) is sent again; each later delay is a random value between this and three times the previous delay, capped at `notify_unacked_retry_max_ms` (the normal phase; a `CONNECTED` in the slow phase waits `notify_unacked_slow_max_ms` instead, see below). See "When the server does not record a notification". Read once at start |
@@ -2670,8 +2670,11 @@ read "What can still be lost" below before you rely on it.
   finds a row naming another session deletes it, counted in
   `yuzu_gw_guardian_owed_dropped_total{reason="stale_session"}`. A report that cannot be sent again
   (`lost`) marks nobody. The row also holds the backoff for asking the agent to replay: an agent
-  marked owed again within 20 minutes of its last replay waits `min(30 minutes, 30 s * 2^rounds)`
-  more, and a report of that agent that gets through resets the rounds. A row of an agent whose last
+  marked owed again within 20 minutes of its last replay waits `min(10 minutes, 30 s * 2^rounds)`
+  more. A report of that agent that gets through does not reset the rounds: the backoff only
+  climbs, and the rounds are forgotten only when a `settled` row is swept (a partial admission,
+  in which a report of the agent got through each round, otherwise kept the backoff at its first
+  step). A row of an agent whose last
   replay was confirmed complete (state `settled`) is kept as that backoff memory and deleted 30 minutes
   after the replay; a row that is owed or has a replay out is never deleted for being old. A row also ends with the
   agent's session: when its own session ends, or the agent registers again on a new connection (it
@@ -2716,9 +2719,9 @@ read "What can still be lost" below before you rely on it.
     (`yuzu_gw_guardian_replay_reserved` counts the agents reserving), and while the agent's own held
     reports and bytes plus a tail fit in its own per-agent bounds: an agent whose own frames are still
     draining waits a tick. At the 8 MiB minimum budget that leaves room for about 5 agents replaying
-    at once; the default 256 MiB leaves room for about 170 (the byte half is the tighter bound). An
-    agent whose configured per-agent entry cap is below 384 (the setting accepts 16 to 10000) has no
-    room for a tail and is never asked.
+    at once; the default 256 MiB leaves room for about 170 (the byte half is the tighter bound). The
+    per-agent entry cap (`guardian_hold_max_per_agent`) cannot be set below 384, so a tail always
+    fits an empty agent.
   - **Answered and not answered.** A replay is answered by the agent's own reply to it, `done`, with
     the replay's command id (the agent writes it after its resent reports); a report of the agent that
     arrives is not an answer. If no report of that agent was given up again while the round was out,
@@ -2869,7 +2872,7 @@ its range is logged and replaced by the default:
 |---|---|---|---|
 | `guardian_hold_max` | 250,000 | 1,000 to 1,000,000 | Held events for the whole node |
 | `guardian_hold_max_bytes` | 256 MiB, or 0.15 of the gateway's memory limit when that is smaller, never below 8 MiB (see "Byte budget on a small container") | 8 MiB to 1 GiB | Bytes held for the whole node, counted as the encoded size of each stored frame (every field the agent sent, not the payload alone). This is not resident memory: see "Memory". One agent may hold at most 1/16 of it (never less than 1 MiB), whatever its entry count: an agent past that share is refused as `agent_full` |
-| `guardian_hold_max_per_agent` | 512 | 16 to 10,000 | Held events for one agent (an agent also has the byte share described above; either bound refuses as `agent_full`) |
+| `guardian_hold_max_per_agent` | 512 | 384 to 10,000 | Held events for one agent (an agent also has the byte share described above; either bound refuses as `agent_full`) |
 | `guardian_hold_ttl_ms` | 600,000 (10 minutes) | 10,000 to 600,000 | How long an event may stay held before it ends as `returned{reason="ttl"}` |
 | `guardian_forward_max_inflight` | 50 | 1 to 50 | Forwards in flight; it can only lower the limit, so the 61 streams set aside for the lanes that take no permit do not change |
 
