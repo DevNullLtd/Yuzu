@@ -100,12 +100,12 @@ template <typename T> std::optional<T> got(const Field<T>& field) {
 std::vector<std::optional<FieldCause>> causes(const ProcessDetail& d) {
     const auto& [pid, name, ppid, start_token, start_unix_ms, cpu, resident, private_bytes, threads,
                  handles, io_read, io_write, state, session, tty, real_uid, effective_uid, rid,
-                 elevated, arch] = d;
+                 elevated, arch, owner_sid] = d;
     return {cause(ppid),          cause(start_token), cause(start_unix_ms), cause(cpu),
             cause(resident),      cause(private_bytes), cause(threads),     cause(handles),
             cause(io_read),       cause(io_write),    cause(state),         cause(session),
             cause(tty),           cause(real_uid),    cause(effective_uid), cause(rid),
-            cause(elevated),      cause(arch)};
+            cause(elevated),      cause(arch),        cause(owner_sid)};
 }
 
 bool every_field_is(const ProcessDetail& d, FieldCause expected) {
@@ -245,6 +245,7 @@ TEST_CASE("assemble: good sources give every Linux field a value", "[process_det
     CHECK(cause(a.row.arch) == FieldCause::unsupported);
     CHECK(cause(a.row.integrity_rid) == FieldCause::unsupported);
     CHECK(cause(a.row.elevated) == FieldCause::unsupported);
+    CHECK(cause(a.row.owner_sid) == FieldCause::unsupported);
     CHECK(a.tally.refused == 0);
 }
 
