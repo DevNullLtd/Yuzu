@@ -3608,11 +3608,11 @@ jobs:
   # copy of a byte-identical tree (six such duplicates were live at once,
   # against a 10 GB repo cache cap).
   #
-  # Known gap: the canary cache key hashes vcpkg.json /
-  # vcpkg-configuration.json / triplets/x64-linux.cmake, but the
-  # `ci-infrastructure` path class does not match those files. A manifest
-  # or baseline bump merged to dev therefore does not re-warm the new key
-  # until some unrelated CI-infra push lands.
+  # The canary cache key hashes vcpkg.json / vcpkg-configuration.json /
+  # triplets/x64-linux.cmake, and the `ci-infrastructure` path class matches
+  # the same files, so a manifest or baseline bump merged to dev re-warms the
+  # new key itself. Add an input to one, add it to the other
+  # (tests/shell/test_detect_code_change.sh pins the list).
   detect-ci-changes:
     name: "Detect CI infrastructure changes"
     needs: [trusted_inputs]

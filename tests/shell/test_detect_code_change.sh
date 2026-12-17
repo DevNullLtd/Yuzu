@@ -130,6 +130,23 @@ expect_diff true  "quoted path runs canary fail-closed"          "$rename_commit
 expect_diff false "git diff no-change: canary may skip"          HEAD HEAD
 expect_diff true  "git diff failure: canary runs fail-closed"    missing-base HEAD
 
+# The canary's vcpkg cache key hashes these files, so a change to one of them
+# alone must select the canary: on dev that run is what warms the new key.
+# A sanitizer triplet is not an input to that build and must not select it.
+commit_one_file() {
+  mkdir -p "$(dirname "$tmp_repo/$1")"
+  printf '%s\n' 'dependency fixture' > "$tmp_repo/$1"
+  git_fixture add -- "$1"
+  git_fixture -c user.name=Yuzu -c user.email=yuzu@example.invalid \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm dependency-input
+}
+for vcpkg_input in vcpkg.json vcpkg-configuration.json triplets/x64-linux.cmake; do
+  commit_one_file "$vcpkg_input"
+  expect_diff true "canary vcpkg key input selects canary: $vcpkg_input" HEAD~1 HEAD
+done
+commit_one_file triplets/x64-linux-asan.cmake
+expect_diff false "unrelated triplet may skip canary" HEAD~1 HEAD
+
 # --- merge-base mode: the PULL REQUEST diff ---------------------------------
 # Two-dot against a LIVE base tip reports the base branch's own commits as if
 # the PR contained them, so a PR that has merely fallen behind a base which
@@ -236,6 +253,10 @@ expect_caller() {
 }
 
 if [ -f "$workflow" ]; then
+  # Pins the key's inputs to the list the classifier matches: an input added to
+  # the key needs the same path in the ci-infrastructure class.
+  expect_caller true  "canary vcpkg key hashes exactly the classified inputs" \
+    "key: vcpkg-canary-x64-linux-[^ ]* [^ ]* \}\}-\\$\{\{ hashFiles\('vcpkg\.json', 'vcpkg-configuration\.json', 'triplets/x64-linux\.cmake'\) \}\}"
   expect_caller true  "ci.yml passes a resolved head, not the checked-out ref" \
     '--class ci-infrastructure "\$diff_mode" "\$base_sha" "\$diff_head"'
   expect_caller false "ci.yml does not pass a literal HEAD to the classifier" \

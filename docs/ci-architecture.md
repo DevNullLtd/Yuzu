@@ -5543,8 +5543,9 @@ the new names.
 ## Workflow-PR canary
 
 `ci.yml`'s `detect-ci-changes` + `canary` jobs run when a PR, or a push to
-`main` or `dev`, touches `.github/workflows/`, `.github/actions/`, or
-`scripts/ci/`. The named `ci-infrastructure` class in
+`main` or `dev`, touches `.github/workflows/`, `.github/actions/`,
+`scripts/ci/`, or a file the canary's vcpkg cache key hashes (`vcpkg.json`,
+`vcpkg-configuration.json`, `triplets/x64-linux.cmake`). The named `ci-infrastructure` class in
 `scripts/ci/detect-code-change.sh` owns both the path rules and `git diff`
 error handling. If the diff cannot be established, it returns changed=true so
 the canary runs fail-closed. Canary mirrors the linux build on a fresh-disk
@@ -5603,10 +5604,10 @@ throwaway `trusted-fork/pr-<N>` branch, so whatever fork code writes lands in a
 scope no `dev`/`main`/PR run can restore from, and the wrapper purges it after
 the run (#4471). Every PR bases on `dev`, so a dev-scoped entry serves all of them; main-only
 warming left the scope empty for five weeks and each PR saved a private ~843 MB
-duplicate (#3233). Note the canary key hashes `vcpkg.json` /
-`vcpkg-configuration.json` / `triplets/x64-linux.cmake`, which the
-`ci-infrastructure` class does not match, so a manifest bump on `dev` does not
-itself re-warm the new key.
+duplicate (#3233). The canary key hashes `vcpkg.json` /
+`vcpkg-configuration.json` / `triplets/x64-linux.cmake`, and the
+`ci-infrastructure` class matches the same files, so a manifest or baseline bump
+on `dev` re-warms the new key itself.
 
 ## Cache pruning + weekly maintenance
 
