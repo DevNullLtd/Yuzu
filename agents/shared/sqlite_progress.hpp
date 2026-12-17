@@ -1,15 +1,14 @@
 #pragma once
 
-// echo_sqlite_progress.hpp -- RAII guard around sqlite3_progress_handler, shared by the
-// fold's GC passes and EchoDatabase::execute_user_query so there is one copy of the
-// "interrupt a statement once a deadline has passed" mechanism.
+// sqlite_progress.hpp -- RAII guard around sqlite3_progress_handler: the one "interrupt a statement once a
+// deadline has passed or a stop is asked" mechanism, shared by the Echo store and the Imprint store.
 
 #include <functional>
 #include <utility>
 
 #include <sqlite3.h>
 
-namespace yuzu::echo {
+namespace yuzu::shared {
 
 // Installs a progress handler for the guard's lifetime and clears it on every exit path.
 // `expired` is polled every 1000 VM instructions; a true result interrupts the running
@@ -37,4 +36,4 @@ struct ScopedProgressHandler {
     ScopedProgressHandler& operator=(const ScopedProgressHandler&) = delete;
 };
 
-} // namespace yuzu::echo
+} // namespace yuzu::shared

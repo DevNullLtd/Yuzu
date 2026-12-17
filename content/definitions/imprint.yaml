@@ -1,10 +1,13 @@
 ## Imprint Definitions
-## Reads or sets Imprint's local switch and byte budget (ADR-3019).
+## Reads or sets Imprint's local switch, byte budget and excluded directories (ADR-3019).
 ## Plugin: imprint | Actions: configure
 ##
 ## Imprint keeps a retained file identity index on each device. It is on by default and has its
-## own switch; this action reads or sets that switch and the budget. In this build it indexes no
-## file: it holds the store, the byte budget with its eviction, and the switch.
+## own switch; this action reads or sets that switch, the byte budget and the excluded
+## directories. With the switch on, the device builds the first complete index of its local
+## volumes by itself: it lists every directory below each volume's root, records each regular
+## file's identity and, in the background and only while the device is not busy, its SHA-256.
+## There is no pace setting and no start action; the device's own load is the only pace.
 ##
 ## Send it to one device, a device group or the whole fleet like any other instruction. The server
 ## kill switch PUT /api/v1/plugin-config/imprint/kill-switch?action=configure stops the server
@@ -18,14 +21,18 @@ metadata:
   displayName: Configure Imprint
   version: 1.0.0
   description: >
-    Reads or sets Imprint's local switch and byte budget on a device. With no
+    Reads or sets Imprint's local switch, byte budget and excluded directories on a device. With no
     parameter it changes nothing and answers the current settings, the indexing
     state, the store's size and its entry count. With one or more parameters it checks every one
     first; if any is malformed the call stops with exit code 1 and an error| line
     and none of the request is stored. Otherwise all of them are stored together
-    and the maintenance worker is woken. Imprint is on by default. Setting
-    enabled to false stops all index writes and maintenance on that device (the
-    indexing state reads off); the store file and its contents stay on disk.
+    and the maintenance worker is woken. Imprint is on by default, and with the
+    switch on the device walks its local volumes and hashes their files by itself,
+    yielding to the device's load. Setting enabled to false stops all index writes,
+    walking, hashing and maintenance on that device (the indexing state reads off);
+    nothing is stored after it, but a file already being hashed is read on to its
+    deadline (up to about an hour) and holds maintenance until then. The store file
+    and its contents stay on disk.
     Lowering budget_bytes below what the store holds makes the next maintenance
     passes evict the coldest directories until the store fits; the state reads
     budget_reduction_pending until it does, and evicted entries are not
@@ -53,7 +60,9 @@ spec:
         displayName: Imprint Enabled
         description: >
           "true" (default) keeps Imprint on; "false" stops every index write
-          and all maintenance on the device. Valid: "true" | "false".
+          and all maintenance on the device, except that a file already being hashed
+          is read on to its deadline (up to about an hour) and holds maintenance until
+          then. Valid: "true" | "false".
         validation:
           pattern: "^(true|false)$"
       tags_enabled:
@@ -90,6 +99,24 @@ spec:
           the floor off.
         validation:
           pattern: "^[0-9]+$"
+      excluded_dirs:
+        type: string
+        displayName: Excluded Directories
+        description: >
+          A JSON array of absolute directory paths Imprint leaves out of the index, for
+          example ["/srv/backups","D:/scratch"]; "[]" clears the list. Default "[]". At most 256
+          paths, each at most 4096 bytes: a Linux or macOS path starts with / and a Windows
+          path with a drive letter, and a relative path, a UNC path, a path with a . or ..
+          component and a NUL are refused. The list replaces the stored one, repeated and
+          trailing separators are dropped, a path is matched on whole components and compared
+          by the device's own case rule (the invariant upper-case on Windows). A listed directory and
+          everything below it is never entered, is reported as excluded, and loses any entry
+          already stored under it before a new list takes effect. Network mounts, cloud
+          placeholders, pseudo filesystems and the macOS system and data duplicates are always
+          left out and have no setting. A malformed list stores nothing and the call answers
+          an error| line.
+        validation:
+          pattern: '^\s*\[[\s\S]*\]\s*$'
 
   result:
     # setting|<key>|<value>     one row per setting, in this order
@@ -107,8 +134,8 @@ spec:
       - name: name
         type: string
         description: >-
-          The setting key (enabled, tags_enabled, budget_bytes, free_disk_floor_bytes), "state" on
-          the indexing row, or the store figure (data_bytes, physical_bytes, entries) on a store row.
+          The setting key (enabled, tags_enabled, budget_bytes, free_disk_floor_bytes,
+          excluded_dirs), "state" on the indexing row, or the store figure (data_bytes, physical_bytes, entries) on a store row.
         example: "budget_bytes"
         platforms: [windows, linux, darwin]
       - name: value
@@ -116,8 +143,9 @@ spec:
         description: >-
           The value as a string. The indexing state is one of off, disabled_budget_too_small,
           measurement_failed, budget_reduction_pending, capped, paused_low_disk, active. The
-          store sizes are whole bytes and entries is the number of names the index holds; each is
-          "unknown" when it could not be read.
+          excluded_dirs value is the stored list as compact ASCII JSON, with a | in a path written
+          as \u007c so a row keeps its three columns. The store sizes are whole bytes and entries
+          is the number of names the index holds; each is "unknown" when it could not be read.
         example: "4294967296"
         platforms: [windows, linux, darwin]
 
