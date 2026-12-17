@@ -352,6 +352,17 @@ TEST_CASE("file content write: the Windows worker writes, and refuses a junction
     CHECK(run(FileWriteOp::replace, "relative").outcome == WriteOutcome::invalid);
     CHECK(run(FileWriteOp::replace, "\\\\host\\share\\f").outcome == WriteOutcome::invalid);
     {
+        // The front door spells a drive root `X:`. An account that may not create there is refused by the OS,
+        // never by the spelling.
+        FileWriteRequest at_root;
+        at_root.op = FileWriteOp::make_temp_dir;
+        at_root.path = dir.root_name().string();
+        at_root.prefix = "yuzu_test_";
+        at_root.keep = false;
+        const FileWrite rooted = agent::write_file_content(std::move(at_root), kPatient);
+        CHECK((rooted.outcome == WriteOutcome::written || rooted.outcome == WriteOutcome::permission_denied));
+    }
+    {
         yuzu::test::ScopeExit restore{[] { agent::detail::set_file_write_setup_for_test(nullptr); }};
         agent::detail::set_file_write_setup_for_test(
             [](std::chrono::steady_clock::time_point& stop_at) { stop_at = std::chrono::steady_clock::now() - 1s; });

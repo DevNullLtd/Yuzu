@@ -182,6 +182,10 @@ using Held = yuzu::shared::ScopedFile;
         if (dir.empty())
             return answer(WriteOutcome::io);
     }
+#if defined(_WIN32)
+    if (temp && dir.size() == 2) // a drive root named without its slash
+        dir += '/';
+#endif
     if (const auto refused = refused_spelling(dir, q))
         return answer(*refused);
     std::string leaf;
