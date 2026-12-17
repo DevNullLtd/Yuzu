@@ -124,6 +124,10 @@
 -define(REATTACH_WAIT_MS, 2000).
 -define(SETTLE_WAIT_MS, 10000).
 -define(REREGISTER_MS, 10000).
+%% An agent that answered a replay `busy' is not asked again for this long (plan v3 row 6); a
+%% replay that reached a session that was not streaming, for this long (row 9).
+-define(BUSY_RETRY_MS, 30000).
+-define(NOT_STREAMING_RETRY_MS, 5000).
 
 -record(data, {
     agent_id    :: binary(),
@@ -409,9 +413,9 @@ registering(internal, {register, ConnKey, Ack},
             {stop, normal}
     end;
 
-registering(cast, {guardian_signal, _Signal, _Id, _Resent, _RowSession}, _Data) ->
+registering(cast, {guardian_signal, Signal, Id, _Resent, _RowSession}, Data) ->
     %% Not streaming yet: a signal is dropped, never postponed (the caller sends again).
-    signal_not_sent(),
+    signal_not_sent(Data, Signal, Id),
     keep_state_and_data;
 
 registering(_EventType, _Event, _Data) ->
@@ -462,6 +466,7 @@ recovering(internal, recover, {recover, Key, Predecessor}) ->
     end;
 
 recovering(cast, {guardian_signal, _Signal, _Id, _Resent, _RowSession}, _Data) ->
+    %% (No agent id is known here, so a replay's ask is not released: its timeout does that.)
     signal_not_sent(),
     keep_state_and_data;
 
@@ -695,8 +700,8 @@ connecting(info, {'DOWN', MonRef, process, _Pid, _Reason},
 connecting(cast, disconnect, Data) ->
     {next_state, disconnected, Data};
 
-connecting(cast, {guardian_signal, _Signal, _Id, _Resent, _RowSession}, _Data) ->
-    signal_not_sent(),
+connecting(cast, {guardian_signal, Signal, Id, _Resent, _RowSession}, Data) ->
+    signal_not_sent(Data, Signal, Id),
     keep_state_and_data;
 
 connecting(info, {yuzu_gw_registry, unrouted, Id}, Data) ->
@@ -800,8 +805,8 @@ streaming(cast, {guardian_signal, Signal, Id, Resent, _RowSession}, #data{stream
                       #{signal => Signal, resent => Resent}),
     keep_state_and_data;
 
-streaming(cast, {guardian_signal, _Signal, _Id, _Resent, _RowSession}, _Data) ->
-    signal_not_sent(),
+streaming(cast, {guardian_signal, Signal, Id, _Resent, _RowSession}, Data) ->
+    signal_not_sent(Data, Signal, Id),
     keep_state_and_data;
 
 streaming(info, {stream_data, ResponseFrame}, #data{agent_id = AgentId} = Data) ->
@@ -1065,24 +1070,12 @@ handle_stream_response(ResponseFrame, #data{agent_id = AgentId, pending = Pendin
         error ->
             case yuzu_gw_guardian_signal:is_signal_reply(CmdId) of
                 true ->
-                    %% The agent's answer to a hold or replay of the gateway's own. The
-                    %% word `held' for the row's current hold id acknowledges the hold (the
-                    %% row stops being renewed); anything else is counted and dropped: an
-                    %% old agent's "unknown __guard__ action", a reply to a hold the row
-                    %% has since replaced, a success with another word. Never forwarded
+                    %% The agent's answer to a hold or replay of the gateway's own: `held',
+                    %% `done', `busy' or a failure, applied to the row by guardian_reply/2
+                    %% (anything else is counted and dropped: a reply to a signal the row
+                    %% has since replaced, a success with another word). Never forwarded
                     %% upstream and never a pending entry.
-                    case yuzu_gw_guardian_signal:reply(ResponseFrame) of
-                        {held, HoldId} ->
-                            case yuzu_gw_guardian_store:ack_hold(AgentId, HoldId) of
-                                {ok, _} ->
-                                    telemetry:execute([yuzu, gw, guardian, hold_acked],
-                                                      #{count => 1}, #{});
-                                _NotTheCurrentHold ->
-                                    reply_dropped(AgentId)
-                            end;
-                        other ->
-                            reply_dropped(AgentId)
-                    end;
+                    guardian_reply(yuzu_gw_guardian_signal:reply(ResponseFrame), Data);
                 false ->
                     logger:debug("Orphaned response from ~s for cmd ~s",
                                  [yuzu_gw_env:log_text(AgentId), yuzu_gw_env:log_text(CmdId)])
@@ -1090,12 +1083,77 @@ handle_stream_response(ResponseFrame, #data{agent_id = AgentId, pending = Pendin
             keep_state_and_data
     end.
 
+%% What the agent's answer to a signal does (plan v3 2.2 rows 4 to 7). Every change is a swap
+%% of the whole row read, against the id the row names, so an answer to an older signal, a
+%% round that is over or a row that has gone changes nothing and is counted as dropped.
+guardian_reply({held, HoldId}, #data{agent_id = AgentId}) ->
+    case yuzu_gw_guardian_store:ack_hold(AgentId, HoldId) of
+        {ok, _}   -> telemetry:execute([yuzu, gw, guardian, hold_acked], #{count => 1}, #{});
+        _NotCurrent -> reply_dropped(AgentId)
+    end;
+guardian_reply({done, AskId}, #data{agent_id = AgentId, stream_pid = StreamPid}) ->
+    HoldId = yuzu_gw_guardian_signal:new_id(),
+    Now = erlang:monotonic_time(millisecond),
+    case yuzu_gw_guardian_store:done(AgentId, AskId, Now, HoldId) of
+        {ok, #{state := settled}} ->
+            telemetry:execute([yuzu, gw, guardian, replay_answered], #{count => 1},
+                              #{answer => done});
+        {ok, #{state := owed}} ->
+            %% A report was given up again while the round was out: the agent's copy may
+            %% hold it, so the row is owed again, held at once.
+            telemetry:execute([yuzu, gw, guardian, replay_answered], #{count => 1},
+                              #{answer => unclean}),
+            send_hold(StreamPid, HoldId, true);
+        _NotThisRound ->
+            reply_dropped(AgentId)
+    end;
+guardian_reply({busy, AskId}, #data{agent_id = AgentId}) ->
+    NotBefore = erlang:monotonic_time(millisecond) + ?BUSY_RETRY_MS,
+    case yuzu_gw_guardian_store:release_ask(AgentId, AskId, NotBefore) of
+        {ok, _} -> telemetry:execute([yuzu, gw, guardian, replay_answered], #{count => 1},
+                                     #{answer => busy});
+        _NotThisRound -> reply_dropped(AgentId)
+    end;
+guardian_reply({failure, _Id}, #data{agent_id = AgentId}) ->
+    %% The agent does not know the signal (an older build): it keeps no copy of its reports
+    %% for the gateway to ask for. Its row stops all asking and holding, for this session.
+    case yuzu_gw_guardian_store:no_custody(AgentId) of
+        {ok, _} ->
+            telemetry:execute([yuzu, gw, guardian, no_custody], #{count => 1}, #{}),
+            yuzu_gw_safe_call:warn_limited(guardian_no_custody,
+                "Agent ~s answered a guardian signal with a failure: it keeps no copy of its "
+                "guardian reports for the gateway to ask for; not asking again this session",
+                [yuzu_gw_env:log_text(AgentId)]);
+        _AlreadyOrNoRow ->
+            reply_dropped(AgentId)
+    end;
+guardian_reply(other, #data{agent_id = AgentId}) ->
+    reply_dropped(AgentId).
+
+%% Write a hold the session was asked to send now (the answer `done' to a round that did not
+%% cover everything).
+send_hold(StreamPid, HoldId, Resent) when is_pid(StreamPid) ->
+    StreamPid ! {send_command, yuzu_gw_guardian_signal:command(hold, HoldId)},
+    telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
+                      #{signal => hold, resent => Resent});
+send_hold(_StreamPid, _HoldId, _Resent) ->
+    ok.
+
 %% An answer to a signal that changed nothing: counted, and logged at debug.
 reply_dropped(AgentId) ->
     telemetry:execute([yuzu, gw, guardian, signal_reply_dropped], #{count => 1}, #{}),
     logger:debug("Agent ~s answered a guardian signal; dropped", [yuzu_gw_env:log_text(AgentId)]).
 
-%% A signal the session could not write: it was not streaming.
+%% A signal the session could not write because it is not streaming (plan v3 row 9): a replay
+%% was asked, so its row goes back to `owed' and is not asked again for 5 s (a hold needs
+%% nothing: the tick renews it).
+signal_not_sent(#data{agent_id = AgentId}, replay, Id) ->
+    _ = yuzu_gw_guardian_store:release_ask(AgentId, Id,
+                                           erlang:monotonic_time(millisecond) + ?NOT_STREAMING_RETRY_MS),
+    signal_not_sent();
+signal_not_sent(_Data, _Signal, _Id) ->
+    signal_not_sent().
+
 signal_not_sent() ->
     telemetry:execute([yuzu, gw, guardian, signal_not_sent], #{count => 1},
                       #{reason => not_streaming}).

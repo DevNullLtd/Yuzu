@@ -2042,8 +2042,10 @@ owed_at_the_recovery_site() ->
 a_delivery_resets_the_owed_rounds() ->
     Now = erlang:monotonic_time(millisecond),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), Now),
-    {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(1), Now),
+    {ok, _} = yuzu_gw_guardian_store:ask(agent(1), <<"gwg-test-ask">>, Now),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), Now + 1),
+    %% the round ends after that give-up: not clean, so the backoff starts
+    {ok, _} = yuzu_gw_guardian_store:done(agent(1), <<"gwg-test-ask">>, Now + 2, <<"gwg-h">>),
     ?assertMatch(#{rounds := 1}, owed(agent(1))),
     fwd(agent(1), 1),
     await(fun() -> c(forward_delivered) =:= 1 end),
@@ -2054,14 +2056,16 @@ a_delivery_resets_the_owed_rounds() ->
     ?assertEqual(none, owed(agent(2))).
 
 the_tick_sweeps_owed_rows_and_reports_the_gauges() ->
-    %% sessions for the agents: the signal tick clears the row of an agent with none
+    %% (plan v3 row 10: only a settled row is swept.) sessions for the agents: the signal tick clears the row of an agent with none
     with_sessions([agent(1), agent(2), agent(3)], fun the_tick_sweeps_owed_rows_and_reports_the_gauges_1/0).
 
 the_tick_sweeps_owed_rows_and_reports_the_gauges_1() ->
     Now = erlang:monotonic_time(millisecond),
     Day = 24 * 3600 * 1000,
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), Now - Day),
-    {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(1), Now - Day),
+    {ok, _} = yuzu_gw_guardian_store:ask(agent(1), <<"gwg-test-ask">>, Now - Day),
+    {ok, #{state := settled}} = yuzu_gw_guardian_store:done(agent(1), <<"gwg-test-ask">>,
+                                                            Now - Day + 1000, <<"gwg-h">>),
     ok = yuzu_gw_guardian_store:mark_owed(agent(2), Now - 5000),
     Test = self(),
     Id = {?MODULE, owed_gauges, erlang:unique_integer([positive])},
@@ -2075,17 +2079,21 @@ the_tick_sweeps_owed_rows_and_reports_the_gauges_1() ->
         ?assertEqual(none, owed(agent(1))),
         ?assertMatch(#{state := owed}, owed(agent(2))),
         ok = yuzu_gw_guardian_store:mark_owed(agent(3), Now - Day),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(3), Now - Day),
+        {ok, _} = yuzu_gw_guardian_store:ask(agent(3), <<"gwg-test-ask">>, Now - Day),
+        {ok, #{state := settled}} = yuzu_gw_guardian_store:done(agent(3), <<"gwg-test-ask">>,
+                                                                Now - Day + 1000, <<"gwg-h">>),
         yuzu_gw_upstream ! guardian_tick,
         barrier(),
-        ?assertMatch(#{state := asked}, owed(agent(3))),
+        %% the sweep only runs every 30 s: a settled row stays until it does
+        ?assertMatch(#{state := settled}, owed(agent(3))),
         up_set(gowed_swept_ms, erlang:monotonic_time(millisecond) - 30000),
         yuzu_gw_upstream ! guardian_tick,
         barrier(),
         ?assertEqual(none, owed(agent(3))),
         %% the gauges: one owed agent, about 5 s old (read from the last event)
         Last = lists:last([M || {owed, M} <- drain_owed_events()]),
-        ?assertMatch(#{agents := 1, oldest_age_seconds := Age} when Age >= 5.0 andalso Age < 20.0,
+        ?assertMatch(#{agents := 1, oldest_age_seconds := Age, unanswered := 0, no_custody := 0}
+                         when Age >= 5.0 andalso Age < 20.0,
                      Last)
     after
         telemetry:detach(Id)
@@ -2166,26 +2174,30 @@ the_replay_gate() ->
 owed_state(Agent) -> case owed(Agent) of none -> none; #{state := S} -> S end.
 
 %% S5: the owed rows are in the supervisor's table, not in the upstream process, so a
-%% restarted process sends the replay the old one had not yet sent, and, having lost what it
-%% knew of the replays it had sent, adopts the replayed rows from their own stamp.
+%% restarted process sends the replay the old one had not yet sent, and adopts nothing and
+%% forgets nothing of the rounds the old one had out (plan v3 row 11): a round runs its
+%% timeout from the row's own AskMs, so a round asked 40 s ago is not asked again, and one
+%% asked 70 s ago times out, with a hold.
 replays_survive_an_upstream_restart() ->
-    with_spy_sessions([agent(1), agent(2)], fun() ->
+    with_spy_sessions([agent(1), agent(2), agent(3)], fun() ->
         ok = yuzu_gw_guardian_store:mark_owed(agent(1), now_ms() - 5000),
-        %% agent 2 was sent a replay 40 s ago by the process that died, and has not answered
         ok = yuzu_gw_guardian_store:mark_owed(agent(2), now_ms() - 100000),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(2), now_ms() - 40000),
+        {ok, _} = yuzu_gw_guardian_store:ask(agent(2), <<"gwg-test-ask">>, now_ms() - 40000),
+        ok = yuzu_gw_guardian_store:mark_owed(agent(3), now_ms() - 100000),
+        {ok, _} = yuzu_gw_guardian_store:ask(agent(3), <<"gwg-test-ask">>, now_ms() - 70000),
         Old = whereis(yuzu_gw_upstream),
         exit(Old, kill),
         await(fun() -> not is_process_alive(Old) end),
         restart_upstream([]),
         up_set(glast_ok_ms, now_ms()),
-        ?assertEqual([{agent(1), replay, false}, {agent(2), replay, true}],
+        ?assertEqual([{agent(1), replay, false}, {agent(3), hold, true}],
                      lists:sort(tick_signals())),
-        ?assertEqual({asked, asked}, {owed_state(agent(1)), owed_state(agent(2))})
+        ?assertEqual({asked, asked, owed},
+                     {owed_state(agent(1)), owed_state(agent(2)), owed_state(agent(3))})
     end).
 
-%% The wake-up of a frame is how the process learns an agent answered a replay: only a frame
-%% admitted after the replay counts, one that was already in the table when it was sent does not.
+%% FLIPPED (UP-17): the wake-up of a frame is no answer to a replay (the agent's `done' is).
+%% It only stamps the time of the agent's last frame for its round's timeout.
 a_wake_after_the_replay_answers_it() ->
     with_spy_sessions([agent(1)], fun() ->
         block_workers(),
@@ -2195,23 +2207,21 @@ a_wake_after_the_replay_answers_it() ->
         barrier(),
         up_set(glast_ok_ms, now_ms()),
         ?assertEqual([{agent(1), replay, false}], tick_signals()),
-        Answered = fun() ->
-                       {sig, _Adopted, Replays, _, _} = up_get(gsig),
-                       case maps:get(agent(1), Replays, none) of
-                           {_, _, Frame, _} -> Frame =/= undefined;
-                           none             -> false
-                       end
-                   end,
-        %% the frame admitted before the replay is woken up again (a recovery's scan would):
-        %% not an answer
-        Seq = yuzu_gw_guardian_store:last_seq(),
-        gen_server:cast(yuzu_gw_upstream, {guardian_wake, Seq, agent(1)}),
-        barrier(),
-        ?assertNot(Answered()),
-        %% a frame admitted after it is
+        FrameAt = fun() ->
+                      {sig, Frames, _Absent} = up_get(gsig),
+                      maps:get(agent(1), Frames, none)
+                  end,
+        Asked = FrameAt(),
+        ?assert(is_integer(Asked)),
+        %% a frame admitted after the replay is woken up: the round is still out, and the
+        %% reservation still counts
+        timer:sleep(5),
         fwd(agent(1), 2),
         barrier(),
-        ?assert(Answered())
+        ?assert(FrameAt() > Asked),
+        ?assertEqual(asked, owed_state(agent(1))),
+        ?assertEqual(1, yuzu_gw_guardian_store:asked_count()),
+        ?assertEqual([], tick_signals())
     end).
 
 drain_owed_events() ->

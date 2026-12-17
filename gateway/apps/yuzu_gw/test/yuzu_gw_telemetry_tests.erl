@@ -281,7 +281,23 @@ guardian_hold_series_test_() ->
            %% plan v3 row 4: the acknowledged-hold counter exists at 0 and its event moves it
            A0 = C(yuzu_gw_guardian_holds_acked_total, []),
            telemetry:execute([yuzu, gw, guardian, hold_acked], #{count => 1}, #{}),
-           ?assertEqual(A0 + 1, C(yuzu_gw_guardian_holds_acked_total, []))
+           ?assertEqual(A0 + 1, C(yuzu_gw_guardian_holds_acked_total, [])),
+           %% plan v3 rows 5, 6, 7: the answers to a replay, by a closed label, and the
+           %% no-custody count
+           [?assertNotEqual(undefined, C(yuzu_gw_guardian_replay_answered_total, [Ans]))
+            || Ans <- [<<"done">>, <<"unclean">>, <<"busy">>]],
+           [begin
+                V0 = C(yuzu_gw_guardian_replay_answered_total, [atom_to_binary(Ans, utf8)]),
+                telemetry:execute([yuzu, gw, guardian, replay_answered], #{count => 1},
+                                  #{answer => Ans}),
+                ?assertEqual(V0 + 1, C(yuzu_gw_guardian_replay_answered_total,
+                                       [atom_to_binary(Ans, utf8)]))
+            end || Ans <- [done, unclean, busy]],
+           %% an answer outside the closed set folds into the unknown series
+           telemetry:execute([yuzu, gw, guardian, replay_answered], #{count => 1}, #{answer => <<"x">>}),
+           N0 = C(yuzu_gw_guardian_no_custody_total, []),
+           telemetry:execute([yuzu, gw, guardian, no_custody], #{count => 1}, #{}),
+           ?assertEqual(N0 + 1, C(yuzu_gw_guardian_no_custody_total, []))
        end},
       {"the unanswered counter and the reserved gauge exist at 0 after setup and their events move them",
        fun() ->

@@ -34,31 +34,25 @@
 %%%   the repeats (plan v3 2.2 rows 1, 2, 4, 14). The down channel drops a command under
 %%%   stream backpressure, so a single send is not a promise. A row that is `asked' is
 %%%   not `owed' and is sent no hold.
-%%% - `replay': an `owed' agent past its NotBeforeMs is sent `replay' when the gate is
-%%%   open and a reservation fits, oldest first, at most 200 new agents a tick. The gate
-%%%   is open when the upstream process is running, the aggregate breaker is closed, an
-%%%   upstream call succeeded in the last 30 s and no agent has a failing head (the
-%%%   caller reads these; a closed gate sends no replay and changes nothing else). A
-%%%   reservation is a full tail of the agent (384 entries, 768 KiB): `held + reserved'
-%%%   may not pass half the entry cap and `bytes + reserved' half the byte budget, so
-%%%   the agents that replay together cannot fill the hold. A reservation ends when the
-%%%   agent has sent no frame for 5 s, or after 45 s, or when its row is gone. The row
-%%%   becomes `asked'.
-%%% - An answer to a replay is a frame the agent sent that was admitted after the
-%%%   replay (note_frame/3: the wake of an entry whose sequence number is above the
-%%%   latest one at the time of the replay, so a frame already in flight does not count).
-%%%   That is how the row ends as owed: a `asked' row is not counted by the owed
-%%%   gauges, and the row is kept, quiet, for the backoff memory of the store (swept
-%%%   after 30 minutes untouched). Silence is the other end: 35 s after a replay with no
-%%%   frame, the row goes back to `owed' (no backoff) and the replay is sent again, and
-%%%   after the third silent replay the row is deleted and counted `signal_unanswered'
-%%%   (an agent that does not know the signals, or has nothing to send). A frame that
-%%%   is refused at admission, or given up again, puts the row back to `owed' with the
-%%%   backoff by the ordinary give-up path, which ends the wait too.
+%%% - `replay': an `owed' agent past its NotBeforeMs is asked to replay (the row becomes
+%%%   `asked', with the ask's own id, which is on the signal) when the gate is open and a
+%%%   full tail fits, oldest first, at most 200 new agents a tick. The gate is open when the
+%%%   upstream process is running, the aggregate breaker is closed, an upstream call
+%%%   succeeded in the last 30 s and no agent has a failing head (the caller reads these; a
+%%%   closed gate sends no replay and changes nothing else). A tail is 384 entries, 768 KiB.
+%%%   Room is the node's (`held + (asked + 1) tails' within half the entry cap and half the
+%%%   byte budget, `asked' being the count of rows in that state: the reservation) and the
+%%%   agent's (its own held entries and bytes plus a tail within its own bounds). An agent
+%%%   whose own frames are still draining waits.
+%%% - The answer to a replay is the agent's reply `done' with the ask's id, read by the
+%%%   session (yuzu_gw_agent) and applied to the row (yuzu_gw_guardian_store:done/4), not a
+%%%   later frame. `busy' returns the row to `owed' 30 s on; a failure reply ends all asking
+%%%   (`no_custody'). A replay with no reply for 60 s (and no frame of the agent admitted in
+%%%   that time), or 180 s at most, is timed out by this tick: the row goes back to `owed'
+%%%   with `Unanswered + 1' and a backoff of at most five minutes, a hold is sent, and the row
+%%%   is NEVER deleted for silence. A restarted process loses nothing: the rows are in the
+%%%   table, and the timeout runs from the row's own AskMs.
 %%%
-%%% A process that restarted has lost its knowledge of the replays it sent: the first
-%%% tick adopts every `asked' row as a replay sent at the row's own stamp, so a
-%%% silent agent is still asked again.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_signal).
@@ -66,9 +60,8 @@
 -export([command/1, command/2, new_id/0, is_signal_reply/1, reply/1, signals/0]).
 -export([first_hold/1, hold_on_entry/2]).
 -export([new/0, tick/3, note_frame/3, note_frame/4, reserved/1]).
--export([absent_ms/0, hold_interval_ms/0, silent_after_ms/0, silent_tries/0,
-         replays_per_tick/0, reserve_entries/0, reserve_bytes/0, release_idle_ms/0,
-         release_max_ms/0]).
+-export([absent_ms/0, hold_interval_ms/0, ask_timeout_ms/0, ask_max_ms/0,
+         replays_per_tick/0, reserve_entries/0, reserve_bytes/0]).
 
 -export_type([signal/0, state/0, gate/0]).
 
@@ -77,18 +70,14 @@
 %% counts and bounds the reservation is measured against.
 -type gate() :: closed | #{held := non_neg_integer(), bytes := non_neg_integer(),
                            max := pos_integer(), max_bytes := pos_integer()}.
-%% AgentId => {SentMs, SeqMark, FrameMs | undefined, Reserved}: the replay sent at SentMs
-%% when the latest sequence number was SeqMark, the monotonic ms of the first frame
-%% admitted after it, and whether the agent still holds a reservation.
--type replay() :: {integer(), non_neg_integer(), undefined | integer(), boolean()}.
 -record(sig, {
-    adopted = false :: boolean(),
-    replays = #{} :: #{term() => replay()},
+    %% AgentId => the monotonic ms of the last frame of the agent admitted since its row was
+    %% asked (tick memory: only agents with an `asked' row are in it, and a restart loses it,
+    %% which only makes a timeout come from AskMs).
+    frames = #{} :: #{term() => integer()},
     %% AgentId => the monotonic ms of the first tick, in the current unbroken run of ticks, that
     %% found no session for it (memory only: a restart starts the 120 s again, never ends a row).
-    absent = #{} :: #{term() => integer()},
-    %% AgentId => the replays it has not answered since it last answered one.
-    silent = #{} :: #{term() => pos_integer()}
+    absent = #{} :: #{term() => integer()}
 }).
 -opaque state() :: #sig{}.
 
@@ -98,18 +87,16 @@
 -define(ABSENT_MS, 120000).
 %% At most this many holds go out in one tick (a burst of newly owed agents is spread).
 -define(HOLDS_PER_TICK, 500).
-%% A replay with no frame after this long is silent; the third silent replay ends the row.
--define(SILENT_AFTER_MS, 35000).
--define(SILENT_TRIES, 3).
+%% A replay with no reply and no admitted frame of the agent for this long is timed out; one
+%% with no reply at all after the longer bound is, whatever frames came.
+-define(ASK_TIMEOUT_MS, 60000).
+-define(ASK_MAX_MS, 180000).
 %% New replays in one tick.
 -define(REPLAYS_PER_TICK, 200).
 %% One replaying agent reserves a full tail: 384 entries (256 rule reports and 128 DEX
 %% observations, the agent's copy) and 768 KiB.
 -define(RESERVE_ENTRIES, 384).
 -define(RESERVE_BYTES, 786432).
-%% A reservation ends after this long without a frame, or at most this long after the replay.
--define(RELEASE_IDLE_MS, 5000).
--define(RELEASE_MAX_MS, 45000).
 
 %% The prefix of every command id the gateway mints for a signal. A real command id is
 %% never taken for one: the session looks its pending commands up first.
@@ -133,15 +120,20 @@ command(hold, <<"gwg-", _/binary>> = Id) ->
 command(replay, <<"gwg-", _/binary>> = Id) ->
     #{command_id => Id, plugin => <<"__guard__">>, action => <<"replay">>}.
 
-%% @doc The reply of an agent to a signal, read from the CommandResponse the session got:
-%% `{held, Id}' for exactly a SUCCESS whose output is the word `held' and whose command id is
-%% a gateway id; anything else (a failure, a success with another word, an id that is not
-%% ours) is `other'. The map may carry atom or binary keys.
--spec reply(term()) -> {held, binary()} | other.
+%% @doc The reply of an agent to a signal, read from the CommandResponse the session got
+%% (plan v3 9): `{held | done | busy, Id}' for exactly a SUCCESS whose output is that word and
+%% whose command id is a gateway id; `{failure, Id}' for a FAILURE (and only that status) with
+%% a gateway id, whatever it says (an agent that does not know the signal); anything else (a
+%% success with another word, any other status, an id that is not ours) is `other', counted and
+%% ignored. The map may carry atom or binary keys.
+-spec reply(term()) -> {held | done | busy | failure, binary()} | other.
 reply(Frame) when is_map(Frame) ->
     Id = field(command_id, Frame),
     case {field(status, Frame), field(output, Frame), is_signal_reply(Id)} of
         {'SUCCESS', <<"held">>, true} -> {held, Id};
+        {'SUCCESS', <<"done">>, true} -> {done, Id};
+        {'SUCCESS', <<"busy">>, true} -> {busy, Id};
+        {'FAILURE', _Output, true}    -> {failure, Id};
         _                             -> other
     end;
 reply(_) ->
@@ -172,165 +164,141 @@ new() -> #sig{}.
 %% @doc The settings, for the tests and the docs.
 absent_ms()        -> ?ABSENT_MS.
 hold_interval_ms() -> ?HOLD_INTERVAL_MS.
-silent_after_ms()  -> ?SILENT_AFTER_MS.
-silent_tries()     -> ?SILENT_TRIES.
+ask_timeout_ms()   -> ?ASK_TIMEOUT_MS.
+ask_max_ms()       -> ?ASK_MAX_MS.
 replays_per_tick() -> ?REPLAYS_PER_TICK.
 reserve_entries()  -> ?RESERVE_ENTRIES.
 reserve_bytes()    -> ?RESERVE_BYTES.
-release_idle_ms()  -> ?RELEASE_IDLE_MS.
-release_max_ms()   -> ?RELEASE_MAX_MS.
 
-%% @doc The number of agents holding a reservation (the `replay_reserved' gauge).
+%% @doc The number of agents holding a reservation (the `replay_reserved' gauge): the rows
+%% in state `asked', counted from the table, so a restart, a late give-up or a lost message
+%% cannot make it drift (plan v3 sre-8, UP-22). The state argument is for the callers that
+%% hold one.
 -spec reserved(state()) -> non_neg_integer().
-reserved(#sig{replays = Replays}) ->
-    maps:fold(fun(_A, {_, _, _, true}, N) -> N + 1; (_A, _R, N) -> N end, 0, Replays).
+reserved(#sig{}) ->
+    yuzu_gw_guardian_store:asked_count().
 
-%% @doc A frame of AgentId was admitted to the hold with sequence number Seq. If AgentId
-%% has a replay outstanding and the frame was admitted after it, the agent has answered.
-%% The hot path of an outage (every wake-up): one lookup in a map that is empty unless a
-%% replay is in the air, and no clock read or write for an agent with none.
+%% @doc A frame of AgentId was admitted to the hold with sequence number Seq: the time is
+%% kept for an agent whose replay is out, so a replay is given longer while the agent is
+%% still sending. It answers nothing (the answer is the `done' reply). The hot path of an
+%% outage (every wake-up): one lookup in a map that holds only the agents asked, and no
+%% clock read for any other.
 -spec note_frame(term(), pos_integer(), state()) -> state().
-note_frame(AgentId, Seq, #sig{replays = Replays} = Sig) ->
-    case maps:is_key(AgentId, Replays) of
+note_frame(AgentId, Seq, #sig{frames = Frames} = Sig) ->
+    case maps:is_key(AgentId, Frames) of
         true  -> note_frame(AgentId, Seq, erlang:monotonic_time(millisecond), Sig);
         false -> Sig
     end.
 
 %% @doc note_frame/3 at Now (monotonic ms).
 -spec note_frame(term(), pos_integer(), integer(), state()) -> state().
-note_frame(AgentId, Seq, Now, #sig{replays = Replays} = Sig) ->
-    case maps:find(AgentId, Replays) of
-        {ok, {Sent, Mark, Frame, Reserved}} when Seq > Mark ->
-            Silent = case Frame of
-                         undefined -> maps:remove(AgentId, Sig#sig.silent);
-                         _         -> Sig#sig.silent
-                     end,
-            Sig#sig{replays = Replays#{AgentId := {Sent, Mark, Now, Reserved}}, silent = Silent};
-        _ ->
+note_frame(AgentId, _Seq, Now, #sig{frames = Frames} = Sig) ->
+    case maps:is_key(AgentId, Frames) of
+        true  -> Sig#sig{frames = Frames#{AgentId := Now}};
+        false -> Sig
+    end.
+
+%% @doc One tick at Now (monotonic ms): time out the replays that got no answer, send the
+%% replays the gate and the room allow, then the holds; report the reservations. Never
+%% blocks: every send is a cast to the agent's session process.
+-spec tick(integer(), gate(), state()) -> state().
+tick(Now, Gate, Sig0) ->
+    Sig1 = timeouts(Now, Sig0),
+    %% Whatever a count says, the rows decide: no shortcut for "nothing owed".
+    Sig2 = hold(Now, replay(Now, Gate, Sig1)),
+    telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => reserved(Sig2)}, #{}),
+    Sig2.
+
+%% The replays in the air (the `asked' rows): one with no reply 60 s after its ask and no
+%% frame of the agent admitted in the last 60 s, or 180 s after it whatever came, goes back
+%% to `owed' (Unanswered + 1, backoff) and its agent is sent a hold: it may have unfrozen.
+%% The row is changed only if it is still the row read. The frame memory is cut to the
+%% agents that still have a row asked.
+timeouts(Now, #sig{frames = Frames} = Sig) ->
+    Asked = yuzu_gw_guardian_store:asked_rows(),
+    Sig1 = Sig#sig{frames = maps:with([A || {A, _} <- Asked], Frames)},
+    lists:foldl(fun({Agent, Row}, Acc) -> timeout_one(Now, Agent, Row, Acc) end, Sig1, Asked).
+
+timeout_one(Now, Agent, #{ask_ms := AskMs, session := RowSession} = Row,
+            #sig{frames = Frames} = Sig) ->
+    Last = max(AskMs, maps:get(Agent, Frames, AskMs)),
+    case Now - AskMs >= ?ASK_MAX_MS orelse Now - Last >= ?ASK_TIMEOUT_MS of
+        true ->
+            HoldId = new_id(),
+            case yuzu_gw_guardian_store:ask_timeout(Row, Now, HoldId) of
+                {ok, _} ->
+                    telemetry:execute([yuzu, gw, guardian, signal_unanswered], #{count => 1}, #{}),
+                    yuzu_gw_safe_call:warn_limited(guardian_signal_unanswered,
+                        "Agent ~s gave no answer to a replay of its guardian reports within ~b s; "
+                        "it will be asked again",
+                        [yuzu_gw_env:log_text(Agent), ?ASK_TIMEOUT_MS div 1000]),
+                    _ = yuzu_gw_agent:guardian_signal(Agent, hold, HoldId, true, RowSession),
+                    Sig#sig{frames = maps:remove(Agent, Sig#sig.frames)};
+                stale ->
+                    Sig
+            end;
+        false ->
             Sig
     end.
 
-%% @doc One tick at Now (monotonic ms): finish what the replays in the air have come to,
-%% send the replays the gate and the reservation allow, then the holds; report the
-%% reservations. Never blocks: every send is a cast to the agent's session process.
--spec tick(integer(), gate(), state()) -> state().
-tick(Now, Gate, Sig0) ->
-    Sig1 = adopt(Sig0),
-    Sig2 = settle(Now, Sig1),
-    %% Whatever a count says, the rows decide: no shortcut for "nothing owed".
-    Sig3 = hold(Now, replay(Now, Gate, Sig2)),
-    telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => reserved(Sig3)}, #{}),
-    Sig3.
-
-%% A process that restarted adopts the rows that were replayed before: each as a replay
-%% sent at the row's own stamp, holding no reservation, answered only by a frame admitted
-%% from now on.
-adopt(#sig{adopted = true} = Sig) ->
-    Sig;
-adopt(#sig{replays = Replays} = Sig) ->
-    Mark = yuzu_gw_guardian_store:last_seq(),
-    Adopted = maps:from_list([{A, {Sent, Mark, undefined, false}}
-                              || {A, Sent} <- yuzu_gw_guardian_store:replayed_rows()]),
-    Sig#sig{adopted = true, replays = maps:merge(Adopted, Replays)}.
-
-%% What each replay in the air has come to, by its row: gone or back to `owed' ends the
-%% wait (and the reservation); a `asked' row is released from its reservation when
-%% the agent is quiet, ends as answered when it has sent a frame and is released, and as
-%% silent when 35 s pass with none.
-settle(Now, #sig{replays = Replays} = Sig) ->
-    maps:fold(fun(Agent, Replay, Acc) -> settle_one(Now, Agent, Replay, Acc) end,
-              Sig, Replays).
-
-settle_one(Now, Agent, {Sent, _Mark, Frame, Reserved} = Replay, #sig{replays = Replays} = Sig) ->
-    case yuzu_gw_guardian_store:owed(Agent) of
-        #{state := asked} = Row ->
-            Reserved1 = Reserved andalso not released(Now, Sent, Frame),
-            if
-                Frame =:= undefined, Now - Sent >= ?SILENT_AFTER_MS ->
-                    silent(Now, Agent, Row, Sig#sig{replays = maps:remove(Agent, Replays)});
-                Frame =/= undefined, not Reserved1 ->
-                    Sig#sig{replays = maps:remove(Agent, Replays)};
-                Reserved1 =:= Reserved ->
-                    Sig;
-                true ->
-                    Sig#sig{replays = Replays#{Agent := setelement(4, Replay, Reserved1)}}
-            end;
-        _GoneOrOwed ->
-            Sig#sig{replays = maps:remove(Agent, Replays)}
-    end.
-
-%% A reservation is released when the agent has sent no frame for 5 s since the replay or
-%% since its last frame, or 45 s after the replay.
-released(Now, Sent, Frame) ->
-    Last = case Frame of undefined -> Sent; _ -> max(Sent, Frame) end,
-    Now - Last >= ?RELEASE_IDLE_MS orelse Now - Sent >= ?RELEASE_MAX_MS.
-
-%% The agent did not answer its replay: the third such replay ends the row, if it is still
-%% the row that was read (a give-up since then made a new episode of it, which the end of
-%% the old one must not take with it); before that the row goes back to `owed' with its
-%% backoff untouched and is asked again.
-silent(Now, Agent, Row, #sig{silent = Silent} = Sig) ->
-    N = maps:get(Agent, Silent, 0) + 1,
-    case N >= ?SILENT_TRIES of
-        true ->
-            case yuzu_gw_guardian_store:delete_owed(Row) of
-                true ->
-                    telemetry:execute([yuzu, gw, guardian, signal_unanswered], #{count => 1}, #{}),
-                    yuzu_gw_safe_call:warn_limited(guardian_signal_unanswered,
-                        "Agent ~s did not answer ~b replays of its guardian reports; not asking again "
-                        "(it does not keep its own copy of them, or has none to send)",
-                        [yuzu_gw_env:log_text(Agent), ?SILENT_TRIES]);
-                false ->
-                    ok
-            end,
-            Sig#sig{silent = maps:remove(Agent, Silent)};
-        false ->
-            _ = yuzu_gw_guardian_store:unreplay(Agent, Now),
-            Sig#sig{silent = Silent#{Agent => N}}
-    end.
-
 %% New replays: the agents that are owed and ready, oldest first, as many as the gate, the
-%% reservation and the per-tick limit allow. The owed rows are read only when one can go.
+%% room and the per-tick limit allow. The owed rows are read only when one can go.
 replay(_Now, closed, Sig) ->
     Sig;
-replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes},
-       #sig{} = Sig) ->
-    Reserved = reserved(Sig),
-    ByEntries = (Max div 2 - Held) div ?RESERVE_ENTRIES - Reserved,
-    ByBytes = (MaxBytes div 2 - Bytes) div ?RESERVE_BYTES - Reserved,
+replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes}, #sig{} = Sig) ->
+    Asked = yuzu_gw_guardian_store:asked_count(),
+    ByEntries = (Max div 2 - Held) div ?RESERVE_ENTRIES - Asked,
+    ByBytes = (MaxBytes div 2 - Bytes) div ?RESERVE_BYTES - Asked,
     case min(?REPLAYS_PER_TICK, min(ByEntries, ByBytes)) of
         Room when Room >= 1 ->
-            lists:foldl(fun(Agent, Acc) -> replay_one(Now, Agent, Acc) end, Sig,
-                        yuzu_gw_guardian_store:owed_ready(Now, Room));
+            Limits = yuzu_gw_guardian_store:limits(),
+            %% More candidates than room: an agent whose own frames are still draining is
+            %% skipped for this tick and the next one in line takes its place.
+            {_, Sig1} = lists:foldl(fun(_Agent, {0, Acc}) -> {0, Acc};
+                                       (Agent, {Left, Acc}) ->
+                                            case replay_one(Now, Agent, Limits, Acc) of
+                                                {asked, Acc1} -> {Left - 1, Acc1};
+                                                {not_asked, Acc1} -> {Left, Acc1}
+                                            end
+                                    end, {Room, Sig},
+                                    yuzu_gw_guardian_store:owed_ready(Now, ?REPLAYS_PER_TICK)),
+            Sig1;
         _NoRoom ->
             Sig
     end.
 
-replay_one(Now, Agent, #sig{replays = Replays, silent = Silent} = Sig) ->
+replay_one(Now, Agent, Limits, #sig{frames = Frames} = Sig) ->
     %% Whether the agent has a session is asked BEFORE the row moves: a miss changes nothing
     %% here (the hold phase of the tick keeps the absence clock and decides the row's end).
-    case yuzu_gw_registry:lookup_local_session(Agent) of
+    case agent_has_room(Agent, Limits) andalso yuzu_gw_registry:lookup_local_session(Agent) of
         {ok, _Session} ->
-            case yuzu_gw_guardian_store:set_replayed(Agent, Now) of
-                {ok, #{session := RowSession}} ->
-                    Mark = yuzu_gw_guardian_store:last_seq(),
-                    case yuzu_gw_agent:guardian_signal(Agent, replay, new_id(),
-                                                       maps:is_key(Agent, Silent), RowSession) of
+            Id = new_id(),
+            case yuzu_gw_guardian_store:ask(Agent, Id, Now) of
+                {ok, #{session := RowSession, unanswered := Unanswered}} ->
+                    case yuzu_gw_agent:guardian_signal(Agent, replay, Id, Unanswered > 0,
+                                                       RowSession) of
                         ok ->
-                            Sig#sig{replays = Replays#{Agent => {Now, Mark, undefined, true}},
-                                    absent = maps:remove(Agent, Sig#sig.absent)};
+                            {asked, Sig#sig{frames = Frames#{Agent => Now},
+                                            absent = maps:remove(Agent, Sig#sig.absent)}};
                         {error, no_session} ->
                             %% The session went between the two reads: the replay did not go,
                             %% so it is not a round (the row is as it was but for the stamp).
-                            _ = yuzu_gw_guardian_store:unreplay(Agent, Now),
-                            Sig
+                            _ = yuzu_gw_guardian_store:release_ask(Agent, Id, undefined),
+                            {not_asked, Sig}
                     end;
                 _GoneOrMoved ->
-                    Sig
+                    {not_asked, Sig}
             end;
-        _NoSession ->
-            Sig
+        _NoRoomOrNoSession ->
+            {not_asked, Sig}
     end.
+
+%% The agent's own bounds (plan v3 3.2): a full tail on top of what it already holds fits in
+%% its entry cap and in its byte share. An agent still draining its own frames waits a tick.
+agent_has_room(Agent, #{max_per_agent := MaxPerAgent, max_bytes := MaxBytes}) ->
+    yuzu_gw_guardian_store:agent_count(Agent) + ?RESERVE_ENTRIES =< MaxPerAgent
+        andalso yuzu_gw_guardian_store:agent_bytes(Agent) + ?RESERVE_BYTES
+                    =< yuzu_gw_guardian_store:agent_bytes_limit(MaxBytes).
 
 %% Holds (plan v3 2.2 row 2, 4.1): every `owed' row whose agent has not answered `held' to its
 %% current hold, and whose last hold is 60 s old (or that has never been sent one), is sent a new

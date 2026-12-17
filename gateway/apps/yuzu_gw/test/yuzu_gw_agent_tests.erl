@@ -93,6 +93,14 @@ agent_test_() ->
        fun signal_reply_is_dropped_not_forwarded/0},
       {"plan v3 row 4: held for the row's current hold id acknowledges it; a failure, another word, a stale id or a foreign id changes nothing and is counted; both key shapes read",
        fun held_acknowledges_the_current_hold/0},
+      {"plan v3 row 5: done for the round's id settles it when no report was given up meanwhile, and is unclean (owed again, a hold at once, a backoff) when one was; an old or foreign id changes nothing",
+       fun done_settles_or_returns_the_round/0},
+      {"plan v3 row 6: busy returns the round to owed for 30 s; only for the round's own id",
+       fun busy_holds_the_ask_back_30_s/0},
+      {"plan v3 row 7: a failure reply to any gateway signal ends all asking: no_custody, counted, warned once; not forwarded, no pending entry",
+       fun a_failure_reply_is_no_custody/0},
+      {"plan v3 row 9: a replay that reaches a session that is not streaming returns the round to owed, not before 5 s",
+       fun a_replay_to_a_session_not_streaming_is_released/0},
       {"plan v3 row 14: a session entering streaming sends the hold of an owed row not yet acknowledged, once, with a new id on the row; an acknowledged or absent row sends nothing",
        fun streaming_entry_sends_the_unacknowledged_hold/0},
       {"plan 3.2: a new session clears the owed row an earlier one of the agent left (a reconnect resends the agent's copy)",
@@ -475,7 +483,7 @@ session_end_clears_the_owed_row() ->
         %% a replayed row too
         {Pid5, Id5} = start_agent(<<"own-5">>, self()),
         ok = yuzu_gw_guardian_store:mark_owed(Id5, 0),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(Id5, 1),
+        {ok, _} = yuzu_gw_guardian_store:ask(Id5, <<"gwg-test-ask">>, 1),
         Pid5 ! stream_closed,
         ok = wait_for_death(Pid5, 2000),
         ?assertEqual(none, owed_state(Id5)),
@@ -549,18 +557,15 @@ held_acknowledges_the_current_hold() ->
         Id1 = Hold(),
         meck:reset(telemetry),
         Held = fun(Id) -> #{command_id => Id, status => 'SUCCESS', output => <<"held">>} end,
-        %% a failure (an old agent), another word on a success, an id that is not ours, and
-        %% an id the row does not name: none acknowledges
-        Pid ! {stream_data, #{command_id => Id1, status => 'FAILURE', exit_code => 4,
-                              output => <<"unknown __guard__ action: hold">>}},
+        %% another word on a success, a status that is neither (a timeout), an id that is not
+        %% ours, and an id the row does not name: none acknowledges
         Pid ! {stream_data, (Held(Id1))#{output => <<"held now">>}},
-        %% the word on a FAILURE is no acknowledgement either
-        Pid ! {stream_data, (Held(Id1))#{status => 'FAILURE'}},
+        Pid ! {stream_data, (Held(Id1))#{status => 'TIMEOUT'}},
         Pid ! {stream_data, Held(<<"not-ours">>)},
         Pid ! {stream_data, Held(<<"gwg-0000000000000000">>)},
         {ok, _} = yuzu_gw_agent:get_info(Pid),
         %% (the id that is not ours is an orphan the session logs, not a dropped answer)
-        ?assertEqual(4, Dropped()),
+        ?assertEqual(3, Dropped()),
         ?assertEqual(0, Acked()),
         ?assertMatch(#{hold_acked := false}, yuzu_gw_guardian_store:owed(AgentId)),
         %% the right one, with binary keys as a decoded frame may carry them
@@ -573,8 +578,121 @@ held_acknowledges_the_current_hold() ->
         Pid ! {stream_data, Held(Id1)},
         {ok, _} = yuzu_gw_agent:get_info(Pid),
         ?assertEqual(1, Acked()),
-        ?assertEqual(5, Dropped()),
+        ?assertEqual(4, Dropped()),
         ?assertEqual(0, meck:num_calls(yuzu_gw_upstream, forward_guardian_message, '_')),
+        stop_agent(Pid)
+    end).
+
+%% A round out for agent AgentId, its replay written to the stream and its id returned.
+asked_round(AgentId, Session) ->
+    ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => Session, peer => <<"p">>,
+                                                      from => session}, 0),
+    Id = yuzu_gw_guardian_signal:new_id(),
+    {ok, _} = yuzu_gw_guardian_store:ask(AgentId, Id, erlang:monotonic_time(millisecond)),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, Id, false, Session),
+    receive {send_command, #{command_id := Id, action := <<"replay">>}} -> Id
+    after 1000 -> ?assert(false, no_replay) end.
+
+done_settles_or_returns_the_round() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"done-1">>, self()),
+        Session = <<"sess-done-1">>,
+        Done = fun(Id) -> #{command_id => Id, status => 'SUCCESS', output => <<"done">>} end,
+        Id1 = asked_round(AgentId, Session),
+        meck:reset(telemetry),
+        %% a late answer to another round, or one that is not ours: nothing
+        Pid ! {stream_data, Done(<<"gwg-0000000000000000">>)},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(asked, owed_state(AgentId)),
+        %% the round's own answer, nothing given up meanwhile: settled
+        Pid ! {stream_data, Done(Id1)},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertMatch(#{state := settled, unanswered := 0}, yuzu_gw_guardian_store:owed(AgentId)),
+        receive {send_command, _} -> ?assert(false, hold_after_a_clean_round) after 50 -> ok end,
+        Answers = fun() -> [Meta || {_, {telemetry, execute,
+                                         [[yuzu, gw, guardian, replay_answered], _, Meta]}, _}
+                                        <- meck:history(telemetry)] end,
+        ?assertEqual([#{answer => done}], Answers()),
+        %% a second `done' for it is dropped, not counted again
+        Pid ! {stream_data, Done(Id1)},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual([#{answer => done}], Answers()),
+        %% a round with a report given up in the middle: unclean, owed again, held at once
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => Session, peer => <<"p">>,
+                                                          from => session}, 10),
+        Id2 = yuzu_gw_guardian_signal:new_id(),
+        {ok, _} = yuzu_gw_guardian_store:ask(AgentId, Id2, 20),
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => Session, peer => <<"p">>,
+                                                          from => session}, 30),
+        Pid ! {stream_data, Done(Id2)},
+        #{command_id := HoldId, action := <<"hold">>} =
+            receive {send_command, C} -> C after 1000 -> ?assert(false, no_hold) end,
+        ?assertMatch(#{state := owed, rounds := 1, hold_id := HoldId, hold_acked := false},
+                     yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual([#{answer => done}, #{answer => unclean}], Answers()),
+        stop_agent(Pid)
+    end).
+
+busy_holds_the_ask_back_30_s() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"busy-1">>, self()),
+        Id = asked_round(AgentId, <<"sess-busy-1">>),
+        Busy = fun(I) -> #{command_id => I, status => 'SUCCESS', output => <<"busy">>} end,
+        Pid ! {stream_data, Busy(<<"gwg-0000000000000000">>)},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(asked, owed_state(AgentId)),
+        Before = erlang:monotonic_time(millisecond),
+        Pid ! {stream_data, Busy(Id)},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        After = erlang:monotonic_time(millisecond),
+        #{state := owed, not_before_ms := NB, rounds := 0, unanswered := 0} =
+            yuzu_gw_guardian_store:owed(AgentId),
+        ?assert(NB >= Before + 30000 andalso NB =< After + 30000),
+        stop_agent(Pid)
+    end).
+
+a_failure_reply_is_no_custody() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"nocust-1">>, self()),
+        Id = asked_round(AgentId, <<"sess-nocust-1">>),
+        meck:reset(telemetry),
+        %% what an agent build that does not know the action writes
+        Pid ! {stream_data, #{command_id => Id, plugin => <<"__guard__">>, status => 'FAILURE',
+                              exit_code => 4, output => <<"unknown __guard__ action: replay">>}},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertMatch(#{state := no_custody}, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual(1, yuzu_gw_guardian_store:no_custody_count()),
+        ?assertEqual(0, yuzu_gw_guardian_store:asked_count()),
+        ?assertEqual(1, length([x || {_, {telemetry, execute, [[yuzu, gw, guardian, no_custody], _, _]}, _}
+                                         <- meck:history(telemetry)])),
+        %% never forwarded upstream, no pending entry; a second failure changes nothing further
+        Pid ! {stream_data, #{command_id => Id, status => 'FAILURE', output => <<"x">>}},
+        {ok, Info} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(0, maps:get(pending_cmds, Info)),
+        ?assertEqual(0, meck:num_calls(yuzu_gw_upstream, forward_guardian_message, '_')),
+        ?assertEqual(1, length([x || {_, {telemetry, execute, [[yuzu, gw, guardian, no_custody], _, _]}, _}
+                                         <- meck:history(telemetry)])),
+        stop_agent(Pid)
+    end).
+
+a_replay_to_a_session_not_streaming_is_released() ->
+    with_store(fun() ->
+        {Pid, AgentId} = start_agent(<<"notstream-1">>, undefined),
+        Session = <<"sess-notstream-1">>,
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => Session, peer => <<"p">>,
+                                                          from => session}, 0),
+        Id = yuzu_gw_guardian_signal:new_id(),
+        {ok, _} = yuzu_gw_guardian_store:ask(AgentId, Id, 1),
+        Before = erlang:monotonic_time(millisecond),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, replay, Id, false, Session),
+        {ok, #{state := connecting}} = yuzu_gw_agent:get_info(Pid),
+        #{state := owed, not_before_ms := NB, ask_id := undefined} =
+            yuzu_gw_guardian_store:owed(AgentId),
+        ?assert(NB >= Before + 5000),
+        ?assertEqual(0, yuzu_gw_guardian_store:asked_count()),
         stop_agent(Pid)
     end).
 

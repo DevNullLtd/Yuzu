@@ -2108,8 +2108,9 @@ handle_cast({guardian_wake, Seq, AgentId}, #state{gq = Q, gsig = Sig} = State) -
     %% that does change its outcome.
     Before = notify_counts(State),
     {_, Q1} = yuzu_gw_guardian_queue:put(AgentId, Seq, 0, erlang:monotonic_time(millisecond), Q),
-    %% The frame is also the agent's answer to a replay it may have been sent (one lookup
-    %% in a map that is empty unless a replay is in the air).
+    %% The frame's time is kept for an agent whose replay is out, so its timeout is given
+    %% longer while it is still sending (one lookup in a map that holds only those agents;
+    %% it answers nothing).
     Sig1 = yuzu_gw_guardian_signal:note_frame(AgentId, Seq, Sig),
     {noreply, report_notify_counts(Before, drain_guardian(State#state{gq = Q1, gsig = Sig1}))};
 
@@ -4913,7 +4914,7 @@ recover_guardian(#state{gq = Q0} = State) ->
     end,
     State#state{gq = Q}.
 
-%% Sweep the owed rows (replayed rows nothing touched for 30 minutes go) at most once in
+%% Sweep the owed rows (settled rows nothing touched for 30 minutes go) at most once in
 %% OWED_SWEEP_MS. See RETENTION REASONING above: the same clock and the same reasoning as
 %% the TTL sweep, with the 30 minute bound in yuzu_gw_guardian_store.
 guardian_owed_sweep(#state{gowed_swept_ms = Last} = State) ->
@@ -4963,8 +4964,9 @@ guardian_signal_gate(#state{mode = running, cb_state = closed, glast_ok_ms = Las
 guardian_signal_gate(_State, _Now) ->
     closed.
 
-%% The owed gauges: agents the gateway owes a replay (not yet asked), and the age of the
-%% longest owed one. Both 0 with no table or nothing owed.
+%% The owed gauges: agents the gateway owes a replay (owed or asked), the age of the longest
+%% owed one, the ones gone three rounds unanswered and the ones that keep no copy. All 0 with
+%% no table or nothing owed. Every count is read from the rows.
 emit_guardian_owed() ->
     Agents = yuzu_gw_guardian_store:owed_count(),
     Oldest = case Agents of
@@ -4975,7 +4977,9 @@ emit_guardian_owed() ->
                       end
              end,
     telemetry:execute([yuzu, gw, guardian, owed],
-                      #{agents => Agents, oldest_age_seconds => Oldest}, #{}).
+                      #{agents => Agents, oldest_age_seconds => Oldest,
+                        unanswered => yuzu_gw_guardian_store:unanswered_count(),
+                        no_custody => yuzu_gw_guardian_store:no_custody_count()}, #{}).
 
 %% The hold's gauges: entries and bytes held, the age of the oldest, the drain window.
 emit_guardian_held(#state{gwin = Win}) ->

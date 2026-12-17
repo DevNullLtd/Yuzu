@@ -28,7 +28,7 @@ guardian_signal_test_() ->
      fun cleanup/1,
      [
       {"FLIPPED (UP-19): hold: sent on the first tick that finds the agent owed, again every 60 s with no cap, until the agent answers held",
-       fun hold_once_then_every_minute_five_at_most/0},
+       {timeout, 120, fun hold_once_then_every_minute_five_at_most/0}},
       {"CH-14: the first hold of every row is sent by the call that made it, and an acknowledged row is never renewed",
        {timeout, 120, fun ch14_the_marker_sends_the_first_hold/0}},
       {"CH-19 variant B: the first five holds are lost, a sixth and a seventh follow within 60 s each, and holds stop after held",
@@ -39,21 +39,25 @@ guardian_signal_test_() ->
        fun no_hold_for_a_definite_fault/0},
       {"hold: none once the agent is sent its replay, and a hold goes to the agent that is still waiting",
        fun hold_goes_to_the_agents_that_wait/0},
-      {"replay: only when the gate is open, and the row becomes replayed",
+      {"replay: only when the gate is open, and the row becomes asked",
        fun replay_only_when_the_gate_opens/0},
-      {"replay: waits for NotBeforeMs, and holds the agent meanwhile",
+      {"replay: waits for NotBeforeMs (a round that ended unclean is held back by its backoff)",
        fun replay_honours_not_before/0},
       {"replay: paced, at most 200 new agents a tick, oldest first",
        fun replay_is_paced_oldest_first/0},
-      {"replay: held plus reserved never passes half the entry cap or half the byte budget",
+      {"replay room: node level counts the asked rows as the reservation; held plus (asked + 1) tails never passes half the entry cap or half the byte budget",
        fun reservation_bounds_the_replays/0},
-      {"replay: a reservation ends after 5 s without a frame, at most 45 s after the replay, or with the row",
-       fun reservation_release/0},
-      {"replay: a frame admitted after it answers it, one already in flight does not, the row stays replayed",
+      {"replay room: agent level, an agent whose own frames are draining waits a tick and the next agent in line is asked",
+       fun an_agent_still_draining_waits/0},
+      {"UP-22: the reservation is the asked rows: it survives a restart of the tick state and ends with done, busy, a timeout, no_custody or the row",
+       fun the_reservation_is_the_asked_rows/0},
+      {"FLIPPED (UP-17): a frame of the agent after the replay does not answer it; the round stays asked and only lengthens its timeout, to 180 s at most",
        fun a_frame_after_the_replay_answers_it/0},
-      {"replay: silence for 35 s sends it again with no backoff; the third silent replay deletes the row and counts it",
-       fun silence_retries_then_ends_the_row/0},
-      {"replay: an answer resets the silent count",
+      {"FLIPPED CH-17 (UP-16): a replay with no answer in 60 s goes back to owed with a hold and is never deleted, however many times",
+       {timeout, 120, fun silence_retries_then_ends_the_row/0}},
+      {"CH-17: with the server back after a long outage an unanswered agent is asked again within 5 minutes",
+       {timeout, 120, fun an_unanswered_agent_is_asked_within_five_minutes/0}},
+      {"an answer (done) ends a round and resets the unanswered count",
        fun an_answer_resets_the_silent_count/0},
       {"plan v3 row 15: an agent with no session keeps its row and reserves nothing; the row goes after 120 s of unbroken absence, counted",
        fun an_absent_session_keeps_the_row_for_120_s/0},
@@ -63,15 +67,17 @@ guardian_signal_test_() ->
        fun the_reaper_deletes_only_the_row_it_read/0},
       {"plan v3 2.1: every signal carries the session id of the row",
        fun a_signal_carries_the_rows_session/0},
-      {"replay: a process that restarted adopts the replayed rows and still asks the silent agent again",
+      {"FLIPPED CH-18 (UP-23): a restarted tick adopts nothing and forgets nothing: asked rows time out from their own AskMs, settled rows are asked by nobody",
        fun restart_adopts_replayed_rows/0},
-      {"the owed gauge falls: replay, silence, session end and sweep each take a row out of it",
+      {"the owed gauge counts owed and asked rows; a settled row, session end and no_custody take a row out of it",
        fun the_owed_count_falls/0},
+      {"a failed agent (no_custody) is sent no hold and no replay for the rest of the session",
+       fun no_custody_is_sent_nothing/0},
       {"S2 (reduced): hundreds of owed agents replay through the reservation without the hold ever passing the mark",
        {timeout, 120, fun s2_many_agents_replay_under_the_mark/0}},
       {"a frame of an agent with no replay in the air changes nothing",
        fun note_frame_is_free_for_other_agents/0},
-      {"CH-15 (i): a row re-marked after the third silent replay was read is not deleted",
+      {"CH-15 (i): a row re-marked after the timeout pass read it keeps its round, and the timeout is not applied",
        fun ch15_silent_end_keeps_a_re_marked_row/0},
       {"CH-15 (ii): a row re-marked while the replay finds no session is not deleted",
        fun ch15_replay_no_session_keeps_a_re_marked_row/0},
@@ -233,7 +239,8 @@ hold_once_then_every_minute_five_at_most() ->
                                  S9 = tick(T * ?SEC, closed, S),
                                  {S9, N + length(signals())}
                              end, {S2, 0}, lists:seq(61, 721)),
-    ?assertEqual(11, Sent),
+    %% at 61, 121, ... 721 s: twelve, one a minute, and no sixth that never goes
+    ?assertEqual(12, Sent),
     ?assertMatch(#{state := owed}, owed(agent(1))),
     %% every one of them has its own id and the row names the last
     %% the agent's `held' for the current hold ends it
@@ -292,13 +299,15 @@ replay_only_when_the_gate_opens() ->
 replay_honours_not_before() ->
     _ = session(agent(1)),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
-    {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(1), 100),
-    %% given up again 5 s after its replay: the same episode, round 1, held back 60 s
+    {ok, _} = yuzu_gw_guardian_store:ask(agent(1), <<"gwg-test-ask">>, 100),
+    %% given up again 5 s after its replay, and the round ends: done finds the generation
+    %% moved on, so it is unclean: round 1, held back 60 s, and a hold goes with it
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), 5000),
+    {ok, _} = yuzu_gw_guardian_store:done(agent(1), <<"gwg-test-ask">>, 5000, <<"gwg-h">>),
     ?assertMatch(#{state := owed, rounds := 1, not_before_ms := 65000}, owed(agent(1))),
     S0 = yuzu_gw_guardian_signal:new(),
     S1 = tick(64 * ?SEC, ?OPEN, S0),
-    ?assertEqual([{agent(1), hold, false}], signals()),
+    ?assertEqual([], signals()),
     ?assertEqual(owed, state_of(agent(1))),
     _ = tick(65 * ?SEC, ?OPEN, S1),
     ?assertEqual([{agent(1), replay, false}], signals()),
@@ -314,23 +323,32 @@ replay_is_paced_oldest_first() ->
     First = [A || {A, replay, _} <- signals()],
     ?assertEqual(200, length(First)),
     ?assertEqual(lists:sort([agent(I) || I <- lists:seq(1, 200)]), lists:sort(First)),
-    ?assertEqual(250, yuzu_gw_guardian_store:owed_count()),
+    ?assertEqual(450, yuzu_gw_guardian_store:owed_count()),
+    ?assertEqual(200, yuzu_gw_guardian_store:asked_count()),
     S2 = tick(2 * ?SEC, ?WIDE, S1),
     ?assertEqual(200, length([x || {_, replay, _} <- signals()])),
     _ = tick(3 * ?SEC, ?WIDE, S2),
     ?assertEqual(50, length([x || {_, replay, _} <- signals()])),
-    ?assertEqual(0, yuzu_gw_guardian_store:owed_count()).
+    ?assertEqual(450, yuzu_gw_guardian_store:asked_count()),
+    ?assertEqual(0, length(yuzu_gw_guardian_store:owed_rows())).
 
-%% Each replaying agent reserves a full tail: 384 entries and 768 KiB. With the hold
-%% already holding some, the room is what is left under half of each bound.
+%% The room (plan v3 3.2, node level): each agent holding a round reserves a full tail, 384
+%% entries and 768 KiB, and the reservation IS the count of rows in state `asked'. With the
+%% hold already holding some, the room is what is left under half of each bound.
 reservation_bounds_the_replays() ->
-    [session(agent(I)) || I <- lists:seq(1, 40)],
-    [ok = yuzu_gw_guardian_store:mark_owed(agent(I), I) || I <- lists:seq(1, 40)],
+    Agents = [agent(I) || I <- lists:seq(1, 40)],
+    [session(A) || A <- Agents],
+    Fresh = fun() ->
+                [yuzu_gw_guardian_store:delete_owed(owed(A)) || A <- Agents],
+                [ok = yuzu_gw_guardian_store:mark_owed(agent(I), I) || I <- lists:seq(1, 40)],
+                _ = signals()
+            end,
+    Fresh(),
     E = yuzu_gw_guardian_signal:reserve_entries(),
     B = yuzu_gw_guardian_signal:reserve_bytes(),
     ?assertEqual({384, 786432}, {E, B}),
     S0 = yuzu_gw_guardian_signal:new(),
-    %% by entries: half of 10 * 384 + 100, less 100 held, is 10 tails minus a bit: 4 of them
+    %% by entries: half of 10 * 384 + 200 is 5 tails + 100, less 100 held: 5 of them
     ByEntries = #{held => 100, bytes => 0, max => 10 * 384 + 100 + 100, max_bytes => 1 bsl 40},
     S1 = tick(?SEC, ByEntries, S0),
     ?assertEqual(5, length([x || {_, replay, _} <- signals()])),
@@ -338,145 +356,217 @@ reservation_bounds_the_replays() ->
     ?assert(100 + 6 * E > maps:get(max, ByEntries) div 2),
     %% a second tick finds the room used by the reservations
     S2 = tick(2 * ?SEC, ByEntries, S1),
-    ?assertEqual([], signals()),
+    ?assertEqual([], [x || {_, replay, _} <- signals()]),
     ?assertEqual(5, yuzu_gw_guardian_signal:reserved(S2)),
+    ?assertEqual(5, yuzu_gw_guardian_store:asked_count()),
+    %% the reservation is the rows, so a tick state that knows nothing of them sees it too
+    S2b = tick(3 * ?SEC, ByEntries, yuzu_gw_guardian_signal:new()),
+    ?assertEqual([], [x || {_, replay, _} <- signals()]),
+    ?assertEqual(5, yuzu_gw_guardian_signal:reserved(S2b)),
     %% by bytes: an 8 MiB budget has room for 5 tails (half is 4 MiB), none if 4 MiB are held
+    Fresh(),
     ByBytes = #{held => 0, bytes => 0, max => 250000, max_bytes => 8388608},
-    S3 = tick(3 * ?SEC, ByBytes, yuzu_gw_guardian_signal:new()),
+    S3 = tick(4 * ?SEC, ByBytes, yuzu_gw_guardian_signal:new()),
     ?assertEqual(5, length([x || {_, replay, _} <- signals()])),
     ?assertEqual(5, yuzu_gw_guardian_signal:reserved(S3)),
+    Fresh(),
     Full = #{held => 0, bytes => 4194304, max => 250000, max_bytes => 8388608},
-    S4 = tick(4 * ?SEC, Full, yuzu_gw_guardian_signal:new()),
+    S4 = tick(5 * ?SEC, Full, yuzu_gw_guardian_signal:new()),
     ?assertEqual([], [x || {_, replay, _} <- signals()]),
     ?assertEqual(0, yuzu_gw_guardian_signal:reserved(S4)).
 
-reservation_release() ->
+%% The room, agent level: an agent that still holds its own frames (its own entries plus a
+%% tail within the per-agent cap, its own bytes plus 768 KiB within its byte share) waits a
+%% tick and is not refused or asked; the agent behind it in line takes the slot.
+an_agent_still_draining_waits() ->
     [session(agent(I)) || I <- [1, 2, 3]],
     [ok = yuzu_gw_guardian_store:mark_owed(agent(I), I) || I <- [1, 2, 3]],
-    Sent = 10 * ?SEC,
-    S1 = tick(Sent, ?OPEN, yuzu_gw_guardian_signal:new()),
-    ?assertEqual(3, length([x || {_, replay, _} <- signals()])),
-    ?assertEqual(3, yuzu_gw_guardian_signal:reserved(S1)),
-    %% 4.999 s later nothing is released; at 5 s with no frame all three are
-    ?assertEqual(3, yuzu_gw_guardian_signal:reserved(tick(Sent + 4999, ?OPEN, S1))),
-    S2 = tick(Sent + 5000, ?OPEN, S1),
-    ?assertEqual(0, yuzu_gw_guardian_signal:reserved(S2)),
-    ?assertEqual(0, reserved_gauge()),
-    [true = yuzu_gw_guardian_store:delete_owed(owed(agent(I))) || I <- [1, 2, 3]],
-    %% an agent that sends a frame every 4 s keeps its reservation, to 45 s after the replay
+    %% agent 1, the oldest, holds 200 frames: 200 + 384 passes the default cap of 512
+    [{ok, _} = yuzu_gw_guardian_store:admit(agent(1), #{payload => <<1>>}, 0) || _ <- lists:seq(1, 200)],
+    ?assert(yuzu_gw_guardian_store:agent_count(agent(1)) + 384
+                > maps:get(max_per_agent, yuzu_gw_guardian_store:limits())),
+    %% room for ONE new round only: the slot goes to agent 2, not to the draining agent 1
+    Gate = (open())#{max => 2 * 384 + 2 * 200 + 2},
+    S1 = tick(?SEC, Gate#{held => 200}, yuzu_gw_guardian_signal:new()),
+    ?assertEqual([{agent(2), replay, false}], [S || {_, replay, _} = S <- signals()]),
+    ?assertEqual({owed, asked, owed}, {state_of(agent(1)), state_of(agent(2)), state_of(agent(3))}),
+    %% its frames leave: it is asked the next tick it has room
+    [yuzu_gw_guardian_store:delete(maps:get(seq, E)) || E <- yuzu_gw_guardian_store:scan()],
+    _ = tick(2 * ?SEC, (open())#{max => 4 * 384 + 2}, S1),
+    ?assertEqual(asked, state_of(agent(1))),
+    %% by bytes: an agent holding more than its byte share minus a tail waits too
+    ok = yuzu_gw_guardian_store:mark_owed(agent(4), 4),
     _ = session(agent(4)),
-    ok = yuzu_gw_guardian_store:mark_owed(agent(4), 1),
-    T0 = 100 * ?SEC,
-    Mark = yuzu_gw_guardian_store:last_seq(),
-    S3 = tick(T0, ?OPEN, yuzu_gw_guardian_signal:new()),
-    ?assertEqual([{agent(4), replay, false}], signals()),
-    Last = lists:foldl(
-             fun(At, S) ->
-                 %% the frame at At, then a tick a moment before the reservation would idle out
-                 S10 = yuzu_gw_guardian_signal:note_frame(agent(4), Mark + 1, T0 + At, S),
-                 ?assertEqual(1, yuzu_gw_guardian_signal:reserved(
-                                   tick(T0 + At + 4999, ?OPEN, S10))),
-                 S10
-             end, S3, [4000, 8000, 12000, 16000, 20000, 24000, 28000, 32000, 36000, 40000]),
-    %% the last frame was at 40 s: its 5 s end at 45 s, the bound of the replay too
-    ?assertEqual(0, yuzu_gw_guardian_signal:reserved(tick(T0 + 45000, ?OPEN, Last))),
-    %% a frame at 44 s alone would keep it to 49 s, but the replay's 45 s bound ends it
-    Late = yuzu_gw_guardian_signal:note_frame(agent(4), Mark + 1, T0 + 44000, S3),
-    ?assertEqual(1, yuzu_gw_guardian_signal:reserved(tick(T0 + 44999, ?OPEN, Late))),
-    ?assertEqual(0, yuzu_gw_guardian_signal:reserved(tick(T0 + 45000, ?OPEN, Late))),
-    %% the row going away releases it at once
-    true = yuzu_gw_guardian_store:delete_owed(owed(agent(4))),
-    _ = session(agent(5)),
-    ok = yuzu_gw_guardian_store:mark_owed(agent(5), 1),
-    S6 = tick(200 * ?SEC, ?OPEN, yuzu_gw_guardian_signal:new()),
-    ?assertEqual(1, yuzu_gw_guardian_signal:reserved(S6)),
+    #{max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
+    Share = yuzu_gw_guardian_store:agent_bytes_limit(MaxBytes),
+    Big = #{payload => binary:copy(<<7>>, 100000)},
+    [{ok, _} = yuzu_gw_guardian_store:admit(agent(4), Big, 0)
+     || _ <- lists:seq(1, (Share - 786432) div 100000 + 2)],
+    ?assert(yuzu_gw_guardian_store:agent_bytes(agent(4)) + 786432 > Share),
+    _ = signals(),
+    _ = tick(3 * ?SEC, open(), yuzu_gw_guardian_signal:new()),
+    ?assertEqual([], [X || {A, replay, _} = X <- signals(), A =:= agent(4)]),
+    ?assertEqual(owed, state_of(agent(4))).
+
+%% UP-22: the reservation is a count of rows, not of what one process remembers. It is the
+%% asked rows after a restart of the tick state, a give-up that arrives mid-round (the old
+%% build dropped it there) and a lost message; it ends only when the round does.
+the_reservation_is_the_asked_rows() ->
+    Agents = [agent(I) || I <- lists:seq(1, 6)],
+    [session(A) || A <- Agents],
+    [ok = yuzu_gw_guardian_store:mark_owed(A, 1) || A <- Agents],
+    S1 = tick(10 * ?SEC, ?OPEN, yuzu_gw_guardian_signal:new()),
+    ?assertEqual(6, yuzu_gw_guardian_signal:reserved(S1)),
+    ?assertEqual(6, reserved_gauge()),
+    %% a restarted process: the same reservation
+    S2 = tick(11 * ?SEC, ?OPEN, yuzu_gw_guardian_signal:new()),
+    ?assertEqual(6, yuzu_gw_guardian_signal:reserved(S2)),
+    %% a give-up arrives for agent 1 mid-round: the reservation stays (UP-22)
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), 12 * ?SEC),
+    ?assertEqual(6, yuzu_gw_guardian_signal:reserved(tick(12 * ?SEC, ?OPEN, S2))),
+    %% each way a round ends gives its room back, and only its own
+    Id = fun(A) -> maps:get(ask_id, owed(A)) end,
+    {ok, _} = yuzu_gw_guardian_store:done(agent(2), Id(agent(2)), 13 * ?SEC, <<"gwg-h">>),
+    {ok, _} = yuzu_gw_guardian_store:release_ask(agent(3), Id(agent(3)), 43 * ?SEC),
+    {ok, _} = yuzu_gw_guardian_store:no_custody(agent(4)),
     true = yuzu_gw_guardian_store:delete_owed(owed(agent(5))),
-    ?assertEqual(0, yuzu_gw_guardian_signal:reserved(tick(201 * ?SEC, ?OPEN, S6))),
+    S3 = tick(14 * ?SEC, closed, S2),
+    ?assertEqual(2, yuzu_gw_guardian_signal:reserved(S3)),
+    ?assertEqual(2, reserved_gauge()),
+    %% and a round that times out
+    _ = tick(10 * ?SEC + 180 * ?SEC, closed, S3),
+    ?assertEqual(0, reserved_gauge()),
     _ = signals().
 
 %%%===================================================================
 %%% replay: answered, silent
 %%%===================================================================
 
+%% FLIPPED (UP-17, sec-2): a frame of the agent admitted after the replay used to end the
+%% round as answered (and a frame the agent had been sending anyway did it too). The answer
+%% is the agent's own reply, so a frame changes nothing about the round; it only keeps a round
+%% that is still alive from timing out at 60 s, up to 180 s.
 a_frame_after_the_replay_answers_it() ->
     _ = session(agent(1)),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
-    %% a frame already admitted (and in flight) when the replay is sent
     {ok, Old} = yuzu_gw_guardian_store:admit(agent(1), #{payload => <<1>>}, 0),
-    S1 = tick(?SEC, ?OPEN, yuzu_gw_guardian_signal:new()),
+    T0 = ?SEC,
+    S1 = tick(T0, ?OPEN, yuzu_gw_guardian_signal:new()),
     ?assertEqual([{agent(1), replay, false}], signals()),
-    %% its wake-up is handled after the replay: not an answer
-    S2 = yuzu_gw_guardian_signal:note_frame(agent(1), Old, 1500, S1),
-    S3 = tick(36 * ?SEC, ?OPEN, S2),
-    %% so the agent is silent: asked again
-    ?assertEqual([{agent(1), replay, true}], signals()),
-    ?assertEqual(asked, state_of(agent(1))),
-    %% a frame admitted after the second replay answers it
-    {ok, New} = yuzu_gw_guardian_store:admit(agent(1), #{payload => <<2>>}, 36000),
-    S4 = yuzu_gw_guardian_signal:note_frame(agent(1), New, 40000, S3),
-    S5 = tick(80 * ?SEC, ?OPEN, S4),
+    %% a frame admitted after the replay (the agent resending): not an answer
+    {ok, New} = yuzu_gw_guardian_store:admit(agent(1), #{payload => <<2>>}, T0 + 1000),
+    S2 = yuzu_gw_guardian_signal:note_frame(agent(1), New, T0 + 30000, S1),
+    S2b = yuzu_gw_guardian_signal:note_frame(agent(1), Old, T0 + 31000, S2),
+    S3 = tick(T0 + 40000, ?OPEN, S2b),
     ?assertEqual([], signals()),
-    ?assertEqual(0, yuzu_gw_guardian_signal:reserved(S5)),
-    %% the row stays, replayed and quiet (the backoff memory), and is not counted as owed
     ?assertEqual(asked, state_of(agent(1))),
-    ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
-    _ = tick(500 * ?SEC, ?OPEN, S5),
-    ?assertEqual([], signals()),
-    ?assertEqual(0, unanswered()).
+    ?assertEqual(1, yuzu_gw_guardian_signal:reserved(S3)),
+    ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
+    %% 60 s after the ask with a frame at 31 s: not timed out at 60 s, nor at 90 s ...
+    S4 = tick(T0 + 60000, ?OPEN, S3),
+    ?assertEqual(asked, state_of(agent(1))),
+    S5 = tick(T0 + 90998, ?OPEN, S4),
+    ?assertEqual(asked, state_of(agent(1))),
+    %% ... but 60 s after the last frame it is
+    S6 = tick(T0 + 91000, ?OPEN, S5),
+    ?assertMatch(#{state := owed, unanswered := 1}, owed(agent(1))),
+    ?assertEqual([{agent(1), hold, true}], signals()),
+    _ = S6,
+    %% a frame stream that never stops: the 180 s bound ends the round whatever came
+    ok = yuzu_gw_guardian_store:mark_owed(agent(2), 0),
+    _ = session(agent(2)),
+    T1 = 1000 * ?SEC,
+    Sa = tick(T1, ?OPEN, yuzu_gw_guardian_signal:new()),
+    ?assertEqual([{agent(2), replay, false}], [X || {A, _, _} = X <- signals(), A =:= agent(2)]),
+    Sb = lists:foldl(fun(At, S) ->
+                         S10 = yuzu_gw_guardian_signal:note_frame(agent(2), 1, T1 + At, S),
+                         tick(T1 + At + 1, ?OPEN, S10)
+                     end, Sa, lists:seq(30000, 170000, 30000)),
+    ?assertEqual(asked, state_of(agent(2))),
+    _ = tick(T1 + 180000, ?OPEN, Sb),
+    ?assertMatch(#{state := owed, unanswered := 1}, owed(agent(2))).
 
+%% FLIPPED CH-17 (UP-16): silence used to delete the row after the third replay; "no answer" is
+%% not "keeps no copy". A replay with no reply in 60 s goes back to owed, the agent is held
+%% (it may have unfrozen), it is asked again after a backoff of at most five minutes, and the
+%% row is never deleted for silence, however many times.
 silence_retries_then_ends_the_row() ->
     _ = session(agent(1)),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
     S1 = tick(?SEC, ?OPEN, yuzu_gw_guardian_signal:new()),
     ?assertEqual([{agent(1), replay, false}], signals()),
-    %% one ms short of 35 s: still waiting
-    S1b = tick(?SEC + 34999, ?OPEN, S1),
+    %% one ms short of 60 s: still waiting
+    S1b = tick(?SEC + 59999, ?OPEN, S1),
     ?assertEqual([], signals()),
     ?assertEqual(asked, state_of(agent(1))),
-    %% 35 s: back to owed with no backoff, and asked again in the same tick
-    S2 = tick(?SEC + 35000, ?OPEN, S1b),
-    ?assertEqual([{agent(1), replay, true}], signals()),
-    ?assertMatch(#{state := asked, rounds := 0, not_before_ms := 0}, owed(agent(1))),
-    ?assertEqual(0, unanswered()),
-    %% the second silence
-    S3 = tick(?SEC + 70000, ?OPEN, S2),
-    ?assertEqual([{agent(1), replay, true}], signals()),
-    ?assertEqual(0, unanswered()),
-    %% the third ends the row: counted, not asked again
-    S4 = tick(?SEC + 105000, ?OPEN, S3),
-    ?assertEqual([], signals()),
-    ?assertEqual(none, owed(agent(1))),
+    %% 60 s: back to owed, held, counted, and not asked in the same tick (30 s backoff)
+    S2 = tick(?SEC + 60000, ?OPEN, S1b),
+    ?assertEqual([{agent(1), hold, true}], signals()),
+    ?assertMatch(#{state := owed, unanswered := 1, rounds := 0, not_before_ms := 90999 + 0 + 1,
+                   hold_acked := false}, owed(agent(1))),
     ?assertEqual(1, unanswered()),
-    ?assertEqual(0, yuzu_gw_guardian_signal:reserved(S4)),
-    _ = tick(?SEC + 400000, ?OPEN, S4),
-    ?assertEqual([], signals()),
-    ?assertEqual(1, unanswered()).
+    S3 = tick(?SEC + 90000, ?OPEN, S2),
+    ?assertEqual([{agent(1), replay, true}], signals()),
+    %% ten more rounds of silence at the longest wait: the row is always there (the rounds are
+    %% counted by the row's own AskMs, so the test does not wait on the spy each second)
+    {_, AskMs} = lists:foldl(fun(T, {S, Seen}) ->
+                                     S9 = tick(?SEC + 90000 + T * ?SEC, ?OPEN, S),
+                                     case owed(agent(1)) of
+                                         #{state := asked, ask_ms := M} -> {S9, lists:usort([M | Seen])};
+                                         _                              -> {S9, Seen}
+                                     end
+                             end, {S3, []}, lists:seq(1, 4000)),
+    ?assert(length(AskMs) >= 10),
+    ?assertMatch(#{unanswered := U} when U >= 10, owed(agent(1))),
+    ?assert(unanswered() >= 10),
+    ?assertNotEqual(none, owed(agent(1))).
 
+%% CH-17, the other half: after an outage the gate reopens and an agent whose replays went
+%% unanswered (a channel that dropped them) is asked again within five minutes of the last
+%% timeout, whatever its count of unanswered rounds.
+an_unanswered_agent_is_asked_within_five_minutes() ->
+    _ = session(agent(1)),
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
+    {_, Asks0} = lists:foldl(
+              fun(T, {S, Seen}) ->
+                      S1 = tick(T * ?SEC, ?OPEN, S),
+                      case owed(agent(1)) of
+                          #{state := asked, ask_ms := M} -> {S1, lists:usort([M | Seen])};
+                          _                              -> {S1, Seen}
+                      end
+              end, {yuzu_gw_guardian_signal:new(), []}, lists:seq(1, 7200)),
+    Asks = [M div ?SEC || M <- Asks0],
+    ?assert(length(Asks) >= 10),
+    Gaps = [B - A || {A, B} <- lists:zip(lists:droplast(Asks), tl(Asks))],
+    %% 60 s to time out plus at most 300 s of backoff, plus the tick's second
+    ?assert(lists:max(Gaps) =< 60 + 300 + 1),
+    ?assertNotEqual(none, owed(agent(1))).
+
+%% An answer (done, applied to the row by the session) ends the round and clears the
+%% unanswered count.
 an_answer_resets_the_silent_count() ->
     _ = session(agent(1)),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
     S1 = tick(?SEC, ?OPEN, yuzu_gw_guardian_signal:new()),
-    S2 = tick(?SEC + 35000, ?OPEN, S1),
-    S3 = tick(?SEC + 70000, ?OPEN, S2),
-    ?assertEqual([{agent(1), replay, false}, {agent(1), replay, true}, {agent(1), replay, true}],
+    S2 = tick(?SEC + 60000, ?OPEN, S1),
+    S3 = tick(?SEC + 100000, ?OPEN, S2),
+    ?assertEqual([{agent(1), replay, false}, {agent(1), hold, true}, {agent(1), replay, true}],
                  signals()),
-    %% the third replay is answered
-    {ok, Seq} = yuzu_gw_guardian_store:admit(agent(1), #{payload => <<3>>}, 0),
-    S4 = yuzu_gw_guardian_signal:note_frame(agent(1), Seq, ?SEC + 72000, S3),
-    S5 = tick(?SEC + 140000, ?OPEN, S4),
+    ?assertMatch(#{unanswered := 1}, owed(agent(1))),
+    %% the second replay is answered
+    #{ask_id := Ask} = owed(agent(1)),
+    {ok, #{state := settled, unanswered := 0}} =
+        yuzu_gw_guardian_store:done(agent(1), Ask, ?SEC + 101000, <<"gwg-h">>),
+    S4 = tick(?SEC + 400000, ?OPEN, S3),
     ?assertEqual([], signals()),
-    ?assertEqual(0, unanswered()),
-    %% given up again much later (a new episode), then silent: the count starts from zero,
-    %% so it takes three silent replays again
+    ?assertEqual(0, yuzu_gw_guardian_signal:reserved(S4)),
+    ?assertEqual(settled, state_of(agent(1))),
+    %% given up again much later (a new episode): asked again, from a clean count
     T1 = ?SEC + 2000001,
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), T1),
-    S6 = tick(T1, ?OPEN, S5),
-    S7 = tick(T1 + 35000, ?OPEN, S6),
-    S8 = tick(T1 + 70000, ?OPEN, S7),
-    ?assertEqual(0, unanswered()),
-    _ = tick(T1 + 105000, ?OPEN, S8),
-    ?assertEqual(1, unanswered()),
-    _ = signals().
+    _ = tick(T1, ?OPEN, S4),
+    ?assertEqual([{agent(1), replay, false}], [X || {_, replay, _} = X <- signals()]),
+    ?assertMatch(#{state := asked, unanswered := 0}, owed(agent(1))).
 
 %% Row 15 (UP-15): a signal that finds no session is not a verdict on the row. The row stays
 %% (the session may be inside an owner restart, 22 s at worst), nothing is reserved, nothing
@@ -550,43 +640,81 @@ a_signal_carries_the_rows_session() ->
     ?assertEqual([{agent(1), <<"s-sig-agent-1">>}, {agent(2), undefined}],
                  lists:sort(row_sessions())).
 
+%% FLIPPED CH-18 (UP-23): the old tick adopted every asked row as "replayed at the row's stamp"
+%% and could ask an agent again 35 s later while its round was alive. Nothing is adopted now:
+%% an asked row times out from its own AskMs, a settled row is asked by nobody, and the new
+%% process re-asks nobody early.
 restart_adopts_replayed_rows() ->
     _ = session(agent(1)),
+    _ = session(agent(2)),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
-    {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(1), 1000),
-    %% a new process knows nothing of that replay; the first tick adopts it at the row's stamp
-    S1 = tick(2000, ?OPEN, yuzu_gw_guardian_signal:new()),
-    ?assertEqual([], signals()),
-    ?assertEqual(asked, state_of(agent(1))),
-    S2 = tick(1000 + 35000, ?OPEN, S1),
-    ?assertEqual([{agent(1), replay, true}], signals()),
-    %% adopted rows hold no reservation (only the replay the process itself sent does)
-    S3 = tick(1000 + 70000, ?OPEN, S2),
-    ?assertEqual([{agent(1), replay, true}], signals()),
-    _ = S3.
+    {ok, _} = yuzu_gw_guardian_store:ask(agent(1), <<"gwg-test-ask">>, 1000),
+    %% agent 2: settled at minute 5
+    ok = yuzu_gw_guardian_store:mark_owed(agent(2), 0),
+    {ok, _} = yuzu_gw_guardian_store:ask(agent(2), <<"gwg-test-ask">>, 1000),
+    {ok, #{state := settled}} = yuzu_gw_guardian_store:done(agent(2), <<"gwg-test-ask">>,
+                                                            300 * ?SEC, <<"gwg-h">>),
+    %% a new process at minute 20: nothing for either of them
+    T = 1200 * ?SEC,
+    ok = yuzu_gw_guardian_store:mark_owed(agent(3), T - 100 * ?SEC),
+    _ = session(agent(3)),
+    {ok, _} = yuzu_gw_guardian_store:ask(agent(3), <<"gwg-test-ask">>, T - 30 * ?SEC),
+    S1 = tick(T, ?OPEN, yuzu_gw_guardian_signal:new()),
+    %% agent 1's round is 20 minutes old: timed out at once (a hold, not a replay), and agent 3's,
+    %% asked 30 s before, is left to run
+    ?assertEqual([{agent(1), hold, true}], signals()),
+    ?assertEqual({owed, settled, asked}, {state_of(agent(1)), state_of(agent(2)), state_of(agent(3))}),
+    ?assertEqual(1, yuzu_gw_guardian_signal:reserved(S1)),
+    %% agent 3 times out at its AskMs + 60 s, not before
+    S2 = tick(T + 29999, ?OPEN, S1),
+    ?assertEqual(asked, state_of(agent(3))),
+    _ = tick(T + 30000, ?OPEN, S2),
+    ?assertEqual(owed, state_of(agent(3))),
+    ?assertEqual(settled, state_of(agent(2))),
+    _ = signals().
 
 the_owed_count_falls() ->
     Agents = [agent(I) || I <- lists:seq(1, 4)],
     [session(A) || A <- Agents],
     [ok = yuzu_gw_guardian_store:mark_owed(A, 0) || A <- Agents],
     ?assertEqual(4, yuzu_gw_guardian_store:owed_count()),
-    %% a replay takes agents 1 to 4 out of the count
+    %% a replay does NOT take an agent out of the count: the round is out, the reports are not
+    %% in yet
     S1 = tick(?SEC, (open())#{max => 2 * 384 * 2 + 1}, yuzu_gw_guardian_signal:new()),
     ?assertEqual(2, length([x || {_, replay, _} <- signals()])),
-    ?assertEqual(2, yuzu_gw_guardian_store:owed_count()),
+    ?assertEqual(4, yuzu_gw_guardian_store:owed_count()),
+    ?assertEqual(2, yuzu_gw_guardian_store:asked_count()),
     %% the end of a session takes one (what yuzu_gw_agent does)
     true = yuzu_gw_guardian_store:delete_owed(owed(lists:last(Agents))),
-    ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
-    %% silence puts a replayed one back (the count rises), the third silence takes it out
-    S2 = tick(?SEC + 35000, closed, S1),
     ?assertEqual(3, yuzu_gw_guardian_store:owed_count()),
-    _ = signals(),
-    %% a replayed row nothing has touched for 30 minutes is swept, and was never in the count
-    {ok, _} = yuzu_gw_guardian_store:set_replayed(agent(1), 5000),
+    %% a round that ends clean (done) takes its agent out
+    Asked = [A || A <- Agents, state_of(A) =:= asked],
+    [A1, A2] = Asked,
+    {ok, #{state := settled}} = yuzu_gw_guardian_store:done(A1, maps:get(ask_id, owed(A1)),
+                                                            ?SEC + 5000, <<"gwg-h">>),
     ?assertEqual(2, yuzu_gw_guardian_store:owed_count()),
-    ?assertEqual(1, yuzu_gw_guardian_store:sweep_owed(5000 + 1800000)),
+    %% a timeout puts the other one back as owed: still counted
+    S2 = tick(?SEC + 60000, closed, S1),
+    ?assertEqual(owed, state_of(A2)),
+    ?assertEqual(2, yuzu_gw_guardian_store:owed_count()),
+    _ = signals(),
+    %% the settled row nothing has touched for 30 minutes is swept, and was never in the count
+    ?assertEqual(1, yuzu_gw_guardian_store:sweep_owed(?SEC + 1800000)),
     ?assertEqual(2, yuzu_gw_guardian_store:owed_count()),
     _ = S2.
+
+%% Row 7: an agent that answered a signal with a failure keeps no copy: it is sent no hold and
+%% no replay for the session, and does not count as owed.
+no_custody_is_sent_nothing() ->
+    _ = session(agent(1)),
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
+    {ok, #{state := no_custody}} = yuzu_gw_guardian_store:no_custody(agent(1)),
+    S1 = lists:foldl(fun(T, S) -> tick(T * ?SEC, ?OPEN, S) end, yuzu_gw_guardian_signal:new(),
+                     lists:seq(1, 1000, 7)),
+    ?assertEqual([], signals()),
+    ?assertEqual(no_custody, state_of(agent(1))),
+    ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
+    ?assertEqual(0, yuzu_gw_guardian_signal:reserved(S1)).
 
 note_frame_is_free_for_other_agents() ->
     S = yuzu_gw_guardian_signal:new(),
@@ -625,8 +753,8 @@ s2_many_agents_replay_under_the_mark() ->
     ?assert(EntriesLoad =< 100),
     ?assert(BytesLoad =< 100),
     ?assert(Most >= 1),
-    %% every agent was replayed, none was asked again (each answered)
-    ?assertEqual(N, length([A || A <- Agents, state_of(A) =:= asked])),
+    %% every agent was replayed, none was asked again (each answered, so each row is settled)
+    ?assertEqual(N, length([A || A <- Agents, state_of(A) =:= settled])),
     ?assertEqual(0, unanswered()).
 
 %% One tick per synthetic second. Pending: {the tick the frame is delivered at, Seq}.
@@ -636,11 +764,11 @@ s2_loop(#{max := Max, max_bytes := MaxBytes, frame := Frame, frames_per := Frame
         Now, Tick, Sig, Pending, Acc) ->
     #{count := Held, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
     Gate = #{held => Held, bytes => Bytes, max => Max, max_bytes => MaxBytes},
-    Before = length(yuzu_gw_guardian_store:replayed_rows()),
+    Before = yuzu_gw_guardian_store:asked_count(),
     Sig1 = tick(Now, Gate, Sig),
     Reserved = yuzu_gw_guardian_signal:reserved(Sig1),
-    %% the replays of this tick (the rows that went to replayed), each from its spy
-    NewReplays = length(yuzu_gw_guardian_store:replayed_rows()) - Before,
+    %% the replays of this tick (the rows that went to asked), each from its spy
+    NewReplays = yuzu_gw_guardian_store:asked_count() - Before,
     Replayed = await_replays(NewReplays),
     ?assertEqual(NewReplays, length(Replayed)),
     {Sig2, New, Bad} =
@@ -650,11 +778,13 @@ s2_loop(#{max := Max, max_bytes := MaxBytes, frame := Frame, frames_per := Frame
                 fun(_, {S, Fs, B}) ->
                     case yuzu_gw_guardian_store:admit(A, Frame, Now) of
                         {ok, Seq} -> {yuzu_gw_guardian_signal:note_frame(A, Seq, Now, S),
-                                      [{Tick + 2, Seq} | Fs], B};
+                                      [{Tick + 2, {frame, Seq}} | Fs], B};
                         {error, _} -> {S, Fs, B + 1}
                     end
                 end, Outer, lists:seq(1, FramesPer))
           end, {Sig1, [], 0}, Replayed),
+    %% the agent's own answer (done) comes with the end of its resend, as its frames drain
+    Answers = [{Tick + 2, {done, A, maps:get(ask_id, owed(A))}} || A <- Replayed],
     #{count := Held2, bytes := Bytes2} = yuzu_gw_guardian_store:counts(),
     E = yuzu_gw_guardian_signal:reserve_entries(),
     B = yuzu_gw_guardian_signal:reserve_bytes(),
@@ -669,14 +799,16 @@ s2_loop(#{max := Max, max_bytes := MaxBytes, frame := Frame, frames_per := Frame
     EntriesLoad = max(AtGate(Held, E, Max div 2), Held2 * 100 div (Max div 2)),
     BytesLoad = max(AtGate(Bytes, B, MaxBytes div 2), Bytes2 * 100 div (MaxBytes div 2)),
     {Gone, Stay} = lists:partition(fun({At, _}) -> At =< Tick end, Pending),
-    [ok = yuzu_gw_guardian_store:delete(Seq) || {_, Seq} <- Gone],
+    [ok = yuzu_gw_guardian_store:delete(Seq) || {_, {frame, Seq}} <- Gone],
+    [{ok, _} = yuzu_gw_guardian_store:done(A, Ask, Now, <<"gwg-h">>) || {_, {done, A, Ask}} <- Gone],
     Acc1 = Acc#{entries := max(maps:get(entries, Acc), EntriesLoad),
                 bytes := max(maps:get(bytes, Acc), BytesLoad),
                 refused := maps:get(refused, Acc) + Bad,
                 most := max(maps:get(most, Acc), Reserved)},
-    case yuzu_gw_guardian_store:owed_count() =:= 0 andalso New =:= [] andalso Stay =:= [] of
+    case yuzu_gw_guardian_store:owed_count() =:= 0 andalso New =:= [] andalso Stay =:= []
+         andalso Answers =:= [] of
         true  -> Acc1#{ticks => Tick};
-        false -> s2_loop(World, Now + ?SEC, Tick + 1, Sig2, New ++ Stay, Acc1)
+        false -> s2_loop(World, Now + ?SEC, Tick + 1, Sig2, Answers ++ New ++ Stay, Acc1)
     end.
 
 %% Wait for the N replay casts of a tick (holds go to the same spies and are skipped).
@@ -757,6 +889,12 @@ with_remark_hook(Where, Agent, MarkAt, Fun) ->
                                       (A) -> meck:passthrough([A])
                                    end),
                   yuzu_gw_guardian_store;
+              asked_rows ->
+                  %% the tick's timeout pass has read the asked rows; the re-mark lands after
+                  ok = meck:new(yuzu_gw_guardian_store, [passthrough, no_link]),
+                  ok = meck:expect(yuzu_gw_guardian_store, asked_rows,
+                                   fun() -> R = meck:passthrough([]), Fire(), R end),
+                  yuzu_gw_guardian_store;
               lookup ->
                   %% the first lookup of the agent finds no session (and the re-mark lands);
                   %% the ones after it find a live one, so only the decision under test is a miss
@@ -779,16 +917,19 @@ ch15_silent_end_keeps_a_re_marked_row() ->
     _ = session(agent(1)),
     ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
     S1 = tick(?SEC, ?OPEN, yuzu_gw_guardian_signal:new()),
-    S2 = tick(?SEC + 35000, ?OPEN, S1),
-    S3 = tick(?SEC + 70000, ?OPEN, S2),
     _ = signals(),
-    %% the third silent tick reads the row, and a give-up re-marks it before the tick
-    %% decides: the row is a new episode now and must outlive the decision
-    Fired = with_remark_hook(owed, agent(1), ?SEC + 105000,
-                             fun() -> tick(?SEC + 105000, ?OPEN, S3) end),
+    %% the timeout pass reads the round after its 60 s, and a give-up marks the agent before the
+    %% pass changes the row: the row it read is not the row there is, so the pass changes
+    %% nothing (the round stays out and its reservation stays)
+    Fired = with_remark_hook(asked_rows, agent(1), ?SEC + 60000,
+                             fun() -> tick(?SEC + 60000, ?OPEN, S1) end),
     ?assertEqual(1, Fired),
-    ?assertMatch(#{state := owed, rounds := 1}, owed(agent(1))),
+    ?assertMatch(#{state := asked, gen := 2, unanswered := 0}, owed(agent(1))),
     ?assertEqual(0, unanswered()),
+    ?assertEqual([], signals()),
+    %% the next tick, which reads the row as it now is, times it out
+    _ = tick(?SEC + 61000, ?OPEN, S1),
+    ?assertMatch(#{state := owed, unanswered := 1}, owed(agent(1))),
     _ = signals().
 
 ch15_replay_no_session_keeps_a_re_marked_row() ->
@@ -938,5 +1079,5 @@ the_row_names_the_current_hold() ->
     %% an `asked' row ignores it, and the round's end re-arms the hold
     ok = yuzu_gw_guardian_store:mark_owed(agent(3), 0),
     #{hold_id := undefined} = owed(agent(3)),
-    {ok, #{hold_acked := false}} = yuzu_gw_guardian_store:set_replayed(agent(1), 70 * ?SEC),
+    {ok, #{hold_acked := false}} = yuzu_gw_guardian_store:ask(agent(1), <<"gwg-test-ask">>, 70 * ?SEC),
     ?assertEqual(skip, yuzu_gw_guardian_store:ack_hold(agent(1), Id2)).

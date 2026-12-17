@@ -815,8 +815,12 @@ owed_state_of(Agent) ->
 
 %% The count of rows in state `owed' as the table has them, read the slow way.
 owed_rows_counted() ->
-    length([x || {{owed, _}, owed, _, _, _, _, _, _, _, _, _, _, _, _, _, _} <-
-                     ets:tab2list(yuzu_gw_guardian_hold)]).
+    length([x || {{owed, _}, S, _, _, _, _, _, _, _, _, _, _, _, _, _, _} <-
+                     ets:tab2list(yuzu_gw_guardian_hold), S =:= owed orelse S =:= asked]).
+
+%% The round with id gwg-test-ask ends clean (done) at Now.
+settle(Agent, Now) ->
+    yuzu_gw_guardian_store:done(Agent, <<"gwg-test-ask">>, Now, <<"gwg-h">>).
 
 %% A mark creates a row that is ready at once, generation 1; a second mark of a row that
 %% is already owed only raises its generation; deleting the row as read removes it, and a
@@ -871,27 +875,32 @@ backoff_arithmetic_test() ->
                  [B(R) || R <- lists:seq(0, 7)]),
     ?assertEqual(1800000, B(100000)).
 
-%% An agent marked owed again within 20 minutes of its last round is in the same
-%% episode: Rounds + 1, held back by the backoff of the NEW Rounds, SinceMs kept, the
-%% generation raised. After 20 minutes it is a new episode.
+%% A round that ended (`done', clean) leaves a `settled' row; a new give-up within 20 minutes
+%% of the round is in the same episode: Rounds + 1, held back by the backoff of the NEW
+%% Rounds, SinceMs kept, the generation raised. After 20 minutes it is a new episode.
 remark_within_the_episode_grows_the_backoff_test() ->
     with_store([], fun() ->
         ok = yuzu_gw_guardian_store:mark_owed(a, 0),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(a, 1000),
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-test-ask">>, 1000),
+        ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
+        {ok, #{state := settled}} = settle(a, 2000),
+        %% settled rows are not owed
         ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
-        %% marked owed again 5 s after the replay: round 1
+        %% given up again 5 s after the round: round 1
         ok = yuzu_gw_guardian_store:mark_owed(a, 6000),
         ?assertMatch(#{state := owed, since_ms := 0, rounds := 1, not_before_ms := 6000 + 60000,
                        gen := 2, last_round_ms := 1000, ask_id := undefined, ask_ms := undefined},
                      yuzu_gw_guardian_store:owed(a)),
         ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
-        %% replayed again, and marked again: round 2, 120 s
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(a, 70000),
+        %% asked again, settled, and marked again: round 2, 120 s
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-test-ask">>, 70000),
+        {ok, #{state := settled}} = settle(a, 71000),
         ok = yuzu_gw_guardian_store:mark_owed(a, 80000),
         ?assertMatch(#{rounds := 2, not_before_ms := 80000 + 120000, since_ms := 0, gen := 3},
                      yuzu_gw_guardian_store:owed(a)),
-        %% the 20 minute boundary: exactly 20 minutes after the replay is the same episode
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(a, 1000000),
+        %% the 20 minute boundary: exactly 20 minutes after the round is the same episode
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-test-ask">>, 1000000),
+        {ok, #{state := settled}} = settle(a, 1000001),
         ok = yuzu_gw_guardian_store:mark_owed(a, 1000000 + ?EPISODE_MS),
         ?assertMatch(#{rounds := 3, not_before_ms := _}, yuzu_gw_guardian_store:owed(a)),
         ?assertEqual(1000000 + ?EPISODE_MS + 240000,
@@ -901,10 +910,12 @@ remark_within_the_episode_grows_the_backoff_test() ->
 remark_after_the_episode_is_a_new_one_test() ->
     with_store([], fun() ->
         ok = yuzu_gw_guardian_store:mark_owed(a, 0),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(a, 1000),
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-test-ask">>, 1000),
+        {ok, #{state := settled}} = settle(a, 1500),
         ok = yuzu_gw_guardian_store:mark_owed(a, 2000),
         ?assertMatch(#{rounds := 1}, yuzu_gw_guardian_store:owed(a)),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(a, 100000),
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-test-ask">>, 100000),
+        {ok, #{state := settled}} = settle(a, 100500),
         %% one millisecond past 20 minutes: Rounds 0, ready at once, a new SinceMs
         Late = 100000 + ?EPISODE_MS + 1,
         ok = yuzu_gw_guardian_store:mark_owed(a, Late),
@@ -912,6 +923,114 @@ remark_after_the_episode_is_a_new_one_test() ->
                        last_round_ms := 100000, gen := 3},
                      yuzu_gw_guardian_store:owed(a)),
         ?assertEqual(1, yuzu_gw_guardian_store:owed_count())
+    end).
+
+%% FLIPPED (UP-22, plan v3 row 1): a give-up while the round is out used to put the row back
+%% to `owed' and drop its reservation; now it only raises Gen. The round stays asked, the
+%% reservation stays, and `done' then finds Gen moved on: the round was not clean.
+a_mark_during_a_round_only_raises_the_generation_test() ->
+    with_store([], fun() ->
+        ok = yuzu_gw_guardian_store:mark_owed(a, 0),
+        {ok, #{ask_gen := 1}} = yuzu_gw_guardian_store:ask(a, <<"gwg-r1">>, 1000),
+        ok = yuzu_gw_guardian_store:mark_owed(a, 2000),
+        ?assertMatch(#{state := asked, gen := 2, ask_gen := 1, ask_id := <<"gwg-r1">>,
+                       rounds := 0, last_round_ms := 1000},
+                     yuzu_gw_guardian_store:owed(a)),
+        ?assertEqual(1, yuzu_gw_guardian_store:asked_count()),
+        ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
+        %% done: Gen (2) is not the Gen asked at (1): owed again, Rounds + 1, backoff, a hold
+        ?assertMatch({ok, #{state := owed, rounds := 1, gen := 2, not_before_ms := 5000 + 60000,
+                            hold_id := <<"gwg-h1">>, hold_acked := false, unanswered := 0,
+                            ask_id := undefined}},
+                     yuzu_gw_guardian_store:done(a, <<"gwg-r1">>, 5000, <<"gwg-h1">>)),
+        ?assertEqual(0, yuzu_gw_guardian_store:asked_count())
+    end).
+
+%% The verdicts on a round, each by the ask's own id (plan v3 rows 5, 6, 8, 9): a clean `done'
+%% settles it; a reply to another id, to a round that is over, or for no row changes nothing.
+done_settles_a_clean_round_by_its_id_test() ->
+    with_store([], fun() ->
+        ?assertEqual(gone, yuzu_gw_guardian_store:done(a, <<"gwg-r1">>, 1, <<"gwg-h">>)),
+        ok = yuzu_gw_guardian_store:mark_owed(a, 0),
+        %% not asked yet
+        ?assertEqual(skip, yuzu_gw_guardian_store:done(a, <<"gwg-r1">>, 1, <<"gwg-h">>)),
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-r1">>, 100),
+        ?assertEqual(skip, yuzu_gw_guardian_store:done(a, <<"gwg-r0">>, 200, <<"gwg-h">>)),
+        ?assertMatch({ok, #{state := settled, unanswered := 0, ask_id := undefined, rounds := 0}},
+                     yuzu_gw_guardian_store:done(a, <<"gwg-r1">>, 200, <<"gwg-h">>)),
+        %% a second `done' for the same round changes nothing
+        ?assertEqual(skip, yuzu_gw_guardian_store:done(a, <<"gwg-r1">>, 300, <<"gwg-h">>)),
+        ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(0, yuzu_gw_guardian_store:asked_count())
+    end).
+
+release_ask_returns_the_row_to_owed_by_id_test() ->
+    with_store([], fun() ->
+        ?assertEqual(gone, yuzu_gw_guardian_store:release_ask(a, <<"gwg-r1">>, 5)),
+        ok = yuzu_gw_guardian_store:mark_owed(a, 0),
+        ?assertEqual(skip, yuzu_gw_guardian_store:release_ask(a, <<"gwg-r1">>, 5)),
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-r1">>, 100),
+        ?assertEqual(skip, yuzu_gw_guardian_store:release_ask(a, <<"gwg-other">>, 5)),
+        %% busy: not before now + 30 s; Rounds and Unanswered are untouched
+        ?assertMatch({ok, #{state := owed, not_before_ms := 30200, rounds := 0, unanswered := 0,
+                            ask_id := undefined, ask_ms := undefined, last_round_ms := 100}},
+                     yuzu_gw_guardian_store:release_ask(a, <<"gwg-r1">>, 30200)),
+        ?assertEqual(0, yuzu_gw_guardian_store:asked_count()),
+        %% `undefined' leaves the stamp as it was
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-r2">>, 40000),
+        ?assertMatch({ok, #{state := owed, not_before_ms := 30200}},
+                     yuzu_gw_guardian_store:release_ask(a, <<"gwg-r2">>, undefined))
+    end).
+
+%% Row 8: a timed-out round goes back to owed with Unanswered + 1, a backoff of 30 s * 2^U
+%% (U as it was) but at most 5 minutes, and a hold on the row; the row is never deleted. The
+%% swap is of exactly the row read.
+ask_timeout_climbs_and_is_capped_test() ->
+    with_store([], fun() ->
+        ok = yuzu_gw_guardian_store:mark_owed(a, 0),
+        Round = fun(At) ->
+                    {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-r">>, At),
+                    yuzu_gw_guardian_store:owed(a)
+                end,
+        Backoffs = lists:map(fun(I) ->
+                                 At = I * 1000000,
+                                 Row = Round(At),
+                                 {ok, #{state := owed, unanswered := U, hold_id := <<"gwg-h">>,
+                                        hold_acked := false, not_before_ms := NB}} =
+                                     yuzu_gw_guardian_store:ask_timeout(Row, At + 60000, <<"gwg-h">>),
+                                 {U, NB - (At + 60000)}
+                             end, lists:seq(1, 6)),
+        ?assertEqual([{1, 30000}, {2, 60000}, {3, 120000}, {4, 240000}, {5, 300000}, {6, 300000}],
+                     Backoffs),
+        ?assertEqual(1, yuzu_gw_guardian_store:unanswered_count()),
+        %% a row that moved since the read is left alone
+        Stale = Round(9000000),
+        ok = yuzu_gw_guardian_store:mark_owed(a, 9000010),
+        ?assertEqual(stale, yuzu_gw_guardian_store:ask_timeout(Stale, 9060000, <<"gwg-h2">>)),
+        ?assertMatch(#{state := asked, gen := 2}, yuzu_gw_guardian_store:owed(a))
+    end).
+
+%% Row 7: a failure reply ends all asking for the session: any state becomes `no_custody';
+%% it is counted apart, it is not owed, it is not ready, and nothing sweeps it. A give-up
+%% after that changes nothing.
+no_custody_stops_the_asking_test() ->
+    with_store([], fun() ->
+        ?assertEqual(gone, yuzu_gw_guardian_store:no_custody(a)),
+        [ok = yuzu_gw_guardian_store:mark_owed(A, 0) || A <- [a, b, c]],
+        {ok, _} = yuzu_gw_guardian_store:ask(b, <<"gwg-r">>, 10),
+        {ok, _} = yuzu_gw_guardian_store:ask(c, <<"gwg-test-ask">>, 10),
+        {ok, #{state := settled}} = settle(c, 20),
+        [?assertMatch({ok, #{state := no_custody, ask_id := undefined}},
+                      yuzu_gw_guardian_store:no_custody(A)) || A <- [a, b, c]],
+        ?assertEqual(skip, yuzu_gw_guardian_store:no_custody(a)),
+        ?assertEqual(3, yuzu_gw_guardian_store:no_custody_count()),
+        ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(0, yuzu_gw_guardian_store:asked_count()),
+        ?assertEqual([], yuzu_gw_guardian_store:owed_ready(1000000, 10)),
+        ?assertEqual(0, yuzu_gw_guardian_store:sweep_owed(100 * ?IDLE_MS)),
+        Before = yuzu_gw_guardian_store:owed(a),
+        ok = yuzu_gw_guardian_store:mark_owed(a, 5000),
+        ?assertEqual(Before, yuzu_gw_guardian_store:owed(a))
     end).
 
 %% A delivered report resets Rounds (the row is changed by a swap like any other); an
@@ -922,54 +1041,90 @@ a_delivery_resets_the_rounds_test() ->
         ?assertEqual(none, yuzu_gw_guardian_store:owed(nobody)),
         ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
         ok = yuzu_gw_guardian_store:mark_owed(a, 0),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(a, 10),
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-r1">>, 10),
         ok = yuzu_gw_guardian_store:mark_owed(a, 20),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(a, 30),
+        {ok, #{rounds := 1}} = yuzu_gw_guardian_store:done(a, <<"gwg-r1">>, 25, <<"gwg-h">>),
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-r2">>, 30),
         ok = yuzu_gw_guardian_store:mark_owed(a, 40),
+        {ok, #{rounds := 2}} = yuzu_gw_guardian_store:done(a, <<"gwg-r2">>, 45, <<"gwg-h">>),
         ?assertMatch(#{rounds := 2}, yuzu_gw_guardian_store:owed(a)),
         ok = yuzu_gw_guardian_store:note_delivered(a, 500),
         ?assertMatch(#{rounds := 0, state := owed}, yuzu_gw_guardian_store:owed(a)),
         %% the next failed round starts the backoff from the beginning
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(a, 600),
+        {ok, _} = yuzu_gw_guardian_store:ask(a, <<"gwg-r3">>, 600),
         ok = yuzu_gw_guardian_store:mark_owed(a, 700),
-        ?assertMatch(#{rounds := 1, not_before_ms := 700 + 60000}, yuzu_gw_guardian_store:owed(a))
+        ?assertMatch({ok, #{rounds := 1, not_before_ms := 800 + 60000}},
+                     yuzu_gw_guardian_store:done(a, <<"gwg-r3">>, 800, <<"gwg-h">>))
     end).
 
-%% set_replayed asks an owed agent once: the row becomes `asked' stamped with the round time
-%% and the generation it was asked at; a row that is not owed is skipped, none is gone.
-set_replayed_moves_one_state_and_the_count_test() ->
+%% ask asks an owed agent once: the row becomes `asked' stamped with the round time, the id
+%% and the generation it was asked at, and counted as owed AND as holding a reservation; a
+%% row that is not owed is skipped, none is gone.
+ask_moves_one_state_and_the_counts_test() ->
     with_store([], fun() ->
-        ?assertEqual(gone, yuzu_gw_guardian_store:set_replayed(a, 1)),
+        ?assertEqual(gone, yuzu_gw_guardian_store:ask(a, <<"gwg-test-ask">>, 1)),
         ok = yuzu_gw_guardian_store:mark_owed(a, 0),
         ok = yuzu_gw_guardian_store:mark_owed(b, 0),
         ?assertEqual(2, yuzu_gw_guardian_store:owed_count()),
-        ?assertMatch({ok, #{state := asked, ask_ms := 100, ask_gen := 1, last_round_ms := 100}},
-                     yuzu_gw_guardian_store:set_replayed(a, 100)),
-        ?assertEqual(skip, yuzu_gw_guardian_store:set_replayed(a, 200)),
+        ?assertEqual(0, yuzu_gw_guardian_store:asked_count()),
+        ?assertMatch({ok, #{state := asked, ask_ms := 100, ask_gen := 1, last_round_ms := 100,
+                            ask_id := <<"gwg-test-ask">>, hold_acked := false}},
+                     yuzu_gw_guardian_store:ask(a, <<"gwg-test-ask">>, 100)),
+        ?assertEqual(skip, yuzu_gw_guardian_store:ask(a, <<"gwg-other">>, 200)),
         ?assertEqual(asked, owed_state_of(a)),
         ?assertEqual(100, maps:get(last_round_ms, yuzu_gw_guardian_store:owed(a))),
-        ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
-        %% deleting an asked row does not move the count (it was not counted); an owed one does
+        ?assertEqual(2, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(1, yuzu_gw_guardian_store:asked_count()),
         true = yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(a)),
         ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(0, yuzu_gw_guardian_store:asked_count()),
         true = yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(b)),
         ?assertEqual(0, yuzu_gw_guardian_store:owed_count())
     end).
 
-%% Ready: state owed and past NotBeforeMs, the longest owed first, at most Limit.
+%% The gauges' counts, read from the rows: the agents that are `owed' or `asked', the ones
+%% three rounds without an answer, and the ones that keep no copy; the age is of the oldest
+%% of the first kind, whichever state it is in.
+the_counts_are_read_from_the_rows_test() ->
+    with_store([], fun() ->
+        [ok = yuzu_gw_guardian_store:mark_owed(A, T) || {A, T} <- [{a, 10}, {b, 20}, {c, 5}, {d, 40}]],
+        {ok, _} = yuzu_gw_guardian_store:ask(c, <<"gwg-test-ask">>, 50),
+        ?assertEqual(4, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(5, yuzu_gw_guardian_store:owed_oldest_ms()),
+        %% d: three timed-out rounds
+        lists:foreach(fun(I) ->
+                          {ok, _} = yuzu_gw_guardian_store:ask(d, <<"gwg-r">>, 100 + I),
+                          {ok, _} = yuzu_gw_guardian_store:ask_timeout(yuzu_gw_guardian_store:owed(d),
+                                                                       200 + I, <<"gwg-h">>)
+                      end, [1, 2, 3]),
+        ?assertEqual(1, yuzu_gw_guardian_store:unanswered_count()),
+        {ok, _} = yuzu_gw_guardian_store:no_custody(a),
+        ?assertEqual(1, yuzu_gw_guardian_store:no_custody_count()),
+        ?assertEqual(3, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(5, yuzu_gw_guardian_store:owed_oldest_ms()),
+        {ok, #{state := settled}} = settle(c, 300),
+        ?assertEqual(20, yuzu_gw_guardian_store:owed_oldest_ms())
+    end).
+
+%% Ready: state owed and past NotBeforeMs, the longest owed first, at most Limit. An asked
+%% row is not ready: it holds the round it is in.
 owed_ready_is_oldest_first_and_honours_the_backoff_test() ->
     with_store([], fun() ->
         [ok = yuzu_gw_guardian_store:mark_owed(A, T) || {A, T} <- [{c, 30}, {a, 10}, {b, 20}, {d, 40}]],
-        %% d is held back: asked, then marked again, so its NotBeforeMs is in the future
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(d, 41),
+        %% d is held back: asked, marked again, then its round ends unclean: its NotBeforeMs is
+        %% in the future
+        {ok, _} = yuzu_gw_guardian_store:ask(d, <<"gwg-test-ask">>, 41),
         ok = yuzu_gw_guardian_store:mark_owed(d, 42),
-        %% e was asked and is not owed any more
+        {ok, #{state := owed}} = yuzu_gw_guardian_store:done(d, <<"gwg-test-ask">>, 42, <<"gwg-h">>),
+        %% e was asked and is not ready until its round ends
         ok = yuzu_gw_guardian_store:mark_owed(e, 5),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(e, 6),
+        {ok, _} = yuzu_gw_guardian_store:ask(e, <<"gwg-test-ask">>, 6),
         ?assertEqual([a, b, c], yuzu_gw_guardian_store:owed_ready(100, 10)),
         ?assertEqual([a, b], yuzu_gw_guardian_store:owed_ready(100, 2)),
         ?assertEqual([], yuzu_gw_guardian_store:owed_ready(100, 0)),
         ?assertEqual([a, b, c, d], yuzu_gw_guardian_store:owed_ready(42 + ?MIN_MS, 10)),
+        ?assertEqual(5, yuzu_gw_guardian_store:owed_oldest_ms()),
+        true = yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(e)),
         ?assertEqual(10, yuzu_gw_guardian_store:owed_oldest_ms()),
         true = yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(a)),
         ?assertEqual(20, yuzu_gw_guardian_store:owed_oldest_ms()),
@@ -977,41 +1132,48 @@ owed_ready_is_oldest_first_and_honours_the_backoff_test() ->
         ?assertEqual(undefined, yuzu_gw_guardian_store:owed_oldest_ms())
     end).
 
-%% The sweep deletes an asked row whose last round is 30 minutes old, nothing else: not an
-%% owed row however old, not an asked row whose round a delivery stamped since.
-sweep_deletes_only_idle_asked_rows_test() ->
+%% FLIPPED (UP-17, UP-22; plan v3 row 10): the sweep deletes a SETTLED row whose last round is
+%% 30 minutes old, nothing else. An asked row, which holds a reservation, is never swept
+%% however old (its timeout is the tick's: it returns to owed); neither is an owed row or a
+%% row that keeps no copy.
+sweep_deletes_only_idle_settled_rows_test() ->
     with_store([], fun() ->
-        %% idle: asked at 0, never touched
         ok = yuzu_gw_guardian_store:mark_owed(idle, 0),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(idle, 0),
-        %% delivering: asked at 0, stamped by a delivery at 1,000,000
-        ok = yuzu_gw_guardian_store:mark_owed(live, 0),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(live, 0),
-        ok = yuzu_gw_guardian_store:note_delivered(live, 1000000),
-        %% owed for ever: never swept
+        {ok, _} = yuzu_gw_guardian_store:ask(idle, <<"gwg-test-ask">>, 0),
+        {ok, #{state := settled}} = settle(idle, 1),
+        ok = yuzu_gw_guardian_store:mark_owed(later, 0),
+        {ok, _} = yuzu_gw_guardian_store:ask(later, <<"gwg-test-ask">>, 1000000),
+        {ok, #{state := settled}} = settle(later, 1000001),
+        ok = yuzu_gw_guardian_store:mark_owed(asked, 0),
+        {ok, _} = yuzu_gw_guardian_store:ask(asked, <<"gwg-test-ask">>, 0),
         ok = yuzu_gw_guardian_store:mark_owed(owed, 0),
+        ok = yuzu_gw_guardian_store:mark_owed(keeps_none, 0),
+        {ok, _} = yuzu_gw_guardian_store:no_custody(keeps_none),
         ?assertEqual(0, yuzu_gw_guardian_store:sweep_owed(?IDLE_MS - 1)),
         ?assertEqual(1, yuzu_gw_guardian_store:sweep_owed(?IDLE_MS)),
         ?assertEqual(none, yuzu_gw_guardian_store:owed(idle)),
-        ?assertEqual(asked, owed_state_of(live)),
+        ?assertEqual(settled, owed_state_of(later)),
+        ?assertEqual(asked, owed_state_of(asked)),
         ?assertEqual(owed, owed_state_of(owed)),
+        ?assertEqual(no_custody, owed_state_of(keeps_none)),
         ?assertEqual(0, yuzu_gw_guardian_store:sweep_owed(1000000 + ?IDLE_MS - 1)),
         ?assertEqual(1, yuzu_gw_guardian_store:sweep_owed(1000000 + ?IDLE_MS)),
-        ?assertEqual(none, yuzu_gw_guardian_store:owed(live)),
+        ?assertEqual(none, yuzu_gw_guardian_store:owed(later)),
+        ?assertEqual(asked, owed_state_of(asked)),
         ?assertEqual(owed, owed_state_of(owed)),
-        ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(2, yuzu_gw_guardian_store:owed_count()),
         ?assertEqual(0, yuzu_gw_guardian_store:sweep_owed(100 * ?IDLE_MS))
     end).
 
-%% Many processes marking the same asked rows at once: every row goes back to owed with
-%% exactly ONE more round and one more generation, and the count (read from the rows)
-%% is exact (a swap that lost a race would add a round twice).
+%% Many processes marking the same asked rows at once: every row stays asked with its
+%% reservation and exactly the generations the marks add (a swap that lost a race would
+%% count one twice), and the counts (read from the rows) are exact.
 concurrent_remarks_count_each_row_once_test() ->
     with_store([], fun() ->
         Agents = lists:seq(1, 50),
         [begin ok = yuzu_gw_guardian_store:mark_owed(A, 0),
-               {ok, _} = yuzu_gw_guardian_store:set_replayed(A, 1) end || A <- Agents],
-        ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
+               {ok, _} = yuzu_gw_guardian_store:ask(A, <<"gwg-test-ask">>, 1) end || A <- Agents],
+        ?assertEqual(50, yuzu_gw_guardian_store:asked_count()),
         Parent = self(),
         Pids = [spawn_link(fun() ->
                     [ok = yuzu_gw_guardian_store:mark_owed(A, 100) || A <- Agents],
@@ -1019,14 +1181,17 @@ concurrent_remarks_count_each_row_once_test() ->
                 end) || _ <- lists:seq(1, 16)],
         [receive {done, P} -> ok after 30000 -> error(timeout) end || P <- Pids],
         ?assertEqual(50, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(50, yuzu_gw_guardian_store:asked_count()),
         ?assertEqual(50, owed_rows_counted()),
-        %% the first mark of each row returned it (round 1, generation 2), the other 15 raised it to 17
-        ?assertEqual([{1, 17}], lists:usort([{maps:get(rounds, R), maps:get(gen, R)}
-                                              || A <- Agents, R <- [yuzu_gw_guardian_store:owed(A)]]))
+        %% every one of the 16 marks raised the generation, and none touched the round
+        ?assertEqual([{0, 17, asked, 1}], lists:usort([{maps:get(rounds, R), maps:get(gen, R),
+                                                         maps:get(state, R), maps:get(ask_gen, R)}
+                                                        || A <- Agents,
+                                                           R <- [yuzu_gw_guardian_store:owed(A)]]))
     end).
 
-%% Marks, replays, silences and deletes interleaved over shared agents: whatever the
-%% order, the count ends equal to the rows in state `owed' (it is read from them).
+%% Marks, asks, verdicts and deletes interleaved over shared agents: whatever the order, the
+%% counts end equal to the rows (they are read from them).
 concurrent_churn_leaves_the_count_exact_test() ->
     with_store([], fun() ->
         Parent = self(),
@@ -1034,73 +1199,56 @@ concurrent_churn_leaves_the_count_exact_test() ->
                     rand:seed(exsss, {I, I * 7, I * 13}),
                     [begin
                          A = rand:uniform(20),
-                         case rand:uniform(4) of
+                         case rand:uniform(7) of
                              1 -> yuzu_gw_guardian_store:mark_owed(A, rand:uniform(100000));
-                             2 -> yuzu_gw_guardian_store:set_replayed(A, rand:uniform(100000));
-                             3 -> yuzu_gw_guardian_store:unreplay(A, rand:uniform(100000));
-                             4 -> yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(A))
+                             2 -> yuzu_gw_guardian_store:ask(A, <<"gwg-test-ask">>, rand:uniform(100000));
+                             3 -> yuzu_gw_guardian_store:release_ask(A, <<"gwg-test-ask">>, undefined);
+                             4 -> yuzu_gw_guardian_store:done(A, <<"gwg-test-ask">>, rand:uniform(100000),
+                                                              <<"gwg-h">>);
+                             5 -> yuzu_gw_guardian_store:ask_timeout(yuzu_gw_guardian_store:owed(A),
+                                                                     rand:uniform(100000), <<"gwg-h">>);
+                             6 -> yuzu_gw_guardian_store:no_custody(A);
+                             7 -> yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(A))
                          end
                      end || _ <- lists:seq(1, 2000)],
                     Parent ! {done, self()}
                 end) || I <- lists:seq(1, 8)],
         [receive {done, P} -> ok after 30000 -> error(timeout) end || P <- Pids],
-        ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count())
+        ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(length([x || {{owed, _}, asked, _, _, _, _, _, _, _, _, _, _, _, _, _, _} <-
+                                      ets:tab2list(yuzu_gw_guardian_hold)]),
+                     yuzu_gw_guardian_store:asked_count())
     end).
 
 %% With no table every owed call is harmless: nothing can be owed, nothing crashes.
 owed_calls_without_a_table_are_harmless_test() ->
     ok = yuzu_gw_guardian_store:delete_table(),
     ?assertEqual(ok, yuzu_gw_guardian_store:mark_owed(a, 1)),
-    ?assertEqual(gone, yuzu_gw_guardian_store:set_replayed(a, 1)),
+    ?assertEqual(gone, yuzu_gw_guardian_store:ask(a, <<"gwg-test-ask">>, 1)),
     ?assertEqual(false, yuzu_gw_guardian_store:delete_owed(none)),
-    ?assertEqual(gone, yuzu_gw_guardian_store:unreplay(a, 1)),
+    ?assertEqual(gone, yuzu_gw_guardian_store:done(a, <<"gwg-r">>, 1, <<"gwg-h">>)),
+    ?assertEqual(gone, yuzu_gw_guardian_store:release_ask(a, <<"gwg-r">>, 1)),
+    ?assertEqual(gone, yuzu_gw_guardian_store:no_custody(a)),
     ?assertEqual([], yuzu_gw_guardian_store:owed_rows()),
-    ?assertEqual([], yuzu_gw_guardian_store:replayed_rows()),
+    ?assertEqual([], yuzu_gw_guardian_store:asked_rows()),
     ?assertEqual(0, yuzu_gw_guardian_store:last_seq()),
     ?assertEqual(ok, yuzu_gw_guardian_store:note_delivered(a, 1)),
     ?assertEqual(none, yuzu_gw_guardian_store:owed(a)),
-    ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
+    ?assertEqual([0, 0, 0, 0], [yuzu_gw_guardian_store:owed_count(),
+                                yuzu_gw_guardian_store:asked_count(),
+                                yuzu_gw_guardian_store:unanswered_count(),
+                                yuzu_gw_guardian_store:no_custody_count()]),
     ?assertEqual(undefined, yuzu_gw_guardian_store:owed_oldest_ms()),
     ?assertEqual([], yuzu_gw_guardian_store:owed_ready(1, 10)),
     ?assertEqual(0, yuzu_gw_guardian_store:sweep_owed(1)).
 
-%% Silence is not a failed round: an agent that did not answer its replay goes back to
-%% `owed' with its Rounds and NotBeforeMs as they were and the count counting it again; a
-%% row that is already owed, or none, changes nothing.
-unreplay_puts_a_silent_agent_back_without_a_backoff_test() ->
-    with_store([], fun() ->
-        ?assertEqual(gone, yuzu_gw_guardian_store:unreplay(a, 0)),
-        ok = yuzu_gw_guardian_store:mark_owed(a, 0),
-        Before = yuzu_gw_guardian_store:owed(a),
-        ?assertEqual(ok, yuzu_gw_guardian_store:unreplay(a, 5)),
-        ?assertEqual(Before, yuzu_gw_guardian_store:owed(a)),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(a, 100),
-        ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
-        ?assertEqual(ok, yuzu_gw_guardian_store:unreplay(a, 35100)),
-        ?assertMatch(#{state := owed, since_ms := 0, rounds := 0, not_before_ms := 0,
-                       last_round_ms := 100, ask_ms := undefined, gen := 1},
-                     yuzu_gw_guardian_store:owed(a)),
-        ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
-        ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count()),
-        %% a row with rounds keeps them
-        ok = yuzu_gw_guardian_store:mark_owed(b, 0),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(b, 10),
-        ok = yuzu_gw_guardian_store:mark_owed(b, 20),
-        ?assertMatch(#{rounds := 1, not_before_ms := 60020}, yuzu_gw_guardian_store:owed(b)),
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(b, 30000),
-        ok = yuzu_gw_guardian_store:unreplay(b, 70000),
-        ?assertMatch(#{state := owed, rounds := 1, not_before_ms := 60020},
-                     yuzu_gw_guardian_store:owed(b)),
-        ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count())
-    end).
-
-%% The reads the signal tick uses: the owed rows with their agents, the asked rows with
-%% their round stamps, and the latest sequence number.
+%% The reads the signal tick uses: the owed rows with their agents, the asked rows, and the
+%% latest sequence number.
 signal_tick_reads_test() ->
     with_store([], fun() ->
         ?assertEqual([], yuzu_gw_guardian_store:owed_rows()),
         [ok = yuzu_gw_guardian_store:mark_owed(A, 0) || A <- [a, b, c, d]],
-        {ok, _} = yuzu_gw_guardian_store:set_replayed(c, 777),
+        {ok, _} = yuzu_gw_guardian_store:ask(c, <<"gwg-test-ask">>, 777),
         ?assertEqual([a, b, d], lists:sort([A || {A, _} <- yuzu_gw_guardian_store:owed_rows()])),
         %% a row as read is deleted by itself, and only while it is as read
         {a, RowA} = lists:keyfind(a, 1, yuzu_gw_guardian_store:owed_rows()),
@@ -1108,7 +1256,8 @@ signal_tick_reads_test() ->
         ?assertEqual(false, yuzu_gw_guardian_store:delete_owed(RowA)),
         {b, RowB} = lists:keyfind(b, 1, yuzu_gw_guardian_store:owed_rows()),
         ?assertEqual(true, yuzu_gw_guardian_store:delete_owed(RowB)),
-        ?assertEqual([{c, 777}], yuzu_gw_guardian_store:replayed_rows()),
+        ?assertMatch([{c, #{state := asked, last_round_ms := 777}}],
+                     yuzu_gw_guardian_store:asked_rows()),
         Before = yuzu_gw_guardian_store:last_seq(),
         {ok, Seq} = yuzu_gw_guardian_store:admit(a, #{payload => <<1>>}, 0),
         ?assertEqual(Seq, yuzu_gw_guardian_store:last_seq()),

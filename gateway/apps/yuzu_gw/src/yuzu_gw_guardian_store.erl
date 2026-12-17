@@ -83,16 +83,21 @@
 %%% age are read from the rows (`select_count/2'), never kept in a counter that a kill
 %%% between a write and its update could leave short for the life of the node.
 %%%
-%%% This commit's rules (the later rules of plan v3 section 2.2 replace them as their
-%%% commits land): `mark_owed/2' creates a row `owed', raises `Gen' of a row that is
-%%% `owed', and returns a row that was asked or settled to `owed'. Within 20 minutes of
-%%% its last round that is the same episode (Rounds + 1, held back until now plus
-%%% `backoff_ms/1', SinceMs kept); later it is a new one. `set_replayed/2' asks an `owed'
-%%% agent (the row becomes `asked', stamped with the round time), `unreplay/2' puts an
-%%% asked agent that did not answer back to `owed' with its Rounds and NotBeforeMs as they
-%%% were, `note_delivered/2' resets Rounds when a report of the agent is delivered, and
-%%% `sweep_owed/1' deletes an `asked' row whose last round is 30 minutes old. All times
-%%% are the caller's monotonic milliseconds, so a wall clock step cannot move a row.
+%%% The rules (plan v3 2.2): `mark_owed/2,3' and `mark/4' create a row `owed', raise `Gen' of
+%%% a row that is `owed' or `asked' (the reservation of a round that is out is kept), and
+%%% return a `settled' row to `owed'. Within 20 minutes of its last round that is the same
+%%% episode (Rounds + 1, held back until now plus `backoff_ms/1', SinceMs kept); later it is
+%%% a new one. `ask/3' asks an `owed' agent to replay (the row becomes `asked' and carries
+%%% the ask's id and Gen). The agent's answers apply by that id: `done/4' settles the round if
+%%% no report was given up meanwhile and otherwise returns the row to `owed' with a longer
+%%% backoff, `release_ask/3' returns it (`busy', a session not streaming), `ask_timeout/3' is
+%%% the tick's timeout (Unanswered + 1, never a delete) and `no_custody/1' ends all asking for
+%%% an agent that keeps no copy. `stamp_hold/3' and `ack_hold/2' keep the current hold id and
+%%% whether the agent answered it. `note_delivered/2' resets Rounds when a report of the agent
+%%% is delivered, and `sweep_owed/1' deletes a `settled' row whose last round is 30 minutes
+%%% old. The gauges' counts (`owed_count/0' is owed + asked, `asked_count/0' is the
+%%% reservation) are read from the rows. All times are the caller's monotonic milliseconds,
+%%% so a wall clock step cannot move a row.
 %%%
 %%% Bounds are optional application environment keys with in-code defaults,
 %%% read once, when the table is created, through yuzu_gw_env:env_int/4 (an
@@ -120,8 +125,10 @@
 -module(yuzu_gw_guardian_store).
 
 -export([ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
-         mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, set_replayed/2, unreplay/2, delete_owed/1, note_delivered/2, owed/1,
-         owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, replayed_rows/0,
+         mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
+         ask_timeout/3, no_custody/1, delete_owed/1, note_delivered/2, owed/1,
+         owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, asked_rows/0, asked_count/0,
+         unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1,
          scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
@@ -165,7 +172,11 @@
 -define(BACKOFF_BASE_MS, 30000).
 -define(BACKOFF_MAX_MS, 1800000).
 %% An `asked' row whose last round is this old is deleted by sweep_owed/1.
--define(ASKED_IDLE_MS, 1800000).                  %% 30 minutes
+-define(SETTLED_IDLE_MS, 1800000).                %% 30 minutes
+%% The next ask after a timeout is never more than this far off (row 8).
+-define(TIMEOUT_BACKOFF_MAX_MS, 300000).
+%% Rounds without an answer after which an agent is shown in the unanswered gauge.
+-define(UNANSWERED_FLAG, 3).
 %% The fields of an owed row after its key, in tuple order (the map the reads return).
 -define(OWED_FIELDS, [state, session, peer, gen, since_ms, rounds, not_before_ms, hold_id,
                       hold_ms, hold_acked, ask_id, ask_ms, ask_gen, unanswered, last_round_ms]).
@@ -500,8 +511,12 @@ marked(#{agent := AgentId, session := RowSession} = Row, Origin, NowMs, HoldId) 
 %% `owed' carries the hold its writer sends now.
 marked(#{state := owed, gen := Gen} = Row, _NowMs, _HoldId) ->
     {Row#{gen := Gen + 1}, raised};
-marked(#{state := State, gen := Gen, since_ms := Since, rounds := Rounds,
-         last_round_ms := Last} = Row, NowMs, HoldId) when State =:= asked; State =:= settled ->
+marked(#{state := asked, gen := Gen} = Row, _NowMs, _HoldId) ->
+    %% A round is out and holds its reservation: the mark only says the agent has one more
+    %% report the gateway gave up on (done, answered with this Gen, would not cover it).
+    {Row#{gen := Gen + 1}, raised};
+marked(#{state := settled, gen := Gen, since_ms := Since, rounds := Rounds,
+         last_round_ms := Last} = Row, NowMs, HoldId) ->
     Back = Row#{state := owed, gen := Gen + 1, ask_id := undefined, ask_ms := undefined,
                 ask_gen := undefined, hold_id := HoldId, hold_ms := hold_stamp(HoldId, NowMs),
                 hold_acked := false},
@@ -522,35 +537,99 @@ backoff_ms(Rounds) when is_integer(Rounds), Rounds >= 0 ->
     %% The shift is bounded: 2^6 * 30 s is already past the cap.
     min(?BACKOFF_MAX_MS, ?BACKOFF_BASE_MS bsl min(Rounds, 6)).
 
-%% @doc The agent was asked to replay as of NowMs: an `owed' row becomes `asked', and the
-%% time is the round's (the start of the 20 minute episode). `gone' when there is no row,
-%% `skip' for a row that is not `owed' (nothing changes: someone else moved it first).
-%% The row as it stands after the swap comes back, so a caller that must undo its decision
-%% deletes exactly that row (delete_owed/1) and not whatever is there by then.
--spec set_replayed(term(), integer()) -> {ok, owed_row()} | skip | gone.
-set_replayed(AgentId, NowMs) when is_integer(NowMs) ->
+%% @doc The agent is asked to replay, with id AskId, as of NowMs: an `owed' row becomes
+%% `asked' (it now holds a reservation), takes the id, AskMs NowMs and AskGen = Gen, and its
+%% hold is no longer acknowledged (an agent that sent its copy again may unfreeze). The time
+%% is also the round's (LastRoundMs, the start of the 20 minute episode). `gone' when there
+%% is no row, `skip' for a row that is not `owed' (someone else moved it first). The row as it
+%% stands after the swap comes back, so a caller that must undo its decision deletes exactly
+%% that row (delete_owed/1) and not whatever is there by then.
+-spec ask(term(), binary(), integer()) -> {ok, owed_row()} | skip | gone.
+ask(AgentId, AskId, NowMs) when is_binary(AskId), is_integer(NowMs) ->
     update(AgentId, fun(#{state := owed, gen := Gen} = Row) ->
-                            {write, Row#{state := asked, ask_ms := NowMs, ask_gen := Gen,
-                                         last_round_ms := NowMs, hold_acked := false}};
+                            {write, Row#{state := asked, ask_id := AskId, ask_ms := NowMs,
+                                         ask_gen := Gen, last_round_ms := NowMs,
+                                         hold_acked := false}};
                        (_Row) ->
                             keep
                     end).
 
-%% @doc The agent did not answer the replay it was sent: `asked' goes back to `owed',
-%% with its Rounds and NotBeforeMs as they were (silence is not a failed round, and the
-%% backoff is for an agent whose reports went out and were given up again). `gone' when
-%% there is no row, `ok' for a row that is not `asked' (nothing changes).
--spec unreplay(term(), integer()) -> ok | gone.
-unreplay(AgentId, NowMs) when is_integer(NowMs) ->
-    case update(AgentId, fun(#{state := asked} = Row) ->
-                                 {write, Row#{state := owed, ask_id := undefined,
-                                              ask_ms := undefined, ask_gen := undefined}};
-                            (_Row) ->
-                                 keep
-                         end) of
-        gone -> gone;
-        _    -> ok
-    end.
+%% @doc The agent answered the replay with id AskId: `done' (plan v3 row 5). An `asked' row
+%% with that id, whose Gen is still the one the round was asked at, is `settled' (Unanswered
+%% 0): the round covered everything. A row given up again since (Gen is higher) goes back to
+%% `owed' with Rounds + 1 and the backoff, and the hold with id HoldId, which the caller
+%% sends now, is on it. `skip' for any other row or id (a late answer to an earlier round,
+%% a row that was never asked), `gone' with no row.
+-spec done(term(), binary(), integer(), binary()) -> {ok, owed_row()} | skip | gone.
+done(AgentId, AskId, NowMs, HoldId) when is_binary(AskId), is_integer(NowMs), is_binary(HoldId) ->
+    update(AgentId, fun(#{state := asked, ask_id := Id, gen := Gen, ask_gen := Gen} = Row)
+                          when Id =:= AskId ->
+                            {write, Row#{state := settled, unanswered := 0, ask_id := undefined,
+                                         ask_ms := undefined, ask_gen := undefined}};
+                       (#{state := asked, ask_id := Id, rounds := Rounds} = Row)
+                          when Id =:= AskId ->
+                            Next = Rounds + 1,
+                            {write, Row#{state := owed, rounds := Next,
+                                         not_before_ms := NowMs + backoff_ms(Next),
+                                         unanswered := 0, ask_id := undefined, ask_ms := undefined,
+                                         ask_gen := undefined, hold_id := HoldId,
+                                         hold_ms := NowMs, hold_acked := false}};
+                       (_Row) ->
+                            keep
+                    end).
+
+%% @doc The round with id AskId ends without a verdict on the agent: an `asked' row with that
+%% id goes back to `owed', not to be asked before NotBeforeMs (`busy', plan v3 row 6: now +
+%% 30 s; a session that was not streaming, row 9: now + 5 s; `undefined' leaves the stamp as
+%% it was). Rounds, Unanswered and the hold are untouched. `skip' for any other row or id.
+-spec release_ask(term(), binary(), undefined | integer()) -> {ok, owed_row()} | skip | gone.
+release_ask(AgentId, AskId, NotBeforeMs) when is_binary(AskId) ->
+    update(AgentId, fun(#{state := asked, ask_id := Id, not_before_ms := Was} = Row)
+                          when Id =:= AskId ->
+                            {write, Row#{state := owed, ask_id := undefined, ask_ms := undefined,
+                                         ask_gen := undefined,
+                                         not_before_ms := case NotBeforeMs of
+                                                              undefined -> Was;
+                                                              _         -> NotBeforeMs
+                                                          end}};
+                       (_Row) ->
+                            keep
+                    end).
+
+%% @doc The replay the row was read with got no answer in time (plan v3 row 8, the tick):
+%% that exact `asked' row goes back to `owed' with Unanswered + 1, not to be asked before
+%% now + min(5 minutes, 30 s * 2^Unanswered) (Unanswered as it was), and the hold with id
+%% HoldId, which the caller sends now. Never deleted. `stale' when the row changed or went
+%% since the read.
+-spec ask_timeout(owed_row() | none, integer(), binary()) -> {ok, owed_row()} | stale.
+ask_timeout(#{state := asked, unanswered := U} = Row, NowMs, HoldId)
+  when is_integer(NowMs), is_binary(HoldId) ->
+    New = Row#{state := owed, unanswered := U + 1,
+               not_before_ms := NowMs + min(?TIMEOUT_BACKOFF_MAX_MS,
+                                            ?BACKOFF_BASE_MS bsl min(U, 6)),
+               ask_id := undefined, ask_ms := undefined, ask_gen := undefined,
+               hold_id := HoldId, hold_ms := NowMs, hold_acked := false},
+    try cas_owed(map_row(Row), map_row(New)) of
+        true  -> {ok, New};
+        false -> stale
+    catch
+        error:badarg -> stale
+    end;
+ask_timeout(_NotAnAskedRow, _NowMs, _HoldId) ->
+    stale.
+
+%% @doc The agent answered a signal with a failure (plan v3 row 7): it keeps no copy of its
+%% reports, so there is nothing to ask. The row, in any state, becomes `no_custody' (nothing
+%% asks or holds it again; it ends with the session) and its reservation is gone. `skip' for a
+%% row that already is, `gone' with no row.
+-spec no_custody(term()) -> {ok, owed_row()} | skip | gone.
+no_custody(AgentId) ->
+    update(AgentId, fun(#{state := no_custody}) ->
+                            keep;
+                       (Row) ->
+                            {write, Row#{state := no_custody, ask_id := undefined,
+                                         ask_ms := undefined, ask_gen := undefined}}
+                    end).
 
 %% @doc The hold with id HoldId is being sent for the row as it was read (state `owed'): the
 %% row takes HoldId and HoldMs NowMs, by a swap of exactly that row. `stale' when the row
@@ -638,19 +717,42 @@ owed(AgentId) ->
         error:badarg -> none
     end.
 
-%% @doc The number of agents with an owed row in state `owed' (not yet asked to replay),
-%% counted from the rows.
+%% @doc The number of agents the gateway owes a replay: rows in state `owed' (not asked yet,
+%% or waiting to be asked again) and `asked' (a replay is out), counted from the rows.
 -spec owed_count() -> non_neg_integer().
 owed_count() ->
-    try ets:select_count(?TABLE, [{pat(#{state => owed}), [], [true]}])
+    count(#{state => owed}) + count(#{state => asked}).
+
+%% @doc The agents holding a reservation: the rows in state `asked'.
+-spec asked_count() -> non_neg_integer().
+asked_count() ->
+    count(#{state => asked}).
+
+%% @doc The agents that have gone three rounds with no answer (`owed' or `asked').
+-spec unanswered_count() -> non_neg_integer().
+unanswered_count() ->
+    try ets:select_count(?TABLE, [{pat(#{state => S, unanswered => '$1'}),
+                                   [{'>=', '$1', ?UNANSWERED_FLAG}], [true]}
+                                  || S <- [owed, asked]])
     catch error:badarg -> 0
     end.
 
-%% @doc The oldest SinceMs among the rows in state `owed', or `undefined' when there is
-%% none. Reads only the owed rows (a range of the ordered table), O(owed agents).
+%% @doc The agents that answered a signal with a failure: they keep no copy.
+-spec no_custody_count() -> non_neg_integer().
+no_custody_count() ->
+    count(#{state => no_custody}).
+
+count(Fields) ->
+    try ets:select_count(?TABLE, [{pat(Fields), [], [true]}])
+    catch error:badarg -> 0
+    end.
+
+%% @doc The oldest SinceMs among the rows in state `owed' or `asked', or `undefined' when
+%% there is none. Reads only those rows, O(owed agents).
 -spec owed_oldest_ms() -> undefined | integer().
 owed_oldest_ms() ->
-    try ets:select(?TABLE, [{pat(#{state => owed, since_ms => '$1'}), [], ['$1']}]) of
+    try ets:select(?TABLE, [{pat(#{state => S, since_ms => '$1'}), [], ['$1']}
+                            || S <- [owed, asked]]) of
         []     -> undefined;
         Sinces -> lists:min(Sinces)
     catch
@@ -678,15 +780,13 @@ owed_rows() ->
     catch error:badarg -> []
     end.
 
-%% @doc The agents in state `asked', each with the monotonic ms of its last round (the
-%% row's own stamp). For an upstream process that restarted and lost what it knew of the
-%% replays it had sent.
--spec replayed_rows() -> [{term(), integer()}].
-replayed_rows() ->
-    try ets:select(?TABLE, [{pat_agent('$1', #{state => asked, last_round_ms => '$2'}),
-                             [{is_integer, '$2'}], [{{'$1', '$2'}}]}])
-    catch
-        error:badarg -> []
+%% @doc Every row in state `asked' with its agent, as owed/1 reads it (for the tick's
+%% timeout pass, which may have to end exactly that row: ask_timeout/3 takes it back).
+-spec asked_rows() -> [{term(), owed_row()}].
+asked_rows() ->
+    try [{A, row_map(T)} || {A, T} <- ets:select(?TABLE, [{pat_agent('$1', #{state => asked}), [],
+                                                           [{{'$1', '$_'}}]}])]
+    catch error:badarg -> []
     end.
 
 %% @doc The sequence number the latest admitted entry got (0 when none, or without a
@@ -698,14 +798,15 @@ last_seq() ->
         A         -> atomics:get(A, ?I_SEQ)
     end.
 
-%% @doc Delete the `asked' rows whose last round is 30 minutes old as of NowMs and return
-%% how many went. A row `owed' is never swept: it still has reports to send. The reading
+%% @doc Delete the `settled' rows whose last round is 30 minutes old as of NowMs and return
+%% how many went (plan v3 row 10). Only a `settled' row is swept: it is backoff memory and
+%% nothing more. A row `owed', `asked' or `no_custody' is never swept. The reading
 %% is the caller's monotonic clock and every stamp was written from the same clock in this
 %% VM, so nothing here can be moved by a wall clock step.
 -spec sweep_owed(integer()) -> non_neg_integer().
 sweep_owed(NowMs) when is_integer(NowMs) ->
-    try ets:select_delete(?TABLE, [{pat_agent('_', #{state => asked, last_round_ms => '$1'}),
-                                    [{'=<', '$1', NowMs - ?ASKED_IDLE_MS}], [true]}])
+    try ets:select_delete(?TABLE, [{pat_agent('_', #{state => settled, last_round_ms => '$1'}),
+                                    [{'=<', '$1', NowMs - ?SETTLED_IDLE_MS}], [true]}])
     catch
         error:badarg -> 0
     end.
