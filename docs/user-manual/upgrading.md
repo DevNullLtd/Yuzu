@@ -3354,7 +3354,7 @@ missing or stale row; that table is data only and changes no MCP behaviour.
 cookie and calls one of the 48 routes: it may now see `401` where it saw `403`. Measured from
 v0.14.1, six existing routes that needed no fresh proof now need one inside the window: the two
 Settings MFA routes (gated by this change) and the four existing routes listed under "What is newly gated"
-above (gated earlier in this release cycle). The twelve routes that are new in this release need one too.
+above (gated earlier in this release cycle). The seventeen routes that are new in this release need one too.
 `--mfa-step-up-window-secs 0` (or less) disables
 the stale-proof requirement on the 46 ordinary routes (not on the two Settings MFA routes, which use a window of at most 300 s) and still logs a startup `WARN`. While it is in
 force no stale proof is refused (so none is recorded), and the SAML refusal and the
