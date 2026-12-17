@@ -1562,11 +1562,11 @@ invariants(guardian_burst, R) ->
      inv(outage_held_frames, maps:get(server_refused, G) > 0 andalso maps:get(peak_held, G) > 0,
          "the server refused at least one forward and the gateway held frames meanwhile"),
      inv(accounting_at_every_sample, maps:get(max_sample_skew, G) =< maps:get(sample_slack, G),
-         "at every sample, accepted = delivered + returned (ttl, attempts, crashed) + lost "
-         "(rejected, poison) + held, within the number of agents that can be between a table insert and its count"),
+         "at every sample, accepted = delivered + returned (ttl, attempts, poison, crashed) + lost "
+         "(rejected) + held, within the number of agents that can be between a table insert and its count"),
      inv(accounting_exact_at_rest, maps:get(final_skew, G) =:= 0,
-         "after the run, accepted = delivered + returned (ttl, attempts, crashed) + lost "
-         "(rejected, poison) + held exactly"),
+         "after the run, accepted = delivered + returned (ttl, attempts, poison, crashed) + lost "
+         "(rejected) + held exactly"),
      inv(nothing_given_up, maps:get(given_up_total, G) =:= 0,
          "no Guardian frame was given up, returned or lost, for any reason (the burst is inside every bound)"),
      inv(hold_drained, maps:get(drained, G) andalso maps:get(held, G) =:= 0,

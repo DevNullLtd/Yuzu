@@ -368,8 +368,8 @@ handle_event([yuzu, gw, upstream, notify_coalesced], #{count := N}, _Meta, _Conf
 
 %% Guardian side-channel forwarding (the hold, yuzu_gw_upstream). `forward_accepted`
 %% counts a forward admitted to the hold table; every admitted forward ends as
-%% `forward_delivered`, `forward_returned` (reason ttl, attempts, crashed: the agent
-%% will send it again) or `forward_lost` (reason rejected, poison: gone) or is still
+%% `forward_delivered`, `forward_returned` (reason ttl, attempts, poison, crashed: the agent
+%% will send it again) or `forward_lost` (reason rejected: gone) or is still
 %% held, so accepted = delivered + returned + lost (those reasons) + held. A refusal at
 %% admission is counted too, but was never accepted: queue_full, bytes_full and
 %% agent_full as `forward_returned`, too_large and unavailable as `forward_lost`. Which
@@ -1104,8 +1104,8 @@ metric_specs() ->
             {name, yuzu_gw_guardian_forward_accepted_total},
             {labels, []},
             {help, "Guardian drift-event forwards admitted to the gateway's hold. "
-                   "Each ends as delivered, returned (ttl, attempts, crashed), lost "
-                   "(rejected, poison) or is still held: accepted = delivered + held + "
+                   "Each ends as delivered, returned (ttl, attempts, poison, crashed), lost "
+                   "(rejected) or is still held: accepted = delivered + held + "
                    "returned + lost over those reasons. A refusal at admission is "
                    "counted too, but was never accepted"}]},
         {counter, [
@@ -1126,7 +1126,10 @@ metric_specs() ->
                    "an answered error, a timeout or an unacknowledged answer, counted "
                    "while some upstream call was succeeding and either another agent's "
                    "forward was delivered after the entry's first failed try or no other "
-                   "agent has a failing head) and crashed (the send's worker died, or "
+                   "agent has a failing head), poison (the same eight counted failures "
+                   "while other agents' forwards were delivered after the entry's first "
+                   "failed try: the gateway's inference that the report itself is the "
+                   "problem, never a loss by itself) and crashed (the send's worker died, or "
                    "this process restarted with the send in flight, twice over), which "
                    "ended an accepted forward; and queue_full, bytes_full and agent_full "
                    "(one agent's entries or its share of the bytes), refusals at "
@@ -1136,11 +1139,9 @@ metric_specs() ->
             {name, yuzu_gw_guardian_forward_lost_total},
             {labels, [reason]},
             {help, "Guardian forwards the gateway gave up on for good, by reason: "
-                   "rejected (the server says the request is wrong), poison (other "
-                   "agents' deliveries show the report itself is the problem) and "
-                   "unavailable and too_large (a report over 128 KiB: its payload, or the "
-                   "whole frame past 128 KiB plus 4 KiB), refusals at admission that were "
-                   "never accepted. Any increase means a Guardian event did not reach the "
+                   "rejected (the server says the request is wrong), and unavailable and "
+                   "too_large (a report over 128 KiB: its payload, or the whole frame past "
+                   "128 KiB plus 4 KiB), refusals at admission that were never accepted. Any increase means a Guardian event did not reach the "
                    "server"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_recovered_total},

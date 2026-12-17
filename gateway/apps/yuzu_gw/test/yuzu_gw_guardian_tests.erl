@@ -85,24 +85,27 @@ give_up_table_test() ->
         {queue_full,  D(returned, true,  false)},
         {bytes_full,  D(returned, true,  false)},
         {agent_full,  D(returned, true,  false)},
-        {poison,      D(lost,     false, true)},
+        {poison,      D(returned, true,  true)},
         {rejected,    D(lost,     false, true)},
         {too_large,   D(lost,     false, false)},
         {unavailable, D(lost,     false, false)}],
        [{R, yuzu_gw_guardian:disposition(R)} || R <- yuzu_gw_guardian:reasons()]).
 
-%% A report a replay cannot fix is never owed: too large, refused by the server as a
-%% request fault, or shown by the fleet to be the problem. No table is a defect.
+%% A report a replay cannot fix is never owed: too large, or refused by the server as a request
+%% fault. No table is a defect. FLIPPED (plan v3 row 5): `poison' is not in this list: the fleet
+%% showing the report to be the problem is the gateway's inference, never a reason to end it.
 what_a_replay_cannot_fix_is_never_owed_test() ->
     [?assertMatch(#{owed := false, counter := lost}, yuzu_gw_guardian:disposition(R))
-     || R <- [too_large, rejected, poison, unavailable]].
+     || R <- [too_large, rejected, unavailable]],
+    ?assertMatch(#{owed := true, counter := returned, after_acceptance := true},
+                 yuzu_gw_guardian:disposition(poison)).
 
 %% Whatever marks an agent owed is returned to it, never counted lost: owed means the
 %% agent is asked to send again.
 owed_reasons_are_all_returned_test() ->
     ?assertEqual(lists:sort(yuzu_gw_guardian:owed_reasons()),
                  lists:sort(yuzu_gw_guardian:returned_reasons())),
-    ?assertEqual(lists:sort([ttl, attempts, crashed, queue_full, bytes_full, agent_full]),
+    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, queue_full, bytes_full, agent_full]),
                  lists:sort(yuzu_gw_guardian:owed_reasons())).
 
 %% The two counters' label sets partition the reasons: none in both, none in neither.

@@ -45,9 +45,11 @@
 %% from it, so a new reason is one row here and nothing else decides.
 %%
 %% `too_large' and `unavailable' never mark owed: a replay cannot make a report
-%% smaller or create a table. `rejected' (the server says the request is wrong) and
-%% `poison' (the fleet shows the report itself is the problem) are lost: sending the
-%% same bytes again cannot work.
+%% smaller or create a table. `rejected' (the server says the request is wrong) is lost:
+%% sending the same bytes again cannot work. `poison' (the fleet shows the report itself is
+%% the problem) is only the gateway's inference, so it is returned and owed like `attempts':
+%% the gateway never ends a report on its own judgment (plan v3 6, the owner's ruling), and
+%% the label is kept for diagnosis. Only a server refusal or a provable fault is lost.
 -type reason() :: ttl | attempts | crashed | queue_full | bytes_full | agent_full |
                   poison | rejected | too_large | unavailable.
 -type counter() :: returned | lost.
@@ -61,7 +63,7 @@
     {queue_full,  returned, true,  false},
     {bytes_full,  returned, true,  false},
     {agent_full,  returned, true,  false},
-    {poison,      lost,     false, true},
+    {poison,      returned, true,  true},
     {rejected,    lost,     false, true},
     {too_large,   lost,     false, false},
     {unavailable, lost,     false, false}

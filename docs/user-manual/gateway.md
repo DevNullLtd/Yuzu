@@ -2647,15 +2647,16 @@ read "What can still be lost" below before you rely on it.
 - **Returned and lost.** Each reason the gateway gives up on an event is on exactly one of two
   counters, `yuzu_gw_guardian_forward_returned_total{reason}` and
   `yuzu_gw_guardian_forward_lost_total{reason}`. **Returned** means the gateway has handed the
-  report back to its agent: `ttl`, `attempts` and `crashed` end an event the gateway had accepted,
+  report back to its agent: `ttl`, `attempts`, `poison` and `crashed` end an event the gateway had accepted,
   and `queue_full`, `bytes_full` and `agent_full` refuse one at arrival. An agent build that keeps its
   own copy of its recent Guardian reports can send a returned report again; an agent build that does
   not (no released build does yet) cannot, and for such an agent a returned report is as gone as a
   lost one, so read `returned` as a loss until your agents keep that copy. **Lost** means sending the
-  same report again cannot work: `rejected` (the server says the request is wrong), `poison` (after
-  the eighth counted try, see "Limits on retrying": every counted try after the first had another
-  agent's delivery after it, so the fleet shows the report itself is the problem),
+  same report again cannot work: `rejected` (the server says the request is wrong),
   `too_large` (over the 128 KiB cap) and `unavailable` (the hold table does not exist: a defect).
+  `poison` (after the eighth counted try, see "Limits on retrying") is returned, not lost: it is the
+  gateway's own inference that the report is the problem, and the gateway does not end a report on
+  its own inference, so the agent is owed and its copy comes back by replay.
   The two counters share no reason, and `lost` is the one that always means a report is gone.
 - **Owed agents.** When the gateway gives up on a report with a `returned` reason it records that
   the agent is owed a replay: one small row per agent, in the supervisor's table beside the held
@@ -2700,9 +2701,13 @@ read "What can still be lost" below before you rely on it.
     `yuzu_gw_guardian_signal_replies_dropped_total` and changes nothing. An agent build that does not
     answer signals is sent the hold every 60 s for as long as its row lasts (at most 500 holds a tick).
   - `replay` goes to an owed agent only while the gateway is able to take what comes back: the
-    upstream client is running, the circuit breaker is closed (not half open), a call to the server
-    succeeded in the last 30 s, and no agent has a report failing at the head of its queue. It is
-    also paced: at most 200 new agents a tick, oldest first, and an agent whose backoff (above) has
+    upstream client is running, the circuit breaker is closed (or half open with a Guardian report
+    delivered in the last 30 s), a call to the server succeeded in the last 30 s (an answered
+    heartbeat flush counts), and no failure is shared by the node. One agent's failing report does
+    not shut the gate: a failing head shuts it only when no other agent's report was delivered after
+    that head's first failure and more than one agent has a failing head. When that is the only
+    thing shut, one replay goes as a probe, and no other within 30 s of it; its delivery shows the
+    failures are the agents' own and opens the gate. It is also paced: at most 200 new agents a tick, oldest first, and an agent whose backoff (above) has
     not passed is held, not replayed. The replay carries a new command id, which the row names. A
     full tail (384 reports, 768 KiB) is reserved for every agent whose replay is out, and the
     reservation is the count of those rows, so it survives a restart of the upstream process and
@@ -2779,8 +2784,9 @@ read "What can still be lost" below before you rely on it.
   `INTERNAL`), the event ends instead of holding its agent's queue until the TTL, in a minute or two at the
   default timeout, and which counter it lands on depends on the evidence. If every counted try after
   the first had another agent's Guardian forward delivered after this event's first failed try, the
-  report itself is the problem and it ends as `lost{reason="poison"}`: the agent is not marked owed.
-  If any counted try after the first had no such delivery (it was counted only because no other agent
+  report itself looks like the problem and it ends as `returned{reason="poison"}`: the agent is
+  owed, like `attempts`, and the label is only for diagnosis (the gateway never ends a report on its
+  own inference). If any counted try after the first had no such delivery (it was counted only because no other agent
   had a failing event, as on a quiet gateway with heartbeats alone), nothing proves the report is bad
   and it ends as `returned{reason="attempts"}`: the agent is owed. The first counted try is not
   classified (the anchor is its own first failure, so nothing can be after it yet). A try
@@ -2919,8 +2925,8 @@ written by the VM, and whether it contains the held frames has not been checked.
   re-sends it after the gateway node dies; that is not covered by the hold.
 
 The counters balance on a node whose gateway process has not restarted: `accepted` = `delivered`
-+ `held` + the events returned with reason `ttl`, `attempts` or `crashed` + the events lost with
-reason `rejected` or `poison` (the reasons that end an event after it was accepted, on whichever
++ `held` + the events returned with reason `ttl`, `attempts`, `poison` or `crashed` + the events lost with
+reason `rejected` (the reasons that end an event after it was accepted, on whichever
 counter each is). The reasons `queue_full`, `bytes_full`, `agent_full` (returned), `too_large` and
 `unavailable` (lost) are refusals at admission: counted, never accepted, so leave them out of that
 sum. The `held` gauges are sampled once a second.
@@ -6429,8 +6435,8 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_accepted_total` | counter | Guardian forwards admitted to the hold store. A refusal at admission is never counted here. Created at 0 |
 | `yuzu_gw_guardian_forward_delivered_total` | counter | Held forwards the server answered as delivered (`acknowledged=true`; not proof that it stored the event), and removed from the store. Created at 0 |
 | `yuzu_gw_guardian_forward_retried_total` | counter | Sends that failed and were held again, by `reason` (`transport`, `timeout`, `status`, `unacknowledged`, `stream_limit`, `crashed`; all created at 0) |
-| `yuzu_gw_guardian_forward_returned_total` | counter | Guardian forwards the gateway gave up on and handed back to the agent, by `reason` (`ttl`, `attempts`, `crashed`, `queue_full`, `bytes_full`, `agent_full`; all created at 0). The first three end a forward the gateway had accepted, the last three refuse one at arrival (never accepted). Only an agent that keeps its own copy sends the report again. See "Guardian forward hold" |
-| `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on for good, by `reason` (`rejected`, `poison`, `too_large` (a report over 128 KiB), `unavailable`; all created at 0). `rejected` and `poison` end a forward the gateway had accepted; `too_large` and `unavailable` are refusals at admission (never accepted). Any increase means a Guardian event did not reach the server and sending it again cannot work. See "Guardian forward hold" |
+| `yuzu_gw_guardian_forward_returned_total` | counter | Guardian forwards the gateway gave up on and handed back to the agent, by `reason` (`ttl`, `attempts`, `poison`, `crashed`, `queue_full`, `bytes_full`, `agent_full`; all created at 0). The first four end a forward the gateway had accepted, the last three refuse one at arrival (never accepted). Only an agent that keeps its own copy sends the report again. See "Guardian forward hold" |
+| `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on for good, by `reason` (`rejected`, `too_large` (a report over 128 KiB), `unavailable`; all created at 0). `rejected` ends a forward the gateway had accepted; `too_large` and `unavailable` are refusals at admission (never accepted). Any increase means a Guardian event did not reach the server and sending it again cannot work. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards indexed again after the upstream process restarted, in flight or not. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Retired, superseded by `yuzu_gw_guardian_forward_returned_total` and `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: wait for 0 before a planned restart |

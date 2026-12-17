@@ -35,12 +35,14 @@ guardian_signal_test_() ->
        {timeout, 120, fun ch19_b_the_hold_goes_on_until_the_agent_answers/0}},
       {"a hold carries a new id each time, the row names the current one, and a stale or foreign acknowledgement changes nothing",
        fun the_row_names_the_current_hold/0},
-      {"hold: none for a give-up that is not owed (too_large, rejected, poison, unavailable)",
+      {"FLIPPED (plan v3 row 5): hold: none for a give-up that is not owed (too_large, rejected, unavailable); poison is returned and owed, so it is held like ttl",
        fun no_hold_for_a_definite_fault/0},
       {"hold: none once the agent is sent its replay, and a hold goes to the agent that is still waiting",
        fun hold_goes_to_the_agents_that_wait/0},
       {"replay: only when the gate is open, and the row becomes asked",
        fun replay_only_when_the_gate_opens/0},
+      {"plan v3 3.1 condition 5: a gate that is shut only by a shared failure lets one probe replay through, at most one in 30 s, to the agent owed longest",
+       fun a_probe_gate_lets_one_replay_through_per_30_s/0},
       {"replay: waits for NotBeforeMs (a round that ended unclean is held back by its backoff)",
        fun replay_honours_not_before/0},
       {"replay: paced, at most 200 new agents a tick, oldest first",
@@ -254,13 +256,17 @@ no_hold_for_a_definite_fault() ->
     Agents = [agent(I) || I <- lists:seq(1, 5)],
     [session(A) || A <- Agents],
     [ok = yuzu_gw_guardian:give_up(A, R)
-     || {A, R} <- lists:zip(lists:sublist(Agents, 4), [too_large, rejected, poison, unavailable])],
+     || {A, R} <- lists:zip(lists:sublist(Agents, 3), [too_large, rejected, unavailable])],
     ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
     ?assertEqual([], signals()),
-    %% the fifth is a returned give-up: the one agent that is held, by the call that made its
-    %% row; the tick a second later has nothing to add
+    %% the fourth is `poison': the gateway's own inference, so returned and owed (plan v3 row 5,
+    %% the owner's ruling), held by the call that made its row, like the fifth, a ttl; the
+    %% tick a second later has nothing to add
+    ok = yuzu_gw_guardian:give_up(lists:nth(4, Agents), poison),
+    ?assertEqual([{lists:nth(4, Agents), hold, false}], signals()),
     ok = yuzu_gw_guardian:give_up(lists:last(Agents), ttl),
     ?assertEqual([{lists:last(Agents), hold, false}], signals()),
+    ?assertEqual(2, yuzu_gw_guardian_store:owed_count()),
     _ = tick(erlang:monotonic_time(millisecond) + ?SEC, closed, yuzu_gw_guardian_signal:new()),
     ?assertEqual([], signals()).
 
@@ -295,6 +301,36 @@ replay_only_when_the_gate_opens() ->
     %% it is not sent again while it waits
     _ = tick(3 * ?SEC, ?OPEN, S2),
     ?assertEqual([], signals()).
+
+%% Plan v3 3.1 condition 5. The upstream process reads a shared failure (two failing heads, no
+%% report delivered after them) as a gate that admits a probe: one replay, to the agent owed
+%% longest, and the next not before 30 s after it. The probe's pace is the tick state's.
+a_probe_gate_lets_one_replay_through_per_30_s() ->
+    [session(agent(I)) || I <- lists:seq(1, 5)],
+    [ok = yuzu_gw_guardian_store:mark_owed(agent(I), I) || I <- lists:seq(1, 5)],
+    Probe = (open())#{probe => true},
+    Replays = fun() -> [A || {A, replay, _} <- signals()] end,
+    S1 = tick(?SEC, Probe, yuzu_gw_guardian_signal:new()),
+    ?assertEqual([agent(1)], Replays()),
+    %% not again inside the 30 s, however often the tick runs
+    S2 = lists:foldl(fun(T, S) -> tick(T * ?SEC, Probe, S) end, S1, lists:seq(2, 30)),
+    ?assertEqual([], Replays()),
+    S3 = tick(31 * ?SEC, Probe, S2),
+    ?assertEqual([agent(2)], Replays()),
+    %% a closed gate sends no probe and starts no clock
+    S4 = tick(62 * ?SEC, closed, S3),
+    ?assertEqual([], Replays()),
+    %% an open gate is not paced by the probe: every agent ready goes
+    _ = tick(63 * ?SEC, ?OPEN, S4),
+    ?assertEqual([agent(3), agent(4), agent(5)], lists:sort(Replays())),
+    %% a probe that could not be sent (no room) does not start the clock
+    [session(agent(I)) || I <- lists:seq(6, 7)],
+    [ok = yuzu_gw_guardian_store:mark_owed(agent(I), I) || I <- lists:seq(6, 7)],
+    NoRoom = Probe#{max => 100},
+    S5 = tick(64 * ?SEC, NoRoom, yuzu_gw_guardian_signal:new()),
+    ?assertEqual([], Replays()),
+    _ = tick(65 * ?SEC, Probe, S5),
+    ?assertEqual([agent(6)], Replays()).
 
 replay_honours_not_before() ->
     _ = session(agent(1)),
@@ -1028,9 +1064,11 @@ receive_n_details(N) ->
 %% delivered, the agent answers it, and the sending stops.
 ch19_b_the_hold_goes_on_until_the_agent_answers() ->
     Spy = session(agent(1), 5),
-    T0 = erlang:monotonic_time(millisecond),
     ok = yuzu_gw_guardian:give_up(agent(1), ttl, 1, #{session => <<"s-sig-agent-1">>,
                                                        peer => <<"p">>, from => upstream}),
+    %% the clock starts at the stamp of the marker's own hold: a millisecond between the mark
+    %% and a reading taken before it would shift every later time (61 s, not 60 s)
+    #{hold_ms := T0} = owed(agent(1)),
     %% the tick runs every second for eight minutes of virtual time, the model agent answering
     %% the first hold that reaches it
     {_, Times, Answered} =

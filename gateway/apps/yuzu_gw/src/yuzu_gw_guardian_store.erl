@@ -129,7 +129,7 @@
          ask_timeout/3, no_custody/1, delete_owed/1, note_delivered/2, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
-         last_seq/0, sweep_owed/1, backoff_ms/1,
+         last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
          scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0, owed_state/0, owed_row/0, owed_tuple/0, origin/0]).
@@ -163,6 +163,12 @@
 -define(I_COUNT, 1).
 -define(I_BYTES, 2).
 -define(I_SEQ, 3).
+%% The monotonic ms of the last upstream call that succeeded and is not the upstream process's
+%% own (a heartbeat flush: the buffer cannot reach that process's state), or ?NEVER.
+-define(I_HEALTH, 4).
+%% "Never": the atomic starts at 0, and a monotonic reading is usually negative, so 0 would
+%% read as a recent success for ever. The slot is set to this at creation.
+-define(NEVER, -(1 bsl 62)).
 
 %% Owed rows (plan v2 3.2 and 3.5; see the module doc).
 %% A re-mark within this long of the last replay is the same episode: the replay did
@@ -242,7 +248,8 @@ ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options)
         undefined ->
             ?TABLE = ets:new(?TABLE, [named_table, public, ordered_set, {read_concurrency, true},
                                       {write_concurrency, true}]),
-            Atomics = atomics:new(3, [{signed, true}]),
+            Atomics = atomics:new(4, [{signed, true}]),
+            ok = atomics:put(Atomics, ?I_HEALTH, ?NEVER),
             Max = yuzu_gw_env:env_int(guardian_hold_max, ?DEFAULT_MAX, 1000, 1000000),
             Default = default_max_bytes_logged(MemoryFun, MinBytes),
             %% env_int/4 returns Default for an unset or invalid key, so only a valid
@@ -796,6 +803,31 @@ last_seq() ->
     case meta_atomics() of
         undefined -> 0;
         A         -> atomics:get(A, ?I_SEQ)
+    end.
+
+%% @doc An upstream call that is not the upstream process's own succeeded at NowMs (the heartbeat
+%% buffer's flush, plan v3 3.1 condition 3): the gate and the attempt rule read it with the
+%% upstream process's own last success, so a node whose only traffic is heartbeats is healthy. It
+%% is one atomic write, never a message to that process and no part of any breaker. A reading
+%% older than the one held is ignored. `ok' without a table: the caller is a process that may run
+%% where none exists, and a health stamp must never end it.
+-spec note_upstream_ok(integer()) -> ok.
+note_upstream_ok(NowMs) when is_integer(NowMs) ->
+    case meta_atomics() of
+        undefined -> ok;
+        A         -> ok = atomics:put(A, ?I_HEALTH, max(NowMs, atomics:get(A, ?I_HEALTH)))
+    end.
+
+%% @doc The monotonic ms of the last success recorded by note_upstream_ok/1, or `undefined' when
+%% none was (and without a table).
+-spec upstream_ok_ms() -> undefined | integer().
+upstream_ok_ms() ->
+    case meta_atomics() of
+        undefined -> undefined;
+        A         -> case atomics:get(A, ?I_HEALTH) of
+                         ?NEVER -> undefined;
+                         Ms     -> Ms
+                     end
     end.
 
 %% @doc Delete the `settled' rows whose last round is 30 minutes old as of NowMs and return

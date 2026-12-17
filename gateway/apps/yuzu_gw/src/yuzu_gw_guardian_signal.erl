@@ -37,9 +37,13 @@
 %%% - `replay': an `owed' agent past its NotBeforeMs is asked to replay (the row becomes
 %%%   `asked', with the ask's own id, which is on the signal) when the gate is open and a
 %%%   full tail fits, oldest first, at most 200 new agents a tick. The gate is open when the
-%%%   upstream process is running, the aggregate breaker is closed, an upstream call
-%%%   succeeded in the last 30 s and no agent has a failing head (the caller reads these; a
-%%%   closed gate sends no replay and changes nothing else). A tail is 384 entries, 768 KiB.
+%%%   upstream process is running, the aggregate breaker is closed (or half_open with a Guardian
+%%%   forward delivered in the last 30 s), an upstream call succeeded in the last 30 s (a
+%%%   heartbeat flush included) and no failure is shared by the node, that is, no failing head
+%%%   is neither delivered around by another agent nor the only failing agent (the caller reads
+%%%   these, plan v3 3.1; a closed gate sends no replay and changes nothing else). When only
+%%%   the last condition fails the gate is a probe: one replay, and no other within 30 s of it
+%%%   (`probe => true'). A tail is 384 entries, 768 KiB.
 %%%   Room is the node's (`held + (asked + 1) tails' within half the entry cap and half the
 %%%   byte budget, `asked' being the count of rows in that state: the reservation) and the
 %%%   agent's (its own held entries and bytes plus a tail within its own bounds). An agent
@@ -68,8 +72,11 @@
 -type signal() :: hold | replay.
 %% The gate reading of one tick: `closed' (no replay), or the open gate with the hold's
 %% counts and bounds the reservation is measured against.
+%% With `probe => true' only one replay may go, and not within 30 s of the last one (plan v3 3.1
+%% condition 5: the gate is shut only by a failure the node shares).
 -type gate() :: closed | #{held := non_neg_integer(), bytes := non_neg_integer(),
-                           max := pos_integer(), max_bytes := pos_integer()}.
+                           max := pos_integer(), max_bytes := pos_integer(),
+                           probe => true}.
 -record(sig, {
     %% AgentId => the monotonic ms of the last frame of the agent admitted since its row was
     %% asked (tick memory: only agents with an `asked' row are in it, and a restart loses it,
@@ -77,7 +84,10 @@
     frames = #{} :: #{term() => integer()},
     %% AgentId => the monotonic ms of the first tick, in the current unbroken run of ticks, that
     %% found no session for it (memory only: a restart starts the 120 s again, never ends a row).
-    absent = #{} :: #{term() => integer()}
+    absent = #{} :: #{term() => integer()},
+    %% The monotonic ms of the last probe replay (a replay sent on a `probe' gate), or `undefined'.
+    %% Memory only: a restart may send one probe a little early, which costs one tail.
+    probe_ms = undefined :: undefined | integer()
 }).
 -opaque state() :: #sig{}.
 
@@ -91,6 +101,8 @@
 %% with no reply at all after the longer bound is, whatever frames came.
 -define(ASK_TIMEOUT_MS, 60000).
 -define(ASK_MAX_MS, 180000).
+%% A probe replay (a gate shut only by a shared failure) goes at most this often.
+-define(PROBE_INTERVAL_MS, 30000).
 %% New replays in one tick.
 -define(REPLAYS_PER_TICK, 200).
 %% One replaying agent reserves a full tail: 384 entries (256 rule reports and 128 DEX
@@ -245,16 +257,23 @@ timeout_one(Now, Agent, #{ask_ms := AskMs, session := RowSession} = Row,
 %% room and the per-tick limit allow. The owed rows are read only when one can go.
 replay(_Now, closed, Sig) ->
     Sig;
-replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes}, #sig{} = Sig) ->
+replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes} = Gate,
+       #sig{probe_ms = Probed} = Sig) ->
     Asked = yuzu_gw_guardian_store:asked_count(),
     ByEntries = (Max div 2 - Held) div ?RESERVE_ENTRIES - Asked,
     ByBytes = (MaxBytes div 2 - Bytes) div ?RESERVE_BYTES - Asked,
-    case min(?REPLAYS_PER_TICK, min(ByEntries, ByBytes)) of
+    %% A probe gate sends at most one replay, and none within 30 s of the last probe.
+    Cap = case Gate of
+              #{probe := true} when Probed =/= undefined, Now - Probed < ?PROBE_INTERVAL_MS -> 0;
+              #{probe := true} -> 1;
+              _                -> ?REPLAYS_PER_TICK
+          end,
+    case min(Cap, min(ByEntries, ByBytes)) of
         Room when Room >= 1 ->
             Limits = yuzu_gw_guardian_store:limits(),
             %% More candidates than room: an agent whose own frames are still draining is
             %% skipped for this tick and the next one in line takes its place.
-            {_, Sig1} = lists:foldl(fun(_Agent, {0, Acc}) -> {0, Acc};
+            {Left, Sig1} = lists:foldl(fun(_Agent, {0, Acc}) -> {0, Acc};
                                        (Agent, {Left, Acc}) ->
                                             case replay_one(Now, Agent, Limits, Acc) of
                                                 {asked, Acc1} -> {Left - 1, Acc1};
@@ -262,7 +281,12 @@ replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes}, 
                                             end
                                     end, {Room, Sig},
                                     yuzu_gw_guardian_store:owed_ready(Now, ?REPLAYS_PER_TICK)),
-            Sig1;
+            %% The probe clock starts only with a replay that went: a probe that found no room or no
+            %% session starts none.
+            case Gate of
+                #{probe := true} when Left < Room -> Sig1#sig{probe_ms = Now};
+                _                                 -> Sig1
+            end;
         _NoRoom ->
             Sig
     end.

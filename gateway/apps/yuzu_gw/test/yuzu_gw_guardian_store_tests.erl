@@ -125,6 +125,26 @@ ensure_table_is_idempotent_test() ->
         ?assertEqual([Seq], [maps:get(seq, E) || E <- yuzu_gw_guardian_store:scan()])
     end).
 
+%% Plan v3 3.1 condition 3: the heartbeat buffer's success stamp. "Never" is its own value, not 0
+%% (a monotonic reading is usually negative, so 0 would read as a recent success), the stamp only
+%% moves forward, it survives ensure_table/0 being called again, and without a table it is
+%% harmless (the buffer must never crash on it).
+the_upstream_health_stamp_test() ->
+    with_store([], fun() ->
+        ?assertEqual(undefined, yuzu_gw_guardian_store:upstream_ok_ms()),
+        ok = yuzu_gw_guardian_store:note_upstream_ok(-5000),
+        ?assertEqual(-5000, yuzu_gw_guardian_store:upstream_ok_ms()),
+        ok = yuzu_gw_guardian_store:note_upstream_ok(-9000),
+        ?assertEqual(-5000, yuzu_gw_guardian_store:upstream_ok_ms()),
+        ok = yuzu_gw_guardian_store:note_upstream_ok(7),
+        ok = yuzu_gw_guardian_store:ensure_table(),
+        ?assertEqual(7, yuzu_gw_guardian_store:upstream_ok_ms())
+    end),
+    ok = yuzu_gw_guardian_store:delete_table(),
+    ?assertEqual(undefined, yuzu_gw_guardian_store:upstream_ok_ms()),
+    ?assertEqual(ok, yuzu_gw_guardian_store:note_upstream_ok(1)),
+    ?assertEqual(undefined, yuzu_gw_guardian_store:upstream_ok_ms()).
+
 the_table_is_unavailable_until_created_test() ->
     ok = yuzu_gw_guardian_store:delete_table(),
     ?assertEqual({error, unavailable}, yuzu_gw_guardian_store:admit(a, frame(1), 0)),

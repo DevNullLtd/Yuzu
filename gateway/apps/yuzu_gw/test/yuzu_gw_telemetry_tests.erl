@@ -223,19 +223,20 @@ guardian_hold_series_test_() ->
                      <<"stream_limit">>, <<"crashed">>]],
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_returned_total, [R]))
-            || R <- [<<"ttl">>, <<"attempts">>, <<"crashed">>, <<"queue_full">>,
+            || R <- [<<"ttl">>, <<"attempts">>, <<"poison">>, <<"crashed">>, <<"queue_full">>,
                      <<"bytes_full">>, <<"agent_full">>]],
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
-            || R <- [<<"poison">>, <<"rejected">>, <<"too_large">>, <<"unavailable">>]],
-           %% a reason is on one counter only: the other has no series for it
+            || R <- [<<"rejected">>, <<"too_large">>, <<"unavailable">>]],
+           %% a reason is on one counter only: the other has no series for it. `poison' (plan v3
+           %% row 5: the gateway's inference, returned and owed) has no `lost' series any more
            [?assertEqual(undefined,
                          prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
-            || R <- [<<"ttl">>, <<"attempts">>, <<"crashed">>, <<"queue_full">>,
+            || R <- [<<"ttl">>, <<"attempts">>, <<"poison">>, <<"crashed">>, <<"queue_full">>,
                      <<"bytes_full">>, <<"agent_full">>]],
            [?assertEqual(undefined,
                          prometheus_counter:value(yuzu_gw_guardian_forward_returned_total, [R]))
-            || R <- [<<"poison">>, <<"rejected">>, <<"too_large">>, <<"unavailable">>]],
+            || R <- [<<"rejected">>, <<"too_large">>, <<"unavailable">>]],
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_dropped_total, [R]))
             || R <- [<<"circuit_open">>, <<"at_capacity">>]],

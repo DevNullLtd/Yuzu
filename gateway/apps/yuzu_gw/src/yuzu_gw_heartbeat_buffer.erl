@@ -753,6 +753,11 @@ flush_loop([Chunk | Rest], State, #acc{rpcs = Rpcs} = Acc) ->
     Acc1 = Acc#acc{rpcs = Rpcs + 1},
     case do_flush(BatchReq, length(Chunk)) of
         {ok, Response} ->
+            %% An answered BatchHeartbeat is upstream health: the Guardian replay gate and
+            %% the attempt rule read it beside the upstream process's own last success
+            %% (plan v3 3.1, hp-2). One atomic write in the hold table, no message to that
+            %% process and no breaker involved; both flush paths come through here.
+            ok = yuzu_gw_guardian_store:note_upstream_ok(erlang:monotonic_time(millisecond)),
             State1 = consume_verdict(Response, length(Chunk), State),
             {State2, Bytes} = remove_chunk(Chunk, State1),
             flush_loop(Rest, State2,

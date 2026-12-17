@@ -104,11 +104,13 @@
 %%%   failure on it) does not halve it: that endpoint's breaker owns it.
 %%%   Counters: every end other than delivery is a give-up, counted by
 %%%   yuzu_gw_guardian:give_up/2 on the counter its reason has in the give-up table
-%%%   (yuzu_gw_guardian): `returned' (ttl, attempts, crashed, and the refusals queue_full,
-%%%   bytes_full, agent_full: the agent keeps its own copy and sends it again) or
-%%%   `lost' (rejected, poison, too_large, unavailable). accepted (admitted) =
-%%%   delivered + held + the give-ups after acceptance (ttl, attempts, crashed returned;
-%%%   rejected, poison lost). A refused admission is counted too but was never accepted.
+%%%   (yuzu_gw_guardian): `returned' (ttl, attempts, poison, crashed, and the refusals
+%%%   queue_full, bytes_full, agent_full: the agent keeps its own copy and sends it again) or
+%%%   `lost' (rejected, too_large, unavailable). accepted (admitted) =
+%%%   delivered + held + the give-ups after acceptance (ttl, attempts, poison, crashed
+%%%   returned; rejected lost). A refused admission is counted too but was never accepted.
+%%%   `poison' is the retirement label of an entry the fleet shows to be the problem (see
+%%%   guardian_retry/8); it is the gateway's inference, so it is returned and owed, never lost.
 %%%   init/1 rebuilds the index from the table (recovery): an entry that was in
 %%%   flight comes back with its stored attempts raised by one. The table dies with
 %%%   the node, which also breaks every agent stream.
@@ -1101,7 +1103,8 @@
     %% so the tick sweeps them every OWED_SWEEP_MS and not every second.
     gowed_swept_ms = undefined :: undefined | integer(),
     %% The Seqs with a weak charged try after their first (memory only; see
-    %% guardian_retry/8): an entry not in it retires as poison, one in it as attempts.
+    %% guardian_retry/8): an entry not in it retires as poison, one in it as attempts (both
+    %% are returned and owed: the label is for diagnosis, plan v3 6).
     gweak = #{} :: #{pos_integer() => true},
     %% What the signal tick keeps between ticks (memory only; see yuzu_gw_guardian_signal):
     %% the replays in the air, the holds' stamps and the agents' silent counts.
@@ -4628,7 +4631,7 @@ guardian_endpoint_local(_Reason, _Info, _State) ->
 
 guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
                #state{gfails = Fails, gfirst = First, gdeliv = Deliv, gweak = Weak,
-                      glast_ok_ms = Last, gwin = Win} = State) ->
+                      gwin = Win} = State) ->
     %% The window halves on an unacknowledged answer or a timeout, except a timeout
     %% that is one endpoint's (see guardian_endpoint_local/3).
     Win1 = case {Reason, EndpointLocal} of
@@ -4644,7 +4647,8 @@ guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
     %% A counted try (an answered error, an unacknowledged answer, a timeout) counts
     %% toward the attempt limit only when it says the ENTRY is the problem, not the
     %% server: some upstream call succeeded lately (a heartbeat, a notify, a
-    %% registration, a forward: glast_ok_ms; with nothing succeeding it is an outage)
+    %% registration, a forward: glast_ok_ms, or a heartbeat flush, which stamps the hold
+    %% table's health slot: guardian_last_ok/1; with nothing succeeding it is an outage)
     %% AND the failure is not shared: another agent's Guardian forward was delivered
     %% after this entry's first failed try, or no other agent has a failing head. A
     %% Guardian store that fails for every agent while heartbeats still succeed fails
@@ -4653,7 +4657,7 @@ guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
     %% s": eight tries fit in well under 30 s after the store breaks.
     Prior = maps:get(Seq, Fails, 0),
     {Counted, Weak1} =
-        case Kind =:= counted andalso guardian_healthy(Last, Now) of
+        case Kind =:= counted andalso guardian_healthy(guardian_last_ok(State), Now) of
             true ->
                 case guardian_try_class(AgentId, Seq, First1, Deliv) of
                     none   -> {Prior, Weak};
@@ -4719,6 +4723,17 @@ note_delivery(AgentId, Now, [])                    -> [{Now, AgentId}].
 
 guardian_healthy(undefined, _Now) -> false;
 guardian_healthy(Last, Now)       -> Now - Last =< ?GUARDIAN_HEALTHY_WINDOW_MS.
+
+%% When an upstream call last succeeded: the later of this process's own reading (a registration,
+%% a notify, an inventory call, a delivered forward: glast_ok_ms) and the heartbeat buffer's stamp
+%% in the hold table, which cannot reach this process's state (plan v3 3.1 condition 3, hp-2).
+%% The attempt rule and the replay gate read it, so they share one reading of "healthy".
+guardian_last_ok(#state{glast_ok_ms = Own}) ->
+    case {Own, yuzu_gw_guardian_store:upstream_ok_ms()} of
+        {undefined, Beat} -> Beat;
+        {Own, undefined}  -> Own;
+        {Own, Beat}       -> max(Own, Beat)
+    end.
 
 %% The entry goes back to the head of its agent's FIFO with a backoff, and its
 %% table row is released (with its stored attempts, which count only the times its
@@ -4943,19 +4958,30 @@ guardian_signal_tick(#state{gsig = Sig} = State) ->
             State
     end.
 
-%% Open only when this process is running (not stopping or flushing), the aggregate breaker
-%% is closed (half_open is a probe, not health), some upstream call succeeded in the last
-%% 30 s and no agent has a failing head: a store that fails every frame must close the
-%% gate after the first small batch. Closed too without a hold table.
+%% The reading of the replay gate (plan v3 3.1). A replay may go when all of these hold:
+%%   1. this process is running (not stopping or flushing);
+%%   2. the aggregate breaker is closed, or half_open with a Guardian forward delivered in the last
+%%      30 s (on a single endpoint Guardian traffic can open the breaker and nothing on a quiet
+%%      node closes it, hp-3: a delivered Guardian forward is the evidence the endpoint answers);
+%%   3. some upstream call succeeded in the last 30 s, a heartbeat flush included (guardian_last_ok/1);
+%%   4. no failure is SHARED: no failing head classifies `none' (guardian_try_class/4). A head that
+%%      others deliver around (strong) or the only failing agent (weak) is that agent's own fault
+%%      and does not shut the gate for the node (perf-1, UP-28).
+%% When only condition 4 fails the gate is `probe': one replay in 30 s, so two failing agents on
+%% a quiet node cannot hold it shut by themselves (the probe's own delivery turns their heads
+%% strong). A closed gate sends no replay; holds are not gated. Closed too without a hold table.
 -spec guardian_signal_gate(#state{}, integer()) -> yuzu_gw_guardian_signal:gate().
-guardian_signal_gate(#state{mode = running, cb_state = closed, glast_ok_ms = Last,
-                            gfirst = First}, Now) when map_size(First) =:= 0 ->
-    case guardian_healthy(Last, Now) of
+guardian_signal_gate(#state{mode = running} = State, Now) ->
+    case guardian_gate_breaker(State, Now) andalso guardian_healthy(guardian_last_ok(State), Now) of
         true ->
             try
                 #{count := Held, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
                 #{max := Max, max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
-                #{held => Held, bytes => Bytes, max => Max, max_bytes => MaxBytes}
+                Open = #{held => Held, bytes => Bytes, max => Max, max_bytes => MaxBytes},
+                case guardian_shared_failure(State) of
+                    true  -> Open#{probe => true};
+                    false -> Open
+                end
             catch error:badarg -> closed
             end;
         false ->
@@ -4963,6 +4989,26 @@ guardian_signal_gate(#state{mode = running, cb_state = closed, glast_ok_ms = Las
     end;
 guardian_signal_gate(_State, _Now) ->
     closed.
+
+guardian_gate_breaker(#state{cb_state = closed}, _Now) ->
+    true;
+guardian_gate_breaker(#state{cb_state = half_open, gdeliv = [{Ms, _Agent} | _]}, Now) ->
+    Now - Ms =< ?GUARDIAN_HEALTHY_WINDOW_MS;
+guardian_gate_breaker(_State, _Now) ->
+    false.
+
+%% Whether any failing head's failure is shared (classifies `none'): the replay of one agent
+%% would not show the others' failures to be their own.
+guardian_shared_failure(#state{gfirst = First, gdeliv = Deliv}) ->
+    shared_failure(maps:next(maps:iterator(First)), First, Deliv).
+
+shared_failure(none, _First, _Deliv) ->
+    false;
+shared_failure({Seq, {AgentId, _Ms}, Next}, First, Deliv) ->
+    case guardian_try_class(AgentId, Seq, First, Deliv) of
+        none -> true;
+        _    -> shared_failure(maps:next(Next), First, Deliv)
+    end.
 
 %% The owed gauges: agents the gateway owes a replay (owed or asked), the age of the longest
 %% owed one, the ones gone three rounds unanswered and the ones that keep no copy. All 0 with

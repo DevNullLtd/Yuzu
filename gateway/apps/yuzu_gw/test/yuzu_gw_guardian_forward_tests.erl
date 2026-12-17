@@ -34,7 +34,7 @@
                circuit_breaker_max_reset_timeout_ms, guardian_forward_max_inflight,
                guardian_hold_max, guardian_hold_max_bytes, guardian_hold_max_per_agent,
                guardian_hold_ttl_ms, upstream_idle_probe, upstream_rpc_timeout_ms,
-               upstream_client]).
+               upstream_client, heartbeat_batch_interval_ms]).
 -define(EVENTS, [forward_accepted, forward_delivered, forward_retried, forward_returned,
                  forward_lost, forward_recovered, forward_held, forward_dropped]).
 %% Mirror of yuzu_gw_upstream's ?GUARDIAN_ANSWERED_LIMIT and ?MAX_GUARDIAN_INFLIGHT.
@@ -151,7 +151,7 @@ guardian_forward_test_() ->
        {timeout, 60, fun owed_at_the_retire_site/0}},
       {"attempts marks the agent owed",
        {timeout, 60, fun owed_after_attempts/0}},
-      {"a lone poison entry among delivering agents ends as lost poison and the agent is not owed",
+      {"FLIPPED (plan v3 row 5): a lone poison entry among delivering agents ends as returned poison and the agent is owed",
        {timeout, 60, fun lone_poison_among_delivering_ends_as_poison/0}},
       {"a quiet gateway with one poison agent and only heartbeats ends as returned attempts, owed",
        {timeout, 60, fun quiet_gateway_poison_is_owed/0}},
@@ -193,6 +193,26 @@ guardian_forward_test_() ->
        {timeout, 30, fun oversized_frame_is_rejected_through_the_real_encoder/0}},
       {"a result that reached the mailbox behind the deadline timer is used, not counted as a timeout",
        {timeout, 30, fun late_result_beats_the_deadline/0}},
+      {"CH-12 (a) (plan v3 row 5, ruling: never drop on inference): a shard whose forwards time out, while others deliver, ends returned and owed, never lost, and its reports reach the server by replay",
+       {timeout, 120, fun ch12_a_timeouts_on_a_shard/0}},
+      {"CH-12 (b): the same for an answered INTERNAL",
+       {timeout, 120, fun ch12_b_internal_on_a_shard/0}},
+      {"CH-12 (c): the same for acknowledged=false",
+       {timeout, 120, fun ch12_c_unacknowledged_on_a_shard/0}},
+      {"CH-12 (d): one lone failing agent among delivering ones is returned and owed, not lost",
+       {timeout, 120, fun ch12_d_a_lone_failing_agent/0}},
+      {"CH-13 (a): one failing agent does not close the replay gate for the node",
+       {timeout, 120, fun ch13_a_one_failing_head/0}},
+      {"CH-13 (b) (hp-2): a heartbeat success alone opens the gate; a failed flush does not",
+       {timeout, 120, fun ch13_b_a_heartbeat_opens_the_gate/0}},
+      {"CH-13 (c): a shared failure lets one probe replay in; when the heads clear the gate opens within a tick",
+       {timeout, 120, fun ch13_c_a_shared_failure_closes_and_reopens/0}},
+      {"CH-13 (d): an agent that keeps sending failing reports does not hold the others' replays back",
+       {timeout, 120, fun ch13_d_a_repeating_failing_agent/0}},
+      {"CH-13 (e) (hp-3): a half_open single endpoint that delivers Guardian forwards opens the gate; without a Guardian delivery it stays shut",
+       {timeout, 120, fun ch13_e_a_half_open_breaker/0}},
+      {"CH-13 (f): two failing agents on a quiet node, 300 owed: the probe's own delivery opens the gate",
+       {timeout, 120, fun ch13_f_the_probe_opens_the_gate/0}},
       {"reserved_streams stays 61", fun reserved_streams_is_61/0},
       {"the classification of every result shape", fun classification/0}
      ]}.
@@ -899,9 +919,11 @@ transport_failures_have_no_attempt_limit() ->
     ?assertEqual(1, held()),
     [?assert(c(forward_retried, R) >= 1) || R <- [transport, stream_limit]].
 
-%% CH-2a (UP-3): one agent's frame always times out while the others deliver. It ends
-%% as lost poison after the limit (every charged try after the first had another
-%% agent's delivery after it), well before the TTL, and the window it cut regrows.
+%% CH-2a (UP-3), FLIPPED (plan v3 row 5, the owner's ruling: never drop on inference): one
+%% agent's frame always times out while the others deliver. It ends as returned poison after the
+%% limit (every charged try after the first had another agent's delivery after it), well before
+%% the TTL, and the agent is owed: the gateway's inference that the report is the problem does
+%% not make it lost. The window it cut regrows.
 %% The delivered forwards between its tries are the node's health (and keep its
 %% failures from being consecutive, so the breaker stays closed).
 timeout_poison_ends_as_poison() ->
@@ -921,9 +943,11 @@ timeout_poison_ends_as_poison() ->
          ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
-    ?assertEqual(0, c(forward_lost, poison)),
-    await(fun() -> c(forward_lost, poison) =:= 1 end),
+    ?assertEqual(0, c(forward_returned, poison)),
+    await(fun() -> c(forward_returned, poison) =:= 1 end),
+    ?assertEqual(0, c(forward_lost)),
     ?assertEqual(0, c(forward_returned, attempts)),
+    ?assertMatch(#{state := _}, owed(<<"agent-poison">>)),
     ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
     await(fun() -> held() =:= 0 end),
     %% eight halvings left the window at one; deliveries regrow it
@@ -1064,9 +1088,10 @@ shared_failure_is_not_a_poison_frame() ->
     await(fun() -> held() =:= 0 end),
     assert_balanced().
 
-%% Two agents whose frames always time out, one agent delivering: the deliveries come
-%% after each poison's first failed try, so the failures are its own and both end as
-%% lost poison (a delivery BEFORE a poison's first failure does not count for that poison).
+%% FLIPPED (plan v3 row 5). Two agents whose frames always time out, one agent delivering: the
+%% deliveries come after each poison's first failed try, so the failures are its own and both
+%% end as returned poison, and both agents are owed (a delivery BEFORE a poison's first failure
+%% does not count for that poison).
 poison_among_delivering_agents_ends_as_poison() ->
     fwd(agent(0), 0),
     await(fun() -> c(forward_delivered) =:= 1 end),
@@ -1078,10 +1103,10 @@ poison_among_delivering_agents_ends_as_poison() ->
            end),
     fwd(<<"agent-poison-1">>, 91),
     fwd(<<"agent-poison-2">>, 92),
-    Events = fun() -> c(forward_retried, timeout) + c(forward_lost, poison) end,
+    Events = fun() -> c(forward_retried, timeout) + c(forward_returned, poison) end,
     Round = fun Loop(I) when I > 40 -> ok;
                 Loop(I) ->
-                    case c(forward_lost, poison) of
+                    case c(forward_returned, poison) of
                         2 -> ok;
                         _ ->
                             Before = Events(),
@@ -1093,8 +1118,11 @@ poison_among_delivering_agents_ends_as_poison() ->
                     end
             end,
     Round(1),
-    ?assertEqual(2, c(forward_lost, poison)),
+    ?assertEqual(2, c(forward_returned, poison)),
+    ?assertEqual(0, c(forward_lost)),
     ?assertEqual(0, c(forward_returned, attempts)),
+    ?assertMatch(#{state := _}, owed(<<"agent-poison-1">>)),
+    ?assertMatch(#{state := _}, owed(<<"agent-poison-2">>)),
     await(fun() -> held() =:= 0 end),
     ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
     assert_balanced().
@@ -1732,7 +1760,7 @@ give_up_follows_the_table() ->
     Expected = #{ttl => {returned, true}, attempts => {returned, true},
                  crashed => {returned, true}, queue_full => {returned, true},
                  bytes_full => {returned, true}, agent_full => {returned, true},
-                 poison => {lost, false}, rejected => {lost, false},
+                 poison => {returned, true}, rejected => {lost, false},
                  too_large => {lost, false}, unavailable => {lost, false}},
     ?assertEqual(lists:sort(maps:keys(Expected)), lists:sort(yuzu_gw_guardian:reasons())),
     Agents = [agent(I) || I <- lists:seq(1, 10)],
@@ -1748,7 +1776,7 @@ give_up_follows_the_table() ->
              ?assertEqual(#{counter => Counter, owed => Owed},
                           maps:with([counter, owed], yuzu_gw_guardian:disposition(R)))
          end || {I, R} <- lists:zip(lists:seq(1, 10), yuzu_gw_guardian:reasons())],
-        ?assertEqual(6, yuzu_gw_guardian_store:owed_count())
+        ?assertEqual(7, yuzu_gw_guardian_store:owed_count())
     end).
 
 %% FLIPPED (plan v3 2.2 row 1, UP-15). The marker no longer asks the registry for a session:
@@ -1924,8 +1952,9 @@ owed_after_attempts() ->
         ?assertMatch(#{state := _, rounds := 0}, owed(<<"agent-poison">>))
     end).
 
-%% Eight charged tries, one other agent delivering between every try: the poison
-%% decision, with no owed row for the agent (a lost report is not resent).
+%% FLIPPED (plan v3 row 5). Eight charged tries, one other agent delivering between every try:
+%% the poison decision, which is returned and owed (the gateway's inference is no loss: the
+%% agent's copy comes back by replay).
 lone_poison_among_delivering_ends_as_poison() ->
     with_sessions([<<"agent-poison">>], fun() ->
         fwd(agent(0), 0),
@@ -1943,10 +1972,11 @@ lone_poison_among_delivering_ends_as_poison() ->
              await(fun() -> c(forward_delivered) =:= 1 + I end),
              expedite()
          end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
-        await(fun() -> c(forward_lost, poison) =:= 1 end),
+        await(fun() -> c(forward_returned, poison) =:= 1 end),
         await(fun() -> held() =:= 0 end),
         ?assertEqual(0, c(forward_returned, attempts)),
-        ?assertEqual(none, owed(<<"agent-poison">>)),
+        ?assertEqual(0, c(forward_lost)),
+        ?assertMatch(#{state := _}, owed(<<"agent-poison">>)),
         assert_balanced()
     end).
 
@@ -2140,7 +2170,7 @@ drain_signals() ->
 now_ms() -> erlang:monotonic_time(millisecond).
 
 the_replay_gate() ->
-    with_spy_sessions([agent(1)], fun() ->
+    with_spy_sessions([agent(1), agent(2)], fun() ->
         Fresh = fun() ->
                     _ = yuzu_gw_guardian_store:delete_owed(owed(agent(1))),
                     ok = yuzu_gw_guardian_store:mark_owed(agent(1), now_ms() - 5000)
@@ -2158,8 +2188,6 @@ the_replay_gate() ->
         Shut = [{"a success 31 s ago", fun() -> up_set(glast_ok_ms, now_ms() - 31000) end},
                 {"an open breaker", fun() -> Healthy(), up_set(cb_state, open) end},
                 {"a half_open breaker", fun() -> Healthy(), up_set(cb_state, half_open) end},
-                {"an agent with a failing head",
-                 fun() -> Healthy(), up_set(gfirst, #{1 => {agent(2), now_ms()}}) end},
                 {"a process that is stopping", fun() -> Healthy(), up_set(mode, stopping) end}],
         [begin
              Fresh(),
@@ -2168,7 +2196,43 @@ the_replay_gate() ->
              Signals = tick_signals(),
              ?assertEqual({Name, [{agent(1), hold, false}]}, {Name, Signals}),
              ?assertEqual({Name, owed}, {Name, owed_state(agent(1))})
-         end || {Name, Why} <- Shut]
+         end || {Name, Why} <- Shut],
+        %% FLIPPED (plan v3 row 5, perf-1): the only failing agent is that agent's own fault, not
+        %% the node's: the gate stays open
+        Fresh(),
+        restart_upstream([]),
+        Healthy(),
+        up_set(gfirst, #{1 => {agent(9), now_ms()}}),
+        ?assertEqual([{agent(1), replay, false}], tick_signals()),
+        %% another agent's delivery after a head's first failure makes that head its own as well
+        Fresh(),
+        restart_upstream([]),
+        Healthy(),
+        up_set(gfirst, #{1 => {agent(8), now_ms() - 5}, 2 => {agent(9), now_ms() - 5}}),
+        up_set(gdeliv, [{now_ms(), agent(7)}]),
+        ?assertEqual([{agent(1), replay, false}], tick_signals()),
+        %% a shared failure (two failing heads, no delivery after either): a probe only. One
+        %% replay goes; the second owed agent is held, and asked no sooner than 30 s after
+        Fresh(),
+        _ = yuzu_gw_guardian_store:delete_owed(owed(agent(2))),
+        ok = yuzu_gw_guardian_store:mark_owed(agent(2), now_ms() - 4000),
+        restart_upstream([]),
+        Healthy(),
+        up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}),
+        ?assertEqual([{agent(1), replay, false}, {agent(2), hold, false}],
+                     lists:sort(tick_signals())),
+        ?assertEqual({asked, owed}, {owed_state(agent(1)), owed_state(agent(2))}),
+        ?assertEqual([], [R || {_, replay, _} = R <- tick_signals()]),
+        %% half_open: a Guardian delivery in the last 30 s is the evidence, an older one is not
+        Fresh(),
+        _ = yuzu_gw_guardian_store:delete_owed(owed(agent(2))),
+        restart_upstream([]),
+        Healthy(),
+        up_set(cb_state, half_open),
+        up_set(gdeliv, [{now_ms() - 31000, agent(7)}]),
+        ?assertEqual([{agent(1), hold, false}], tick_signals()),
+        up_set(gdeliv, [{now_ms() - 1000, agent(7)}]),
+        ?assertEqual([{agent(1), replay, false}], tick_signals())
     end).
 
 owed_state(Agent) -> case owed(Agent) of none -> none; #{state := S} -> S end.
@@ -2208,7 +2272,7 @@ a_wake_after_the_replay_answers_it() ->
         up_set(glast_ok_ms, now_ms()),
         ?assertEqual([{agent(1), replay, false}], tick_signals()),
         FrameAt = fun() ->
-                      {sig, Frames, _Absent} = up_get(gsig),
+                      {sig, Frames, _Absent, _ProbeMs} = up_get(gsig),
                       maps:get(agent(1), Frames, none)
                   end,
         Asked = FrameAt(),
@@ -2400,3 +2464,326 @@ classification() ->
     [?assertEqual({retry, status, counted}, C({error, {S, <<"m">>}})) ||
         S <- [<<"2">>, <<"13">>, <<"12">>, <<"7">>, <<"15">>, <<"16">>, <<"10">>]],
     ?assertEqual({retry, transport, uncounted}, C({error, some_unknown_shape})).
+
+%%%===================================================================
+%%% CH-12 and CH-13 (plan v3 section 10 row 5; g5-chaos CH-12, CH-13 as adjusted)
+%%%
+%%% Ruling: the gateway never ends a report on its own inference (a `poison' retirement is
+%%% returned and owed, so the agent's copy comes back by replay), and the replay gate closes
+%%% only for a failure the whole node shares. The agent side is a model: a session for each
+%%% agent that keeps its latest report and, on a `replay', forwards it through the real
+%%% admission and answers `done' with the ask's id, as the session does with the agent's reply.
+%%% The server side is a ledger the mocked client fills with every acknowledged report.
+%%%===================================================================
+
+%% The report an agent holds: one per agent, so the ledger can be compared with the model.
+verdict(Agent) -> #{plugin => <<"__guard__">>, action => <<"event">>, payload => Agent}.
+
+with_model_agents(Agents, Mode, Fun) ->
+    ok = yuzu_gw_test_registry:ensure(),
+    Test = self(),
+    Pids = [begin
+                P = spawn(fun() -> model_loop(Test, A, Mode) end),
+                ok = yuzu_gw_registry:register_agent(A, P, <<"s-", A/binary>>, [], <<>>),
+                P
+            end || A <- Agents],
+    try Fun()
+    after
+        [begin ok = yuzu_gw_registry:deregister_agent(A), P ! stop end
+         || {A, P} <- lists:zip(Agents, Pids)]
+    end.
+
+model_loop(Test, Agent, Mode) ->
+    receive
+        {'$gen_cast', {guardian_signal, replay, Id, _Resent, RowSession}} ->
+            Test ! {replayed, Agent},
+            case Mode of
+                resend ->
+                    ok = yuzu_gw_upstream:forward_guardian_message(
+                           Agent, verdict(Agent), #{session => RowSession, peer => <<"10.0.0.1">>});
+                done ->
+                    ok
+            end,
+            _ = yuzu_gw_guardian_store:done(Agent, Id, now_ms(), yuzu_gw_guardian_signal:new_id()),
+            model_loop(Test, Agent, Mode);
+        {'$gen_cast', {guardian_signal, _Hold, _Id, _Resent, _RowSession}} ->
+            model_loop(Test, Agent, Mode);
+        stop ->
+            ok
+    end.
+
+drain_replayed(Seen) ->
+    receive {replayed, A} -> drain_replayed(Seen#{A => true}) after 0 -> Seen end.
+
+%% Tick the upstream process until every agent in Agents has been replayed or MaxTicks ticks
+%% have run; Between(I) runs before tick I (the healthy traffic). Returns {Ticks, Replayed, Seen}.
+replay_ticks(Agents, MaxTicks, Between) ->
+    replay_ticks(Agents, MaxTicks, Between, #{}, 0).
+
+replay_ticks(Agents, MaxTicks, Between, Seen0, I) ->
+    Seen = drain_replayed(Seen0),
+    Count = length([A || A <- Agents, maps:is_key(A, Seen)]),
+    case Count =:= length(Agents) orelse I >= MaxTicks of
+        true  -> {I, Count, Seen};
+        false ->
+            Between(I),
+            yuzu_gw_upstream ! guardian_tick,
+            barrier(),
+            timer:sleep(40),
+            replay_ticks(Agents, MaxTicks, Between, Seen, I + 1)
+    end.
+
+%% One report of an agent with no row and no trouble is delivered before each tick.
+healthy_traffic() ->
+    fun(I) ->
+        D = c(forward_delivered),
+        fwd(agent(5000 + I), I),
+        await(fun() -> c(forward_delivered) > D end)
+    end.
+
+no_traffic() -> fun(_) -> ok end.
+
+%% Every agent in Agents is owed, ready now (a row left by an earlier run is replaced).
+owe_all(Agents) ->
+    Since = now_ms() - 5000,
+    [begin
+         _ = yuzu_gw_guardian_store:delete_owed(owed(A)),
+         ok = yuzu_gw_guardian_store:mark_owed(A, Since)
+     end || A <- Agents],
+    ok.
+
+owed_agents(N) -> [agent(I) || I <- lists:seq(1, N)].
+
+fail_agents(Failing, Answer) ->
+    behave(fun(_N, A, _F) ->
+               case lists:member(A, Failing) of
+                   true  -> Answer;
+                   false -> acked()
+               end
+           end).
+
+status13() -> {error, {<<"13">>, <<"internal">>}, #{}}.
+
+%% The ticks a full replay of Agents takes with nothing wrong: what the other runs are
+%% measured against (no wall-clock figure).
+ch13_baseline(Agents) ->
+    owe_all(Agents),
+    {T0, Count, _} = replay_ticks(Agents, 10, healthy_traffic()),
+    ?assertEqual(length(Agents), Count),
+    ?assert(T0 =< 3),
+    T0.
+
+ch13_bound(T0) -> trunc(T0 * 1.5) + 2.
+
+%% (a) perf-1: one agent's forwards fail while healthy traffic delivers: the gate stays open.
+ch13_a_one_failing_head() ->
+    Agents = owed_agents(300),
+    with_model_agents(Agents, done, fun() ->
+        T0 = ch13_baseline(Agents),
+        fail_agents([<<"agent-x">>], status13()),
+        fwd(<<"agent-x">>, 1),
+        await(fun() -> c(forward_retried, status) >= 1 end),
+        ?assert(map_size(up_get(gfirst)) >= 1),
+        owe_all(Agents),
+        {Ticks, Count, _} = replay_ticks(Agents, ch13_bound(T0), healthy_traffic()),
+        ?assertEqual({300, true}, {Count, Ticks =< ch13_bound(T0)}),
+        %% the failing head was there all along: the gate was open, not the head gone
+        ?assert(map_size(up_get(gfirst)) >= 1),
+        ?debugFmt("CH-13 a: 300 agents replayed in ~b ticks (baseline ~b) with one failing head", [Ticks, T0])
+    end).
+
+%% (b) hp-2: a heartbeat success is upstream health. No Guardian delivery at all: only the
+%% buffer's own flush, through the real buffer and the mocked client. A failed flush is none.
+ch13_b_a_heartbeat_opens_the_gate() ->
+    Agents = owed_agents(300),
+    application:set_env(yuzu_gw, heartbeat_batch_interval_ms, 60000),
+    {ok, Buffer} = yuzu_gw_heartbeat_buffer:start_link(),
+    unlink(Buffer),
+    try
+        with_model_agents(Agents, done, fun() ->
+            owe_all(Agents),
+            %% nothing has succeeded: shut
+            ?assertMatch({_, 0, _}, replay_ticks(Agents, 2, no_traffic())),
+            %% a heartbeat flush that fails is no health
+            other(fun() -> {error, connection_refused} end),
+            queue_heartbeat(),
+            _ = yuzu_gw_heartbeat_buffer:flush_sync(),
+            ?assertMatch({_, 0, _}, replay_ticks(Agents, 2, no_traffic())),
+            %% one that is answered is
+            other(fun() -> {ok, #{acknowledged_count => 0}, #{}} end),
+            ?assertEqual(ok, yuzu_gw_heartbeat_buffer:flush_sync()),
+            ?assertEqual(0, c(forward_delivered)),
+            {Ticks, Count, _} = replay_ticks(Agents, 4, no_traffic()),
+            ?assertEqual({300, true}, {Count, Ticks =< 3}),
+            ?assertEqual(0, c(forward_delivered))
+        end)
+    after
+        catch gen_server:stop(Buffer, shutdown, 5000)
+    end.
+
+queue_heartbeat() ->
+    yuzu_gw_heartbeat_buffer:queue_heartbeat(#{session_id => <<"hb-session">>,
+                                               sent_at => #{millis_epoch => 1700000000000}}).
+
+%% Two agents fail and nothing else is delivering: the failure may be the node's. Both heads
+%% classify `none', so the gate admits one probe replay and no more; when the failures end the
+%% heads clear and the whole fleet is replayed within the usual bound.
+ch13_c_a_shared_failure_closes_and_reopens() ->
+    Agents = owed_agents(300),
+    with_model_agents(Agents, done, fun() ->
+        high_threshold(),
+        other(fun() -> {ok, #{acknowledged => true}, #{}} end),
+        {ok, _} = yuzu_gw_upstream:proxy_register(#{info => #{}}),
+        Failing = [<<"agent-x1">>, <<"agent-x2">>],
+        fail_agents(Failing, status13()),
+        fwd(hd(Failing), 1),
+        fwd(lists:last(Failing), 2),
+        await(fun() -> c(forward_retried, status) >= 2 end),
+        owe_all(Agents),
+        {_, Probed, Seen} = replay_ticks(Agents, 3, no_traffic()),
+        ?assert(Probed =< 1),
+        %% the failures end: the heads are delivered and the gate is open within a tick
+        behave(fun(_, _, _) -> acked() end),
+        expedite(),
+        await(fun() -> held() =:= 0 end),
+        ?assertEqual(0, map_size(up_get(gfirst))),
+        {Ticks, Count, _} = replay_ticks(Agents, 3, no_traffic(), Seen, 0),
+        ?assertEqual({300, true}, {Count, Ticks =< 3})
+    end).
+
+%% (d) UP-28: an agent that keeps sending reports that fail (a fresh one whenever the last is
+%% given up) does not hold the others' replays back, and is itself replayed no more than once.
+ch13_d_a_repeating_failing_agent() ->
+    Agents = owed_agents(300),
+    X = <<"agent-x">>,
+    with_model_agents([X | Agents], done, fun() ->
+        T0 = ch13_baseline(Agents),
+        fail_agents([X], status13()),
+        Between = fun(I) ->
+                      case yuzu_gw_guardian_store:agent_count(X) of
+                          0 -> fwd(X, I);
+                          _ -> ok
+                      end,
+                      (healthy_traffic())(I),
+                      [expedite() || _ <- lists:seq(1, 3)]
+                  end,
+        owe_all(Agents),
+        {Ticks, Count, Seen} = replay_ticks(Agents, ch13_bound(T0), Between),
+        ?assertEqual({300, true}, {Count, Ticks =< ch13_bound(T0)}),
+        %% whatever X was asked, it was asked once, by the backoff of its own row
+        ?assertNot(maps:is_key(X, Seen) andalso c(forward_returned, attempts) + c(forward_returned, poison) > 2)
+    end).
+
+%% (e) hp-3: a single endpoint's breaker that Guardian traffic opened and nothing on a quiet
+%% node can close. Half open is no health by itself; half open with a Guardian forward
+%% delivered in the last 30 s is.
+ch13_e_a_half_open_breaker() ->
+    Agents = owed_agents(300),
+    with_model_agents(Agents, done, fun() ->
+        trip_open(),
+        half_open(),
+        owe_all(Agents),
+        %% an upstream call succeeded lately, but no Guardian forward was delivered: shut
+        up_set(glast_ok_ms, now_ms()),
+        ?assertMatch({_, 0, _}, replay_ticks(Agents, 2, no_traffic())),
+        %% a Guardian forward is delivered while half open
+        fwd(agent(5000), 1),
+        await(fun() -> c(forward_delivered) =:= 1 end),
+        ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()),
+        {Ticks, Count, _} = replay_ticks(Agents, 4, no_traffic()),
+        ?assertEqual({300, true}, {Count, Ticks =< 3}),
+        %% the delivery goes stale: 31 s later the gate is shut again
+        up_set(gdeliv, [{now_ms() - 31000, agent(5000)}]),
+        up_set(glast_ok_ms, now_ms()),
+        owe_all(Agents),
+        ?assertMatch({_, 0, _}, replay_ticks(Agents, 2, no_traffic()))
+    end).
+
+%% (f) two failing agents on a quiet node and 300 owed: the probe replay is answered by a
+%% report that is delivered, which shows the failures are those two agents' own, and the gate
+%% opens for the rest.
+ch13_f_the_probe_opens_the_gate() ->
+    Agents = owed_agents(300),
+    with_model_agents(Agents, resend, fun() ->
+        high_threshold(),
+        other(fun() -> {ok, #{acknowledged => true}, #{}} end),
+        {ok, _} = yuzu_gw_upstream:proxy_register(#{info => #{}}),
+        Failing = [<<"agent-x1">>, <<"agent-x2">>],
+        fail_agents(Failing, status13()),
+        fwd(hd(Failing), 1),
+        fwd(lists:last(Failing), 2),
+        await(fun() -> c(forward_retried, status) >= 2 end),
+        owe_all(Agents),
+        %% the first tick: the probe, and only the probe
+        yuzu_gw_upstream ! guardian_tick,
+        barrier(),
+        timer:sleep(60),
+        Seen1 = drain_replayed(#{}),
+        ?assertEqual(1, map_size(Seen1)),
+        await(fun() -> c(forward_delivered) >= 1 end),
+        {Ticks, Count, _} = replay_ticks(Agents, 6, no_traffic(), Seen1, 1),
+        ?assertEqual({300, true}, {Count, Ticks =< 4}),
+        ?assert(map_size(up_get(gfirst)) >= 1),
+        ?debugFmt("CH-13 f: the probe replay at tick 1, all 300 by tick ~b", [Ticks])
+    end).
+
+%% CH-12 (plan v3 row 5; sec-1, UP-20): a shard of N agents whose forwards fail with Answer
+%% while one healthy agent delivers every round. Each shard report is returned and its agent
+%% owed, none is lost; when the shard is healed the agents' copies reach the ledger by replay.
+ch12_shard(Answer, N) ->
+    high_threshold(),
+    Shard = [<<"agent-shard-", (integer_to_binary(I))/binary>> || I <- lists:seq(1, N)],
+    Ledger = ets:new(ch12_ledger, [public, set]),
+    persistent_term:put({?MODULE, healed}, false),
+    try
+        behave(fun(_N, A, F) ->
+                   case lists:member(A, Shard) andalso not persistent_term:get({?MODULE, healed}) of
+                       true  -> Answer;
+                       false -> ets:insert(Ledger, {A, F}), acked()
+                   end
+               end),
+        with_model_agents(Shard, resend, fun() ->
+            fwd(agent(0), 0),
+            await(fun() -> c(forward_delivered) =:= 1 end),
+            [ok = yuzu_gw_upstream:forward_guardian_message(
+                    A, verdict(A), #{session => <<"s-", A/binary>>, peer => <<"10.0.0.1">>})
+             || A <- Shard],
+            Rounds = fun Loop(I) when I > 40 -> erlang:error(shard_not_given_up);
+                         Loop(I) ->
+                             case given_up() >= N of
+                                 true -> I;
+                                 false ->
+                                     D = c(forward_delivered),
+                                     fwd(agent(100 + I), I),
+                                     await(fun() -> c(forward_delivered) > D end),
+                                     expedite(),
+                                     Loop(I + 1)
+                             end
+                     end,
+            R = Rounds(1),
+            await(fun() -> held() =:= 0 end),
+            %% nothing is lost on the gateway's own inference
+            ?assertEqual(0, c(forward_lost)),
+            ?assertEqual(0, c(forward_lost, poison)),
+            ?assertEqual(N, c(forward_returned, attempts) + c(forward_returned, poison)),
+            [?assertMatch(#{state := S} when S =:= owed; S =:= asked, owed(A)) || A <- Shard],
+            assert_balanced(),
+            %% the shard heals; the owed agents are replayed and their reports delivered
+            persistent_term:put({?MODULE, healed}, true),
+            await(fun() ->
+                      yuzu_gw_upstream ! guardian_tick,
+                      lists:all(fun(A) -> ets:member(Ledger, A) end, Shard)
+                  end),
+            [?assertEqual([{A, verdict(A)}], ets:lookup(Ledger, A)) || A <- Shard],
+            ?assertEqual(0, c(forward_lost)),
+            ?debugFmt("CH-12: ~b agents given up after ~b rounds, none lost, all replayed", [N, R])
+        end)
+    after
+        persistent_term:erase({?MODULE, healed}),
+        ets:delete(Ledger)
+    end.
+
+ch12_a_timeouts_on_a_shard() -> ch12_shard(timeout_answer(), 30).
+ch12_b_internal_on_a_shard() -> ch12_shard(status13(), 30).
+ch12_c_unacknowledged_on_a_shard() -> ch12_shard({ok, #{acknowledged => false}, #{}}, 30).
+ch12_d_a_lone_failing_agent() -> ch12_shard(status13(), 1).
