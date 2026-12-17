@@ -535,8 +535,8 @@ metadata:
     newline separator if the file does not end with one. The file must already
     exist and be a regular file. A link anywhere in the path is refused (on
     macOS name /private/tmp, not /tmp); optional base_dir restricts access.
-    Not atomic: an append that fails part way answers partial with
-    bytes_appended, and one not answered within its deadline may have appended
+    Maximum content size is 100 MB. Not atomic: an append that fails part
+    way answers partial with bytes_appended, and one not answered within its deadline may have appended
     some or all of the bytes.
   tags: [filesystem, action, logging, configuration]
 

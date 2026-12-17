@@ -502,6 +502,32 @@ TEST_CASE("files plugin: replace and delete_lines hand the write the bytes they 
     }
 }
 
+TEST_CASE("files plugin: append refuses content over 100 MB before any write", "[agent][filesystem_plugin][write]") {
+    const auto plugin_path = find_filesystem_plugin();
+    if (plugin_path.empty()) {
+        require_plugin_or_skip();
+        return;
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    REQUIRE(handle.has_value());
+
+    yuzu::test::TempDir dir{"yuzu_test_fs_append_cap_"};
+    fs::create_directories(dir.path);
+    const std::string path = (fs::canonical(dir.path) / "f").generic_string(); // never opened: the seam answers
+
+    yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_file_write_for_test(nullptr, false); }};
+    yuzu::agent::detail::set_file_write_for_test(&counted_write, true);
+    g_write_calls = 0;
+
+    const std::string over((100U << 20) + 1, 'a');
+    const std::array<YuzuParam, 2> params{{{"path", path.c_str()}, {"content", over.c_str()}}};
+    yuzu::agent::LocalDispatcher d;
+    const auto r = d.run(handle->descriptor(), "append", params);
+    CHECK(r.rc == 1);
+    CHECK(r.captured.find("error|content too large (104857601 bytes, max 104857600)") != std::string::npos);
+    CHECK(g_write_calls == 0);
+}
+
 TEST_CASE("files plugin: file_hash reads through the bounded chunk reads",
           "[agent][filesystem_plugin][file_hash]") {
     const auto plugin_path = find_filesystem_plugin();

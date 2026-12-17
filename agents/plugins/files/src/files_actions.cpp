@@ -2479,6 +2479,11 @@ struct FileActions {
         const auto target = front_door(ctx, path, params.get("base_dir"));
         if (!target)
             return 1;
+        if (content.size() > kContentMaxBytes) {
+            ctx.write_output(
+                std::format("error|content too large ({} bytes, max {})", content.size(), kContentMaxBytes));
+            return 1;
+        }
         auto refused = admit_target(ctx, *target);
         if (!refused)
             return 1;
