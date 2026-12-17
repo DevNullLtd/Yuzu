@@ -86,6 +86,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio> // renameat
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -163,6 +164,7 @@ struct PosixFdOps {
     ssize_t (*write)(int, const void*, std::size_t) = &::write;
     int (*renameat)(int, const char*, int, const char*) = &::renameat;
     int (*unlinkat)(int, const char*, int) = &::unlinkat;
+    int (*mkdirat)(int, const char*, mode_t) = &::mkdirat;
     std::chrono::steady_clock::time_point (*now)() = [] { return std::chrono::steady_clock::now(); };
 };
 inline constexpr PosixFdOps kRealFdOps{};
@@ -582,6 +584,7 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
     if (ok) {
         FdOwner dir(ops, raw);
         ok = ops.fsync(dir.get()) == 0;
+        // floor-ok: FdOwner (close() result is the write's durability check)
         ok = dir.close() == 0 && ok;
     }
     if (ok)
@@ -628,6 +631,7 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
     if (const auto o = detail::write_chunks(ops, file.get(), bytes, opts.stop_at, done);
         o != WriteOutcome::written)
         return {.outcome = o};
+    // floor-ok: FdOwner (close() result is the write's durability check)
     if (ops.fsync(file.get()) != 0 || file.close() != 0)
         return {.outcome = WriteOutcome::io};
     if (const auto o = detail::judge_leaf(ops, parent, leaf, opts, st, present);
@@ -680,6 +684,7 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
                                   : detail::write_chunks(ops, raw, "\n", kNever, separator);
     if (o == WriteOutcome::written)
         o = detail::write_chunks(ops, raw, bytes, kNever, done);
+    // floor-ok: FdOwner (close() result is the write's durability check)
     if (o == WriteOutcome::written && (ops.fsync(raw) != 0 || file.close() != 0))
         o = WriteOutcome::io;
     if (o != WriteOutcome::written && separator + done > 0)
@@ -716,6 +721,7 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
     if (const auto o = detail::write_chunks(ops, raw, bytes, opts.stop_at, done);
         o != WriteOutcome::written)
         return {.outcome = o};
+    // floor-ok: FdOwner (close() result is the write's durability check)
     if (ops.fsync(raw) != 0 || file.close() != 0)
         return {.outcome = WriteOutcome::io};
     made.dismiss();
@@ -742,7 +748,7 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
     bool removed = true;
     {
         const int raw = directory
-                            ? ::mkdirat(parent, name.c_str(), 0700)
+                            ? ops.mkdirat(parent, name.c_str(), 0700)
                             : ops.openat(parent, name.c_str(),
                                          O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (raw < 0)
