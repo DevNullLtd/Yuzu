@@ -16,7 +16,10 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 The server creates the `outbound_connection_store` schema at its first start and refuses to start if
 the schema or its secret codec cannot be opened. There is nothing to configure. `pg_dump` covers the
 new tables; as for every secret column, restore a dump together with the matching KEK files. Nothing
-sends a request yet and there is no management API yet. See
+sends a request yet and there is no management API yet. A KEK rotate or re-wrap is now answered
+`409` while a connection credential is being written (a credential write gives up after 2 seconds
+of waiting for another write, so it cannot hold that up), and a connection credential write is
+refused while a rotation or re-wrap runs. See
 [outbound connections](../outbound-connections.md).
 
 ## ⚠️ Breaking: `version_gte` / `version_lte` compare exact digit strings, and a version with a suffix matches neither (#10161)
@@ -1585,6 +1588,10 @@ The `Decommission:Delete` grant is the authority for this removal, including fro
 
 **Rollback.** There is no supported rollback: returning to a build without this change is outside the deployment contract (see "Deployment contract (hard cutover)"). There is no schema change and no migration, and memberships removed by a decommission do not come back.
 
+## Behaviour change: an MCP stream follows the credential it was opened with
+
+A `GET` or streamed `POST` stream on `/mcp/v1/` ends with `credential_revoked` when the credential it was opened with stops authenticating. After a token rotation, open a new stream with the new token on the same `Mcp-Session-Id`. Do not re-send a streamed `POST` to do so, because its command may already have been dispatched; poll `get_execution_status` by `execution_id`.
+
 ## ⚠️ Breaking: SSE execution streams revalidate the caller and end at a maximum lifetime (#7815, #3788)
 
 **In short.** Affected: any client that holds `GET /api/v1/events`, `GET /sse/executions/{id}` or `GET /events` open. To do: reconnect when the stream ends, whether it ends with `stream-renew`, `stream-closed` or nothing you recognise. The end is a clean end of the body, so a client that reconnects only on a transport error will stop receiving.
@@ -2534,7 +2541,7 @@ The `GET` deny runs after the kill switches, the `Origin` check, the protocol-ve
 
 **What to do.** For a service-scoped integration, use a token without `scope_service` if it needs the `GET` channel. A service-scoped token cannot dispatch through `execute_instruction` (the `Execution:Execute` check refuses it), so there is no streamed dispatch for it to rely on; it can poll `GET /api/v1/executions/{execution_id}` for an execution once an agent in its service scope has a status row for it, and before that the call answers `404` (#5557). A service-scoped integration that needs an event stream can use `GET /api/v1/events?execution_id=...`, which is gated by the fleet-read confinement and admits a service-scoped token when RBAC enforcement is in effect and the token's authority ceiling holds `Execution:Read`; it admits the token only once an agent in its service scope has a status row for the execution (#5557). For a client that sees `404` on a session id it still believes is live, call `initialize` again with the credential it is actually using; an SDK client that follows the MCP specification does this on its own, and it is safe because the original session is not terminated. Alert rules need no change; add `service_scoped` and `credential_mismatch` to any dashboard that breaks `yuzu_mcp_stream_rejects_total` out by `reason`.
 
-**Residuals.** Two credentials of one user in the same class are interchangeable on a session. The class does not include JIT admin elevation, which is per-request state: a non-elevated cookie session that obtains an elevated session's id could receive that session's replayed frames. Only cookie sessions can be elevated, and they are refused at `/mcp/v1/` by the tier requirement (#4309, next section), which closes this replay path. The session id (128-bit, returned only in the `initialize` response header) is still bearer-like within its class and should be protected like a credential. Stream liveness is principal-level: the class is checked when the stream attaches and is not re-derived from the live credential afterwards (the per-tick credential recheck compares the principal only, and the per-tick session check compares the class captured at attach). Sessions are in-memory per server replica, so there is no schema change and no change to high availability.
+**Residuals.** Two credentials of one user in the same class are interchangeable on a session. The class does not include JIT admin elevation, which is per-request state: a non-elevated cookie session that obtains an elevated session's id could receive that session's replayed frames. Only cookie sessions can be elevated, and they are refused at `/mcp/v1/` by the tier requirement (#4309, next section), which closes this replay path. The session id (128-bit, returned only in the `initialize` response header) is still bearer-like within its class and should be protected like a credential. Stream liveness follows the attach credential: the class is checked when the stream attaches, the per-tick credential recheck answers for the credential the stream was opened with, and the per-tick session check compares the class captured at attach. Sessions are in-memory per server replica, so there is no schema change and no change to high availability.
 
 **Switching class strands sessions.** The per-principal session cap (fixed at 8; there is no flag for it) counts by principal, not by class. A client that switches class keeps its old-class sessions counted until the 30-minute idle TTL passes (a stranded session that still has an attached stream is kept alive by the stream's per-tick liveness check, which slides the TTL, until that stream disconnects), so the new class can meet `-32010` (`429`, "Session limit reached"). The `-32010` hint to end an unused session via `DELETE` cannot be followed by a client that has switched class, because the `DELETE` answers `404`. Recover by sending `DELETE` with the old credential, by waiting out the idle TTL once no stream is attached, or by restarting the server; there is no administrator reap path.
 

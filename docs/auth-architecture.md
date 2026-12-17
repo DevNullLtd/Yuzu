@@ -1623,7 +1623,7 @@ auto-reverts — so a compromised everyday session is not a standing admin sessi
   not recalled; a `POST /api/v1/elevate` that already passed its eligibility check
   can wait on the unassign's session-row lock and complete just after the unassign
   commits (an accepted, documented residual in the same family as re-elevation); an
-  open MCP stream revalidates identity only, not elevation
+  open MCP stream revalidates its attach credential only, not elevation
   (`AuthRoutes::revalidate_stream`), whereas the three execution event streams close when an
   elevation change alters their fleet-read answer (`docs/executions-history-ladder.md`); a throw from the post-commit local drop is
   caught in `RbacStore` (logged and counted in `RbacStore::local_session_drop_failures`,
@@ -5248,6 +5248,8 @@ and handler resolves again. One principal per request is therefore enforced as o
 - The pin is applied in `resolve_session`, and also in the in-request credential check
   behind `revalidate_stream` (the workflow run's step boundary) and in the elevation routes,
   which validate the cookie directly.
+- `mcp::revalidate_attached` opens a scope for each recheck of an MCP stream, pinned to the
+  attach credential.
 - An audit row or analytics event written after the pinned credential stopped resolving
   still names the request's first actor. That record is never an authorization input.
 
@@ -5263,7 +5265,8 @@ reads and their MCP twin add ` now=<account>` to their `failure` row
 remains but the pin answers first. A route with no such row writes none.
 
 Not covered by the pin: held-open response providers (they run after post-routing; the three
-SSE execution streams compare the attach credential themselves), background threads, a resolution made on
+SSE execution streams compare the attach credential themselves, and the MCP stream pumps open
+their own scope for each recheck), background threads, a resolution made on
 another thread during a request, and the credential classes that do not resolve a session
 through `resolve_session` (SCIM bearer, device tokens, agent gRPC).
 
