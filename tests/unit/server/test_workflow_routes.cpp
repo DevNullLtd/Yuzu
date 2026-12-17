@@ -5532,14 +5532,15 @@ TEST_CASE(
     h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
         yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown, "Execution",
         yuzu::server::authz::Operation::Execute};
-    std::atomic<bool> server_stopping{false};
-    h.workflows->set_should_stop([&server_stopping] {
-        return server_stopping.load() ? yuzu::server::WorkflowStopLevel::kStop
+    // Shared ownership: h's closures hold the flag, so it outlives them whatever the declaration order.
+    auto server_stopping = std::make_shared<std::atomic<bool>>(false);
+    h.workflows->set_should_stop([server_stopping] {
+        return server_stopping->load() ? yuzu::server::WorkflowStopLevel::kStop
                                       : yuzu::server::WorkflowStopLevel::kNone;
     });
     // The server begins stopping while attempt one is in flight; the engine then finds it when it
     // decides whether to make the retry.
-    h.dispatch_side_effect = [&] { server_stopping = true; };
+    h.dispatch_side_effect = [server_stopping] { server_stopping->store(true); };
 
     auto res = h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
     REQUIRE(res);
