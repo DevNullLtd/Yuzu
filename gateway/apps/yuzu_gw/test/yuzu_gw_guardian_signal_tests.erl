@@ -65,6 +65,16 @@ guardian_signal_test_() ->
        fun an_absent_session_keeps_the_row_for_120_s/0},
       {"plan v3 row 15: the absence clock restarts when the session comes back",
        fun the_absence_clock_restarts_when_the_session_returns/0},
+      {"R2 (erl2-1, sec2-2): 250 acknowledged rows of absent agents, all older than a live agent's, do not hold its replay or its hold, and are reaped after 120 s of absence",
+       {timeout, 120, fun absent_acked_rows_do_not_take_the_window/0}},
+      {"R2 (perf2-2): 1,200 sessionless unacknowledged rows, all older than a live agent's, do not delay its hold or its replay",
+       {timeout, 120, fun sessionless_rows_do_not_take_the_window/0}},
+      {"R2: rows of agents that cannot get room (their peer is full) do not take the replay window from an agent that can",
+       fun rows_without_room_do_not_take_the_replay_window/0},
+      {"R2 (sec2-2): a no_custody row and an acknowledged owed row of an agent with NO session are reaped 120 s after the first tick that missed it, from the same clock; of a LIVE session they are never deleted, however long it is silent",
+       {timeout, 120, fun the_reaper_covers_acked_and_no_custody_rows_of_absent_agents/0}},
+      {"R2: the absence clock of an acknowledged row restarts when the session returns, and a registry that is unavailable starts no clock and clears the one running",
+       {timeout, 120, fun the_reaper_clock_restarts_and_ignores_an_unavailable_registry/0}},
       {"plan v3 row 15: the reaper deletes only the row it read",
        fun the_reaper_deletes_only_the_row_it_read/0},
       {"plan v3 2.1: every signal carries the session id of the row",
@@ -225,6 +235,19 @@ tick(Now, Gate, Sig) -> yuzu_gw_guardian_signal:tick(Now, Gate, Sig).
 
 open() -> #{held => 0, bytes => 0, max => 250000, max_bytes => 268435456}.
 wide() -> #{held => 0, bytes => 0, max => 100000000, max_bytes => 1 bsl 50}.
+
+%% The registry's deregistration is a cast: wait until the tick's own lookup says the session is
+%% gone, so the next tick cannot find it.
+deregister_sync(Agent, Spy) ->
+    ok = yuzu_gw_registry:deregister_agent(Agent),
+    Spy ! stop,
+    Wait = fun Loop(0) -> erlang:error({session_still_registered, Agent});
+               Loop(N) -> case yuzu_gw_registry:lookup_local_session(Agent) of
+                              error -> ok;
+                              _     -> timer:sleep(5), Loop(N - 1)
+                          end
+           end,
+    Wait(400).
 
 owed(A) -> yuzu_gw_guardian_store:owed(A).
 state_of(A) -> case owed(A) of none -> none; #{state := S} -> S end.
@@ -646,16 +669,162 @@ the_absence_clock_restarts_when_the_session_returns() ->
     Spy = session(agent(1)),
     S2 = tick(101 * ?SEC, closed, S1),
     ?assertEqual([{agent(1), hold, false}], signals()),
-    ok = yuzu_gw_registry:deregister_agent(agent(1)),
-    Spy ! stop,
+    ok = deregister_sync(agent(1), Spy),
     %% gone again: 120 s from the first miss AFTER the return, not from the first one. The
-    %% tick looks for a session only when a signal is due (the hold of 60 s after the one
-    %% just sent, at 161 s), so that is where the new absence starts.
-    S3 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S2, lists:seq(102, 280)),
+    %% clock looks for a session on every tick (R2: a row that is not hold-due is reaped by it
+    %% too), so the new absence starts at the next tick, 102 s.
+    S3 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S2, lists:seq(102, 221)),
     ?assertMatch(#{state := owed}, owed(agent(1))),
-    _ = tick(281 * ?SEC, closed, S3),
+    _ = tick(222 * ?SEC, closed, S3),
     ?assertEqual(none, owed(agent(1))),
     ?assertEqual(1, dropped(absent)).
+
+%%%===================================================================
+%%% R2: the candidate window and the reaper (erl2-1, perf2-2, sec2-2)
+%%%===================================================================
+
+%% An owed row made by the session of Agent, with the hold it was sent (so a tick finds it due
+%% again only after 60 s) and, when Acked, acknowledged.
+owed_with_hold(Agent, Peer, SinceMs, Acked) ->
+    Hold = <<"gwg-h-", Agent/binary>>,
+    {ok, created, _} = yuzu_gw_guardian_store:mark(Agent, #{session => <<"s-", Agent/binary>>,
+                                                            peer => Peer, from => upstream},
+                                                   SinceMs, Hold),
+    Acked andalso ({ok, _} = yuzu_gw_guardian_store:ack_hold(Agent, Hold)),
+    ok.
+
+gone_agent(I) -> iolist_to_binary(["sig-gone-", integer_to_list(I)]).
+
+%% Bench scenario of erl2-1 (gov-prb/erl/bench/reap.erl): 250 acknowledged rows of agents with no
+%% session, every one older than the one live agent's. The 200 oldest ready rows used to be the
+%% window, so the live agent was never asked; and an acknowledged row never reached the reaper.
+absent_acked_rows_do_not_take_the_window() ->
+    [ok = owed_with_hold(gone_agent(I), <<"10.0.0.2">>, I, true) || I <- lists:seq(1, 250)],
+    _ = session(agent(1)),
+    ok = owed_with_hold(agent(1), <<"10.0.0.3">>, 1000, false),
+    S1 = tick(2 * ?SEC, ?OPEN, yuzu_gw_guardian_signal:new()),
+    %% the live agent is asked on the FIRST tick
+    ?assertEqual([{agent(1), replay, false}], [X || {_, replay, _} = X <- signals()]),
+    ?assertMatch(#{state := asked}, owed(agent(1))),
+    %% 120 s of unbroken absence from that tick: every acknowledged row of a gone agent goes,
+    %% counted, and the live agent's row stays
+    S2 = lists:foldl(fun(T, S) -> tick(T * ?SEC, ?OPEN, S) end, S1, lists:seq(3, 121)),
+    ?assertEqual(0, dropped(absent)),
+    _ = tick(122 * ?SEC, ?OPEN, S2),
+    ?assertEqual(250, dropped(absent)),
+    [?assertEqual(none, owed(gone_agent(I))) || I <- [1, 100, 250]],
+    ?assertNotEqual(none, owed(agent(1))).
+
+%% perf2-2: a sessionless row that is not acknowledged took a hold slot (500) and a replay slot
+%% (200) before the session was looked at.
+sessionless_rows_do_not_take_the_window() ->
+    %% their holds were sent at 0 and are all due at 70 s; the live agent's was sent later, so
+    %% it sorts after every one of them
+    [ok = owed_with_hold(gone_agent(I), <<"10.0.0.2">>, I, false) || I <- lists:seq(1, 1200)],
+    _ = session(agent(1)),
+    {ok, created, _} = yuzu_gw_guardian_store:mark(agent(1), #{session => <<"s-", (agent(1))/binary>>,
+                                                               peer => <<"10.0.0.3">>, from => upstream},
+                                                   5000, <<"gwg-live">>),
+    _ = tick(70 * ?SEC, ?OPEN, yuzu_gw_guardian_signal:new()),
+    Sent = signals(),
+    ?assert(lists:member({agent(1), replay, false}, Sent)),
+    %% asked first, so no hold is due for it; the next hold of the agent is a minute on
+    #{ask_id := _} = owed(agent(1)),
+    ?assertEqual(asked, state_of(agent(1))),
+    %% the hold window alone: the replay is not asked (closed gate), the live row is still sent
+    %% its hold, whatever the 1,200 older rows are
+    ok = yuzu_gw_guardian_store:mark_owed(agent(2), 6000),
+    _ = session(agent(2)),
+    {ok, _} = yuzu_gw_guardian_store:stamp_hold(owed(agent(2)), <<"gwg-live-2">>, 6000),
+    _ = tick(100 * ?SEC, closed, yuzu_gw_guardian_signal:new()),
+    ?assert(lists:member({agent(2), hold, true}, signals())).
+
+%% Candidates that fail the room test used to stay in the 200-row window, tick after tick: an
+%% agent whose peer has no room for another tail must not keep the agents behind it waiting.
+rows_without_room_do_not_take_the_replay_window() ->
+    %% the peer share of a 1,000-entry hold is 768 entries, and 400 held entries of the peer
+    %% leave no room for even one more tail (400 + 384 > 768)
+    application:set_env(yuzu_gw, guardian_hold_max, 1000),
+    yuzu_gw_guardian_store:delete_table(),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    Same = <<"198.51.100.9">>,
+    Origin = #{session => undefined, peer => Same},
+    [{ok, _} = yuzu_gw_guardian_store:admit(<<"other">>, #{plugin => <<"__guard__">>, payload => <<N:32>>},
+                                            Origin, 0) || N <- lists:seq(1, 400)],
+    %% 250 live agents of that peer, owed longest, then one agent on another address
+    [begin
+         A = gone_agent(I),
+         _ = session(A),
+         ok = yuzu_gw_guardian_store:mark_owed(A, Origin, I)
+     end || I <- lists:seq(1, 250)],
+    _ = session(agent(1)),
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), #{session => undefined, peer => <<"203.0.113.1">>},
+                                          5000),
+    _ = tick(61 * ?SEC, wide(), yuzu_gw_guardian_signal:new()),
+    ?assertEqual([{agent(1), replay, false}], [R || {_, replay, _} = R <- signals()]),
+    application:unset_env(yuzu_gw, guardian_hold_max).
+
+%% Rows that are not acknowledged are reaped by the same clock as before; the rows the old
+%% pass never looked at (acknowledged, no_custody) are reaped by it too, 120 s after the first
+%% tick that found no session for them; a live session's row is never deleted by silence.
+the_reaper_covers_acked_and_no_custody_rows_of_absent_agents() ->
+    ok = owed_with_hold(gone_agent(1), <<"10.0.0.2">>, 0, true),
+    ok = owed_with_hold(gone_agent(2), <<"10.0.0.2">>, 0, false),
+    ok = owed_with_hold(gone_agent(3), <<"10.0.0.2">>, 0, false),
+    {ok, #{state := no_custody}} = yuzu_gw_guardian_store:no_custody(gone_agent(3)),
+    _ = session(agent(1)),
+    ok = owed_with_hold(agent(1), <<"10.0.0.3">>, 0, true),
+    _ = session(agent(2)),
+    ok = owed_with_hold(agent(2), <<"10.0.0.3">>, 0, false),
+    {ok, #{state := no_custody}} = yuzu_gw_guardian_store:no_custody(agent(2)),
+    S1 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end,
+                     yuzu_gw_guardian_signal:new(), lists:seq(1, 120)),
+    [?assertNotEqual(none, owed(gone_agent(I))) || I <- [1, 2, 3]],
+    ?assertEqual(0, dropped(absent)),
+    S2 = tick(121 * ?SEC, closed, S1),
+    [?assertEqual(none, owed(gone_agent(I))) || I <- [1, 2, 3]],
+    ?assertEqual(3, dropped(absent)),
+    %% a live session is silent for ten minutes: nothing of it is deleted
+    _ = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S2, lists:seq(122, 720)),
+    ?assertMatch(#{state := owed, hold_acked := true}, owed(agent(1))),
+    ?assertMatch(#{state := no_custody}, owed(agent(2))),
+    ?assertEqual(3, dropped(absent)).
+
+the_reaper_clock_restarts_and_ignores_an_unavailable_registry() ->
+    ok = owed_with_hold(gone_agent(1), <<"10.0.0.2">>, 0, true),
+    ok = owed_with_hold(gone_agent(2), <<"10.0.0.2">>, 0, true),
+    %% 100 s of absence, then the session of agent 1 is back for one tick
+    S1 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end,
+                     yuzu_gw_guardian_signal:new(), lists:seq(1, 100)),
+    Spy = session(gone_agent(1)),
+    S2 = tick(101 * ?SEC, closed, S1),
+    ok = deregister_sync(gone_agent(1), Spy),
+    %% 120 s from the FIRST miss: agent 2 (missing since tick 1) goes at 121, agent 1, whose
+    %% clock the session's return cleared, 120 s after its own first miss, at 222
+    S3 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S2, lists:seq(102, 120)),
+    S4 = tick(121 * ?SEC, closed, S3),
+    ?assertEqual(none, owed(gone_agent(2))),
+    ?assertNotEqual(none, owed(gone_agent(1))),
+    S5 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S4, lists:seq(122, 221)),
+    ?assertNotEqual(none, owed(gone_agent(1))),
+    S6 = tick(222 * ?SEC, closed, S5),
+    ?assertEqual(none, owed(gone_agent(1))),
+    %% a registry that answers `unavailable' is no evidence of absence: no clock starts, and the
+    %% one running is cleared (so the 120 s count again from the first miss after it)
+    ok = owed_with_hold(gone_agent(3), <<"10.0.0.2">>, 0, true),
+    ok = meck:new(yuzu_gw_registry, [passthrough, no_link]),
+    try
+        ok = meck:expect(yuzu_gw_registry, lookup_local_session, fun(_) -> {error, unavailable} end),
+        S7 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S6, lists:seq(223, 500)),
+        ?assertNotEqual(none, owed(gone_agent(3))),
+        ok = meck:expect(yuzu_gw_registry, lookup_local_session, fun(_) -> error end),
+        S8 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S7, lists:seq(501, 620)),
+        ?assertNotEqual(none, owed(gone_agent(3))),
+        _ = tick(621 * ?SEC, closed, S8),
+        ?assertEqual(none, owed(gone_agent(3)))
+    after
+        meck:unload(yuzu_gw_registry)
+    end.
 
 %% The reaper decides on the row it read; a give-up that marked the agent again since is a
 %% new episode, which an old absence does not own.

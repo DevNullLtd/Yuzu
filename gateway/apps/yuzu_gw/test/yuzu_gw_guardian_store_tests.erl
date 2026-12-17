@@ -1189,6 +1189,29 @@ no_custody_for_a_reply_is_fenced_by_id_and_session_test() ->
         ?assertMatch({ok, #{state := no_custody}}, S:no_custody(d, <<"gwg-hold-d">>, undefined))
     end).
 
+%% R2: `infinity' reads every ready row (the tick walks them until its room is spent), and the
+%% no_custody rows can be read for the absence pass as exactly the rows they are.
+owed_ready_has_no_window_and_no_custody_rows_are_readable_test() ->
+    with_store([], fun() ->
+        S = yuzu_gw_guardian_store,
+        [ok = S:mark_owed(list_to_binary("a" ++ integer_to_list(I)), I) || I <- lists:seq(1, 450)],
+        ?assertEqual(200, length(S:owed_ready(1000, 200))),
+        ?assertEqual(450, length(S:owed_ready(1000, infinity))),
+        ?assertEqual(<<"a1">>, hd(S:owed_ready(1000, infinity))),
+        ?assertEqual(0, length(S:owed_ready(1000, 0))),
+        ?assertEqual([], S:no_custody_rows()),
+        {ok, _} = S:no_custody(<<"a7">>),
+        [{<<"a7">>, #{state := no_custody, agent := <<"a7">>} = Row}] = S:no_custody_rows(),
+        ?assertEqual(449, length(S:owed_ready(1000, infinity))),
+        ?assertEqual(449, length(S:owed_rows())),
+        %% a give-up leaves a no_custody row as it is, so the row as read is the row deleted, once
+        ok = S:mark_owed(<<"a7">>, 2000),
+        ?assert(S:delete_owed(Row)),
+        ?assertNot(S:delete_owed(Row)),
+        ?assertEqual(none, S:owed(<<"a7">>)),
+        ?assertEqual([], S:no_custody_rows())
+    end).
+
 %% FLIPPED (plan v3 row 6, UP-18): a delivered report no longer resets Rounds. The reset let a
 %% partial admission pin the backoff at its first step (a frame of the agent got through in every
 %% round, so every round started again at 60 s), which is what eight replays in a few minutes

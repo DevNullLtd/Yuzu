@@ -34,9 +34,13 @@
 %%%   the repeats (plan v3 2.2 rows 1, 2, 4, 14). The down channel drops a command under
 %%%   stream backpressure, so a single send is not a promise. A row that is `asked' is
 %%%   not `owed' and is sent no hold.
+%%%   A row whose agent has no session (any `owed' row, acknowledged or not, and any `no_custody'
+%%%   row) is sent nothing, takes none of the hold or replay places of an agent that has one, and
+%%%   is deleted after 120 s without a session, unbroken (R2); a row of a live session never is.
 %%% - `replay': an `owed' agent past its NotBeforeMs is asked to replay (the row becomes
 %%%   `asked', with the ask's own id, which is on the signal) when the gate is open and a
-%%%   full tail fits, oldest first, at most 200 new agents a tick. The gate is open when the
+%%%   full tail fits, oldest first, at most 200 new agents a tick (the candidates are every ready
+%%%   row, walked until the room is spent: a row that cannot be asked takes no place). The gate is open when the
 %%%   upstream process is running, the aggregate breaker is closed (or half_open with a Guardian
 %%%   forward delivered in the last 30 s), an upstream call succeeded in the last 30 s (a
 %%%   heartbeat flush included) and no failure is shared by the node, that is, no failing head
@@ -277,7 +281,13 @@ timeout_one(Now, Agent, #{ask_ms := AskMs, session := RowSession} = Row,
     end.
 
 %% New replays: the agents that are owed and ready, oldest first, as many as the gate, the
-%% room and the per-tick limit allow. The owed rows are read only when one can go.
+%% room and the per-tick limit allow. The owed rows are read only when one can go. EVERY ready
+%% row is a candidate, read before any filter and walked until the room is spent: a row whose
+%% agent has no session, no room of its own or no room at its peer is skipped without using up
+%% a place, so the agents behind it are asked within the tick, however many such rows are older
+%% (plan v3 R2: a window cut at 200 before these tests let 200 rows nobody could ask hold the
+%% window shut for every other agent). The cost is one registry read per ready row per tick, and
+%% a few table reads more for the rows with a session, never a signal.
 replay(_Now, closed, Sig) ->
     Sig;
 replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes} = Gate,
@@ -297,18 +307,8 @@ replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes} =
             %% The peer is the third level of the room (plan v3 section 5): its limits and the
             %% tails its asked rows already reserve, counted once and raised as each ask is made.
             PeerCtx0 = peer_context(),
-            %% More candidates than room: an agent whose own frames are still draining, or whose
-            %% peer has no room for another tail, is skipped for this tick and the next one in
-            %% line takes its place.
-            {Left, Sig1, _PeerCtx} =
-                lists:foldl(fun(_Agent, {0, Acc, Ctx}) -> {0, Acc, Ctx};
-                               (Agent, {Left, Acc, Ctx}) ->
-                                    case replay_one(Now, Agent, Limits, Ctx, Acc) of
-                                        {asked, Acc1, Ctx1} -> {Left - 1, Acc1, Ctx1};
-                                        {not_asked, Acc1}   -> {Left, Acc1, Ctx}
-                                    end
-                            end, {Room, Sig, PeerCtx0},
-                            yuzu_gw_guardian_store:owed_ready(Now, ?REPLAYS_PER_TICK)),
+            {Left, Sig1} = replay_each(yuzu_gw_guardian_store:owed_ready(Now, infinity), Room,
+                                       Now, Limits, PeerCtx0, Sig),
             %% The probe clock starts only with a replay that went: a probe that found no room or no
             %% session starts none.
             case Gate of
@@ -319,13 +319,28 @@ replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes} =
             Sig
     end.
 
+%% Walk the candidates until Left asks are made; a candidate that cannot be asked costs nothing.
+replay_each(_Agents, 0, _Now, _Limits, _Ctx, Sig) ->
+    {0, Sig};
+replay_each([], Left, _Now, _Limits, _Ctx, Sig) ->
+    {Left, Sig};
+replay_each([Agent | Rest], Left, Now, Limits, Ctx, Sig) ->
+    case replay_one(Now, Agent, Limits, Ctx, Sig) of
+        {asked, Sig1, Ctx1} -> replay_each(Rest, Left - 1, Now, Limits, Ctx1, Sig1);
+        {not_asked, Sig1}   -> replay_each(Rest, Left, Now, Limits, Ctx, Sig1)
+    end.
+
 replay_one(Now, Agent, Limits, PeerCtx, #sig{frames = Frames} = Sig) ->
     %% Whether the agent has a session is asked BEFORE the row moves: a miss changes nothing
     %% here (the hold phase of the tick keeps the absence clock and decides the row's end).
-    PeerKey = peer_key_of(Agent),
-    case agent_has_room(Agent, Limits) andalso peer_has_room(PeerKey, PeerCtx)
-         andalso yuzu_gw_registry:lookup_local_session(Agent) of
-        {ok, _Session} ->
+    %% (the cheap test first: a row with no session is the commonest candidate that cannot go)
+    PeerKey = case yuzu_gw_registry:lookup_local_session(Agent) of
+                  {ok, _} -> peer_key_of(Agent);
+                  _       -> no_session
+              end,
+    case PeerKey =/= no_session andalso agent_has_room(Agent, Limits)
+         andalso peer_has_room(PeerKey, PeerCtx) of
+        true ->
             Id = new_id(),
             case yuzu_gw_guardian_store:ask(Agent, Id, Now) of
                 {ok, #{session := RowSession, unanswered := Unanswered}} ->
@@ -344,7 +359,8 @@ replay_one(Now, Agent, Limits, PeerCtx, #sig{frames = Frames} = Sig) ->
                 _GoneOrMoved ->
                     {not_asked, Sig}
             end;
-        _NoRoomOrNoSession ->
+        false ->
+            %% no session, or no room of the agent's or its peer's: nothing changes
             {not_asked, Sig}
     end.
 
@@ -397,24 +413,60 @@ agent_has_room(Agent, #{max_per_agent := MaxPerAgent, max_bytes := MaxBytes}) ->
         andalso yuzu_gw_guardian_store:agent_bytes(Agent) + ?RESERVE_BYTES
                     =< yuzu_gw_guardian_store:agent_bytes_limit(MaxBytes).
 
-%% Holds (plan v3 2.2 row 2, 4.1): every `owed' row whose agent has not answered `held' to its
-%% current hold, and whose last hold is 60 s old (or that has never been sent one), is sent a new
-%% hold with a new id, with no limit on how often, at most 500 in a tick: the ones never sent a
-%% hold first, then the longest waiting. The first hold of a row is normally sent by whoever
-%% made the row (first_hold/1), so those rows are only renewals; a row made without one (a test,
-%% a lost cast) is served here. An agent whose session is missing is sent nothing and its row
-%% is kept: the absence clock starts (or goes on), and a row whose agent has been without a
-%% session for 120 s, unbroken, is deleted if it is still the row this tick read (row 15). The
-%% id goes on the row first, by a swap of exactly the row read, so the reply to it finds it;
-%% a lost swap sends nothing (the row changed, and its writer sends what it needs to).
+%% Holds (plan v3 2.2 row 2, 4.1) and the reaper of the rows that have no session (row 15).
+%%
+%% Every `owed' and `no_custody' row is looked up in the registry once per tick, and what that
+%% says decides which of the two things happens to it; neither can use up the other's place
+%% (plan v3 R2):
+%%  - an agent WITH a live session: its `owed' row, unless the agent has answered `held' to the
+%%    row's current hold, is a candidate for a new hold when its last hold is 60 s old (or it
+%%    never was sent one), with a new id and no limit on how often, at most 500 in a tick: the
+%%    ones never sent a hold first, then the longest waiting. The candidates are only rows with a
+%%    session, so rows nobody can be sent a hold never take one of the 500 places. The first
+%%    hold of a row is normally sent by whoever made the row (first_hold/1), so those rows are
+%%    only renewals; a row made without one (a test, a lost cast) is served here. The id goes on
+%%    the row first, by a swap of exactly the row read, so the reply to it finds it; a lost swap
+%%    sends nothing (the row changed, and its writer sends what it needs to). A row of a LIVE
+%%    session is never deleted here, whatever the agent has or has not answered: silence is
+%%    handled by the signals (hold again, the replay timeout), never by deleting the row.
+%%  - an agent with NO session (the registry answers `error': none, or the process is gone):
+%%    nothing is sent and the row is kept; the absence clock starts (or goes on), whatever the
+%%    row's state or hold: `owed' acknowledged or not, or `no_custody'. A row whose agent has been
+%%    without a session for 120 s, unbroken, is deleted if it is still the row this tick read.
+%%    The clock is the tick's own (monotonic ms), and a session that returns clears it.
+%%  - a registry that cannot answer (`{error, unavailable}': it is restarting, its table is
+%%    gone) is no evidence either way: the row is left alone and its clock is cleared, so the 120 s
+%%    count again from the first tick that is told the session is missing.
+%% An `asked' row is not looked at: its own timeout (60 to 180 s) turns it into an `owed' row,
+%% which this pass then reaps if its agent is gone.
 hold(Now, #sig{absent = Absent} = Sig) ->
-    Rows = yuzu_gw_guardian_store:owed_rows(),
-    Due = [Row || {_A, #{hold_acked := false} = Row} <- Rows, hold_due(Row, Now)],
+    Rows = yuzu_gw_guardian_store:owed_rows() ++ yuzu_gw_guardian_store:no_custody_rows(),
+    {Live, Gone, Absent1} = split_by_session(Rows, Absent),
+    Sig1 = Sig#sig{absent = Absent1},
+    Sig2 = lists:foldl(fun({Agent, Row}, Acc) -> absent(Now, Agent, Row, Acc) end, Sig1, Gone),
+    Due = [Row || #{state := owed, hold_acked := false} = Row <- Live, hold_due(Row, Now)],
     Ordered = lists:sort(fun(#{hold_ms := A}, #{hold_ms := B}) -> hold_order(A) =< hold_order(B) end,
                          Due),
-    lists:foldl(fun(Row, Acc) -> hold_one(Now, Row, Acc) end,
-                Sig#sig{absent = maps:with([A || {A, _} <- Rows], Absent)},
+    lists:foldl(fun(Row, Acc) -> hold_one(Now, Row, Acc) end, Sig2,
                 lists:sublist(Ordered, ?HOLDS_PER_TICK)).
+
+%% The rows with a live session (the rows only), the rows with none (with their agent), and the
+%% absence clocks cut to the agents that have a row and have none: an agent seen live, or of
+%% which the registry could not say, starts over.
+split_by_session(Rows, Absent) ->
+    {Live, Gone, Keep} =
+        lists:foldl(fun({Agent, Row}, {L, G, K}) ->
+                            case yuzu_gw_registry:lookup_local_session(Agent) of
+                                {ok, _Session}      -> {[Row | L], G, K};
+                                {error, unavailable} -> {L, G, K};
+                                _NoSession          ->
+                                    {L, [{Agent, Row} | G], case Absent of
+                                                                #{Agent := First} -> K#{Agent => First};
+                                                                _                 -> K
+                                                            end}
+                            end
+                    end, {[], [], #{}}, Rows),
+    {Live, Gone, Keep}.
 
 %% Never sent first, then by the time of the last send.
 hold_order(undefined) -> -1 bsl 62;
@@ -434,7 +486,10 @@ hold_one(Now, #{agent := Agent, session := RowSession, hold_ms := Last} = Row, #
                 stale ->
                     Sig
             end;
+        {error, unavailable} ->
+            Sig;
         _NoSession ->
+            %% the session went since this tick's read: the clock the pass keeps goes on
             absent(Now, Agent, Row, Sig)
     end.
 

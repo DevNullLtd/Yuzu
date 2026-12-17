@@ -139,7 +139,7 @@
 -export([note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
          ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, owed/1,
-         owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, asked_rows/0, asked_count/0,
+         owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, no_custody_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
          scan/0, scan_index/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
@@ -846,23 +846,38 @@ owed_oldest_ms() ->
         error:badarg -> undefined
     end.
 
-%% @doc Up to Limit agents in state `owed' whose NotBeforeMs has passed at NowMs, the
-%% longest owed first.
--spec owed_ready(integer(), non_neg_integer()) -> [term()].
-owed_ready(NowMs, Limit) when is_integer(NowMs), is_integer(Limit), Limit >= 0 ->
+%% @doc Up to Limit agents (`infinity': every one) in state `owed' whose NotBeforeMs has passed
+%% at NowMs, the longest owed first. The tick reads them all and stops when the room is spent,
+%% so a row that cannot be asked (no session, no room) never takes the place of one that can.
+-spec owed_ready(integer(), non_neg_integer() | infinity) -> [term()].
+owed_ready(NowMs, Limit) when is_integer(NowMs), (is_integer(Limit) andalso Limit >= 0)
+                                                 orelse Limit =:= infinity ->
     try ets:select(?TABLE, [{pat_agent('$1', #{state => owed, since_ms => '$2',
                                               not_before_ms => '$3'}),
                              [{'=<', '$3', NowMs}], [{{'$2', '$1'}}]}]) of
-        Ready -> [A || {_, A} <- lists:sublist(lists:sort(Ready), Limit)]
+        Ready -> [A || {_, A} <- first_of(lists:sort(Ready), Limit)]
     catch
         error:badarg -> []
     end.
+
+first_of(List, infinity) -> List;
+first_of(List, Limit)    -> lists:sublist(List, Limit).
 
 %% @doc Every row in state `owed' with its agent, as owed/1 reads it (for a reader that
 %% decides on a row and may have to delete exactly that row: delete_owed/1 takes it back).
 -spec owed_rows() -> [{term(), owed_row()}].
 owed_rows() ->
     try [{A, row_map(T)} || {A, T} <- ets:select(?TABLE, [{pat_agent('$1', #{state => owed}), [],
+                                                           [{{'$1', '$_'}}]}])]
+    catch error:badarg -> []
+    end.
+
+%% @doc Every row in state `no_custody' with its agent, as owed/1 reads it (for the tick's
+%% absence pass: the row of an agent that has no session any more is deleted, as exactly the row
+%% read, by delete_owed/1).
+-spec no_custody_rows() -> [{term(), owed_row()}].
+no_custody_rows() ->
+    try [{A, row_map(T)} || {A, T} <- ets:select(?TABLE, [{pat_agent('$1', #{state => no_custody}), [],
                                                            [{{'$1', '$_'}}]}])]
     catch error:badarg -> []
     end.
