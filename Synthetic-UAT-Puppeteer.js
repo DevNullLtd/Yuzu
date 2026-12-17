@@ -22,8 +22,9 @@ const BASE_URL = process.env.YUZU_URL || 'http://127.0.0.1:8080';
 const USERNAME = process.env.YUZU_USER || 'admin';
 const PASSWORD = process.env.YUZU_PASS || 'adminpassword1';
 
-// Cross-platform path selection: set YUZU_AGENT_OS=windows to use Windows paths
-const IS_WINDOWS = (process.env.YUZU_AGENT_OS || 'linux').toLowerCase() === 'windows';
+// Cross-platform path selection: set YUZU_AGENT_OS=windows or macos to use that OS's paths
+const AGENT_OS = (process.env.YUZU_AGENT_OS || 'linux').toLowerCase();
+const IS_WINDOWS = AGENT_OS === 'windows';
 
 const HEADED = process.argv.includes('--headed');
 const SLOW_MO = process.argv.includes('--slow') ? 200 : 0;
@@ -42,9 +43,12 @@ const INTER_COMMAND_PAUSE_MS = 500;
 // expected_behaviour: 'rows' = expect result rows, 'any' = may return 0 rows
 //
 // Cross-platform: filesystem paths use P() helper for Windows/Linux compat.
-// Set YUZU_AGENT_OS=windows to use Windows paths.
+// Set YUZU_AGENT_OS=windows to use Windows paths. A macOS path is given where the action reads
+// through no link: /etc and /tmp are links there.
 
-function P(linuxPath, winPath) { return IS_WINDOWS ? winPath : linuxPath; }
+function P(linuxPath, winPath, macPath = linuxPath) {
+  return IS_WINDOWS ? winPath : AGENT_OS === 'macos' ? macPath : linuxPath;
+}
 
 const COMMANDS = [
   // ─── Example / Diagnostics ───
@@ -176,15 +180,15 @@ const COMMANDS = [
                                         'File exists check',   'rows'],
   [`files list_dir path=${P('/tmp', 'C:\\\\Windows\\\\Temp')}`,
                                         'Directory listing',   'any'],
-  [`files file_hash path=${P('/etc/hosts', 'C:\\\\Windows\\\\System32\\\\cmd.exe')}`,
+  [`files file_hash path=${P('/etc/hosts', 'C:\\\\Windows\\\\System32\\\\cmd.exe', '/private/etc/hosts')}`,
                                         'File hash',           'rows'],
-  [`files read path=${P('/etc/hosts', 'C:\\\\Windows\\\\System32\\\\drivers\\\\etc\\\\hosts')}`,
+  [`files read path=${P('/etc/hosts', 'C:\\\\Windows\\\\System32\\\\drivers\\\\etc\\\\hosts', '/private/etc/hosts')}`,
                                         'Read file',           'rows'],
   [`files get_acl path=${P('/etc/hosts', 'C:\\\\Windows\\\\System32\\\\cmd.exe')}`,
                                         'File ACL',            'any'],
-  [`files search_dir path=${P('/tmp', 'C:\\\\Windows\\\\Temp')} pattern="*"`,
+  [`files search_dir root=${P('/tmp', 'C:\\\\Windows\\\\Temp', '/private/tmp')} pattern="*"`,
                                         'Search directory',    'any'],
-  [`files search_content path=${P('/etc/hosts', 'C:\\\\Windows\\\\System32\\\\drivers\\\\etc\\\\hosts')} pattern="localhost"`,
+  [`files search_content path=${P('/etc/hosts', 'C:\\\\Windows\\\\System32\\\\drivers\\\\etc\\\\hosts', '/private/etc/hosts')} pattern="localhost"`,
                                         'Search file content', 'any'],
   ...(IS_WINDOWS ? [
     ['files get_signature path=C:\\\\Windows\\\\System32\\\\cmd.exe',
