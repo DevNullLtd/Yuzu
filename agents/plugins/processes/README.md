@@ -5,9 +5,9 @@
 |---|---|
 | **What it does** | Process listing — enumerate and query running processes |
 | **Version** | 0.1.0 |
-| **Kind** | Collector · read-only · gathered (crossplatform.process.list, crossplatform.process.query) |
+| **Kind** | Collector · read-only · gathered (crossplatform.process.list, crossplatform.process.query, crossplatform.process.detail) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `list` (definition `crossplatform.process.list`) · `list_hashed` · `list_tree` · `query` (definition `crossplatform.process.query`) |
+| **Actions** | `detail` (definition `crossplatform.process.detail`) · `list` (definition `crossplatform.process.list`) · `list_hashed` · `list_tree` · `query` (definition `crossplatform.process.query`) |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
 <!-- END GENERATED -->
@@ -36,6 +36,7 @@ flowchart LR
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
+| `detail` | ✅ supported · rung 1 · NtQuerySystemInformation + limited process and token queries + LookupAccountSidW | ✅ supported · rung 1 · libproc + getsid + getpwuid_r | ✅ supported · rung 1 · /proc/<pid>/stat, status, io and fd + getpwuid_r |
 | `list` | ✅ supported · rung 1 · CreateToolhelp32Snapshot | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) | ✅ supported · rung 1 · /proc enumeration |
 | `list_hashed` | ✅ supported · rung 1 · CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256 | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256 | ✅ supported · rung 1 · /proc enumeration + readlink(/proc/<pid>/exe) + SHA-256 |
 | `list_tree` | ✅ supported · rung 1 · CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256 | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256 | ✅ supported · rung 1 · /proc enumeration + readlink(/proc/<pid>/exe) + SHA-256 |
@@ -43,8 +44,17 @@ flowchart LR
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
-- **`list_hashed` / Linux** — CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable
-- **`list_tree` / Linux** — CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable
+- **`detail` / Windows** — owner_id is the token user's SID; real_uid and controlling_tty are unsupported; CONSTRAINED/PARTIAL when a process refuses a query: processes:detail:permission_denied
+- **`detail` / macOS** — integrity_rid and elevated are unsupported; a non-root agent is refused fields of other users' processes: processes:detail:permission_denied; cpu_time_100ns is unsupported in a translated agent
+- **`detail` / Linux** — arch, integrity_rid and elevated are unsupported; io and handles of another user's process need CAP_SYS_PTRACE; CONSTRAINED/PARTIAL when a field is refused: processes:detail:permission_denied
+- **`list` / macOS** — CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: processes:filter_unevaluated
+- **`list` / Linux** — CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: processes:filter_unevaluated
+- **`list_hashed` / Windows** — CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated
+- **`list_hashed` / macOS** — CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated
+- **`list_hashed` / Linux** — CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a process: processes:filter_unevaluated
+- **`list_tree` / Windows** — CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated
+- **`list_tree` / macOS** — CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated
+- **`list_tree` / Linux** — CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a process: processes:filter_unevaluated
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -72,6 +82,12 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 <!-- BEGIN GENERATED: plugin-doc-gen inputs -->
 | Definition | Parameter | Type | Required | Default | Constraints | Description |
 |---|---|---|---|---|---|---|
+| `crossplatform.process.detail` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. |
+| `crossplatform.process.detail` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "sshd". On Linux and macOS a name of 15 bytes or more may have been cut by the kernel: a process whose name is the start of this text is left out and counted as unevaluated. |
+| `crossplatform.process.detail` | `user` | string | no | - | maxLength 512 | Only processes owned by this account: a decimal uid or an account name on Linux and macOS, a SID, DOMAIN\name or name on Windows. Names are compared exactly on Linux and macOS and without regard to ASCII case on Windows. An id is compared by its value. Under an account name, a process whose owner has no name is counted as unevaluated, so a host with owners that no account has reads partial. |
+| `crossplatform.process.detail` | `min_age` | int64 | no | - | minimum 0 | Only processes that started at least this many seconds ago, e.g. 3600. |
+| `crossplatform.process.list` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. Unset lists every process. |
+| `crossplatform.process.list` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "svchost". Unset lists every process. On Linux and macOS a name of 15 bytes or more may have been cut by the kernel: a process whose name is the start of this text is left out and makes the answer partial. |
 | `crossplatform.process.query` | `name` | string | yes | - | minLength 1 · maxLength 256 | Case-insensitive substring to match against process names, 1-256 characters, e.g. "svchost" or "launchd". All processes whose name contains this string are returned; an empty string is rejected by the plugin as a missing parameter. |
 <!-- END GENERATED -->
 
@@ -101,6 +117,46 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 Pipe-delimited rows via `write_output()`, one line per process (or, for `query`, one `found|` line plus zero or more matching rows). A field is never omitted for width — `list_hashed`/`list_tree` always carry the full field count, with an empty (not `-`) string where the executable path or hash could not be resolved. A process name (or path) containing `|`, CR, or LF has those bytes replaced with a space, and a trailing backslash is folded to `/` (it would otherwise glue onto the next `|`); other backslashes are kept. This applies to `list`, `query`, `list_hashed` and `list_tree` alike (`processes_rows.hpp`), so the pipe format can never desync.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
+**`crossplatform.process.detail` — `row_kind|pid|ppid|name|owner_id|owner_name|owner_name_status|real_uid|start_unix_ms|age_seconds|state|cpu_time_100ns|resident_bytes|private_bytes|threads|handles|io_read_bytes|io_write_bytes|session_id|controlling_tty|integrity_rid|elevated|arch|start_token|list_verdict|list_causes|rows_read|rows_matched|rows_written|exited|torn|refused|unidentified|names_unread|filter_unevaluated`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `row_kind` | string | `process` `summary` | Windows, Linux, macOS | `process` | Row shape discriminator (the wire row's leading tag). Values: process (one per process that passed the filters), summary (exactly one, always last, in an answer that was not refused). Both kinds have every column: a process row leaves the summary columns empty and the summary row leaves the process columns empty, so the summary row is a data row to column matchers, with empty process columns. |
+| `pid` | int64 | - | Windows, Linux, macOS | `1936` | process rows: the process identifier. Values: integer; empty on the summary row. |
+| `ppid` | string | - | Windows, Linux, macOS | `1` | process rows: the parent process identifier. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `name` | string | - | Windows, Linux, macOS | `sshd` | process rows: the process's short name (Linux: the kernel's comm, at most 15 bytes; macOS: the kernel's process name; Windows: the image file name); empty when the process could not be identified. Values: free text. |
+| `owner_id` | string | - | Windows, Linux, macOS | `1000` | process rows: the id of the account the process runs as: the effective uid on Linux and macOS, the SID of the user of the process token on Windows. Values: a decimal uid or an S-1-... SID, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `owner_name` | string | - | Windows, Linux, macOS | `www-data` | process rows: the account name behind owner_id (Windows: DOMAIN\name); empty unless owner_name_status is ok. Values: free text. |
+| `owner_name_status` | string | - | Windows, Linux, macOS | `ok` | process rows: why owner_name has or lacks a value. Values: ok, not_found (no account has the id), lookup_failed, oversized, invalid_id, not_attempted (no lookup was made: no owner id, past the id limit or past the time budget), or the cause of the name read when it did not complete: deadline_exceeded, call_in_progress, abandoned_call_pending. |
+| `real_uid` | string | - | Linux, macOS | `1000` | process rows: the real uid; unsupported on Windows. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `start_unix_ms` | string | - | Windows, Linux, macOS | `1765900000000` | process rows: when the process started, in milliseconds since the Unix epoch. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `age_seconds` | string | - | Windows, Linux, macOS | `3600` | process rows: whole seconds from the start time to the moment the answer was built, 0 for a start time later than that. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `state` | string | - | Windows, Linux, macOS | `sleeping` | process rows: the scheduler state. Values: running, sleeping, uninterruptible, idle, stopped, traced, zombie, dead, unknown, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. Windows answers running, sleeping or stopped, from the states of the threads of the process. |
+| `cpu_time_100ns` | string | - | Windows, Linux, macOS | `125000000` | process rows: user plus system CPU time so far, in 100 ns units; unsupported in a macOS agent running translated. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `resident_bytes` | string | - | Windows, Linux, macOS | `10485760` | process rows: resident memory in bytes (Windows: the working set). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `private_bytes` | string | - | Windows, Linux, macOS | `4194304` | process rows: private memory in bytes (Linux: RssAnon; macOS: the physical footprint; Windows: private commit). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `threads` | string | - | Windows, Linux, macOS | `4` | process rows: the number of threads. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `handles` | string | - | Windows, Linux, macOS | `32` | process rows: open descriptors on Linux and macOS, open handles on Windows. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `io_read_bytes` | string | - | Windows, Linux, macOS | `1048576` | process rows: bytes read (Linux: block I/O; macOS: disk I/O; Windows: every read transfer). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `io_write_bytes` | string | - | Windows, Linux, macOS | `524288` | process rows: bytes written (Linux: block I/O; macOS: disk I/O; Windows: every write transfer). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `session_id` | string | - | Windows, Linux, macOS | `1` | process rows: the session id (Linux and macOS: the POSIX session; Windows: the logon session number). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `controlling_tty` | string | - | Linux, macOS | `34816` | process rows: the device number of the controlling terminal, 0 when there is none; unsupported on Windows. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `integrity_rid` | string | - | Windows | `8192` | process rows: the integrity level of the process token as its RID, e.g. 8192 medium, 12288 high; Windows only, unsupported elsewhere. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `elevated` | string | - | Windows | `false` | process rows: whether the process token is elevated; Windows only, unsupported elsewhere. Values: true, false, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `arch` | string | - | Windows, macOS | `arm64` | process rows: the architecture the process runs as; unsupported on Linux. Values: x86, x64, arm, arm64, unknown, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `start_token` | string | - | Windows, Linux, macOS | `133456789012345678` | process rows: an identity stamp for the process in platform-relative units; compare it only with another stamp of the same pid on the same device. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. |
+| `list_verdict` | string | - | Windows, Linux, macOS | `complete` | summary row: whether the answer is whole. Values: complete, partial (see list_causes), not_listed (no process could be listed). Empty on process rows. |
+| `list_causes` | string | - | Windows, Linux, macOS | `permission_denied` | summary row: why the answer is partial or not listed, comma-joined; empty when complete and on process rows. Values: row_cap, cut_time_budget, torn (a pid changed hands and has no row), byte_budget, filter_unevaluated, the cause of any field of a matched process that was not read (permission_denied, resource_exhausted, oversized, budget_exhausted, unreadable), unidentified, owner_names_capped, owner_names_cut_time_budget, owner_names_unread, owner_names:<cause>, and for not_listed os_error_<code>, empty, malformed, over_ceiling, exception, deadline_exceeded, call_in_progress, abandoned_call_pending. |
+| `rows_read` | int64 | - | Windows, Linux, macOS | `612` | summary row: processes the listing returned, before filters. Values: integer; empty on process rows. |
+| `rows_matched` | int64 | - | Windows, Linux, macOS | `3` | summary row: processes that passed every filter. Values: integer; empty on process rows. |
+| `rows_written` | int64 | - | Windows, Linux, macOS | `3` | summary row: process rows written; less than rows_matched only when the byte budget stopped the answer. Values: integer; empty on process rows. |
+| `exited` | int64 | - | Windows, Linux, macOS | `0` | summary row: listed pids that were gone when they were read. Values: integer; empty on process rows. |
+| `torn` | int64 | - | Windows, Linux, macOS | `0` | summary row: pids that changed hands during the read and have no row. Values: integer; empty on process rows. |
+| `refused` | int64 | - | Windows, Linux, macOS | `2` | summary row: matched processes with at least one field the OS refused. Values: integer; empty on process rows. |
+| `unidentified` | int64 | - | Windows, Linux, macOS | `0` | summary row: matched processes whose identity could not be read: a pid and one cause. Values: integer; empty on process rows. |
+| `names_unread` | int64 | - | Windows, Linux, macOS | `0` | summary row: processes whose owner name could not be read and that no filter ruled out. Values: integer; empty on process rows. |
+| `filter_unevaluated` | int64 | - | Windows, Linux, macOS | `0` | summary row: processes a set filter could not be checked against; they have no row. Values: integer; empty on process rows. |
+
 **`crossplatform.process.list` — `pid|name`**
 
 | Field | Type | Values | Available | Example | Description |
@@ -204,7 +260,7 @@ The plugin declares a typed status in three cases: on Linux, `list_hashed` and `
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash 9139daeb45d2
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id · leg-hash 85509cd48634
 
 ```
 == action=list
@@ -270,9 +326,14 @@ proc|2448|svchost.exe
 proc|2456|svchost.exe
 … 12 of 84 rows shown
 [result_status] UNDECLARED / UNKNOWN
+
+== action=detail name=winlogon.exe
+process|9400|7204|winlogon.exe|S-1-5-18|NT AUTHORITY\SYSTEM|ok|unsupported|1796980802822|528464|sleeping|11875000|15265792|2703360|4|279|20480|0|2|unsupported|16384|true|x64|134414544028220911|||||||||||
+summary||||||||||||||||||||||||complete||226|1|1|0|0|0|0|0|0
+[result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash 9139daeb45d2
+**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders · leg-hash 85509cd48634
 
 ```
 == action=list
@@ -327,9 +388,14 @@ proc|413|1|/System/Library/CoreServices/powerd.bundle/powerd|a27da6756b7d513bace
 found|true
 proc|1|/sbin/launchd
 [result_status] UNDECLARED / UNKNOWN
+
+== action=detail pid=3828
+process|3828|3813|plugin-capture|1000|jsmith|ok|1000|1797508592971|0|running|2654735|41664512|13435432|2|3|34177024|0|3800|0|unsupported|unsupported|arm64|43341415393751|||||||||||
+summary||||||||||||||||||||||||complete||874|1|1|0|0|0|0|0|0
+[result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash 9139daeb45d2
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders · leg-hash 85509cd48634
 
 ```
 == action=list
@@ -351,6 +417,13 @@ proc|8|1|plugin-capture|e4afbc5e655b3942d6ee315b307eb4449358d82f0c86fe127bdd5312
 found|true
 proc|1|sh
 [result_status] UNDECLARED / UNKNOWN
+
+== action=detail
+process|1|0|sh|<uid>|<account>|ok|<uid>|<start-ms>|0|sleeping|0|1937408|106496|1|6|0|0|0|34816|unsupported|unsupported|unsupported|<start-token>|||||||||||
+process|2|1|sleep|<uid>|<account>|ok|<uid>|<start-ms>|0|sleeping|0|8208384|1294336|1|6|0|0|0|34816|unsupported|unsupported|unsupported|<start-token>|||||||||||
+process|3|1|plugin-capture|<uid>|<account>|ok|<uid>|<start-ms>|0|sleeping|400000|66273280|3608576|2|9|7843840|0|0|34816|unsupported|unsupported|unsupported|<start-token>|||||||||||
+summary||||||||||||||||||||||||complete||3|3|3|0|0|0|0|0|0
+[result_status] UNDECLARED / UNKNOWN
 ```
 <!-- END GENERATED -->
 
@@ -365,9 +438,10 @@ proc|1|sh
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/processes/src/processes_plugin.cpp` · `agents/plugins/processes/src/processes_rows.hpp`
+- Plugin: `agents/plugins/processes/src/processes_detail_answer.hpp` · `agents/plugins/processes/src/processes_detail_rows.hpp` · `agents/plugins/processes/src/processes_filters.hpp` · `agents/plugins/processes/src/processes_plugin.cpp` · `agents/plugins/processes/src/processes_rows.hpp`
 - Definitions: `content/definitions/processes.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
-- Tests: none found by name
+- Tests: `tests/test_processes_definition.py` · `tests/unit/test_processes_detail_answer.cpp` · `tests/unit/test_processes_detail_rows.cpp` · `tests/unit/test_processes_filters.cpp` · `tests/unit/test_processes_local_dispatcher.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md`
 <!-- END GENERATED -->
