@@ -898,6 +898,17 @@ inline constexpr std::chrono::seconds kFileHashLimit{300};
     }
 }
 
+// One whole read of a file an action reads in full or line by line: up to kContentMaxBytes, within
+// kContentReadLimit, stopped by a cancelled command or by `consume`.
+template <class Consume>
+[[nodiscard]] yuzu::shared::fs_read::StreamResult stream_file(const yuzu::shared::fs_read::ContentChunkFn& chunks,
+                                                              Consume&& consume) {
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    return yuzu::shared::fs_read::stream_content(
+        chunks, {.max_bytes = kContentMaxBytes, .deadline = now() + kContentReadLimit}, now,
+        [] { return yuzu::agent::subprocess_cancel_requested(); }, std::forward<Consume>(consume));
+}
+
 // The whole of a file an action rewrites, the stamp it carried and the mounts its write refuses.
 struct Original {
     std::string bytes;
@@ -912,15 +923,10 @@ struct Original {
     if (!refused)
         return std::nullopt;
     Original out{.refused_mounts = std::move(*refused)};
-    const auto now = [] { return std::chrono::steady_clock::now(); };
-    const auto result = fr::stream_content(
-        chunk_reader(target, out.refused_mounts),
-        {.max_bytes = kContentMaxBytes, .deadline = now() + kContentReadLimit}, now,
-        [] { return yuzu::agent::subprocess_cancel_requested(); },
-        [&out](std::string_view piece) {
-            out.bytes += piece;
-            return true;
-        });
+    const auto result = stream_file(chunk_reader(target, out.refused_mounts), [&out](std::string_view piece) {
+        out.bytes += piece;
+        return true;
+    });
     if (result.end != fr::StreamEnd::ok || !result.stamp) {
         ctx.write_output(std::format("error|{}", stream_failure(result)));
         return std::nullopt;
@@ -1435,17 +1441,13 @@ struct FileActions {
         };
         bool first = true;
         bool binary = false;
-        const auto now = [] { return std::chrono::steady_clock::now(); };
-        const auto result = fr::stream_content(
-            *chunks, {.max_bytes = kContentMaxBytes, .deadline = now() + kContentReadLimit}, now,
-            [] { return yuzu::agent::subprocess_cancel_requested(); },
-            [&](std::string_view piece) {
-                // Binary detection: a NUL in the first 512 bytes of the first chunk.
-                binary = std::exchange(first, false) && piece.substr(0, 512).find('\0') != std::string_view::npos;
-                if (!binary)
-                    fr::feed_lines(carry, piece, take);
-                return !binary;
-            });
+        const auto result = stream_file(*chunks, [&](std::string_view piece) {
+            // Binary detection: a NUL in the first 512 bytes of the first chunk.
+            binary = std::exchange(first, false) && piece.substr(0, 512).find('\0') != std::string_view::npos;
+            if (!binary)
+                fr::feed_lines(carry, piece, take);
+            return !binary;
+        });
         if (binary) {
             ctx.write_output("error|file appears to be binary");
             return 1;
@@ -2226,14 +2228,10 @@ struct FileActions {
                 ++match_count;
             }
         };
-        const auto now = [] { return std::chrono::steady_clock::now(); };
-        const auto result = fr::stream_content(
-            *chunks, {.max_bytes = kContentMaxBytes, .deadline = now() + kContentReadLimit}, now,
-            [] { return yuzu::agent::subprocess_cancel_requested(); },
-            [&](std::string_view piece) {
-                fr::feed_lines(carry, piece, take);
-                return match_count < max_matches; // enough matches: the rest of the file is not read
-            });
+        const auto result = stream_file(*chunks, [&](std::string_view piece) {
+            fr::feed_lines(carry, piece, take);
+            return match_count < max_matches; // enough matches: the rest of the file is not read
+        });
         const bool enough = result.end == fr::StreamEnd::stopped && match_count >= max_matches;
         if (result.end != fr::StreamEnd::ok && !enough) {
             ctx.write_output(std::format("error|{}", stream_failure(result)));
