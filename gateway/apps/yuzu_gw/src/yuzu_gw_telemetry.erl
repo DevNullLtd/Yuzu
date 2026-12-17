@@ -374,8 +374,9 @@ handle_event([yuzu, gw, upstream, notify_coalesced], #{count := N}, _Meta, _Conf
 %% `forward_delivered`, `forward_returned` (reason ttl, attempts, poison, server_rejecting, crashed: handed back to the agent,
 %% which can send it again only if it keeps its own copy, the agent half of this work) or `forward_lost` (reason rejected, no_custody: gone) or is still
 %% held, so accepted = delivered + returned + lost (those reasons) + held. A refusal at
-%% admission is counted too, but was never accepted: queue_full, bytes_full and
-%% agent_full, peer_full as `forward_returned`, too_large and unavailable as `forward_lost`. Which
+%% admission is counted too, but was never accepted: queue_full, bytes_full,
+%% agent_full and peer_full as `forward_returned`; too_large, unavailable and no_custody_refused
+%% as `forward_lost`. Which
 %% reason is on which counter is the give-up table in yuzu_gw_guardian, the one source
 %% of both label sets below. `forward_retried` counts sends that failed and were held
 %% again. `forward_recovered` counts held forwards indexed again after a restart of
@@ -487,13 +488,14 @@ handle_event([yuzu, gw, guardian, owed_dropped], #{count := N}, Meta, _Config) -
 handle_event([yuzu, gw, guardian, hold_acked], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_holds_acked_total, [], N);
 
-%% An agent answered a replay (plan v3 rows 5, 6): `done' (the round covered everything),
+%% An agent answered a replay: `done' (the round covered everything),
 %% `unclean' (`done', but a report was given up again meanwhile) or `busy'.
 handle_event([yuzu, gw, guardian, replay_answered], #{count := N}, #{answer := Answer}, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_replay_answered_total,
                            [closed(Answer, guardian_replay_answers())], N);
 
-%% An agent answered a signal with a failure: its row stops all asking (row 7).
+%% An agent answered the current signal of its row with a failure that says it keeps no copy (one
+%% of the two texts, from its own session): the row stops all asking and holding.
 handle_event([yuzu, gw, guardian, no_custody], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_no_custody_total, [], N);
 

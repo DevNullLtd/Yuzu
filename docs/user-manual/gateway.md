@@ -2725,8 +2725,10 @@ read "What can still be lost" below before you rely on it.
     answer to an older id, any other word, or a failure that does not say the agent keeps no copy is
     counted in `yuzu_gw_guardian_signal_replies_dropped_total` and changes nothing. An agent build that
     stays silent is sent the hold every 60 s for as long as its row lasts (at most 500 holds a tick).
-    **After `held`, no further hold goes.** A report the gateway gives up on later only raises the
-    row's count of reports owed; no signal is sent for it until a replay is asked, and while the
+    **After `held`, no further hold goes until a replay is asked.** A report the gateway gives up on
+    later only raises the row's count of reports owed; no signal is sent for it until a replay is
+    asked (asking a replay clears the acknowledgement, and from then holds are sent again every 60 s
+    while the row is owed, until the agent answers `held` again), and while the
     replay gate is shut (the server cannot be reached, which is when reports are given up) none is sent
     for as long as it stays shut. In a test with the gate shut, no signal was sent in 300 s; that is the
     length of the test, not a limit. What keeps the later reports in the agent's copy is the freeze the
@@ -2776,11 +2778,12 @@ read "What can still be lost" below before you rely on it.
     `unknown __guard__ action` or `guardian engine not initialised` (a prefix match). Then the row
     becomes `no_custody` for the rest of the session, the agent is sent no further hold or replay, one
     rate-limited line is logged and `yuzu_gw_guardian_no_custody_total` and
-    `yuzu_gw_guardian_no_custody_agents` count it. Any other failure (a transient one such as the
-    agent's own `guardian dispatch threw (firewalled)`, a failure for an id the row has replaced, a
-    failure from another session) changes nothing: the agent keeps being asked, one rate-limited line is
-    logged, and it is counted in `yuzu_gw_guardian_signal_replies_dropped_total` with a success with
-    another word and an answer to a signal the row has since replaced. A report such an agent has
+    `yuzu_gw_guardian_no_custody_agents` count it. Any other failure changes nothing and the agent keeps
+    being asked: a failure whose text is not one of the two (a transient one such as the agent's own
+    `guardian dispatch threw (firewalled)`) is counted in `yuzu_gw_guardian_signal_replies_dropped_total`
+    and logged, rate limited; a failure that has one of the two texts but names an id the row has
+    replaced, or comes from another session, is counted there and not logged. A success with another
+    word and an answer to a signal the row has since replaced are counted there too. A report such an agent has
     given up on stays given up: the row is not owed.
   - **A signal not sent.** A signal goes through the agent's session process. If the agent has no
     session here, nothing is sent (`..._signal_not_sent_total`, reason `no_session`) and its row is
@@ -2846,7 +2849,8 @@ read "What can still be lost" below before you rely on it.
   - *Size.* The window holds the answers of at most the larger of 250,000 agents (`invalid_tracked_max`)
     and the hold's entry cap (`guardian_hold_max`, up to 1,000,000); the same number bounds the
     per-report return counts. At about 120 bytes an entry that is about 30 MB at the default and up
-    to 120 MB, for each of the two maps (an estimate, not a measurement). When it is full a new answer evicts a `rejected`
+    to 120 MB (the design's own figure, measured with 48-byte agent ids; the per-report return counts have
+    the same bound and are not in it). When it is full a new answer evicts a `rejected`
     entry (the older half first); a `delivered` entry is never evicted, because evicting one would let
     a flood of new rejecting identities turn the brake ON. With nothing to evict the answer is not
     recorded and is counted in `yuzu_gw_guardian_brake_unrecorded_total{kind}` (`rejected` or
@@ -2932,8 +2936,10 @@ read "What can still be lost" below before you rely on it.
   reaches `peer_full` sooner and recovers about half as fast as a fleet with its own addresses; the
   same holds for every agent when a layer 4 balancer hides the real addresses (a listener in
   `transport` mode behind it). Configure the listener's origin so real addresses are seen, or set
-  the divisor to 1 (a key read at start, so the change takes effect at the next gateway start) and
-  accept that one address can then take the whole hold. A rise of `returned{reason="peer_full"}` with nearly all sessions at
+  the divisor to 1 and accept that one address can then take the whole hold. The key is read at
+  start, so the change needs a gateway restart, which discards the hold and every owed row and
+  disconnects every agent of the node: do it only if its agents can take the disconnect (agents
+  without the #5183 fix stay wedged after a gateway restart). A rise of `returned{reason="peer_full"}` with nearly all sessions at
   one address is the sign, and that setting is the off switch for it. This bounds a
   hostile peer, it does not stop one that controls many addresses and many enrolled devices.
 - **Frame size cap.** The whole report is capped at 128 KiB. A frame is refused at the moment of
@@ -2956,7 +2962,7 @@ read "What can still be lost" below before you rely on it.
   keeps the older ones it already holds; a refusal never evicts. So after a long outage the server
   can receive an old held verdict (up to the TTL old) while a newer one from the same agent was
   refused, and it can show that superseded verdict until the agent reports again. The refusal is
-  counted in `returned_total`, so a rise in `queue_full`, `bytes_full` or `agent_full` is the sign
+  counted in `returned_total`, so a rise in `queue_full`, `bytes_full`, `agent_full` or `peer_full` is the sign
   that the server's view of some agents may be stale.
 - **Byte budget on a small container.** When `guardian_hold_max_bytes` is not set and the gateway can
   read a memory limit (the same one the memory shedder uses: the smaller of host memory and the cgroup
@@ -3001,18 +3007,19 @@ written by the VM, and whether it contains the held frames has not been checked.
   limit the shedder uses, but never below 8 MiB. At a 1.5 GiB limit that is about 230 MiB; the full
   256 MiB needs a limit of about 1.7 GiB; under about 53 MiB the 8 MiB minimum applies and a warning
   is logged. A value you set yourself is never clamped.
-- Sizing guide: **about 1.5 GiB for a fleet of up to a few thousand agents, with every buffer full at
-  once, at the defaults.** During a long server outage the peak is the sum of the gateway's base use
-  (235 to 325 MB at 30 agents; about 42 KiB an idle agent at 5,000 agents and about 35.5 KiB at 20,000,
-  development build, see "Idle memory and CPU"), the held stream-status notifications (about 0.9 KB
-  each, so about 160 MB for the 180,000 the default cap allows, which is sized for 60,000
-  connections), the heartbeat buffer (64 MiB) and the Guardian hold (about 390 MB), which is about 950
-  MB before your own fleet's base. The 1.5 GiB leaves about 550 MB for that base and for the storm
-  peak, which holds for a few thousand idle agents (5,000 x 42 KiB is about 210 MB) and is not
-  derived for 20,000 or 60,000: for those, add the idle figure per agent to the 950 MB and size for
-  the peak, then see "Idle memory and CPU". If your limit is much lower, lower `guardian_hold_max`
-  and `guardian_hold_max_bytes` too (the byte budget cannot go below 8 MiB). These figures are
-  estimates, and the sum was not measured as one run on any fleet.
+- Sizing guide: **about 1.5 GiB, as a starting point for a fleet of a few thousand agents, with the
+  notification store, the heartbeat buffer and the Guardian hold all full at once, at the defaults.**
+  That is an estimate with these assumptions: the gateway's base use is the 235 to 325 MB measured at
+  30 agents, plus, for a fleet, an idle per-agent figure that was measured only on a development build
+  and is not a sizing figure (about 42 KiB an agent at 5,000 agents, about 35.5 KiB at 20,000: see
+  "Idle memory and CPU"); the held stream-status notifications are about 0.9 KB each, so about 160 MB
+  at the 180,000 that `sys.config.prod` ships for 60,000 connections (the built-in default is three per
+  connection); the heartbeat buffer is 64 MiB; and the Guardian hold is about 390 MB. Those add up to
+  about 950 MB before the fleet's own base, which leaves about 550 MB of the 1.5 GiB (my arithmetic:
+  5,000 agents x 42 KiB is about 210 MB). For a fleet of 20,000 or more, the headline is not derived:
+  add the idle figure per agent to the 950 MB, size for the storm peak, and measure. If your limit is
+  much lower, lower `guardian_hold_max` and `guardian_hold_max_bytes` too (the byte budget cannot go
+  below 8 MiB). The sum was not measured as one run on any fleet.
 
 **What can still be lost.**
 
@@ -3085,7 +3092,8 @@ down. A slot is freed when the agent answers `done` (or the replay times out), a
 new replays once a second, at most 200 a tick, so a freed slot is used again at the next tick. One
 source address may take only `guardian_hold_peer_divisor` of the hold (a quarter by default) and never
 less than two tails, so with every agent behind one address the slots are the byte share divided by
-768 KiB.
+768 KiB, rounded down (the last column is that arithmetic, not a measurement, except that 85 matches
+the measured one-address run below).
 
 | `guardian_hold_max_bytes` | replays out at once | of which one address (a quarter) |
 |---|---|---|
@@ -3095,8 +3103,8 @@ less than two tails, so with every agent behind one address the slots are the by
 | 1 GiB (the ceiling) | 325 at the default `guardian_hold_max` (the entry half: 125,000 / 384), 682 if you raise that to 524,000 | not derived here |
 
 **What was measured** (all of it with a stub server and agents simulated by processes on one machine;
-the scale test in the first review round, the others on the review bench at the tip `1fae1bbd28` of
-the work; **none re-measured since**, and the bench figures are upper bounds, because the simulated
+the scale test during the review of the work (the commit it ran at is not recorded), the others on the
+review bench at the tip `1fae1bbd28` of the work; **none re-measured since**, and the bench figures are upper bounds, because the simulated
 agent answers with no delay):
 
 | What | Where | Result |
@@ -3170,15 +3178,16 @@ What the first deployment of the hold and replay should expect, stated plainly:
   restart discards the hold and the owed rows, uncounted. Neither can be attributed to an agent.
 - **A report the server can never store cycles.** A report that fails on every try is returned
   (`poison`, after eight counted tries) and comes back with each replay, which the gateway spaces
-  with a backoff that climbs to 10 minutes, so it comes round about every 11 minutes (the plan's
-  figure, not measured) until the server refuses it as permanent (`rejected`, only once the server
+  with a backoff that climbs to 10 minutes, so it comes round about every 11 minutes (a design
+  estimate, not measured) until the server refuses it as permanent (`rejected`, only once the server
   change exists), a newer report of its rule replaces it, or an operator acts. The agent half
   is planned never to drop a report that is the current verdict of its rule for being replayed,
   so the cycle is visible, on `yuzu_gw_guardian_owed_oldest_age_seconds`, and not ended by a count.
 - **Agents behind one NAT address, or one IPv6 /64, share one quarter of the hold.** In an outage
   they reach `peer_full` sooner and recover about half as fast. Setting `guardian_hold_peer_divisor`
-  to 1 (read at start, so it takes effect at the next gateway start) turns the bound off at the price of
-  letting one address take the whole hold; a rise of `returned{reason="peer_full"}` with nearly all sessions at
+  to 1 turns the bound off at the price of letting one address take the whole hold; the key is read at
+  start, so that needs a gateway restart, which discards the hold and the owed rows: do it only if the
+  node's agents can take the disconnect (agents without the #5183 fix stay wedged after a gateway restart); a rise of `returned{reason="peer_full"}` with nearly all sessions at
   one address is the sign.
 - **Old agents are `no_custody`.** Every released agent answers a signal with a failure, so every
   give-up for them is lost (`no_custody`), and is the expected state of a fleet until an agent that

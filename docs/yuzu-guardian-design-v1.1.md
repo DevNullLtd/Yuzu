@@ -1135,8 +1135,9 @@ and the output starts with one of the two texts in
 does not know the action; `guardian_engine.cpp`, exit code 4) or `guardian engine not initialised`
 (an agent with no guardian engine; `agent.cpp`, exit code 1; the gateway does not read the exit
 code). Any other FAILURE, including the agent's backstop text `guardian dispatch threw (firewalled)`,
-changes nothing: it is counted in `yuzu_gw_guardian_signal_replies_dropped_total`, logged at a limited
-rate, and the gateway keeps sending that agent holds and replays. So a PR 4 agent that sends a signal
+changes nothing: it is counted in `yuzu_gw_guardian_signal_replies_dropped_total` (and logged at a
+limited rate, unless it has one of the two texts and names a replaced id or comes from another
+session), and the gateway keeps sending that agent holds and replays. So a PR 4 agent that sends a signal
 through that backstop is not recorded as keeping no copy, but nobody tells it so either: once it keeps
 a copy it must send no FAILURE for these two signals at all, and it must never begin any other
 output with either of the two texts.
@@ -1153,7 +1154,7 @@ output with either of the two texts.
 | Command id | `gwg-` and 16 lower-case hex digits | reserved: the session looks its pending commands up FIRST, so a server command id that starts `gwg-` still completes |
 | Words | `held`, `done`, `busy`; actions `hold`, `replay` | |
 
-The agent design the plan describes (not built, not in this repository) keeps the freeze as two
+The intended agent design (not built, not in this repository) keeps the freeze as two
 counters (holds received, and the count taken at the start of a resend), so a resend that completes
 releases only the holds it started with and a hold that arrives during a resend is kept; and it never
 drops the current verdict of a rule for being replayed, counting entries replayed eight or more times
@@ -1165,8 +1166,11 @@ shut):
 
 1. A hold is sent by the call that marks the row owed, and again every 60 s until the agent answers
    `held` to the row's current hold id. After that no hold goes to that row until a replay is asked
-   of it (which clears the acknowledgement); a replay that times out, or a `done` that left a report
-   outstanding, then sends a new hold at once.
+   of it: asking clears the acknowledgement. From then, while the row is `owed` (a `busy` answer, a
+   session that was not streaming, a `done` that left a report outstanding, a timeout) the hold is
+   sent again every 60 s, each time with a new id, until the agent answers `held` to the current one;
+   a timeout or such a `done` also sends one at once. A clean `done` settles the row and no hold
+   goes.
 2. A report given up after the `held` raises the row's generation and sends no signal. The row is
    `owed`, so it is asked to replay when the replay gate is open and there is room. While the gate is
    shut (the server unreachable, which is when reports are given up), nothing at all is sent to that
@@ -1179,8 +1183,8 @@ So for a report given up after `held`, the only thing that keeps it in the agent
 replay is what the one acknowledged hold did. The gateway relies on that: every report given up since
 the `held` must still be in the agent's copy when the replay round runs. Whether a hold's freeze
 covers reports given up after it was acknowledged, and how long it lasts without another hold, is NOT
-settled by this contract or by the plan (the plan states the freeze counters, not their duration),
-and a copy the agent frees while the gateway still owes it is a silent loss. It must be decided and
+settled by this contract or by the intended agent design (which states the freeze counters, not
+their duration), and a copy the agent frees while the gateway still owes it is a silent loss. It must be decided and
 written here before PR 4 is built. The sentence the governance review proposed, not adopted: "a
 freeze lasts until the replay round is answered, whatever is given up meanwhile". Tracked for the PR 4
 gate as CH2-4 / UP2-12.
@@ -1216,7 +1220,7 @@ banner of `yuzu_gw_upstream.erl`.
 is acknowledged). Nothing on this path answers `INVALID_ARGUMENT`, so `lost{rejected}` and the brake
 stay at 0 until PR 3. PR 3 must give each case an answer:
 
-| Case at the server today | Stored? | Plan rule | PR 3 answer |
+| Case at the server today | Stored? | Rule (section 7.4, 1 to 4) | PR 3 answer |
 |---|---|---|---|
 | New event | yes | | `acknowledged = true` (correct) |
 | Same event id, identical fields (a redelivery) | already | 3 | `acknowledged = true` (correct) |
@@ -1225,7 +1229,7 @@ stay at 0 until PR 3. PR 3 must give each case an answer:
 | A `__guard__` frame whose action is not `event` | no | not named; rule 2 by its wording (it can never be stored) | PR 3 decides; reading: `INVALID_ARGUMENT` |
 | A mislabelled frame (plugin is not `__guard__`, or a command id is set) | no | not named; rule 2 by its wording | PR 3 decides; the gateway never sends one, so reaching this is a gateway bug |
 | A store error | no | 1 | `acknowledged = false` |
-| Same event id, DIFFERENT fields (a collision) | no | not named: rule 3 covers only an identical duplicate | PR 3 decides; the plan assigns it no answer |
+| Same event id, DIFFERENT fields (a collision) | no | not named: rule 3 covers only an identical duplicate | PR 3 decides; rules 1 to 4 assign it no answer |
 | No guaranteed-state store wired | no | not named | PR 3 decides (a deployment state, not a property of the report) |
 | The detail field is too large | yes, with the field cleared | | `acknowledged = true` (correct) |
 
