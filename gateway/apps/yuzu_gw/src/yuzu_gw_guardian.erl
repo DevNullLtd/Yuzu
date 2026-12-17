@@ -183,8 +183,22 @@ give_up(AgentId, Reason, Count, Origin) when is_integer(Count), Count > 0, is_ma
     telemetry:execute([yuzu, gw, guardian, event_name(Counter)], #{count => Count},
                       #{reason => Reason}),
     case Owed of
-        true  -> yuzu_gw_guardian_store:mark_owed(AgentId, Origin, erlang:monotonic_time(millisecond));
+        true  -> owe(AgentId, Origin);
         false -> ok
+    end.
+
+%% Mark the agent owed, and send it its first hold at once if the mark made a row or returned
+%% one to `owed' (plan v3 row 1): the hold's id is minted here, before the row is written, so
+%% the row and the signal name the same one, and no first hold waits for the tick. A mark that
+%% only raised a row already `owed', or that left the row alone, sends nothing.
+owe(AgentId, Origin) ->
+    HoldId = yuzu_gw_guardian_signal:new_id(),
+    case yuzu_gw_guardian_store:mark(AgentId, Origin, erlang:monotonic_time(millisecond), HoldId) of
+        {ok, Event, #{hold_id := HoldId} = Row} when Event =:= created; Event =:= returned;
+                                                      Event =:= replaced ->
+            yuzu_gw_guardian_signal:first_hold(Row);
+        _NoNewHold ->
+            ok
     end.
 
 event_name(returned) -> forward_returned;

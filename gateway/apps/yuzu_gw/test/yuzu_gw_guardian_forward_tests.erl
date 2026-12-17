@@ -2112,7 +2112,7 @@ with_spy_sessions(Agents, Fun) ->
 
 spy_loop(Test, Agent) ->
     receive
-        {'$gen_cast', {guardian_signal, Signal, Resent, _RowSession}} ->
+        {'$gen_cast', {guardian_signal, Signal, _Id, Resent, _RowSession}} ->
             Test ! {sig, Agent, Signal, Resent},
             spy_loop(Test, Agent);
         stop ->
@@ -2196,7 +2196,7 @@ a_wake_after_the_replay_answers_it() ->
         up_set(glast_ok_ms, now_ms()),
         ?assertEqual([{agent(1), replay, false}], tick_signals()),
         Answered = fun() ->
-                       {sig, _Adopted, Replays, _, _, _} = up_get(gsig),
+                       {sig, _Adopted, Replays, _, _} = up_get(gsig),
                        case maps:get(agent(1), Replays, none) of
                            {_, _, Frame, _} -> Frame =/= undefined;
                            none             -> false

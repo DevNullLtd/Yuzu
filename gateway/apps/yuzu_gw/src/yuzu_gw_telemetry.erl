@@ -67,6 +67,7 @@
     [yuzu, gw, guardian, signal_reply_dropped],
     [yuzu, gw, guardian, signal_unanswered],
     [yuzu, gw, guardian, owed_dropped],
+    [yuzu, gw, guardian, hold_acked],
     [yuzu, gw, guardian, replay_reserved],
 
     %% Heartbeat admission (connection-bound sessions)
@@ -446,6 +447,11 @@ handle_event([yuzu, gw, guardian, owed_dropped], #{count := N}, Meta, _Config) -
     prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total,
                            [closed(maps:get(reason, Meta, unknown), guardian_owed_dropped_reasons())],
                            N);
+
+%% An agent answered its hold (`held', for the row's current hold): the gateway stops
+%% renewing it until the row next returns to `owed'.
+handle_event([yuzu, gw, guardian, hold_acked], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_holds_acked_total, [], N);
 
 handle_event([yuzu, gw, guardian, replay_reserved], #{agents := Agents}, _Meta, _Config) ->
     prometheus_gauge:set(yuzu_gw_guardian_replay_reserved, [], Agents);
@@ -1161,6 +1167,12 @@ metric_specs() ->
                    "forwarded upstream. Only an agent that does not know the signals "
                    "answers (unknown __guard__ action): a build before the agent keeps "
                    "its own copy of the reports"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_holds_acked_total},
+            {labels, []},
+            {help, "Holds an agent answered with held (for the hold its row names): the "
+                   "gateway stops sending that agent a hold until its row next returns to "
+                   "owed. An agent build that does not answer signals never counts here"}]},
         {counter, [
             {name, yuzu_gw_guardian_owed_dropped_total},
             {labels, [reason]},
@@ -2008,6 +2020,7 @@ seed_metrics() ->
      || R <- guardian_signal_not_sent_reasons()],
     [prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total, [atom_to_binary(R, utf8)], 0)
      || R <- guardian_owed_dropped_reasons()],
+    prometheus_counter:inc(yuzu_gw_guardian_holds_acked_total, [], 0),
     prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], 0),
     prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], 0),
     [prometheus_gauge:set(G, [], 0)

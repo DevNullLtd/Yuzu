@@ -230,9 +230,15 @@ ch16_c_row_survives_the_window() ->
                              ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id))
                      end),
     ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id)),
-    ?assertEqual(0, frames_with(Conn, <<"gwg-">>)),
+    %% FLIPPED (plan v3 row 14): the recovered session is the same session, and on entering
+    %% `streaming' it sends the hold the row has not had answered, without waiting for a tick
+    %% (it used to be held by the first tick after recovery).
+    ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"gwg-">>) >= 1 end, ?PROMPT_MS)),
+    ?assertMatch(#{hold_id := <<"gwg-", _/binary>>, hold_acked := false},
+                 yuzu_gw_guardian_store:owed(Id)),
+    %% and the tick right after finds the hold fresh: not sent again
     _ = tick_now(yuzu_gw_guardian_signal:new()),
-    ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"gwg-">>) >= 1 end, ?PROMPT_MS)).
+    ?assertEqual(1, frames_with(Conn, <<"gwg-">>)).
 
 %% (d) As (c), with the upstream process (and so the tick's memory) restarted inside the window:
 %% the rows are in the supervisor's table, so nothing is lost.

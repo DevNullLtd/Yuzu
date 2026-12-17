@@ -91,6 +91,10 @@ agent_test_() ->
        fun signal_for_no_session_and_only_two_signals/0},
       {"plan 3.10: an old agent's answer to a signal is dropped and counted, never forwarded upstream; a real command with such an id still completes",
        fun signal_reply_is_dropped_not_forwarded/0},
+      {"plan v3 row 4: held for the row's current hold id acknowledges it; a failure, another word, a stale id or a foreign id changes nothing and is counted; both key shapes read",
+       fun held_acknowledges_the_current_hold/0},
+      {"plan v3 row 14: a session entering streaming sends the hold of an owed row not yet acknowledged, once, with a new id on the row; an acknowledged or absent row sends nothing",
+       fun streaming_entry_sends_the_unacknowledged_hold/0},
       {"plan 3.2: a new session clears the owed row an earlier one of the agent left (a reconnect resends the agent's copy)",
        fun new_session_clears_the_owed_row/0},
       {"plan 3.2: the end of the session clears its owed row, so the owed gauge falls",
@@ -339,9 +343,9 @@ streaming_orphaned_response() ->
 signals_write_the_fixed_command() ->
     {Pid, AgentId} = start_agent(<<"sig-1">>, self()),
     meck:reset(telemetry),
-    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false, undefined),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, yuzu_gw_guardian_signal:new_id(), false, undefined),
     HoldCmd = receive {send_command, C1} -> C1 after 1000 -> ?assert(false, no_hold) end,
-    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, true, undefined),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, yuzu_gw_guardian_signal:new_id(), true, undefined),
     ReplayCmd = receive {send_command, C2} -> C2 after 1000 -> ?assert(false, no_replay) end,
     ?assertEqual([action, command_id, plugin], lists:sort(maps:keys(HoldCmd))),
     ?assertEqual([action, command_id, plugin], lists:sort(maps:keys(ReplayCmd))),
@@ -365,7 +369,7 @@ signals_write_the_fixed_command() ->
 signal_to_a_connecting_agent_is_dropped() ->
     {Pid, AgentId} = start_agent(<<"sig-2">>, undefined),
     meck:reset(telemetry),
-    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false, undefined),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, yuzu_gw_guardian_signal:new_id(), false, undefined),
     {ok, Info} = yuzu_gw_agent:get_info(Pid),
     ?assertEqual(connecting, maps:get(state, Info)),
     ?assertEqual([#{reason => not_streaming}],
@@ -380,14 +384,14 @@ signal_to_a_connecting_agent_is_dropped() ->
 
 signal_for_no_session_and_only_two_signals() ->
     meck:reset(telemetry),
-    ?assertEqual({error, no_session}, yuzu_gw_agent:guardian_signal(<<"sig-nobody">>, hold, false, undefined)),
+    ?assertEqual({error, no_session}, yuzu_gw_agent:guardian_signal(<<"sig-nobody">>, hold, yuzu_gw_guardian_signal:new_id(), false, undefined)),
     ?assertEqual([#{reason => no_session}],
                  [Meta || {_, {telemetry, execute, [[yuzu, gw, guardian, signal_not_sent], _, Meta]}, _}
                               <- meck:history(telemetry)]),
     {Pid, AgentId} = start_agent(<<"sig-3">>, self()),
-    [?assertError(function_clause, yuzu_gw_agent:guardian_signal(AgentId, Other, false, undefined))
+    [?assertError(function_clause, yuzu_gw_agent:guardian_signal(AgentId, Other, yuzu_gw_guardian_signal:new_id(), false, undefined))
      || Other <- [push_rules, <<"hold">>, "replay", get_status, undefined]],
-    ?assertError(function_clause, yuzu_gw_agent:guardian_signal(AgentId, hold, perhaps, undefined)),
+    ?assertError(function_clause, yuzu_gw_agent:guardian_signal(AgentId, hold, yuzu_gw_guardian_signal:new_id(), perhaps, undefined)),
     receive {send_command, _} -> ?assert(false, unexpected_command) after 50 -> ok end,
     stop_agent(Pid).
 
@@ -397,7 +401,7 @@ signal_for_no_session_and_only_two_signals() ->
 signal_reply_is_dropped_not_forwarded() ->
     meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
     {Pid, AgentId} = start_agent(<<"sig-4">>, self()),
-    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, false, undefined),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, yuzu_gw_guardian_signal:new_id(), false, undefined),
     #{command_id := Id} = receive {send_command, C} -> C after 1000 -> ?assert(false, no_cmd) end,
     meck:reset(telemetry),
     Pid ! {stream_data, #{command_id => Id, plugin => <<"__guard__">>, status => 'FAILED',
@@ -489,7 +493,7 @@ a_signal_for_another_session_deletes_its_row_and_writes_nothing() ->
                                                           from => upstream}, 0),
         ?assertMatch(#{session := Old}, yuzu_gw_guardian_store:owed(AgentId)),
         meck:reset(telemetry),
-        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false, Old),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, yuzu_gw_guardian_signal:new_id(), false, Old),
         {ok, _} = yuzu_gw_agent:get_info(Pid),
         receive {send_command, _} -> ?assert(false, written_for_a_stale_session) after 50 -> ok end,
         ?assertEqual(none, owed_state(AgentId)),
@@ -507,15 +511,106 @@ a_stale_signal_does_not_delete_the_live_row() ->
                                                           from => session}, 0),
         meck:reset(telemetry),
         %% a signal cast for the old session that arrives after the live one marked its own row
-        ok = yuzu_gw_agent:guardian_signal(AgentId, replay, false, <<"an-older-session">>),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, replay, yuzu_gw_guardian_signal:new_id(), false, <<"an-older-session">>),
         {ok, _} = yuzu_gw_agent:get_info(Pid),
         receive {send_command, _} -> ?assert(false, written_for_a_stale_session) after 50 -> ok end,
         ?assertMatch(#{session := Live, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
         %% and its own session's signal is written
-        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false, Live),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, yuzu_gw_guardian_signal:new_id(), false, Live),
         receive {send_command, #{action := <<"hold">>}} -> ok
         after 1000 -> ?assert(false, no_hold) end,
         stop_agent(Pid)
+    end).
+
+held_acknowledges_the_current_hold() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"hold-1">>, self()),
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"sess-hold-1">>,
+                                                          peer => <<"p">>, from => session}, 0),
+        Hold = fun() ->
+                   Id = yuzu_gw_guardian_signal:new_id(),
+                   {ok, _} = yuzu_gw_guardian_store:stamp_hold(yuzu_gw_guardian_store:owed(AgentId),
+                                                               Id, 1),
+                   ok = yuzu_gw_agent:guardian_signal(AgentId, hold, Id, false, <<"sess-hold-1">>),
+                   receive {send_command, #{command_id := Id}} -> Id
+                   after 1000 -> ?assert(false, no_hold) end
+               end,
+        Dropped = fun() ->
+                      length([x || {_, {telemetry, execute,
+                                        [[yuzu, gw, guardian, signal_reply_dropped], _, _]}, _}
+                                       <- meck:history(telemetry)])
+                  end,
+        Acked = fun() ->
+                    length([x || {_, {telemetry, execute,
+                                      [[yuzu, gw, guardian, hold_acked], _, _]}, _}
+                                     <- meck:history(telemetry)])
+                end,
+        Id1 = Hold(),
+        meck:reset(telemetry),
+        Held = fun(Id) -> #{command_id => Id, status => 'SUCCESS', output => <<"held">>} end,
+        %% a failure (an old agent), another word on a success, an id that is not ours, and
+        %% an id the row does not name: none acknowledges
+        Pid ! {stream_data, #{command_id => Id1, status => 'FAILURE', exit_code => 4,
+                              output => <<"unknown __guard__ action: hold">>}},
+        Pid ! {stream_data, (Held(Id1))#{output => <<"held now">>}},
+        %% the word on a FAILURE is no acknowledgement either
+        Pid ! {stream_data, (Held(Id1))#{status => 'FAILURE'}},
+        Pid ! {stream_data, Held(<<"not-ours">>)},
+        Pid ! {stream_data, Held(<<"gwg-0000000000000000">>)},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        %% (the id that is not ours is an orphan the session logs, not a dropped answer)
+        ?assertEqual(4, Dropped()),
+        ?assertEqual(0, Acked()),
+        ?assertMatch(#{hold_acked := false}, yuzu_gw_guardian_store:owed(AgentId)),
+        %% the right one, with binary keys as a decoded frame may carry them
+        Pid ! {stream_data, #{<<"command_id">> => Id1, <<"status">> => 'SUCCESS',
+                              <<"output">> => <<"held">>}},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(1, Acked()),
+        ?assertMatch(#{hold_acked := true}, yuzu_gw_guardian_store:owed(AgentId)),
+        %% a second answer to the same hold changes nothing and is counted dropped
+        Pid ! {stream_data, Held(Id1)},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(1, Acked()),
+        ?assertEqual(5, Dropped()),
+        ?assertEqual(0, meck:num_calls(yuzu_gw_upstream, forward_guardian_message, '_')),
+        stop_agent(Pid)
+    end).
+
+streaming_entry_sends_the_unacknowledged_hold() ->
+    with_store(fun() ->
+        {Pid, _} = start_agent(<<"hold-2">>, undefined),
+        %% no row: nothing is sent
+        gen_statem:cast(Pid, {stream_ready, self()}),
+        {ok, #{state := streaming}} = yuzu_gw_agent:get_info(Pid),
+        receive {send_command, _} -> ?assert(false, sent_with_no_row) after 50 -> ok end,
+        stop_agent(Pid),
+        %% an unacknowledged row of this session: a hold, with a new id the row names
+        {Pid2, AgentId2} = start_agent(<<"hold-3">>, undefined),
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId2, #{session => <<"sess-hold-3">>,
+                                                           peer => <<"p">>, from => session}, 0),
+        meck:reset(telemetry),
+        gen_statem:cast(Pid2, {stream_ready, self()}),
+        #{command_id := Id, action := <<"hold">>} =
+            receive {send_command, C} -> C after 1000 -> ?assert(false, no_hold) end,
+        ?assertMatch(#{hold_id := Id, hold_acked := false}, yuzu_gw_guardian_store:owed(AgentId2)),
+        {ok, _} = yuzu_gw_agent:get_info(Pid2),
+        ?assertEqual([#{signal => hold, resent => false}],
+                     [Meta || {_, {telemetry, execute, [[yuzu, gw, guardian, signal_sent], _, Meta]}, _}
+                                  <- meck:history(telemetry)]),
+        stop_agent(Pid2),
+        %% an acknowledged row: nothing
+        {Pid3, AgentId3} = start_agent(<<"hold-4">>, undefined),
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId3, #{session => <<"sess-hold-4">>,
+                                                           peer => <<"p">>, from => session}, 0),
+        {ok, _} = yuzu_gw_guardian_store:stamp_hold(yuzu_gw_guardian_store:owed(AgentId3),
+                                                    <<"gwg-1111111111111111">>, 1),
+        {ok, _} = yuzu_gw_guardian_store:ack_hold(AgentId3, <<"gwg-1111111111111111">>),
+        gen_statem:cast(Pid3, {stream_ready, self()}),
+        {ok, #{state := streaming}} = yuzu_gw_agent:get_info(Pid3),
+        receive {send_command, _} -> ?assert(false, sent_to_an_acknowledged_row) after 50 -> ok end,
+        stop_agent(Pid3)
     end).
 
 entering_streaming_drops_a_row_of_an_older_session() ->

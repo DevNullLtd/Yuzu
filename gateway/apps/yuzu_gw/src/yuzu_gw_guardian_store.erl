@@ -120,7 +120,7 @@
 -module(yuzu_gw_guardian_store).
 
 -export([ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
-         mark_owed/2, mark_owed/3, set_replayed/2, unreplay/2, delete_owed/1, note_delivered/2, owed/1,
+         mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, set_replayed/2, unreplay/2, delete_owed/1, note_delivered/2, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, replayed_rows/0,
          last_seq/0, sweep_owed/1, backoff_ms/1,
          scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
@@ -426,44 +426,57 @@ mark_owed(AgentId, NowMs) when is_integer(NowMs) ->
 %% an origin without a session id matches any.
 -spec mark_owed(term(), origin(), integer()) -> ok.
 mark_owed(AgentId, Origin, NowMs) when is_map(Origin), is_integer(NowMs) ->
-    _ = mark(AgentId, Origin, NowMs),
+    _ = mark(AgentId, Origin, NowMs, undefined),
     ok.
 
-%% The mark itself: which of the changes above it made.
--spec mark(term(), origin(), integer()) ->
-    {ok, created | raised | returned | replaced | other_session | ignored}.
-mark(AgentId, Origin, NowMs) ->
+%% @doc The mark itself, for the writer that sends the first hold (yuzu_gw_guardian): HoldId
+%% is minted by the caller BEFORE the swap (a row made or returned to `owed' carries it, with
+%% HoldMs NowMs and HoldAcked false, so the caller's cast and the row agree on one id). With
+%% HoldId `undefined' the row records no hold sent (mark_owed/2,3: the tick sends the first
+%% one). Returns which change was made and the row as written: `created' (a new row),
+%% `raised' (Gen + 1 of a row already `owed'), `returned' (an `asked' or `settled' row back to
+%% `owed'), `replaced' (the session's own refusal over another session's row), `ignored' (a
+%% row that keeps no custody) or `other_session' (see mark_owed/3); the last two write
+%% nothing and return `none'.
+-spec mark(term(), origin(), integer(), undefined | binary()) ->
+    {ok, created | raised | returned | replaced | other_session | ignored, owed_row() | none}.
+mark(AgentId, Origin, NowMs, HoldId) ->
     Key = {owed, AgentId},
     try ets:lookup(?TABLE, Key) of
         [] ->
-            case ets:insert_new(?TABLE, map_row(fresh(AgentId, Origin, NowMs))) of
-                true  -> {ok, created};
-                false -> mark(AgentId, Origin, NowMs)
+            New = fresh(AgentId, Origin, NowMs, HoldId),
+            case ets:insert_new(?TABLE, map_row(New)) of
+                true  -> {ok, created, New};
+                false -> mark(AgentId, Origin, NowMs, HoldId)
             end;
         [Old] ->
-            case marked(row_map(Old), Origin, NowMs) of
+            case marked(row_map(Old), Origin, NowMs, HoldId) of
                 ignored ->
-                    {ok, ignored};
+                    {ok, ignored, none};
                 other_session ->
-                    {ok, other_session};
+                    {ok, other_session, none};
                 {New, Event} ->
                     case cas_owed(Old, map_row(New)) of
-                        true  -> {ok, Event};
-                        false -> mark(AgentId, Origin, NowMs)
+                        true  -> {ok, Event, New};
+                        false -> mark(AgentId, Origin, NowMs, HoldId)
                     end
             end
     catch
-        error:badarg -> {ok, ignored}
+        error:badarg -> {ok, ignored, none}
     end.
 
-%% A new row, `owed' and ready now, for the session and peer of Origin.
-fresh(AgentId, Origin, NowMs) ->
+%% A new row, `owed' and ready now, for the session and peer of Origin; a hold sent now by its
+%% writer is on it (HoldId `undefined': none was sent).
+fresh(AgentId, Origin, NowMs, HoldId) ->
     #{agent => AgentId, state => owed, session => maps:get(session, Origin, undefined),
       peer => maps:get(peer, Origin, undefined), gen => 1,
-      since_ms => NowMs, rounds => 0, not_before_ms => NowMs, hold_id => undefined,
-      hold_ms => undefined, hold_acked => false, ask_id => undefined,
+      since_ms => NowMs, rounds => 0, not_before_ms => NowMs, hold_id => HoldId,
+      hold_ms => hold_stamp(HoldId, NowMs), hold_acked => false, ask_id => undefined,
       ask_ms => undefined, ask_gen => undefined, unanswered => 0,
       last_round_ms => undefined}.
+
+hold_stamp(undefined, _NowMs) -> undefined;
+hold_stamp(_HoldId, NowMs)    -> NowMs.
 
 %% Two sessions are the same one unless both are known and differ.
 same_session(undefined, _) -> true;
@@ -472,24 +485,26 @@ same_session(A, B)         -> A =:= B.
 
 %% What a mark from Origin makes of the row as it was read: the change, `ignored' (a row
 %% that keeps no custody), or `other_session' (see mark_owed/3).
-marked(#{agent := AgentId, session := RowSession} = Row, Origin, NowMs) ->
+marked(#{agent := AgentId, session := RowSession} = Row, Origin, NowMs, HoldId) ->
     case same_session(RowSession, maps:get(session, Origin, undefined)) of
         true ->
-            marked(Row, NowMs);
+            marked(Row, NowMs, HoldId);
         false ->
             case maps:get(from, Origin, upstream) of
-                session  -> {fresh(AgentId, Origin, NowMs), replaced};
+                session  -> {fresh(AgentId, Origin, NowMs, HoldId), replaced};
                 upstream -> other_session
             end
     end.
 
-%% What a mark makes of the row as it was read (the same session).
-marked(#{state := owed, gen := Gen} = Row, _NowMs) ->
+%% What a mark makes of the row as it was read (the same session). A row that goes back to
+%% `owed' carries the hold its writer sends now.
+marked(#{state := owed, gen := Gen} = Row, _NowMs, _HoldId) ->
     {Row#{gen := Gen + 1}, raised};
 marked(#{state := State, gen := Gen, since_ms := Since, rounds := Rounds,
-         last_round_ms := Last} = Row, NowMs) when State =:= asked; State =:= settled ->
+         last_round_ms := Last} = Row, NowMs, HoldId) when State =:= asked; State =:= settled ->
     Back = Row#{state := owed, gen := Gen + 1, ask_id := undefined, ask_ms := undefined,
-                ask_gen := undefined},
+                ask_gen := undefined, hold_id := HoldId, hold_ms := hold_stamp(HoldId, NowMs),
+                hold_acked := false},
     case Last =/= undefined andalso NowMs - Last =< ?OWED_EPISODE_MS of
         true ->
             Next = Rounds + 1,
@@ -498,7 +513,7 @@ marked(#{state := State, gen := Gen, since_ms := Since, rounds := Rounds,
         false ->
             {Back#{rounds := 0, not_before_ms := NowMs, since_ms := NowMs}, returned}
     end;
-marked(#{state := no_custody}, _NowMs) ->
+marked(#{state := no_custody}, _NowMs, _HoldId) ->
     ignored.
 
 %% @doc The backoff after Rounds failed replays: 30 s * 2^Rounds, at most 30 minutes.
@@ -516,7 +531,7 @@ backoff_ms(Rounds) when is_integer(Rounds), Rounds >= 0 ->
 set_replayed(AgentId, NowMs) when is_integer(NowMs) ->
     update(AgentId, fun(#{state := owed, gen := Gen} = Row) ->
                             {write, Row#{state := asked, ask_ms := NowMs, ask_gen := Gen,
-                                         last_round_ms := NowMs}};
+                                         last_round_ms := NowMs, hold_acked := false}};
                        (_Row) ->
                             keep
                     end).
@@ -536,6 +551,33 @@ unreplay(AgentId, NowMs) when is_integer(NowMs) ->
         gone -> gone;
         _    -> ok
     end.
+
+%% @doc The hold with id HoldId is being sent for the row as it was read (state `owed'): the
+%% row takes HoldId and HoldMs NowMs, by a swap of exactly that row. `stale' when the row
+%% changed or went since the read (the caller sends nothing: whoever changed it decides).
+-spec stamp_hold(owed_row(), binary(), integer()) -> {ok, owed_row()} | stale.
+stamp_hold(#{agent := _, state := owed} = Row, HoldId, NowMs)
+  when is_binary(HoldId), is_integer(NowMs) ->
+    New = Row#{hold_id := HoldId, hold_ms := NowMs},
+    try cas_owed(map_row(Row), map_row(New)) of
+        true  -> {ok, New};
+        false -> stale
+    catch
+        error:badarg -> stale
+    end.
+
+%% @doc The agent answered the hold with id HoldId: an `owed' row whose current hold that is
+%% becomes acknowledged. `skip' for any other row or id (a reply to an older hold, to a hold
+%% of a round that has passed, or a row in another state: nothing changes), `gone' when there
+%% is no row.
+-spec ack_hold(term(), binary()) -> {ok, owed_row()} | skip | gone.
+ack_hold(AgentId, HoldId) ->
+    update(AgentId, fun(#{state := owed, hold_id := Id, hold_acked := false} = Row)
+                          when Id =:= HoldId ->
+                            {write, Row#{hold_acked := true}};
+                       (_Row) ->
+                            keep
+                    end).
 
 %% @doc Delete the row exactly as it was read (owed/1 or owed_rows/0): `true' when this
 %% call removed it, `false' when the row had changed or gone (a mark since the read raised

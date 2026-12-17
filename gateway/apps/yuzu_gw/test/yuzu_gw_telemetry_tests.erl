@@ -277,7 +277,11 @@ guardian_hold_series_test_() ->
            ?assertEqual(N0 + 1, C(yuzu_gw_guardian_signal_not_sent_total, [<<"no_session">>])),
            D0 = C(yuzu_gw_guardian_signal_replies_dropped_total, []),
            telemetry:execute([yuzu, gw, guardian, signal_reply_dropped], #{count => 1}, #{}),
-           ?assertEqual(D0 + 1, C(yuzu_gw_guardian_signal_replies_dropped_total, []))
+           ?assertEqual(D0 + 1, C(yuzu_gw_guardian_signal_replies_dropped_total, [])),
+           %% plan v3 row 4: the acknowledged-hold counter exists at 0 and its event moves it
+           A0 = C(yuzu_gw_guardian_holds_acked_total, []),
+           telemetry:execute([yuzu, gw, guardian, hold_acked], #{count => 1}, #{}),
+           ?assertEqual(A0 + 1, C(yuzu_gw_guardian_holds_acked_total, []))
        end},
       {"the unanswered counter and the reserved gauge exist at 0 after setup and their events move them",
        fun() ->

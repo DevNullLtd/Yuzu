@@ -14,7 +14,7 @@
 -module(yuzu_gw_guardian_signal_tests).
 -include_lib("eunit/include/eunit.hrl").
 
--export([spy/2, handle_telemetry/4]).
+-export([spy/2, spy/3, handle_telemetry/4]).
 
 -define(SEC, 1000).
 -define(OPEN, open()).
@@ -27,8 +27,14 @@ guardian_signal_test_() ->
      fun setup/0,
      fun cleanup/1,
      [
-      {"hold: sent on the first tick that finds the agent owed, again every 60 s, five times at most",
+      {"FLIPPED (UP-19): hold: sent on the first tick that finds the agent owed, again every 60 s with no cap, until the agent answers held",
        fun hold_once_then_every_minute_five_at_most/0},
+      {"CH-14: the first hold of every row is sent by the call that made it, and an acknowledged row is never renewed",
+       {timeout, 120, fun ch14_the_marker_sends_the_first_hold/0}},
+      {"CH-19 variant B: the first five holds are lost, a sixth and a seventh follow within 60 s each, and holds stop after held",
+       {timeout, 120, fun ch19_b_the_hold_goes_on_until_the_agent_answers/0}},
+      {"a hold carries a new id each time, the row names the current one, and a stale or foreign acknowledgement changes nothing",
+       fun the_row_names_the_current_hold/0},
       {"hold: none for a give-up that is not owed (too_large, rejected, poison, unavailable)",
        fun no_hold_for_a_definite_fault/0},
       {"hold: none once the agent is sent its replay, and a hold goes to the agent that is still waiting",
@@ -134,18 +140,37 @@ ets_get(K) -> case ets:lookup(?CNT, K) of [{K, V}] -> V; [] -> 0 end.
 
 %% A live session for Agent: a spy that hands the test every signal it is cast.
 session(Agent) ->
+    session(Agent, 0).
+
+%% A live session whose spy loses the first Drop casts.
+session(Agent, Drop) ->
     Sessions = hd([T || T <- ets:all(), ets:info(T, name) =:= ?MODULE]),
-    Pid = spawn(?MODULE, spy, [self(), Agent]),
+    Pid = spawn(?MODULE, spy, [self(), Agent, Drop]),
     ok = yuzu_gw_registry:register_agent(Agent, Pid, <<"s-", Agent/binary>>, [], <<>>),
     true = ets:insert(Sessions, {Agent, Pid}),
     Pid.
 
 spy(Test, Agent) ->
+    spy(Test, Agent, 0).
+
+%% A spy that drops the first Drop casts it is sent (a channel that loses them) and hands the
+%% test every later one: {sig, Agent, Signal, Resent}, then {sig_detail, Agent, Signal, Id,
+%% RowSession}. `{casts, From}' answers with how many casts it has been sent, dropped or not
+%% (in order after them, so it is a barrier).
+spy(Test, Agent, Drop) ->
+    spy(Test, Agent, Drop, 0).
+
+spy(Test, Agent, Drop, Seen) ->
     receive
-        {'$gen_cast', {guardian_signal, Signal, Resent, RowSession}} ->
+        {'$gen_cast', {guardian_signal, Signal, Id, Resent, RowSession}} when Seen >= Drop ->
             Test ! {sig, Agent, Signal, Resent},
-            Test ! {row_session, Agent, RowSession},
-            spy(Test, Agent);
+            Test ! {sig_detail, Agent, Signal, Id, RowSession},
+            spy(Test, Agent, Drop, Seen + 1);
+        {'$gen_cast', {guardian_signal, _Signal, _Id, _Resent, _RowSession}} ->
+            spy(Test, Agent, Drop, Seen + 1);
+        {casts, From} ->
+            From ! {casts, Seen},
+            spy(Test, Agent, Drop, Seen);
         stop ->
             ok
     end.
@@ -160,18 +185,27 @@ signals() ->
 
 flush() ->
     receive {sig, A, S, R} -> [{A, S, R} | flush()];
-            {row_session, _, _} -> flush()
+            {sig_detail, _, _, _, _} -> flush()
+    after 20 -> [] end.
+
+%% What the signals carried, in order, as {Agent, Signal, Id, RowSession}.
+details() ->
+    timer:sleep(1),
+    receive_details().
+
+receive_details() ->
+    receive {sig_detail, A, S, Id, RS} -> [{A, S, Id, RS} | receive_details()];
+            {sig, _, _, _} -> receive_details()
     after 20 -> [] end.
 
 %% The session ids the signals carried, in order, as {Agent, RowSession}.
 row_sessions() ->
-    timer:sleep(1),
-    receive_row_sessions().
+    [{A, RS} || {A, _, _, RS} <- details()].
 
-receive_row_sessions() ->
-    receive {row_session, A, S} -> [{A, S} | receive_row_sessions()];
-            {sig, _, _, _} -> receive_row_sessions()
-    after 20 -> [] end.
+%% How many casts the spy of Agent has been sent, dropped or delivered.
+casts(Pid) ->
+    Pid ! {casts, self()},
+    receive {casts, N} -> N after 5000 -> error(spy_silent) end.
 
 tick(Now, Gate, Sig) -> yuzu_gw_guardian_signal:tick(Now, Gate, Sig).
 
@@ -194,19 +228,20 @@ hold_once_then_every_minute_five_at_most() ->
     %% not again inside the minute, however often the tick runs
     S2 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S1, lists:seq(2, 60)),
     ?assertEqual([], signals()),
-    %% 60 s after the first, the second (resent), and so on to five
-    S3 = tick(61 * ?SEC, closed, S2),
-    ?assertEqual([{agent(1), hold, true}], signals()),
-    S4 = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S3, lists:seq(62, 120)),
-    S5 = tick(121 * ?SEC, closed, S4),
-    S6 = tick(181 * ?SEC, closed, S5),
-    S7 = tick(241 * ?SEC, closed, S6),
-    ?assertEqual([{agent(1), hold, true}, {agent(1), hold, true}, {agent(1), hold, true}], signals()),
+    %% 60 s after the first, the second (resent), and so on: there is no sixth that never goes
+    {S3, Sent} = lists:foldl(fun(T, {S, N}) ->
+                                 S9 = tick(T * ?SEC, closed, S),
+                                 {S9, N + length(signals())}
+                             end, {S2, 0}, lists:seq(61, 721)),
+    ?assertEqual(11, Sent),
     ?assertMatch(#{state := owed}, owed(agent(1))),
-    %% the sixth never goes
-    _ = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S7, lists:seq(242, 600, 30)),
+    %% every one of them has its own id and the row names the last
+    %% the agent's `held' for the current hold ends it
+    #{hold_id := Current} = owed(agent(1)),
+    {ok, _} = yuzu_gw_guardian_store:ack_hold(agent(1), Current),
+    _ = lists:foldl(fun(T, S) -> tick(T * ?SEC, closed, S) end, S3, lists:seq(722, 1500, 30)),
     ?assertEqual([], signals()),
-    ?assertMatch(#{state := owed}, owed(agent(1))).
+    ?assertMatch(#{state := owed, hold_acked := true}, owed(agent(1))).
 
 no_hold_for_a_definite_fault() ->
     Agents = [agent(I) || I <- lists:seq(1, 5)],
@@ -214,10 +249,13 @@ no_hold_for_a_definite_fault() ->
     [ok = yuzu_gw_guardian:give_up(A, R)
      || {A, R} <- lists:zip(lists:sublist(Agents, 4), [too_large, rejected, poison, unavailable])],
     ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
-    %% the fifth is a returned give-up: the one agent that is held
+    ?assertEqual([], signals()),
+    %% the fifth is a returned give-up: the one agent that is held, by the call that made its
+    %% row; the tick a second later has nothing to add
     ok = yuzu_gw_guardian:give_up(lists:last(Agents), ttl),
-    _ = tick(?SEC, closed, yuzu_gw_guardian_signal:new()),
-    ?assertEqual([{lists:last(Agents), hold, false}], signals()).
+    ?assertEqual([{lists:last(Agents), hold, false}], signals()),
+    _ = tick(erlang:monotonic_time(millisecond) + ?SEC, closed, yuzu_gw_guardian_signal:new()),
+    ?assertEqual([], signals()).
 
 %% An owed agent is held while it waits for its replay; one that is sent its replay in the
 %% tick is not also sent a hold.
@@ -647,7 +685,7 @@ await_replays(N) ->
     receive
         {sig, A, replay, _} -> [A | await_replays(N - 1)];
         {sig, _, hold, _}   -> await_replays(N);
-        {row_session, _, _} -> await_replays(N)
+        {sig_detail, _, _, _, _} -> await_replays(N)
     after 5000 -> erlang:error({replays_missing, N})
     end.
 
@@ -784,3 +822,121 @@ a_lone_owed_agent_is_signalled_when_the_cache_reads_zero() ->
     try atomics:put(Atomics, 4, 0) catch error:badarg -> ok end,
     _ = tick(?SEC, closed, yuzu_gw_guardian_signal:new()),
     ?assertEqual([{agent(1), hold, false}], signals()).
+
+%%%===================================================================
+%%% The hold cadence (plan v3 section 2.2 rows 1, 2, 4; section 10 row 3)
+%%%===================================================================
+
+%% CH-14 (ret-5). The first hold of a row used to wait for the tick's fan-out, which on a map
+%% in key order sent renewals before first holds: at 60,000 owed agents the last first hold
+%% went out 359 s after the mark. Now whoever makes the row sends its hold in that call, so no
+%% first hold waits behind a renewal at any fleet size, and a renewal goes to no agent that
+%% has answered. 1,100 agents, so that the 500 a tick limit shows.
+ch14_the_marker_sends_the_first_hold() ->
+    N = 1100,
+    Agents = [agent(I) || I <- lists:seq(1, N)],
+    [session(A) || A <- Agents],
+    T0 = erlang:monotonic_time(millisecond),
+    [ok = yuzu_gw_guardian:give_up(A, ttl, 1, #{session => <<"s-", A/binary>>, peer => <<"p">>,
+                                                 from => upstream}) || A <- Agents],
+    First = receive_n_details(N),
+    %% one hold each, to the agent's own session, resent false, and the row names its id
+    ?assertEqual(lists:sort(Agents), lists:sort([A || {A, _, _, _} <- First])),
+    ?assertEqual([{hold, <<"s-", A/binary>>} || A <- lists:sort(Agents)],
+                 [{S, RS} || {_, S, _, RS} <- lists:sort(First)]),
+    [?assertMatch(#{hold_id := Id, hold_ms := Ms, hold_acked := false} when Id =:= FirstId andalso is_integer(Ms),
+                  owed(A)) || {A, hold, FirstId, _} <- First],
+    %% nothing before 60 s
+    S0 = yuzu_gw_guardian_signal:new(),
+    S1 = lists:foldl(fun(T, S) -> tick(T0 + T * ?SEC, closed, S) end, S0, lists:seq(1, 59)),
+    ?assertEqual([], details()),
+    %% half of them answer; the renewal goes to the others only, 500 in a tick
+    Acked = [A || {A, _, Id, _} <- First, lists:member(A, [agent(I) || I <- lists:seq(1, N, 2)]),
+                  {ok, _} <- [yuzu_gw_guardian_store:ack_hold(A, Id)]],
+    ?assertEqual(N div 2, length(Acked)),
+    S2 = tick(T0 + 61 * ?SEC, closed, S1),
+    R1 = receive_n_details(500),
+    ?assertEqual([], details()),
+    S3 = tick(T0 + 62 * ?SEC, closed, S2),
+    R2 = receive_n_details(50),
+    _ = tick(T0 + 63 * ?SEC, closed, S3),
+    ?assertEqual([], details()),
+    Renewals = R1 ++ R2,
+    ?assertEqual(lists:sort(Agents -- Acked), lists:sort([A || {A, _, _, _} <- Renewals])),
+    [begin
+         FirstId = hd([I || {Ag, _, I, _} <- First, Ag =:= A]),
+         ?assertNotEqual(FirstId, Id),
+         ?assertMatch(#{hold_id := Id, hold_acked := false}, owed(A))
+     end || {A, hold, Id, _} <- Renewals],
+    %% there is no cap on how often: the first 500 are due again 60 s after their renewal
+    _ = tick(T0 + 121 * ?SEC, closed, S3),
+    R3 = receive_n_details(500),
+    ?assertEqual(lists:sort([A || {A, _, _, _} <- R1]), lists:sort([A || {A, _, _, _} <- R3])).
+
+receive_n_details(0) -> [];
+receive_n_details(N) ->
+    receive
+        {sig_detail, A, S, Id, RS} -> [{A, S, Id, RS} | receive_n_details(N - 1)];
+        {sig, _, _, _} -> receive_n_details(N)
+    after 10000 -> erlang:error({details_missing, N})
+    end.
+
+%% CH-19 variant B (UP-19), fix-agnostic: the channel loses the first five signals, whatever
+%% their times. A cap of five sends, as the first build had, never sends a sixth, the agent
+%% stays unfrozen and trims the report. Now the hold goes on every 60 s, the sixth is
+%% delivered, the agent answers it, and the sending stops.
+ch19_b_the_hold_goes_on_until_the_agent_answers() ->
+    Spy = session(agent(1), 5),
+    T0 = erlang:monotonic_time(millisecond),
+    ok = yuzu_gw_guardian:give_up(agent(1), ttl, 1, #{session => <<"s-sig-agent-1">>,
+                                                       peer => <<"p">>, from => upstream}),
+    %% the tick runs every second for eight minutes of virtual time, the model agent answering
+    %% the first hold that reaches it
+    {_, Times, Answered} =
+        lists:foldl(fun(T, {S, Seen, Ans}) ->
+                            S1 = tick(T0 + T * ?SEC, closed, S),
+                            Now = casts(Spy),
+                            Seen1 = Seen ++ [T || Now > length(Seen)],
+                            Ans1 = case {Ans, details()} of
+                                       {false, [{_, hold, Id, _} | _]} ->
+                                           {ok, _} = yuzu_gw_guardian_store:ack_hold(agent(1), Id),
+                                           T;
+                                       {_, _} ->
+                                           Ans
+                                   end,
+                            {S1, Seen1, Ans1}
+                    end, {yuzu_gw_guardian_signal:new(), [0], false}, lists:seq(1, 480)),
+    %% the marker's hold at 0 s, then every 60 s; the sixth, at 300 s, is the first delivered
+    ?assertEqual([0, 60, 120, 180, 240, 300], Times),
+    ?assertEqual(300, Answered),
+    ?assertMatch(#{hold_acked := true}, owed(agent(1))),
+    %% the margin the owner asked to see: the sixth hold reaches the agent 300 s after the
+    %% mark, against the 300 s between the hold TTL and the agent's trim age
+    ?debugFmt("CH-19 B: first delivered hold at ~b s after the mark", [Answered]).
+
+%% The row names the current hold, so a reply names a row and not a guess: each send has a
+%% new id; an acknowledgement of an older id, of a foreign id, or of a row that is not `owed'
+%% changes nothing; the right one does, once.
+the_row_names_the_current_hold() ->
+    _ = session(agent(1)),
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
+    S1 = tick(?SEC, closed, yuzu_gw_guardian_signal:new()),
+    [{_, hold, Id1, _}] = details(),
+    ?assertMatch(#{hold_id := Id1, hold_ms := ?SEC}, owed(agent(1))),
+    _ = tick(61 * ?SEC, closed, S1),
+    [{_, hold, Id2, _}] = details(),
+    ?assertNotEqual(Id1, Id2),
+    ?assertMatch(#{hold_id := Id2, hold_ms := 61000}, owed(agent(1))),
+    %% the reply to the first hold arrives late: the row's current hold is the second
+    ?assertEqual(skip, yuzu_gw_guardian_store:ack_hold(agent(1), Id1)),
+    ?assertEqual(skip, yuzu_gw_guardian_store:ack_hold(agent(1), <<"gwg-not-ours">>)),
+    ?assertEqual(gone, yuzu_gw_guardian_store:ack_hold(agent(2), Id2)),
+    ?assertMatch(#{hold_acked := false}, owed(agent(1))),
+    ?assertMatch({ok, #{hold_acked := true}}, yuzu_gw_guardian_store:ack_hold(agent(1), Id2)),
+    %% once: a second is no change
+    ?assertEqual(skip, yuzu_gw_guardian_store:ack_hold(agent(1), Id2)),
+    %% an `asked' row ignores it, and the round's end re-arms the hold
+    ok = yuzu_gw_guardian_store:mark_owed(agent(3), 0),
+    #{hold_id := undefined} = owed(agent(3)),
+    {ok, #{hold_acked := false}} = yuzu_gw_guardian_store:set_replayed(agent(1), 70 * ?SEC),
+    ?assertEqual(skip, yuzu_gw_guardian_store:ack_hold(agent(1), Id2)).

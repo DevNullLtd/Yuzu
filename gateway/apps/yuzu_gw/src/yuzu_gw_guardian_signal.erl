@@ -26,12 +26,14 @@
 %%% state, memory only) and decides everything else from the owed rows in the hold
 %%% table (yuzu_gw_guardian_store), which survive a restart of the process.
 %%%
-%%% - `hold': an agent whose row is in state `owed' is sent `hold' on the first tick
-%%%   that finds it, again every 60 s while it is still `owed', at most five times
-%%%   since the row last went to `owed' (the row counts them). The down channel has no
-%%%   acknowledgement and drops a command under stream backpressure, so a single send
-%%%   is not a promise; five spans the 300 s between the hold TTL and the age at which
-%%%   an agent trims its copy. No hold goes to an agent that is sent `replay' first.
+%%% - `hold': the call that makes an agent's row (or returns it to `owed') sends the first
+%%%   hold (first_hold/1), a session that starts streaming with the row unanswered sends it
+%%%   (hold_on_entry/2), and the tick sends a new one every 60 s while the agent has not
+%%%   answered `held' to the row's current hold, with no limit on the count, 500 a tick at
+%%%   most. Every send has a new id, set on the row first; only `held' with that id ends
+%%%   the repeats (plan v3 2.2 rows 1, 2, 4, 14). The down channel drops a command under
+%%%   stream backpressure, so a single send is not a promise. A row that is `asked' is
+%%%   not `owed' and is sent no hold.
 %%% - `replay': an `owed' agent past its NotBeforeMs is sent `replay' when the gate is
 %%%   open and a reservation fits, oldest first, at most 200 new agents a tick. The gate
 %%%   is open when the upstream process is running, the aggregate breaker is closed, an
@@ -61,9 +63,10 @@
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_signal).
 
--export([command/1, is_signal_reply/1, signals/0]).
+-export([command/1, command/2, new_id/0, is_signal_reply/1, reply/1, signals/0]).
+-export([first_hold/1, hold_on_entry/2]).
 -export([new/0, tick/3, note_frame/3, note_frame/4, reserved/1]).
--export([absent_ms/0, hold_interval_ms/0, hold_max_sends/0, silent_after_ms/0, silent_tries/0,
+-export([absent_ms/0, hold_interval_ms/0, silent_after_ms/0, silent_tries/0,
          replays_per_tick/0, reserve_entries/0, reserve_bytes/0, release_idle_ms/0,
          release_max_ms/0]).
 
@@ -81,9 +84,6 @@
 -record(sig, {
     adopted = false :: boolean(),
     replays = #{} :: #{term() => replay()},
-    %% AgentId => {the monotonic ms of its last hold, the holds sent} (memory only: a
-    %% restart forgets it and a hold goes out at once; the owed row carries no send count).
-    holds = #{} :: #{term() => {integer(), pos_integer()}},
     %% AgentId => the monotonic ms of the first tick, in the current unbroken run of ticks, that
     %% found no session for it (memory only: a restart starts the 120 s again, never ends a row).
     absent = #{} :: #{term() => integer()},
@@ -92,9 +92,8 @@
 }).
 -opaque state() :: #sig{}.
 
-%% Hold: at most five signals since the row last went to `owed', 60 s apart.
+%% Hold: sent again this long after the last one while the agent has not answered `held'.
 -define(HOLD_INTERVAL_MS, 60000).
--define(HOLD_MAX_SENDS, 5).
 %% A row whose agent has had no session for this long, unbroken, is deleted.
 -define(ABSENT_MS, 120000).
 %% At most this many holds go out in one tick (a burst of newly owed agents is spread).
@@ -123,10 +122,33 @@ signals() -> [hold, replay].
 %% @doc The CommandRequest for Signal: the reserved `__guard__' plugin, the action
 %% named for the signal and a fresh non-empty command id; nothing else.
 -spec command(signal()) -> #{command_id := binary(), plugin := binary(), action := binary()}.
-command(hold) ->
-    #{command_id => new_id(), plugin => <<"__guard__">>, action => <<"hold">>};
-command(replay) ->
-    #{command_id => new_id(), plugin => <<"__guard__">>, action => <<"replay">>}.
+command(Signal) ->
+    command(Signal, new_id()).
+
+%% @doc command/1 for an id the writer of the owed row minted before it stored it (so the
+%% reply to it names a row): it must be a gateway id (`gwg-' prefix), or it does not match.
+-spec command(signal(), binary()) -> #{command_id := binary(), plugin := binary(), action := binary()}.
+command(hold, <<"gwg-", _/binary>> = Id) ->
+    #{command_id => Id, plugin => <<"__guard__">>, action => <<"hold">>};
+command(replay, <<"gwg-", _/binary>> = Id) ->
+    #{command_id => Id, plugin => <<"__guard__">>, action => <<"replay">>}.
+
+%% @doc The reply of an agent to a signal, read from the CommandResponse the session got:
+%% `{held, Id}' for exactly a SUCCESS whose output is the word `held' and whose command id is
+%% a gateway id; anything else (a failure, a success with another word, an id that is not
+%% ours) is `other'. The map may carry atom or binary keys.
+-spec reply(term()) -> {held, binary()} | other.
+reply(Frame) when is_map(Frame) ->
+    Id = field(command_id, Frame),
+    case {field(status, Frame), field(output, Frame), is_signal_reply(Id)} of
+        {'SUCCESS', <<"held">>, true} -> {held, Id};
+        _                             -> other
+    end;
+reply(_) ->
+    other.
+
+field(Key, Frame) ->
+    maps:get(atom_to_binary(Key, utf8), Frame, maps:get(Key, Frame, undefined)).
 
 %% @doc Whether a command id is one the gateway minted for a signal: a reply carrying it
 %% is the agent's answer to a signal (an old agent's "unknown action") and is dropped.
@@ -134,6 +156,8 @@ command(replay) ->
 is_signal_reply(<<"gwg-", _/binary>>) -> true;
 is_signal_reply(_)                    -> false.
 
+%% @doc A fresh gateway id for a signal: `gwg-' and 16 lower-case hex digits.
+-spec new_id() -> binary().
 new_id() ->
     <<?ID_PREFIX/binary, (string:lowercase(binary:encode_hex(crypto:strong_rand_bytes(8))))/binary>>.
 
@@ -148,7 +172,6 @@ new() -> #sig{}.
 %% @doc The settings, for the tests and the docs.
 absent_ms()        -> ?ABSENT_MS.
 hold_interval_ms() -> ?HOLD_INTERVAL_MS.
-hold_max_sends()   -> ?HOLD_MAX_SENDS.
 silent_after_ms()  -> ?SILENT_AFTER_MS.
 silent_tries()     -> ?SILENT_TRIES.
 replays_per_tick() -> ?REPLAYS_PER_TICK.
@@ -291,11 +314,10 @@ replay_one(Now, Agent, #sig{replays = Replays, silent = Silent} = Sig) ->
             case yuzu_gw_guardian_store:set_replayed(Agent, Now) of
                 {ok, #{session := RowSession}} ->
                     Mark = yuzu_gw_guardian_store:last_seq(),
-                    case yuzu_gw_agent:guardian_signal(Agent, replay, maps:is_key(Agent, Silent),
-                                                       RowSession) of
+                    case yuzu_gw_agent:guardian_signal(Agent, replay, new_id(),
+                                                       maps:is_key(Agent, Silent), RowSession) of
                         ok ->
                             Sig#sig{replays = Replays#{Agent => {Now, Mark, undefined, true}},
-                                    holds = maps:remove(Agent, Sig#sig.holds),
                                     absent = maps:remove(Agent, Sig#sig.absent)};
                         {error, no_session} ->
                             %% The session went between the two reads: the replay did not go,
@@ -310,28 +332,46 @@ replay_one(Now, Agent, #sig{replays = Replays, silent = Silent} = Sig) ->
             Sig
     end.
 
-%% Holds: each owed agent that has been sent fewer than five and none in the last 60 s,
-%% at most 500 in a tick. The map keeps only the agents still owed. An agent whose session is
-%% missing is not sent a hold and its row is kept: the absence clock starts (or goes on), and
-%% a row whose agent has been without a session for 120 s, unbroken, is deleted if it is
-%% still the row this tick read (plan v3 2.2 row 15).
-hold(Now, #sig{holds = Holds, absent = Absent} = Sig) ->
+%% Holds (plan v3 2.2 row 2, 4.1): every `owed' row whose agent has not answered `held' to its
+%% current hold, and whose last hold is 60 s old (or that has never been sent one), is sent a new
+%% hold with a new id, with no limit on how often, at most 500 in a tick: the ones never sent a
+%% hold first, then the longest waiting. The first hold of a row is normally sent by whoever
+%% made the row (first_hold/1), so those rows are only renewals; a row made without one (a test,
+%% a lost cast) is served here. An agent whose session is missing is sent nothing and its row
+%% is kept: the absence clock starts (or goes on), and a row whose agent has been without a
+%% session for 120 s, unbroken, is deleted if it is still the row this tick read (row 15). The
+%% id goes on the row first, by a swap of exactly the row read, so the reply to it finds it;
+%% a lost swap sends nothing (the row changed, and its writer sends what it needs to).
+hold(Now, #sig{absent = Absent} = Sig) ->
     Rows = yuzu_gw_guardian_store:owed_rows(),
-    Agents = [A || {A, _} <- Rows],
-    Kept = maps:with(Agents, Holds),
-    Due = [{A, Row, Sent} || {A, Row} <- Rows,
-                             {true, Sent} <- [hold_due(maps:find(A, Kept), Now)]],
-    lists:foldl(fun({Agent, Row, Sent}, #sig{holds = H, absent = Ab} = Acc) ->
-                        case yuzu_gw_agent:guardian_signal(Agent, hold, Sent > 0,
-                                                           maps:get(session, Row)) of
-                            ok ->
-                                Acc#sig{holds = H#{Agent => {Now, Sent + 1}},
-                                        absent = maps:remove(Agent, Ab)};
-                            {error, no_session} ->
-                                absent(Now, Agent, Row, Acc)
-                        end
-                end, Sig#sig{holds = Kept, absent = maps:with(Agents, Absent)},
-                lists:sublist(Due, ?HOLDS_PER_TICK)).
+    Due = [Row || {_A, #{hold_acked := false} = Row} <- Rows, hold_due(Row, Now)],
+    Ordered = lists:sort(fun(#{hold_ms := A}, #{hold_ms := B}) -> hold_order(A) =< hold_order(B) end,
+                         Due),
+    lists:foldl(fun(Row, Acc) -> hold_one(Now, Row, Acc) end,
+                Sig#sig{absent = maps:with([A || {A, _} <- Rows], Absent)},
+                lists:sublist(Ordered, ?HOLDS_PER_TICK)).
+
+%% Never sent first, then by the time of the last send.
+hold_order(undefined) -> -1 bsl 62;
+hold_order(Ms)        -> Ms.
+
+hold_due(#{hold_ms := undefined}, _Now)      -> true;
+hold_due(#{hold_ms := At}, Now)              -> Now - At >= ?HOLD_INTERVAL_MS.
+
+hold_one(Now, #{agent := Agent, session := RowSession, hold_ms := Last} = Row, #sig{absent = Ab} = Sig) ->
+    case yuzu_gw_registry:lookup_local_session(Agent) of
+        {ok, _Session} ->
+            Id = new_id(),
+            case yuzu_gw_guardian_store:stamp_hold(Row, Id, Now) of
+                {ok, _} ->
+                    _ = yuzu_gw_agent:guardian_signal(Agent, hold, Id, Last =/= undefined, RowSession),
+                    Sig#sig{absent = maps:remove(Agent, Ab)};
+                stale ->
+                    Sig
+            end;
+        _NoSession ->
+            absent(Now, Agent, Row, Sig)
+    end.
 
 absent(Now, Agent, Row, #sig{absent = Absent} = Sig) ->
     First = maps:get(Agent, Absent, Now),
@@ -347,7 +387,30 @@ absent(Now, Agent, Row, #sig{absent = Absent} = Sig) ->
             Sig#sig{absent = Absent#{Agent => First}}
     end.
 
-hold_due(error, _Now)                                       -> {true, 0};
-hold_due({ok, {At, Sent}}, Now) when Sent < ?HOLD_MAX_SENDS,
-                                     Now - At >= ?HOLD_INTERVAL_MS -> {true, Sent};
-hold_due({ok, _}, _Now)                                     -> false.
+%% @doc The first hold of a row the caller has just written (yuzu_gw_guardian, which made it
+%% or returned it to `owed' with a hold id on it): sent now, in the caller's call, so no first
+%% hold waits behind a renewal at any fleet size (plan v3 row 1). A cast to no session or to a
+%% session that is not streaming sends nothing; the session sends the hold when it starts
+%% streaming (hold_on_entry/2) and the tick renews it.
+-spec first_hold(yuzu_gw_guardian_store:owed_row()) -> ok.
+first_hold(#{agent := Agent, session := RowSession, hold_id := Id}) when is_binary(Id) ->
+    _ = yuzu_gw_agent:guardian_signal(Agent, hold, Id, false, RowSession),
+    ok.
+
+%% @doc The session SessionId of AgentId has just started streaming: if the agent's row is
+%% `owed' and the agent has not answered `held', its hold goes now (plan v3 row 14; a restarted
+%% owner is the same session and reads the same row). The new id goes on the row first. Returns
+%% the command to write to the stream and whether it repeats an earlier hold, or `none'.
+-spec hold_on_entry(term(), term()) -> {send, map(), boolean()} | none.
+hold_on_entry(AgentId, SessionId) ->
+    case yuzu_gw_guardian_store:owed(AgentId) of
+        #{state := owed, hold_acked := false, session := RowSession, hold_ms := Last} = Row
+          when RowSession =:= undefined; SessionId =:= undefined; RowSession =:= SessionId ->
+            Id = new_id(),
+            case yuzu_gw_guardian_store:stamp_hold(Row, Id, erlang:monotonic_time(millisecond)) of
+                {ok, _} -> {send, command(hold, Id), Last =/= undefined};
+                stale   -> none
+            end;
+        _NoRowOrNothingOwed ->
+            none
+    end.

@@ -2687,10 +2687,15 @@ read "What can still be lost" below before you rely on it.
   fixed commands sent to its own connected agent, as the `__guard__` plugin's `hold` and `replay`
   actions, with no parameters. The gateway sends no other command of its own, and nothing an
   upstream server or a request parameter says can make it send one.
-  - `hold` goes to an owed agent on the first one-second tick that finds it owed, and again every 60
-    s while it is still owed and has not been asked to replay, five times at most. It tells the agent to
-    keep its copy for now, and is repeated because the gateway drops a command under stream backpressure and
-    so one send is not enough.
+  - `hold` goes to an agent at once when its row is made or comes back to owed: the call that
+    marks the row sends it. It is sent again every 60 s while the agent has not answered `held`, with no
+    limit on how often, and again when a session of the agent starts streaming with its row unanswered.
+    It tells the agent to keep its copy for now, and is repeated because the gateway drops a command
+    under stream backpressure and so one send is not enough. Every send carries a new command id, and
+    the row names the current one: only the agent's answer `held` to that id ends the repeats. An
+    answer to an older id, a failure, or any other word is counted in
+    `yuzu_gw_guardian_signal_replies_dropped_total` and changes nothing. An agent build that does not
+    answer signals is sent the hold every 60 s for as long as its row lasts (at most 500 holds a tick).
   - `replay` goes to an owed agent only while the gateway is able to take what comes back: the
     upstream client is running, the circuit breaker is closed (not half open), a call to the server
     succeeded in the last 30 s, and no agent has a report failing at the head of its queue. It is
@@ -6415,9 +6420,10 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_owed_agents` | gauge | Agents the gateway owes a replay of their Guardian reports and has not yet asked (see "Owed agents" in the hold section); falls when an agent is asked to replay, ends its session, or does not answer three replays; 0 when none |
 | `yuzu_gw_guardian_owed_oldest_age_seconds` | gauge | How long the longest-owed agent has been owed |
 | `yuzu_gw_guardian_signal_sent_total{signal}` | counter | `hold` and `replay` commands written to an agent's session, by `signal` (`hold`, `replay`; created at 0) |
-| `yuzu_gw_guardian_signal_resent_total{signal}` | counter | The signals above that were repeats: a `hold` every 60 s after the first, a `replay` after 35 s with no answer (created at 0) |
+| `yuzu_gw_guardian_signal_resent_total{signal}` | counter | The signals above that were repeats: a `hold` every 60 s after the first until the agent answers `held`, a `replay` after 35 s with no answer (created at 0) |
 | `yuzu_gw_guardian_signal_not_sent_total{reason}` | counter | A signal that could not be sent, by `reason` (`no_session`, `not_streaming`; created at 0) |
-| `yuzu_gw_guardian_signal_replies_dropped_total` | counter | Replies to a gateway-sent signal that were dropped, not forwarded and not counted as orphans: an old agent's "unknown __guard__ action", or any reply to a `hold` or `replay` |
+| `yuzu_gw_guardian_signal_replies_dropped_total` | counter | Replies to a gateway-sent signal that changed nothing, not forwarded and not counted as orphans: an old agent's "unknown __guard__ action", an answer to a hold the row has since replaced, a success with another word |
+| `yuzu_gw_guardian_holds_acked_total` | counter | Holds an agent answered with `held`, for the hold its row names (created at 0) |
 | `yuzu_gw_guardian_signal_unanswered_total` | counter | Agents that did not answer three replays; the row was deleted and the agent is not asked again until it is owed again |
 | `yuzu_gw_guardian_replay_reserved` | gauge | Agents replaying now that hold a reservation of a full tail against the hold's bounds (0 when none) |
 | `yuzu_gw_guardian_forward_window` | gauge | The live number of Guardian forwards allowed in flight (the drain window) |
