@@ -424,6 +424,9 @@ open_in_dir(HANDLE dir, const std::wstring& leaf, ACCESS_MASK access, ULONG shar
         return kStatusNotSupported;
     // FILE_RENAME_INFORMATION has FILE_RENAME_INFO's layout: flags, root, length in bytes, name.
     const std::size_t name_bytes = leaf.size() * sizeof(wchar_t);
+    // The buffer comes from operator new, so it is aligned for any type no stricter than the default new
+    // alignment, and FILE_RENAME_INFO is an implicit-lifetime aggregate: the vector's storage holds one.
+    static_assert(alignof(FILE_RENAME_INFO) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
     std::vector<std::byte> buf(sizeof(FILE_RENAME_INFO) + name_bytes);
     auto* info = std::launder(reinterpret_cast<FILE_RENAME_INFO*>(buf.data()));
     info->RootDirectory = dir;
