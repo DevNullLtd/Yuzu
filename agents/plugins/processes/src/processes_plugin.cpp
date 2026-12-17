@@ -2,7 +2,7 @@
  * processes_plugin.cpp — Process listing plugin for Yuzu
  *
  * Actions:
- *   "list"        — List running processes: PID, name.
+ *   "list"        — List running processes: PID, name. Filters: pid, name.
  *   "list_hashed" — List running processes with the SHA-256 of the on-disk
  *                   executable image + its path: proc|pid|name|sha256|path.
  *   "list_tree"   — List running processes with parent PID + image hash for
@@ -19,6 +19,7 @@
 #include <yuzu/plugin.hpp>
 #include <proc_access.hpp> // WP13 UP14: /proc refusal tally
 
+#include "processes_filters.hpp"
 #include "processes_rows.hpp"
 
 #include <bounded_file_hash.hpp> // yuzu::shared::hash_fd_regular (Linux image hash)
@@ -491,7 +492,7 @@ public:
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
         if (action == "list") {
-            return do_list(ctx);
+            return do_list(ctx, params);
         }
         if (action == "list_hashed") {
             return do_list_hashed(ctx);
@@ -508,10 +509,21 @@ public:
     }
 
 private:
-    int do_list(yuzu::CommandContext& ctx) {
+    int do_list(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto filters = yuzu::processes::parse_filters(
+            [&params](std::string_view key) { return params.get(key); },
+            yuzu::processes::kListFilters);
+        if (!filters) {
+            ctx.write_output(filters.error());
+            return 1;
+        }
         auto procs = enumerate_processes();
         for (const auto& p : procs) {
-            ctx.write_output(yuzu::processes::format_query_row(p.pid, p.name));
+            yuzu::processes::Subject subject;
+            subject.pid = static_cast<std::uint32_t>(p.pid);
+            subject.name = p.name;
+            if (yuzu::processes::matches(*filters, subject) == yuzu::processes::FilterVerdict::yes)
+                ctx.write_output(yuzu::processes::format_query_row(p.pid, p.name));
         }
         return 0;
     }
@@ -587,6 +599,13 @@ private:
     }
 
     int do_query(yuzu::CommandContext& ctx, yuzu::Params params) {
+        if (const auto filters = yuzu::processes::parse_filters(
+                [&params](std::string_view key) { return params.get(key); },
+                yuzu::processes::kQueryFilters);
+            !filters) {
+            ctx.write_output(filters.error());
+            return 1;
+        }
         auto name_filter = params.get("name");
         if (name_filter.empty()) {
             ctx.write_output("error|missing required parameter: name");
