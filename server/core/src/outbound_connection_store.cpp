@@ -37,6 +37,10 @@ constexpr std::chrono::milliseconds kIdleInWriteTimeout{15000};
 /// Longest a write that holds the KEK operation lock may wait for a database lock (the create
 /// lock, or the row of the connection it changes).
 constexpr std::chrono::milliseconds kLockWaitInWriteTimeout{2000};
+/// Longest one statement of a write that holds the KEK operation lock may run. The statements are
+/// a few rows each; the pool's own limit is 30 s, which would keep a KEK rotation or re-wrap
+/// answered 409 for that long behind a stalled statement.
+constexpr std::chrono::milliseconds kStatementInWriteTimeout{5000};
 /// SQLSTATE of a statement that gave up waiting for a lock (lock_timeout).
 constexpr std::string_view kLockNotAvailable = "55P03";
 
@@ -313,21 +317,23 @@ std::expected<std::string, Error> seal_under_kek_lock(PGconn* conn, pg::SecretCo
                                                       std::int64_t id, const ConnectionSpec& spec,
                                                       const CredentialInput& credential) {
     // A writer whose process is gone or frozen mid-transaction would keep the lock, and so refuse
-    // every KEK operation, until the database noticed. Bound its idle time, and the time it may
-    // wait for the create lock or a row while it holds the KEK lock, keeping a stricter setting of
-    // the connection for each (the shape of management_group_store.cpp). A bound that is a plain
-    // wait would keep a KEK rotation or re-wrap answered 409 for as long as the other writer holds
-    // what this one waits for. A try-lock would refuse two creates that merely take turns, so the
-    // wait is bounded instead.
+    // every KEK operation, until the database noticed. Bound its idle time, the time it may wait
+    // for the create lock or a row while it holds the KEK lock, and the time one statement may run,
+    // keeping a stricter setting of the connection for each (the shape of
+    // management_group_store.cpp). A bound that is a plain wait would keep a KEK rotation or
+    // re-wrap answered 409 for as long as the other writer holds what this one waits for. A
+    // try-lock would refuse two creates that merely take turns, so the wait is bounded instead.
     const pg::PgResult bound = pg::exec_params(
         conn,
         "SELECT set_config(s.name, (CASE WHEN s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap "
         "END)::text || 'ms', true) FROM (SELECT p.name, p.setting::bigint AS cur, v.cap "
         "FROM pg_settings p JOIN (VALUES ('idle_in_transaction_session_timeout', $1::bigint), "
-        "('lock_timeout', $2::bigint)) AS v(name, cap) ON v.name = p.name) s",
+        "('lock_timeout', $2::bigint), ('statement_timeout', $3::bigint)) AS v(name, cap) "
+        "ON v.name = p.name) s",
         std::vector<std::string>{std::to_string(kIdleInWriteTimeout.count()),
-                                 std::to_string(kLockWaitInWriteTimeout.count())});
-    if (bound.status() != PGRES_TUPLES_OK || PQntuples(bound.get()) != 2) {
+                                 std::to_string(kLockWaitInWriteTimeout.count()),
+                                 std::to_string(kStatementInWriteTimeout.count())});
+    if (bound.status() != PGRES_TUPLES_OK || PQntuples(bound.get()) != 3) {
         spdlog::warn("outbound_connection_store: {}", failure(bound, "write bounds not set"));
         return std::unexpected(Error::StoreUnavailable);
     }
