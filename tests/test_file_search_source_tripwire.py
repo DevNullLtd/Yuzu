@@ -275,6 +275,9 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "the leg is built under the populated-cloud policy, the only reparse family confined_fs admits, as the "
      "reader opens each directory"),
     # The reader's thread environment: each name is the one use that sets it up.
+    ("walk-dataless-guard", POSIX_CPP, "yuzu::shared::DatalessMaterializationOff dataless_off_;",
+     "the walk's worker environment holds dataless materialisation off for the whole walk, or listing a folder "
+     "could download a file"),
     ("reader-cap-raise", READER_CPP,
      "Opened open_posix(const std::vector<std::string>& parts) {\n#if defined(__linux__)\n"
      "const yuzu::shared::thread_caps::ScopedCapRaise raise;",
