@@ -21,6 +21,17 @@
 %%% deliveries and rejections cannot loop one report. A returned report that cannot be counted
 %%% because the count map is full is lost, never returned without a count.
 %%%
+%%% THE CAP, per AGENT: the frame is the agent's own bytes, so an agent that varies them on each replay
+%%% gets a fresh report key every time and the per-report cap alone is no bound. While ON one agent
+%%% is therefore returned at most `invalid_returns_per_agent' times in all, whatever its frames; the
+%%% next is `rejected' (lost). Its count lives apart from both the window and the report counts and
+%%% is kept for `invalid_return_memory_ms' (two generations of half of it, like the report counts), so
+%%% a delivery of any report, the agent's or another's, resets nothing: only time ages it out, and an
+%%% agent that keeps being returned keeps its count (it is rewritten into the newer generation) until
+%%% it stops. It is bounded like the report counts: at `Max' agents, a NEW agent is lost rather than
+%%% returned uncounted, and one already counted goes on. A count is never evicted (that would hand the
+%%% agent that flooded the map a fresh allowance).
+%%%
 %%% THE WINDOW'S MEMORY: answers are two generations of half a window on a fixed grid, an answer is
 %%% counted for between half a window and a window and never longer. Rejecting and delivering agents
 %%% are kept apart. The window holds at most `Max' agents (default `invalid_tracked_max'). When it is
@@ -34,7 +45,7 @@
 -module(yuzu_gw_guardian_brake).
 
 -export([new/0, new/1, answer_invalid/4, answer_delivered/4, active/2, tracked/1, unrecorded/1,
-         report_fingerprint/1, returns_tracked/1]).
+         report_fingerprint/1, returns_tracked/1, agent_returns_tracked/1]).
 -export_type([mem/0]).
 
 -type gens() :: {Cur :: #{term() => term()}, Prev :: #{term() => term()}}.
@@ -44,6 +55,7 @@
                  del := gens(),                  %% agents whose latest answer is a delivery
                  rgen := undefined | integer(),  %% the same for the per-report returns
                  rets := gens(),                 %% {Agent, Fingerprint} => returns so far
+                 acnt := gens(),                 %% Agent => returns so far, of any of its reports
                  unrec := #{rejected := non_neg_integer(), delivered := non_neg_integer()}}.
 
 -spec new() -> mem().
@@ -53,7 +65,7 @@ new() -> new(yuzu_gw_guardian_constants:invalid_tracked_max()).
 -spec new(pos_integer()) -> mem().
 new(Max) ->
     #{max => Max, gen => undefined, rej => {#{}, #{}}, del => {#{}, #{}},
-      rgen => undefined, rets => {#{}, #{}}, unrec => #{rejected => 0, delivered => 0}}.
+      rgen => undefined, rets => {#{}, #{}}, acnt => {#{}, #{}}, unrec => #{rejected => 0, delivered => 0}}.
 
 %% @doc The fingerprint of a report's frame: what a replay sends again unchanged.
 -spec report_fingerprint(term()) -> non_neg_integer().
@@ -73,6 +85,11 @@ tracked(#{rej := Rej, del := Del}) ->
 -spec returns_tracked(mem()) -> non_neg_integer().
 returns_tracked(#{rets := Rets}) ->
     size_gens(Rets).
+
+%% @doc How many agents have a return count.
+-spec agent_returns_tracked(mem()) -> non_neg_integer().
+agent_returns_tracked(#{acnt := Acnt}) ->
+    size_gens(Acnt).
 
 %% @doc The answers that could not be recorded because the window was full and held no rejected
 %% entry to evict, by the kind of answer.
@@ -160,18 +177,26 @@ shift(#{rej := {RC, _}, del := {DC, _}} = Mem) ->
 %% The returns of one report
 %%--------------------------------------------------------------------
 
-%% While ON: the report's count is below the cap and can be recorded, it is returned; otherwise lost.
+%% While ON: the report's count and its agent's are below their caps and both can be recorded, it
+%% is returned; otherwise lost. Neither count is touched by a refusal.
 return_report({_Agent, undefined}, _Now, Mem) ->
     {rejected, Mem};
-return_report(Key, _Now, #{rets := Rets, max := Max} = Mem) ->
-    Cap = yuzu_gw_guardian_constants:invalid_returns_per_report(),
-    N = case find_gen(Key, Rets) of
-            {ok, N0} -> N0;
-            error    -> 0
-        end,
-    case N < Cap andalso (N > 0 orelse size_gens(Rets) < Max) of
-        true  -> {server_rejecting, Mem#{rets := set_gen(Key, N + 1, Rets)}};
+return_report({Agent, _Fp} = Key, _Now, #{rets := Rets, acnt := Acnt, max := Max} = Mem) ->
+    N = count_gen(Key, Rets),
+    A = count_gen(Agent, Acnt),
+    case N < yuzu_gw_guardian_constants:invalid_returns_per_report()
+         andalso A < yuzu_gw_guardian_constants:invalid_returns_per_agent()
+         andalso (N > 0 orelse size_gens(Rets) < Max)
+         andalso (A > 0 orelse size_gens(Acnt) < Max) of
+        true  -> {server_rejecting, Mem#{rets := set_gen(Key, N + 1, Rets),
+                                         acnt := set_gen(Agent, A + 1, Acnt)}};
         false -> {rejected, Mem}
+    end.
+
+count_gen(Key, Gens) ->
+    case find_gen(Key, Gens) of
+        {ok, N} -> N;
+        error   -> 0
     end.
 
 forget_report({_Agent, undefined}, Mem) ->
@@ -179,14 +204,15 @@ forget_report({_Agent, undefined}, Mem) ->
 forget_report(Key, #{rets := Rets} = Mem) ->
     Mem#{rets := drop_gen(Key, Rets)}.
 
-%% The return counts live for `invalid_return_memory_ms', in two generations of half of it.
+%% The return counts (per report and per agent) live for `invalid_return_memory_ms', in two
+%% generations of half of it.
 rotate_rets(Now, #{rgen := undefined} = Mem) ->
     Mem#{rgen := Now};
-rotate_rets(Now, #{rgen := Gen, rets := {Cur, _}} = Mem) ->
+rotate_rets(Now, #{rgen := Gen, rets := {Cur, _}, acnt := {ACur, _}} = Mem) ->
     Half = yuzu_gw_guardian_constants:invalid_return_memory_ms() div 2,
     if
-        Now - Gen >= 2 * Half -> Mem#{rgen := Now, rets := {#{}, #{}}};
-        Now - Gen >= Half     -> Mem#{rgen := Gen + Half, rets := {#{}, Cur}};
+        Now - Gen >= 2 * Half -> Mem#{rgen := Now, rets := {#{}, #{}}, acnt := {#{}, #{}}};
+        Now - Gen >= Half     -> Mem#{rgen := Gen + Half, rets := {#{}, Cur}, acnt := {#{}, ACur}};
         true                  -> Mem
     end.
 

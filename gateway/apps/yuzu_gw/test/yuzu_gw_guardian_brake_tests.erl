@@ -35,6 +35,9 @@ constants_test() ->
     ?assertEqual({1, 4}, yuzu_gw_guardian_constants:invalid_burst_fraction()),
     ?assertEqual(3, yuzu_gw_guardian_constants:invalid_returns_per_report()),
     ?assertEqual(3600000, yuzu_gw_guardian_constants:invalid_return_memory_ms()),
+    ?assertEqual(1152, yuzu_gw_guardian_constants:invalid_returns_per_agent()),
+    ?assertEqual(3 * yuzu_gw_guardian_constants:tail_entries(),
+                 yuzu_gw_guardian_constants:invalid_returns_per_agent()),
     ?assertEqual(250000, yuzu_gw_guardian_constants:invalid_tracked_max()).
 
 %% Nothing answered: OFF.
@@ -154,6 +157,79 @@ alternating_answers_cannot_loop_a_report_test() ->
     {Verdicts, _} = lists:foldl(Step, {[], M0}, [100, 200, 300, 400, 500, 600]),
     ?assertEqual([server_rejecting, server_rejecting, server_rejecting, rejected, rejected, rejected],
                  Verdicts).
+
+%% The per-AGENT cap: the frame is the agent's own bytes, so an agent that varies them on every
+%% replay gets a fresh report key each time and the per-report cap never bites. While ON, one agent
+%% is returned at most `invalid_returns_per_agent' times in all, whatever its frames.
+one_agent_varying_its_frames_is_capped_per_agent_test() ->
+    Cap = yuzu_gw_guardian_constants:invalid_returns_per_agent(),
+    {_, M0} = inval(ids(a, 1, 3), 0, new()),
+    Step = fun(I, {Ret, M}) ->
+               {V, M1} = inval_report({a, 4}, I, 100 + I, M),   %% a fresh frame every time
+               {Ret + case V of server_rejecting -> 1; rejected -> 0 end, M1}
+           end,
+    {Returned, M1} = lists:foldl(Step, {0, M0}, lists:seq(1, Cap + 500)),
+    %% the three that turned it ON returned a1..a3's own count (the third) in their own keys
+    ?assertEqual(Cap, Returned),
+    {V, _} = inval_report({a, 4}, 999999, 700, M1),
+    ?assertEqual(rejected, V),
+    %% another agent is counted apart
+    {V2, _} = inval_report({a, 5}, 1, 700, M1),
+    ?assertEqual(server_rejecting, V2).
+
+%% A delivery (of that report, of any other, or of the agent's whole tail) does not reset the
+%% per-agent count: only time ages it out.
+a_delivery_does_not_reset_the_per_agent_count_test() ->
+    Cap = yuzu_gw_guardian_constants:invalid_returns_per_agent(),
+    {_, M0} = inval(ids(a, 1, 3), 0, new()),
+    {_, M1} = lists:mapfoldl(fun(I, M) -> inval_report({a, 4}, I, 100 + I, M) end, M0,
+                             lists:seq(1, Cap)),
+    {V1, M2} = inval_report({a, 4}, Cap + 1, 2000, M1),
+    ?assertEqual(rejected, V1),
+    %% deliveries of the agent's reports, the very ones it was returned included
+    M3 = lists:foldl(fun(I, M) -> deliver_report({a, 4}, I, 2100, M) end, M2, lists:seq(1, 50)),
+    %% the burst is still on (the three others reject) and the agent is still at its cap
+    {_, M4} = inval(ids(a, 1, 3), 2200, M3),
+    {V2, M5} = inval_report({a, 4}, 1, 2300, M4),
+    ?assertEqual(rejected, V2),
+    {V3, _} = inval_report({a, 4}, Cap + 77, 2400, M5),
+    ?assertEqual(rejected, V3).
+
+%% Time ages the per-agent count out, between half an hour and an hour after the last return.
+the_per_agent_count_ages_out_test() ->
+    Cap = yuzu_gw_guardian_constants:invalid_returns_per_agent(),
+    Hour = yuzu_gw_guardian_constants:invalid_return_memory_ms(),
+    {_, M0} = inval(ids(a, 1, 3), 0, new()),
+    {_, M1} = lists:mapfoldl(fun(I, M) -> inval_report({a, 4}, I, 100 + I, M) end, M0,
+                             lists:seq(1, Cap)),
+    {V1, _} = inval_report({a, 4}, Cap + 1, Hour div 2 - 1, M1),
+    ?assertEqual(rejected, V1),
+    %% two hours on, with the burst on again
+    T = 2 * Hour,
+    {_, M2} = inval(ids(a, 1, 3), T, M1),
+    {V2, _} = inval_report({a, 4}, Cap + 2, T + 1, M2),
+    ?assertEqual(server_rejecting, V2).
+
+%% The per-agent counts are bounded like the window: a new agent that finds the map full is lost,
+%% never returned without a count; an agent already counted goes on. (Max 4; the reports' own
+%% counts are cleared by their deliveries, so the report map is not what refuses.)
+the_per_agent_counts_are_bounded_test() ->
+    M0 = lists:foldl(fun(A, M) -> element(2, inval_report(A, 1, 0, M)) end, new(4),
+                     [{a, 1}, {a, 2}, {a, 3}]),
+    ?assert(on(0, M0)),
+    {Vs, M1} = lists:mapfoldl(fun({A, F}, M) -> inval_report(A, F, 10, M) end, M0,
+                              [{{a, 1}, 5}, {{a, 2}, 6}, {{a, 4}, 7}]),
+    ?assertEqual([server_rejecting, server_rejecting, server_rejecting], Vs),
+    ?assertEqual(4, yuzu_gw_guardian_brake:agent_returns_tracked(M1)),
+    M2 = lists:foldl(fun({A, F}, M) -> deliver_report(A, F, 20, M) end, M1,
+                     [{{a, 3}, 1}, {{a, 1}, 5}, {{a, 2}, 6}, {{a, 4}, 7}]),
+    ?assertEqual(0, yuzu_gw_guardian_brake:returns_tracked(M2)),
+    {_, M3} = inval(ids(a, 1, 3), 30, M2),
+    {V, M4} = inval_report({a, 9}, 1, 31, M3),
+    ?assertEqual(rejected, V),
+    ?assertEqual(4, yuzu_gw_guardian_brake:agent_returns_tracked(M4)),
+    {V2, _} = inval_report({a, 1}, 3, 32, M4),
+    ?assertEqual(server_rejecting, V2).
 
 %% Only that report being delivered clears its count.
 the_report_delivered_clears_its_count_test() ->

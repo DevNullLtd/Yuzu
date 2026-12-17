@@ -25,6 +25,8 @@ the_values_are_pinned_test() ->
     ?assertEqual(384, C:min_per_agent_entries()),
     ?assertEqual(600000, C:backoff_max_ms()),
     ?assertEqual(30000, C:backoff_base_ms()),
+    %% the brake's per-agent return cap: 3 returns of each of the tail's 384 reports in an hour
+    ?assertEqual(1152, C:invalid_returns_per_agent()),
     ?assertEqual(<<"gwg-">>, C:id_prefix()),
     ?assertEqual({<<"held">>, <<"done">>, <<"busy">>}, C:reply_words()),
     ?assertEqual({<<"hold">>, <<"replay">>}, C:signal_actions()),

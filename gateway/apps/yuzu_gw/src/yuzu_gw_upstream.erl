@@ -75,7 +75,8 @@
 %%%       error                                             lost, reason rejected; while the
 %%%       (ONLY these: see "The server contract (PR 3)" below)  brake is ON (yuzu_gw_guardian_brake)
 %%%                                                         an INVALID_ARGUMENT report is returned
-%%%                                                         (server_rejecting, three times at most)
+%%%                                                         (server_rejecting, a report three
+%%%                                                         times at most, an agent 1152 an hour)
 %%%     transport failure (refused, lost connection,
 %%%       stream limit, UNAVAILABLE, RESOURCE_EXHAUSTED)    held again; TTL only
 %%%     a timeout (DEADLINE_EXCEEDED), or an answered
@@ -4679,7 +4680,7 @@ note_brake_unrecorded(Before, After) ->
 %% brake. INVALID_ARGUMENT is lost{rejected} too, EXCEPT while the brake is ON (yuzu_gw_guardian_brake:
 %% among the agents that answered in the last minute, at least three and a quarter of them have
 %% INVALID_ARGUMENT as their latest answer): then the report is returned and its agent owed (reason
-%% `server_rejecting', one report at most three times), so a server that rejects valid
+%% `server_rejecting', one report at most three times, one agent at most 1152 an hour), so a server that rejects valid
 %% reports retires none of them, and the replay gate is a probe while it stays ON. The reports lost
 %% before it was ON were each refused on their own and are counted lost{rejected}: the verdict is
 %% not held back.
@@ -4920,8 +4921,9 @@ entry_origin(Seq) ->
 %%%     the hold renewal (60 s) are retry clocks: they delete nothing and change a row only to
 %%%     `owed', never because of silence from a live session;
 %%%   - the brake (yuzu_gw_guardian_brake, memory only) keeps each agent's latest INVALID_ARGUMENT
-%%%     or delivered answer for 30 to 60 s (two generations of half a window) and a report's return
-%%%     count for 30 to 60 minutes after its last return, then forgets it; its map is bounded (see the module).
+%%%     or delivered answer for 30 to 60 s (two generations of half a window) and a report's and an
+%%%     agent's return counts for 30 to 60 minutes after their last return, then forgets them; its maps
+%%%     are bounded (see the module).
 %%% A row of a LIVE session is never deleted because of time or silence: it ends with a `done',
 %%% the session's end, a re-registration, or the settled sweep.
 %%% Single writer: not a concern; this process is the only deleter by sweep, and the

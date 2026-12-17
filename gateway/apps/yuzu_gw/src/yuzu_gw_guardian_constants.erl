@@ -27,6 +27,7 @@
 %%% | invalid_burst_ms             | 60000   | the window the latest answers are taken over          |
 %%% | invalid_burst_fraction       | {1, 4}  | and at least a quarter of the agents answered in it   |
 %%% | invalid_returns_per_report   | 3       | returns of ONE report while the brake is ON           |
+%%% | invalid_returns_per_agent    | 1152    | returns of ALL one agent's reports while ON (3 x tail_entries) |
 %%% | invalid_return_memory_ms     | 3600000 | how long a report's return count is kept              |
 %%% | invalid_tracked_max          | 250000  | agents the brake holds an answer of (and report counts) |
 %%%
@@ -46,7 +47,7 @@
          backoff_base_ms/0, backoff_max_ms/0,
          id_prefix/0, reply_words/0, signal_actions/0, no_copy_failure_prefixes/0,
          invalid_burst_agents/0, invalid_burst_ms/0, invalid_burst_fraction/0,
-         invalid_returns_per_report/0, invalid_return_memory_ms/0, invalid_tracked_max/0]).
+         invalid_returns_per_report/0, invalid_returns_per_agent/0, invalid_return_memory_ms/0, invalid_tracked_max/0]).
 
 %% @doc The largest payload of one report (128 KiB). Above it a report is refused as too_large.
 -spec report_cap_bytes() -> pos_integer().
@@ -143,6 +144,17 @@ invalid_burst_fraction() -> {1, 4}.
 %% invalid_return_memory_ms without it.
 -spec invalid_returns_per_report() -> pos_integer().
 invalid_returns_per_report() -> 3.
+
+%% @doc While the brake is ON, ONE AGENT's reports come back as server_rejecting at most this many
+%% times in an hour (invalid_return_memory_ms), whatever their frames; past it the report is
+%% lost{rejected}. The per-report cap alone is keyed on a hash of the frame, which is the agent's own
+%% bytes: an agent that varies them on every replay gets a fresh key each time and loops without
+%% bound. The value is what an honest agent can need: the replay tail it reserves is
+%% tail_entries/0 (384) reports, and each may come back invalid_returns_per_report/0 (3) times, so
+%% 3 x 384 = 1152; an agent that is returned more than its whole tail three times over in an hour is
+%% not replaying its tail. Only time ages the count out: no delivery, of any report, resets it.
+-spec invalid_returns_per_agent() -> pos_integer().
+invalid_returns_per_agent() -> 3 * tail_entries().
 
 %% @doc How long a report's return count is kept (monotonic ms): an hour, so a loop that comes round
 %% every few minutes is counted and a report the server rejected long ago starts afresh.

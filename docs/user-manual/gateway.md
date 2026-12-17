@@ -2837,9 +2837,13 @@ read "What can still be lost" below before you rely on it.
   `INVALID_ARGUMENT` report is not lost but returned, as `returned{reason="server_rejecting"}`, and its
   agent is owed a replay; one report (an agent and its frame, as the agent's replay sends it again
   unchanged) is returned at most 3 times (`invalid_returns_per_report`), and the fourth is
-  `lost{rejected}`, so one report cannot come round forever. The count of returns of a report is
-  forgotten when that report is delivered, or between 30 and 60 minutes after its last return
-  (`invalid_return_memory_ms`, 1 hour). A request the gateway cannot encode never enters the brake and
+  `lost{rejected}`, so one report cannot come round forever. The frame is the agent's own bytes, so a
+  count per report alone would not stop an agent that changes them on every replay: while the brake
+  is ON each agent is also returned at most 1,152 times in all (`invalid_returns_per_agent`, 3
+  returns of each of the 384 reports of its replay tail), and the next report of that agent is
+  `lost{rejected}` whatever its frame. The count of returns of a report is forgotten when that report is
+  delivered; the agent's count is forgotten only by time, never by a delivery. Both are forgotten
+  between 30 and 60 minutes after the last return they counted (`invalid_return_memory_ms`, 1 hour). A request the gateway cannot encode never enters the brake and
   is `lost{rejected}`. **The replay gate:** while the brake is ON the gate reads `server_rejecting`
   (`yuzu_gw_guardian_replay_gate`), ahead of `shared_failure`, and one probe replay goes every 30 s, so
   the replays that would fail again are not sent in a crowd. The warning `guardian_invalid_argument_burst`
@@ -2848,23 +2852,25 @@ read "What can still be lost" below before you rely on it.
   it, and an agent's earlier answers with it.
   - *Size.* The window holds the answers of at most the larger of 250,000 agents (`invalid_tracked_max`)
     and the hold's entry cap (`guardian_hold_max`, up to 1,000,000); the same number bounds the
-    per-report return counts. At about 120 bytes an entry that is about 30 MB at the default and up
-    to 120 MB (the design's own figure, measured with 48-byte agent ids; the per-report return counts have
+    per-report return counts and the per-agent return counts. At about 120 bytes an entry that is about 30 MB at the default and up
+    to 120 MB (the design's own figure, measured with 48-byte agent ids; the per-report and per-agent return counts have
     the same bound and are not in it). When it is full a new answer evicts a `rejected`
     entry (the older half first); a `delivered` entry is never evicted, because evicting one would let
     a flood of new rejecting identities turn the brake ON. With nothing to evict the answer is not
     recorded and is counted in `yuzu_gw_guardian_brake_unrecorded_total{kind}` (`rejected` or
-    `delivered`, both created at 0). A full map of return counts means the report is lost, never
-    returned without a count.
+    `delivered`, both created at 0). A full map of return counts (per report or per agent) means the report is lost, never
+    returned without a count, and no count is ever evicted.
   - *Residuals.* (1) **A hostile quarter can turn it on.** Three enrolled agents that are at least a
     quarter of the agents that answered in the minute can send reports the server rejects and keep the
-    brake ON, which makes their own reports `server_rejecting` (returned, three times each) and slows the
+    brake ON, which makes their own reports `server_rejecting` (returned, three times each, at most 1,152
+    per agent per hour) and slows the
     gate to a probe a half-minute for everyone. It bounds the loss to a single report's three returns,
     and it is a change of when a report is retired, not a loss of one the server would have stored. (2) **A
     fleet bigger than the bound loses coverage**: above the window size, answers go unrecorded, the
     brake sees only a part of the fleet, and a rise of `brake_unrecorded_total` is the sign. (3) Reports
     lost before the brake turns ON stay lost: three agents must answer first. (4) The fingerprint is a
-    32 bit hash of the frame, so two different reports of one agent that collide share a count.
+    32 bit hash of the frame, so two different reports of one agent that collide share a count; an
+    agent that varies its frames to avoid it is held by the per-agent count instead.
     (5) The current server never answers `INVALID_ARGUMENT` on this call, so the brake cannot turn on
     until the server change that does (see "Delivered means" below).
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
