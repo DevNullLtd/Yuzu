@@ -23,7 +23,11 @@
 #include <string>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+
+#include <sddl.h> // ConvertSidToStringSidA
+#else
 #include <unistd.h>
 #endif
 
@@ -245,5 +249,23 @@ TEST_CASE("account names: the real lookup answers for this process's own uid",
         CHECK_FALSE(read.list.names[0].name->empty());
     else
         CHECK(read.list.names[0].name.error() == Cause::not_found);
+}
+#else
+TEST_CASE("account names: the real lookup answers for this process's own SID",
+          "[account_names][account_names_real][bounded_os_call][agent]") {
+    HANDLE raw = nullptr;
+    REQUIRE(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw));
+    const std::unique_ptr<void, decltype(&::CloseHandle)> token{raw, &::CloseHandle};
+    alignas(TOKEN_USER) unsigned char user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    DWORD size = 0;
+    REQUIRE(::GetTokenInformation(token.get(), TokenUser, user, sizeof user, &size));
+    LPSTR text = nullptr;
+    REQUIRE(::ConvertSidToStringSidA(reinterpret_cast<const TOKEN_USER*>(user)->User.Sid, &text));
+    const std::unique_ptr<char, decltype(&::LocalFree)> sid{text, &::LocalFree};
+    const auto read = read_account_names({std::string(sid.get())}, kAccountNameDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.names.size() == 1);
+    REQUIRE(read.list.names[0].name.has_value());
+    CHECK_FALSE(read.list.names[0].name->empty());
 }
 #endif

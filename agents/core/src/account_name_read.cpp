@@ -15,7 +15,19 @@
 
 #include <process_detail.hpp> // time_budget_spent
 
-#ifndef _WIN32
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <iterator>
+
+#include "win_str.hpp" // yuzu::win::from_wide (agents/shared)
+#else
 #include <cerrno>
 
 #include <pwd.h>
@@ -43,8 +55,34 @@ sh::AccountName without_name(sh::AccountNameCause cause, int os_error = 0) {
 
 bool id_is_valid(const std::string& id) { return sh::parse_sid_text(id).has_value(); }
 
-sh::AccountName look_up(const std::string&) {
-    return without_name(sh::AccountNameCause::lookup_failed, 120); // ERROR_CALL_NOT_IMPLEMENTED
+/// `DOMAIN\name` in UTF-8, or the name alone where the OS answers no domain.
+sh::AccountName look_up(const std::string& id) {
+    auto sid = sh::parse_sid_text(id);
+    if (!sid)
+        return without_name(sh::AccountNameCause::invalid_id);
+    // A part that does not fit these is longer than the whole answer may be.
+    wchar_t name[sh::kMaxAccountNameBytes + 1]{};
+    wchar_t domain[sh::kMaxAccountNameBytes + 1]{};
+    DWORD name_length = static_cast<DWORD>(std::size(name));
+    DWORD domain_length = static_cast<DWORD>(std::size(domain));
+    SID_NAME_USE use{};
+    if (!::LookupAccountSidW(nullptr, sid->data(), name, &name_length, domain, &domain_length,
+                             &use)) {
+        const DWORD error = ::GetLastError();
+        if (error == ERROR_NONE_MAPPED)
+            return without_name(sh::AccountNameCause::not_found);
+        if (error == ERROR_INSUFFICIENT_BUFFER)
+            return without_name(sh::AccountNameCause::oversized);
+        return without_name(sh::AccountNameCause::lookup_failed, static_cast<int>(error));
+    }
+    // After a success the lengths exclude the terminator.
+    if (name_length >= std::size(name) || domain_length >= std::size(domain))
+        return without_name(sh::AccountNameCause::oversized);
+    std::wstring qualified(domain, domain_length);
+    if (!qualified.empty())
+        qualified += L'\\';
+    qualified.append(name, name_length);
+    return {yuzu::win::from_wide(qualified.data(), static_cast<int>(qualified.size())), 0};
 }
 
 #else
