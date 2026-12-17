@@ -551,16 +551,18 @@ namespace detail {
 }
 
 /// Removes `name` from the held directory unless dismissed. Built only after this process's
-/// exclusive create of that name succeeded (see TempFileGuard).
+/// exclusive create of that name succeeded (see TempFileGuard). `flags` are unlinkat's
+/// (AT_REMOVEDIR for a directory); a removal that fails clears `*removed` when it is given.
 class EntryGuard {
 public:
-    EntryGuard(const PosixFdOps& ops, int parent, const std::string& name) noexcept
-        : ops_(ops), parent_(parent), name_(name) {}
+    EntryGuard(const PosixFdOps& ops, int parent, const std::string& name, int flags = 0,
+               bool* removed = nullptr) noexcept
+        : ops_(ops), parent_(parent), name_(name), flags_(flags), removed_(removed) {}
     EntryGuard(const EntryGuard&) = delete;
     EntryGuard& operator=(const EntryGuard&) = delete;
     ~EntryGuard() {
-        if (armed_)
-            ops_.unlinkat(parent_, name_.c_str(), 0);
+        if (armed_ && ops_.unlinkat(parent_, name_.c_str(), flags_) != 0 && removed_ != nullptr)
+            *removed_ = false;
     }
     void dismiss() noexcept { armed_ = false; }
 
@@ -568,6 +570,8 @@ private:
     const PosixFdOps& ops_;
     int parent_;
     const std::string& name_;
+    int flags_;
+    bool* removed_;
     bool armed_{true};
 };
 
@@ -724,7 +728,8 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
 }
 
 /// Creates a new empty file (0600) or directory (0700) named `prefix`, a random part and `suffix`;
-/// `name` carries it. With `keep` false it is removed again before the answer.
+/// `name` carries it. With `keep` false it is removed again before the answer, and a removal that
+/// fails is `io`.
 [[nodiscard]] inline HeldWrite make_temp_at(int parent, const std::string& prefix,
                                             const std::string& suffix, bool directory, bool keep,
                                             const HeldWriteOptions& opts = {}) {
@@ -734,17 +739,20 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
         return {.outcome = WriteOutcome::invalid};
     if (ops.now() >= opts.stop_at)
         return {.outcome = WriteOutcome::not_committed};
-    if (directory) {
-        if (::mkdirat(parent, name.c_str(), 0700) != 0)
-            return {.outcome = detail::outcome_of_errno(errno)};
-    } else {
-        const int raw = ops.openat(parent, name.c_str(),
-                                   O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    bool removed = true;
+    {
+        const int raw = directory
+                            ? ::mkdirat(parent, name.c_str(), 0700)
+                            : ops.openat(parent, name.c_str(),
+                                         O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (raw < 0)
             return {.outcome = detail::outcome_of_errno(errno)};
-        const detail::FdOwner file(ops, raw);
+        detail::EntryGuard made(ops, parent, name, directory ? AT_REMOVEDIR : 0, &removed);
+        const detail::FdOwner file(ops, directory ? -1 : raw);
+        if (keep)
+            made.dismiss();
     }
-    if (!keep && ops.unlinkat(parent, name.c_str(), directory ? AT_REMOVEDIR : 0) != 0)
+    if (!removed)
         return {.outcome = WriteOutcome::io};
     return {.outcome = WriteOutcome::written, .name = std::move(name)};
 }

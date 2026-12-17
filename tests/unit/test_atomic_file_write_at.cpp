@@ -384,6 +384,25 @@ TEST_CASE("WriteAt: a temp file and directory are owner-only, and keep=false lea
           WriteOutcome::not_committed);
     CHECK(held.entries() == 3);
 }
+
+TEST_CASE("WriteAt: a temp that was to be removed and could not be is io", "[filesystem][write_at]") {
+    PosixFdOps ops;
+    g_calls = 0;
+    ops.unlinkat = [](int, const char*, int flags) {
+        g_calls = flags;
+        errno = EPERM;
+        return -1;
+    };
+    const Held held;
+    for (const bool directory : {false, true}) {
+        CHECK(make_temp_at(held.dir.fd(), "p", "", directory, false, {.fd_ops = &ops}).outcome ==
+              WriteOutcome::io);
+        CHECK(g_calls == (directory ? AT_REMOVEDIR : 0));
+        CHECK(make_temp_at(held.dir.fd(), "p", "", directory, true, {.fd_ops = &ops}).outcome ==
+              WriteOutcome::written);
+    }
+    CHECK(held.entries() == 5); // the target, two that could not be removed, two that were kept
+}
 #else
 #include <fs_walk_win.hpp> // content_stamp: the stamp a replace is handed
 
