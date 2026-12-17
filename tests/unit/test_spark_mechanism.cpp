@@ -30833,8 +30833,8 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk rea
 // its first OS call; an unrelated top-level create (the sibling, NOT the watched top) fires the
 // root notify, which converts the outstanding verification into the re-arm; the park is
 // released and the walk still reaches the root (the watched top stays absent), a result with
-// no key. Committing that result would install a null key under an event nobody armed (the
-// watch is then deaf); the mechanism instead retries it as an ordinary re-arm, which is NOT a
+// no key. Committing that result would install a null key and no event (the watch is then
+// deaf); the mechanism instead retries it as an ordinary re-arm, which is NOT a
 // confirmation retry (commit_capture_retry does not move). The watch is root-sheltered again,
 // unfaulted, and creating its target still fires it.
 // Mutation pinned: the converted-verification branch of resolve_probe_locked deleted -> the

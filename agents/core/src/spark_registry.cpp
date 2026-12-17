@@ -839,8 +839,9 @@ using ProbeHook = std::function<void(std::string_view subkey)>;
 using NameHook = decltype(RegistryMechanismTestControls::name_hook);
 
 /// The detached probe: reconcile()'s old body minus the final SetThreadpoolWait,
-/// run on a counted worker off every lock. Owns its own auto-reset event, and
-/// for an initial establishment also creates the (unarmed) TP_WAIT - so nothing
+/// run on a counted worker off every lock. An arming probe owns its own
+/// auto-reset event (a verification creates no target event), and an initial
+/// establishment also creates the (unarmed) TP_WAIT - so nothing
 /// that can block, and no allocation of a pool object, happens on the control
 /// path. `wait_ctx` is an opaque RegWatch* handed to CreateThreadpoolWait and
 /// NEVER dereferenced here (the watch may already be retired by the time this
@@ -1168,9 +1169,9 @@ struct ProbeJob {
     void probe_once(ProbeResult& r) {
         if (hook && *hook)
             (*hook)(subkey); // test seam: may park (a "hung hive") or throw
-        // A verification registers nothing (#9604), so it has no use for an event: only an
-        // arming probe creates one. An unarmed result never reaches an install (commit_locked
-        // refuses it before it reads `event`).
+        // A verification registers nothing (#9604), so it has no use for a target event: only an
+        // arming probe creates one. An unarmed result never reaches the target install
+        // (commit_locked refuses it before it reads `event`).
         if (!is_verification) {
             r.event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
             if (!r.event) {
